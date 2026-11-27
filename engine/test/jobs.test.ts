@@ -11230,3 +11230,427 @@ test('Round 15 R4-02/R4-10: blocks spec+truncated TAP, MODULE_NOT_FOUND YAML, an
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 49. Round 16 R4-02 (P0 x4, P1 x1) & R4-10 (P1 x2): Setup import/compile errors, logged pass 1 vs real zero-pass footer, empty named suite + 0-test file, quoted Go pass in spec TODO, quoted TAP in spec TODO, cross-representation Feishu conflicts, and independent parent_id vs root_id ───
+
+test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 spoofs, empty named suites, and quoted Go passes; accepts quoted TAP in spec TODO; unifies top-level & thread_replies conflicts and keeps parent_id independent of root_id', async () => {
+  const tmp = createTempDir('r16-all-7');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 49a. R4-02 P0-1: Setup import (`ERR_PACKAGE_IMPORT_NOT_DEFINED`) & invalid-syntax setup module
+    // (`SyntaxError` with `compileSourceTextModule`) MUST fail red; user-code `JSON.parse('{')`
+    // and `assert.equal` MUST pass red!
+    {
+      const pkgImportFile = join(tmp, 'r16-pkg-import.test.mjs');
+      writeFileSync(
+        pkgImportFile,
+        'import { test } from "node:test";\ntest("checkout", () => import("#no-such-setup-helper"));\n',
+        'utf8',
+      );
+      const rPkg = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', pkgImportFile], { cwd: tmp });
+      assert.notEqual(rPkg.code, 0);
+      assert.equal(
+        validateRedTestFailure(rPkg, 'checkout').ok,
+        false,
+        'R4-02 P0-1: ERR_PACKAGE_IMPORT_NOT_DEFINED MUST be rejected on red',
+      );
+
+      writeFileSync(join(tmp, 'r16-bad-mod.mjs'), 'export const broken = {{{;\n', 'utf8');
+      const badImportFile = join(tmp, 'r16-bad-import.test.mjs');
+      writeFileSync(
+        badImportFile,
+        'import { test } from "node:test";\ntest("checkout", () => import("./r16-bad-mod.mjs"));\n',
+        'utf8',
+      );
+      const rBad = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', badImportFile], { cwd: tmp });
+      assert.notEqual(rBad.code, 0);
+      assert.equal(
+        validateRedTestFailure(rBad, 'checkout').ok,
+        false,
+        'R4-02 P0-1: SyntaxError from module compiler stack (compileSourceTextModule) MUST be rejected on red',
+      );
+
+      const jsonParseFile = join(tmp, 'r16-json-parse.test.mjs');
+      writeFileSync(
+        jsonParseFile,
+        'import { test } from "node:test";\ntest("checkout", () => { JSON.parse("{"); });\n',
+        'utf8',
+      );
+      const rJson = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', jsonParseFile], { cwd: tmp });
+      assert.notEqual(rJson.code, 0);
+      assert.equal(
+        validateRedTestFailure(rJson, 'checkout').ok,
+        true,
+        'R4-02 P0-1: genuine user-code SyntaxError from JSON.parse MUST be accepted on red',
+      );
+    }
+
+    // 49b. R4-02 P0-2: Logged `console.log("pass 1")` in TAP (with only skipped test) AND
+    // `console.log("✔ checkout (1ms)\nℹ tests 1\nℹ pass 1")` in spec (with TODO-only test)
+    // MUST BE REJECTED by BOTH focused and full green!
+    {
+      const logTapFile = join(tmp, 'r16-log-tap.test.mjs');
+      writeFileSync(
+        logTapFile,
+        'import { test } from "node:test";\nconsole.log("pass 1");\ntest("checkout", { skip: true }, () => {});\n',
+        'utf8',
+      );
+      const rLogTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', logTapFile], { cwd: tmp });
+      assert.equal(rLogTap.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rLogTap, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-2: logged `# pass 1` before skipped TAP test MUST be rejected by focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rLogTap, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-2: logged `# pass 1` before genuine `# pass 0` TAP footer MUST be rejected by full green',
+      );
+
+      const logSpecFile = join(tmp, 'r16-log-spec.test.mjs');
+      writeFileSync(
+        logSpecFile,
+        [
+          'import { test } from "node:test";',
+          'console.log("✔ checkout (1ms)\\nℹ tests 1\\nℹ pass 1");',
+          'test("other", { todo: true }, () => { throw new Error("todo"); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const rLogSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', logSpecFile], { cwd: tmp });
+      assert.equal(rLogSpec.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rLogSpec, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-2: logged ✔ checkout + ℹ pass 1 before real ℹ pass 0 footer MUST be rejected by focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rLogSpec, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-2: logged ℹ pass 1 before real ℹ pass 0 footer MUST be rejected by full green',
+      );
+    }
+
+    // 49c. R4-02 P0-3: Empty named suite `describe("checkout", () => {})` + zero-test `zero.js`
+    // MUST be rejected by BOTH focused & full green; empty suite + real `test("other")` MUST be
+    // rejected for focused `"checkout"` and accepted for full green; real non-empty suite passes BOTH!
+    {
+      const zeroJs = join(tmp, 'r16-zero.js');
+      writeFileSync(zeroJs, 'export const Z = 1;\n', 'utf8');
+      const emptySuiteFile = join(tmp, 'r16-empty-suite.test.mjs');
+      writeFileSync(emptySuiteFile, 'import { describe } from "node:test";\ndescribe("checkout", () => {});\n', 'utf8');
+      const rEmptyPlusZero = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=spec', zeroJs, emptySuiteFile],
+        { cwd: tmp },
+      );
+      assert.equal(rEmptyPlusZero.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rEmptyPlusZero, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-3: zero.js + empty describe("checkout") MUST fail focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rEmptyPlusZero, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-3: zero.js + empty describe("checkout") MUST fail full green',
+      );
+
+      const emptyPlusOther = join(tmp, 'r16-empty-plus-other.test.mjs');
+      writeFileSync(
+        emptyPlusOther,
+        'import { describe, test } from "node:test";\ndescribe("checkout", () => {});\ntest("other", () => {});\n',
+        'utf8',
+      );
+      const rEmptyOther = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=spec', emptyPlusOther],
+        { cwd: tmp },
+      );
+      assert.equal(rEmptyOther.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rEmptyOther, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-3: empty describe("checkout") + test("other") MUST reject focused "checkout"',
+      );
+      assert.equal(
+        validateGreenTestExecution(rEmptyOther, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P0-3: empty describe("checkout") + real test("other") MUST pass full green',
+      );
+
+      const realSuiteFile = join(tmp, 'r16-real-suite.test.mjs');
+      writeFileSync(
+        realSuiteFile,
+        'import { describe, test } from "node:test";\ndescribe("suite", () => { test("checkout", () => {}); });\n',
+        'utf8',
+      );
+      const rRealSuite = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=spec', realSuiteFile],
+        { cwd: tmp },
+      );
+      assert.equal(rRealSuite.code, 0);
+      assert.equal(validateGreenTestExecution(rRealSuite, 'checkout', { mode: 'focused' }).ok, true);
+      assert.equal(validateGreenTestExecution(rRealSuite, undefined, { mode: 'full' }).ok, true);
+    }
+
+    // 49d. R4-02 P0-4 & P1-1:
+    // - Zero-test `zero.js` + TODO-only spec quoting `ok fake/pkg 0.1s` -> REJECTED by full green!
+    // - Passing `checkout` + unrelated spec TODO quoting `ok 1 - example\n  ---` -> ACCEPTED by BOTH focused & full green!
+    {
+      const zeroJs = join(tmp, 'r16-zero2.js');
+      writeFileSync(zeroJs, 'export const Z2 = 2;\n', 'utf8');
+      const goSpoofFile = join(tmp, 'r16-go-spoof.test.mjs');
+      writeFileSync(
+        goSpoofFile,
+        'import { test } from "node:test";\ntest("other", { todo: true }, () => { throw new Error("spoof\\nok fake/pkg 0.1s"); });\n',
+        'utf8',
+      );
+      const rZero = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', zeroJs], { cwd: tmp });
+      const rSpoof = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', goSpoofFile], { cwd: tmp });
+      assert.equal(rZero.code, 0);
+      assert.equal(rSpoof.code, 0);
+      assert.equal(
+        validateGreenTestExecution({ code: 0, stdout: `${rZero.stdout}\n${rSpoof.stdout}`, stderr: '' }, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-4: quoted `ok fake/pkg 0.1s` inside spec TODO error MUST NOT clear file-only full green',
+      );
+
+      const quotedTapSpec = join(tmp, 'r16-quoted-tap-spec.test.mjs');
+      writeFileSync(
+        quotedTapSpec,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => {});',
+          'test("other", { todo: true }, () => { throw new Error("example\\nok 1 - example\\n  ---\\n  foo: bar"); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const rQuotedTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=spec', quotedTapSpec],
+        { cwd: tmp },
+      );
+      assert.equal(rQuotedTap.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rQuotedTap, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02 P1-1: quoted `ok 1 - example\\n  ---` inside spec TODO error MUST NOT reject valid focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rQuotedTap, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-1: quoted `ok 1 - example\\n  ---` inside spec TODO error MUST NOT reject valid full green',
+      );
+    }
+
+    // 49e. R4-10 P1-2: Cross-representation conflicts between top-level and `thread_replies`!
+    // Probe 1: anchor A top-level at t=5000 + B (self) at t=5001, then page 2 repeats A inside another
+    // row's `thread_replies` at t=5002 -> MUST return `unavailable` (NEVER `fresh`, NEVER `stale`)!
+    // Probe 2: anchor A at t=5000 + B (self) top-level at t=5001, then page 2 repeats B inside another
+    // row's `thread_replies` with `sender: ou_other` -> MUST return `unavailable` (NEVER `stale`)!
+    {
+      const crossAnchorSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'cr_p2',
+                    items: [
+                      { message_id: 'om_B_cr1', sender: { id: 'ou_me' }, create_time: '1764210005001' },
+                      { message_id: 'om_A_cr1', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_host_cr1',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210004000',
+                      thread_replies: [
+                        { message_id: 'om_A_cr1', sender: { id: 'ou_alice' }, create_time: '1764210005002' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const resCr1 = await crossAnchorSensor.hasHumanReply('oc_r16_cr1', 'om_A_cr1');
+      assert.equal(
+        resCr1.status,
+        'unavailable',
+        'R4-10 P1-2: top-level anchor vs thread_replies anchor time conflict MUST return unavailable (NEVER fresh)',
+      );
+
+      const crossSenderSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'crs_p2',
+                    items: [
+                      { message_id: 'om_B_cr2', sender: { id: 'ou_me' }, create_time: '1764210005001' },
+                      { message_id: 'om_A_cr2', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_host_cr2',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210004000',
+                      thread_replies: [
+                        { message_id: 'om_B_cr2', sender: { id: 'ou_other_conflict' }, create_time: '1764210005001' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const resCr2 = await crossSenderSensor.hasHumanReply('oc_r16_cr2', 'om_A_cr2');
+      assert.equal(
+        resCr2.status,
+        'unavailable',
+        'R4-10 P1-2: top-level self B vs thread_replies other-sender B MUST return unavailable (NEVER stale)',
+      );
+    }
+
+    // 49f. R4-10 P1-3: Agreed `parent_id: A` with conflicting `root_id` across pages (while A's
+    // timestamp shifts around B: t(A)=5000 < t(B)=5001 < t2(A)=5002) MUST STILL return `stale`!
+    {
+      const rootConflictSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'rc_p2',
+                    items: [
+                      {
+                        message_id: 'om_B_rc',
+                        sender: { id: 'ou_me' },
+                        parent_id: 'om_A_rc',
+                        root_id: 'om_root_1',
+                        create_time: '1764210005001',
+                      },
+                      { message_id: 'om_A_rc', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_B_rc',
+                      sender: { id: 'ou_me' },
+                      parent_id: 'om_A_rc',
+                      root_id: 'om_root_2_conflict',
+                      create_time: '1764210005001',
+                    },
+                    { message_id: 'om_A_rc', sender: { id: 'ou_alice' }, create_time: '1764210005002' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const resRc = await rootConflictSensor.hasHumanReply('oc_r16_rc', 'om_A_rc');
+      assert.equal(
+        resRc.status,
+        'stale',
+        'R4-10 P1-3: conflicting root_id MUST NOT suppress agreed direct parent_id === anchor -> stale',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -7262,3 +7262,318 @@ describe('Round 15 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 16 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (supplied PR URL .../pull/8 with opaque PR-A readback lacking number/url fails closed as unknown while pure opaque PR-A without URL and bound PR-A+number=8 succeed; GitLab { merge_request_id: 813, iid: 7 } without URL succeeds with ready --url 7 while bare Issue { id: 900, iid: 7 } and { merge_request_id: 813 } alone fail closed)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r16-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T06:30:00+08:00').getTime();
+
+    let originUrl = 'https://github.com/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    try {
+      // Probe 1a (R4-08 P1): Supplied `pr_id: "PR-A"` + supplied URL `https://github.com/acme/shop/pull/8`,
+      // readback confirms `pr_id: "PR-A"`, repo, refs, SHA, but returns NO `number` and NO `url` ->
+      // MUST fail closed as `unknown` with 0 ready calls (NEVER promote unbound supplied URL)!
+      readbackPayload = {
+        pr_id: 'PR-A',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cUnboundUrl = await cards.upsert({
+        thread_key: 'meego:r16_unbound_supplied_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['禁止未绑定 Readback 的入参 PR URL 被放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  pr_url: 'https://github.com/acme/shop/pull/8',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const unboundRes = await executor.execute({
+        thread_key: cUnboundUrl.thread_key,
+        choice: 'pr',
+        payload_sha: cUnboundUrl.payload_sha,
+      });
+      assert.equal(unboundRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 1b (positive control): Pure opaque `pr_id: "PR-A"` (NO supplied URL) + readback confirming
+      // `pr_id: "PR-A"`, repo, refs, SHA -> MUST STILL succeed and call `ready --url PR-A`!
+      const cPureOpaque = await cards.upsert({
+        thread_key: 'meego:r16_pure_opaque_without_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['无入参 URL 的纯 Opaque PR ID 放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const pureOpaqueRes = await executor.execute({
+        thread_key: cPureOpaque.thread_key,
+        choice: 'pr',
+        payload_sha: cPureOpaque.payload_sha,
+      });
+      assert.equal(pureOpaqueRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', 'PR-A'],
+      );
+
+      // Probe 1c (positive control): Supplied `pr_id: "PR-A"` + supplied URL `.../pull/8` + readback
+      // confirming BOTH `pr_id: "PR-A"` AND `number: 8` -> MUST succeed and preserve `.../pull/8`!
+      readbackPayload = {
+        ...readbackPayload,
+        number: 8,
+      };
+      const cBoundUrl = await cards.upsert({
+        thread_key: 'meego:r16_bound_supplied_url_with_number',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Readback 确认编号后保留入参 PR URL'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  pr_url: 'https://github.com/acme/shop/pull/8',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const boundRes = await executor.execute({
+        thread_key: cBoundUrl.thread_key,
+        choice: 'pr',
+        payload_sha: cBoundUrl.payload_sha,
+      });
+      assert.equal(boundRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', 'https://github.com/acme/shop/pull/8'],
+      );
+
+      // Probe 2a (R4-08 P1): GitLab `{ merge_request_id: 813, iid: 7 }` WITHOUT URL (with verified repo,
+      // refs, SHA) MUST succeed with `pr_id: "7"` and call `ready --url 7`!
+      originUrl = 'https://gitlab.example.com/acme/shop.git';
+      adapterCreateStdout = JSON.stringify({
+        merge_request_id: 813,
+        iid: 7,
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      });
+      const cGitlabIidNoUrl = await cards.upsert({
+        thread_key: 'meego:r16_gitlab_mr_id_and_iid_no_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['无 URL 的 GitLab merge_request_id + iid 回执成功'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const gitlabIidRes = await executor.execute({
+        thread_key: cGitlabIidNoUrl.thread_key,
+        choice: 'pr',
+        payload_sha: cGitlabIidNoUrl.payload_sha,
+      });
+      assert.equal(gitlabIidRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', '7'],
+      );
+
+      // Probe 2b (negative control): Plain Issue `{ id: 900, iid: 7 }` (no URL, no merge_request_id,
+      // no MR fields) AND `{ merge_request_id: 813 }` alone MUST STILL fail closed as `unknown`!
+      const readyCountBeforeNeg = calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length;
+      for (const [suffix, payload] of [
+        [
+          'plain_issue_iid',
+          {
+            id: 900,
+            iid: 7,
+            head: {
+              ref: 'fix',
+              sha: 'aabbccdd1122',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+            base: {
+              ref: 'main',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+          },
+        ],
+        [
+          'global_mr_id_only',
+          {
+            merge_request_id: 813,
+            head: {
+              ref: 'fix',
+              sha: 'aabbccdd1122',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+            base: {
+              ref: 'main',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+          },
+        ],
+      ] as const) {
+        adapterCreateStdout = JSON.stringify(payload);
+        const cNeg = await cards.upsert({
+          thread_key: `meego:r16_neg_${suffix}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`负面校验 ${suffix}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    worktree_path: worktreeDir,
+                    branch: 'fix',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const negRes = await executor.execute({
+          thread_key: cNeg.thread_key,
+          choice: 'pr',
+          payload_sha: cNeg.payload_sha,
+        });
+        assert.equal(negRes.outcome, 'unknown', `${suffix} MUST fail closed as unknown!`);
+      }
+      assert.equal(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length,
+        readyCountBeforeNeg,
+        'Negative controls must invoke 0 ready calls!',
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

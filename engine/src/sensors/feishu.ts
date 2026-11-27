@@ -1660,18 +1660,88 @@ export class FeishuSensor implements FreshnessProbe {
       let truncatedAtPageLimit = false;
       let hadFetchOrPaginationError = false;
       let paginationErrorReason: string | null = null;
+      interface ObservedMessageRecord {
+        minTime: number;
+        maxTime: number;
+        firstTime: number;
+        timeConflict: boolean;
+        senderId: string;
+        senderConflict: boolean;
+        parentId?: string;
+        parentConflict: boolean;
+        rootId?: string;
+        rootConflict: boolean;
+      }
       let overlapConflictReason: string | null = null;
-      const conflictedSenderIds = new Set<string>();
-      const conflictedTimeIds = new Set<string>();
-      const conflictedLinkIds = new Set<string>();
-      const minObservedTime = new Map<string, number>();
-      const maxObservedTime = new Map<string, number>();
-      const recordObservedTime = (id: string, ts: number): void => {
-        if (ts <= 0) return;
-        const prevMin = minObservedTime.get(id);
-        const prevMax = maxObservedTime.get(id);
-        minObservedTime.set(id, prevMin === undefined ? ts : Math.min(prevMin, ts));
-        maxObservedTime.set(id, prevMax === undefined ? ts : Math.max(prevMax, ts));
+      const observedById = new Map<string, ObservedMessageRecord>();
+      const recordObservation = (
+        msg: FeishuRawMessage,
+        conflictLabel: string,
+      ): ObservedMessageRecord => {
+        let obs = observedById.get(msg.message_id);
+        if (!obs) {
+          obs = {
+            minTime: msg.create_time > 0 ? msg.create_time : 0,
+            maxTime: msg.create_time > 0 ? msg.create_time : 0,
+            firstTime: msg.create_time > 0 ? msg.create_time : 0,
+            timeConflict: false,
+            senderId: msg.sender_id || '',
+            senderConflict: false,
+            parentId: msg.parent_id,
+            parentConflict: false,
+            rootId: msg.root_id,
+            rootConflict: false,
+          };
+          observedById.set(msg.message_id, obs);
+          return obs;
+        }
+        if (msg.create_time > 0) {
+          if (obs.firstTime === 0) {
+            obs.firstTime = msg.create_time;
+            obs.minTime = msg.create_time;
+            obs.maxTime = msg.create_time;
+          } else {
+            if (
+              obs.firstTime !== msg.create_time ||
+              obs.minTime !== msg.create_time ||
+              obs.maxTime !== msg.create_time
+            ) {
+              obs.timeConflict = true;
+              overlapConflictReason ??= conflictLabel;
+            }
+            obs.minTime = Math.min(obs.minTime, msg.create_time);
+            obs.maxTime = Math.max(obs.maxTime, msg.create_time);
+          }
+        }
+        if (msg.sender_id) {
+          if (!obs.senderId) {
+            obs.senderId = msg.sender_id;
+          } else if (obs.senderId !== msg.sender_id) {
+            obs.senderConflict = true;
+            overlapConflictReason ??= conflictLabel;
+          }
+        }
+        if (msg.parent_id) {
+          if (!obs.parentId) {
+            obs.parentId = msg.parent_id;
+          } else if (obs.parentId !== msg.parent_id) {
+            obs.parentConflict = true;
+            overlapConflictReason ??= conflictLabel;
+          }
+        }
+        if (msg.root_id) {
+          if (!obs.rootId) {
+            obs.rootId = msg.root_id;
+          } else if (obs.rootId !== msg.root_id) {
+            obs.rootConflict = true;
+            overlapConflictReason ??= conflictLabel;
+          }
+        }
+        return obs;
+      };
+      const isSelfUnconflicted = (id: string): boolean => {
+        const obs = observedById.get(id);
+        return Boolean(obs && obs.senderId === this.selfUserId && !obs.senderConflict);
       };
       let sourceCounter = 0;
 
@@ -1700,7 +1770,10 @@ export class FeishuSensor implements FreshnessProbe {
         for (const r of rows) {
           const norm = normalizeLarkMessage(r, chatId);
           if (!norm) continue;
-          recordObservedTime(norm.message_id, norm.create_time);
+          // R4-10 (P1-2 & P1-3): Record EVERY observation in the unified per-message_id table so
+          // conflicts between top-level rows, `thread_replies`, or different hosts are ALL detected
+          // per field (`timeConflict`, `senderConflict`, `parentConflict`, `rootConflict` independent)!
+          recordObservation(norm, '重叠分页消息数据不一致，无法确认新鲜度');
           if (!seenTopLevelInPage.has(norm.message_id)) {
             seenTopLevelInPage.add(norm.message_id);
             topLevelPageOrder.push(norm.message_id);
@@ -1712,16 +1785,12 @@ export class FeishuSensor implements FreshnessProbe {
               if (!tr || typeof tr !== 'object') continue;
               const trNorm = normalizeLarkMessage(tr as Record<string, unknown>, chatId);
               if (trNorm) {
-                recordObservedTime(trNorm.message_id, trNorm.create_time);
+                recordObservation(trNorm, '重叠分页话题回复数据不一致，无法确认新鲜度');
                 threadReplies.push(trNorm);
               }
             }
           }
-          // R4-10: Merge overlapping-page observations for a repeated host:
-          // - Track `minObservedTime`/`maxObservedTime` across EVERY page for every message ID!
-          // - On conflicting `sender_id`, `create_time`, or `parent_id`/`root_id`, DO NOT preempt
-          //   independent proven `stale` evidence — record `overlapConflictReason` and taint only
-          //   the conflicted fields!
+
           let activeHostRec = collectedById.get(norm.message_id);
           if (!activeHostRec) {
             activeHostRec = {
@@ -1737,44 +1806,18 @@ export class FeishuSensor implements FreshnessProbe {
             collectedById.set(norm.message_id, activeHostRec);
             collected.push(activeHostRec);
           } else {
-            const timeConflict =
-              activeHostRec.msg.create_time > 0 &&
-              norm.create_time > 0 &&
-              activeHostRec.msg.create_time !== norm.create_time;
-            const senderConflict =
-              Boolean(activeHostRec.msg.sender_id) &&
-              Boolean(norm.sender_id) &&
-              activeHostRec.msg.sender_id !== norm.sender_id;
-            const linkConflict =
-              (Boolean(activeHostRec.msg.parent_id) &&
-                Boolean(norm.parent_id) &&
-                activeHostRec.msg.parent_id !== norm.parent_id) ||
-              (Boolean(activeHostRec.msg.root_id) &&
-                Boolean(norm.root_id) &&
-                activeHostRec.msg.root_id !== norm.root_id);
-            if (timeConflict) {
-              conflictedTimeIds.add(norm.message_id);
-              overlapConflictReason ??= '重叠分页消息数据不一致，无法确认新鲜度';
+            const obs = observedById.get(norm.message_id)!;
+            if (!obs.timeConflict && activeHostRec.msg.create_time === 0 && obs.firstTime > 0) {
+              activeHostRec.msg.create_time = obs.firstTime;
             }
-            if (senderConflict) {
-              conflictedSenderIds.add(norm.message_id);
-              overlapConflictReason ??= '重叠分页消息数据不一致，无法确认新鲜度';
+            if (!obs.senderConflict && !activeHostRec.msg.sender_id && obs.senderId) {
+              activeHostRec.msg.sender_id = obs.senderId;
             }
-            if (linkConflict) {
-              conflictedLinkIds.add(norm.message_id);
-              overlapConflictReason ??= '重叠分页消息数据不一致，无法确认新鲜度';
+            if (!obs.parentConflict && !activeHostRec.msg.parent_id && obs.parentId) {
+              activeHostRec.msg.parent_id = obs.parentId;
             }
-            if (!timeConflict && activeHostRec.msg.create_time === 0 && norm.create_time > 0) {
-              activeHostRec.msg.create_time = norm.create_time;
-            }
-            if (!senderConflict && !activeHostRec.msg.sender_id && norm.sender_id) {
-              activeHostRec.msg.sender_id = norm.sender_id;
-            }
-            if (!linkConflict && !activeHostRec.msg.parent_id && norm.parent_id) {
-              activeHostRec.msg.parent_id = norm.parent_id;
-            }
-            if (!linkConflict && !activeHostRec.msg.root_id && norm.root_id) {
-              activeHostRec.msg.root_id = norm.root_id;
+            if (!obs.rootConflict && !activeHostRec.msg.root_id && obs.rootId) {
+              activeHostRec.msg.root_id = obs.rootId;
             }
             if (!activeHostRec.threadId && rawThreadId) {
               activeHostRec.threadId = rawThreadId;
@@ -1790,36 +1833,18 @@ export class FeishuSensor implements FreshnessProbe {
             for (const tr of threadReplies) {
               const prev = activeHostRec.replyById.get(tr.message_id);
               if (prev) {
-                const trTimeConflict =
-                  prev.create_time > 0 && tr.create_time > 0 && prev.create_time !== tr.create_time;
-                const trSenderConflict =
-                  Boolean(prev.sender_id) && Boolean(tr.sender_id) && prev.sender_id !== tr.sender_id;
-                const trLinkConflict =
-                  (Boolean(prev.parent_id) && Boolean(tr.parent_id) && prev.parent_id !== tr.parent_id) ||
-                  (Boolean(prev.root_id) && Boolean(tr.root_id) && prev.root_id !== tr.root_id);
-                if (trTimeConflict) {
-                  conflictedTimeIds.add(tr.message_id);
-                  overlapConflictReason ??= '重叠分页话题回复数据不一致，无法确认新鲜度';
+                const trObs = observedById.get(tr.message_id)!;
+                if (!trObs.timeConflict && prev.create_time === 0 && trObs.firstTime > 0) {
+                  prev.create_time = trObs.firstTime;
                 }
-                if (trSenderConflict) {
-                  conflictedSenderIds.add(tr.message_id);
-                  overlapConflictReason ??= '重叠分页话题回复数据不一致，无法确认新鲜度';
+                if (!trObs.senderConflict && !prev.sender_id && trObs.senderId) {
+                  prev.sender_id = trObs.senderId;
                 }
-                if (trLinkConflict) {
-                  conflictedLinkIds.add(tr.message_id);
-                  overlapConflictReason ??= '重叠分页话题回复数据不一致，无法确认新鲜度';
+                if (!trObs.parentConflict && !prev.parent_id && trObs.parentId) {
+                  prev.parent_id = trObs.parentId;
                 }
-                if (!trTimeConflict && prev.create_time === 0 && tr.create_time > 0) {
-                  prev.create_time = tr.create_time;
-                }
-                if (!trSenderConflict && !prev.sender_id && tr.sender_id) {
-                  prev.sender_id = tr.sender_id;
-                }
-                if (!trLinkConflict && !prev.parent_id && tr.parent_id) {
-                  prev.parent_id = tr.parent_id;
-                }
-                if (!trLinkConflict && !prev.root_id && tr.root_id) {
-                  prev.root_id = tr.root_id;
+                if (!trObs.rootConflict && !prev.root_id && trObs.rootId) {
+                  prev.root_id = trObs.rootId;
                 }
               } else {
                 activeHostRec.replyById.set(tr.message_id, tr);
@@ -1848,8 +1873,7 @@ export class FeishuSensor implements FreshnessProbe {
             }
           }
           // R4-10 (P1-4): NEVER short-circuit `stale` mid-page or mid-loop before ingesting ALL
-          // rows of ALL fetched pages — otherwise a conflicting timestamp/sender appearing later on
-          // the same page or a subsequent page can cause a false collapse!
+          // rows of ALL fetched pages!
         }
         if (topLevelPageOrder.length > 0) {
           observedTopLevelPages.push(topLevelPageOrder);
@@ -1857,8 +1881,6 @@ export class FeishuSensor implements FreshnessProbe {
 
         const pag = extractLarkPagination(raw);
         if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
-          // R4-10: Do NOT preempt evaluation of already-collected pages — record the pagination
-          // error and break so any proven `stale` reply on collected pages still collapses the card!
           hadFetchOrPaginationError = true;
           paginationErrorReason ??= '飞书消息分页 token 异常，无法确认新鲜度';
           break;
@@ -1889,14 +1911,10 @@ export class FeishuSensor implements FreshnessProbe {
       if (!afterMsgId) {
         let hasIncompleteThread = false;
         for (const c of collected) {
-          if (c.msg.sender_id === this.selfUserId && !conflictedSenderIds.has(c.msg.message_id)) {
+          if (isSelfUnconflicted(c.msg.message_id)) {
             return { status: 'stale', reason: '你已在飞书手动回复' };
           }
-          if (
-            c.threadReplies.some(
-              (tr) => tr.sender_id === this.selfUserId && !conflictedSenderIds.has(tr.message_id),
-            )
-          ) {
+          if (c.threadReplies.some((tr) => isSelfUnconflicted(tr.message_id))) {
             return { status: 'stale', reason: '你已在飞书话题中手动回复' };
           }
           if (c.threadHasMore || c.threadRepliesError) {
@@ -1923,33 +1941,41 @@ export class FeishuSensor implements FreshnessProbe {
 
       const anchorEntry = collected.find((c) => c.msg.message_id === afterMsgId) ?? null;
       const effectiveAnchorMsg = anchorEntry?.msg ?? anchorInThreadMsg;
-      if (!effectiveAnchorMsg) {
+      const anchorObs = observedById.get(afterMsgId);
+      if (!effectiveAnchorMsg || !anchorObs) {
         return { status: 'unavailable', reason: '消息列表中未找到基准消息，无法确认新鲜度' };
       }
 
-      // 1. R4-10 (P1-3): Chat-wide check across BOTH top-level messages AND ALL expanded `thread_replies`
-      // using min/max observed timestamp bounds AND direct causal parent/root/thread-host linkage so a
-      // 1ms timestamp shift on `afterMsgId` across pages CANNOT suppress a proven self-authored reply!
-      const anchorTimeConflicted = conflictedTimeIds.has(afterMsgId);
-      const anchorMinTs = minObservedTime.get(afterMsgId);
-      const anchorMaxTs = maxObservedTime.get(afterMsgId);
-      const isDirectChildOfAnchor = (msg: FeishuRawMessage, isUnderAnchorHost: boolean): boolean => {
+      // 1. R4-10 (P1-2 & P1-3): Chat-wide check across BOTH top-level messages AND ALL expanded `thread_replies`
+      // using the unified `observedById` table (spanning top-level AND all `thread_replies`!), keeping
+      // `parentConflict` and `rootConflict` strictly independent so a `root_id` conflict never suppresses
+      // an agreed direct `parent_id === afterMsgId`!
+      const anchorTimeConflicted = anchorObs.timeConflict;
+      const anchorMinTs = anchorObs.minTime > 0 ? anchorObs.minTime : undefined;
+      const anchorMaxTs = anchorObs.maxTime > 0 ? anchorObs.maxTime : undefined;
+      const anchorFirstTs = anchorObs.firstTime;
+      const isDirectChildOfAnchor = (msgId: string, isUnderAnchorHost: boolean): boolean => {
         if (isUnderAnchorHost) return true;
-        if (conflictedLinkIds.has(msg.message_id)) return false;
-        return msg.parent_id === afterMsgId || msg.root_id === afterMsgId;
+        const obs = observedById.get(msgId);
+        if (!obs) return false;
+        if (!obs.parentConflict && obs.parentId === afterMsgId) return true;
+        if (!obs.rootConflict && obs.rootId === afterMsgId) return true;
+        return false;
       };
       const isProvenAfterAnchorByBoundsOrChild = (
-        msg: FeishuRawMessage,
+        msgId: string,
         isUnderAnchorHost: boolean,
       ): boolean => {
-        const msgMinTs = minObservedTime.get(msg.message_id);
-        // Min/max timestamp proof: later than EVERY observed timestamp of the anchor!
+        const obs = observedById.get(msgId);
+        if (!obs) return false;
+        const msgMinTs = obs.minTime > 0 ? obs.minTime : undefined;
+        // Min/max timestamp proof: later than EVERY observed timestamp of the anchor across ALL representations!
         if (anchorMaxTs !== undefined && msgMinTs !== undefined && msgMinTs > anchorMaxTs) {
           return true;
         }
-        // Causal direct-child proof: reply directly references `afterMsgId` (or sits in `afterMsgId`'s
-        // own `thread_replies`), and does not contradict causality (`msgMinTs >= anchorMinTs` when both exist)
-        if (isDirectChildOfAnchor(msg, isUnderAnchorHost)) {
+        // Causal direct-child proof: reply directly references `afterMsgId` via unconflicted `parent_id`,
+        // unconflicted `root_id`, or sitting in `afterMsgId`'s own `thread_replies`, and does not contradict causality!
+        if (isDirectChildOfAnchor(msgId, isUnderAnchorHost)) {
           if (anchorMinTs === undefined || msgMinTs === undefined || msgMinTs >= anchorMinTs) {
             return true;
           }
@@ -1964,18 +1990,16 @@ export class FeishuSensor implements FreshnessProbe {
         }
         if (
           entry.msg.message_id !== afterMsgId &&
-          entry.msg.sender_id === this.selfUserId &&
-          !conflictedSenderIds.has(entry.msg.message_id) &&
-          isProvenAfterAnchorByBoundsOrChild(entry.msg, false)
+          isSelfUnconflicted(entry.msg.message_id) &&
+          isProvenAfterAnchorByBoundsOrChild(entry.msg.message_id, false)
         ) {
           return { status: 'stale', reason: '你已在飞书手动回复' };
         }
         const isAnchorHost = entry.msg.message_id === afterMsgId;
         for (const reply of entry.threadReplies) {
           if (reply.message_id === afterMsgId) continue;
-          if (reply.sender_id !== this.selfUserId) continue;
-          if (conflictedSenderIds.has(reply.message_id)) continue;
-          if (isProvenAfterAnchorByBoundsOrChild(reply, isAnchorHost)) {
+          if (!isSelfUnconflicted(reply.message_id)) continue;
+          if (isProvenAfterAnchorByBoundsOrChild(reply.message_id, isAnchorHost)) {
             return { status: 'stale', reason: '你已在飞书话题中手动回复' };
           }
         }
@@ -1995,24 +2019,16 @@ export class FeishuSensor implements FreshnessProbe {
         for (let rIdx = 0; rIdx < host.threadReplies.length; rIdx++) {
           const reply = host.threadReplies[rIdx]!;
           if (reply.message_id === afterMsgId) continue;
-          if (reply.sender_id !== this.selfUserId) continue;
-          if (
-            anchorTimeConflicted ||
-            conflictedSenderIds.has(reply.message_id) ||
-            conflictedTimeIds.has(reply.message_id)
-          ) {
+          if (!isSelfUnconflicted(reply.message_id)) continue;
+          const rObs = observedById.get(reply.message_id);
+          if (!rObs || anchorTimeConflicted || rObs.timeConflict) {
             continue;
           }
 
           if (
             host === anchorInThreadHost &&
-            (reply.create_time === effectiveAnchorMsg.create_time ||
-              reply.create_time === 0 ||
-              effectiveAnchorMsg.create_time === 0)
+            (rObs.firstTime === anchorFirstTs || rObs.firstTime === 0 || anchorFirstTs === 0)
           ) {
-            // R4-10: Same-timestamp tie inside `thread_replies`: inspect EVERY observed per-page
-            // snapshot of this host containing BOTH anchor and tied self-reply (hydrated with
-            // merged timestamps/senders) so overlapping pages preserve true per-page ordering!
             let sawLater = false;
             let sawEarlier = false;
             let sawAmbiguousCoOccurrence = false;
@@ -2024,14 +2040,13 @@ export class FeishuSensor implements FreshnessProbe {
               let tDesc = 0;
               let prevT = 0;
               for (const id of pageIds) {
-                if (conflictedTimeIds.has(id)) continue;
-                const tr = host.replyById.get(id);
-                if (!tr || tr.create_time <= 0) continue;
-                if (prevT > 0 && tr.create_time !== prevT) {
-                  if (tr.create_time > prevT) tAsc++;
+                const idObs = observedById.get(id);
+                if (!idObs || idObs.timeConflict || idObs.firstTime <= 0) continue;
+                if (prevT > 0 && idObs.firstTime !== prevT) {
+                  if (idObs.firstTime > prevT) tAsc++;
                   else tDesc++;
                 }
-                prevT = tr.create_time;
+                prevT = idObs.firstTime;
               }
               if ((tAsc === 0 && tDesc === 0) || (tAsc > 0 && tDesc > 0)) {
                 sawAmbiguousCoOccurrence = true;
@@ -2058,25 +2073,15 @@ export class FeishuSensor implements FreshnessProbe {
       }
 
       // 2. Check self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
-      // - If anchor is top-level (`anchorEntry`), determine top-level page sort direction strictly from observed distinct
-      //   timestamps, and fail closed as `unavailable` if any OTHER host has a tied self-reply inside `thread_replies`.
-      // - R4-10: If anchor is nested inside `thread_replies` (`!anchorEntry`), relative order against a same-timestamp
-      //   top-level self-reply (or a self-reply in another thread) CANNOT be established -> fail closed as `unavailable`!
       if (anchorEntry && !anchorTimeConflicted) {
-        const tiedSelfReplies = collected.filter(
-          (entry) =>
-            entry.msg.message_id !== afterMsgId &&
-            entry.msg.sender_id === this.selfUserId &&
-            !conflictedSenderIds.has(entry.msg.message_id) &&
-            !conflictedTimeIds.has(entry.msg.message_id) &&
-            (entry.msg.create_time === anchorEntry.msg.create_time ||
-              entry.msg.create_time === 0 ||
-              anchorEntry.msg.create_time === 0),
-        );
+        const tiedSelfReplies = collected.filter((entry) => {
+          if (entry.msg.message_id === afterMsgId) return false;
+          if (!isSelfUnconflicted(entry.msg.message_id)) return false;
+          const eObs = observedById.get(entry.msg.message_id);
+          if (!eObs || eObs.timeConflict) return false;
+          return eObs.firstTime === anchorFirstTs || eObs.firstTime === 0 || anchorFirstTs === 0;
+        });
         if (tiedSelfReplies.length > 0) {
-          // R4-10: Evaluate same-timestamp top-level ties strictly from hydrated per-page snapshots
-          // (`observedTopLevelPages`) instead of first-seen cross-page `sourceIdx`, so overlapping
-          // pages preserve direct ordering evidence and non-co-occurring ties fail closed!
           let globalPageAsc = 0;
           let globalPageDesc = 0;
           for (const pageIds of observedTopLevelPages) {
@@ -2084,9 +2089,9 @@ export class FeishuSensor implements FreshnessProbe {
             let pDesc = 0;
             let prevTs = 0;
             for (const id of pageIds) {
-              if (conflictedTimeIds.has(id)) continue;
-              const ts = collectedById.get(id)?.msg.create_time ?? 0;
-              if (ts <= 0) continue;
+              const idObs = observedById.get(id);
+              if (!idObs || idObs.timeConflict || idObs.firstTime <= 0) continue;
+              const ts = idObs.firstTime;
               if (prevTs > 0 && ts !== prevTs) {
                 if (ts > prevTs) pAsc++;
                 else pDesc++;
@@ -2122,9 +2127,9 @@ export class FeishuSensor implements FreshnessProbe {
               let pDesc = 0;
               let prevTs = 0;
               for (const id of pageIds) {
-                if (conflictedTimeIds.has(id)) continue;
-                const ts = collectedById.get(id)?.msg.create_time ?? 0;
-                if (ts <= 0) continue;
+                const idObs = observedById.get(id);
+                if (!idObs || idObs.timeConflict || idObs.firstTime <= 0) continue;
+                const ts = idObs.firstTime;
                 if (prevTs > 0 && ts !== prevTs) {
                   if (ts > prevTs) pAsc++;
                   else pDesc++;
@@ -2159,38 +2164,35 @@ export class FeishuSensor implements FreshnessProbe {
         }
         const hasTiedOtherThreadSelfReply = collected.some((host) => {
           if (host === anchorEntry) return false;
-          return host.threadReplies.some(
-            (tr) =>
-              tr.message_id !== afterMsgId &&
-              tr.sender_id === this.selfUserId &&
-              (tr.create_time === anchorEntry.msg.create_time ||
-                tr.create_time === 0 ||
-                anchorEntry.msg.create_time === 0),
-          );
+          return host.threadReplies.some((tr) => {
+            if (tr.message_id === afterMsgId) return false;
+            if (!isSelfUnconflicted(tr.message_id)) return false;
+            const trObs = observedById.get(tr.message_id);
+            if (!trObs || trObs.timeConflict) return false;
+            return trObs.firstTime === anchorFirstTs || trObs.firstTime === 0 || anchorFirstTs === 0;
+          });
         });
         if (hasTiedOtherThreadSelfReply) {
           unresolvedTieReason ??= '同毫秒顶层基准消息与其他话题本人回复无法确定先后顺序，无法确认新鲜度';
         }
       } else {
         // Anchor is nested inside `thread_replies` (`effectiveAnchorMsg`)
-        const hasTiedTopLevelSelfReply = collected.some(
-          (entry) =>
-            entry.msg.message_id !== afterMsgId &&
-            entry.msg.sender_id === this.selfUserId &&
-            (entry.msg.create_time === effectiveAnchorMsg.create_time ||
-              entry.msg.create_time === 0 ||
-              effectiveAnchorMsg.create_time === 0),
-        );
+        const hasTiedTopLevelSelfReply = collected.some((entry) => {
+          if (entry.msg.message_id === afterMsgId) return false;
+          if (!isSelfUnconflicted(entry.msg.message_id)) return false;
+          const eObs = observedById.get(entry.msg.message_id);
+          if (!eObs || eObs.timeConflict) return false;
+          return eObs.firstTime === anchorFirstTs || eObs.firstTime === 0 || anchorFirstTs === 0;
+        });
         const hasTiedOtherThreadSelfReply = collected.some((host) => {
           if (host === anchorInThreadHost) return false;
-          return host.threadReplies.some(
-            (tr) =>
-              tr.message_id !== afterMsgId &&
-              tr.sender_id === this.selfUserId &&
-              (tr.create_time === effectiveAnchorMsg.create_time ||
-                tr.create_time === 0 ||
-                effectiveAnchorMsg.create_time === 0),
-          );
+          return host.threadReplies.some((tr) => {
+            if (tr.message_id === afterMsgId) return false;
+            if (!isSelfUnconflicted(tr.message_id)) return false;
+            const trObs = observedById.get(tr.message_id);
+            if (!trObs || trObs.timeConflict) return false;
+            return trObs.firstTime === anchorFirstTs || trObs.firstTime === 0 || anchorFirstTs === 0;
+          });
         });
         if (hasTiedTopLevelSelfReply || hasTiedOtherThreadSelfReply) {
           unresolvedTieReason ??= '同毫秒话题基准消息与顶层本人回复无法确定先后顺序，无法确认新鲜度';

@@ -1220,6 +1220,7 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   ];
   const numericCandidates: Array<{ key: string; baseKey: string; value: string }> = [];
   let hasAuthoritativeNonUrlId = false;
+  let hasIidField = false;
   const authoritativeKeys = new Set([
     'pr_id',
     'pull_request_id',
@@ -1247,7 +1248,13 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
         };
       }
       numericCandidates.push({ key: entry.label, baseKey: k, value: entry.value });
-      if (authoritativeKeys.has(k)) {
+      if (k === 'iid') {
+        hasIidField = true;
+      }
+      if (
+        authoritativeKeys.has(k) ||
+        /(?:^|\.)(?:merge_request|pull_request)\./.test(entry.label)
+      ) {
         hasAuthoritativeNonUrlId = true;
       }
     }
@@ -1353,6 +1360,26 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     }
     agreedOpaquePrId = agreedOpaquePrId ?? c.value;
     agreedOpaqueKey = agreedOpaqueKey || c.key;
+  }
+
+  // R4-08: When `merge_request_id` unambiguously identifies a GitLab MR (or GitLab MR branch fields
+  // accompany `iid`), treat a verified project-local `agreedNum` (`iid`/`number`) as authoritative
+  // WITHOUT ever using global `merge_request_id` alone as a PR selector!
+  if (agreedMergeRequestId !== undefined && agreedNum !== undefined) {
+    hasAuthoritativeNonUrlId = true;
+  }
+  if (!hasAuthoritativeNonUrlId && hasIidField && agreedNum !== undefined) {
+    const srcBranch = readStrictScalarValues(obj, 'source_branch', { allowNestedContainers: true });
+    if (srcBranch.conflict) {
+      return { hasAuthoritativeNonUrlId: false, conflict: srcBranch.conflict };
+    }
+    const tgtBranch = readStrictScalarValues(obj, 'target_branch', { allowNestedContainers: true });
+    if (tgtBranch.conflict) {
+      return { hasAuthoritativeNonUrlId: false, conflict: tgtBranch.conflict };
+    }
+    if (srcBranch.values.length > 0 || tgtBranch.values.length > 0) {
+      hasAuthoritativeNonUrlId = true;
+    }
   }
 
   return {
@@ -4005,6 +4032,15 @@ export class ActionExecutor {
     const parsedIsNumericId = /^\d+$/.test(parsed.pr_id);
     const expectedNumericPrId = parsedIsNumericId ? parsed.pr_id : parsedUrlDetails?.pr_id;
     if (expectedNumericPrId) {
+      // R4-08: Whenever an expected numeric PR ID exists (either numeric `parsed.pr_id` OR a
+      // supplied PR URL like `.../pull/8`), readback MUST explicitly confirm that number via
+      // `readNumRes.number` or `readUrlDetails.pr_id` — NEVER promote an unbound supplied URL!
+      if (!readNumRes.number && !readUrlDetails?.pr_id) {
+        throw new UnknownOutcomeError(
+          `PR readback missing verified PR number for ${expectedNumericPrId}`,
+          { pr_id: parsed.pr_id, expected_number: expectedNumericPrId, pr_url: parsed.pr_url },
+        );
+      }
       if (readNumRes.number && readNumRes.number !== expectedNumericPrId) {
         throw new UnknownOutcomeError(
           `PR readback number mismatch: expected ${expectedNumericPrId}, readback ${readNumRes.number}`,
@@ -4019,14 +4055,7 @@ export class ActionExecutor {
       }
     }
 
-    if (parsedIsNumericId) {
-      if (!readNumRes.number && !readUrlDetails?.pr_id) {
-        throw new UnknownOutcomeError(
-          `PR readback missing verified PR number for ${parsed.pr_id}`,
-          { pr_id: parsed.pr_id },
-        );
-      }
-    } else {
+    if (!parsedIsNumericId) {
       // R4-08: Opaque (non-numeric) PR IDs MUST match readback's opaque PR ID strictly!
       const readOpaqueId = readNumRes.opaquePrId ?? readNumRes.opaqueProviderId;
       if (!readOpaqueId || readOpaqueId !== parsed.pr_id) {
@@ -4218,12 +4247,15 @@ export class ActionExecutor {
     }
 
     // R4-08: Prefer a verified browser URL from readback; otherwise preserve an already-verified
-    // browser URL from creation/input ONLY when its repository matches `expectedRepo` — NEVER retain
-    // a mismatched URL and NEVER overwrite a verified browser URL with a REST API URL!
+    // browser URL from creation/input ONLY when its repository matches `expectedRepo` AND readback
+    // confirmed its PR number — NEVER retain an unbound URL and NEVER overwrite a verified browser
+    // URL with a REST API URL!
     const parsedUrlMatchesExpected = Boolean(
       parsedUrlDetails &&
         parsedUrlDetails.repo_slug === wantSlug &&
-        (!wantHost || parsedUrlDetails.repo_host === wantHost),
+        (!wantHost || parsedUrlDetails.repo_host === wantHost) &&
+        (readNumRes.number === parsedUrlDetails.pr_id ||
+          readUrlDetails?.pr_id === parsedUrlDetails.pr_id),
     );
     const parsedUrlIsApi = parsed.pr_url_is_api ?? parsedUrlDetails?.is_api_url;
     const readUrlIsApi = readUrlDetails?.is_api_url;
