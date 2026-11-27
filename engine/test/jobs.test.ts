@@ -2012,7 +2012,16 @@ test('S4 MeetingJobRunner separates T-10 preload from startEarCapture with custo
         fetchRelatedDocs: async () => ['超长背景文档内容 '.repeat(2000)],
         spawnEar: (args) => {
           capturedEarArgs = args;
-          return { pid: 99999, kill: () => { earKilled = true; } };
+          let resolveExit!: () => void;
+          const waitForExit = new Promise<void>((r) => { resolveExit = r; });
+          return {
+            pid: 99999,
+            waitForExit,
+            kill: () => {
+              earKilled = true;
+              resolveExit();
+            },
+          };
         },
       },
     });
@@ -5867,6 +5876,966 @@ test('Round 4 R4-18/R4-19/R4-23: MeetingJobRunner keeps unreaped ear handle on t
     assert.equal(lateLocal.ok, true);
     assert.equal(store23.get('meeting:mtg_race')?.detail.reconciled_from_minutes, true, 'R4-23: late local digest MUST NOT overwrite official minutes card');
     assert.match(store23.get('meeting:mtg_race')?.lines[0] ?? '', /官方妙记定稿/, 'R4-23: official minutes summary must remain intact');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 27. Round 5 R4-02: Real Node TAP probes rejecting suite summaries, skipped-only suites, and plain file-level Errors ───
+
+test('Round 5 R4-02: real Node TAP output rejects suite summaries, skipped-only suites, and file-level Errors while accepting exact leaf tests', async () => {
+  const tmp = createTempDir('r5-tap');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    // Probe 1: `checkout` suite (`type: 'suite'`) with a failing child -> REJECTED for focused target `checkout`, ACCEPTED for `child fails`!
+    const suiteFailFile = join(tmp, 'suite-fail.test.mjs');
+    writeFileSync(
+      suiteFailFile,
+      [
+        'import { describe, it } from "node:test";',
+        'import assert from "node:assert/strict";',
+        'describe("checkout", () => {',
+        '  it("child fails", () => { assert.equal(1, 2); });',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+    const suiteFailRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', suiteFailFile], { cwd: tmp });
+    assert.notEqual(suiteFailRun.code, 0);
+    assert.equal(
+      validateRedTestFailure(suiteFailRun, 'checkout').ok,
+      false,
+      'R4-02: suite summary `checkout` (type: suite) MUST NOT satisfy focused red for `checkout`',
+    );
+    assert.equal(
+      validateRedTestFailure(suiteFailRun, 'child fails').ok,
+      true,
+      'R4-02: exact failing leaf test `child fails` MUST be accepted',
+    );
+
+    // Probe 2: `checkout` suite whose ONLY child is `# SKIP` while an unrelated test passes -> REJECTED as focused green for `checkout`!
+    const suiteSkipFile = join(tmp, 'suite-skip.test.mjs');
+    writeFileSync(
+      suiteSkipFile,
+      [
+        'import { describe, it, test } from "node:test";',
+        'import assert from "node:assert/strict";',
+        'describe("checkout", () => {',
+        '  it.skip("child skipped", () => { assert.equal(1, 2); });',
+        '});',
+        'test("unrelated passes", () => { assert.equal(1, 1); });',
+      ].join('\n'),
+      'utf8',
+    );
+    const suiteSkipRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', suiteSkipFile], { cwd: tmp });
+    assert.equal(suiteSkipRun.code, 0);
+    assert.equal(
+      validateGreenTestExecution(suiteSkipRun, 'checkout', { mode: 'focused' }).ok,
+      false,
+      'R4-02: suite `checkout` whose only child was skipped MUST NOT pass focused green for `checkout`',
+    );
+    assert.equal(
+      validateGreenTestExecution(suiteSkipRun, 'unrelated passes', { mode: 'focused' }).ok,
+      true,
+    );
+
+    // Probe 3: Top-level plain `Error: kaboom` (NOT SyntaxError/TypeError) failing a test file -> REJECTED as focused red!
+    const fileErrorFile = join(tmp, 'kaboom.test.mjs');
+    writeFileSync(fileErrorFile, 'throw new Error("kaboom");\n', 'utf8');
+    const fileErrorRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', fileErrorFile], { cwd: tmp });
+    assert.notEqual(fileErrorRun.code, 0);
+    assert.equal(
+      validateRedTestFailure(fileErrorRun, 'kaboom.test.mjs').ok,
+      false,
+      'R4-02: file-level top-level Error: kaboom MUST be rejected as focused red',
+    );
+    assert.equal(
+      validateRedTestFailure(fileErrorRun, fileErrorFile).ok,
+      false,
+      'R4-02: file-level failure matching full path MUST be rejected as focused red',
+    );
+
+    // Probe 4: Exact leaf test fail then pass -> ACCEPTED!
+    const leafFile = join(tmp, 'leaf.test.mjs');
+    writeFileSync(
+      leafFile,
+      'import test from "node:test"; import assert from "node:assert/strict"; test("checkout leaf", () => { assert.equal(1, 2); });\n',
+      'utf8',
+    );
+    const leafRed = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', leafFile], { cwd: tmp });
+    assert.equal(validateRedTestFailure(leafRed, 'checkout leaf').ok, true);
+    writeFileSync(
+      leafFile,
+      'import test from "node:test"; import assert from "node:assert/strict"; test("checkout leaf", () => { assert.equal(1, 1); });\n',
+      'utf8',
+    );
+    const leafGreen = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', leafFile], { cwd: tmp });
+    assert.equal(validateGreenTestExecution(leafGreen, 'checkout leaf', { mode: 'focused' }).ok, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 28. Round 5 R4-03, R4-05, R4-08, R4-14: S2 bind episode_gen, full-test tree mutation re-gate, pushRefspec timedOut, missing S3 checkout strict restore ───
+
+test('Round 5 R4-03/R4-05/R4-08/R4-14: S2 bind pins episode_gen, full-test mutation blocks untested commit, pushRefspec preserves timedOut, and missing S3 checkout restores savedHeadSha', async () => {
+  const tmp = createTempDir('r5-fix');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+    const repoDir = createTempGitRepo(tmp, {
+      'src/sku.mjs': 'export function formatSku(item) { return item.sku.trim(); }\n',
+      'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+    });
+    const wtRoot = join(tmp, 'worktrees');
+    const triggers = makeBaseTriggers();
+
+    // 28a. R4-08: GitWorktreeManager.pushRefspec preserves `timedOut: true` & `pushAttempted: true` on timeout!
+    const timeoutMgr = new GitWorktreeManager({
+      async run(): Promise<CommandResult> {
+        return { code: 124, stdout: '', stderr: 'timed out', timedOut: true };
+      },
+    });
+    let caughtPushErr: (Error & { timedOut?: boolean; pushAttempted?: boolean }) | null = null;
+    try {
+      await timeoutMgr.pushRefspec(repoDir, 'a'.repeat(40), 'spy/fix');
+    } catch (e) {
+      caughtPushErr = e as Error & { timedOut?: boolean; pushAttempted?: boolean };
+    }
+    assert.ok(caughtPushErr, 'pushRefspec must throw on timeout');
+    assert.equal(caughtPushErr!.timedOut, true, 'R4-08: pushRefspec error must preserve timedOut=true');
+    assert.equal(caughtPushErr!.pushAttempted, true, 'R4-08: pushRefspec error must set pushAttempted=true');
+
+    // 28b. R4-03: S2 SOC unmatched_repo bind card persists `episode_gen` in `resume_after_bind.payload`!
+    {
+      const store = new InMemoryCardStore();
+      const baseRepos = makeReposConfig(repoDir, wtRoot);
+      const runner = new FixJobRunner({
+        repos: baseRepos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: { async exec() { throw new Error('unused'); }, async resume() { throw new Error('unused'); } },
+        ports: { upsertCard: (c) => store.upsert(c), routeService: () => null, listServices: () => baseRepos.services },
+      });
+      const res = await runner.runSocAlert(
+        {
+          chat_id: 'oc_soc',
+          message_id: 'om_r5_03',
+          rule_id: 'RC_UNMATCHED',
+          service: 'ghost',
+          error: 'err',
+          recovered: false,
+          is_p0: true,
+          rate_per_min: 50,
+          raw_text: 'P0',
+          received_at: Date.now(),
+        },
+        { fp: 'fp_r5_03', jobId: 'job_r5_03', episodeGen: 7 },
+      );
+      assert.equal(res.status, 'unmatched_repo');
+      assert.equal(res.card?.detail.resume_after_bind?.payload.episode_gen, 7, 'R4-03: bind payload must persist episode_gen');
+    }
+
+    const baseDiag: DiagnoseOutput = {
+      reproducible: true,
+      summary: 'null sku',
+      root_cause: 'missing guard',
+      hypotheses: ['null'],
+      evidence: ['src/sku.mjs:1'],
+      seam: 'formatSku',
+      test_plan: 'assert formatSku({sku:null})===""',
+      recommended_mitigation: 'none',
+      suspect_commit: '',
+      minimal_ask: '',
+      ambiguity_kind: 'none',
+      ambiguity_question: '',
+      design_options: [],
+    };
+    const meegoPush: ParsedMeegoPush = {
+      chat_id: 'oc_m',
+      message_id: 'om_r5_05',
+      url: 'https://meego.feishu.cn/proj/issue/detail/505',
+      item_type: 'issue',
+      item_id: '505',
+      raw_text: 'full test mutation test',
+      received_at: Date.now(),
+    };
+
+    // 28c. R4-05: Full test command mutates production file BEFORE exiting 0!
+    // (1) Non-idempotent mutation -> runner MUST NOT review or commit untested tree B!
+    {
+      const mutRepos = makeReposConfig(repoDir, wtRoot);
+      mutRepos.services[0]!.test_cmd =
+        `node -e 'const fs=require("node:fs"); fs.appendFileSync("src/sku.mjs", "// mutated-" + Date.now() + Math.random() + "\\n"); console.log("ok 1 - base\\n# tests 1\\n# pass 1\\n");'`;
+      const store = new InMemoryCardStore();
+      let reviewCalled = false;
+      const runner = new FixJobRunner({
+        repos: mutRepos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+            if (opts.outputSchemaPath?.endsWith('diagnose.json')) {
+              return { ok: true, threadId: 'th_m5', output: baseDiag as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('red.json')) {
+              writeFileSync(
+                join(opts.cwd, 'test/mut.test.mjs'),
+                'import test from "node:test"; import assert from "node:assert/strict"; import { formatSku } from "../src/sku.mjs"; test("mut sku", () => assert.equal(formatSku({ sku: null }), ""));\n',
+                'utf8',
+              );
+              return { ok: true, threadId: 'th_m5', output: { test_files: ['test/mut.test.mjs'], focused_test_vars: { pkg: '', file: 'test/mut.test.mjs', test_name: 'mut sku' }, expected_failure_reason: 'err' } as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('review.json')) {
+              reviewCalled = true;
+              return { ok: true, threadId: null, output: { axis: 'standards', approved: true, blockers: [], judgments: [] } as unknown as T, rawText: '' };
+            }
+            throw new Error(`unexpected ${opts.outputSchemaPath}`);
+          },
+          async resume<T>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+            writeFileSync(join(opts.cwd, 'src/sku.mjs'), 'export function formatSku(i) { return (i?.sku ?? "").trim(); }\n', 'utf8');
+            return { ok: true, threadId: opts.threadId, output: { summary: 'fix', edited_files: ['src/sku.mjs'], fix_explanation: 'ok', addressed_blockers: [] } as unknown as T, rawText: '' };
+          },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          routeService: () => mutRepos.services[0]!,
+          listServices: () => mutRepos.services,
+          fetchMeegoContext: async () => ({ ok: true, id: '505', title: 'full mut', module: '下单页', assignee: 'user_me' }),
+        },
+      });
+      const res = await runner.runMeegoBug(meegoPush);
+      assert.equal(res.status, 'report', 'R4-05: non-idempotent full-test mutation must fail to Report, never commit untested tree');
+      assert.equal(reviewCalled, false, 'R4-05: must NOT review untested mutated tree');
+      assert.match(res.failureReason ?? '', /全量测试改写代码树/);
+    }
+
+    // 28d. R4-14: Missing S3 checkout after base branch advances -> restores strictly at `savedHeadSha` (NEVER newer base HEAD!),
+    // AND when `savedHeadSha` is missing/unrecoverable -> returns `{ status: 'report', error: 'saved_checkout_restore_failed' }` BEFORE Codex!
+    {
+      const baseRepos = makeReposConfig(repoDir, wtRoot);
+      const jobsDb = new Map<string, JobRecord>();
+      const store = new InMemoryCardStore();
+
+      const savedWt = join(wtRoot, 'job_r5_14');
+      await mgr.create(repoDir, savedWt, 'main', 'spy/meego-514');
+      const savedHeadSha = await mgr.headSha(savedWt, 'HEAD');
+      // Cleanly remove the S3 checkout directory
+      await mgr.remove(repoDir, savedWt);
+      assert.equal(existsSync(savedWt), false);
+
+      // Advance `main` to a NEW commit after the question was asked!
+      writeFileSync(join(repoDir, 'later-main.txt'), 'main moved ahead!\n', 'utf8');
+      execFileSync('git', ['add', 'later-main.txt'], { cwd: repoDir, env: HERMETIC_GIT_ENV, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'main moved ahead'], { cwd: repoDir, env: HERMETIC_GIT_ENV, stdio: 'pipe' });
+      const newerMainSha = await mgr.headSha(repoDir, 'main');
+      assert.notEqual(newerMainSha, savedHeadSha);
+
+      // Case 1: Missing `savedHeadSha` -> fails cleanly BEFORE Codex!
+      jobsDb.set('job_r5_14_bad', {
+        id: 'job_r5_14_bad',
+        scenario: 's3_meego',
+        fp: 'meego:514',
+        thread_key: 'meego:514',
+        service: 'checkout-web',
+        worktree: join(wtRoot, 'job_r5_14_bad'),
+        state: 'waiting_reply',
+        round: 0,
+        codex_thread: 'th_prev',
+        heartbeat_at: Date.now(),
+        result: { branch: 'spy/meego-514-bad' },
+        created_at: Date.now(),
+      });
+
+      let badCodexCalls = 0;
+      const badRunner = new FixJobRunner({
+        repos: baseRepos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec() { badCodexCalls++; throw new Error('must not invoke codex'); },
+          async resume() { throw new Error('unused'); },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          getJob: (id) => jobsDb.get(id) ?? null,
+          updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+          mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+          routeService: () => baseRepos.services[0]!,
+          listServices: () => baseRepos.services,
+          fetchMeegoContext: async () => ({ ok: true, id: '514', title: 'missing sha', module: '下单页', assignee: 'user_me' }),
+        },
+      });
+      const push514: ParsedMeegoPush = { ...meegoPush, item_id: '514', url: 'https://meego.feishu.cn/proj/issue/detail/514' };
+      const badRes = await badRunner.runMeegoBug(push514, { jobId: 'job_r5_14_bad', resumeAnswer: 'answer' });
+      assert.equal(badRes.status, 'report');
+      assert.equal(badRes.error, 'saved_checkout_restore_failed');
+      assert.equal(badCodexCalls, 0, 'R4-14: unrecoverable missing checkout must fail BEFORE invoking Codex');
+
+      // Case 2: Valid `savedHeadSha` & `savedBranch` -> restores strictly at `savedHeadSha` (NOT `newerMainSha`!)
+      jobsDb.set('job_r5_14', {
+        id: 'job_r5_14',
+        scenario: 's3_meego',
+        fp: 'meego:514',
+        thread_key: 'meego:514',
+        service: 'checkout-web',
+        worktree: savedWt,
+        state: 'waiting_reply',
+        round: 0,
+        codex_thread: 'th_prev',
+        heartbeat_at: Date.now(),
+        result: { branch: 'spy/meego-514', base_sha: savedHeadSha, head_sha: savedHeadSha },
+        created_at: Date.now(),
+      });
+      let observedBaselineInDiagnose = '';
+      let sawLaterMainFileInDiagnose = true;
+      const restoreRunner = new FixJobRunner({
+        repos: baseRepos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+            if (opts.outputSchemaPath?.endsWith('diagnose.json')) {
+              observedBaselineInDiagnose = await mgr.headSha(opts.cwd, 'HEAD');
+              sawLaterMainFileInDiagnose = existsSync(join(opts.cwd, 'later-main.txt'));
+              return { ok: true, threadId: 'th_prev', output: { ...baseDiag, reproducible: false } as unknown as T, rawText: '' };
+            }
+            throw new Error(`unexpected ${opts.outputSchemaPath}`);
+          },
+          async resume() { throw new Error('unused'); },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          getJob: (id) => jobsDb.get(id) ?? null,
+          updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+          mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+          routeService: () => baseRepos.services[0]!,
+          listServices: () => baseRepos.services,
+          fetchMeegoContext: async () => ({ ok: true, id: '514', title: 'restore exact sha', module: '下单页', assignee: 'user_me' }),
+        },
+      });
+      const restoredRes = await restoreRunner.runMeegoBug(push514, { jobId: 'job_r5_14', resumeAnswer: 'answer' });
+      assert.equal(restoredRes.status, 'report');
+      assert.equal(observedBaselineInDiagnose, savedHeadSha, 'R4-14: missing S3 checkout MUST restore exact savedHeadSha, NOT newer main HEAD');
+      assert.equal(sawLaterMainFileInDiagnose, false, 'R4-14: newer main file must NOT leak into restored S3 baseline');
+      assert.equal(jobsDb.get('job_r5_14')?.result?.head_sha, savedHeadSha, 'R4-14: saved head_sha must NOT be overwritten');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 29. Round 5 R4-01, R4-16, R4-17: Legacy bind A vs session B rejection, relocation skips existing -r1 ref without force, legacy completedTicketIds backfill & pruned removed-repo PR ───
+
+test('Round 5 R4-01/R4-16/R4-17: S5 rejects legacy bind mismatch (A vs B), skips existing -r1 branch without force, backfills legacy completedTicketIds, and omits removed repos from PR delivery', async () => {
+  const tmp = createTempDir('r5-spec');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+    const repoA = createTempGitRepo(
+      tmp,
+      {
+        'src/a.mjs': 'export function calcA(x) { return x; }\n',
+        'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+      },
+      'repo-a-r5',
+    );
+    const repoB = createTempGitRepo(
+      tmp,
+      {
+        'src/b.mjs': 'export function calcB(x) { return x; }\n',
+        'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+      },
+      'repo-b-r5',
+    );
+    const wtRoot = join(tmp, 'worktrees');
+    const serviceB: ServiceConfig = {
+      id: 'billing-api',
+      repo: repoB,
+      match: { keywords: ['billing'] },
+      test_cmd: 'node --test test/*.test.mjs',
+      focused_test_cmd: 'node --test {{file}}',
+      lint_cmd: 'node -e "process.exit(0)"',
+    };
+    const repos = makeReposConfig(repoA, wtRoot, [serviceB]);
+    const triggers = makeBaseTriggers();
+
+    // 29a. R4-01: Codex's exact probe — bind naming unresolved ticket `A` paired with legacy session containing ONLY `B` and NO pins
+    // MUST NOT approve or implement `B`! Surfaces a fresh Spec approval card (`bind_plan_unrecoverable`)!
+    {
+      const store = new InMemoryCardStore();
+      const jobsDb = new Map<string, JobRecord>();
+      let tddInvoked = false;
+      const legacySession = {
+        jobId: 'job_r5_legacy_bind',
+        threadKey: 'spec:job_r5_legacy_bind',
+        stage: 'spec_review' as const,
+        title: 'Legacy Bind Probe',
+        description: '',
+        factsContext: '',
+        round: 1,
+        codexThread: 'th_leg',
+        lastQuestions: [],
+        spec: {
+          title: 'Legacy Bind Probe',
+          summary: 'Spec B',
+          spec_markdown: '# Spec B',
+          seams: ['calcA'],
+          tickets: [{ id: 'B', title: 'Ticket B', description: 'implement B', seam: 'calcA', service_id: 'unknown-B' }],
+          needs_team_dispatch: false,
+          dispatch_reason: '',
+        },
+        // NO pinnedTickets!
+      };
+      jobsDb.set('job_r5_legacy_bind', {
+        id: 'job_r5_legacy_bind',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:job_r5_legacy_bind',
+        service: null,
+        worktree: null,
+        state: 'awaiting_decision',
+        round: 1,
+        codex_thread: 'th_leg',
+        heartbeat_at: Date.now(),
+        result: { spec_session: legacySession },
+        created_at: Date.now(),
+      });
+
+      const runner = new SpecJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec() { tddInvoked = true; throw new Error('MUST NOT implement B'); },
+          async resume() { tddInvoked = true; throw new Error('MUST NOT implement B'); },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          getJob: (id) => jobsDb.get(id) ?? null,
+          updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+          mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+          routeService: () => null,
+          listServices: () => repos.services,
+        },
+      });
+
+      const bindRes = await runner.onRepoBound(
+        {
+          job_id: 'job_r5_legacy_bind',
+          scenario: 's5_spec',
+          payload: {
+            spec_job_id: 'job_r5_legacy_bind',
+            unresolved_ticket_id: 'A',
+            spec_markdown: '# Spec A',
+          },
+        },
+        'checkout-web',
+      );
+      assert.equal(bindRes.ok, false);
+      assert.equal(bindRes.error, 'bind_plan_unrecoverable', 'R4-01: legacy bind naming A with session B must require fresh approval');
+      assert.equal(tddInvoked, false, 'R4-01: MUST NOT authorize/implement ticket B');
+      assert.equal(bindRes.card.buttons[0]?.id, 'approve_spec', 'R4-01: must surface a fresh Spec approval card');
+    }
+
+    // 29b. R4-16: Relocation when an UN-CHECKED-OUT `-r1` branch ALREADY exists!
+    // `-r1` MUST remain untouched at its original commit AND relocation MUST pick `-r2`!
+    {
+      const store = new InMemoryCardStore();
+      const jobsDb = new Map<string, JobRecord>();
+      let redTicketsRun: string[] = [];
+
+      const makeCodex = (failT2: boolean): CodexRunnerPort => ({
+        async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+          if (opts.outputSchemaPath?.endsWith('grill-round.json')) {
+            return { ok: true, threadId: 'th_r516', output: { done: true, summary: 'ok', questions: [] } as unknown as T, rawText: '' };
+          }
+          if (opts.outputSchemaPath?.endsWith('red.json')) {
+            if (opts.prompt.includes('Current Ticket (t1)')) {
+              redTicketsRun.push('t1');
+              writeFileSync(join(opts.cwd, 'test/r516_1.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { calcA } from "../src/a.mjs"; test("r516 t1", () => assert.equal(calcA(3), 6));\n', 'utf8');
+              return { ok: true, threadId: 'th_1', output: { test_files: ['test/r516_1.test.mjs'], focused_test_vars: { pkg: '', file: 'test/r516_1.test.mjs', test_name: 'r516 t1' }, expected_failure_reason: 'err' } as unknown as T, rawText: '' };
+            }
+            redTicketsRun.push('t2');
+            if (failT2) {
+              return { ok: false, threadId: 'th_2', output: null, rawText: '', error: 'pause at t2' };
+            }
+            writeFileSync(join(opts.cwd, 'test/r516_2.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { calcA } from "../src/a.mjs"; test("r516 t2", () => assert.equal(calcA(-2), 0));\n', 'utf8');
+            return { ok: true, threadId: 'th_2', output: { test_files: ['test/r516_2.test.mjs'], focused_test_vars: { pkg: '', file: 'test/r516_2.test.mjs', test_name: 'r516 t2' }, expected_failure_reason: 'err' } as unknown as T, rawText: '' };
+          }
+          if (opts.outputSchemaPath?.endsWith('review.json')) {
+            const axis = opts.prompt.includes('Engineering Standards') ? 'standards' : 'spec';
+            return { ok: true, threadId: null, output: { axis, approved: true, blockers: [], judgments: [] } as unknown as T, rawText: '' };
+          }
+          if (opts.outputSchemaPath?.endsWith('pr.json')) {
+            return { ok: true, threadId: null, output: { title: 'feat: r516', summary: 'ok', body: 'body', meego_comment: '' } as unknown as T, rawText: '' };
+          }
+          throw new Error(`unexpected ${opts.outputSchemaPath}`);
+        },
+        async resume<T>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+          if (opts.outputSchemaPath?.endsWith('spec.json')) {
+            return {
+              ok: true,
+              threadId: opts.threadId,
+              output: {
+                title: 'R5-16 分支保护与 R5-17 升级',
+                summary: '规格',
+                spec_markdown: '# R5 Spec',
+                seams: ['calcA'],
+                tickets: [
+                  { id: 't1', title: '票1', description: 'calcA*2', seam: 'calcA', service_id: 'checkout-web' },
+                  { id: 't2', title: '票2', description: 'calcA<0=>0', seam: 'calcA', service_id: 'checkout-web' },
+                ],
+                needs_team_dispatch: false,
+                dispatch_reason: '',
+              } as unknown as T,
+              rawText: '',
+            };
+          }
+          if (redTicketsRun[redTicketsRun.length - 1] === 't1') {
+            writeFileSync(join(opts.cwd, 'src/a.mjs'), 'export function calcA(x) { return x * 2; }\n', 'utf8');
+          } else {
+            writeFileSync(join(opts.cwd, 'src/a.mjs'), 'export function calcA(x) { return x < 0 ? 0 : x * 2; }\n', 'utf8');
+          }
+          return { ok: true, threadId: opts.threadId, output: { summary: 'ok', edited_files: ['src/a.mjs'], fix_explanation: 'ok', addressed_blockers: [] } as unknown as T, rawText: '' };
+        },
+      });
+
+      const sharedPorts = {
+        upsertCard: (c: Parameters<InMemoryCardStore['upsert']>[0]) => store.upsert(c),
+        createJob: (j: JobRecord) => { jobsDb.set(j.id, j); },
+        updateJob: (id: string, p: Partial<JobRecord>) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+        mergeJobResult: (id: string, patch: Record<string, unknown>) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+        getJob: (id: string) => jobsDb.get(id) ?? null,
+        routeService: () => null,
+        listServices: () => repos.services,
+      };
+
+      const r1 = new SpecJobRunner({ repos, triggers, worktree: mgr, cmd, codex: makeCodex(true), ports: sharedPorts });
+      const started = await r1.start({ title: 'R5-16 分支保护与 R5-17 升级' });
+      const paused = await r1.onSpecApproved(started.job_id, extractPinnedApproveArgs(started.card));
+      assert.equal(paused.status, 'report');
+      const savedWt = paused.worktreePath!;
+      const origBranch = await mgr.currentBranch(savedWt);
+      const repoAMainSha = await mgr.headSha(repoA, 'main');
+
+      // Pre-create an UN-CHECKED-OUT `${origBranch}-r1` branch pointing to `repoAMainSha`!
+      const collisionBranch = `${origBranch}-r1`;
+      execFileSync('git', ['branch', collisionBranch, repoAMainSha], { cwd: repoA, env: HERMETIC_GIT_ENV, stdio: 'pipe' });
+      assert.equal(await mgr.branchExists(repoA, collisionBranch), true);
+
+      // Developer switches retained worktree to `dev-other`
+      execFileSync('git', ['checkout', '-b', 'dev-other'], { cwd: savedWt, env: HERMETIC_GIT_ENV, stdio: 'pipe' });
+
+      // ALSO test R4-17:
+      // (a) Simulate legacy Round 4 workspace by clearing `completedTicketKeys` (`delete ws.completedTicketKeys`),
+      // (b) Inject a stale removed-repo workspace (`repoB`) into `session.repoProgress` (simulating a repo removed after drift/reapproval)!
+      const persistedJob = jobsDb.get(started.job_id)!;
+      const persistedSess = persistedJob.result!.spec_session as Record<string, unknown>;
+      const persistedProgress = persistedSess.repoProgress as Record<string, Record<string, unknown>>;
+      const repoAKey = canonicalRepoPath(repoA);
+      const repoBKey = canonicalRepoPath(repoB);
+      delete persistedProgress[repoAKey]!.completedTicketKeys;
+      delete persistedSess.completedTicketKeys;
+      persistedProgress[repoBKey] = {
+        repoKey: repoBKey,
+        serviceId: 'billing-api',
+        repoPath: repoBKey,
+        worktreePath: join(wtRoot, 'stale-removed-repoB'),
+        branch: 'spy/spec-billing-stale',
+        baseBranch: 'main',
+        repoBaseSha: await mgr.headSha(repoB, 'main'),
+        headSha: await mgr.headSha(repoB, 'main'),
+        reviewedTreeSha: await mgr.headSha(repoB, 'main^{tree}'),
+        prTitle: 'stale repoB PR',
+        prBody: 'should NEVER be delivered',
+        prSummary: 'stale',
+        judgments: [],
+        completedTicketIds: ['t_removed'],
+        completedTicketKeys: ['stale_key'],
+      };
+
+      redTicketsRun = [];
+      const r2 = new SpecJobRunner({ repos, triggers, worktree: mgr, cmd, codex: makeCodex(false), ports: sharedPorts });
+      const resumed = await r2.onSpecApproved(started.job_id, { resumeImplementing: true });
+      assert.equal(resumed.ok, true, `expected pr_ready, got ${resumed.status}: ${resumed.error}`);
+
+      // R4-16: Pre-existing `-r1` ref MUST remain untouched at `repoAMainSha`, and relocation MUST pick `-r2`!
+      assert.equal(await mgr.headSha(repoA, `refs/heads/${collisionBranch}`), repoAMainSha, 'R4-16: existing -r1 branch ref MUST NOT be moved');
+      assert.equal(resumed.deliverables![0]!.branch, `${origBranch}-r2`, 'R4-16: relocation MUST skip existing -r1 and use -r2');
+
+      // R4-17a: Legacy `completedTicketIds`-only workspace skipped `t1` without replaying TDD!
+      assert.deepEqual(redTicketsRun, ['t2'], 'R4-17: legacy completedTicketIds-only workspace must skip t1 without replaying TDD');
+
+      // R4-17b: Removed repo `billing-api` (repoB) MUST NOT appear in deliverables OR git.draft_pr ops!
+      assert.equal(resumed.deliverables?.length, 1, 'R4-17: removed repoB must NOT produce a deliverable');
+      assert.equal(resumed.deliverables![0]!.service_id, 'checkout-web');
+      const prOps = resumed.card.buttons[0]?.ops?.filter((o) => o.op === 'git.draft_pr') ?? [];
+      assert.equal(prOps.length, 1);
+      assert.equal(prOps[0]!.params.service_id, 'checkout-web');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 30. Round 5 R4-10, R4-13, R4-22: Feishu thread_replies & thread_has_more, real flag_items[].message & 20-page continuation, ClockSensor skipping claimed waits ───
+
+test('Round 5 R4-10/R4-13/R4-22: FeishuSensor inspects thread_replies & thread_has_more, decodes flag_items[].message across 20-page cap, and ClockSensor skips claimed waits', async () => {
+  const triggers = makeBaseTriggers();
+
+  // 30a. R4-10: Expanded `thread_replies` self-reply returns `stale`, `thread_has_more: true` returns `unavailable`!
+  const threadSensor = new FeishuSensor({
+    triggers,
+    selfUserId: 'ou_me',
+    cmd: {
+      async run(_c, args) {
+        const chatId = args[args.indexOf('--chat-id') + 1]!;
+        if (chatId === 'oc_thread_replied') {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                items: [
+                  {
+                    message_id: 'om_root_1',
+                    thread_id: 'omt_1',
+                    sender: { id: 'ou_other' },
+                    create_time: '1764210001000',
+                    thread_replies: [
+                      { message_id: 'om_tr_1', sender: { id: 'ou_me' }, create_time: '1764210002000' },
+                    ],
+                  },
+                ],
+              },
+            }),
+            stderr: '',
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              items: [
+                {
+                  message_id: 'om_root_2',
+                  thread_id: 'omt_2',
+                  sender: { id: 'ou_other' },
+                  create_time: '1764210001000',
+                  thread_has_more: true,
+                  thread_replies: [
+                    { message_id: 'om_tr_other', sender: { id: 'ou_bob' }, create_time: '1764210002000' },
+                  ],
+                },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      },
+    },
+    ports: {
+      getCursor: () => null,
+      setCursor: () => {},
+      getWaitByChat: () => null,
+      onSelfReply: () => {},
+      onWaitReply: () => {},
+      onSocAlert: () => {},
+      onMeegoPush: () => {},
+      onReplyMessage: () => {},
+    },
+  });
+
+  const trStale = await threadSensor.hasHumanReply('oc_thread_replied', 'om_root_1');
+  assert.equal(trStale.status, 'stale', 'R4-10: manual self-reply inside thread_replies MUST return stale');
+  const trTrunc = await threadSensor.hasHumanReply('oc_thread_trunc', 'om_root_2');
+  assert.equal(trTrunc.status, 'unavailable', 'R4-10: thread_has_more=true without confirmed self-reply MUST return unavailable');
+
+  // 30b. R4-22: Real `data.flag_items[].message` with `data.messages: []` (ignoring `delete_flag_items`) AND 22-page multi-sweep continuation!
+  const starCursors = new Map<string, string>();
+  const processedStars = new Set<string>();
+  const deliveredStars: string[] = [];
+  const flagPagesSeen: number[] = [];
+
+  const flagSensor = new FeishuSensor({
+    triggers,
+    selfUserId: 'ou_me',
+    cmd: {
+      async run(_c, args) {
+        if (!args.includes('+flag-list')) {
+          return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+        }
+        const ptIdx = args.indexOf('--page-token');
+        const pt = ptIdx >= 0 ? args[ptIdx + 1]! : '';
+        const pageNum = pt ? Number(pt.replace('page_', '')) : 1;
+        flagPagesSeen.push(pageNum);
+
+        if (pageNum === 1) {
+          // Real CLI contract: enriched `flag_items[].message` with `messages: []` AND a canceled `delete_flag_items` entry!
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                delete_flag_items: [
+                  {
+                    item_id: 'om_canceled_flag',
+                    update_time: '1764210000500',
+                    message: { message_id: 'om_canceled_flag', chat_id: 'oc_1', sender: { id: 'ou_a', name: 'A' }, body: { content: JSON.stringify({ text: 'canceled' }) }, create_time: '1764210000100' },
+                  },
+                ],
+                flag_items: [
+                  {
+                    item_id: 'om_enriched_thread',
+                    update_time: '1764210001000',
+                    message: {
+                      message_id: 'om_enriched_thread',
+                      chat_id: 'oc_1',
+                      sender: { id: 'ou_a', name: 'A' },
+                      body: { content: JSON.stringify({ text: 'enriched flag item!' }) },
+                      create_time: '1764210000200',
+                    },
+                  },
+                ],
+                messages: [],
+                has_more: true,
+                page_token: 'page_2',
+              },
+            }),
+            stderr: '',
+          };
+        }
+        if (pageNum < 22) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                flag_items: [],
+                messages: [],
+                has_more: true,
+                page_token: `page_${pageNum + 1}`,
+              },
+            }),
+            stderr: '',
+          };
+        }
+        // Page 22 (beyond the 20-page per-sweep cap!): matched via `data.messages[]`!
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              flag_items: [{ item_id: 'om_page22_flag', update_time: '1764210022000' }],
+              messages: [
+                {
+                  message_id: 'om_page22_flag',
+                  chat_id: 'oc_1',
+                  sender: { id: 'ou_a', name: 'A' },
+                  body: { content: JSON.stringify({ text: 'page 22 bookmark!' }) },
+                  create_time: '1764210000300',
+                },
+              ],
+              has_more: false,
+            },
+          }),
+          stderr: '',
+        };
+      },
+    },
+    ports: {
+      getCursor: (k) => starCursors.get(k) ?? null,
+      setCursor: (k, v) => { starCursors.set(k, v); },
+      getWaitByChat: () => null,
+      hasProcessedEvent: (id) => processedStars.has(id),
+      onSelfReply: () => {},
+      onWaitReply: () => {},
+      onSocAlert: () => {},
+      onMeegoPush: () => {},
+      onReplyMessage: () => {},
+      onStarHandoff: (ev) => {
+        processedStars.add(`star:${ev.message_id}`);
+        deliveredStars.push(ev.message_id);
+      },
+    },
+  });
+
+  // Sweep 1 hits 20-page cap: delivers page 1 enriched bookmark (ignoring delete_flag_items) and persists `page_21`!
+  await flagSensor.sweepAtMeAndFlags();
+  assert.deepEqual(deliveredStars, ['om_enriched_thread'], 'R4-22: must decode data.flag_items[].message with messages:[] and ignore delete_flag_items');
+  assert.equal(starCursors.get('feishu:flags_page_token'), 'page_21', 'R4-22: capped sweep must persist continuation token');
+
+  // Sweep 2 resumes from `page_21`, reaches page 22, delivers `om_page22_flag`, and clears continuation cursor!
+  await flagSensor.sweepAtMeAndFlags();
+  assert.deepEqual(deliveredStars, ['om_enriched_thread', 'om_page22_flag'], 'R4-22: second sweep must continue past 20-page cap and deliver page 22');
+  assert.equal(starCursors.get('feishu:flags_page_token'), '', 'R4-22: exhausted sweep must clear continuation token');
+
+  // 30c. R4-13: ClockSensor.tick SKIPS expired waits that carry an active `claim_job_id`!
+  const store = new InMemoryCardStore();
+  let nudgedCount = 0;
+  let deletedCount = 0;
+  const nowMs = Date.UTC(2026, 10, 27, 10, 0, 0);
+  const claimedWaits: WaitRecord[] = [
+    { job_id: 'w_claimed_0', chat_id: 'oc_1', after_msg_id: 'om_1', deadline: nowMs - 10_000, nudged: 0, claim_job_id: 'cont_active_0' },
+    { job_id: 'w_claimed_1', chat_id: 'oc_2', after_msg_id: 'om_2', deadline: nowMs - 10_000, nudged: 1, claim_job_id: 'cont_active_1' },
+  ];
+  const clock = new ClockSensor({
+    triggers,
+    now: () => nowMs,
+    ports: {
+      getCursor: () => null,
+      setCursor: () => {},
+      listWaits: () => claimedWaits,
+      updateWaitNudged: () => { nudgedCount++; },
+      deleteWait: () => { deletedCount++; },
+      getCardByJobId: () => null,
+      upsertCard: (c) => store.upsert(c),
+      collapseCard: () => {},
+      listOpenMeegoCards: () => [],
+      fetchUpcomingMeetings: async () => [],
+    },
+  });
+  const tickRes = await clock.tick();
+  assert.equal(nudgedCount, 0, 'R4-13: claimed wait (nudged=0) MUST NOT be nudged');
+  assert.equal(deletedCount, 0, 'R4-13: claimed wait (nudged=1) MUST NOT be deleted');
+  assert.equal(tickRes.waitsNudged.length, 0);
+  assert.equal(tickRes.waitsEscalatedToReport.length, 0);
+});
+
+// ─── 31. Round 5 R4-18, R4-19, R4-20: Missing waitForExit fails stopEar, persisted partial_capture survives restart, external (0,null) reports onEarExited, single shared due normalizer ───
+
+test('Round 5 R4-18/R4-19/R4-20: MeetingJobRunner requires waitForExit, preserves SQLite partial_capture across restart, reports external (0,null) exit, and Reply uses shared due normalizer', async () => {
+  const tmp = createTempDir('r5-mtg-due');
+  try {
+    const triggers = makeBaseTriggers();
+    const store = new InMemoryCardStore();
+    const meetingsDb = new Map<string, MeetingRecord>();
+    const notifier = new FeishuNotifier({
+      userOpenId: 'ou_me',
+      client: {
+        im: { v1: { message: { async create() { return { code: 0, data: { message_id: 'om_r5_m' } }; }, async patch() { return { code: 0 }; } } } },
+      },
+    });
+
+    const exitedEvents: Array<{ id: string; code: number | null; signal: NodeJS.Signals | null }> = [];
+    const runnerA = new MeetingJobRunner({
+      triggers,
+      meetingsDir: join(tmp, 'meetings'),
+      notifier,
+      cmd: { async run() { return { code: 0, stdout: '{}', stderr: '' }; } },
+      codex: {
+        async exec<T>(): Promise<CodexExecResult<T>> {
+          return {
+            ok: true,
+            threadId: 'th_r5m',
+            output: { title: 'Restart Partial', summary: 'ok', decisions: ['d1'], action_items: [], open_questions: [], group_message_draft: 'draft' } as unknown as T,
+            rawText: '',
+          };
+        },
+        async resume<T>(): Promise<CodexExecResult<T>> { return { ok: true, threadId: null, output: null, rawText: '' }; },
+      },
+      ports: {
+        upsertCard: (c) => store.upsert(c),
+        getCard: (k) => store.get(k),
+        upsertMeeting: (m) => { meetingsDb.set(m.id, m); },
+        getMeeting: (id) => meetingsDb.get(id) ?? null,
+        onEarExited: (id, code, signal) => { exitedEvents.push({ id, code, signal }); },
+        spawnEar: (args) => {
+          if (args.meetingId === 'mtg_no_wait') {
+            // Handle WITHOUT waitForExit!
+            return { pid: 2001, kill: () => {} };
+          }
+          if (args.meetingId === 'mtg_ext_zero') {
+            // External SIGTERM handled cleanly by ear.py exiting (0, null) WITHOUT stopEar!
+            setTimeout(() => args.onExit?.(0, null), 10);
+            return { pid: 2002, waitForExit: new Promise<void>((r) => setTimeout(r, 15)), kill: () => {} };
+          }
+          let resolveInt!: () => void;
+          const p = new Promise<void>((r) => { resolveInt = r; });
+          return {
+            pid: 2003,
+            waitForExit: p,
+            kill: () => {
+              setTimeout(() => {
+                args.onExit?.(0, null);
+                resolveInt();
+              }, 5);
+            },
+          };
+        },
+      },
+    });
+
+    // R4-18a: Handle without `waitForExit` MUST NOT return `stopped: true` — keeps handle & persists `partial_capture: true`!
+    await runnerA.preloadMeeting({ id: 'mtg_no_wait', title: 'No Wait', start_time: Date.now() + 60_000 });
+    runnerA.startEarCapture('mtg_no_wait');
+    const stopMissing = await runnerA.stopEar('mtg_no_wait');
+    assert.equal(stopMissing.stopped, false, 'R4-18: handle missing waitForExit must NOT return stopped=true');
+    assert.equal(stopMissing.partialCapture, true);
+    assert.equal(stopMissing.reason, 'missing_exit_confirmation');
+    assert.equal(runnerA.isEarRunning('mtg_no_wait'), true, 'R4-18: handle must remain registered');
+    assert.equal(meetingsDb.get('mtg_no_wait')?.partial_capture, true, 'R4-18: partial_capture must be persisted to MeetingRecord');
+
+    // R4-18b: Restarted fresh MeetingJobRunner (empty in-memory partialCaptureMeetings!) reads persisted `partial_capture: true`!
+    const runnerRestarted = new MeetingJobRunner({
+      triggers,
+      meetingsDir: join(tmp, 'meetings'),
+      notifier,
+      cmd: { async run() { return { code: 0, stdout: '{}', stderr: '' }; } },
+      codex: {
+        async exec<T>(): Promise<CodexExecResult<T>> {
+          return {
+            ok: true,
+            threadId: 'th_r5m2',
+            output: { title: 'No Wait', summary: 'restarted digest', decisions: ['d1'], action_items: [], open_questions: [], group_message_draft: 'draft' } as unknown as T,
+            rawText: '',
+          };
+        },
+        async resume<T>(): Promise<CodexExecResult<T>> { return { ok: true, threadId: null, output: null, rawText: '' }; },
+      },
+      ports: {
+        upsertCard: (c) => store.upsert(c),
+        getCard: (k) => store.get(k),
+        upsertMeeting: (m) => { meetingsDb.set(m.id, m); },
+        getMeeting: (id) => meetingsDb.get(id) ?? null,
+      },
+    });
+    assert.equal(runnerRestarted.wasPartialCapture('mtg_no_wait'), true);
+    const restartedDigest = await runnerRestarted.generatePostMeetingDigest('mtg_no_wait');
+    assert.equal(restartedDigest.ok, true);
+    assert.equal(restartedDigest.partialCapture, true, 'R4-18: persisted partial_capture must survive restart');
+    assert.equal((restartedDigest.card?.detail as { partial_capture?: boolean }).partial_capture, true);
+
+    // R4-19: Unexpected external (0, null) exit invokes `onEarExited`, while intentional stopEar (0, null) does NOT!
+    await runnerA.preloadMeeting({ id: 'mtg_ext_zero', title: 'Ext Zero', start_time: Date.now() + 60_000 });
+    await runnerA.preloadMeeting({ id: 'mtg_int_zero', title: 'Int Zero', start_time: Date.now() + 60_000 });
+    runnerA.startEarCapture('mtg_ext_zero');
+    runnerA.startEarCapture('mtg_int_zero');
+    await runnerA.stopEar('mtg_int_zero', 200);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(exitedEvents.some((e) => e.id === 'mtg_ext_zero' && e.code === 0 && e.signal === null), 'R4-19: unexpected external (0, null) exit must invoke onEarExited');
+    assert.equal(exitedEvents.some((e) => e.id === 'mtg_int_zero'), false, 'R4-19: intentional stopEar (0, null) must NOT invoke onEarExited');
+
+    // R4-20: Reply's `normalizeTodoDue` uses single shared normalizer from `execute.ts`!
+    const fixedNow = Date.UTC(2026, 10, 27, 4, 0, 0);
+    assert.equal(
+      normalizeTodoDue('2027-05-06T09:30:00.123Z', 'Asia/Shanghai', fixedNow),
+      '2027-05-06T09:30:00.123Z',
+      'R4-20: valid fractional-second ISO timestamp must be preserved verbatim (NEVER rewritten to today)',
+    );
+    assert.equal(
+      normalizeTodoDue('2026-11-28T09:30.5Z', 'Asia/Shanghai', fixedNow),
+      undefined,
+      'R4-20: fractional minutes without :ss (2026-11-28T09:30.5Z) must be rejected by shared normalizer',
+    );
+    assert.equal(
+      normalizeTodoDue('2026-02-31', 'Asia/Shanghai', fixedNow),
+      undefined,
+      'R4-20: impossible calendar date 2026-02-31 must be rejected',
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

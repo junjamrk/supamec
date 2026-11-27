@@ -280,6 +280,7 @@ export interface FixJobOutcome {
   worktreePath?: string;
   roundsUsed?: number;
   failureReason?: string;
+  error?: string;
 }
 
 const TEST_DIR_PATTERN = /(?:^|\/)(?:__tests__|tests?|specs?)\//i;
@@ -719,6 +720,7 @@ interface ParsedTestOutcome {
   fullId?: string;
   status: 'pass' | 'fail' | 'skip';
   isFileLevel?: boolean;
+  isSuite?: boolean;
 }
 
 function stripTrailingTiming(raw: string): string {
@@ -726,13 +728,17 @@ function stripTrailingTiming(raw: string): string {
 }
 
 function isLikelyTestFileName(name: string): boolean {
-  return /(?:^|\/)[^/]+\.(?:[cm]?[jt]sx?|py|go|rs|rb|swift|java)$/i.test(name.trim());
+  return /(?:^|\/|\\)[^/\\]+\.(?:[cm]?[jt]sx?|py|go|rs|rb|swift|java)$/i.test(name.trim());
 }
 
 /**
  * R4-02: Runner-specific structured & line-level test outcome extractor!
- * Explicitly parses Go (`-v` & `-json`), Node test runner / TAP, Pytest, Jest/Vitest/Mocha, and Cargo,
- * marking skipped/TODO/ignored cases as `status: 'skip'` so they can NEVER pass as executed red/green evidence!
+ * - Explicitly parses Go (`-v` & `-json`), Node test runner / TAP (including YAML diagnostic blocks
+ *   `  ---` ... `  ...` and `# Subtest:` / indented child nesting!), Pytest, Jest/Vitest/Mocha, and Cargo.
+ * - Marks `type: 'suite'`, `type: 'file'`, parent suites wrapping indented subtests (`1..N` / `▶`),
+ *   and file-level failure rows (`*.test.js`, `*.spec.ts`, etc.) with `isSuite` / `isFileLevel` so ONLY
+ *   executed leaf tests can satisfy focused red/green gates!
+ * - Marks `# SKIP` / `# TODO` / YAML `skip:` / `todo:` / `SKIPPED` / `ignored` as `status: 'skip'`.
  */
 function parseExecutedTestOutcomes(output: string): {
   outcomes: ParsedTestOutcome[];
@@ -742,9 +748,18 @@ function parseExecutedTestOutcomes(output: string): {
   let goJsonPackagePasses = 0;
   const lines = output.split(/\r?\n/);
 
-  for (const rawLine of lines) {
+  // TAP subtest & Node spec-reporter nesting state
+  const activeTapSubtestIndents = new Set<number>();
+  const tapIndentsWithChildren = new Set<number>();
+  const specSuiteHeaders = new Set<string>();
+  const activeSpecSuiteIndents = new Set<number>();
+  const specIndentsWithChildren = new Set<number>();
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
 
     // 1. Go `-json` event line
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
@@ -783,54 +798,150 @@ function parseExecutedTestOutcomes(output: string): {
       continue;
     }
 
-    // 3. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name`, with explicit `# SKIP` / `# TODO` rejection!
-    const tapMatch = trimmed.match(/^(not ok|ok)\s+\d+(?:\s*-\s*|\s+)(.+)$/);
-    if (tapMatch) {
-      const isOk = tapMatch[1] === 'ok';
-      const rest = tapMatch[2]!.trim();
-      const directiveMatch = rest.match(/^(.*?)\s*#\s*(SKIP|TODO)\b/i);
-      if (directiveMatch) {
-        const cleanName = stripTrailingTiming(directiveMatch[1]!.trim());
-        outcomes.push({
-          runner: 'node_tap',
-          name: cleanName,
-          status: 'skip',
-          isFileLevel: isLikelyTestFileName(cleanName),
-        });
-      } else {
-        const cleanName = stripTrailingTiming(rest);
-        outcomes.push({
-          runner: 'node_tap',
-          name: cleanName,
-          status: isOk ? 'pass' : 'fail',
-          isFileLevel: isLikelyTestFileName(cleanName),
-        });
+    // 3a. TAP `# Subtest: <name>` header & subtest plan `1..N`
+    if (/^#\s*Subtest:\s*/.test(trimmed)) {
+      for (const parentIndent of activeTapSubtestIndents) {
+        if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+      }
+      activeTapSubtestIndents.add(indent);
+      tapIndentsWithChildren.delete(indent);
+      continue;
+    }
+    if (/^1\.\.\d+$/.test(trimmed)) {
+      for (const parentIndent of activeTapSubtestIndents) {
+        if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
       }
       continue;
     }
 
-    // 4. `node --test` spec reporter: `✔ name (1.2ms)`, `✖ name (1.2ms)`, `− name # SKIP`
+    // 3b. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name` + attached YAML diagnostic block (`  ---` ... `  ...`)
+    const tapMatch = trimmed.match(/^(not ok|ok)\s+\d+(?:\s*-\s*|\s+)(.+)$/);
+    if (tapMatch) {
+      for (const parentIndent of activeTapSubtestIndents) {
+        if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+      }
+      const hasIndentedChildren = tapIndentsWithChildren.has(indent);
+      tapIndentsWithChildren.delete(indent);
+      activeTapSubtestIndents.delete(indent);
+
+      const isOk = tapMatch[1] === 'ok';
+      const rest = tapMatch[2]!.trim();
+      const directiveMatch = rest.match(/^(.*?)\s*#\s*(SKIP|TODO)\b/i);
+      const rawName = directiveMatch ? directiveMatch[1]!.trim() : rest;
+      const cleanName = stripTrailingTiming(rawName);
+
+      // Parse optional TAP YAML diagnostic block directly following this TAP line
+      let yamlType = '';
+      let yamlFailureType = '';
+      let yamlSkip = false;
+      let yamlTodo = false;
+
+      const nextLine = lines[i + 1];
+      if (nextLine !== undefined && /^\s*---\s*$/.test(nextLine)) {
+        const yamlIndent = nextLine.length - nextLine.trimStart().length;
+        if (yamlIndent > indent) {
+          let j = i + 2;
+          while (j < lines.length) {
+            const yRaw = lines[j]!;
+            const yTrim = yRaw.trim();
+            const yInd = yRaw.length - yRaw.trimStart().length;
+            if (/^\.\.\.$/.test(yTrim) && yInd <= yamlIndent + 2) {
+              i = j;
+              break;
+            }
+            if (yTrim && yInd <= indent) {
+              i = j - 1;
+              break;
+            }
+            // Only read top-level YAML keys at yamlIndent (ignore nested error stack lines)
+            if (yInd === yamlIndent) {
+              const typeM = yTrim.match(/^type:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
+              if (typeM?.[1]) yamlType = typeM[1].toLowerCase();
+              const failTypeM = yTrim.match(/^failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
+              if (failTypeM?.[1]) yamlFailureType = failTypeM[1].toLowerCase();
+              const skipM = yTrim.match(/^skip:\s*(.+)$/);
+              if (skipM?.[1] && !/^(?:false|null|~|''|"")$/i.test(skipM[1].trim())) yamlSkip = true;
+              const todoM = yTrim.match(/^todo:\s*(.+)$/);
+              if (todoM?.[1] && !/^(?:false|null|~|''|"")$/i.test(todoM[1].trim())) yamlTodo = true;
+            }
+            j++;
+          }
+          if (j >= lines.length) i = lines.length - 1;
+        }
+      }
+
+      const isSuite =
+        yamlType === 'suite' || yamlFailureType === 'subtestsfailed' || hasIndentedChildren;
+      const isFileLevel =
+        yamlType === 'file' ||
+        yamlFailureType === 'filefailure' ||
+        isLikelyTestFileName(cleanName);
+      const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
+
+      outcomes.push({
+        runner: 'node_tap',
+        name: cleanName,
+        status: isSkip ? 'skip' : isOk ? 'pass' : 'fail',
+        isFileLevel,
+        isSuite,
+      });
+      continue;
+    }
+
+    // 4a. `node --test` spec reporter suite header: `▶ suite name`
+    const specHeaderMatch = trimmed.match(/^▶\s+(.+)$/);
+    if (specHeaderMatch) {
+      for (const parentIndent of activeSpecSuiteIndents) {
+        if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
+      }
+      const suiteName = stripTrailingTiming(specHeaderMatch[1]!.trim());
+      specSuiteHeaders.add(`${indent}:${suiteName}`);
+      activeSpecSuiteIndents.add(indent);
+      specIndentsWithChildren.delete(indent);
+      continue;
+    }
+
+    // 4b. `node --test` spec reporter skipped line: `﹣ name` / `− name`
+    const specSkipMatch = trimmed.match(/^[﹣−-]\s+(.+?)\s+#\s*(?:SKIP|TODO)\b/i);
+    if (specSkipMatch) {
+      for (const parentIndent of activeSpecSuiteIndents) {
+        if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
+      }
+      const cleanName = stripTrailingTiming(specSkipMatch[1]!.trim());
+      outcomes.push({
+        runner: 'node_tap',
+        name: cleanName,
+        status: 'skip',
+        isFileLevel: isLikelyTestFileName(cleanName),
+      });
+      continue;
+    }
+
+    // 4c. `node --test` spec reporter: `✔ name (1.2ms)`, `✖ name (1.2ms)`
     const nodeSpecMatch = trimmed.match(/^([✔✖])\s+(.+)$/);
     if (nodeSpecMatch) {
+      for (const parentIndent of activeSpecSuiteIndents) {
+        if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
+      }
       const isPass = nodeSpecMatch[1] === '✔';
       const rest = nodeSpecMatch[2]!.trim();
-      if (/#\s*(?:SKIP|TODO)\b/i.test(rest)) {
-        const cleanName = stripTrailingTiming(rest.replace(/\s*#\s*(?:SKIP|TODO).*$/i, '').trim());
-        outcomes.push({
-          runner: 'node_tap',
-          name: cleanName,
-          status: 'skip',
-          isFileLevel: isLikelyTestFileName(cleanName),
-        });
-      } else {
-        const cleanName = stripTrailingTiming(rest);
-        outcomes.push({
-          runner: 'node_tap',
-          name: cleanName,
-          status: isPass ? 'pass' : 'fail',
-          isFileLevel: isLikelyTestFileName(cleanName),
-        });
-      }
+      const isSkipDirective = /#\s*(?:SKIP|TODO)\b/i.test(rest);
+      const cleanName = stripTrailingTiming(
+        isSkipDirective ? rest.replace(/\s*#\s*(?:SKIP|TODO).*$/i, '').trim() : rest,
+      );
+      const isSpecSuite =
+        specSuiteHeaders.has(`${indent}:${cleanName}`) || specIndentsWithChildren.has(indent);
+      specSuiteHeaders.delete(`${indent}:${cleanName}`);
+      specIndentsWithChildren.delete(indent);
+      activeSpecSuiteIndents.delete(indent);
+
+      outcomes.push({
+        runner: 'node_tap',
+        name: cleanName,
+        status: isSkipDirective ? 'skip' : isPass ? 'pass' : 'fail',
+        isFileLevel: isLikelyTestFileName(cleanName),
+        isSuite: isSpecSuite,
+      });
       continue;
     }
 
@@ -972,27 +1083,24 @@ export function validateRedTestFailure(
   }
 
   const { outcomes } = parseExecutedTestOutcomes(combined);
-  const failedNonFileOutcomes = outcomes.filter((o) => {
-    if (o.status !== 'fail') return false;
-    // Reject file-level loader crash outcomes (e.g. `not ok 1 - test/foo.test.mjs` with loader error)
-    if (o.isFileLevel && LOADER_OR_FILE_FAILURE_PATTERN.test(combined)) {
-      return false;
-    }
-    return true;
-  });
+  // R4-02: ONLY executed leaf tests count — UNCONDITIONALLY exclude file-level (`type: 'file'`, file paths)
+  // AND suite summaries (`type: 'suite'`, parent wrapping subtests) even for plain `Error: kaboom`!
+  const failedLeafOutcomes = outcomes.filter(
+    (o) => o.status === 'fail' && !o.isFileLevel && !o.isSuite,
+  );
 
-  if (failedNonFileOutcomes.length === 0) {
+  if (failedLeafOutcomes.length === 0) {
     return {
       ok: false,
-      reason: `红测退出码 ${run.code} 但未检测到实际测试用例失败结果（疑似模块加载/文件级错误）：${combined.slice(0, 180)}`,
+      reason: `红测退出码 ${run.code} 但未检测到实际叶子测试用例失败结果（疑似模块加载/文件级或 suite 汇总错误）：${combined.slice(0, 180)}`,
     };
   }
 
-  const matchedExpected = failedNonFileOutcomes.some((o) => matchesExactTestIdentity(o, target));
+  const matchedExpected = failedLeafOutcomes.some((o) => matchesExactTestIdentity(o, target));
   if (!matchedExpected) {
     return {
       ok: false,
-      reason: `红测失败用例（${failedNonFileOutcomes.slice(0, 3).map((o) => o.name).join(', ')}）未精确匹配目标聚焦用例 "${target}"`,
+      reason: `红测失败用例（${failedLeafOutcomes.slice(0, 3).map((o) => o.name).join(', ')}）未精确匹配目标聚焦用例 "${target}"`,
     };
   }
 
@@ -1003,7 +1111,7 @@ export function validateRedTestFailure(
  * P0-04 / R3-02 / R4-02: Verifies on green that tests actually ran & passed!
  * - Rejects exit 0 with empty stdout/stderr or 0 executed tests (`# pass 0`, `# tests 0`, `0 passed`).
  * - Focused mode (`mode !== 'full'`): REQUIRES nonempty `expectedTestName`, rejects `# SKIP`/`# TODO`/`SKIPPED`,
- *   and requires EXACT runner pass match for `expectedTestName`!
+ *   excludes `type: 'suite'` / `type: 'file'` container summaries, and requires EXACT leaf test pass match!
  * - Full-suite mode (`mode === 'full'`): evaluates counts across packages so a valid multi-package Go suite
  *   containing `[no test files]` for some packages is ACCEPTED as long as at least one package/test passed!
  */
@@ -1029,7 +1137,8 @@ export function validateGreenTestExecution(
 
   const mode = opts.mode ?? 'focused';
   const { outcomes, goJsonPackagePasses } = parseExecutedTestOutcomes(combined);
-  const passedOutcomes = outcomes.filter((o) => o.status === 'pass' && !o.isFileLevel);
+  // R4-02: Exclude BOTH file-level entries AND suite summaries (`type: 'suite'`, parent of subtests)!
+  const passedOutcomes = outcomes.filter((o) => o.status === 'pass' && !o.isFileLevel && !o.isSuite);
   const hasGoPackagePass =
     goJsonPackagePasses > 0 ||
     /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(combined);
@@ -1906,106 +2015,136 @@ export class FixJobRunner {
         continue;
       }
 
-      // P0-03 / P0-04 / R3-01 / R3-02: Snapshot immutable candidate tree BEFORE verifying red locks & review!
-      const candidateTreeSha = await this.snapshotCandidateTree(input.worktreePath);
+      // P0-03 / P0-04 / R3-01 / R3-02 / R4-05: Every verification gate (red locks, focused green,
+      // full test suite, and optional lint) MUST pass on the EXACT same immutable candidate tree SHA
+      // before entering dual-axis review & `commitTree`!
+      // If ANY command (focused test, full test, or lint) mutates production files before exiting 0,
+      // re-run ALL gates on the mutated tree up to `MAX_GATE_STABILIZATION_PASSES = 2`; if the tree
+      // still changes non-idempotently, fail cleanly — NEVER review or commit an untested tree B!
+      const MAX_GATE_STABILIZATION_PASSES = 2;
+      let finalReviewTreeSha: string | null = null;
+      let gatePassedOnExactTree = false;
+      let mutatedBy: 'focused' | 'full' | 'lint' | null = null;
 
-      // Verify exact Git-tree (path, mode, gitBlobSha) locks on all red test files (catches 120000 symlink swaps!)
-      const lockCheck = await this.verifyRedLocks(input.worktreePath, redLocks, candidateTreeSha);
-      if (!lockCheck.ok) {
-        lastFailureReason = lockCheck.reason;
-        lastFeedback = `硬性违规：${lockCheck.reason}。请立即还原红测文件并仅修改业务代码。`;
-        continue;
-      }
+      for (let gatePass = 1; gatePass <= MAX_GATE_STABILIZATION_PASSES; gatePass++) {
+        const preGateTree = await this.snapshotCandidateTree(input.worktreePath);
 
-      // Run focused test -> verify it actually ran and passed!
-      const focusedGreen = await executeParameterizedCommand(
-        this.cmd,
-        input.service.focused_test_cmd,
-        focusedVars,
-        input.worktreePath,
-      );
-      const greenFocusedCheck = validateGreenTestExecution(focusedGreen, focusedVars.test_name, { mode: 'focused' });
-      if (!greenFocusedCheck.ok) {
-        lastFailureReason = `第 ${roundsUsed} 轮 focused ${greenFocusedCheck.reason}`;
-        lastFeedback = `focused 测试失败：\n${(focusedGreen.stderr || focusedGreen.stdout).slice(0, 2000)}`;
-        continue;
-      }
+        const lockCheck = await this.verifyRedLocks(input.worktreePath, redLocks, preGateTree);
+        if (!lockCheck.ok) {
+          lastFailureReason = mutatedBy ? `${mutatedBy} 修改了红测文件：${lockCheck.reason}` : lockCheck.reason;
+          lastFeedback = `硬性违规：${lockCheck.reason}。请立即还原红测文件并仅修改业务代码。`;
+          break;
+        }
 
-      const fullTest = await executeParameterizedCommand(
-        this.cmd,
-        input.service.test_cmd,
-        {},
-        input.worktreePath,
-      );
-      const fullTestCheck = validateGreenTestExecution(fullTest, undefined, { mode: 'full' });
-      if (!fullTestCheck.ok) {
-        lastFailureReason = `第 ${roundsUsed} 轮全量${fullTestCheck.reason}`;
-        lastFeedback = `全量测试失败：\n${(fullTest.stderr || fullTest.stdout).slice(0, 2000)}`;
-        continue;
-      }
-
-      if (input.service.lint_cmd) {
-        const beforeLintTree = await this.snapshotCandidateTree(input.worktreePath);
-        const lintRes = await executeParameterizedCommand(
+        const focusedGreen = await executeParameterizedCommand(
           this.cmd,
-          input.service.lint_cmd,
+          input.service.focused_test_cmd,
+          focusedVars,
+          input.worktreePath,
+        );
+        const greenFocusedCheck = validateGreenTestExecution(focusedGreen, focusedVars.test_name, {
+          mode: 'focused',
+        });
+        if (!greenFocusedCheck.ok) {
+          const prefix = mutatedBy ? `第 ${roundsUsed} 轮 ${mutatedBy} 改写代码后 focused ` : `第 ${roundsUsed} 轮 focused `;
+          lastFailureReason = `${prefix}${greenFocusedCheck.reason}`;
+          lastFeedback = `focused 测试失败：\n${(focusedGreen.stderr || focusedGreen.stdout).slice(0, 2000)}`;
+          break;
+        }
+        const afterFocusedTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (afterFocusedTree !== preGateTree) {
+          const postFocusedLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterFocusedTree);
+          if (!postFocusedLock.ok) {
+            lastFailureReason = `focused 测试修改了红测文件：${postFocusedLock.reason}`;
+            lastFeedback = `硬性违规：${postFocusedLock.reason}`;
+            break;
+          }
+          if (gatePass < MAX_GATE_STABILIZATION_PASSES) {
+            mutatedBy = 'focused';
+            continue;
+          }
+          lastFailureReason = `第 ${roundsUsed} 轮 focused 测试改写代码树且未收敛（${preGateTree.slice(0, 10)} -> ${afterFocusedTree.slice(0, 10)}），拒绝提交未经验证的树`;
+          lastFeedback = lastFailureReason;
+          break;
+        }
+
+        const fullTest = await executeParameterizedCommand(
+          this.cmd,
+          input.service.test_cmd,
           {},
           input.worktreePath,
         );
-        if (lintRes.code !== 0) {
-          lastFailureReason = `第 ${roundsUsed} 轮 lint 未通过（exit ${lintRes.code}）`;
-          lastFeedback = `lint 失败：\n${(lintRes.stderr || lintRes.stdout).slice(0, 2000)}`;
-          continue;
+        const fullTestCheck = validateGreenTestExecution(fullTest, undefined, { mode: 'full' });
+        if (!fullTestCheck.ok) {
+          const prefix = mutatedBy ? `第 ${roundsUsed} 轮 ${mutatedBy} 改写代码后全量` : `第 ${roundsUsed} 轮全量`;
+          lastFailureReason = `${prefix}${fullTestCheck.reason}`;
+          lastFeedback = `全量测试失败：\n${(fullTest.stderr || fullTest.stdout).slice(0, 2000)}`;
+          break;
+        }
+        const afterFullTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (afterFullTree !== preGateTree) {
+          const postFullLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterFullTree);
+          if (!postFullLock.ok) {
+            lastFailureReason = `全量测试修改了红测文件：${postFullLock.reason}`;
+            lastFeedback = `硬性违规：${postFullLock.reason}`;
+            break;
+          }
+          if (gatePass < MAX_GATE_STABILIZATION_PASSES) {
+            mutatedBy = 'full';
+            continue;
+          }
+          lastFailureReason = `第 ${roundsUsed} 轮全量测试改写代码树且未收敛（${preGateTree.slice(0, 10)} -> ${afterFullTree.slice(0, 10)}），拒绝提交未经验证的树`;
+          lastFeedback = lastFailureReason;
+          break;
         }
 
-        // R4-05: If lint mutated ANY file (`afterLintTree !== beforeLintTree`), MUST re-verify
-        // red locks AND re-run focused green test AND full test suite on the post-lint tree BEFORE review!
-        const afterLintTree = await this.snapshotCandidateTree(input.worktreePath);
-        if (afterLintTree !== beforeLintTree) {
-          const postLintLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterLintTree);
-          if (!postLintLock.ok) {
-            lastFailureReason = `lint 修改了红测文件：${postLintLock.reason}`;
-            lastFeedback = `硬性违规：${postLintLock.reason}`;
-            continue;
-          }
-          const postLintFocused = await executeParameterizedCommand(
+        if (input.service.lint_cmd) {
+          const lintRes = await executeParameterizedCommand(
             this.cmd,
-            input.service.focused_test_cmd,
-            focusedVars,
-            input.worktreePath,
-          );
-          const postLintFocusedCheck = validateGreenTestExecution(postLintFocused, focusedVars.test_name, {
-            mode: 'focused',
-          });
-          if (!postLintFocusedCheck.ok) {
-            lastFailureReason = `第 ${roundsUsed} 轮 lint 改写代码后 focused ${postLintFocusedCheck.reason}`;
-            lastFeedback = `lint 后 focused 测试失败：\n${(postLintFocused.stderr || postLintFocused.stdout).slice(0, 2000)}`;
-            continue;
-          }
-          const postLintFull = await executeParameterizedCommand(
-            this.cmd,
-            input.service.test_cmd,
+            input.service.lint_cmd,
             {},
             input.worktreePath,
           );
-          const postLintFullCheck = validateGreenTestExecution(postLintFull, undefined, { mode: 'full' });
-          if (!postLintFullCheck.ok) {
-            lastFailureReason = `第 ${roundsUsed} 轮 lint 改写代码后全量${postLintFullCheck.reason}`;
-            lastFeedback = `lint 后全量测试失败：\n${(postLintFull.stderr || postLintFull.stdout).slice(0, 2000)}`;
-            continue;
+          if (lintRes.code !== 0) {
+            lastFailureReason = `第 ${roundsUsed} 轮 lint 未通过（exit ${lintRes.code}）`;
+            lastFeedback = `lint 失败：\n${(lintRes.stderr || lintRes.stdout).slice(0, 2000)}`;
+            break;
+          }
+          const afterLintTree = await this.snapshotCandidateTree(input.worktreePath);
+          if (afterLintTree !== preGateTree) {
+            const postLintLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterLintTree);
+            if (!postLintLock.ok) {
+              lastFailureReason = `lint 修改了红测文件：${postLintLock.reason}`;
+              lastFeedback = `硬性违规：${postLintLock.reason}`;
+              break;
+            }
+            if (gatePass < MAX_GATE_STABILIZATION_PASSES) {
+              mutatedBy = 'lint';
+              continue;
+            }
+            lastFailureReason = `第 ${roundsUsed} 轮 lint 改写代码树且未收敛（${preGateTree.slice(0, 10)} -> ${afterLintTree.slice(0, 10)}），拒绝提交未经验证的树`;
+            lastFeedback = lastFailureReason;
+            break;
           }
         }
+
+        const postAllGatesTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (postAllGatesTree !== preGateTree) {
+          if (gatePass < MAX_GATE_STABILIZATION_PASSES) {
+            continue;
+          }
+          lastFailureReason = `第 ${roundsUsed} 轮门禁后代码树发生变化（${preGateTree.slice(0, 10)} -> ${postAllGatesTree.slice(0, 10)}），拒绝提交未经验证的树`;
+          lastFeedback = lastFailureReason;
+          break;
+        }
+
+        finalReviewTreeSha = postAllGatesTree;
+        gatePassedOnExactTree = true;
+        break;
       }
 
-      // Re-snapshot right after all gates; if test execution mutated the tree, re-verify red locks + tests!
-      const finalReviewTreeSha = await this.snapshotCandidateTree(input.worktreePath);
-      if (finalReviewTreeSha !== candidateTreeSha) {
-        const postLock = await this.verifyRedLocks(input.worktreePath, redLocks, finalReviewTreeSha);
-        if (!postLock.ok) {
-          lastFailureReason = postLock.reason;
-          lastFeedback = `硬性违规：${postLock.reason}`;
-          continue;
-        }
+      if (!gatePassedOnExactTree || !finalReviewTreeSha) {
+        continue;
       }
 
       const rev = await this.runDualAxisReview({
@@ -2425,6 +2564,7 @@ export class FixJobRunner {
         resumePayload: {
           alert,
           fp: opts.fp,
+          episode_gen: opts.episodeGen,
           episodeGen: opts.episodeGen,
           mergedHits: opts.mergedHits,
           channel: opts.channel,
@@ -3153,6 +3293,58 @@ export class FixJobRunner {
         }
       }
 
+      const isResumingPersistedCheckout = Boolean(savedWorktree || savedHeadSha || savedBranch);
+      if (!reusedExisting && isResumingPersistedCheckout) {
+        // R4-14: When resuming an S3 job whose checkout directory was removed, NEVER fall through to
+        // `worktree.create(..., baseBranch, branch)` and NEVER overwrite `savedHeadSha` with current base HEAD!
+        // Restore strictly at `savedHeadSha` via `createAtCommit` and verify `headSha === savedHeadSha`!
+        let restoreError: string | null = null;
+        if (!savedHeadSha || !savedBranch || typeof wtMgr.createAtCommit !== 'function') {
+          restoreError = '缺失持久化的 S3 分支或 commit SHA，拒绝切换到最新基线';
+        } else {
+          try {
+            await wtMgr.createAtCommit(repoPath, worktreePath, savedBranch, savedHeadSha);
+            const restoredHead = await this.worktree.headSha(worktreePath, 'HEAD');
+            if (restoredHead !== savedHeadSha) {
+              restoreError = `恢复后 HEAD 不匹配（期望 ${savedHeadSha}，实际 ${restoredHead}）`;
+            } else {
+              branchName = savedBranch;
+              mainHeadSha = savedBaseSha || savedHeadSha;
+              reusedExisting = true;
+            }
+          } catch (err) {
+            restoreError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (restoreError) {
+          const reason = `既有 S3 worktree 已丢失且无法按原基线恢复：${restoreError}`;
+          const card = this.surfaceReportCard({
+            jobId,
+            scenario: 's3_meego',
+            threadKey,
+            subject: `Meego·${truncate(title, 14)}`,
+            reason: '既有修复基线恢复失败',
+            hypotheses: ['持久化 worktree 目录被移除且原提交无法恢复'],
+            evidence: [reason],
+            minimalAsk: '请确认修复基线或手动重新发起工单排查',
+            worktreePath,
+            codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
+            why: '拒绝静默切换到最新主干基线继续诊断',
+            extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+          });
+          this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+          return {
+            status: 'report',
+            error: 'saved_checkout_restore_failed',
+            job_id: jobId,
+            thread_key: threadKey,
+            card: card ?? undefined,
+            worktreePath,
+            failureReason: reason,
+          };
+        }
+      }
+
       if (!reusedExisting) {
         await this.worktree.fetch(repoPath);
         await this.worktree.create(repoPath, worktreePath, baseBranch, branchName);
@@ -3170,11 +3362,12 @@ export class FixJobRunner {
       };
     }
 
+    const effectiveHeadSha = savedHeadSha || mainHeadSha;
     this.ports.updateJob?.(jobId, { service: service.id, worktree: worktreePath, heartbeat_at: this.now() });
     this.mergeResult(jobId, {
       branch: branchName,
       base_sha: mainHeadSha,
-      head_sha: mainHeadSha,
+      head_sha: effectiveHeadSha,
       repo_root: expectedRepoRoot,
       worktree_path: worktreePath,
     });

@@ -616,9 +616,19 @@ export class MeetingJobRunner {
     }
 
     if (!handle.waitForExit) {
-      this.earProcesses.delete(canonicalId);
-      this.intentionalStops.delete(canonicalId);
-      return { stopped: true, partialCapture: false, timedOut: false };
+      // R4-18: Positive exit confirmation is required — NEVER return `stopped: true` without awaiting exit!
+      // Keep the handle registered and persist `partial_capture = true`.
+      this.partialCaptureMeetings.add(canonicalId);
+      const rec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+      if (rec) {
+        this.ports.upsertMeeting?.({ ...rec, partial_capture: true });
+      }
+      return {
+        stopped: false,
+        partialCapture: true,
+        timedOut: false,
+        reason: 'missing_exit_confirmation',
+      };
     }
 
     let exited = false;
@@ -656,8 +666,12 @@ export class MeetingJobRunner {
       return { stopped: true, partialCapture: forcedKill, timedOut: forcedKill };
     }
 
-    // Forced kill path: mark partial capture and wait for OS reap
+    // Forced kill path: mark partial capture (in memory & durable store) and wait for OS reap
     this.partialCaptureMeetings.add(canonicalId);
+    const partialRec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+    if (partialRec) {
+      this.ports.upsertMeeting?.({ ...partialRec, partial_capture: true });
+    }
     let reapTimer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
@@ -721,7 +735,9 @@ export class MeetingJobRunner {
 
   wasPartialCapture(meetingId: string): boolean {
     const canonicalId = this.resolveCanonicalMeetingId(meetingId);
-    return this.partialCaptureMeetings.has(canonicalId);
+    if (this.partialCaptureMeetings.has(canonicalId)) return true;
+    const rec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+    return Boolean(rec?.partial_capture);
   }
 
   isEarRunning(meetingId: string): boolean {
@@ -751,6 +767,7 @@ export class MeetingJobRunner {
       minutesToken?: string;
       reconciledFromMinutes?: boolean;
       forceRegenerate?: boolean;
+      partialCapture?: boolean;
     } = {},
   ): Promise<{
     ok: boolean;
@@ -784,6 +801,7 @@ export class MeetingJobRunner {
       minutesToken?: string;
       reconciledFromMinutes?: boolean;
       forceRegenerate?: boolean;
+      partialCapture?: boolean;
     },
   ): Promise<{
     ok: boolean;
@@ -795,6 +813,8 @@ export class MeetingJobRunner {
     error?: string;
   }> {
     const threadKey = `meeting:${canonicalId}`;
+    const meetingRec =
+      this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
 
     // R4-23: Under the per-meeting lock, official minutes reconciliation ALWAYS takes precedence!
     // A late local-transcript digest (`!opts.reconciledFromMinutes`) MUST NEVER overwrite an
@@ -812,14 +832,25 @@ export class MeetingJobRunner {
           card: persistedCard,
           digest: existingDigest?.digest,
           skipped: true,
-          partialCapture: this.partialCaptureMeetings.has(canonicalId),
+          partialCapture: Boolean(
+            opts.partialCapture ||
+              this.partialCaptureMeetings.has(canonicalId) ||
+              meetingRec?.partial_capture,
+          ),
         };
       }
     }
 
     // P1-14 / R3-26 / R4-18: Await actual ear child exit before reading transcript.jsonl!
     const stopRes = await this.stopEar(canonicalId);
-    const partialCapture = stopRes.partialCapture || this.partialCaptureMeetings.has(canonicalId);
+    const latestMeetingRec =
+      this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? meetingRec;
+    const partialCapture = Boolean(
+      opts.partialCapture ||
+        stopRes.partialCapture ||
+        this.partialCaptureMeetings.has(canonicalId) ||
+        latestMeetingRec?.partial_capture,
+    );
     if (!stopRes.stopped) {
       return {
         ok: false,
@@ -833,17 +864,15 @@ export class MeetingJobRunner {
       return { ok: true, digestSuccess: true, ...existingDigest, skipped: true };
     }
 
-    const meetingRec =
-      this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
     const meta = this.meetingMeta.get(canonicalId);
     const meetingDir =
-      meetingRec?.dir ?? join(this.meetingsDir, canonicalId.replace(/[^a-zA-Z0-9_-]/g, '_'));
-    const title = opts.title ?? meta?.title ?? meetingRec?.cal_event ?? `会议 ${canonicalId}`;
+      latestMeetingRec?.dir ?? join(this.meetingsDir, canonicalId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    const title = opts.title ?? meta?.title ?? latestMeetingRec?.cal_event ?? `会议 ${canonicalId}`;
 
     const resolvedChatId =
       validFeishuChatId(opts.chatId) ??
       validFeishuChatId(meta?.chat_id) ??
-      validFeishuChatId(meetingRec?.chat_id);
+      validFeishuChatId(latestMeetingRec?.chat_id);
 
     const contextPath = join(meetingDir, 'context.md');
     const contextText = existsSync(contextPath) ? readFileSync(contextPath, 'utf8') : '';

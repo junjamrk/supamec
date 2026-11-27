@@ -490,14 +490,27 @@ export class GitWorktreeManager implements RepairWorktreePort {
   }
 
   /**
+   * R4-16: Returns true iff local branch ref `refs/heads/<branchName>` already exists in `repoPath`.
+   */
+  async branchExists(repoPath: string, branchName: string): Promise<boolean> {
+    const clean = branchName.trim().replace(/^refs\/heads\//, '');
+    if (!clean) return false;
+    const res = await this.git(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${clean}`]);
+    return res.code === 0;
+  }
+
+  /**
    * R3-20 / R4-16: Recreates a missing worktree & branch pinned at an exact verified commit SHA,
    * automatically pruning a specific stale missing-path Git worktree registration first if needed.
+   * When `opts.forceBranch === false`, uses `-b` (NEVER `-B`) so an existing unrelated branch ref
+   * can never be forcefully moved!
    */
   async createAtCommit(
     repoPath: string,
     worktreePath: string,
     branchName: string,
     commitSha: string,
+    opts: { forceBranch?: boolean } = {},
   ): Promise<void> {
     await this.pruneStaleWorktreeRegistration(repoPath, worktreePath);
     mkdirSync(dirname(worktreePath), { recursive: true });
@@ -505,9 +518,10 @@ export class GitWorktreeManager implements RepairWorktreePort {
     if (verify.code !== 0) {
       throw new Error(`Saved commit not found in repo: ${commitSha}`);
     }
-    const res = await this.git(repoPath, ['worktree', 'add', '-B', branchName, worktreePath, verify.stdout.trim()]);
+    const branchFlag = opts.forceBranch === false ? '-b' : '-B';
+    const res = await this.git(repoPath, ['worktree', 'add', branchFlag, branchName, worktreePath, verify.stdout.trim()]);
     if (res.code !== 0) {
-      throw new Error(`git worktree add -B ${branchName} at ${commitSha} failed: ${res.stderr.trim()}`);
+      throw new Error(`git worktree add ${branchFlag} ${branchName} at ${commitSha} failed: ${res.stderr.trim()}`);
     }
   }
 
@@ -764,8 +778,19 @@ export class GitWorktreeManager implements RepairWorktreePort {
       ['push', 'origin', `${cleanSha}:refs/heads/${cleanBranch}`],
       { timeoutMs: 120_000 },
     );
-    if (res.code !== 0) {
-      throw new Error(`git push refspec failed: ${res.stderr.trim() || res.stdout.trim()}`);
+    if (res.code !== 0 || res.timedOut) {
+      // R4-08: Preserve `timedOut` & `pushAttempted` on thrown error so `execute.ts` runs remote readback
+      // and classifies post-push ambiguity as `UnknownOutcomeError` instead of ordinary failure!
+      const err = new Error(
+        res.timedOut
+          ? `git push refspec timed out: ${res.stderr.trim() || res.stdout.trim()}`
+          : `git push refspec failed: ${res.stderr.trim() || res.stdout.trim()}`,
+      ) as Error & { timedOut?: boolean; pushAttempted?: boolean };
+      if (res.timedOut) {
+        err.timedOut = true;
+      }
+      err.pushAttempted = true;
+      throw err;
     }
   }
 

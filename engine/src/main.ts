@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AttentionEngine, type IntentKind } from './attention.js';
 import { EventBus } from './bus.js';
-import { CardStore } from './cards.js';
+import { CardStore, computeFeishuRenderSignature } from './cards.js';
 import {
   expandHome,
   getDefaultStateDir,
@@ -252,6 +252,7 @@ export interface CreateSpyRuntimeOptions {
   acquireLock?: boolean;
   now?: () => number;
   heartbeatMs?: number;
+  waitRetryBackoffMs?: number;
 }
 
 export interface RuntimeTickResult {
@@ -322,6 +323,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const promptsDir = options.promptsDir ?? join(repoRoot, 'engine', 'prompts');
   const schemasDir = options.schemasDir ?? join(repoRoot, 'engine', 'schemas');
   const now = options.now ?? (() => Date.now());
+  const waitRetryBackoffMs = Math.max(0, options.waitRetryBackoffMs ?? 30_000);
 
   const useExclusiveLock = options.acquireLock ?? dbPath !== ':memory:';
   const lockPath = join(stateDir, 'engine.lock');
@@ -410,6 +412,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     grill: 0,
   };
   const activeJobPromises = new Set<Promise<void>>();
+  const scheduledJobIds = new Set<string>();
+  const inFlightSpecJobIds = new Set<string>();
+
+  const extractExpectedEpisodeGen = (payload: Record<string, unknown>): number | undefined => {
+    const raw = payload.episode_gen ?? payload.episodeGen;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+  };
 
   const drainLane = (lane: BudgetLane): void => {
     if (stopping) return;
@@ -438,6 +447,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             gate.releaseSingleFlight(item.fp, item.id, 0, now(), item.episodeGen);
           }
         } finally {
+          scheduledJobIds.delete(item.id);
           laneActiveCount[lane] = Math.max(0, laneActiveCount[lane] - 1);
           drainLane(lane);
         }
@@ -452,6 +462,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
   const enqueueLaneWork = (item: QueuedWorkItem): 'running' | 'queued' | 'skipped' => {
     if (stopping) return 'skipped';
+    if (scheduledJobIds.has(item.id)) return 'queued';
+    scheduledJobIds.add(item.id);
     const cap = Math.max(1, triggers.budget.lanes[item.lane]);
     const willRunImmediately = laneActiveCount[item.lane] < cap && laneQueues[item.lane].length === 0;
     laneQueues[item.lane].push(item);
@@ -923,9 +935,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
       case 'wait_reply': {
         // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`;
-        // release claim on failure so wait & reply remain retryable!
+        // on failure release the wait claim and keep the saved continuation `queued` with retry backoff
+        // (`retry_count <= 3`) so `tick()` / startup can retry it under the original outbound anchor!
+        const liveWait = db.getWait(work.wait.job_id);
+        if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
+          db.mergeJobResult(jobId, { checkpoint: 'wait_anchor_gone' }, now());
+          db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
+          return;
+        }
         const claimedWait: WaitRecord = {
-          ...work.wait,
+          ...liveWait,
           claim_job_id: jobId,
           claim_reply_msg_id: work.replyMsgId,
         };
@@ -933,7 +952,37 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           await continuation.onWaitReply?.(claimedWait, work.replyText, work.replyMsgId);
         } catch (err) {
           db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
-          throw err;
+          const ts = now();
+          const existingJob = db.getJob(jobId);
+          const prevRetries = Number(existingJob?.result?.retry_count ?? 0);
+          const nextRetries = (Number.isFinite(prevRetries) ? prevRetries : 0) + 1;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const maxRetries = 3;
+          if (nextRetries <= maxRetries) {
+            db.mergeJobResult(
+              jobId,
+              {
+                checkpoint: 'retry_queued',
+                retry_count: nextRetries,
+                next_retry_at: ts + waitRetryBackoffMs,
+                last_error: errMsg,
+              },
+              ts,
+            );
+            db.updateJob(jobId, { state: 'queued', heartbeat_at: ts });
+          } else {
+            db.mergeJobResult(
+              jobId,
+              {
+                checkpoint: 'retry_exhausted',
+                retry_count: nextRetries,
+                last_error: errMsg,
+              },
+              ts,
+            );
+            db.updateJob(jobId, { state: 'reported', heartbeat_at: ts });
+          }
+          return;
         }
         db.mergeJobResult(jobId, { checkpoint: 'completed' }, now());
         db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
@@ -965,10 +1014,31 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                   service: alert.service,
                   error: alert.error,
                 });
-          pendingSocAlerts.set(fp, alert);
+          const expectedGen = extractExpectedEpisodeGen(rawPayload);
           const fpRow = db.getFingerprint(fp);
-          const episodeGen = fpRow?.episode_gen ?? 1;
-          const owned = gate.verifyOwner(fp, jobId, episodeGen);
+          // R4-03: Require persisted matching non-recovered `episode_gen` — NEVER reclaim a recovered
+          // or superseded fingerprint episode!
+          if (
+            expectedGen === undefined ||
+            !fpRow ||
+            fpRow.recovered_at !== null ||
+            fpRow.episode_gen !== expectedGen
+          ) {
+            db.mergeJobResult(
+              jobId,
+              {
+                cancelled_reason: 'stale_or_recovered_soc_episode',
+                expected_episode_gen: expectedGen ?? null,
+                current_episode_gen: fpRow?.episode_gen ?? null,
+                recovered_at: fpRow?.recovered_at ?? null,
+              },
+              now(),
+            );
+            db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
+            return;
+          }
+          pendingSocAlerts.set(fp, alert);
+          const owned = gate.verifyOwner(fp, jobId, expectedGen);
           if (!owned) {
             const claim = gate.claimSingleFlight(
               fp,
@@ -976,8 +1046,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               's2_soc',
               now(),
               alert as unknown as Record<string, unknown>,
+              expectedGen,
             );
-            if (!claim.claimed) {
+            if (!claim.claimed || claim.record.episode_gen !== expectedGen) {
               db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
               return;
             }
@@ -992,8 +1063,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             await runClaimedSocAlert(
               fp,
               jobId,
-              episodeGen,
-              typeof rawPayload.mergedHits === 'number' ? rawPayload.mergedHits : (fpRow?.hits ?? 1),
+              expectedGen,
+              typeof rawPayload.mergedHits === 'number' ? rawPayload.mergedHits : (fpRow.hits ?? 1),
               alert as unknown as Record<string, unknown>,
             );
           }
@@ -1023,11 +1094,39 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
 
         if (resume.scenario === 's5_spec') {
-          const res = await specRunner.onRepoBound(resume, serviceId);
-          db.updateJob(jobId, {
-            state: res.ok ? 'done' : 'reported',
-            heartbeat_at: now(),
-          });
+          // R5 S5 single-owner guard: if parent spec is already implementing/done or in-flight,
+          // DO NOT launch a concurrent second implementation on the same worktree!
+          const targetSpecJobId = String(resume.payload.spec_job_id ?? resume.job_id);
+          const parentJob = db.getJob(targetSpecJobId);
+          const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
+          if (
+            inFlightSpecJobIds.has(targetSpecJobId) ||
+            parentStage === 'implementing' ||
+            parentStage === 'pr_ready' ||
+            parentJob?.state === 'done'
+          ) {
+            db.mergeJobResult(
+              jobId,
+              {
+                deduped_by_parent_spec: true,
+                parent_spec_job_id: targetSpecJobId,
+                checkpoint: 'deduped',
+              },
+              now(),
+            );
+            db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
+            return;
+          }
+          inFlightSpecJobIds.add(targetSpecJobId);
+          try {
+            const res = await specRunner.onRepoBound(resume, serviceId);
+            db.updateJob(jobId, {
+              state: res.ok ? 'done' : 'reported',
+              heartbeat_at: now(),
+            });
+          } finally {
+            inFlightSpecJobIds.delete(targetSpecJobId);
+          }
           return;
         }
       }
@@ -1127,22 +1226,34 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                   ...(typeof edits?.draft === 'string' ? { draft: edits.draft } : {}),
                 }
               : undefined;
-          const res = await (specRunner.onSpecApproved as (
-            id: string,
-            opts?: Record<string, unknown>,
-          ) => ReturnType<SpecJobRunner['onSpecApproved']>)(jobId, {
-            specMarkdownOverride: specOverride,
-            edits: specEdits,
-            pinnedTickets,
-            approvedSpecMarkdown,
-            hasOpPlan,
-          });
-          return {
-            ok: res.ok,
-            outcome: res.outcome,
-            error: res.error,
-            card: res.card,
-          };
+          if (inFlightSpecJobIds.has(jobId)) {
+            return {
+              ok: false,
+              outcome: 'failed',
+              error: 'spec_implementation_already_in_flight',
+            };
+          }
+          inFlightSpecJobIds.add(jobId);
+          try {
+            const res = await (specRunner.onSpecApproved as (
+              id: string,
+              opts?: Record<string, unknown>,
+            ) => ReturnType<SpecJobRunner['onSpecApproved']>)(jobId, {
+              specMarkdownOverride: specOverride,
+              edits: specEdits,
+              pinnedTickets,
+              approvedSpecMarkdown,
+              hasOpPlan,
+            });
+            return {
+              ok: res.ok,
+              outcome: res.outcome,
+              error: res.error,
+              card: res.card,
+            };
+          } finally {
+            inFlightSpecJobIds.delete(jobId);
+          }
         }
         const answers =
           edits?.answers && typeof edits.answers === 'object'
@@ -1248,7 +1359,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       return started.card;
     },
 
-    // P0-12, P1-09 & R3-19: Consistent DB state vs returned status even during shutdown!
+    // P0-12, P1-09, R3-19 & R4-03: Consistent DB state vs returned status even during shutdown,
+    // plus strict episode_gen / non-recovered guard on SOC bind continuation and single-owner guard on S5!
     onRepoBound: async (resume, serviceId) => {
       if (resume.scenario === 's2_soc') {
         const rawPayload = resume.payload;
@@ -1263,6 +1375,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                 service: alert.service,
                 error: alert.error,
               });
+        const expectedGen = extractExpectedEpisodeGen(rawPayload);
+        const fpRow = db.getFingerprint(fp);
+        if (
+          expectedGen === undefined ||
+          !fpRow ||
+          fpRow.recovered_at !== null ||
+          fpRow.episode_gen !== expectedGen
+        ) {
+          return {
+            status: 'skipped',
+            reason: 'stale_or_recovered_soc_episode',
+          };
+        }
         pendingSocAlerts.set(fp, alert);
         const resumedJobId = `${resume.job_id}_resumed_${now()}`;
 
@@ -1296,8 +1421,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           's2_soc',
           now(),
           alert as unknown as Record<string, unknown>,
+          expectedGen,
         );
-        if (!claim.claimed) {
+        if (!claim.claimed || claim.record.episode_gen !== expectedGen) {
           return {
             status: 'skipped',
             reason: 'fingerprint_busy_or_cooldown',
@@ -1309,7 +1435,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           scenario: 's2_soc',
           threadKey: `soc:${fp}`,
           fp,
-          episodeGen: claim.record.episode_gen,
+          episodeGen: expectedGen,
           work: {
             kind: 'repo_bound',
             resume,
@@ -1318,7 +1444,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         });
         if (status === 'skipped') {
           // If shutdown raced in, release fingerprint and keep durable job queued -> report 'queued'!
-          gate.releaseSingleFlight(fp, resumedJobId, 0, now(), claim.record.episode_gen);
+          gate.releaseSingleFlight(fp, resumedJobId, 0, now(), expectedGen);
           return { status: 'queued', job_id: resumedJobId };
         }
         return { status, job_id: resumedJobId };
@@ -1350,6 +1476,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
       if (resume.scenario === 's5_spec') {
         const specJobId = String(resume.payload.spec_job_id ?? resume.job_id);
+        const parentJob = db.getJob(specJobId);
+        const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
+        if (
+          inFlightSpecJobIds.has(specJobId) ||
+          parentStage === 'implementing' ||
+          parentStage === 'pr_ready' ||
+          parentJob?.state === 'done'
+        ) {
+          return {
+            status: 'skipped',
+            reason: 'spec_already_implementing',
+          };
+        }
         const resumedJobId = `${specJobId}_bind_${now()}`;
         const status = persistAndEnqueueJob({
           id: resumedJobId,
@@ -1565,32 +1704,34 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       getBookmarkedWhispers: (meetingId) => db.getMeetingDetails(meetingId).bookmarks,
       matchServicesByKeywords: (text) => router.routeAll({ text }).map((m) => m.service),
       spawnEar: options.spawnEar,
-      // R3-30 & R4-19: Route ALL unexpected exits (including signal deaths with `code === null` and spawn `error`s)
-      // through the unified per-meeting ear status tracker!
+      // R3-30 & R4-19: `MeetingJobRunner` ONLY invokes `onEarExited` for non-intentional exits or spawn
+      // errors (intentional `stopEar` suppresses this callback). Therefore EVERY invocation — including
+      // clean `code === 0, signal === null` when Python catches an external `SIGTERM`/`SIGINT` — MUST
+      // mark ear degraded via the unified per-meeting tracker!
       onEarExited: (meetingId: string, code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
-        if (error || signal || code !== 0) {
-          const alert = error
-            ? `spy-ear 启动或运行异常 (${error.message})，请检查系统音频录制权限`
-            : signal
-              ? `spy-ear 被信号异常终止 (signal=${signal})，请检查系统音频录制权限`
+        const alert = error
+          ? `spy-ear 启动或运行异常 (${error.message})，请检查系统音频录制权限`
+          : signal
+            ? `spy-ear 被信号异常终止 (signal=${signal})，请检查系统音频录制权限`
+            : code === 0
+              ? 'spy-ear 在会议结束前意外退出 (code=0，可能被外部信号终止)，请检查录制进程'
               : `spy-ear 意外退出 (code=${code ?? 'unknown'})，请检查系统音频录制权限`;
-          if (httpServer) {
-            httpServer.reportEarStatus({
-              meeting_id: meetingId,
-              ok: false,
-              alert,
-              ended: false,
-              updated_at: now(),
-            });
-          } else {
-            cards.setEarAlert(true);
-            bus.emit({
-              type: 'ear.status',
-              meeting_id: meetingId,
-              ok: false,
-              alert,
-            });
-          }
+        if (httpServer) {
+          httpServer.reportEarStatus({
+            meeting_id: meetingId,
+            ok: false,
+            alert,
+            ended: false,
+            updated_at: now(),
+          });
+        } else {
+          cards.setEarAlert(true);
+          bus.emit({
+            type: 'ear.status',
+            meeting_id: meetingId,
+            ok: false,
+            alert,
+          });
         }
       },
     } as MeetingJobPorts & { getCard?: (threadKey: string) => Card | null },
@@ -1606,14 +1747,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (target !== 'remote') return;
 
     remoteInterruptSent.add(card.thread_key);
-    // R4-21: Capture exact revision sent so attachFeishuMessage reconciles any concurrent local state change!
-    const sentPayloadSha = card.payload_sha;
+    // R4-21: Capture full remote render signature (state + lines + buttons + open_url + payload_sha)
+    // so attachFeishuMessage reconciles ANY concurrent remote-visible change including `detail.open_url`!
+    const sentRenderSig = computeFeishuRenderSignature(card);
     track(
       (async () => {
         try {
           const sent = await notifier.sendInterruptCard(card);
           if (sent?.messageId) {
-            cards.attachFeishuMessage(card.thread_key, sent.messageId, sentPayloadSha);
+            cards.attachFeishuMessage(card.thread_key, sent.messageId, sentRenderSig);
           } else {
             remoteInterruptSent.delete(card.thread_key);
           }
@@ -2257,10 +2399,18 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
-  // R3-14: Unbounded startup recovery of ALL `queued` AND interrupted `running` jobs across all work kinds!
+  // R3-14, R4-13 & R5 S5 single-owner restart recovery:
+  // Order non-`repo_bound` jobs BEFORE `repo_bound` child jobs so parent `s5_spec` implementing jobs
+  // claim durable ownership first and redundant child `repo_bound` jobs are deduplicated cleanly!
   const resumedQueuedJobIds: string[] = [];
-  const recoverableJobs = db.listAllJobsByStates(['queued', 'running']);
-  for (const job of recoverableJobs) {
+  const resumedSpecJobIds = new Set<string>();
+  const allRecoverable = db.listAllJobsByStates(['queued', 'running']);
+  const orderedRecoverable = [
+    ...allRecoverable.filter((j) => (j.result?.pending_work as { kind?: string } | undefined)?.kind !== 'repo_bound'),
+    ...allRecoverable.filter((j) => (j.result?.pending_work as { kind?: string } | undefined)?.kind === 'repo_bound'),
+  ];
+
+  for (const job of orderedRecoverable) {
     // Interrupted external write: preserve ambiguity rather than blindly re-executing!
     if (job.state === 'running' && job.result?.external_write_started === true) {
       db.mergeJobResult(job.id, { interrupted_external_write: true, checkpoint: 'ambiguous' }, now());
@@ -2268,7 +2418,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
 
-    // Interrupted S5 implementing stage: resume `onSpecApproved` with `{ resumeImplementing: true }` (R4-01)
+    // Interrupted S5 implementing stage: resume `onSpecApproved` with `{ resumeImplementing: true }` (R4-01 & R5)
     const specSess = job.result?.spec_session as
       | { stage?: string; jobId?: string; codexThread?: string | null }
       | undefined;
@@ -2278,6 +2428,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       specSess?.stage === 'implementing' &&
       specSess.jobId === job.id
     ) {
+      resumedSpecJobIds.add(job.id);
       resumedQueuedJobIds.push(job.id);
       enqueueLaneWork({
         id: job.id,
@@ -2285,12 +2436,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         scenario: 's5_spec',
         threadKey: job.thread_key,
         run: async () => {
-          await (specRunner.onSpecApproved as (
-            id: string,
-            opts?: Record<string, unknown>,
-          ) => ReturnType<SpecJobRunner['onSpecApproved']>)(job.id, {
-            resumeImplementing: true,
-          });
+          inFlightSpecJobIds.add(job.id);
+          try {
+            await (specRunner.onSpecApproved as (
+              id: string,
+              opts?: Record<string, unknown>,
+            ) => ReturnType<SpecJobRunner['onSpecApproved']>)(job.id, {
+              resumeImplementing: true,
+            });
+          } finally {
+            inFlightSpecJobIds.delete(job.id);
+          }
         },
       });
       continue;
@@ -2352,6 +2508,86 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
 
+    // R5 S5 restart single-owner check: deduplicate child `repo_bound` when parent spec is already
+    // resumed / implementing / pr_ready / done so two grill slots NEVER race on the same worktree!
+    if (work.kind === 'repo_bound' && work.resume.scenario === 's5_spec') {
+      const targetSpecJobId = String(work.resume.payload.spec_job_id ?? work.resume.job_id);
+      const parentJob = db.getJob(targetSpecJobId);
+      const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
+      if (
+        resumedSpecJobIds.has(targetSpecJobId) ||
+        parentStage === 'implementing' ||
+        parentStage === 'pr_ready' ||
+        parentJob?.state === 'done'
+      ) {
+        db.mergeJobResult(
+          job.id,
+          {
+            deduped_by_parent_spec: true,
+            parent_spec_job_id: targetSpecJobId,
+            checkpoint: 'deduped_on_restart',
+          },
+          now(),
+        );
+        db.updateJob(job.id, { state: 'done', heartbeat_at: now() });
+        continue;
+      }
+      resumedSpecJobIds.add(targetSpecJobId);
+    }
+
+    // R4-13: Wait reply continuations honor retry backoff & original outbound wait anchor!
+    if (work.kind === 'wait_reply') {
+      const liveWait = db.getWait(work.wait.job_id);
+      if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
+        db.mergeJobResult(job.id, { checkpoint: 'wait_anchor_gone' }, now());
+        db.updateJob(job.id, { state: 'cancelled', heartbeat_at: now() });
+        continue;
+      }
+      const nextRetryAt =
+        typeof job.result?.next_retry_at === 'number' && Number.isFinite(job.result.next_retry_at)
+          ? job.result.next_retry_at
+          : 0;
+      if (job.state === 'queued' && nextRetryAt > now()) {
+        // Still inside backoff window — keep `queued` for `tick()` without premature run!
+        continue;
+      }
+      const alreadyOwned =
+        liveWait.claim_job_id === job.id &&
+        liveWait.claim_reply_msg_id === work.replyMsgId;
+      const claimed =
+        alreadyOwned ||
+        db.claimWaitContinuation(
+          liveWait.job_id,
+          liveWait.after_msg_id,
+          job.id,
+          work.replyMsgId,
+          now(),
+        );
+      if (!claimed) {
+        continue;
+      }
+      if (job.state === 'running') {
+        db.mergeJobResult(job.id, { checkpoint: 'requeued_after_restart' }, now());
+        db.updateJob(job.id, { state: 'queued', heartbeat_at: now() });
+      }
+      const lane: BudgetLane =
+        job.result?.lane === 'reply' || job.result?.lane === 'fix' || job.result?.lane === 'grill'
+          ? job.result.lane
+          : job.scenario === 's3_meego'
+            ? 'fix'
+            : 'reply';
+      resumedQueuedJobIds.push(job.id);
+      persistAndEnqueueJob({
+        id: job.id,
+        lane,
+        scenario: job.scenario,
+        threadKey: job.thread_key,
+        work: { ...work, wait: liveWait },
+        skipCreate: true,
+      });
+      continue;
+    }
+
     if (job.state === 'running') {
       db.mergeJobResult(job.id, { checkpoint: 'requeued_after_restart' }, now());
       db.updateJob(job.id, { state: 'queued', heartbeat_at: now() });
@@ -2372,7 +2608,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       scenario: job.scenario,
       threadKey: job.thread_key,
       fp: job.fp ?? undefined,
-      episodeGen: work.kind === 's2_soc' ? work.episodeGen : undefined,
+      episodeGen:
+        work.kind === 's2_soc'
+          ? work.episodeGen
+          : work.kind === 'repo_bound' && work.resume.scenario === 's2_soc'
+            ? extractExpectedEpisodeGen(work.resume.payload)
+            : undefined,
       work,
       skipCreate: true,
     });
@@ -2380,6 +2621,53 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
   // R4-13: Release orphaned wait continuation claims whose continuation job is no longer queued/running!
   db.releaseStaleWaitClaims(new Set(resumedQueuedJobIds));
+
+  // R4-13: Periodically schedule due retryable `wait_reply` continuations under their original outbound anchor!
+  const scheduleDueRetryableWaitJobs = (ts: number): string[] => {
+    if (stopping) return [];
+    const dueJobs = db.listDueRetryableWaitJobs(ts);
+    const scheduled: string[] = [];
+    for (const job of dueJobs) {
+      if (scheduledJobIds.has(job.id)) continue;
+      const work = job.result?.pending_work as PendingJobWork | undefined;
+      if (!work || work.kind !== 'wait_reply') continue;
+      const liveWait = db.getWait(work.wait.job_id);
+      if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
+        db.mergeJobResult(job.id, { checkpoint: 'wait_anchor_gone' }, ts);
+        db.updateJob(job.id, { state: 'cancelled', heartbeat_at: ts });
+        continue;
+      }
+      const alreadyOwned =
+        liveWait.claim_job_id === job.id &&
+        liveWait.claim_reply_msg_id === work.replyMsgId;
+      const claimed =
+        alreadyOwned ||
+        db.claimWaitContinuation(
+          liveWait.job_id,
+          liveWait.after_msg_id,
+          job.id,
+          work.replyMsgId,
+          ts,
+        );
+      if (!claimed) continue;
+      const lane: BudgetLane =
+        job.result?.lane === 'reply' || job.result?.lane === 'fix' || job.result?.lane === 'grill'
+          ? job.result.lane
+          : job.scenario === 's3_meego'
+            ? 'fix'
+            : 'reply';
+      persistAndEnqueueJob({
+        id: job.id,
+        lane,
+        scenario: job.scenario,
+        threadKey: job.thread_key,
+        work: { ...work, wait: liveWait },
+        skipCreate: true,
+      });
+      scheduled.push(job.id);
+    }
+    return scheduled;
+  };
 
   let tickTimer: NodeJS.Timeout | null = null;
   let tickInFlight = false;
@@ -2389,6 +2677,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     const runPromise = (async (): Promise<RuntimeTickResult> => {
       if (stopping) {
         return { feishu: null, claimedSocFps: [], clock: null };
+      }
+
+      // R4-13: Re-claim & retry any due saved `wait_reply` continuations BEFORE polling & deadline sweeps!
+      try {
+        scheduleDueRetryableWaitJobs(now());
+      } catch {
+        // Best-effort retry scheduling.
       }
 
       // R3-16: Retry resolving canonical `oc_...` chat_id for any pending DM waits before polling!
@@ -2526,9 +2821,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
 
     // Clear in-memory queues (persisted SQLite `state = 'queued'` rows remain intact for restart recovery!)
-    laneQueues.reply.length = 0;
-    laneQueues.fix.length = 0;
-    laneQueues.grill.length = 0;
+    for (const q of [laneQueues.reply, laneQueues.fix, laneQueues.grill]) {
+      for (const item of q) {
+        scheduledJobIds.delete(item.id);
+      }
+      q.length = 0;
+    }
 
     larkWsSensor.stop();
 

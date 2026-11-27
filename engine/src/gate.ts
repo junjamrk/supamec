@@ -259,8 +259,9 @@ export class Gate {
     scenario: string = 's2_soc',
     now: number = this.now(),
     payload?: Record<string, unknown> | null,
+    expectedGen?: number,
   ): { claimed: boolean; record: ExtendedFingerprintRecord } {
-    return this.db.claimFingerprint(fp, jobId, now, scenario, payload);
+    return this.db.claimFingerprint(fp, jobId, now, scenario, payload, expectedGen);
   }
 
   flushDueGroupWaits(
@@ -287,7 +288,7 @@ export class Gate {
     }> = [];
     for (const item of due) {
       const jobId = makeJobId(item);
-      const res = this.db.claimFingerprint(item.fp, jobId, now, item.scenario);
+      const res = this.db.claimFingerprint(item.fp, jobId, now, item.scenario, undefined, item.episode_gen);
       if (res.claimed) {
         claimed.push({
           fp: item.fp,

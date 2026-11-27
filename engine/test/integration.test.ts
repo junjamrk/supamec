@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -124,11 +124,13 @@ function makeMockWorktree(): RepairWorktreePort & {
   let stage: 'red' | 'green' = 'red';
   let lastPushedSha: string | null = null;
   let currentBranchName = 'main';
+  let createdRepoRoot: string | null = null;
   return {
     async fetch() {},
-    async create(_repoPath, worktreePath, _baseBranch, branchName) {
+    async create(repoPath, worktreePath, _baseBranch, branchName) {
       stage = 'red';
       currentBranchName = branchName;
+      createdRepoRoot = repoPath;
       const testFile = join(worktreePath, 'test', 'feature.test.ts');
       mkdirSync(dirname(testFile), { recursive: true });
       writeFileSync(testFile, 'test("gray flag", () => {});\n', 'utf8');
@@ -181,9 +183,15 @@ function makeMockWorktree(): RepairWorktreePort & {
       return currentBranchName;
     },
     async resolveRepoRoot(wtPath) {
-      return wtPath;
+      const target = createdRepoRoot ?? wtPath;
+      try {
+        return realpathSync(target);
+      } catch {
+        return target;
+      }
     },
-    async createAtCommit(_repoPath, worktreePath, branchName) {
+    async createAtCommit(repoPath, worktreePath, branchName) {
+      createdRepoRoot = repoPath;
       currentBranchName = branchName;
       mkdirSync(worktreePath, { recursive: true });
     },
@@ -938,7 +946,10 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     });
 
     try {
-      // Run real FixJobRunner.runSocAlert with an unmatched rule -> emits real 🔀 Choose card with resume_after_bind!
+      // Claim SOC fingerprint episode first (matching production runtime flow) and run FixJobRunner.runSocAlert
+      // with an unmatched rule -> emits real 🔀 Choose card with resume_after_bind carrying `episodeGen`!
+      const bindClaim = runtime.gate.claimSingleFlight('fp_bind_resume', 'job_bind_init', 's2_soc', Date.now());
+      assert.equal(bindClaim.claimed, true);
       const unmatched = await runtime.fixRunner.runSocAlert(
         {
           chat_id: 'oc_alert',
@@ -952,9 +963,16 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
           raw_text: '规则: RC_NEW_RULE',
           received_at: Date.now(),
         },
-        { fp: 'fp_bind_resume', mergedHits: 0, channel: 'decide' },
+        {
+          fp: 'fp_bind_resume',
+          jobId: 'job_bind_init',
+          episodeGen: bindClaim.record.episode_gen,
+          mergedHits: 0,
+          channel: 'decide',
+        },
       );
       assert.equal(unmatched.status, 'unmatched_repo');
+      runtime.gate.releaseSingleFlight('fp_bind_resume', 'job_bind_init', 0, Date.now(), bindClaim.record.episode_gen);
       const bindCard = runtime.cards.get('soc:fp_bind_resume')!;
       const bindBtn = bindCard.buttons.find((b) => b.ops?.some((o) => o.op === 'config.bind_repo'))!;
 
@@ -2325,6 +2343,366 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       const resumedCard = rt2.cards.get('spec:spec_r4_11_crash');
       assert.ok(resumedCard !== null, 'Expected resumed S5 grill card after restart!');
       assert.equal(resumedCard.state, 'open');
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 5 R4-03 (recovered/stale S2 repo_bound cancelled without clearing recovered_at), R4-13 (failed wait_reply retries after backoff & finalizes wait on success), R4-19 (external SIGTERM clean code=0 ear exit alerts ear_alert), and S5 restart single-owner dedup (parent implementing + child repo_bound run ONCE)', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r5-rt-'));
+    const dbPath = join(stateDir, 'spy.db');
+    let nowMs = new Date(2026, 3, 15, 10, 0, 0).getTime();
+    const { notifier } = makeTrackingNotifier();
+
+    let waitAttempt = 0;
+    let socDiagnoseCalls = 0;
+    let specImplCalls = 0;
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('diagnose.json')) {
+          if (opts.prompt.includes('RC_R5_REC')) {
+            socDiagnoseCalls += 1;
+          }
+          waitAttempt += 1;
+          if (waitAttempt === 1) {
+            // 1st wait_reply attempt returns non-reproducible `report` -> fails wait continuation -> queues retry!
+            return {
+              ok: true,
+              threadId: 'th_r5_wait_1',
+              rawText: '{}',
+              output: {
+                reproducible: false,
+                summary: '首次排查暂无法复现',
+                root_cause: '暂时超时',
+                hypotheses: ['h1'],
+                evidence: ['e1'],
+                seam: 's1',
+                test_plan: 't1',
+                recommended_mitigation: 'none',
+                suspect_commit: '',
+                minimal_ask: '稍后重试',
+                ambiguity_kind: 'none',
+                ambiguity_question: '',
+                design_options: [],
+              } as T,
+            };
+          }
+          // 2nd attempt (retry after backoff) returns `choose` -> typed S3 continuation success -> finalizes wait!
+          return {
+            ok: true,
+            threadId: 'th_r5_wait_2',
+            rawText: '{}',
+            output: {
+              reproducible: true,
+              summary: '重试成功，请确认方案',
+              root_cause: '空指针校验缺失',
+              hypotheses: ['h1'],
+              evidence: ['e2'],
+              seam: 's1',
+              test_plan: 't1',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '',
+              ambiguity_kind: 'choose_design',
+              ambiguity_question: '选择哪个修复方案？',
+              design_options: [
+                { id: 'opt_a', label: '方案A', recommended: true, tradeoff: '低风险' },
+                { id: 'opt_b', label: '方案B', recommended: false, tradeoff: '大重构' },
+              ],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_r5_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'python3' && args.some((a) => a.endsWith('fetch_meego_context.py'))) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, status: 'fixing', closed: false, assignee: 'ou_me', module: '风控' }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'risk-gateway',
+          repo: stateDir,
+          match: { soc_rules: ['RC_R5_*'], meego_modules: ['风控'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.meego.only_assigned_to_me = false;
+    triggers.budget.lanes.grill = 2;
+
+    const earExitHolder: { cb: ((code: number | null, signal: NodeJS.Signals | null, err?: Error) => void) | null } = { cb: null };
+
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      waitRetryBackoffMs: 5_000,
+      spawnEar: (args) => {
+        earExitHolder.cb = (code, signal) => args.onExit?.(code, signal);
+        return { pid: 66666, waitForExit: new Promise(() => {}), kill: () => {} };
+      },
+    });
+
+    try {
+      // 1. R4-19: External SIGTERM handled cleanly by Python -> onEarExited(mtgId, 0, null) while meeting ended_at === null
+      //    MUST mark ear degraded (`ear_alert: true`, `ok: false`)!
+      rt1.db.upsertMeeting({
+        id: 'mtg_r5_ext_sigterm',
+        cal_event: null,
+        started_at: nowMs,
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_r5_ext_sigterm'),
+        whispers: 0,
+      });
+      await invokeInProcess(rt1.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      earExitHolder.cb?.(0, null);
+      const healthExt = (await invokeInProcess(rt1.httpServer.server, 'GET', '/api/health')).json() as {
+        ear_alert: boolean;
+        ear_status_by_meeting: Record<string, { ok: boolean; alert?: string }>;
+      };
+      assert.equal(healthExt.ear_alert, true, 'External clean code=0 exit before meeting end MUST raise ear_alert!');
+      assert.equal(healthExt.ear_status_by_meeting.mtg_r5_ext_sigterm?.ok, false);
+
+      // 2. R4-13: Failed S3 wait_reply continuation stays `queued` with retry backoff; advancing clock + tick() retries & succeeds -> deletes wait!
+      rt1.db.createJob({
+        id: 'job_s3_r5_retry',
+        scenario: 's3_meego',
+        fp: 'meego:9513',
+        thread_key: 'meego:9513',
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'waiting_reply',
+        codex_thread: 'th_prev_r5',
+      });
+      await rt1.cards.upsert({
+        thread_key: 'meego:9513',
+        job_id: 'job_s3_r5_retry',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['追问 R5'],
+        buttons: [{ id: 'ok', label: 'OK' }],
+        detail: {
+          scenario: 's3_meego',
+          meego_url: 'https://meego.feishu.cn/p/issue/detail/9513',
+          meego_id: '9513',
+          chat_id: 'oc_wait_r5',
+        },
+      });
+      rt1.db.upsertWait({
+        job_id: 'job_s3_r5_retry',
+        chat_id: 'oc_wait_r5',
+        after_msg_id: 'om_r5_anchor',
+        deadline: nowMs + 3_600_000,
+        nudged: 0,
+        target_user: 'ou_rep_r5',
+      });
+
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r5_reply_1',
+        chat_id: 'oc_wait_r5',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r5',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: '复现步骤：点击提交按钮',
+        create_time: nowMs,
+        mentions: [],
+      });
+      await rt1.flushPending();
+
+      const waitJobId = 'wait_job_s3_r5_retry_om_r5_reply_1';
+      const jobAfterFail1 = rt1.db.getJob(waitJobId)!;
+      assert.equal(jobAfterFail1.state, 'queued', 'Failed wait_reply job MUST stay queued for retry!');
+      assert.equal(jobAfterFail1.result?.retry_count, 1);
+      assert.ok(rt1.db.getWait('job_s3_r5_retry') !== null, 'Wait MUST be retained after failed attempt!');
+      assert.equal(rt1.db.getWait('job_s3_r5_retry')?.claim_job_id, null);
+
+      // Before backoff expires -> tick() MUST NOT retry prematurely!
+      nowMs += 1_000;
+      await rt1.tick();
+      await rt1.flushPending();
+      assert.equal(waitAttempt, 1);
+
+      // After backoff expires -> tick() re-claims wait under original anchor, retries, succeeds, and deletes wait!
+      nowMs += 10_000;
+      await rt1.tick();
+      await rt1.flushPending();
+      assert.equal(waitAttempt, 2);
+      assert.equal(rt1.db.getJob(waitJobId)?.state, 'done');
+      assert.equal(rt1.db.getWait('job_s3_r5_retry'), null, 'Wait MUST be finalized/deleted once retry succeeds!');
+
+      // 3. Seed R4-03 (queued S2 repo_bound for RECOVERED fp) AND S5 restart single-owner scenario BEFORE stopping rt1!
+      const recFp = rt1.gate.computeSocFingerprint({ rule_id: 'RC_R5_REC', service: 'risk-gateway', error: 'ErrRec' });
+      const recClaim = rt1.gate.claimSingleFlight(recFp, 'job_r5_soc_orig', 's2_soc', nowMs);
+      assert.equal(recClaim.claimed, true);
+      rt1.gate.cancelFingerprint(recFp, nowMs + 50);
+      assert.ok(rt1.db.getFingerprint(recFp)?.recovered_at !== null);
+
+      rt1.db.createJob({
+        id: 'job_r5_stale_soc_bind',
+        scenario: 's2_soc',
+        fp: recFp,
+        thread_key: `soc:${recFp}`,
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'queued',
+        round: 0,
+        codex_thread: null,
+        heartbeat_at: nowMs,
+        result: {
+          lane: 'fix',
+          pending_work: {
+            kind: 'repo_bound',
+            serviceId: 'risk-gateway',
+            resume: {
+              job_id: 'job_r5_soc_orig',
+              scenario: 's2_soc',
+              payload: {
+                fp: recFp,
+                episodeGen: recClaim.record.episode_gen,
+                alert: {
+                  chat_id: 'oc_soc',
+                  message_id: 'm_r5_rec',
+                  rule_id: 'RC_R5_REC',
+                  service: 'risk-gateway',
+                  error: 'ErrRec',
+                  recovered: false,
+                  is_p0: true,
+                  rate_per_min: 100,
+                  raw_text: 'RC_R5_REC',
+                  received_at: nowMs,
+                },
+              },
+            },
+          },
+        },
+        created_at: nowMs,
+      });
+
+      // Seed S5 parent job in `running/implementing` + child `repo_bound` job in `running` simultaneously!
+      const parentSpecId = 'spec_r5_single_owner';
+      rt1.db.createJob({
+        id: parentSpecId,
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: `spec:${parentSpecId}`,
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'running',
+        round: 1,
+        codex_thread: 'th_s5_owner',
+        heartbeat_at: nowMs,
+        result: {
+          spec_session: {
+            jobId: parentSpecId,
+            threadKey: `spec:${parentSpecId}`,
+            stage: 'implementing',
+            codexThread: 'th_s5_owner',
+          },
+        },
+        created_at: nowMs,
+      });
+      rt1.db.createJob({
+        id: `${parentSpecId}_bind_1`,
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: `spec:${parentSpecId}`,
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'running',
+        round: 0,
+        codex_thread: null,
+        heartbeat_at: nowMs,
+        result: {
+          lane: 'grill',
+          pending_work: {
+            kind: 'repo_bound',
+            serviceId: 'risk-gateway',
+            resume: {
+              job_id: parentSpecId,
+              scenario: 's5_spec',
+              payload: { spec_job_id: parentSpecId, unresolved_ticket_id: 't1', spec_markdown: '# spec' },
+            },
+          },
+        },
+        created_at: nowMs,
+      });
+    } finally {
+      await rt1.stop();
+    }
+
+    // Restart rt2 on SAME DB (with grill lane cap = 2!) -> verify BOTH R4-03 & S5 single-owner invariants!
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+    });
+    const origApprove = rt2.specRunner.onSpecApproved.bind(rt2.specRunner);
+    rt2.specRunner.onSpecApproved = (async (...args: Parameters<typeof origApprove>) => {
+      specImplCalls += 1;
+      return origApprove(...args);
+    }) as typeof rt2.specRunner.onSpecApproved;
+
+    try {
+      // Child bind job MUST have been deduplicated immediately during startup recovery (NOT queued alongside parent)!
+      assert.equal(rt2.resumedQueuedJobIds.includes('spec_r5_single_owner'), true);
+      assert.equal(rt2.resumedQueuedJobIds.includes('spec_r5_single_owner_bind_1'), false);
+      assert.equal(rt2.db.getJob('spec_r5_single_owner_bind_1')?.state, 'done');
+      assert.equal(rt2.db.getJob('spec_r5_single_owner_bind_1')?.result?.deduped_by_parent_spec, true);
+
+      await rt2.flushPending();
+
+      // R4-03: Queued S2 repo_bound for recovered fp MUST be cancelled, diagnose MUST NOT run, recovered_at MUST remain intact!
+      assert.equal(rt2.db.getJob('job_r5_stale_soc_bind')?.state, 'cancelled');
+      assert.equal(socDiagnoseCalls, 0);
+      const recFpCheck = rt2.gate.computeSocFingerprint({ rule_id: 'RC_R5_REC', service: 'risk-gateway', error: 'ErrRec' });
+      assert.ok(rt2.db.getFingerprint(recFpCheck)?.recovered_at !== null);
+      assert.equal(rt2.db.getFingerprint(recFpCheck)?.inflight_job, null);
+      // Confirm onSpecApproved ran at most once (single durable owner, never twice from parent + child bind!)
+      assert.ok(specImplCalls <= 1);
     } finally {
       await rt2.stop();
       rmSync(stateDir, { recursive: true, force: true });

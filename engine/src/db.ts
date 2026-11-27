@@ -82,7 +82,9 @@ export interface ExtendedLedgerRecord extends LedgerRecord {
 }
 
 export type StatefulUndoDescriptor = UndoDescriptor & {
-  status?: 'pending' | 'undoing' | 'undone' | 'failed';
+  status?: 'pending' | 'undoing' | 'undone' | 'failed' | 'uncertain';
+  undo_state?: 'uncertain';
+  undo_receipt?: Record<string, unknown>;
 };
 
 type SqlRow = Record<string, unknown>;
@@ -322,6 +324,40 @@ export class SpyDb {
         }
       }
     }
+
+    // R4-06: Backfill/release unique `idem_key` on pre-existing cancelled never-executed ledger rows!
+    this.releaseCancelledNeverExecutedIdemKeysInTx();
+  }
+
+  private releaseCancelledNeverExecutedIdemKeysInTx(): number {
+    const rows = this.db
+      .prepare(
+        `SELECT id, idem_key, receipt FROM ledger
+         WHERE claim_status = 'cancelled'
+           AND executed_at IS NULL
+           AND idem_key NOT LIKE '%:cancelled:%'`,
+      )
+      .all() as Array<{ id: string; idem_key: string; receipt: unknown }>;
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(
+      `UPDATE ledger SET idem_key = ?, receipt = ? WHERE id = ? AND claim_status = 'cancelled' AND executed_at IS NULL`,
+    );
+    let released = 0;
+    for (const r of rows) {
+      const existingReceipt = safeJsonParse<Record<string, unknown>>(r.receipt, {});
+      const originalIdemKey =
+        typeof existingReceipt.original_idem_key === 'string'
+          ? existingReceipt.original_idem_key
+          : r.idem_key;
+      const releasedKey = `${r.idem_key}:cancelled:${r.id}`;
+      const res = stmt.run(
+        releasedKey,
+        JSON.stringify({ ...existingReceipt, original_idem_key: originalIdemKey }),
+        r.id,
+      );
+      released += Number(res.changes);
+    }
+    return released;
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -576,9 +612,12 @@ export class SpyDb {
   }
 
   /**
-   * Exact atomic Single-Flight SQL lock (§5.3 + P0-06):
-   * UPDATE fingerprints SET inflight_job = ? WHERE fp = ? AND inflight_job IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)
-   * When 0 rows changed, increments `hits`.
+   * Exact atomic Single-Flight SQL lock (§5.3 + P0-06 + R4-03):
+   * - Requires `inflight_job IS NULL AND recovered_at IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)`
+   *   and optional `episode_gen = expectedGen` so a resumed/queued worker can NEVER revive a recovered
+   *   fingerprint or cross into a newer alert episode!
+   * - NEVER clears `recovered_at` (only `startFingerprintEpisode` on a brand-new alert clears `recovered_at`
+   *   and advances `episode_gen`!).
    */
   claimFingerprint(
     fp: string,
@@ -586,48 +625,78 @@ export class SpyDb {
     now: number = Date.now(),
     scenario: string = 's2_soc',
     payload?: Record<string, unknown> | null,
+    expectedGen?: number,
   ): { claimed: boolean; record: ExtendedFingerprintRecord } {
     const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
+    const expectedGenParam =
+      expectedGen !== undefined && Number.isFinite(expectedGen) ? expectedGen : null;
     return this.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO fingerprints
-           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
-           VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)`,
-        )
-        .run(fp, scenario, now, now, payloadJson);
+      if (expectedGenParam === null) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO fingerprints
+             (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
+             VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)`,
+          )
+          .run(fp, scenario, now, now, payloadJson);
+      }
 
       const res = this.db
         .prepare(
-          `UPDATE fingerprints SET inflight_job = ? WHERE fp = ? AND inflight_job IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)`,
+          `UPDATE fingerprints
+           SET inflight_job = ?
+           WHERE fp = ?
+             AND inflight_job IS NULL
+             AND recovered_at IS NULL
+             AND (cooldown_until IS NULL OR cooldown_until < ?)
+             AND (? IS NULL OR episode_gen = ?)`,
         )
-        .run(jobId, fp, now);
+        .run(jobId, fp, now, expectedGenParam, expectedGenParam);
 
       const claimed = Number(res.changes) === 1;
       if (!claimed) {
-        if (payloadJson !== null) {
-          this.db
-            .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
-            .run(now, payloadJson, fp);
-        } else {
-          this.db
-            .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
-            .run(now, fp);
+        // Only increment hits when the fingerprint is actively live (not recovered & not mismatched generation)
+        const existing = this.getFingerprint(fp);
+        if (existing && existing.recovered_at === null && (expectedGenParam === null || existing.episode_gen === expectedGenParam)) {
+          if (payloadJson !== null) {
+            this.db
+              .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
+              .run(now, payloadJson, fp);
+          } else {
+            this.db
+              .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
+              .run(now, fp);
+          }
         }
       } else {
         if (payloadJson !== null) {
           this.db
             .prepare(
-              'UPDATE fingerprints SET last_seen = ?, group_until = NULL, recovered_at = NULL, payload = ? WHERE fp = ?',
+              'UPDATE fingerprints SET last_seen = ?, group_until = NULL, payload = ? WHERE fp = ?',
             )
             .run(now, payloadJson, fp);
         } else {
           this.db
-            .prepare('UPDATE fingerprints SET last_seen = ?, group_until = NULL, recovered_at = NULL WHERE fp = ?')
+            .prepare('UPDATE fingerprints SET last_seen = ?, group_until = NULL WHERE fp = ?')
             .run(now, fp);
         }
       }
-      const record = this.getFingerprint(fp)!;
+      const record = this.getFingerprint(fp) ?? {
+        fp,
+        scenario,
+        group_until: null,
+        inflight_job: null,
+        cooldown_until: null,
+        hits: 0,
+        first_seen: now,
+        last_seen: now,
+        payload: payload ?? null,
+        recovered_at: null,
+        episode_gen: 0,
+        fix_attempts: 0,
+        base_sha: null,
+        red_locks: null,
+      };
       return { claimed, record };
     });
   }
@@ -1398,7 +1467,50 @@ export class SpyDb {
         );
       if (Number(res.changes) === 0) {
         const existing = this.getLedgerByIdemKey(record.idem_key)!;
-        return { inserted: false, record: existing };
+        // R4-06: Atomically reclaim/release a legacy cancelled, never-executed row occupying the original `idem_key`!
+        if (existing.claim_status === 'cancelled' && existing.executed_at === null) {
+          const releasedKey = `${existing.idem_key}:cancelled:${existing.id}`;
+          const nextReceipt = {
+            ...existing.receipt,
+            original_idem_key:
+              typeof existing.receipt.original_idem_key === 'string'
+                ? existing.receipt.original_idem_key
+                : existing.idem_key,
+          };
+          this.db
+            .prepare(
+              `UPDATE ledger SET idem_key = ?, receipt = ?
+               WHERE id = ? AND claim_status = 'cancelled' AND executed_at IS NULL`,
+            )
+            .run(releasedKey, JSON.stringify(nextReceipt), existing.id);
+
+          const retryRes = this.db
+            .prepare(
+              `INSERT OR IGNORE INTO ledger
+               (id, thread_key, choice, ops, payload_sha, idem_key, via, decided_at, executed_at, outcome, receipt, undo, claim_status, record_kind)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              record.id,
+              record.thread_key,
+              record.choice,
+              JSON.stringify(record.ops),
+              record.payload_sha,
+              record.idem_key,
+              record.via,
+              record.decided_at,
+              record.executed_at,
+              record.outcome,
+              JSON.stringify(record.receipt ?? {}),
+              record.undo === null ? null : JSON.stringify(record.undo),
+              claimStatus,
+              recordKind,
+            );
+          if (Number(retryRes.changes) === 1) {
+            return { inserted: true, record: this.getLedger(record.id)! };
+          }
+        }
+        return { inserted: false, record: this.getLedgerByIdemKey(record.idem_key) ?? existing };
       }
       return { inserted: true, record: this.getLedger(record.id)! };
     });
@@ -1425,7 +1537,8 @@ export class SpyDb {
 
   /**
    * R4-03: Authoritative alert-episode & recovery freshness check in SQLite.
-   * Rejects execution if the card's `alert_fp` has recovered (`recovered_at != null`) or moved to a newer `episode_gen`.
+   * For ANY actionable SOC card carrying `alert_fp`, REQUIRES a finite positive `episode_gen` AND a
+   * matching non-recovered fingerprint row at that exact generation (fail closed on legacy generation-less cards!).
    */
   checkCardAlertFreshness(card: Card): { fresh: true } | { fresh: false; reason: string; recovered?: boolean } {
     const alertFp = card.detail.alert_fp ?? card.detail.freshness?.alert_fp;
@@ -1433,12 +1546,22 @@ export class SpyDb {
     if (card.detail.alert_recovered === true) {
       return { fresh: false, reason: '告警已自动恢复', recovered: true };
     }
+    const expectedGen = card.detail.episode_gen ?? card.detail.freshness?.episode_gen;
+    if (typeof expectedGen !== 'number' || !Number.isFinite(expectedGen) || expectedGen <= 0) {
+      return {
+        fresh: false,
+        reason: '告警卡片缺少周期代数（episode_gen），需重新确认',
+        recovered: false,
+      };
+    }
     const fpRec = this.getFingerprint(alertFp);
-    if (fpRec && fpRec.recovered_at !== null && fpRec.recovered_at !== undefined) {
+    if (!fpRec) {
+      return { fresh: false, reason: '告警周期状态不存在，需重新确认', recovered: false };
+    }
+    if (fpRec.recovered_at !== null && fpRec.recovered_at !== undefined) {
       return { fresh: false, reason: '告警已自动恢复', recovered: true };
     }
-    const expectedGen = card.detail.episode_gen ?? card.detail.freshness?.episode_gen;
-    if (expectedGen !== undefined && fpRec && fpRec.episode_gen !== expectedGen) {
+    if (fpRec.episode_gen !== expectedGen) {
       return { fresh: false, reason: '告警已进入新周期', recovered: false };
     }
     return { fresh: true };
@@ -1638,7 +1761,10 @@ export class SpyDb {
       const rows = this.db
         .prepare(`SELECT id, idem_key, receipt FROM ledger WHERE claim_status = 'pending'`)
         .all() as Array<{ id: string; idem_key: string; receipt: unknown }>;
-      return this.cancelPendingRowsInTx(rows, reason);
+      const cancelled = this.cancelPendingRowsInTx(rows, reason);
+      // R4-06: Also release `idem_key` on any pre-existing cancelled never-executed rows!
+      this.releaseCancelledNeverExecutedIdemKeysInTx();
+      return cancelled;
     });
   }
 
@@ -1725,13 +1851,13 @@ export class SpyDb {
   }
 
   /**
-   * P1-12: Atomically persists a single descriptor's reversal result by ID without clobbering
-   * concurrent updates to other descriptors in the same ledger row.
+   * P1-12 & R4-07: Atomically persists a single descriptor's reversal result by ID without clobbering
+   * concurrent updates to other descriptors. Preserves `uncertain` undo state (NEVER resetting back to `pending`!).
    */
   finalizeUndoDescriptor(
     ledgerId: string,
     descriptorId: string,
-    result: { ok: boolean; undoneAt?: number },
+    result: { ok: boolean; undoneAt?: number; uncertain?: boolean; receipt?: Record<string, unknown> },
   ): StatefulUndoDescriptor[] | null {
     return this.transaction(() => {
       const ledger = this.getLedger(ledgerId);
@@ -1746,6 +1872,13 @@ export class SpyDb {
         target.undone = true;
         target.undone_at = result.undoneAt ?? Date.now();
         target.status = 'undone';
+        delete target.undo_state;
+        if (result.receipt) target.undo_receipt = result.receipt;
+      } else if (result.uncertain) {
+        target.undone = false;
+        target.status = 'uncertain';
+        target.undo_state = 'uncertain';
+        if (result.receipt) target.undo_receipt = result.receipt;
       } else {
         target.undone = false;
         target.status = 'pending';
@@ -2091,11 +2224,40 @@ export class SpyDb {
     return rows.map((r) => this.mapWait(r));
   }
 
-  updateWaitChatId(jobId: string, canonicalChatId: string): boolean {
-    const res = this.db
-      .prepare('UPDATE waits SET chat_id = ? WHERE job_id = ?')
-      .run(canonicalChatId, jobId);
+  /**
+   * R4-12: Conditions chat_id healing on the exact original outbound anchor `after_msg_id`
+   * so a late lookup NEVER overwrites a replacement wait!
+   */
+  updateWaitChatId(
+    jobId: string,
+    canonicalChatId: string,
+    expectedAfterMsgId?: string,
+  ): boolean {
+    const res =
+      expectedAfterMsgId !== undefined
+        ? this.db
+            .prepare('UPDATE waits SET chat_id = ? WHERE job_id = ? AND after_msg_id = ?')
+            .run(canonicalChatId, jobId, expectedAfterMsgId)
+        : this.db
+            .prepare('UPDATE waits SET chat_id = ? WHERE job_id = ?')
+            .run(canonicalChatId, jobId);
     return Number(res.changes) === 1;
+  }
+
+  /**
+   * R4-13: Lists queued `wait_reply` continuation jobs whose retry backoff has elapsed (`next_retry_at <= now`).
+   */
+  listDueRetryableWaitJobs(now: number = Date.now()): JobRecord[] {
+    const queued = this.listAllJobsByStates(['queued']);
+    return queued.filter((job) => {
+      const work = job.result?.pending_work as { kind?: string } | undefined;
+      if (!work || work.kind !== 'wait_reply') return false;
+      const nextRetryAt = job.result?.next_retry_at;
+      if (typeof nextRetryAt === 'number' && Number.isFinite(nextRetryAt)) {
+        return nextRetryAt <= now;
+      }
+      return true;
+    });
   }
 
   /**

@@ -115,6 +115,28 @@ export function computeCardPayloadSha(input: {
   return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
 }
 
+/**
+ * R4-21: Complete signature over EVERY field that affects the rendered remote Feishu card
+ * (including `state`, `detail.open_url`, `links`, `grant_offer`, `collapse_reason`, `last_outcome`, `payload_sha`).
+ */
+export function computeFeishuRenderSignature(card: Card): string {
+  const canonical = stableStringify({
+    thread_key: card.thread_key,
+    type: card.type,
+    channel: card.channel,
+    state: card.state,
+    lines: card.lines,
+    buttons: card.buttons,
+    links: card.links,
+    grant_offer: card.grant_offer,
+    payload_sha: card.payload_sha,
+    open_url: card.detail.open_url ?? null,
+    collapse_reason: card.detail.collapse_reason ?? null,
+    last_outcome: card.detail.last_outcome ?? null,
+  });
+  return `sig:${createHash('sha256').update(canonical).digest('hex').slice(0, 24)}`;
+}
+
 function outcomeStatusText(state: CardState, outcome?: LedgerOutcome, collapseReason?: string): string {
   if (state === 'collapsed') {
     if (outcome === 'undone') return '状态：已撤销';
@@ -593,24 +615,25 @@ export class CardStore {
 
   /**
    * R4-21: Attaches the newly sent Feishu `message_id` and immediately enqueues a canonical patch
-   * if the persisted card has already closed/collapsed or advanced to a different `payload_sha`
-   * while the initial send was in flight (or if `sentPayloadSha` was omitted).
+   * if ANY rendered field of the persisted card (including `state`, `payload_sha`, `detail.open_url`,
+   * `links`, `buttons`, `lines`, `grant_offer`) changed while the initial send was in flight!
    */
   attachFeishuMessage(
     threadKey: string,
     feishuMsgId: string,
-    sentPayloadSha?: string,
+    sentPayloadShaOrSig?: string,
   ): Card | null {
     this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
     const updated = this.db.getCard(threadKey);
     if (updated) {
       this.bus.emit({ type: 'card.upsert', card: updated });
-      if (
-        this.notifier &&
-        (updated.state !== 'open' ||
-          !sentPayloadSha ||
-          updated.payload_sha !== sentPayloadSha)
-      ) {
+      const currentRenderSig = computeFeishuRenderSignature(updated);
+      const needsPatch =
+        !sentPayloadShaOrSig ||
+        (sentPayloadShaOrSig.startsWith('sig:')
+          ? currentRenderSig !== sentPayloadShaOrSig
+          : updated.state !== 'open' || updated.payload_sha !== sentPayloadShaOrSig);
+      if (this.notifier && needsPatch) {
         void this.scheduleFeishuPatch(feishuMsgId, threadKey);
       }
     }

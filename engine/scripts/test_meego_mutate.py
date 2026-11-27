@@ -259,6 +259,87 @@ class TestMeegoMutate(unittest.TestCase):
         self.assertEqual(out_biz["status"], "error")
         self.assertFalse(out_biz["uncertain"])
 
+    def test_r4_07_check_comment_paginates_and_classifies_500_as_uncertain(self) -> None:
+        parser = meego_mutate.build_parser()
+
+        class PaginatedCheckClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+                self.paths: list[str] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.paths.append(path)
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_chk"}}
+                if "page_num=1" in path:
+                    return {
+                        "err_code": 0,
+                        "data": {"items": [{"id": f"other_{i}"} for i in range(200)], "has_more": True},
+                    }
+                return {
+                    "err_code": 0,
+                    "data": {"items": [{"id": "cmt_target_2"}], "has_more": False},
+                }
+
+        args_found = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "cmt_target_2"]
+        )
+        res_found = meego_mutate.run_mutation(args_found, env=self.ENV, client_factory=PaginatedCheckClient)
+        self.assertTrue(res_found["ok"])
+        self.assertEqual(res_found["status"], "ok")
+        self.assertTrue(res_found["exists"])
+
+        args_missing = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "cmt_gone"]
+        )
+        res_missing = meego_mutate.run_mutation(args_missing, env=self.ENV, client_factory=PaginatedCheckClient)
+        self.assertTrue(res_missing["ok"])
+        self.assertFalse(res_missing["exists"])
+
+        # HTTP 500 during check-comment via CLI -> status: "uncertain"
+        orig_client = meego_mutate.Client
+
+        class FakeResp:
+            def __init__(self, body: dict):
+                self.status = 200
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Fail500Opener:
+            def open(self, req, timeout=25):
+                if "/plugin_token" in req.full_url:
+                    return FakeResp({"err_code": 0, "data": {"token": "tok_1"}})
+                raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, None)
+
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(meego_mutate.os.environ, self.ENV, clear=False),
+            mock.patch.object(
+                meego_mutate,
+                "Client",
+                side_effect=lambda host: orig_client(host, opener=Fail500Opener()),
+            ),
+            contextlib.redirect_stdout(buf),
+        ):
+            code = meego_mutate.main(
+                ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "cmt_500"]
+            )
+        out = json.loads(buf.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual(out["status"], "uncertain")
+        self.assertTrue(out["uncertain"])
+
 
 if __name__ == "__main__":
     unittest.main()

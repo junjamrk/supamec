@@ -114,8 +114,8 @@ def _extract_state(data: Any, fallback_requested: str = "") -> str:
 
 
 def _is_ambiguous_write_error(exc: MeegoError) -> bool:
-    write_steps = {"comment_create", "comment_delete", "state_change"}
-    if exc.step not in write_steps:
+    tracked_steps = {"comment_create", "comment_delete", "comment_check", "state_change"}
+    if exc.step not in tracked_steps:
         return False
     # Definite rejections (business error codes or explicit 4xx other than 408 timeout) are NOT uncertain.
     if exc.reason in {
@@ -243,6 +243,65 @@ def run_mutation(
             "attempts": client.attempts,
         }
 
+    if args.command == "check-comment":
+        comment_id = (args.comment_id or "").strip()
+        if not comment_id:
+            raise MeegoError("missing_comment_id", "comment_check")
+        page_size = 200
+        max_pages = 50
+        exists = False
+        for page_num in range(1, max_pages + 1):
+            path = (
+                f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}"
+                f"/comments?page_size={page_size}&page_num={page_num}"
+            )
+            resp = _call_write_request(
+                client,
+                "comment_check",
+                path,
+                None,
+                user_key=caller_key,
+                method="GET",
+            )
+            data = resp.get("data")
+            items: list[Any]
+            has_more: bool | None = None
+            if isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                raw_items = data.get("items")
+                if not isinstance(raw_items, list):
+                    raw_items = data.get("comments")
+                if not isinstance(raw_items, list):
+                    raw_items = data.get("list")
+                if not isinstance(raw_items, list):
+                    raise MeegoError("invalid_api_response", "comment_check")
+                items = raw_items
+                if isinstance(data.get("has_more"), bool):
+                    has_more = data["has_more"]
+            else:
+                raise MeegoError("invalid_api_response", "comment_check")
+
+            for entry in items:
+                if isinstance(entry, dict):
+                    cid = _extract_comment_id(entry)
+                    if cid and cid == comment_id:
+                        exists = True
+                        break
+            if exists:
+                break
+            if has_more is False or len(items) < page_size:
+                break
+        return {
+            "ok": True,
+            "status": "ok",
+            "action": "check-comment",
+            "work_item_id": work_item_id,
+            "comment_id": comment_id,
+            "exists": exists,
+            "attempts": client.attempts,
+        }
+
     if args.command == "transition":
         target_state = (args.state or "").strip()
         if not target_state:
@@ -299,6 +358,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_delete = sub.add_parser("delete-comment", help="Delete a comment on a Meego work item")
     add_common(p_delete)
     p_delete.add_argument("--comment-id", required=True, help="Comment ID to delete")
+
+    p_check = sub.add_parser("check-comment", help="Check whether a comment still exists on a Meego work item")
+    add_common(p_check)
+    p_check.add_argument("--comment-id", required=True, help="Comment ID to verify")
 
     p_trans = sub.add_parser("transition", help="Transition a Meego work item state")
     add_common(p_trans)

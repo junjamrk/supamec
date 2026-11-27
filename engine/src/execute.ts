@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { EventBus } from './bus.js';
 import { stableStringify, type CardStore } from './cards.js';
@@ -117,9 +117,10 @@ type InternalProvenance = HumanVia | typeof GRANT_PROVENANCE;
 
 const LARK_ASSIGNEE_ID_RE = /^(ou_|cli_)[A-Za-z0-9_-]+$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
-// R3-29: Only `lark-cli 1.0.50`-valid direct due formats (ISO 8601 instant, plain YYYY-MM-DD, or 13-digit ms timestamp)
+// R3-29 & R4-20: Only `lark-cli 1.0.50`-valid direct due formats (ISO 8601 instant with fractional
+// seconds permitted ONLY after `:ss`, plain YYYY-MM-DD, or 13-digit ms timestamp)
 const LARK_DIRECT_DUE_RE =
-  /^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})|\d{4}-\d{2}-\d{2}|\d{13})$/;
+  /^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})|\d{4}-\d{2}-\d{2}|\d{13})$/;
 
 type ExtendedWorktreePort = WorktreePort & {
   pushRefspec?: (worktreePath: string, sha: string, branch: string) => Promise<void>;
@@ -712,7 +713,7 @@ export function isValidDirectLarkDue(raw: string): boolean {
     return isValidCalendarYmd(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3]));
   }
   const iso = raw.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$/,
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|([+-])(\d{2}):(\d{2}))$/,
   );
   if (!iso) return false;
   const year = Number(iso[1]);
@@ -733,17 +734,42 @@ export function isValidDirectLarkDue(raw: string): boolean {
 }
 
 /**
- * P1-16, R3-29 & R4-20: Normalizes due-date inputs to ONLY `lark-cli 1.0.50`-accepted formats
- * with strict calendar date & timezone offset validation:
- * - Plain `YYYY-MM-DD` (NEVER `date:YYYY-MM-DD` or `relative:+Nd`, rejects impossible dates like `2026-02-31`!)
- * - ISO 8601 `YYYY-MM-DDTHH:mm:ss±HH:MM` (offset resolved AT target local wall time!)
+ * P1-16, R3-29 & R4-20: SINGLE authoritative due-date normalizer shared by producers (`jobs/reply.ts`,
+ * `jobs/meeting.ts`) and executor (`execute.ts`). Emits ONLY `lark-cli 1.0.50`-accepted formats with
+ * strict calendar date, RFC 3339 fractional-second (`:ss.fff` only), and timezone offset validation:
+ * - Plain `YYYY-MM-DD` (rejects impossible dates like `2026-02-31` and never falls through on bad ISO!)
+ * - ISO 8601 `YYYY-MM-DDTHH:mm:ss±HH:MM` (offset resolved AT target local wall time for DST!)
  * - 13-digit ms timestamp
+ * Accepts both `(rawDue, nowMs?, timeZone?)` and `(rawDue, timeZone, nowMs?)` argument orders.
  */
 export function normalizeTodoDue(
   rawDue: unknown,
-  nowMs: number = Date.now(),
-  timeZone: string = 'Asia/Shanghai',
+  nowMs?: number,
+  timeZone?: string,
+): string | undefined;
+export function normalizeTodoDue(
+  rawDue: unknown,
+  timeZone: string,
+  nowMs?: number,
+): string | undefined;
+export function normalizeTodoDue(
+  rawDue: unknown,
+  nowMsOrTimeZone?: number | string,
+  timeZoneOrNowMs?: string | number,
 ): string | undefined {
+  const nowMs =
+    typeof nowMsOrTimeZone === 'number'
+      ? nowMsOrTimeZone
+      : typeof timeZoneOrNowMs === 'number'
+        ? timeZoneOrNowMs
+        : Date.now();
+  const timeZone =
+    typeof nowMsOrTimeZone === 'string'
+      ? nowMsOrTimeZone
+      : typeof timeZoneOrNowMs === 'string'
+        ? timeZoneOrNowMs
+        : 'Asia/Shanghai';
+
   if (typeof rawDue === 'number' && Number.isFinite(rawDue) && rawDue > 1e12) {
     return String(Math.round(rawDue));
   }
@@ -753,6 +779,19 @@ export function normalizeTodoDue(
 
   if (LARK_DIRECT_DUE_RE.test(trimmed)) {
     return isValidDirectLarkDue(trimmed) ? trimmed : undefined;
+  }
+
+  // R4-20: Any date/ISO-prefixed string that failed strict direct validation MUST NOT fall through
+  // into Chinese relative/hour parsing (e.g. `2026-11-28T09:30.5Z` or `2026-02-31` MUST return undefined!).
+  if (/^\d{4}-\d{1,2}-\d{1,2}(?:$|[T\s])/.test(trimmed)) {
+    const looseYmd = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (looseYmd?.[1] && looseYmd[2] && looseYmd[3]) {
+      const y = Number(looseYmd[1]);
+      const m = Number(looseYmd[2]);
+      const d = Number(looseYmd[3]);
+      return isValidCalendarYmd(y, m, d) ? formatYmd(y, m, d) : undefined;
+    }
+    return undefined;
   }
 
   // Convert legacy `date:YYYY-MM-DD` -> plain `YYYY-MM-DD` accepted by lark-cli 1.0.50 (strict calendar validation!)
@@ -787,21 +826,63 @@ export function normalizeTodoDue(
     return `${map.get('year')}-${map.get('month')}-${map.get('day')}T${map.get('hour')}:${map.get('minute')}:${map.get('second')}${offset}`;
   }
 
-  if (/^(?:今天|今日)(?:下班|晚[上间]|前)?$/.test(trimmed)) {
+  // Relative day expressions: `+3d` or `3天后`
+  const relDaysMatch = trimmed.match(/^(?:\+(\d+)d|(\d+)\s*天后)$/i);
+  if (relDaysMatch) {
+    const qty = Number(relDaysMatch[1] ?? relDaysMatch[2]);
+    if (Number.isFinite(qty) && qty >= 0 && qty <= 3650) {
+      const { year, month, day } = getYmdInTimezone(nowMs, timeZone);
+      return addCalendarDaysYmd(year, month, day, qty);
+    }
+    return undefined;
+  }
+
+  // Explicit Chinese / local clock expressions (anchored so arbitrary timestamps never match!)
+  // Supports e.g. `16 点`, `今天 18:30`, `明天下午3点半`, `今晚9点`, `后天 10:15前`
+  const clockMatch = trimmed.match(
+    /^(今天|今日|今晚|明天|明日|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{2})|点(?:\s*(\d{1,2})\s*分?|(半))?)(?:前)?$/,
+  );
+  if (clockMatch && clockMatch[3]) {
+    const dayTok = clockMatch[1] ?? '';
+    const period = clockMatch[2] ?? '';
+    let hour = Number(clockMatch[3]);
+    const minute = clockMatch[4]
+      ? Number(clockMatch[4])
+      : clockMatch[5]
+        ? Number(clockMatch[5])
+        : clockMatch[6]
+          ? 30
+          : 0;
+    if ((period === '下午' || period === '晚上' || dayTok === '今晚') && hour >= 1 && hour <= 11) {
+      hour += 12;
+    }
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      const dayOffset =
+        dayTok === '明天' || dayTok === '明日' ? 1 : dayTok === '后天' ? 2 : 0;
+      const { year, month, day } = getYmdInTimezone(nowMs, timeZone);
+      const targetYmd = addCalendarDaysYmd(year, month, day, dayOffset);
+      const [ty, tm, td] = targetYmd.split('-').map(Number);
+      const offset = resolveOffsetForLocalWallTime(ty!, tm!, td!, hour, minute, 0, timeZone);
+      return `${targetYmd}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00${offset}`;
+    }
+    return undefined;
+  }
+
+  if (/^(?:(?:今天|今日)(?:下班|晚[上间]|内|前)?|今晚|EOD|today)$/i.test(trimmed)) {
     const { year, month, day } = getYmdInTimezone(nowMs, timeZone);
     const offset = resolveOffsetForLocalWallTime(year, month, day, 18, 0, 0, timeZone);
     return `${formatYmd(year, month, day)}T18:00:00${offset}`;
   }
-  if (/^(?:明天|明日)/.test(trimmed)) {
+  if (/^(?:明天|明日|tomorrow)$/i.test(trimmed)) {
     const { year, month, day } = getYmdInTimezone(nowMs, timeZone);
     return addCalendarDaysYmd(year, month, day, 1);
   }
-  if (/^后天/.test(trimmed)) {
+  if (/^后天$/.test(trimmed)) {
     const { year, month, day } = getYmdInTimezone(nowMs, timeZone);
     return addCalendarDaysYmd(year, month, day, 2);
   }
 
-  const weekdayMatch = trimmed.match(/^(下)?周([一二三四五六日天])$/);
+  const weekdayMatch = trimmed.match(/^(下)?(?:本)?(?:周|星期)([一二三四五六日天])$/);
   if (weekdayMatch && weekdayMatch[2]) {
     const cnMap: Record<string, number> = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
     const targetDow = cnMap[weekdayMatch[2]] ?? 1;
@@ -2125,7 +2206,8 @@ export class ActionExecutor {
       }
       for (const rec of records) {
         const recMsgId = extractStringField(rec, ['message_id', 'msg_id', 'id']);
-        if (recMsgId && recMsgId !== messageId) continue;
+        // R4-12: Require exact message_id equality (reject records with missing or mismatched message_id!)
+        if (!recMsgId || recMsgId !== messageId) continue;
         const cid = extractStringField(rec, ['chat_id']);
         if (cid && cid.startsWith('oc_')) {
           return cid;
@@ -2138,8 +2220,9 @@ export class ActionExecutor {
   }
 
   /**
-   * R3-16: Retries resolving canonical `oc_...` `chat_id` for a DM wait whose initial send receipt
-   * did not return a `chat_id`. Updates `waits.chat_id` in SQLite once resolved.
+   * R3-16 & R4-12: Retries resolving canonical `oc_...` `chat_id` for a DM wait whose initial send receipt
+   * did not return a `chat_id`. Updates `waits.chat_id` in SQLite conditioned on the exact outbound anchor
+   * `(job_id, after_msg_id)` so a late lookup NEVER overwrites a replacement wait!
    */
   async resolveWaitChatId(wait: WaitRecord): Promise<string | null> {
     if (wait.chat_id && wait.chat_id.startsWith('oc_')) {
@@ -2148,8 +2231,8 @@ export class ActionExecutor {
     if (!wait.after_msg_id) return null;
     const resolved = await this.lookupCanonicalChatIdForMessage(wait.after_msg_id);
     if (resolved && resolved.startsWith('oc_')) {
-      this.db.updateWaitChatId(wait.job_id, resolved);
-      return resolved;
+      const updated = this.db.updateWaitChatId(wait.job_id, resolved, wait.after_msg_id);
+      return updated ? resolved : null;
     }
     return null;
   }
@@ -2168,6 +2251,11 @@ export class ActionExecutor {
     }
   }
 
+  private isGhBinary(bin: string): boolean {
+    const base = basename(bin.trim()).toLowerCase();
+    return base === 'gh' || base === 'gh.exe';
+  }
+
   private buildPrCreateArgv(
     title: string,
     bodyFile: string,
@@ -2183,29 +2271,125 @@ export class ActionExecutor {
     const bin = parts[0];
     if (!bin) throw new Error('Invalid repos.defaults.pr_create template');
     const rawArgs = parts.slice(1);
-    // R3-10 & R4-08: Strip ANY pre-configured/conflicting `--head`/`-H`/`--base`/`-B` flags from template
-    // and ALWAYS enforce the exact approved `branch` & `baseBranch`!
-    const sanitized: string[] = [];
+
+    // R3-10 & R4-08: Detect `gh` by executable basename (works for `/usr/local/bin/gh`, `/opt/homebrew/bin/gh`, `gh.exe`, `gh`)!
+    // For `gh pr create`: strip ANY pre-configured/conflicting `--head`/`-H`/`--base`/`-B` flags and restore approved refs.
+    // For non-`gh` custom wrappers: validate explicit ref flags against approved `branch`/`baseBranch` without stripping!
+    const isGh = this.isGhBinary(bin);
+    const prIdx = rawArgs.indexOf('pr');
+    const isGhPrCreate = isGh && prIdx >= 0 && rawArgs[prIdx + 1] === 'create';
+
+    if (isGhPrCreate) {
+      const sanitized: string[] = [];
+      for (let i = 0; i < rawArgs.length; i += 1) {
+        const arg = rawArgs[i]!;
+        if (arg === '--head' || arg === '-H' || arg === '--base' || arg === '-B') {
+          i += 1; // skip paired value
+          continue;
+        }
+        if (
+          arg.startsWith('--head=') ||
+          arg.startsWith('--base=') ||
+          (arg.startsWith('-H') && arg.length > 2) ||
+          (arg.startsWith('-B') && arg.length > 2)
+        ) {
+          continue;
+        }
+        sanitized.push(arg);
+      }
+      sanitized.push('--head', branch, '--base', baseBranch);
+      return { bin, args: sanitized };
+    }
+
     for (let i = 0; i < rawArgs.length; i += 1) {
       const arg = rawArgs[i]!;
-      if (arg === '--head' || arg === '-H' || arg === '--base' || arg === '-B') {
-        i += 1; // skip paired value
-        continue;
+      if (arg === '--head' || arg === '-H') {
+        const val = rawArgs[i + 1] ?? '';
+        if (val && val !== branch) {
+          throw new Error(`pr_create template head ref "${val}" conflicts with approved branch "${branch}"`);
+        }
+        i += 1;
+      } else if (arg.startsWith('--head=')) {
+        const val = arg.slice('--head='.length);
+        if (val && val !== branch) {
+          throw new Error(`pr_create template head ref "${val}" conflicts with approved branch "${branch}"`);
+        }
+      } else if (arg === '--base' || arg === '-B') {
+        const val = rawArgs[i + 1] ?? '';
+        if (val && val !== baseBranch) {
+          throw new Error(`pr_create template base ref "${val}" conflicts with approved base_branch "${baseBranch}"`);
+        }
+        i += 1;
+      } else if (arg.startsWith('--base=')) {
+        const val = arg.slice('--base='.length);
+        if (val && val !== baseBranch) {
+          throw new Error(`pr_create template base ref "${val}" conflicts with approved base_branch "${baseBranch}"`);
+        }
       }
-      if (
-        arg.startsWith('--head=') ||
-        arg.startsWith('--base=') ||
-        (arg.startsWith('-H') && arg.length > 2) ||
-        (arg.startsWith('-B') && arg.length > 2)
-      ) {
-        continue;
+    }
+    return { bin, args: rawArgs };
+  }
+
+  /**
+   * R4-08: Pushes the exact reviewed SHA and ALWAYS performs remote readback via `remoteHeadSha`,
+   * even when `pushRefspec` times out or errors. If remote readback confirms the exact SHA landed,
+   * proceeds cleanly; if readback fails or the push was ambiguous/timed-out, throws `UnknownOutcomeError`!
+   */
+  private async pushAndVerifyRemoteHead(
+    worktreePath: string,
+    expectedSha: string,
+    branch: string,
+    label: string,
+  ): Promise<string> {
+    let pushError: unknown = null;
+    try {
+      await this.worktree!.pushRefspec!(worktreePath, expectedSha, branch);
+    } catch (err) {
+      pushError = err;
+    }
+
+    let remoteSha: string | null;
+    try {
+      remoteSha = await this.worktree!.remoteHeadSha!(worktreePath, branch);
+    } catch (readErr) {
+      const pushPart = pushError
+        ? ` (push error: ${pushError instanceof Error ? pushError.message : String(pushError)})`
+        : '';
+      throw new UnknownOutcomeError(
+        `${label} remote refs/heads/${branch} readback threw after push${pushPart}: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+        { branch, expected_sha: expectedSha, push_failed: Boolean(pushError) },
+      );
+    }
+
+    if (remoteSha && remoteSha.toLowerCase() === expectedSha.toLowerCase()) {
+      return remoteSha;
+    }
+
+    if (pushError) {
+      const errObj = pushError as { timedOut?: boolean; pushAttempted?: boolean };
+      const pushMsg = pushError instanceof Error ? pushError.message : String(pushError);
+      const isAmbiguousPush =
+        pushError instanceof UnknownOutcomeError ||
+        errObj?.timedOut === true ||
+        /timeout|timed out|ETIMEDOUT|ECONN|network|EOF|hangup|broken pipe|ambiguous/i.test(pushMsg);
+      if (isAmbiguousPush) {
+        throw new UnknownOutcomeError(
+          `${label} push outcome uncertain (${pushMsg}); remote refs/heads/${branch} is ${remoteSha ?? '(missing)'}`,
+          {
+            branch,
+            expected_sha: expectedSha,
+            remote_sha: remoteSha,
+            timed_out: Boolean(errObj?.timedOut),
+          },
+        );
       }
-      sanitized.push(arg);
+      throw pushError;
     }
-    if (bin === 'gh' && sanitized[0] === 'pr' && sanitized[1] === 'create') {
-      sanitized.push('--head', branch, '--base', baseBranch);
-    }
-    return { bin, args: sanitized };
+
+    throw new UnknownOutcomeError(
+      `${label} remote refs/heads/${branch} SHA mismatch after push: expected ${expectedSha}, got ${remoteSha ?? '(missing)'}`,
+      { branch, expected_sha: expectedSha, remote_sha: remoteSha },
+    );
   }
 
   /**
@@ -2255,9 +2439,9 @@ export class ActionExecutor {
           pr_url: parsed.pr_url,
           cwd,
         });
-      } else if (bin === 'gh') {
+      } else if (this.isGhBinary(bin)) {
         const res = await this.runCommandRaw(
-          'gh',
+          bin,
           [
             'pr',
             'view',
@@ -2563,23 +2747,12 @@ export class ActionExecutor {
           throw new Error(`Rebase conflict before push: ${dry.conflicts.join(', ')}`);
         }
 
-        await this.worktree.pushRefspec(worktreePath, expectedHeadSha, branch);
-
-        let remoteSha: string | null;
-        try {
-          remoteSha = await this.worktree.remoteHeadSha(worktreePath, branch);
-        } catch (err) {
-          throw new UnknownOutcomeError(
-            `Remote refs/heads/${branch} readback threw after push: ${err instanceof Error ? err.message : String(err)}`,
-            { branch, expected_sha: expectedHeadSha },
-          );
-        }
-        if (!remoteSha || remoteSha.toLowerCase() !== expectedHeadSha.toLowerCase()) {
-          throw new UnknownOutcomeError(
-            `Remote refs/heads/${branch} SHA mismatch after push: expected ${expectedHeadSha}, got ${remoteSha ?? '(missing)'}`,
-            { branch, expected_sha: expectedHeadSha, remote_sha: remoteSha },
-          );
-        }
+        const remoteSha = await this.pushAndVerifyRemoteHead(
+          worktreePath,
+          expectedHeadSha,
+          branch,
+          op.op,
+        );
 
         // Persist verified push receipt into ledger BEFORE invoking pr_create!
         const pushedList = Array.isArray(batchCtx.receipt.pushed_branches)
@@ -2606,8 +2779,8 @@ export class ActionExecutor {
 
         const tempDir = mkdtempSync(join(tmpdir(), 'aiu-spy-pr-'));
         const bodyFile = join(tempDir, 'pr-body.md');
-        let prId = String(p.pr_id ?? '');
-        let prUrl = '';
+        let prId = String(p.pr_id ?? '').trim();
+        let prUrl = typeof p.pr_url === 'string' ? p.pr_url.trim() : '';
 
         try {
           writeFileSync(bodyFile, body, 'utf8');
@@ -2639,6 +2812,41 @@ export class ActionExecutor {
             });
             prId = verifiedReceipt.pr_id;
             prUrl = verifiedReceipt.pr_url;
+          } else {
+            // R4-08: Pre-supplied `pr_id` MUST ALSO undergo readback identity verification (repo, head, base, SHA)
+            // BEFORE `pr_ready` or receipt acceptance!
+            const urlDetails = prUrl ? extractPrUrlDetails(prUrl) : null;
+            if (prUrl && (!urlDetails || (/^\d+$/.test(prId) && urlDetails.pr_id !== prId))) {
+              throw new UnknownOutcomeError(
+                `Supplied pr_id (${prId}) conflicts with pr_url (${prUrl})`,
+                { pr_id: prId, pr_url: prUrl },
+              );
+            }
+            const verifyTemplate =
+              op.op === 'git.push_pr' ? this.repos.defaults.pr_ready : this.repos.defaults.pr_create;
+            const verifyBin =
+              interpolateTemplateToArgv(verifyTemplate, {
+                pr_id: prId,
+                branch,
+                base_branch: baseBranch,
+                title,
+                body_file: bodyFile,
+              })[0] ?? 'gh';
+            const verifiedExisting = await this.verifyCreatedPrReceipt({
+              bin: verifyBin,
+              parsed: {
+                pr_id: prId,
+                pr_url: urlDetails?.pr_url ?? prUrl,
+                repo_slug: urlDetails?.repo_slug,
+              },
+              cwd: worktreePath || undefined,
+              expectedRepoSlug,
+              expectedHeadRef: branch,
+              expectedBaseRef: baseBranch,
+              expectedHeadSha,
+            });
+            prId = verifiedExisting.pr_id;
+            prUrl = verifiedExisting.pr_url;
           }
 
           if (op.op === 'git.push_pr') {
@@ -2851,23 +3059,12 @@ export class ActionExecutor {
             revertSha = await this.worktree.headSha(tempWtPath);
           }
 
-          await this.worktree.pushRefspec(tempWtPath, revertSha, revertBranch);
-
-          let remoteSha: string | null;
-          try {
-            remoteSha = await this.worktree.remoteHeadSha(tempWtPath, revertBranch);
-          } catch (err) {
-            throw new UnknownOutcomeError(
-              `mitigation.revert_pr remote readback threw after push: ${err instanceof Error ? err.message : String(err)}`,
-              { branch: revertBranch, expected_sha: revertSha },
-            );
-          }
-          if (!remoteSha || remoteSha.toLowerCase() !== revertSha.toLowerCase()) {
-            throw new UnknownOutcomeError(
-              `mitigation.revert_pr remote SHA mismatch after push: expected ${revertSha}, got ${remoteSha ?? '(missing)'}`,
-              { branch: revertBranch, expected_sha: revertSha, remote_sha: remoteSha },
-            );
-          }
+          const remoteSha = await this.pushAndVerifyRemoteHead(
+            tempWtPath,
+            revertSha,
+            revertBranch,
+            'mitigation.revert_pr',
+          );
 
           batchCtx.receipt.revert_push = {
             branch: revertBranch,
@@ -3538,6 +3735,7 @@ export class ActionExecutor {
     const results: UndoResult['results'] = [];
     let executedAny = false;
     let sawInProgress = false;
+    let sawUncertainUndo = false;
 
     for (let i = descriptors.length - 1; i >= 0; i -= 1) {
       const item = descriptors[i]!;
@@ -3561,7 +3759,17 @@ export class ActionExecutor {
         this.db.finalizeUndoDescriptor(ledgerId, descId, { ok: true, undoneAt: this.now() });
         results.push({ id: descId, op: item.op, ok: true, detail });
       } catch (err) {
-        this.db.finalizeUndoDescriptor(ledgerId, descId, { ok: false });
+        if (err instanceof UnknownOutcomeError) {
+          // R4-07: Persist uncertain undo state on the descriptor (NEVER resetting back to `pending`!)
+          sawUncertainUndo = true;
+          this.db.finalizeUndoDescriptor(ledgerId, descId, {
+            ok: false,
+            uncertain: true,
+            receipt: err.partialReceipt,
+          });
+        } else {
+          this.db.finalizeUndoDescriptor(ledgerId, descId, { ok: false });
+        }
         results.push({
           id: descId,
           op: item.op,
@@ -3576,6 +3784,12 @@ export class ActionExecutor {
     const remaining = latestDescriptors.filter((d) => !d.irreversible && !d.undone);
     const anyUndone = latestDescriptors.some((d) => !d.irreversible && d.undone);
     const anyStillUndoing = latestDescriptors.some((d) => !d.irreversible && d.status === 'undoing');
+    const anyUncertain = latestDescriptors.some(
+      (d) =>
+        !d.irreversible &&
+        !d.undone &&
+        (d.status === 'uncertain' || d.undo_state === 'uncertain'),
+    );
 
     if (!executedAny && sawInProgress && anyStillUndoing) {
       return {
@@ -3588,15 +3802,19 @@ export class ActionExecutor {
     }
 
     const allKnownReversibleUndone = remaining.length === 0;
-    const wasUnknownBatch = freshLedger.outcome === 'unknown';
-    // R3-21: Preserve `unknown` on batches with unresolved external writes!
-    const nextOutcome: LedgerOutcome = wasUnknownBatch
-      ? 'unknown'
-      : allKnownReversibleUndone
-        ? 'undone'
-        : anyUndone
-          ? 'partial_undone'
-          : freshLedger.outcome;
+    const forwardWasUnknown =
+      freshLedger.outcome === 'unknown' && freshLedger.receipt?.undo_only_unknown !== true;
+    const hadUncertainUndo = sawUncertainUndo || anyUncertain;
+    // R3-21 & R4-07: Preserve `unknown` on batches with unresolved forward writes OR uncertain undo state;
+    // if an undo-only `unknown` later reconciles cleanly, allow transition to `'undone'`!
+    const nextOutcome: LedgerOutcome =
+      forwardWasUnknown || hadUncertainUndo
+        ? 'unknown'
+        : allKnownReversibleUndone
+          ? 'undone'
+          : anyUndone
+            ? 'partial_undone'
+            : freshLedger.outcome;
 
     const updatedLedger = this.db.updateLedgerResult(ledgerId, {
       outcome: nextOutcome,
@@ -3604,37 +3822,47 @@ export class ActionExecutor {
         ...freshLedger.receipt,
         undo_results: results,
         remaining_reversible: remaining.length,
-        ...(wasUnknownBatch ? { known_effects_undone: allKnownReversibleUndone } : {}),
+        undo_uncertain: hadUncertainUndo,
+        ...(hadUncertainUndo && !forwardWasUnknown
+          ? { undo_only_unknown: true }
+          : !hadUncertainUndo && allKnownReversibleUndone
+            ? { undo_only_unknown: false }
+            : {}),
+        ...(forwardWasUnknown ? { known_effects_undone: allKnownReversibleUndone } : {}),
       },
       undo: latestDescriptors,
     });
 
-    if (allKnownReversibleUndone || anyUndone) {
+    if (allKnownReversibleUndone || anyUndone || hadUncertainUndo) {
       const now = this.now();
       const card = this.db.getCard(freshLedger.thread_key);
-      for (const op of freshLedger.ops) {
-        if (op.grant_kind && ALLOWED_GRANT_KINDS.has(op.grant_kind)) {
-          const target =
-            op.target ??
-            card?.detail.grant_candidate?.target ??
-            card?.detail.chat_id ??
-            card?.detail.service_id ??
-            card?.detail.sender_id;
-          if (target) {
-            this.db.breakGrantStreak(freshLedger.thread_key, op.grant_kind, target, now);
+      if (allKnownReversibleUndone || anyUndone) {
+        for (const op of freshLedger.ops) {
+          if (op.grant_kind && ALLOWED_GRANT_KINDS.has(op.grant_kind)) {
+            const target =
+              op.target ??
+              card?.detail.grant_candidate?.target ??
+              card?.detail.chat_id ??
+              card?.detail.service_id ??
+              card?.detail.sender_id;
+            if (target) {
+              this.db.breakGrantStreak(freshLedger.thread_key, op.grant_kind, target, now);
+            }
           }
         }
       }
       await this.cards.markDone(freshLedger.thread_key, {
         outcome: nextOutcome,
         ledgerId,
-        summaryLine: wasUnknownBatch
-          ? allKnownReversibleUndone
-            ? '⚠️ 已撤销已确认项，仍有未确认操作需核对'
-            : `⚠️ 已部分撤销已确认项（剩余 ${remaining.length} 项），仍有未确认操作需核对`
-          : allKnownReversibleUndone
-            ? '已撤销'
-            : `部分撤销（剩余 ${remaining.length} 项可重试）`,
+        summaryLine: hadUncertainUndo
+          ? '⚠️ 撤销结果不确定，请核对或重试撤销核验'
+          : forwardWasUnknown
+            ? allKnownReversibleUndone
+              ? '⚠️ 已撤销已确认项，仍有未确认操作需核对'
+              : `⚠️ 已部分撤销已确认项（剩余 ${remaining.length} 项），仍有未确认操作需核对`
+            : allKnownReversibleUndone
+              ? '已撤销'
+              : `部分撤销（剩余 ${remaining.length} 项可重试）`,
         expectedPayloadSha: freshLedger.payload_sha,
         requireOpen: false,
       });
@@ -3644,18 +3872,25 @@ export class ActionExecutor {
       this.bus.emit({ type: 'ledger.update', ledger: updatedLedger });
     }
 
+    const fullySucceeded = allKnownReversibleUndone && !hadUncertainUndo;
     return {
-      ok: allKnownReversibleUndone,
+      ok: fullySucceeded,
       ledger: updatedLedger ?? freshLedger,
       results,
       remaining_reversible: remaining.length,
-      ...(allKnownReversibleUndone
+      ...(fullySucceeded
         ? {}
-        : { error: nextOutcome === 'partial_undone' ? 'partial_undone' : 'undo_failed' }),
+        : {
+            error: hadUncertainUndo
+              ? 'undo_uncertain'
+              : nextOutcome === 'partial_undone'
+                ? 'partial_undone'
+                : 'undo_failed',
+          }),
     };
   }
 
-  private async undoSingleDescriptor(desc: UndoDescriptor): Promise<unknown> {
+  private async undoSingleDescriptor(desc: StatefulUndoDescriptor): Promise<unknown> {
     const p = desc.params ?? {};
 
     switch (desc.op) {
@@ -3695,10 +3930,67 @@ export class ActionExecutor {
       }
 
       case 'meego.comment': {
-        // P1-08 & R3-08: Invoke engine-owned `meego_mutate.py delete-comment` & REQUIRE `{ ok: true, deleted: true }`!
+        // P1-08, R3-08 & R4-07:
+        // - If prior undo ended `'uncertain'`, reconcile remote state via `check-comment` FIRST
+        //   before deciding whether deletion already committed or still needs `delete-comment`!
+        // - Any timeout, non-JSON/ambiguous output, or `{ uncertain: true | status: 'uncertain' }`
+        //   throws `UnknownOutcomeError` so the descriptor persists `status: 'uncertain'` /
+        //   `undo_state: 'uncertain'` and NEVER resets blindly back to `'pending'`!
         const url = String(p.url ?? '');
         const commentId = String(p.comment_id ?? '');
         if (!url || !commentId) throw new Error('Missing url or comment_id for Meego comment undo');
+
+        const priorUncertain =
+          desc.undo_state === 'uncertain' || desc.status === 'uncertain';
+        if (priorUncertain) {
+          const checkArgs = [
+            this.meegoMutateScriptPath,
+            'check-comment',
+            '--url',
+            url,
+            '--comment-id',
+            commentId,
+            ...this.buildMeegoAuthArgs(),
+          ];
+          const checkRes = await this.runCommandRaw('python3', checkArgs);
+          if (checkRes.timedOut) {
+            throw new UnknownOutcomeError('meego.comment check-comment timed out', {
+              url,
+              comment_id: commentId,
+              stage: 'comment_check',
+              timedOut: true,
+            });
+          }
+          const checkParsed = parseStrictJsonObject(checkRes.stdout);
+          if (
+            !checkParsed ||
+            checkParsed.uncertain === true ||
+            checkParsed.status === 'uncertain' ||
+            checkRes.code !== 0 ||
+            checkParsed.ok !== true ||
+            typeof checkParsed.exists !== 'boolean'
+          ) {
+            throw new UnknownOutcomeError(
+              `meego.comment check-comment could not verify remote comment state: ${String(checkParsed?.reason ?? (checkRes.stdout.trim() || checkRes.stderr.trim() || '(empty output)'))}`,
+              {
+                url,
+                comment_id: commentId,
+                stage: 'comment_check',
+                raw: checkParsed,
+                stdout: checkRes.stdout,
+              },
+            );
+          }
+          if (checkParsed.exists === false) {
+            return {
+              deleted_comment_id: commentId,
+              reconciled: true,
+              already_deleted: true,
+              raw: checkParsed,
+            };
+          }
+        }
+
         const args = [
           this.meegoMutateScriptPath,
           'delete-comment',
@@ -3710,12 +4002,40 @@ export class ActionExecutor {
         ];
         const res = await this.runCommandRaw('python3', args);
         if (res.timedOut) {
-          throw new Error('meego.comment delete-comment timed out');
+          throw new UnknownOutcomeError('meego.comment delete-comment timed out', {
+            url,
+            comment_id: commentId,
+            stage: 'comment_delete',
+            timedOut: true,
+          });
         }
         const parsed = parseStrictJsonObject(res.stdout);
-        if (res.code !== 0 || !parsed || parsed.ok !== true || parsed.deleted !== true) {
+        if (parsed?.uncertain === true || parsed?.status === 'uncertain') {
+          throw new UnknownOutcomeError(
+            `meego.comment delete-comment uncertain outcome: ${String(parsed.reason ?? 'delete_attempted_no_receipt')}`,
+            { url, comment_id: commentId, stage: 'comment_delete', raw: parsed },
+          );
+        }
+        if (!parsed) {
+          if (res.code === 0) {
+            throw new UnknownOutcomeError(
+              'meego.comment delete-comment exited 0 with empty or non-JSON receipt',
+              { url, comment_id: commentId, stage: 'comment_delete', stdout: res.stdout },
+            );
+          }
           throw new Error(
-            `meego.comment delete-comment did not confirm deletion: ${res.stdout.trim() || res.stderr.trim() || '(empty output)'}`,
+            `meego.comment delete-comment failed (exit ${res.code}): ${res.stdout.trim() || res.stderr.trim() || '(empty output)'}`,
+          );
+        }
+        if (res.code !== 0 || parsed.ok === false) {
+          throw new Error(
+            `meego.comment delete-comment did not confirm deletion: ${String(parsed.reason ?? (res.stdout.trim() || res.stderr.trim()))}`,
+          );
+        }
+        if (parsed.ok !== true || parsed.deleted !== true) {
+          throw new UnknownOutcomeError(
+            `meego.comment delete-comment missing verified ok/deleted receipt: ${res.stdout.trim()}`,
+            { url, comment_id: commentId, stage: 'comment_delete', raw: parsed },
           );
         }
         return { deleted_comment_id: commentId, raw: parsed };

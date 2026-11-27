@@ -486,6 +486,8 @@ export class ClockSensor {
 
     for (const wait of waits) {
       if (nowMs < wait.deadline) continue;
+      // R4-13: NEVER nudge or delete a wait while an active continuation claim owns it!
+      if (wait.claim_job_id) continue;
 
       const card = this.ports.getCardByJobId(wait.job_id);
       const threadKey = card?.thread_key ?? `wait:${wait.job_id}`;

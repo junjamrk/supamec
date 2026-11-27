@@ -196,21 +196,25 @@ export class AttentionEngine {
     }
     const staleThresholdMs = (this.triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
     const ageMs = nowMs - state.updated_at;
-    if (ageMs > staleThresholdMs) {
+    // R4-27: Reject both stale (> threshold) AND future/clock-rollback (< 0) heartbeat timestamps!
+    if (ageMs < 0 || ageMs > staleThresholdMs) {
       return 'remote';
     }
     if (state.can_notify !== true) {
       return 'remote';
     }
-    // R4-27: Require a finite, positive, FRESH `can_notify_at` capability timestamp!
-    // Missing or stale `can_notify_at` (e.g. legacy pre-upgrade state refreshed only by general heartbeat) MUST route remote!
+    // R4-27: Require a finite, positive, FRESH `can_notify_at` capability timestamp in `[0, staleThresholdMs]`!
+    // Missing, stale, or future/clock-rollback `can_notify_at` MUST route remote!
     const canNotifyAt = (state as UserStateSnapshot & { can_notify_at?: number }).can_notify_at;
     if (
       typeof canNotifyAt !== 'number' ||
       !Number.isFinite(canNotifyAt) ||
-      canNotifyAt <= 0 ||
-      nowMs - canNotifyAt > staleThresholdMs
+      canNotifyAt <= 0
     ) {
+      return 'remote';
+    }
+    const capAgeMs = nowMs - canNotifyAt;
+    if (capAgeMs < 0 || capAgeMs > staleThresholdMs) {
       return 'remote';
     }
     const macActive =

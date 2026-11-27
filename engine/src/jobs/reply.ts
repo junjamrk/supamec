@@ -24,6 +24,7 @@ import {
   normalizeLarkMessage,
   type IncomingReplyEvent,
 } from '../sensors/feishu.js';
+import { normalizeTodoDue as normalizeTodoDueShared } from '../execute.js';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 function resolveEngineRoot(dir: string): string {
@@ -97,188 +98,29 @@ function truncate(text: string, maxLen: number): string {
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`;
 }
 
-function getOffsetMinutesAt(ms: number, timeZone: string): number {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    timeZoneName: 'shortOffset',
-  });
-  const parts = dtf.formatToParts(new Date(ms));
-  const rawOffset = parts.find((p) => p.type === 'timeZoneName')?.value ?? 'GMT+0';
-  if (rawOffset === 'GMT' || rawOffset === 'UTC') return 0;
-  const om = rawOffset.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
-  if (!om) return 0;
-  const sign = om[1] === '-' ? -1 : 1;
-  const hours = Number(om[2]);
-  const mins = Number(om[3] ?? '0');
-  return sign * (hours * 60 + mins);
-}
-
-function formatOffsetMinutes(offsetMin: number): string {
-  const sign = offsetMin < 0 ? '-' : '+';
-  const abs = Math.abs(offsetMin);
-  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
-  const mm = String(abs % 60).padStart(2, '0');
-  return `${sign}${hh}:${mm}`;
-}
-
 /**
- * R3-29: Resolves the exact IANA timezone offset AT the target local wall-clock date/time
- * via fixed-point iteration so DST transition days (e.g. `America/New_York` `2026-03-08 18:00`)
- * receive the target instant's offset (`-04:00`) rather than the morning's pre-DST offset (`-05:00`)!
- */
-function resolveOffsetAtTargetLocalTime(
-  ymd: string,
-  hour: number,
-  minute: number,
-  timeZone: string,
-): string {
-  const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return '+08:00';
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  const utcWall = Date.UTC(year, month - 1, day, hour, minute, 0);
-  try {
-    let offsetMin = getOffsetMinutesAt(utcWall, timeZone);
-    for (let i = 0; i < 3; i++) {
-      const candidateInstant = utcWall - offsetMin * 60_000;
-      const nextOffset = getOffsetMinutesAt(candidateInstant, timeZone);
-      if (nextOffset === offsetMin) break;
-      offsetMin = nextOffset;
-    }
-    return formatOffsetMinutes(offsetMin);
-  } catch {
-    return '+08:00';
-  }
-}
-
-function getTzParts(ms: number, timeZone: string): {
-  year: number;
-  month: number;
-  day: number;
-  weekday: number;
-  offsetStr: string;
-} {
-  try {
-    const dtf = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      weekday: 'short',
-    });
-    const parts = dtf.formatToParts(new Date(ms));
-    const map = new Map(parts.map((p) => [p.type, p.value]));
-    const year = Number(map.get('year'));
-    const month = Number(map.get('month'));
-    const day = Number(map.get('day'));
-    const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    const weekday = wdMap[map.get('weekday') ?? 'Mon'] ?? 1;
-    const offsetStr = formatOffsetMinutes(getOffsetMinutesAt(ms, timeZone));
-    return { year, month, day, weekday, offsetStr };
-  } catch {
-    const d = new Date(ms);
-    return {
-      year: d.getFullYear(),
-      month: d.getMonth() + 1,
-      day: d.getDate(),
-      weekday: d.getDay(),
-      offsetStr: '+08:00',
-    };
-  }
-}
-
-function addDaysToYmd(year: number, month: number, day: number, addDays: number): string {
-  const dt = new Date(Date.UTC(year, month - 1, day + addDays));
-  const y = dt.getUTCFullYear();
-  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(dt.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-/**
- * P1-16 / R3-29: Single shared timezone-aware due-date normalizer emitting ONLY `lark-cli 1.0.50`-valid formats:
- * - Plain `YYYY-MM-DD` (NEVER `date:YYYY-MM-DD` or `relative:+Nd`!)
- * - ISO 8601 `YYYY-MM-DDTHH:mm:ss±HH:MM` (with IANA offset resolved AT the target local date/time!)
- * - Unix ms timestamp (`^\d{13}$`)
- * - Returns `undefined` for unparseable text.
+ * P1-16 / R3-29 / R4-20: Re-exports the SINGLE shared strict due-date normalizer from `../execute.js`
+ * so producer (`reply.ts`, `meeting.ts`) and executor (`execute.ts`) obey the EXACT same grammar!
+ * Accepts both `(rawDue, timeZone, nowMs)` and `(rawDue, nowMs, timeZone)` argument orders.
  */
 export function normalizeTodoDue(
   rawDue: string | undefined | null,
-  timeZone = 'Asia/Shanghai',
-  nowMs: number = Date.now(),
+  timeZoneOrNowMs: string | number = 'Asia/Shanghai',
+  nowMsOrTimeZone: number | string = Date.now(),
 ): string | undefined {
-  if (!rawDue) return undefined;
-  const s = rawDue.trim();
-  if (!s) return undefined;
-
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(s)) {
-    return s;
-  }
-  if (/^\d{13}$/.test(s)) {
-    return s;
-  }
-
-  // Strip legacy `date:` prefix to lark-cli 1.0.50-valid `YYYY-MM-DD`
-  const legacyDate = s.match(/^date:(\d{4})-(\d{2})-(\d{2})$/i);
-  if (legacyDate) {
-    return `${legacyDate[1]}-${legacyDate[2]}-${legacyDate[3]}`;
-  }
-
-  const ymd = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-  if (ymd) {
-    return `${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
-  }
-
-  const { year, month, day, weekday } = getTzParts(nowMs, timeZone);
-
-  const relDays = s.match(/^(?:relative:)?\+(\d+)d$|^(\d+)\s*天后$/i);
-  if (relDays) {
-    const n = Number(relDays[1] ?? relDays[2]);
-    if (Number.isFinite(n) && n > 0) return addDaysToYmd(year, month, day, n);
-  }
-
-  const hourMatch = s.match(/(明天|后天|今天|今晚|下午|上午)?\s*(\d{1,2})\s*(?:[:：](\d{2})|[点时](半|(\d{1,2})分?)?)/);
-  if (hourMatch) {
-    const dayPrefix = hourMatch[1] ?? '';
-    let hour = Number(hourMatch[2]);
-    let minute = 0;
-    if (hourMatch[3]) minute = Number(hourMatch[3]);
-    else if (hourMatch[4] === '半') minute = 30;
-    else if (hourMatch[5]) minute = Number(hourMatch[5]);
-
-    if (dayPrefix === '下午' && hour < 12) hour += 12;
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      const addD = dayPrefix === '明天' ? 1 : dayPrefix === '后天' ? 2 : 0;
-      const dateStr = addDaysToYmd(year, month, day, addD);
-      const targetOffset = resolveOffsetAtTargetLocalTime(dateStr, hour, minute, timeZone);
-      return `${dateStr}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00${targetOffset}`;
-    }
-  }
-
-  if (/今天下班|今日下班|今天内|今天|今日|今晚|EOD/i.test(s)) {
-    const dateStr = addDaysToYmd(year, month, day, 0);
-    const targetOffset = resolveOffsetAtTargetLocalTime(dateStr, 18, 0, timeZone);
-    return `${dateStr}T18:00:00${targetOffset}`;
-  }
-  if (/明天|明日|tomorrow/i.test(s)) {
-    return addDaysToYmd(year, month, day, 1);
-  }
-  if (/后天/.test(s)) {
-    return addDaysToYmd(year, month, day, 2);
-  }
-
-  const wdMatch = s.match(/(下)?(?:本)?(?:周|星期)([一二三四五六日天])/);
-  if (wdMatch) {
-    const isNextWeek = Boolean(wdMatch[1]);
-    const chMap: Record<string, number> = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0 };
-    const targetWd = chMap[wdMatch[2]!] ?? 1;
-    let delta = (targetWd - weekday + 7) % 7;
-    if (isNextWeek) delta += 7;
-    return addDaysToYmd(year, month, day, delta);
-  }
-
-  return undefined;
+  const nowMs =
+    typeof timeZoneOrNowMs === 'number'
+      ? timeZoneOrNowMs
+      : typeof nowMsOrTimeZone === 'number'
+        ? nowMsOrTimeZone
+        : Date.now();
+  const timeZone =
+    typeof timeZoneOrNowMs === 'string'
+      ? timeZoneOrNowMs
+      : typeof nowMsOrTimeZone === 'string'
+        ? nowMsOrTimeZone
+        : 'Asia/Shanghai';
+  return normalizeTodoDueShared(rawDue, nowMs, timeZone);
 }
 
 /**
@@ -289,7 +131,7 @@ export function resolveLarkDueDate(
   nowMs: number,
   timeZone = 'Asia/Shanghai',
 ): string | undefined {
-  return normalizeTodoDue(rawDue, timeZone, nowMs);
+  return normalizeTodoDueShared(rawDue, nowMs, timeZone);
 }
 
 /**

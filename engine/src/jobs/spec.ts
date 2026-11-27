@@ -1171,14 +1171,24 @@ export class SpecJobRunner {
         }
         const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
         const repoTag = sanitizeId(ws.serviceId);
+        // R4-16: Check BOTH directory availability AND branch ref availability (`branchExists`)
+        // independently, and create with `{ forceBranch: false }` (`-b`, NEVER `-B`) so an
+        // existing un-checked-out `-r1` branch ref can NEVER be forcefully moved!
         let attempt = 1;
         let freshPath = join(worktreeRoot, `${session.jobId}-${repoTag}-restored-${attempt}`);
-        while (existsSync(freshPath) && attempt < 100) {
+        let freshBranch = `${ws.branch}-r${attempt}`;
+        while (attempt < 100) {
+          const pathTaken = existsSync(freshPath);
+          const branchTaken =
+            typeof mgr.branchExists === 'function'
+              ? await mgr.branchExists(ws.repoPath, freshBranch)
+              : false;
+          if (!pathTaken && !branchTaken) break;
           attempt++;
           freshPath = join(worktreeRoot, `${session.jobId}-${repoTag}-restored-${attempt}`);
+          freshBranch = `${ws.branch}-r${attempt}`;
         }
-        const freshBranch = `${ws.branch}-r${attempt}`;
-        await mgr.createAtCommit(ws.repoPath, freshPath, freshBranch, ws.headSha);
+        await mgr.createAtCommit(ws.repoPath, freshPath, freshBranch, ws.headSha, { forceBranch: false });
         const restoredHead = await this.worktree.headSha(freshPath, 'HEAD');
         if (restoredHead !== ws.headSha) {
           return { ok: false, relocated: false };
@@ -1217,9 +1227,12 @@ export class SpecJobRunner {
 
   /**
    * P0-12 / R3-06 / R3-19 / R4-01: Handles `config.bind_repo` continuation for S5:
-   * - Updates the exact persisted ticket (including materialized default `t1`!) AND updates `pinnedTickets`
-   *   with its newly resolved `{ resolved_service_id, repo_path, canonical_repo }`
-   * - Persists the updated session & resumes `onSpecApproved()` with explicit `pinnedTickets`!
+   * - Recovers the approved pinned plan STRICTLY from `resume.payload.pinned_tickets` (or, for legacy
+   *   binds omitting `pinned_tickets`, ONLY from an already-complete `session.pinnedTickets` that
+   *   explicitly contains `unresolved_ticket_id` — NEVER mutating an unrelated ticket `B` via
+   *   single-ticket fallback and NEVER reconstructing a brand-new plan with `hasOpPlan: true`!).
+   * - If the approved plan cannot be recovered cleanly, atomically persists the updated session and
+   *   surfaces a fresh Spec approval card (`awaiting_decision`) requiring explicit human approval!
    */
   async onRepoBound(
     resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> },
@@ -1236,63 +1249,109 @@ export class SpecJobRunner {
         ? resume.payload.spec_markdown
         : undefined;
 
-    // R3-19: Ensure materialized `t1` exists in persisted `session.spec.tickets` even for pre-R3 sessions
-    if (!Array.isArray(session.spec.tickets) || session.spec.tickets.length === 0) {
-      session.spec.tickets = [
-        {
-          id: 't1',
-          title: session.spec.title,
-          description: specOverride ?? session.spec.spec_markdown,
-          seam: session.spec.seams[0] ?? 'primary seam',
-          service_id: serviceId,
-        },
-      ];
-    }
-
     const unresolvedTicketId =
-      typeof resume.payload.unresolved_ticket_id === 'string'
-        ? resume.payload.unresolved_ticket_id
+      typeof resume.payload.unresolved_ticket_id === 'string' && resume.payload.unresolved_ticket_id.trim()
+        ? resume.payload.unresolved_ticket_id.trim()
         : undefined;
 
     const services = this.ports.listServices();
     const boundService = services.find((s) => s.id === serviceId) ?? null;
 
+    // 1. Recover the exact approved pinned plan from bind payload (preferred) or verified session pin
+    let recoveredPlan: PinnedSpecTicket[] | null = null;
+    const rawPayloadPins = resume.payload.pinned_tickets;
+    if (
+      Array.isArray(rawPayloadPins) &&
+      rawPayloadPins.length > 0 &&
+      rawPayloadPins.every(isValidCompletePinnedTicket) &&
+      (!unresolvedTicketId || rawPayloadPins.some((p) => p.id === unresolvedTicketId))
+    ) {
+      recoveredPlan = rawPayloadPins.map((p) => structuredClone(p));
+    } else if (
+      Array.isArray(session.pinnedTickets) &&
+      session.pinnedTickets.length > 0 &&
+      session.pinnedTickets.every(isValidCompletePinnedTicket) &&
+      (!unresolvedTicketId || session.pinnedTickets.some((p) => p.id === unresolvedTicketId))
+    ) {
+      recoveredPlan = session.pinnedTickets.map((p) => structuredClone(p));
+    }
+
+    // 2. R4-01: If the exact approved plan containing `unresolvedTicketId` CANNOT be recovered
+    // (e.g., legacy bind omitting `pinned_tickets` paired with legacy session containing only ticket B
+    // and no pins), NEVER silently mutate ticket B or reconstruct and approve! Surface a fresh approval card!
+    if (!recoveredPlan) {
+      const effectiveMd = specOverride ?? session.spec.spec_markdown;
+      session.spec.spec_markdown = effectiveMd;
+      if (!Array.isArray(session.spec.tickets) || session.spec.tickets.length === 0) {
+        session.spec.tickets = [
+          {
+            id: 't1',
+            title: session.spec.title,
+            description: effectiveMd,
+            seam: session.spec.seams[0] ?? 'primary seam',
+            service_id: session.serviceId ?? '',
+          },
+        ];
+      }
+      session.spec.tickets = normalizeUniqueSpecTickets(session.spec.tickets);
+      const refreshedPlan = this.buildPinnedTicketPlan(session.spec.tickets, session);
+      session.stage = 'spec_review';
+      session.pinnedTickets = refreshedPlan;
+      const notice = `旧版绑定无法恢复已批准的 ticket 计划${unresolvedTicketId ? `（期望 ${unresolvedTicketId}）` : ''}，已刷新目标清单，请重新批准`;
+
+      const reapprovalCard = this.runInTx(() => {
+        this.persistSession(session, 'awaiting_decision', {
+          pinned_tickets: refreshedPlan,
+          repair_reason: 'bind_plan_unrecoverable',
+        });
+        return this.upsertSpecReviewCard(session, session.spec!, refreshedPlan, notice);
+      });
+      return {
+        ok: false,
+        outcome: 'failed',
+        status: 'unmatched_repo',
+        card: reapprovalCard,
+        error: 'bind_plan_unrecoverable',
+      };
+    }
+
+    // 3. Apply the repo binding ONLY to the exact matching `unresolvedTicketId` inside `recoveredPlan`!
     if (unresolvedTicketId) {
-      let matchedAny = false;
-      for (const t of session.spec.tickets) {
-        if (t.id === unresolvedTicketId) {
-          t.service_id = serviceId;
-          matchedAny = true;
-        }
-      }
-      if (!matchedAny && session.spec.tickets.length === 1) {
-        session.spec.tickets[0]!.service_id = serviceId;
-      }
-      if (session.pinnedTickets) {
-        for (const p of session.pinnedTickets) {
-          if (p.id === unresolvedTicketId) {
-            p.service_id = serviceId;
-            p.resolved_service_id = boundService?.id ?? null;
-            p.repo_path = boundService ? expandHomePath(boundService.repo) : null;
-            p.canonical_repo = boundService ? canonicalRepoPath(boundService.repo) : null;
-          }
+      for (const p of recoveredPlan) {
+        if (p.id === unresolvedTicketId) {
+          p.service_id = serviceId;
+          p.resolved_service_id = boundService?.id ?? null;
+          p.repo_path = boundService ? expandHomePath(boundService.repo) : null;
+          p.canonical_repo = boundService ? canonicalRepoPath(boundService.repo) : null;
         }
       }
     } else {
       session.serviceId = serviceId;
+      for (const p of recoveredPlan) {
+        if (!p.resolved_service_id) {
+          p.service_id = serviceId;
+          p.resolved_service_id = boundService?.id ?? null;
+          p.repo_path = boundService ? expandHomePath(boundService.repo) : null;
+          p.canonical_repo = boundService ? canonicalRepoPath(boundService.repo) : null;
+        }
+      }
     }
 
-    // Recompute pinned plan if not yet initialized
-    if (!session.pinnedTickets || session.pinnedTickets.length === 0) {
-      session.spec.tickets = normalizeUniqueSpecTickets(session.spec.tickets);
-      session.pinnedTickets = this.buildPinnedTicketPlan(session.spec.tickets, session);
-    }
+    // Sync session spec & pinnedTickets strictly from the recovered approved plan
+    session.spec.tickets = recoveredPlan.map((p) => ({
+      id: p.id,
+      title: p.title,
+      description: p.description,
+      seam: p.seam,
+      service_id: p.service_id,
+    }));
+    session.pinnedTickets = recoveredPlan;
 
-    this.persistSession(session, 'running', { pinned_tickets: session.pinnedTickets });
+    this.persistSession(session, 'running', { pinned_tickets: recoveredPlan });
     return this.onSpecApproved(jobId, {
       specMarkdownOverride: specOverride,
       approvedSpecMarkdown: specOverride ?? session.spec.spec_markdown,
-      pinnedTickets: session.pinnedTickets,
+      pinnedTickets: recoveredPlan,
       hasOpPlan: true,
     });
   }
@@ -1456,6 +1515,10 @@ export class SpecJobRunner {
       seenIds.add(normalizedId);
     }
 
+    // Capture previous persisted tickets BEFORE syncing from claimed approval (for safe R4-17 legacy backfill)
+    const previousSpecTickets = structuredClone(spec.tickets ?? []);
+    const previousPinnedTickets = structuredClone(session.pinnedTickets ?? []);
+
     // Sync session spec & pinned plan strictly from the claimed immutable approval!
     spec.spec_markdown = effectiveMarkdown;
     spec.tickets = pinnedList.map((p) => ({
@@ -1522,8 +1585,12 @@ export class SpecJobRunner {
       }
 
       // Ticket had no pinned resolved service -> atomically persist session (with claimed plan!) BEFORE emitting bind card!
+      // R4-01: Carry the exact approved `pinned_tickets` + `approved_plan_sha` in `resume_after_bind.payload`!
       const candidates = services.slice(0, 2);
       const matchValue = ticket.service_id?.trim() || truncate(ticket.title, 16);
+      const approvedPlanSha = createHash('sha256')
+        .update(JSON.stringify({ spec_markdown: effectiveMarkdown, pinned_tickets: pinnedList }))
+        .digest('hex');
       const resumeAfterBind = {
         job_id: jobId,
         scenario: 's5_spec' as const,
@@ -1531,6 +1598,8 @@ export class SpecJobRunner {
           spec_job_id: jobId,
           unresolved_ticket_id: ticket.id,
           spec_markdown: effectiveMarkdown,
+          pinned_tickets: pinnedList,
+          approved_plan_sha: approvedPlanSha,
         },
       };
       const buttons: CardButton[] = candidates.map((svc, idx) => ({
@@ -1596,6 +1665,8 @@ export class SpecJobRunner {
     const repoWorkspaces = new Map<string, PersistedRepoWorkspaceProgress>(
       Object.entries(session.repoProgress),
     );
+    // R4-17: Reconcile saved workspaces strictly against the currently approved `resolvedTickets` plan!
+    const activeRepoKeys = new Set(resolvedTickets.map((r) => r.repoKey));
 
     const invalidateRepoWorkspace = (rk: string, existingWs: PersistedRepoWorkspaceProgress): void => {
       const invalidatedIds = new Set(existingWs.completedTicketIds);
@@ -1607,13 +1678,54 @@ export class SpecJobRunner {
       this.persistSession(session, 'running', { pinned_tickets: pinnedList });
     };
 
-    // R3-20 / R4-16: Verify/restore EVERY persisted repo workspace BEFORE deciding which tickets can be skipped!
+    // Prune any persisted workspace for a repo removed from the currently approved plan (e.g. after drift/reapproval)
+    for (const [rk, existingWs] of [...repoWorkspaces.entries()]) {
+      if (!activeRepoKeys.has(rk)) {
+        invalidateRepoWorkspace(rk, existingWs);
+      }
+    }
+
+    // R3-20 / R4-16 / R4-17: Verify/restore EVERY active persisted repo workspace BEFORE deciding which tickets can be skipped,
+    // and safely backfill `completedTicketKeys` for upgraded legacy Round 4 workspaces (`completedTicketKeys === undefined`)!
     for (const [rk, existingWs] of [...repoWorkspaces.entries()]) {
       if ((existingWs.completedTicketKeys?.length ?? 0) > 0 || existingWs.completedTicketIds.length > 0) {
         const res = await this.verifyOrRestoreRepoWorkspace(existingWs, session);
         if (!res.ok) {
           invalidateRepoWorkspace(rk, existingWs);
-        } else if (res.relocated) {
+          continue;
+        }
+        let dirtyMeta = res.relocated;
+        // R4-17: Upgrade legacy Round 4 workspace (has `completedTicketIds` but no `completedTicketKeys` array yet)
+        if (existingWs.completedTicketKeys === undefined && existingWs.completedTicketIds.length > 0) {
+          const legacyIdCounts = new Map<string, number>();
+          for (const id of existingWs.completedTicketIds) {
+            legacyIdCounts.set(id, (legacyIdCounts.get(id) ?? 0) + 1);
+          }
+          const backfilledKeys: string[] = [];
+          for (const rt of resolvedTickets) {
+            if (rt.repoKey !== rk) continue;
+            if (legacyIdCounts.get(rt.ticket.id) !== 1) continue;
+            // Verify ticket content has NOT changed compared to previously saved spec/pinned ticket
+            const prevMatch =
+              previousPinnedTickets.find((p) => p.id === rt.ticket.id) ??
+              previousSpecTickets.find((t) => t.id === rt.ticket.id);
+            if (
+              prevMatch &&
+              (prevMatch.title !== rt.ticket.title ||
+                prevMatch.description !== rt.ticket.description ||
+                prevMatch.seam !== rt.ticket.seam)
+            ) {
+              continue;
+            }
+            backfilledKeys.push(rt.completionKey);
+            if (!session.completedTicketKeys.includes(rt.completionKey)) {
+              session.completedTicketKeys.push(rt.completionKey);
+            }
+          }
+          existingWs.completedTicketKeys = backfilledKeys;
+          dirtyMeta = true;
+        }
+        if (dirtyMeta) {
           session.repoProgress[rk] = existingWs;
           this.persistSession(session, 'running', { pinned_tickets: pinnedList });
         }
@@ -1783,7 +1895,9 @@ export class SpecJobRunner {
     const combinedDiffs: string[] = [];
     const artifactsDir = this.ensureSpecArtifactsDir(jobId);
 
-    for (const ws of repoWorkspaces.values()) {
+    for (const [rk, ws] of repoWorkspaces.entries()) {
+      // R4-17: Package ONLY repositories in the currently approved plan (`activeRepoKeys`)!
+      if (!activeRepoKeys.has(rk)) continue;
       let committedTreeSha = '';
       try {
         committedTreeSha = await this.worktree.headSha(ws.worktreePath, `${ws.headSha}^{tree}`);

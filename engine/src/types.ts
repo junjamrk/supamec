@@ -299,6 +299,7 @@ export interface MeetingRecord {
   vc_meeting_id?: string | null;
   minute_token?: string | null;
   active_at?: number | null;
+  partial_capture?: boolean;
 }
 
 export type WhisperKind = 'conflict' | 'gap' | 'owner' | 'mentioned';

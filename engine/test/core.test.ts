@@ -10,7 +10,12 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AttentionEngine } from '../src/attention.js';
 import { EventBus } from '../src/bus.js';
-import { CardStore, computeCardPayloadSha, renderFeishuInteractiveCard } from '../src/cards.js';
+import {
+  CardStore,
+  computeCardPayloadSha,
+  computeFeishuRenderSignature,
+  renderFeishuInteractiveCard,
+} from '../src/cards.js';
 import {
   bindServiceMatch,
   defaultReposConfig,
@@ -1823,6 +1828,9 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
         if (args[1] === 'transition') {
           return { code: 0, stdout: JSON.stringify({ ok: true, state: 'fixing' }), stderr: '' };
         }
+        if (args[1] === 'check-comment') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, status: 'ok', exists: true, comment_id: 'cmt_99' }), stderr: '' };
+        }
         if (args[1] === 'delete-comment') {
           return { code: 0, stdout: meegoDeleteStdout, stderr: '' };
         }
@@ -3123,7 +3131,14 @@ describe('Round 4 Codex Review Regression Suite (Core & Server)', () => {
       // Delayed recovery publication via upsertIfRecoveryCurrent MUST fail once a newer episode starts!
       const recGen = fpAfterRecover.episode_gen;
       const recAt = fpAfterRecover.recovered_at!;
-      gate.claimSingleFlight('fp_r4_03_probe', 'job_soc_ep2', 's2_soc', tNow + 5_000);
+      const ep2 = gate.ingestAlert({
+        fp: 'fp_r4_03_probe',
+        jobId: 'job_soc_ep2',
+        scenario: 's2_soc',
+        immediate: true,
+        now: tNow + 5_000,
+      });
+      assert.equal(ep2.action, 'claim');
       const staleRecCard = cards.upsertIfRecoveryCurrent(
         {
           thread_key: 'soc:fp_r4_03_probe',
@@ -3473,6 +3488,435 @@ describe('Round 4 Codex Review Regression Suite (Core & Server)', () => {
       const todoCall = calls.filter((c) => c.cmd === 'lark-cli' && c.args.includes('+create')).pop()!;
       assert.equal(todoCall.args[todoCall.args.indexOf('--summary') + 1], '  exact title  ');
       assert.equal(db.getUneditedApprovalStreak('todo.create', 'oc_r4_25'), 1);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 5 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-03 (legacy generation-less alert_fp card fails closed + claimFingerprint refuses recovered/mismatched gen), R4-06 (pre-seeded cancelled never-executed idem_key backfill & atomic reclaim), R4-21 (detail.open_url-only change triggers Feishu patch via render signature), and R4-27 (future capability/heartbeat timestamps fall back to remote)', async () => {
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const patched: Array<{ messageId: string; card: Card }> = [];
+    const notifier: NotifierPort = {
+      async sendInterruptCard() {
+        return { messageId: 'om_r5_21' };
+      },
+      async patchCard(messageId, card) {
+        patched.push({ messageId, card });
+        return true;
+      },
+      async sendWatchNudge() {
+        return true;
+      },
+      async sendDigestMessage() {
+        return true;
+      },
+    };
+    const cards = new CardStore(db, bus, { notifier, triggers });
+    const gate = new Gate(db, triggers);
+    const attention = new AttentionEngine(db, triggers);
+    const { runner, calls } = makeMockRunner(() => ({
+      code: 0,
+      stdout: JSON.stringify({ message_id: 'om_r5_ok' }),
+      stderr: '',
+    }));
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+    });
+
+    try {
+      const tNow = Date.now();
+      // R4-03a: Advance fingerprint to gen 2, then load a legacy 608088b-style card WITHOUT `episode_gen` -> MUST fail closed!
+      const ep1 = gate.ingestAlert({ fp: 'fp_r5_legacy', jobId: 'job_ep1', scenario: 's2_soc', immediate: true, now: tNow });
+      assert.equal(ep1.action, 'claim');
+      gate.cancelFingerprint('fp_r5_legacy', tNow + 100);
+      // R4-03b: claimSingleFlight MUST refuse to claim a recovered fingerprint AND MUST NOT clear recovered_at!
+      const badReclaim = gate.claimSingleFlight('fp_r5_legacy', 'job_stale_reclaim', 's2_soc', tNow + 200);
+      assert.equal(badReclaim.claimed, false);
+      assert.ok(db.getFingerprint('fp_r5_legacy')?.recovered_at !== null);
+
+      const ep2 = gate.ingestAlert({ fp: 'fp_r5_legacy', jobId: 'job_ep2', scenario: 's2_soc', immediate: true, now: tNow + 500 });
+      assert.equal(ep2.action, 'claim');
+      assert.equal(ep2.episodeGen, 2);
+      // Mismatched expectedGen MUST be rejected by claimSingleFlight!
+      gate.releaseSingleFlight('fp_r5_legacy', 'job_ep2', 0, tNow + 600, 2);
+      const wrongGenClaim = gate.claimSingleFlight('fp_r5_legacy', 'job_wrong_gen', 's2_soc', tNow + 700, undefined, 1);
+      assert.equal(wrongGenClaim.claimed, false);
+
+      const legacyCard = await cards.upsert({
+        thread_key: 'soc:fp_r5_legacy',
+        job_id: 'job_ep1',
+        type: 'choose',
+        channel: 'interrupt',
+        lines: ['【SOC·P0】旧版无代际卡'],
+        buttons: [
+          {
+            id: 'mit',
+            label: '执行限流',
+            primary: true,
+            ops: [{ op: 'mitigation.cmd', params: { cmd: 'echo never-run-legacy' } }],
+          },
+        ],
+        detail: {
+          scenario: 's2_soc',
+          alert_fp: 'fp_r5_legacy',
+          // Intentionally NO episode_gen (608088b legacy shape)!
+          freshness: { alert_fp: 'fp_r5_legacy' },
+        },
+      });
+      const callsBeforeLegacy = calls.length;
+      const legacyExec = await executor.execute({
+        thread_key: legacyCard.thread_key,
+        choice: 'mit',
+        payload_sha: legacyCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(legacyExec.ok, false);
+      assert.equal(legacyExec.collapsed, true);
+      assert.equal(calls.length, callsBeforeLegacy, 'Legacy generation-less SOC card MUST NOT execute mitigation!');
+
+      // R4-06: Pre-seeded `claim_status='cancelled', executed_at=NULL` row under original idem_key MUST be released
+      // by BOTH startup cancelStalePendingDecisions AND direct atomic reclaim inside insertLedgerIdempotent!
+      const c06a = await cards.upsert({
+        thread_key: 'feishu:oc_r5_06a',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['升级后按钮重试 A'],
+        buttons: [{ id: 'send', label: '发', primary: true, ops: [{ op: 'feishu.reply', params: { message_id: 'om_r5_06a', text: 'ok' } }] }],
+      });
+      const idemA = computeIdemKey(c06a.thread_key, 'send', c06a.payload_sha, null);
+      db.raw()
+        .prepare(
+          `INSERT INTO ledger (id, thread_key, choice, ops, payload_sha, idem_key, via, decided_at, executed_at, outcome, receipt, undo, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'failed', '{}', NULL, 'cancelled', 'decision')`,
+        )
+        .run('led_r5_06a_old', c06a.thread_key, 'send', JSON.stringify(c06a.buttons[0]!.ops), c06a.payload_sha, idemA, 'web', tNow);
+      db.cancelStalePendingDecisions('upgrade_backfill');
+      const releasedA = db.getLedger('led_r5_06a_old')!;
+      assert.notEqual(releasedA.idem_key, idemA);
+      assert.equal(releasedA.receipt.original_idem_key, idemA);
+      const retryA = await executor.execute({ thread_key: c06a.thread_key, choice: 'send', payload_sha: c06a.payload_sha, via: 'web' });
+      assert.equal(retryA.ok, true);
+      assert.equal(retryA.deduped, undefined);
+
+      // Direct atomic reclaim without startup sweep!
+      const c06b = await cards.upsert({
+        thread_key: 'feishu:oc_r5_06b',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['直接原子回收测试 B'],
+        buttons: [{ id: 'send', label: '发', primary: true, ops: [{ op: 'feishu.reply', params: { message_id: 'om_r5_06b', text: 'ok' } }] }],
+      });
+      const idemB = computeIdemKey(c06b.thread_key, 'send', c06b.payload_sha, null);
+      db.raw()
+        .prepare(
+          `INSERT INTO ledger (id, thread_key, choice, ops, payload_sha, idem_key, via, decided_at, executed_at, outcome, receipt, undo, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'failed', '{}', NULL, 'cancelled', 'decision')`,
+        )
+        .run('led_r5_06b_old', c06b.thread_key, 'send', JSON.stringify(c06b.buttons[0]!.ops), c06b.payload_sha, idemB, 'web', tNow);
+      const retryB = await executor.execute({ thread_key: c06b.thread_key, choice: 'send', payload_sha: c06b.payload_sha, via: 'web' });
+      assert.equal(retryB.ok, true);
+      assert.equal(retryB.deduped, undefined);
+      assert.equal(db.getLedger('led_r5_06b_old')?.receipt.original_idem_key, idemB);
+
+      // R4-21: Changing ONLY `detail.open_url` while sendInterruptCard is in flight keeps payload_sha identical
+      // but changes computeFeishuRenderSignature -> attachFeishuMessage MUST enqueue canonical patch!
+      const c21 = await cards.upsert({
+        thread_key: 'soc:r5_21_open_url',
+        type: 'choose',
+        channel: 'interrupt',
+        lines: ['导航链接变更测试'],
+        buttons: [{ id: 'ok', label: '确认', primary: true }],
+        detail: { open_url: 'https://old.example.com/card/1' },
+      });
+      const sigBefore = computeFeishuRenderSignature(c21);
+      const shaBefore = c21.payload_sha;
+      const c21Updated = await cards.upsert({
+        thread_key: 'soc:r5_21_open_url',
+        type: 'choose',
+        channel: 'interrupt',
+        lines: ['导航链接变更测试'],
+        buttons: [{ id: 'ok', label: '确认', primary: true }],
+        detail: { open_url: 'https://new.example.com/card/1' },
+      });
+      assert.equal(c21Updated.payload_sha, shaBefore, 'payload_sha unchanged when only open_url changes');
+      assert.notEqual(computeFeishuRenderSignature(c21Updated), sigBefore, 'render signature MUST change when open_url changes');
+      const patchedBefore = patched.length;
+      cards.attachFeishuMessage(c21.thread_key, 'om_r5_21_url', sigBefore);
+      await cards.flushPatches();
+      assert.ok(patched.length > patchedBefore, 'attachFeishuMessage MUST enqueue patch when open_url changed in flight!');
+      assert.equal(patched[patched.length - 1]?.card.detail.open_url, 'https://new.example.com/card/1');
+
+      // R4-27: Clock rollback (future can_notify_at or future updated_at) MUST select 'remote'!
+      const nowT = Date.UTC(2026, 3, 15, 6, 0, 0);
+      db.raw().exec('DELETE FROM user_state');
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('can_notify', '1', nowT + 3_600_000);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('can_notify_at', String(nowT + 3_600_000), nowT + 3_600_000);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('idle', '1', nowT);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('_updated_at', String(nowT), nowT);
+      assert.equal(attention.selectDeliveryTarget(undefined, nowT), 'remote');
+
+      db.raw().exec('DELETE FROM user_state');
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('can_notify', '1', nowT);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('can_notify_at', String(nowT), nowT);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('idle', '1', nowT + 3_600_000);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('_updated_at', String(nowT + 3_600_000), nowT + 3_600_000);
+      assert.equal(attention.selectDeliveryTarget(undefined, nowT), 'remote');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enforces R4-07 (uncertain Meego undo persisted & reconciled via check-comment), R4-08 (/usr/local/bin/gh ref stripping, pre-supplied pr_id verification, timed-out push readback), R4-12 (strict message_id equality & anchor-conditioned wait update), and R4-20 (single due normalizer rejecting 2026-11-28T09:30.5Z & keeping 2027-05-06T09:30:00.123Z)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r5-core2-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+
+    // R4-20: Unified due normalizer (both arg orders) rejects `2026-11-28T09:30.5Z` and preserves `2027-05-06T09:30:00.123Z`!
+    const fixedNow = new Date('2026-11-27T10:00:00+08:00').getTime();
+    assert.equal(normalizeTodoDue('2026-11-28T09:30.5Z', fixedNow, 'Asia/Shanghai'), undefined);
+    assert.equal(normalizeTodoDue('2026-11-28T09:30.5Z', 'Asia/Shanghai', fixedNow), undefined);
+    assert.equal(normalizeTodoDue('2027-05-06T09:30:00.123Z', fixedNow, 'Asia/Shanghai'), '2027-05-06T09:30:00.123Z');
+    assert.equal(normalizeTodoDue('2027-05-06T09:30:00.123Z', 'Asia/Shanghai', fixedNow), '2027-05-06T09:30:00.123Z');
+    assert.equal(normalizeTodoDue('16 点', fixedNow, 'Asia/Shanghai'), '2026-11-27T16:00:00+08:00');
+    assert.equal(normalizeTodoDue('3天后', 'Asia/Shanghai', fixedNow), '2026-11-30');
+
+    let deleteCommentMode: 'uncertain' | 'ok' = 'uncertain';
+    let checkCommentRes: CommandResult = {
+      code: 1,
+      stdout: JSON.stringify({ ok: false, status: 'uncertain', uncertain: true, reason: 'http_error', http_status: 500 }),
+      stderr: '',
+    };
+    let prViewHeadRef = 'wrong-existing-pr-branch';
+    let mgetPayload: Record<string, unknown> = { data: { items: [{ chat_id: 'oc_other_no_msg_id' }] } };
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'python3' && args[0]?.endsWith('meego_mutate.py')) {
+        if (args[1] === 'comment') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, comment_id: 'cmt_r5_1' }), stderr: '' };
+        }
+        if (args[1] === 'check-comment') {
+          return checkCommentRes;
+        }
+        if (args[1] === 'delete-comment') {
+          if (deleteCommentMode === 'uncertain') {
+            return {
+              code: 1,
+              stdout: JSON.stringify({ ok: false, status: 'uncertain', uncertain: true, write_attempted: true, reason: 'http_error', http_status: 500 }),
+              stderr: '',
+            };
+          }
+          return { code: 0, stdout: JSON.stringify({ ok: true, deleted: true, comment_id: 'cmt_r5_1' }), stderr: '' };
+        }
+      }
+      if (cmd === '/usr/local/bin/gh' && args.includes('create')) {
+        return { code: 0, stdout: 'https://github.com/org/repo/pull/88\n', stderr: '' };
+      }
+      if ((cmd === '/usr/local/bin/gh' || cmd === 'gh') && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: args.includes('42') ? 42 : 88,
+            url: args.includes('42') ? 'https://github.com/org/repo/pull/42' : 'https://github.com/org/repo/pull/88',
+            headRefName: prViewHeadRef,
+            headRefOid: 'aabbccdd1122',
+            baseRefName: 'main',
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-mget')) {
+        return { code: 0, stdout: JSON.stringify(mgetPayload), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const absGhRepos = makeSampleRepos();
+    absGhRepos.defaults.pr_create = '/usr/local/bin/gh pr create --draft --head other --base old --title {{title}} --body-file {{body_file}}';
+    absGhRepos.defaults.pr_ready = '/usr/local/bin/gh pr ready {{pr_id}}';
+
+    let pushMode: 'ok' | 'timeout_landed' | 'timeout_unverified' = 'ok';
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    wt.pushRefspec = async () => {
+      if (pushMode === 'timeout_landed' || pushMode === 'timeout_unverified') {
+        const err = new Error('git push refspec timed out') as Error & { timedOut?: boolean; pushAttempted?: boolean };
+        err.timedOut = true;
+        err.pushAttempted = true;
+        throw err;
+      }
+    };
+    wt.remoteHeadSha = async () => {
+      if (pushMode === 'timeout_unverified') return null;
+      return 'aabbccdd1122';
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: absGhRepos,
+      runner,
+      worktree: wt,
+    });
+
+    try {
+      // R4-07: Meego undo uncertain -> persisted as `status: 'uncertain', undo_state: 'uncertain'`, ledger `outcome: 'unknown'`;
+      // retry runs `check-comment` FIRST: uncertain check does NOT re-delete; `exists: false` completes `undone` WITHOUT re-deleting!
+      const c07 = await cards.upsert({
+        thread_key: 'meego:r5_07_undo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 撤销不确定测试'],
+        buttons: [{ id: 'go', label: '评论', primary: true, ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/7', comment: 'r5 comment' } }] }],
+      });
+      const exec07 = await executor.execute({ thread_key: c07.thread_key, choice: 'go', payload_sha: c07.payload_sha });
+      assert.equal(exec07.ok, true);
+
+      const undo1 = await executor.undo(exec07.ledger_id);
+      assert.equal(undo1.ok, false);
+      assert.equal(undo1.error, 'undo_uncertain');
+      const ledAfterU1 = db.getLedger(exec07.ledger_id)!;
+      assert.equal(ledAfterU1.outcome, 'unknown');
+      assert.equal((ledAfterU1.undo?.[0] as { status?: string; undo_state?: string })?.status, 'uncertain');
+      assert.equal((ledAfterU1.undo?.[0] as { status?: string; undo_state?: string })?.undo_state, 'uncertain');
+
+      // Retry #1: check-comment returns 500 uncertain -> MUST NOT invoke delete-comment again!
+      const deleteCallsBefore = calls.filter((c) => c.cmd === 'python3' && c.args[1] === 'delete-comment').length;
+      const undo2 = await executor.undo(exec07.ledger_id);
+      assert.equal(undo2.ok, false);
+      assert.equal(undo2.error, 'undo_uncertain');
+      assert.equal(
+        calls.filter((c) => c.cmd === 'python3' && c.args[1] === 'delete-comment').length,
+        deleteCallsBefore,
+        'delete-comment MUST NOT re-run when check-comment is uncertain!',
+      );
+
+      // Retry #2: check-comment confirms exists:false -> reconciles to undone WITHOUT calling delete-comment!
+      checkCommentRes = {
+        code: 0,
+        stdout: JSON.stringify({ ok: true, status: 'ok', action: 'check-comment', exists: false, comment_id: 'cmt_r5_1' }),
+        stderr: '',
+      };
+      const undo3 = await executor.undo(exec07.ledger_id);
+      assert.equal(undo3.ok, true);
+      assert.equal(db.getLedger(exec07.ledger_id)?.outcome, 'undone');
+      assert.equal(
+        calls.filter((c) => c.cmd === 'python3' && c.args[1] === 'delete-comment').length,
+        deleteCallsBefore,
+        'delete-comment MUST NOT re-run once check-comment proves comment is already deleted!',
+      );
+
+      // R4-08a: `/usr/local/bin/gh pr create --head other --base old` strips conflicting refs and restores approved branch/base!
+      prViewHeadRef = 'spy/r5-abs-gh';
+      const c08a = await cards.upsert({
+        thread_key: 'meego:r5_08_abs_gh',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['绝对路径 gh 测试'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.draft_pr', params: { worktree_path: tmpDir, branch: 'spy/r5-abs-gh', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const res08a = await executor.execute({ thread_key: c08a.thread_key, choice: 'pr', payload_sha: c08a.payload_sha });
+      assert.equal(res08a.ok, true);
+      const absCreate = calls.filter((c) => c.cmd === '/usr/local/bin/gh' && c.args.includes('create')).pop()!;
+      assert.equal(absCreate.args.includes('other'), false);
+      assert.equal(absCreate.args.includes('old'), false);
+      assert.equal(absCreate.args[absCreate.args.indexOf('--head') + 1], 'spy/r5-abs-gh');
+      assert.equal(absCreate.args[absCreate.args.indexOf('--base') + 1], 'main');
+
+      // R4-08b: Pre-supplied `pr_id: '42'` MUST verify via `/usr/local/bin/gh pr view` BEFORE `pr_ready`!
+      prViewHeadRef = 'wrong-existing-pr-branch';
+      const readyCallsBefore = calls.filter((c) => c.args.includes('ready')).length;
+      const c08b = await cards.upsert({
+        thread_key: 'meego:r5_08_supplied_pr',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['预填 pr_id 校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '42', worktree_path: tmpDir, branch: 'spy/r5-expected', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const res08b = await executor.execute({ thread_key: c08b.thread_key, choice: 'pr', payload_sha: c08b.payload_sha });
+      assert.equal(res08b.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.args.includes('ready')).length, readyCallsBefore, 'pr_ready MUST NOT run when supplied pr_id fails verification!');
+
+      // R4-08c: Timed-out pushRefspec runs remoteHeadSha readback -> unverified returns `unknown`, landed succeeds!
+      pushMode = 'timeout_unverified';
+      const c08c = await cards.upsert({
+        thread_key: 'meego:r5_08_timeout_unv',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Push 超时未确认'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.draft_pr', params: { worktree_path: tmpDir, branch: 'spy/r5-timeout-1', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      assert.equal((await executor.execute({ thread_key: c08c.thread_key, choice: 'pr', payload_sha: c08c.payload_sha })).outcome, 'unknown');
+
+      pushMode = 'timeout_landed';
+      prViewHeadRef = 'spy/r5-timeout-2';
+      const c08d = await cards.upsert({
+        thread_key: 'meego:r5_08_timeout_ok',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Push 超时但远端已落盘'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.draft_pr', params: { worktree_path: tmpDir, branch: 'spy/r5-timeout-2', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      assert.equal((await executor.execute({ thread_key: c08d.thread_key, choice: 'pr', payload_sha: c08d.payload_sha })).ok, true);
+      pushMode = 'ok';
+
+      // R4-12: Lookup response missing message_id (`{ chat_id: 'oc_other_no_msg_id' }`) MUST return undefined,
+      // AND anchor-conditioned updateWaitChatId MUST NOT overwrite a replacement wait!
+      assert.equal(await executor.lookupCanonicalChatIdForMessage('om_target_r5'), undefined);
+      db.upsertWait({
+        job_id: 'job_r5_12_wait',
+        chat_id: '',
+        after_msg_id: 'om_new_anchor',
+        deadline: Date.now() + 3600_000,
+        nudged: 0,
+        target_user: 'ou_rep',
+      });
+      mgetPayload = { data: { items: [{ message_id: 'om_old_anchor', chat_id: 'oc_wrong_stale_chat' }] } };
+      const staleResolved = await executor.resolveWaitChatId({
+        job_id: 'job_r5_12_wait',
+        chat_id: '',
+        after_msg_id: 'om_old_anchor',
+        deadline: Date.now() + 3600_000,
+        nudged: 0,
+        target_user: 'ou_rep',
+      });
+      assert.equal(staleResolved, null, 'Late lookup for old anchor MUST NOT overwrite replacement wait!');
+      assert.equal(db.getWait('job_r5_12_wait')?.chat_id, '');
+
+      // R4-20: Batch with `2026-11-28T09:30.5Z` fails prevalidation BEFORE earlier `feishu.reply` executes!
+      const callsBeforeBadFrac = calls.length;
+      const badFracCard = await cards.upsert({
+        thread_key: 'feishu:r5_20_bad_frac',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非法小数分钟测试'],
+        buttons: [
+          {
+            id: 'go',
+            label: '执行',
+            primary: true,
+            ops: [
+              { op: 'feishu.reply', params: { message_id: 'om_r5_20', text: '绝不能发送' } },
+              { op: 'todo.create', params: { title: '非法时间任务', due: '2026-11-28T09:30.5Z' } },
+            ],
+          },
+        ],
+      });
+      const badFracRes = await executor.execute({ thread_key: badFracCard.thread_key, choice: 'go', payload_sha: badFracCard.payload_sha });
+      assert.equal(badFracRes.ok, false);
+      assert.equal(calls.length, callsBeforeBadFrac, 'feishu.reply MUST NOT execute when todo.create due is 2026-11-28T09:30.5Z!');
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });

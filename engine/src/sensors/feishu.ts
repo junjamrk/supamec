@@ -203,7 +203,7 @@ export function isRecognizedLarkListEnvelope(payload: unknown): boolean {
   const obj = payload as Record<string, unknown>;
   if (typeof obj.code === 'number' && obj.code !== 0) return false;
   const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
-  const keys = ['items', 'chats', 'messages', 'groups', 'events', 'feed_group_items', 'feed_groups'];
+  const keys = ['items', 'chats', 'messages', 'groups', 'events', 'feed_group_items', 'feed_groups', 'flag_items'];
   for (const k of keys) {
     if (Array.isArray(obj[k]) || (data && Array.isArray(data[k]))) {
       return true;
@@ -246,6 +246,80 @@ export function extractLarkItems(payload: unknown): Record<string, unknown>[] {
     }
   }
   return [];
+}
+
+/**
+ * R4-22: Decodes active bookmark/flag entries from real `lark-cli im +flag-list --json` responses:
+ * - Reads ONLY active entries from `data.flag_items[]` (explicitly ignoring `delete_flag_items[]`!).
+ * - Extracts embedded `entry.message` for `(thread, feed)` / `(msg_thread, feed)` enriched flags,
+ *   OR looks up `entry.item_id` in `data.messages[]` for `(default, message)` flags!
+ * - Falls back to generic `extractLarkItems` when `data.flag_items` is absent.
+ */
+export function extractActiveFlagRecords(
+  payload: unknown,
+): Array<{ rawMsg: Record<string, unknown>; eventTs: number }> {
+  const results: Array<{ rawMsg: Record<string, unknown>; eventTs: number }> = [];
+  if (!payload || typeof payload !== 'object') return results;
+
+  const obj = payload as Record<string, unknown>;
+  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : obj;
+
+  if (Array.isArray(data.flag_items)) {
+    const messagesById = new Map<string, Record<string, unknown>>();
+    if (Array.isArray(data.messages)) {
+      for (const m of data.messages) {
+        if (!m || typeof m !== 'object') continue;
+        const mObj = m as Record<string, unknown>;
+        const mid = String(mObj.message_id ?? mObj.id ?? '').trim();
+        if (mid) messagesById.set(mid, mObj);
+      }
+    }
+
+    for (const rawEntry of data.flag_items) {
+      if (!rawEntry || typeof rawEntry !== 'object') continue;
+      const entry = rawEntry as Record<string, unknown>;
+      const itemId = String(entry.item_id ?? entry.message_id ?? '').trim();
+      const rawTs =
+        entry.update_time ??
+        entry.create_time ??
+        entry.flag_time ??
+        entry.flagged_at ??
+        entry.bookmark_time ??
+        entry.marked_at;
+      const eventTs =
+        rawTs !== undefined && rawTs !== null && rawTs !== '' ? toTimestampMs(rawTs) : 0;
+
+      if (entry.message && typeof entry.message === 'object') {
+        const embedded = entry.message as Record<string, unknown>;
+        const enriched =
+          !embedded.message_id && itemId ? { ...embedded, message_id: itemId } : embedded;
+        results.push({ rawMsg: enriched, eventTs });
+        continue;
+      }
+
+      if (itemId && messagesById.has(itemId)) {
+        results.push({ rawMsg: messagesById.get(itemId)!, eventTs });
+        continue;
+      }
+
+      // Direct message-shaped entry fallback
+      if (entry.message_id && (entry.body || entry.content || entry.text)) {
+        results.push({ rawMsg: entry, eventTs });
+      }
+    }
+    return results;
+  }
+
+  for (const rawItem of extractLarkItems(payload)) {
+    const rawBookmarkTs =
+      rawItem.flag_time ?? rawItem.flagged_at ?? rawItem.bookmark_time ?? rawItem.marked_at;
+    const eventTs =
+      rawBookmarkTs !== undefined && rawBookmarkTs !== null && rawBookmarkTs !== ''
+        ? toTimestampMs(rawBookmarkTs)
+        : 0;
+    results.push({ rawMsg: rawItem, eventTs });
+  }
+  return results;
 }
 
 export interface LarkPaginationInfo {
@@ -990,19 +1064,20 @@ export class FeishuSensor implements FreshnessProbe {
     }
 
     if (this.triggers.feishu.star_to_handoff) {
-      // R4-22: Paginate ALL bookmark/flag pages with loop protection, deduplicate strictly by
-      // durable `star:<message_id>` key, and NEVER filter out older starred messages using
-      // message creation time! Only use a bookmark-event cursor if the API payload actually provides one.
+      // R4-22: Decode real `data.flag_items[]` (embedded `entry.message` + `data.messages[]` match,
+      // ignoring `delete_flag_items[]`), persist pagination continuation (`feishu:flags_page_token`)
+      // across 20-page-capped sweeps, deduplicate strictly by durable `star:<message_id>` key, and
+      // NEVER suppress older newly-starred messages by message creation time!
       try {
-        const flagEventCursorKey = 'feishu:flag:event_time';
-        const prevEventTime = Number(this.ports.getCursor(flagEventCursorKey) ?? '0');
-        let maxEventTime = prevEventTime;
-        let sawBookmarkEventTime = false;
+        const flagPageTokenCursorKey = 'feishu:flags_page_token';
+        const savedPageToken = (this.ports.getCursor(flagPageTokenCursorKey) ?? '').trim();
         let allPagesSucceeded = true;
+        let reachedExhaustion = false;
+        let nextResumePageToken: string | null = null;
 
         const collectedFlags: Array<{ msg: FeishuRawMessage; eventTs: number }> = [];
-        let pageToken: string | null = null;
-        const seenTokens = new Set<string>();
+        let pageToken: string | null = savedPageToken || null;
+        const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
 
         for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
           const args = ['im', '+flag-list', '--json'];
@@ -1014,16 +1089,9 @@ export class FeishuSensor implements FreshnessProbe {
             allPagesSucceeded = false;
             break;
           }
-          for (const rawItem of extractLarkItems(flagRaw)) {
-            const msg = normalizeLarkMessage(rawItem);
+          for (const { rawMsg, eventTs } of extractActiveFlagRecords(flagRaw)) {
+            const msg = normalizeLarkMessage(rawMsg);
             if (!msg) continue;
-            const rawBookmarkTs =
-              rawItem.flag_time ?? rawItem.flagged_at ?? rawItem.bookmark_time ?? rawItem.marked_at;
-            const eventTs =
-              rawBookmarkTs !== undefined && rawBookmarkTs !== null && rawBookmarkTs !== ''
-                ? toTimestampMs(rawBookmarkTs)
-                : 0;
-            if (eventTs > 0) sawBookmarkEventTime = true;
             collectedFlags.push({ msg, eventTs });
           }
           const pag = extractLarkPagination(flagRaw);
@@ -1031,9 +1099,16 @@ export class FeishuSensor implements FreshnessProbe {
             allPagesSucceeded = false;
             break;
           }
-          if (!pag.hasMore || !pag.pageToken) break;
+          if (!pag.hasMore || !pag.pageToken) {
+            reachedExhaustion = true;
+            nextResumePageToken = null;
+            break;
+          }
           seenTokens.add(pag.pageToken);
           pageToken = pag.pageToken;
+          if (page === MAX_CHAT_LIST_PAGES - 1) {
+            nextResumePageToken = pag.pageToken;
+          }
         }
 
         const dedupedByMsgId = new Map<string, { msg: FeishuRawMessage; eventTs: number }>();
@@ -1051,10 +1126,7 @@ export class FeishuSensor implements FreshnessProbe {
         );
 
         let allHandled = true;
-        for (const { msg, eventTs } of orderedFlags) {
-          if (eventTs > 0 && prevEventTime > 0 && eventTs < prevEventTime) {
-            continue;
-          }
+        for (const { msg } of orderedFlags) {
           msg.is_starred = true;
           const starKey = `star:${msg.message_id}`;
           if (this.isAlreadyProcessed(starKey)) continue;
@@ -1067,15 +1139,18 @@ export class FeishuSensor implements FreshnessProbe {
               await this.ports.onReplyMessage(ev);
             }
             this.markProcessed(starKey);
-            if (eventTs > maxEventTime) maxEventTime = eventTs;
             flaggedCount++;
           } catch {
             allHandled = false;
             break;
           }
         }
-        if (allPagesSucceeded && allHandled && sawBookmarkEventTime && maxEventTime > prevEventTime) {
-          this.ports.setCursor(flagEventCursorKey, String(maxEventTime), this.now());
+        if (allPagesSucceeded && allHandled) {
+          if (reachedExhaustion && savedPageToken) {
+            this.ports.setCursor(flagPageTokenCursorKey, '', this.now());
+          } else if (nextResumePageToken) {
+            this.ports.setCursor(flagPageTokenCursorKey, nextResumePageToken, this.now());
+          }
         }
       } catch {
         // tolerate transient flag-list errors
@@ -1361,12 +1436,24 @@ export class FeishuSensor implements FreshnessProbe {
       return { status: 'unavailable', reason: 'self_user_id_unavailable' };
     }
     try {
-      const collected: Array<{ msg: FeishuRawMessage; sourceIdx: number }> = [];
+      interface CollectedHostRecord {
+        msg: FeishuRawMessage;
+        sourceIdx: number;
+        threadId?: string;
+        threadHasMore: boolean;
+        threadRepliesError: boolean;
+        threadReplies: FeishuRawMessage[];
+      }
+      const collected: CollectedHostRecord[] = [];
       const seenIds = new Set<string>();
       const seenTokens = new Set<string>();
       let pageToken: string | null = null;
       let anchorFound = !afterMsgId;
       let anchorTs = 0;
+      let anchorThreadId: string | undefined;
+      let anchorInThreadHost: CollectedHostRecord | null = null;
+      let anchorInThreadReplyIdx = -1;
+      let anchorInThreadMsg: FeishuRawMessage | null = null;
       let truncatedBeforeAnchor = false;
       let sourceCounter = 0;
 
@@ -1384,13 +1471,41 @@ export class FeishuSensor implements FreshnessProbe {
         for (const r of rows) {
           const norm = normalizeLarkMessage(r, chatId);
           if (!norm) continue;
+          const rawThreadId = typeof r.thread_id === 'string' && r.thread_id.trim() ? r.thread_id.trim() : undefined;
+          const threadReplies: FeishuRawMessage[] = [];
+          if (Array.isArray(r.thread_replies)) {
+            for (const tr of r.thread_replies) {
+              if (!tr || typeof tr !== 'object') continue;
+              const trNorm = normalizeLarkMessage(tr as Record<string, unknown>, chatId);
+              if (trNorm) threadReplies.push(trNorm);
+            }
+          }
+          const hostRec: CollectedHostRecord = {
+            msg: norm,
+            sourceIdx: sourceCounter++,
+            threadId: rawThreadId,
+            threadHasMore: r.thread_has_more === true,
+            threadRepliesError: r.thread_replies_error === true,
+            threadReplies,
+          };
           if (!seenIds.has(norm.message_id)) {
             seenIds.add(norm.message_id);
-            collected.push({ msg: norm, sourceIdx: sourceCounter++ });
+            collected.push(hostRec);
           }
           if (afterMsgId && norm.message_id === afterMsgId) {
             anchorFound = true;
             anchorTs = norm.create_time;
+            anchorThreadId = rawThreadId;
+          } else if (afterMsgId && !anchorFound && threadReplies.length > 0) {
+            const idxInThread = threadReplies.findIndex((tr) => tr.message_id === afterMsgId);
+            if (idxInThread >= 0) {
+              anchorFound = true;
+              anchorInThreadHost = hostRec;
+              anchorInThreadReplyIdx = idxInThread;
+              anchorInThreadMsg = threadReplies[idxInThread]!;
+              anchorTs = anchorInThreadMsg.create_time;
+              anchorThreadId = rawThreadId;
+            }
           } else if (anchorFound && anchorTs > 0 && norm.create_time > 0 && norm.create_time < anchorTs) {
             sawStrictlyOlderThanAnchor = true;
           }
@@ -1421,71 +1536,158 @@ export class FeishuSensor implements FreshnessProbe {
       }
 
       if (!afterMsgId) {
-        if (collected.some((c) => c.msg.sender_id === this.selfUserId)) {
-          return { status: 'stale', reason: '你已在飞书手动回复' };
+        let hasIncompleteThread = false;
+        for (const c of collected) {
+          if (c.msg.sender_id === this.selfUserId) {
+            return { status: 'stale', reason: '你已在飞书手动回复' };
+          }
+          if (c.threadReplies.some((tr) => tr.sender_id === this.selfUserId)) {
+            return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+          }
+          if (c.threadHasMore || c.threadRepliesError) {
+            hasIncompleteThread = true;
+          }
+        }
+        if (hasIncompleteThread) {
+          return { status: 'unavailable', reason: '话题回复展开不完整，无法确认新鲜度' };
         }
         return { status: 'fresh' };
       }
 
-      const anchorEntry = collected.find((c) => c.msg.message_id === afterMsgId);
-      if (!anchorEntry) {
+      const anchorEntry = collected.find((c) => c.msg.message_id === afterMsgId) ?? null;
+      const effectiveAnchorMsg = anchorEntry?.msg ?? anchorInThreadMsg;
+      if (!effectiveAnchorMsg) {
         return { status: 'unavailable', reason: '消息列表中未找到基准消息，无法确认新鲜度' };
       }
 
-      // 1. Any self-reply with strictly newer timestamp is unconditionally stale!
+      // 1. Any top-level self-reply with strictly newer timestamp is unconditionally stale!
       for (const entry of collected) {
         if (entry.msg.message_id === afterMsgId) continue;
         if (entry.msg.sender_id !== this.selfUserId) continue;
         if (
-          anchorEntry.msg.create_time > 0 &&
-          entry.msg.create_time > anchorEntry.msg.create_time
+          effectiveAnchorMsg.create_time > 0 &&
+          entry.msg.create_time > effectiveAnchorMsg.create_time
         ) {
           return { status: 'stale', reason: '你已在飞书手动回复' };
         }
       }
 
-      // 2. Check self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
+      // 1b. R4-10: Inspect expanded `thread_replies` on the anchor host (or any host sharing anchor's `thread_id`)!
+      let incompleteThreadExpansion = false;
+      for (const host of collected) {
+        const isAnchorHost =
+          host.msg.message_id === afterMsgId ||
+          host === anchorInThreadHost ||
+          (Boolean(anchorThreadId) && host.threadId === anchorThreadId);
+        if (!isAnchorHost) continue;
+
+        if (host.threadHasMore || host.threadRepliesError) {
+          incompleteThreadExpansion = true;
+        }
+
+        for (let rIdx = 0; rIdx < host.threadReplies.length; rIdx++) {
+          const reply = host.threadReplies[rIdx]!;
+          if (reply.message_id === afterMsgId) continue;
+          if (reply.sender_id !== this.selfUserId) continue;
+
+          // If anchor IS the host message itself, any self-reply inside its thread_replies is causally after it
+          if (host.msg.message_id === afterMsgId) {
+            if (
+              effectiveAnchorMsg.create_time === 0 ||
+              reply.create_time === 0 ||
+              reply.create_time >= effectiveAnchorMsg.create_time
+            ) {
+              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+            }
+          } else if (
+            effectiveAnchorMsg.create_time > 0 &&
+            reply.create_time > effectiveAnchorMsg.create_time
+          ) {
+            return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+          } else if (
+            host === anchorInThreadHost &&
+            anchorInThreadReplyIdx >= 0 &&
+            (reply.create_time === effectiveAnchorMsg.create_time ||
+              reply.create_time === 0 ||
+              effectiveAnchorMsg.create_time === 0)
+          ) {
+            // Same-timestamp tie inside thread_replies: infer direction from distinct timestamps in thread_replies
+            let tAsc = 0;
+            let tDesc = 0;
+            let prevT = 0;
+            for (const tr of host.threadReplies) {
+              if (tr.create_time <= 0) continue;
+              if (prevT > 0 && tr.create_time !== prevT) {
+                if (tr.create_time > prevT) tAsc++;
+                else tDesc++;
+              }
+              prevT = tr.create_time;
+            }
+            if ((tAsc === 0 && tDesc === 0) || (tAsc > 0 && tDesc > 0)) {
+              return {
+                status: 'unavailable',
+                reason: '同毫秒话题基准消息与本人回复无法确定先后顺序，无法确认新鲜度',
+              };
+            }
+            const threadNewestFirst = tDesc > 0;
+            const isLater = threadNewestFirst ? rIdx < anchorInThreadReplyIdx : rIdx > anchorInThreadReplyIdx;
+            if (isLater) {
+              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+            }
+          }
+        }
+      }
+
+      // 2. Check top-level self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
       // Determine source page sort direction strictly from observed distinct timestamps!
-      const tiedSelfReplies = collected.filter(
-        (entry) =>
-          entry.msg.message_id !== afterMsgId &&
-          entry.msg.sender_id === this.selfUserId &&
-          (entry.msg.create_time === anchorEntry.msg.create_time ||
-            entry.msg.create_time === 0 ||
-            anchorEntry.msg.create_time === 0),
-      );
-      if (tiedSelfReplies.length > 0) {
-        let ascTransitions = 0;
-        let descTransitions = 0;
-        let prevTs = 0;
-        for (const entry of collected) {
-          const ts = entry.msg.create_time;
-          if (ts <= 0) continue;
-          if (prevTs > 0 && ts !== prevTs) {
-            if (ts > prevTs) ascTransitions++;
-            else descTransitions++;
+      if (anchorEntry) {
+        const tiedSelfReplies = collected.filter(
+          (entry) =>
+            entry.msg.message_id !== afterMsgId &&
+            entry.msg.sender_id === this.selfUserId &&
+            (entry.msg.create_time === anchorEntry.msg.create_time ||
+              entry.msg.create_time === 0 ||
+              anchorEntry.msg.create_time === 0),
+        );
+        if (tiedSelfReplies.length > 0) {
+          let ascTransitions = 0;
+          let descTransitions = 0;
+          let prevTs = 0;
+          for (const entry of collected) {
+            const ts = entry.msg.create_time;
+            if (ts <= 0) continue;
+            if (prevTs > 0 && ts !== prevTs) {
+              if (ts > prevTs) ascTransitions++;
+              else descTransitions++;
+            }
+            prevTs = ts;
           }
-          prevTs = ts;
-        }
 
-        // If source direction cannot be unambiguously established (no distinct timestamps or mixed order),
-        // fail closed as `unavailable` instead of comparing opaque message_id strings!
-        if ((ascTransitions === 0 && descTransitions === 0) || (ascTransitions > 0 && descTransitions > 0)) {
-          return {
-            status: 'unavailable',
-            reason: '同毫秒基准消息与本人回复无法确定先后顺序，无法确认新鲜度',
-          };
-        }
+          // If source direction cannot be unambiguously established (no distinct timestamps or mixed order),
+          // fail closed as `unavailable` instead of comparing opaque message_id strings!
+          if ((ascTransitions === 0 && descTransitions === 0) || (ascTransitions > 0 && descTransitions > 0)) {
+            return {
+              status: 'unavailable',
+              reason: '同毫秒基准消息与本人回复无法确定先后顺序，无法确认新鲜度',
+            };
+          }
 
-        const newestFirst = descTransitions > 0;
-        for (const reply of tiedSelfReplies) {
-          const isAfterAnchor = newestFirst
-            ? reply.sourceIdx < anchorEntry.sourceIdx
-            : reply.sourceIdx > anchorEntry.sourceIdx;
-          if (isAfterAnchor) {
-            return { status: 'stale', reason: '你已在飞书手动回复' };
+          const newestFirst = descTransitions > 0;
+          for (const reply of tiedSelfReplies) {
+            const isAfterAnchor = newestFirst
+              ? reply.sourceIdx < anchorEntry.sourceIdx
+              : reply.sourceIdx > anchorEntry.sourceIdx;
+            if (isAfterAnchor) {
+              return { status: 'stale', reason: '你已在飞书手动回复' };
+            }
           }
         }
+      }
+
+      // 3. R4-10: If matching thread expansion was truncated (`thread_has_more: true`) or errored
+      // (`thread_replies_error: true`) and no self-reply was confirmed, fail closed as `unavailable`!
+      if (incompleteThreadExpansion) {
+        return { status: 'unavailable', reason: '话题回复展开不完整，无法确认新鲜度' };
       }
 
       return { status: 'fresh' };
