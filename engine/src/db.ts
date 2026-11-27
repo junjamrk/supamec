@@ -54,11 +54,35 @@ export interface StyleDiffEntry {
 }
 
 export interface MeetingDetails {
-  meeting: MeetingRecord | null;
+  meeting: ExtendedMeetingRecord | null;
   whispers: WhisperEntry[];
   transcripts: TranscriptEntry[];
   bookmarks: WhisperEntry[];
 }
+
+export type ClaimStatus = 'pending' | 'executing' | 'done' | 'cancelled';
+export type LedgerRecordKind = 'decision' | 'calibration';
+export type MeetingDigestState = 'idle' | 'pending' | 'completed' | 'failed';
+
+export interface ExtendedFingerprintRecord extends FingerprintRecord {
+  episode_gen: number;
+  fix_attempts: number;
+  base_sha: string | null;
+  red_locks: Record<string, unknown> | null;
+}
+
+export interface ExtendedMeetingRecord extends MeetingRecord {
+  digest_state: MeetingDigestState;
+}
+
+export interface ExtendedLedgerRecord extends LedgerRecord {
+  claim_status: ClaimStatus;
+  record_kind: LedgerRecordKind;
+}
+
+export type StatefulUndoDescriptor = UndoDescriptor & {
+  status?: 'pending' | 'undoing' | 'undone' | 'failed';
+};
 
 type SqlRow = Record<string, unknown>;
 
@@ -121,7 +145,11 @@ export class SpyDb {
         first_seen INT,
         last_seen INT,
         payload TEXT,
-        recovered_at INT
+        recovered_at INT,
+        episode_gen INT DEFAULT 0,
+        fix_attempts INT DEFAULT 0,
+        base_sha TEXT,
+        red_locks TEXT
       );
 
       CREATE TABLE IF NOT EXISTS jobs (
@@ -168,7 +196,9 @@ export class SpyDb {
         executed_at INT,
         outcome TEXT,
         receipt TEXT,
-        undo TEXT
+        undo TEXT,
+        claim_status TEXT DEFAULT 'done',
+        record_kind TEXT DEFAULT 'decision'
       );
 
       CREATE TABLE IF NOT EXISTS grants (
@@ -229,7 +259,8 @@ export class SpyDb {
         chat_id TEXT,
         vc_meeting_id TEXT,
         minute_token TEXT,
-        active_at INT
+        active_at INT,
+        digest_state TEXT DEFAULT 'idle'
       );
 
       CREATE TABLE IF NOT EXISTS meeting_entries (
@@ -244,7 +275,7 @@ export class SpyDb {
       CREATE INDEX IF NOT EXISTS idx_cards_state_channel ON cards(state, channel, updated_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_state_scenario ON jobs(state, scenario);
       CREATE INDEX IF NOT EXISTS idx_ledger_thread ON ledger(thread_key, decided_at);
-      CREATE INDEX IF NOT EXISTS idx_ledger_revision ON ledger(thread_key, payload_sha);
+      CREATE INDEX IF NOT EXISTS idx_ledger_revision ON ledger(thread_key, payload_sha, record_kind, claim_status);
       CREATE INDEX IF NOT EXISTS idx_metrics_k ON metrics(k, at);
       CREATE INDEX IF NOT EXISTS idx_meeting_entries_meeting ON meeting_entries(meeting_id, entry_type, id);
     `);
@@ -254,6 +285,12 @@ export class SpyDb {
     this.ensureColumn('grants', 'used_day', "TEXT DEFAULT ''");
     this.ensureColumn('fingerprints', 'payload', 'TEXT');
     this.ensureColumn('fingerprints', 'recovered_at', 'INT');
+    this.ensureColumn('fingerprints', 'episode_gen', 'INT DEFAULT 0');
+    this.ensureColumn('fingerprints', 'fix_attempts', 'INT DEFAULT 0');
+    this.ensureColumn('fingerprints', 'base_sha', 'TEXT');
+    this.ensureColumn('fingerprints', 'red_locks', 'TEXT');
+    this.ensureColumn('ledger', 'claim_status', "TEXT DEFAULT 'done'");
+    this.ensureColumn('ledger', 'record_kind', "TEXT DEFAULT 'decision'");
     this.ensureColumn('waits', 'target_user', 'TEXT');
     this.ensureColumn('waits', 'thread_id', 'TEXT');
     this.ensureColumn('waits', 'sent_at', 'INT');
@@ -261,6 +298,7 @@ export class SpyDb {
     this.ensureColumn('meetings', 'vc_meeting_id', 'TEXT');
     this.ensureColumn('meetings', 'minute_token', 'TEXT');
     this.ensureColumn('meetings', 'active_at', 'INT');
+    this.ensureColumn('meetings', 'digest_state', "TEXT DEFAULT 'idle'");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -428,7 +466,7 @@ export class SpyDb {
     };
   }
 
-  // ==================== fingerprints & Single-Flight ====================
+  // ==================== fingerprints, episode_gen & fix_attempts ====================
 
   ensureFingerprint(
     fp: string,
@@ -436,13 +474,13 @@ export class SpyDb {
     groupUntil: number | null,
     now: number = Date.now(),
     payload?: Record<string, unknown> | null,
-  ): FingerprintRecord {
+  ): ExtendedFingerprintRecord {
     const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     this.db
       .prepare(
         `INSERT OR IGNORE INTO fingerprints
-         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at)
-         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL)`,
+         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
+         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)`,
       )
       .run(fp, scenario, groupUntil, now, now, payloadJson);
     if (payloadJson !== null) {
@@ -455,7 +493,7 @@ export class SpyDb {
 
   /**
    * Starts a brand-new alert episode for `fp` (first occurrence, after recovery, or after cooldown expires).
-   * Gives every new episode a fresh `group_until` and clears `recovered_at`/`cooldown_until`/`hits`.
+   * Increments `episode_gen` (P0-06) and resets `fix_attempts`, `base_sha`, `red_locks` for the new episode.
    */
   startFingerprintEpisode(
     fp: string,
@@ -463,14 +501,14 @@ export class SpyDb {
     groupUntil: number | null,
     now: number = Date.now(),
     payload?: Record<string, unknown> | null,
-  ): FingerprintRecord {
+  ): ExtendedFingerprintRecord {
     const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     return this.transaction(() => {
       this.db
         .prepare(
           `INSERT INTO fingerprints
-           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at)
-           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL)
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
+           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)
            ON CONFLICT(fp) DO UPDATE SET
              scenario = excluded.scenario,
              group_until = excluded.group_until,
@@ -478,7 +516,11 @@ export class SpyDb {
              hits = 0,
              last_seen = excluded.last_seen,
              payload = COALESCE(excluded.payload, fingerprints.payload),
-             recovered_at = NULL
+             recovered_at = NULL,
+             episode_gen = COALESCE(fingerprints.episode_gen, 0) + 1,
+             fix_attempts = 0,
+             base_sha = NULL,
+             red_locks = NULL
            WHERE fingerprints.inflight_job IS NULL`,
         )
         .run(fp, scenario, groupUntil, now, now, payloadJson);
@@ -486,7 +528,7 @@ export class SpyDb {
     });
   }
 
-  getFingerprint(fp: string): FingerprintRecord | null {
+  getFingerprint(fp: string): ExtendedFingerprintRecord | null {
     const row = this.db.prepare('SELECT * FROM fingerprints WHERE fp = ?').get(fp) as
       | SqlRow
       | undefined;
@@ -497,7 +539,7 @@ export class SpyDb {
     fp: string,
     now: number = Date.now(),
     payload?: Record<string, unknown> | null,
-  ): FingerprintRecord | null {
+  ): ExtendedFingerprintRecord | null {
     if (payload !== undefined && payload !== null) {
       this.db
         .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
@@ -511,7 +553,7 @@ export class SpyDb {
   }
 
   /**
-   * Exact atomic Single-Flight SQL lock (§5.3):
+   * Exact atomic Single-Flight SQL lock (§5.3 + P0-06):
    * UPDATE fingerprints SET inflight_job = ? WHERE fp = ? AND inflight_job IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)
    * When 0 rows changed, increments `hits`.
    */
@@ -521,14 +563,14 @@ export class SpyDb {
     now: number = Date.now(),
     scenario: string = 's2_soc',
     payload?: Record<string, unknown> | null,
-  ): { claimed: boolean; record: FingerprintRecord } {
+  ): { claimed: boolean; record: ExtendedFingerprintRecord } {
     const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     return this.transaction(() => {
       this.db
         .prepare(
           `INSERT OR IGNORE INTO fingerprints
-           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at)
-           VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL)`,
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
+           VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)`,
         )
         .run(fp, scenario, now, now, payloadJson);
 
@@ -568,17 +610,125 @@ export class SpyDb {
   }
 
   /**
+   * P0-06: Verifies BOTH owning `inflight_job === jobId` AND `episode_gen === expectedGen`
+   * AND that the episode has not been recovered.
+   */
+  verifyFingerprintOwner(fp: string, jobId: string, expectedGen?: number): boolean {
+    const row = this.getFingerprint(fp);
+    if (!row) return false;
+    if (row.inflight_job !== jobId) return false;
+    if (row.recovered_at !== null) return false;
+    if (expectedGen !== undefined && row.episode_gen !== expectedGen) return false;
+    return true;
+  }
+
+  private resolveEpisodeStorageKey(episodeKey: string): { storageKey: string; linkedFp?: string } {
+    const genMatch = episodeKey.match(/^soc:(.+):g(\d+)$/);
+    if (genMatch?.[1] && genMatch[2]) {
+      const baseFp = genMatch[1];
+      const gen = Number(genMatch[2]);
+      const rec = this.getFingerprint(baseFp);
+      if (rec && rec.episode_gen === gen) {
+        return { storageKey: baseFp, linkedFp: baseFp };
+      }
+      return { storageKey: episodeKey };
+    }
+    if (episodeKey.startsWith('soc:')) {
+      const baseFp = episodeKey.slice(4);
+      if (this.getFingerprint(baseFp)) {
+        return { storageKey: baseFp, linkedFp: baseFp };
+      }
+    }
+    return { storageKey: episodeKey };
+  }
+
+  /**
+   * P0-05: Atomically consumes one green repair attempt against the durable episode counter (`maxAttempts <= 2`).
+   * Survives crash & orphan recovery so an episode that already launched 2 green attempts can NEVER launch more!
+   */
+  consumeFixAttempt(
+    episodeKey: string,
+    maxAttempts: number = 2,
+    now: number = Date.now(),
+  ): { allowed: boolean; attempts: number; maxAttempts: number } {
+    const cap = Math.min(2, Math.max(1, maxAttempts));
+    const { storageKey: key } = this.resolveEpisodeStorageKey(episodeKey);
+
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO fingerprints
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
+           VALUES (?, 'repair_episode', NULL, NULL, NULL, 0, ?, ?, NULL, NULL, 1, 0, NULL, NULL)`,
+        )
+        .run(key, now, now);
+
+      const res = this.db
+        .prepare(
+          `UPDATE fingerprints
+           SET fix_attempts = COALESCE(fix_attempts, 0) + 1, last_seen = ?
+           WHERE fp = ? AND COALESCE(fix_attempts, 0) < ?`,
+        )
+        .run(now, key, cap);
+
+      const rec = this.getFingerprint(key)!;
+      return {
+        allowed: Number(res.changes) === 1,
+        attempts: rec.fix_attempts,
+        maxAttempts: cap,
+      };
+    });
+  }
+
+  getFixAttempts(episodeKey: string): number {
+    const { storageKey: key } = this.resolveEpisodeStorageKey(episodeKey);
+    return this.getFingerprint(key)?.fix_attempts ?? 0;
+  }
+
+  saveEpisodeRedState(
+    episodeKey: string,
+    baseSha: string | null,
+    redLocks: Record<string, unknown> | null,
+    now: number = Date.now(),
+  ): void {
+    const { storageKey: key } = this.resolveEpisodeStorageKey(episodeKey);
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO fingerprints
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
+           VALUES (?, 'repair_episode', NULL, NULL, NULL, 0, ?, ?, NULL, NULL, 1, 0, ?, ?)`,
+        )
+        .run(key, now, now, baseSha, redLocks ? JSON.stringify(redLocks) : null);
+
+      this.db
+        .prepare('UPDATE fingerprints SET base_sha = ?, red_locks = ?, last_seen = ? WHERE fp = ?')
+        .run(baseSha, redLocks ? JSON.stringify(redLocks) : null, now, key);
+    });
+  }
+
+  /**
    * Releases a fingerprint's Single-Flight lock and starts cooldown.
-   * When `expectedJobId` is supplied (P0-06), enforces `AND inflight_job = ?` so an earlier worker
-   * can NEVER release a later owner's lock.
+   * When `expectedJobId` / `expectedGen` are supplied (P0-06), enforces BOTH in SQL.
    */
   releaseFingerprint(
     fp: string,
     cooldownMs: number,
     now: number = Date.now(),
     expectedJobId?: string,
+    expectedGen?: number,
   ): boolean {
     const cooldownUntil = cooldownMs > 0 ? now + cooldownMs : null;
+    if (expectedJobId !== undefined && expectedGen !== undefined) {
+      const res = this.db
+        .prepare(
+          `UPDATE fingerprints
+           SET inflight_job = NULL, cooldown_until = ?, last_seen = ?
+           WHERE fp = ? AND inflight_job = ? AND episode_gen = ?`,
+        )
+        .run(cooldownUntil, now, fp, expectedJobId, expectedGen);
+      return Number(res.changes) === 1;
+    }
     if (expectedJobId !== undefined) {
       const res = this.db
         .prepare(
@@ -599,10 +749,20 @@ export class SpyDb {
     return Number(res.changes) === 1;
   }
 
-  /**
-   * Clears inflight lock without starting cooldown; optionally guards with `AND inflight_job = ?`.
-   */
-  clearFingerprintInflight(fp: string, now: number = Date.now(), expectedJobId?: string): boolean {
+  clearFingerprintInflight(
+    fp: string,
+    now: number = Date.now(),
+    expectedJobId?: string,
+    expectedGen?: number,
+  ): boolean {
+    if (expectedJobId !== undefined && expectedGen !== undefined) {
+      const res = this.db
+        .prepare(
+          'UPDATE fingerprints SET inflight_job = NULL, last_seen = ? WHERE fp = ? AND inflight_job = ? AND episode_gen = ?',
+        )
+        .run(now, fp, expectedJobId, expectedGen);
+      return Number(res.changes) === 1;
+    }
     if (expectedJobId !== undefined) {
       const res = this.db
         .prepare('UPDATE fingerprints SET inflight_job = NULL, last_seen = ? WHERE fp = ? AND inflight_job = ?')
@@ -641,9 +801,8 @@ export class SpyDb {
   }
 
   /**
-   * P0-06: On engine startup, recover orphaned `inflight_job` claims whose job is not actively running.
-   * Re-arms `group_until = now` when persisted `payload` exists and episode was not recovered so
-   * the alert episode is cleanly dispatched instead of staying permanently locked!
+   * P0-06 & P0-05: On startup (ONLY AFTER exclusive runtime ownership is established!),
+   * recover orphaned `inflight_job` claims while PRESERVING `episode_gen`, `fix_attempts`, `base_sha`, `red_locks`!
    */
   recoverOrphanedFingerprints(
     activeJobIds: ReadonlySet<string> = new Set(),
@@ -663,6 +822,7 @@ export class SpyDb {
         const isRecovered = row.recovered_at !== null && row.recovered_at !== undefined;
         const nextGroupUntil = hasPayload && !isRecovered ? now : null;
 
+        // Preserve fix_attempts, episode_gen, base_sha, red_locks across crash recovery!
         this.db
           .prepare(
             `UPDATE fingerprints
@@ -671,7 +831,6 @@ export class SpyDb {
           )
           .run(nextGroupUntil, now, fp, ownerJob);
 
-        // Also mark any stale running/queued job row for that owner as cancelled
         this.db
           .prepare(
             `UPDATE jobs SET state = 'cancelled', heartbeat_at = ?
@@ -685,7 +844,7 @@ export class SpyDb {
     });
   }
 
-  listDueFingerprints(now: number = Date.now()): FingerprintRecord[] {
+  listDueFingerprints(now: number = Date.now()): ExtendedFingerprintRecord[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM fingerprints
@@ -700,14 +859,14 @@ export class SpyDb {
     return rows.map((r) => this.mapFingerprint(r));
   }
 
-  listFingerprints(): FingerprintRecord[] {
+  listFingerprints(): ExtendedFingerprintRecord[] {
     const rows = this.db
       .prepare('SELECT * FROM fingerprints ORDER BY last_seen DESC')
       .all() as SqlRow[];
     return rows.map((r) => this.mapFingerprint(r));
   }
 
-  private mapFingerprint(row: SqlRow): FingerprintRecord {
+  private mapFingerprint(row: SqlRow): ExtendedFingerprintRecord {
     return {
       fp: String(row.fp),
       scenario: String(row.scenario ?? ''),
@@ -727,6 +886,13 @@ export class SpyDb {
           : safeJsonParse<Record<string, unknown> | null>(row.payload, null),
       recovered_at:
         row.recovered_at === null || row.recovered_at === undefined ? null : Number(row.recovered_at),
+      episode_gen: Number(row.episode_gen ?? 0),
+      fix_attempts: Number(row.fix_attempts ?? 0),
+      base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
+      red_locks:
+        row.red_locks === null || row.red_locks === undefined
+          ? null
+          : safeJsonParse<Record<string, unknown> | null>(row.red_locks, null),
     };
   }
 
@@ -753,7 +919,7 @@ export class SpyDb {
     };
     this.db
       .prepare(
-        `INSERT INTO jobs
+        `INSERT OR REPLACE INTO jobs
          (id, scenario, fp, thread_key, service, worktree, state, round, codex_thread, heartbeat_at, result, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -792,30 +958,70 @@ export class SpyDb {
       Pick<JobRecord, 'state' | 'round' | 'codex_thread' | 'heartbeat_at' | 'result' | 'service' | 'worktree'>
     >,
   ): JobRecord | null {
-    const existing = this.getJob(id);
-    if (!existing) return null;
-    const updated: JobRecord = {
-      ...existing,
-      ...patch,
-      heartbeat_at: patch.heartbeat_at ?? Date.now(),
-    };
-    this.db
-      .prepare(
-        `UPDATE jobs
-         SET state = ?, round = ?, codex_thread = ?, heartbeat_at = ?, result = ?, service = ?, worktree = ?
-         WHERE id = ?`,
-      )
-      .run(
-        updated.state,
-        updated.round,
-        updated.codex_thread,
-        updated.heartbeat_at,
-        updated.result === null ? null : JSON.stringify(updated.result),
-        updated.service,
-        updated.worktree,
-        id,
-      );
-    return updated;
+    return this.transaction(() => {
+      const existing = this.getJob(id);
+      if (!existing) return null;
+      // Preserve spec_session if caller passes a result patch without explicitly wiping it!
+      let nextResult = patch.result !== undefined ? patch.result : existing.result;
+      if (
+        patch.result !== undefined &&
+        patch.result !== null &&
+        existing.result &&
+        'spec_session' in existing.result &&
+        !('spec_session' in patch.result)
+      ) {
+        nextResult = {
+          spec_session: existing.result.spec_session,
+          ...patch.result,
+        };
+      }
+      const updated: JobRecord = {
+        ...existing,
+        ...patch,
+        result: nextResult,
+        heartbeat_at: patch.heartbeat_at ?? Date.now(),
+      };
+      this.db
+        .prepare(
+          `UPDATE jobs
+           SET state = ?, round = ?, codex_thread = ?, heartbeat_at = ?, result = ?, service = ?, worktree = ?
+           WHERE id = ?`,
+        )
+        .run(
+          updated.state,
+          updated.round,
+          updated.codex_thread,
+          updated.heartbeat_at,
+          updated.result === null ? null : JSON.stringify(updated.result),
+          updated.service,
+          updated.worktree,
+          id,
+        );
+      return updated;
+    });
+  }
+
+  /**
+   * P1-11: Atomically merges keys into `jobs.result` so review/step updates NEVER erase `spec_session`
+   * or prior round records!
+   */
+  mergeJobResult(
+    id: string,
+    resultPatch: Record<string, unknown>,
+    now: number = Date.now(),
+  ): JobRecord | null {
+    return this.transaction(() => {
+      const existing = this.getJob(id);
+      if (!existing) return null;
+      const merged: Record<string, unknown> = {
+        ...(existing.result ?? {}),
+        ...resultPatch,
+      };
+      this.db
+        .prepare('UPDATE jobs SET result = ?, heartbeat_at = ? WHERE id = ?')
+        .run(JSON.stringify(merged), now, id);
+      return this.getJob(id);
+    });
   }
 
   listJobs(filter?: {
@@ -959,6 +1165,11 @@ export class SpyDb {
     return rows.map((r) => this.mapCard(r));
   }
 
+  /**
+   * P0-01: Applies terminal state changes with SQL predicate on expected revision and state
+   * (`WHERE thread_key = ? AND payload_sha = ? AND state = 'open'` when `requireOpen` is true)
+   * so a stale worker can NEVER flip a collapsed or superseded card to `done`!
+   */
   updateCardState(
     threadKey: string,
     state: CardState,
@@ -966,23 +1177,70 @@ export class SpyDb {
     updatedAt: number = Date.now(),
     linesOverride?: string[],
     expectedPayloadSha?: string,
-  ): Card | null {
-    const existing = this.getCard(threadKey);
-    if (!existing) return null;
-    if (expectedPayloadSha !== undefined && existing.payload_sha !== expectedPayloadSha) {
-      return existing;
-    }
-    const mergedDetail: CardDetail = {
-      ...existing.detail,
-      ...(detailPatch ?? {}),
-    };
-    const nextLines = linesOverride ? linesOverride.slice(0, 5) : existing.lines;
-    this.db
-      .prepare(
-        `UPDATE cards SET state = ?, detail = ?, lines = ?, updated_at = ? WHERE thread_key = ?`,
-      )
-      .run(state, JSON.stringify(mergedDetail), JSON.stringify(nextLines), updatedAt, threadKey);
-    return this.getCard(threadKey);
+    requireOpen: boolean = false,
+  ): { updated: boolean; card: Card | null } {
+    return this.transaction(() => {
+      const existing = this.getCard(threadKey);
+      if (!existing) return { updated: false, card: null };
+      if (expectedPayloadSha !== undefined && existing.payload_sha !== expectedPayloadSha) {
+        return { updated: false, card: existing };
+      }
+      if (requireOpen && existing.state !== 'open') {
+        return { updated: false, card: existing };
+      }
+      const mergedDetail: CardDetail = {
+        ...existing.detail,
+        ...(detailPatch ?? {}),
+      };
+      const nextLines = linesOverride ? linesOverride.slice(0, 5) : existing.lines;
+
+      let res: { changes: number | bigint };
+      if (expectedPayloadSha !== undefined && requireOpen) {
+        res = this.db
+          .prepare(
+            `UPDATE cards SET state = ?, detail = ?, lines = ?, updated_at = ?
+             WHERE thread_key = ? AND payload_sha = ? AND state = 'open'`,
+          )
+          .run(
+            state,
+            JSON.stringify(mergedDetail),
+            JSON.stringify(nextLines),
+            updatedAt,
+            threadKey,
+            expectedPayloadSha,
+          );
+      } else if (expectedPayloadSha !== undefined) {
+        res = this.db
+          .prepare(
+            `UPDATE cards SET state = ?, detail = ?, lines = ?, updated_at = ?
+             WHERE thread_key = ? AND payload_sha = ?`,
+          )
+          .run(
+            state,
+            JSON.stringify(mergedDetail),
+            JSON.stringify(nextLines),
+            updatedAt,
+            threadKey,
+            expectedPayloadSha,
+          );
+      } else if (requireOpen) {
+        res = this.db
+          .prepare(
+            `UPDATE cards SET state = ?, detail = ?, lines = ?, updated_at = ?
+             WHERE thread_key = ? AND state = 'open'`,
+          )
+          .run(state, JSON.stringify(mergedDetail), JSON.stringify(nextLines), updatedAt, threadKey);
+      } else {
+        res = this.db
+          .prepare(
+            `UPDATE cards SET state = ?, detail = ?, lines = ?, updated_at = ?
+             WHERE thread_key = ?`,
+          )
+          .run(state, JSON.stringify(mergedDetail), JSON.stringify(nextLines), updatedAt, threadKey);
+      }
+
+      return { updated: Number(res.changes) === 1, card: this.getCard(threadKey) };
+    });
   }
 
   setCardFeishuMsgId(threadKey: string, feishuMsgId: string | null): void {
@@ -1059,15 +1317,19 @@ export class SpyDb {
     };
   }
 
-  // ==================== ledger ====================
+  // ==================== ledger (two-phase claim + per-descriptor undo claim) ====================
 
-  insertLedgerIdempotent(record: LedgerRecord): { inserted: boolean; record: LedgerRecord } {
+  insertLedgerIdempotent(
+    record: LedgerRecord & { claim_status?: ClaimStatus; record_kind?: LedgerRecordKind },
+  ): { inserted: boolean; record: ExtendedLedgerRecord } {
+    const claimStatus: ClaimStatus = record.claim_status ?? 'done';
+    const recordKind: LedgerRecordKind = record.record_kind ?? 'decision';
     return this.transaction(() => {
       const res = this.db
         .prepare(
           `INSERT OR IGNORE INTO ledger
-           (id, thread_key, choice, ops, payload_sha, idem_key, via, decided_at, executed_at, outcome, receipt, undo)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, thread_key, choice, ops, payload_sha, idem_key, via, decided_at, executed_at, outcome, receipt, undo, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           record.id,
@@ -1082,27 +1344,158 @@ export class SpyDb {
           record.outcome,
           JSON.stringify(record.receipt ?? {}),
           record.undo === null ? null : JSON.stringify(record.undo),
+          claimStatus,
+          recordKind,
         );
       if (Number(res.changes) === 0) {
         const existing = this.getLedgerByIdemKey(record.idem_key)!;
         return { inserted: false, record: existing };
       }
-      return { inserted: true, record };
+      return { inserted: true, record: this.getLedger(record.id)! };
     });
   }
 
   /**
-   * Returns an existing claimed decision for a specific `(thread_key, payload_sha)` revision (P0-01).
+   * P0-01 & R2-02: Returns any non-cancelled DECISION ledger row for `(thread_key, payload_sha)`.
+   * Calibration vote records (`record_kind = 'calibration'`) and cancelled pending reservations
+   * NEVER block the card's single decision claim!
    */
-  getLedgerForRevision(threadKey: string, payloadSha: string): LedgerRecord | null {
+  getLedgerForRevision(threadKey: string, payloadSha: string): ExtendedLedgerRecord | null {
     const row = this.db
       .prepare(
         `SELECT * FROM ledger
-         WHERE thread_key = ? AND payload_sha = ?
+         WHERE thread_key = ?
+           AND payload_sha = ?
+           AND COALESCE(record_kind, 'decision') = 'decision'
+           AND COALESCE(claim_status, 'done') != 'cancelled'
          ORDER BY rowid ASC LIMIT 1`,
       )
       .get(threadKey, payloadSha) as SqlRow | undefined;
     return row ? this.mapLedger(row) : null;
+  }
+
+  /**
+   * P0-01 Phase 2: Atomically promotes a `pending` pre-execution reservation to `executing`
+   * ONLY IF the card is STILL `state = 'open'` at `expectedPayloadSha` AND the pending claim
+   * was NOT cancelled by a concurrent collapse or card upgrade during async freshness probes!
+   */
+  promotePendingDecisionToExecuting(
+    ledgerId: string,
+    threadKey: string,
+    expectedPayloadSha: string,
+  ): { promoted: boolean; card: Card | null } {
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE ledger
+           SET claim_status = 'executing'
+           WHERE id = ?
+             AND claim_status = 'pending'
+             AND EXISTS (
+               SELECT 1 FROM cards
+               WHERE thread_key = ? AND payload_sha = ? AND state = 'open'
+             )`,
+        )
+        .run(ledgerId, threadKey, expectedPayloadSha);
+
+      const promoted = Number(res.changes) === 1;
+      if (!promoted) {
+        // Ensure stale pending reservation is cleanly marked cancelled if still pending
+        this.db
+          .prepare(
+            `UPDATE ledger SET claim_status = 'cancelled', outcome = 'failed'
+             WHERE id = ? AND claim_status = 'pending'`,
+          )
+          .run(ledgerId);
+      }
+      return { promoted, card: this.getCard(threadKey) };
+    });
+  }
+
+  /**
+   * P0-01: Atomically cancels any `pending` pre-execution reservation for `threadKey`
+   * (optionally filtered to `oldPayloadSha`) when the card collapses or upgrades to a new revision!
+   */
+  cancelPendingDecisions(threadKey: string, reason: string, oldPayloadSha?: string): number {
+    const receiptJson = JSON.stringify({ cancelled: true, reason });
+    const res =
+      oldPayloadSha !== undefined
+        ? this.db
+            .prepare(
+              `UPDATE ledger
+               SET claim_status = 'cancelled', outcome = 'failed', receipt = ?
+               WHERE thread_key = ? AND payload_sha = ? AND claim_status = 'pending'`,
+            )
+            .run(receiptJson, threadKey, oldPayloadSha)
+        : this.db
+            .prepare(
+              `UPDATE ledger
+               SET claim_status = 'cancelled', outcome = 'failed', receipt = ?
+               WHERE thread_key = ? AND claim_status = 'pending'`,
+            )
+            .run(receiptJson, threadKey);
+    return Number(res.changes);
+  }
+
+  /**
+   * P1-12: Atomically claims ONE undo descriptor (`pending` -> `undoing`) in SQLite BEFORE I/O
+   * so two concurrent `POST /api/undo/:id` requests NEVER double-execute the same reversal!
+   */
+  claimUndoDescriptor(
+    ledgerId: string,
+    descriptorId: string,
+  ): { claimed: boolean; descriptor: StatefulUndoDescriptor | null } {
+    return this.transaction(() => {
+      const ledger = this.getLedger(ledgerId);
+      if (!ledger || !ledger.undo) return { claimed: false, descriptor: null };
+      const list = ledger.undo.map((d, idx) => ({
+        ...d,
+        id: d.id ?? `undo_${idx}_${d.op}`,
+      })) as StatefulUndoDescriptor[];
+      const target = list.find((d) => d.id === descriptorId);
+      if (!target) return { claimed: false, descriptor: null };
+      if (target.irreversible || target.undone || target.status === 'undoing' || target.status === 'undone') {
+        return { claimed: false, descriptor: target };
+      }
+      target.status = 'undoing';
+      this.db
+        .prepare('UPDATE ledger SET undo = ? WHERE id = ?')
+        .run(JSON.stringify(list), ledgerId);
+      return { claimed: true, descriptor: target };
+    });
+  }
+
+  /**
+   * P1-12: Atomically persists a single descriptor's reversal result by ID without clobbering
+   * concurrent updates to other descriptors in the same ledger row.
+   */
+  finalizeUndoDescriptor(
+    ledgerId: string,
+    descriptorId: string,
+    result: { ok: boolean; undoneAt?: number },
+  ): StatefulUndoDescriptor[] | null {
+    return this.transaction(() => {
+      const ledger = this.getLedger(ledgerId);
+      if (!ledger || !ledger.undo) return null;
+      const list = ledger.undo.map((d, idx) => ({
+        ...d,
+        id: d.id ?? `undo_${idx}_${d.op}`,
+      })) as StatefulUndoDescriptor[];
+      const target = list.find((d) => d.id === descriptorId);
+      if (!target) return list;
+      if (result.ok) {
+        target.undone = true;
+        target.undone_at = result.undoneAt ?? Date.now();
+        target.status = 'undone';
+      } else {
+        target.undone = false;
+        target.status = 'pending';
+      }
+      this.db
+        .prepare('UPDATE ledger SET undo = ? WHERE id = ?')
+        .run(JSON.stringify(list), ledgerId);
+      return list;
+    });
   }
 
   deleteLedger(id: string): boolean {
@@ -1117,47 +1510,55 @@ export class SpyDb {
       outcome: LedgerOutcome;
       receipt?: Record<string, unknown>;
       undo?: UndoDescriptor[] | null;
+      claim_status?: ClaimStatus;
     },
-  ): LedgerRecord | null {
+  ): ExtendedLedgerRecord | null {
     const existing = this.getLedger(id);
     if (!existing) return null;
     const executedAt = patch.executed_at !== undefined ? patch.executed_at : existing.executed_at;
     const receipt = patch.receipt !== undefined ? patch.receipt : existing.receipt;
     const undo = patch.undo !== undefined ? patch.undo : existing.undo;
+    const claimStatus = patch.claim_status ?? existing.claim_status;
     this.db
       .prepare(
-        `UPDATE ledger SET executed_at = ?, outcome = ?, receipt = ?, undo = ? WHERE id = ?`,
+        `UPDATE ledger SET executed_at = ?, outcome = ?, receipt = ?, undo = ?, claim_status = ? WHERE id = ?`,
       )
       .run(
         executedAt,
         patch.outcome,
         JSON.stringify(receipt ?? {}),
         undo === null ? null : JSON.stringify(undo),
+        claimStatus,
         id,
       );
     return this.getLedger(id);
   }
 
-  getLedger(id: string): LedgerRecord | null {
+  getLedger(id: string): ExtendedLedgerRecord | null {
     const row = this.db.prepare('SELECT * FROM ledger WHERE id = ?').get(id) as SqlRow | undefined;
     return row ? this.mapLedger(row) : null;
   }
 
-  getLedgerByIdemKey(idemKey: string): LedgerRecord | null {
+  getLedgerByIdemKey(idemKey: string): ExtendedLedgerRecord | null {
     const row = this.db.prepare('SELECT * FROM ledger WHERE idem_key = ?').get(idemKey) as
       | SqlRow
       | undefined;
     return row ? this.mapLedger(row) : null;
   }
 
-  listLedger(limit: number = 100): LedgerRecord[] {
+  listLedger(limit: number = 100): ExtendedLedgerRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM ledger ORDER BY decided_at DESC, rowid DESC LIMIT ?')
+      .prepare(
+        `SELECT * FROM ledger
+         WHERE COALESCE(record_kind, 'decision') = 'decision'
+           AND COALESCE(claim_status, 'done') != 'cancelled'
+         ORDER BY decided_at DESC, rowid DESC LIMIT ?`,
+      )
       .all(limit) as SqlRow[];
     return rows.map((r) => this.mapLedger(r));
   }
 
-  private mapLedger(row: SqlRow): LedgerRecord {
+  private mapLedger(row: SqlRow): ExtendedLedgerRecord {
     return {
       id: String(row.id),
       thread_key: String(row.thread_key),
@@ -1175,6 +1576,8 @@ export class SpyDb {
         row.undo === null || row.undo === undefined
           ? null
           : safeJsonParse<UndoDescriptor[] | null>(row.undo, null),
+      claim_status: String(row.claim_status ?? 'done') as ClaimStatus,
+      record_kind: String(row.record_kind ?? 'decision') as LedgerRecordKind,
     };
   }
 
@@ -1218,9 +1621,6 @@ export class SpyDb {
 
   // ==================== grants ====================
 
-  /**
-   * Upserts a Grant while preserving same-day `used_today` / `used_day` on reissue (P0-02).
-   */
   upsertGrant(grant: GrantRecord, now: number = Date.now()): GrantRecord {
     const day = formatDay(now);
     return this.transaction(() => {
@@ -1286,10 +1686,6 @@ export class SpyDb {
     return this.consumeAllGrantQuotas([{ kind, target }], now);
   }
 
-  /**
-   * P0-02: Atomically checks and consumes ALL required grant quotas in ONE transaction.
-   * If ANY required grant is missing, expired, or at cap, consumes ZERO quotas and returns false.
-   */
   consumeAllGrantQuotas(
     requirements: Array<{ kind: GrantKind; target: string }>,
     now: number = Date.now(),
@@ -1690,14 +2086,17 @@ export class SpyDb {
     }));
   }
 
-  // ==================== meetings & meeting_entries ====================
+  // ==================== meetings, alias resolution & digest_state ====================
 
-  upsertMeeting(meeting: MeetingRecord): MeetingRecord {
+  upsertMeeting(
+    meeting: MeetingRecord & { digest_state?: MeetingDigestState },
+  ): ExtendedMeetingRecord {
+    const digestState: MeetingDigestState = meeting.digest_state ?? 'idle';
     this.db
       .prepare(
         `INSERT INTO meetings
-         (id, cal_event, started_at, ended_at, dir, whispers, chat_id, vc_meeting_id, minute_token, active_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, cal_event, started_at, ended_at, dir, whispers, chat_id, vc_meeting_id, minute_token, active_at, digest_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            cal_event = COALESCE(excluded.cal_event, meetings.cal_event),
            started_at = CASE WHEN meetings.started_at > 0 THEN meetings.started_at ELSE excluded.started_at END,
@@ -1707,7 +2106,8 @@ export class SpyDb {
            chat_id = COALESCE(excluded.chat_id, meetings.chat_id),
            vc_meeting_id = COALESCE(excluded.vc_meeting_id, meetings.vc_meeting_id),
            minute_token = COALESCE(excluded.minute_token, meetings.minute_token),
-           active_at = COALESCE(excluded.active_at, meetings.active_at)`,
+           active_at = COALESCE(excluded.active_at, meetings.active_at),
+           digest_state = CASE WHEN excluded.digest_state != 'idle' THEN excluded.digest_state ELSE COALESCE(meetings.digest_state, 'idle') END`,
       )
       .run(
         meeting.id,
@@ -1720,81 +2120,151 @@ export class SpyDb {
         meeting.vc_meeting_id ?? null,
         meeting.minute_token ?? null,
         meeting.active_at ?? null,
+        digestState,
       );
     return this.getMeeting(meeting.id)!;
   }
 
-  getMeeting(id: string): MeetingRecord | null {
+  getMeeting(id: string): ExtendedMeetingRecord | null {
     const row = this.db.prepare('SELECT * FROM meetings WHERE id = ?').get(id) as SqlRow | undefined;
     return row ? this.mapMeeting(row) : null;
   }
 
-  listMeetings(limit: number = 50): MeetingRecord[] {
+  /**
+   * P1-13: Resolves a canonical meeting across persisted aliases (`id`, `cal_event`, `vc_meeting_id`, `minute_token`).
+   */
+  findMeetingByAlias(anyId: string): ExtendedMeetingRecord | null {
+    const trimmed = anyId.trim();
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM meetings
+         WHERE id = ? OR cal_event = ? OR vc_meeting_id = ? OR minute_token = ?
+         ORDER BY started_at DESC LIMIT 1`,
+      )
+      .get(trimmed, trimmed, trimmed, trimmed) as SqlRow | undefined;
+    return row ? this.mapMeeting(row) : null;
+  }
+
+  /**
+   * P1-14: Finds an active/preloaded meeting eligible to start ear capture when `in_meeting: true` arrives.
+   */
+  findPendingMeetingForCapture(now: number = Date.now(), windowBeforeMs = 15 * 60_000, windowAfterMs = 2 * 3_600_000): ExtendedMeetingRecord | null {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM meetings
+         WHERE ended_at IS NULL
+           AND started_at >= ?
+           AND started_at <= ?
+         ORDER BY ABS(started_at - ?) ASC LIMIT 1`,
+      )
+      .all(now - windowAfterMs, now + windowBeforeMs, now) as SqlRow[];
+    return rows[0] ? this.mapMeeting(rows[0]) : null;
+  }
+
+  /**
+   * P1-14 / R2-05: Atomically claims digest generation under SQLite `digest_state`
+   * (`idle | failed -> pending`), surviving restarts and allowing retry after failure!
+   */
+  claimMeetingDigest(meetingId: string, now: number = Date.now()): boolean {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers, digest_state)
+           VALUES (?, NULL, ?, ?, '', 0, 'idle')`,
+        )
+        .run(meetingId, now, now);
+      const res = this.db
+        .prepare(
+          `UPDATE meetings
+           SET digest_state = 'pending', ended_at = COALESCE(ended_at, ?)
+           WHERE id = ? AND COALESCE(digest_state, 'idle') IN ('idle', 'failed')`,
+        )
+        .run(now, meetingId);
+      return Number(res.changes) === 1;
+    });
+  }
+
+  setMeetingDigestState(meetingId: string, state: MeetingDigestState): void {
+    this.db
+      .prepare('UPDATE meetings SET digest_state = ? WHERE id = ?')
+      .run(state, meetingId);
+  }
+
+  listMeetings(limit: number = 50): ExtendedMeetingRecord[] {
     const rows = this.db
       .prepare('SELECT * FROM meetings ORDER BY started_at DESC LIMIT ?')
       .all(limit) as SqlRow[];
     return rows.map((r) => this.mapMeeting(r));
   }
 
-  endMeeting(id: string, endedAt: number = Date.now()): MeetingRecord | null {
+  endMeeting(id: string, endedAt: number = Date.now()): ExtendedMeetingRecord | null {
+    const existing = this.findMeetingByAlias(id);
+    const canonicalId = existing?.id ?? id;
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
-         VALUES (?, NULL, ?, ?, '', 0)`,
+        `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers, digest_state)
+         VALUES (?, NULL, ?, ?, '', 0, 'idle')`,
       )
-      .run(id, endedAt, endedAt);
-    this.db.prepare('UPDATE meetings SET ended_at = COALESCE(ended_at, ?) WHERE id = ?').run(endedAt, id);
-    return this.getMeeting(id);
+      .run(canonicalId, endedAt, endedAt);
+    this.db
+      .prepare('UPDATE meetings SET ended_at = COALESCE(ended_at, ?) WHERE id = ?')
+      .run(endedAt, canonicalId);
+    return this.getMeeting(canonicalId);
   }
 
   addWhisper(entry: Omit<WhisperEntry, 'id'>): WhisperEntry {
     return this.transaction(() => {
+      const canonical = this.findMeetingByAlias(entry.meeting_id)?.id ?? entry.meeting_id;
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
-           VALUES (?, NULL, ?, NULL, '', 0)`,
+          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers, digest_state)
+           VALUES (?, NULL, ?, NULL, '', 0, 'idle')`,
         )
-        .run(entry.meeting_id, entry.created_at);
+        .run(canonical, entry.created_at);
 
+      const normalized = { ...entry, meeting_id: canonical };
       const res = this.db
         .prepare(
           `INSERT INTO meeting_entries (meeting_id, entry_type, payload, bookmarked, created_at)
            VALUES (?, 'whisper', ?, ?, ?)`,
         )
         .run(
-          entry.meeting_id,
-          JSON.stringify(entry),
-          entry.bookmarked ? 1 : 0,
-          entry.created_at,
+          canonical,
+          JSON.stringify(normalized),
+          normalized.bookmarked ? 1 : 0,
+          normalized.created_at,
         );
       this.db
         .prepare('UPDATE meetings SET whispers = whispers + 1 WHERE id = ?')
-        .run(entry.meeting_id);
+        .run(canonical);
       return {
-        ...entry,
+        ...normalized,
         id: Number(res.lastInsertRowid),
-        bookmarked: Boolean(entry.bookmarked),
+        bookmarked: Boolean(normalized.bookmarked),
       };
     });
   }
 
   addTranscript(entry: Omit<TranscriptEntry, 'id'>): TranscriptEntry {
     return this.transaction(() => {
+      const canonical = this.findMeetingByAlias(entry.meeting_id)?.id ?? entry.meeting_id;
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
-           VALUES (?, NULL, ?, NULL, '', 0)`,
+          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers, digest_state)
+           VALUES (?, NULL, ?, NULL, '', 0, 'idle')`,
         )
-        .run(entry.meeting_id, entry.started_at);
+        .run(canonical, entry.started_at);
 
+      const normalized = { ...entry, meeting_id: canonical };
       const res = this.db
         .prepare(
           `INSERT INTO meeting_entries (meeting_id, entry_type, payload, bookmarked, created_at)
            VALUES (?, 'transcript', ?, 0, ?)`,
         )
-        .run(entry.meeting_id, JSON.stringify(entry), entry.ended_at);
+        .run(canonical, JSON.stringify(normalized), normalized.ended_at);
       return {
-        ...entry,
+        ...normalized,
         id: Number(res.lastInsertRowid),
       };
     });
@@ -1802,6 +2272,7 @@ export class SpyDb {
 
   bookmarkWhisper(meetingId: string, whisperId?: number): WhisperEntry | null {
     return this.transaction(() => {
+      const canonical = this.findMeetingByAlias(meetingId)?.id ?? meetingId;
       const row = (
         whisperId !== undefined
           ? this.db
@@ -1809,19 +2280,19 @@ export class SpyDb {
                 `SELECT * FROM meeting_entries
                  WHERE id = ? AND meeting_id = ? AND entry_type = 'whisper'`,
               )
-              .get(whisperId, meetingId)
+              .get(whisperId, canonical)
           : this.db
               .prepare(
                 `SELECT * FROM meeting_entries
                  WHERE meeting_id = ? AND entry_type = 'whisper'
                  ORDER BY id DESC LIMIT 1`,
               )
-              .get(meetingId)
+              .get(canonical)
       ) as SqlRow | undefined;
       if (!row) return null;
       const id = Number(row.id);
       const parsed = safeJsonParse<WhisperEntry>(row.payload, {
-        meeting_id: meetingId,
+        meeting_id: canonical,
         kind: 'gap',
         icon: '❓',
         text: '',
@@ -1839,10 +2310,11 @@ export class SpyDb {
   }
 
   getMeetingDetails(meetingId: string): MeetingDetails {
-    const meeting = this.getMeeting(meetingId);
+    const meeting = this.findMeetingByAlias(meetingId) ?? this.getMeeting(meetingId);
+    const canonical = meeting?.id ?? meetingId;
     const rows = this.db
       .prepare('SELECT * FROM meeting_entries WHERE meeting_id = ? ORDER BY id ASC')
-      .all(meetingId) as SqlRow[];
+      .all(canonical) as SqlRow[];
     const whispers: WhisperEntry[] = [];
     const transcripts: TranscriptEntry[] = [];
     const bookmarks: WhisperEntry[] = [];
@@ -1870,7 +2342,12 @@ export class SpyDb {
     return { meeting, whispers, transcripts, bookmarks };
   }
 
-  private mapMeeting(row: SqlRow): MeetingRecord {
+  private mapMeeting(row: SqlRow): ExtendedMeetingRecord {
+    const rawDigestState = String(row.digest_state ?? 'idle');
+    const digestState: MeetingDigestState =
+      rawDigestState === 'pending' || rawDigestState === 'completed' || rawDigestState === 'failed'
+        ? rawDigestState
+        : 'idle';
     return {
       id: String(row.id),
       cal_event: row.cal_event === null || row.cal_event === undefined ? null : String(row.cal_event),
@@ -1884,6 +2361,7 @@ export class SpyDb {
       minute_token:
         row.minute_token === null || row.minute_token === undefined ? null : String(row.minute_token),
       active_at: row.active_at === null || row.active_at === undefined ? null : Number(row.active_at),
+      digest_state: digestState,
     };
   }
 }

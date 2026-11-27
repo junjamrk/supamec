@@ -254,6 +254,31 @@ def _extract_turn_id(obj: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _extract_thread_id(obj: dict[str, Any]) -> Optional[str]:
+    if not isinstance(obj, dict):
+        return None
+    for key in ("threadId", "thread_id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val:
+            return val
+    thread = obj.get("thread")
+    if isinstance(thread, dict):
+        tid = thread.get("id")
+        if isinstance(tid, str) and tid:
+            return tid
+    turn = obj.get("turn")
+    if isinstance(turn, dict):
+        tid = turn.get("threadId") or turn.get("thread_id")
+        if isinstance(tid, str) and tid:
+            return tid
+    item = obj.get("item")
+    if isinstance(item, dict):
+        tid = item.get("threadId") or item.get("thread_id")
+        if isinstance(tid, str) and tid:
+            return tid
+    return None
+
+
 def _extract_completed_item_text(item: Any) -> str:
     if not isinstance(item, dict):
         return ""
@@ -380,7 +405,6 @@ class CodexAppServerClient:
                 "thread/start",
                 {
                     "sandbox": "read-only",
-                    "reasoningEffort": self._reasoning_effort,
                     "instructions": self._system_instructions,
                     "developerInstructions": self._system_instructions,
                 },
@@ -442,14 +466,24 @@ class CodexAppServerClient:
                 "turn/start",
                 {
                     "threadId": self._thread_id,
-                    "reasoningEffort": self._reasoning_effort,
+                    "effort": self._reasoning_effort,
                     "input": [{"type": "text", "text": prompt}],
                 },
                 expect_id=True,
             )
 
             ack_result, pre_ack_notifications = self._wait_for_response(turn_req_id, deadline)
+            # P0-10: REQUIRE a non-empty turn_id in the turn/start ack response
             turn_id = _extract_turn_id(ack_result)
+            if not turn_id:
+                raise RuntimeError("codex app-server turn/start ack missing turn_id")
+
+            ack_thread_id = _extract_thread_id(ack_result)
+            if ack_thread_id and ack_thread_id != self._thread_id:
+                raise RuntimeError(
+                    f"codex app-server turn/start ack thread_id mismatch: {ack_thread_id} != {self._thread_id}"
+                )
+
             ack_turn = ack_result.get("turn") if isinstance(ack_result.get("turn"), dict) else {}
             ack_status = str(ack_result.get("status") or ack_turn.get("status") or "").lower()
 
@@ -464,8 +498,12 @@ class CodexAppServerClient:
                 method = str(msg.get("method", ""))
                 params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 notif_turn_id = _extract_turn_id(params)
-                # Ignore interleaved notifications belonging to a different turn
-                if turn_id and notif_turn_id and notif_turn_id != turn_id:
+                notif_thread_id = _extract_thread_id(params)
+
+                # Ignore notifications for any other thread or turn
+                if notif_thread_id is not None and notif_thread_id != self._thread_id:
+                    return
+                if notif_turn_id != turn_id:
                     return
 
                 if method in ("item/agentMessage/delta", "turn/delta", "agentMessage/delta"):
@@ -479,15 +517,20 @@ class CodexAppServerClient:
                     if extracted:
                         completed_item_text = extracted
                 elif method in ("turn/failed", "turn/interrupted", "error"):
+                    # Require explicit thread_id match on terminal turn notifications when provided
+                    if notif_thread_id != self._thread_id:
+                        return
                     turn_failed = True
                     turn_done = True
                 elif method == "turn/completed":
+                    # P0-10: REQUIRE matching thread_id AND turn_id on completion
+                    if notif_thread_id != self._thread_id:
+                        return
                     turn_obj = params.get("turn") if isinstance(params.get("turn"), dict) else {}
                     status = str(params.get("status") or turn_obj.get("status") or "completed").lower()
                     if status in ("failed", "interrupted", "cancelled", "error") or params.get("error") or turn_obj.get("error"):
                         turn_failed = True
                     else:
-                        # Capture fallback text from turn/completed if neither delta nor item/completed arrived
                         if not deltas and not completed_item_text:
                             fallback = self._extract_inline_result_text(params)
                             if fallback:

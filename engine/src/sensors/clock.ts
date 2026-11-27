@@ -9,6 +9,7 @@ import type {
   WaitRecord,
 } from '../types.js';
 import { extractLarkItems, toTimestampMs } from './feishu.js';
+import { parseMeegoContextOutput } from '../jobs/fix.js';
 
 export interface CalendarMeetingEvent {
   id: string;
@@ -109,9 +110,6 @@ function isWeekday(d: Date): boolean {
   return day >= 1 && day <= 5;
 }
 
-/**
- * Adds `workHours` counting ONLY active workday minutes (default Mon-Fri 09:00-21:00).
- */
 export function addWorkHours(
   startMs: number,
   workHours: number,
@@ -161,47 +159,6 @@ export function formatDayKey(ms: number): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
-}
-
-/**
- * Extracts normalized assignee identifiers from a `fetch_meego_context.py` JSON output.
- */
-function extractMeegoAssignees(context: Record<string, unknown>): string[] {
-  const out = new Set<string>();
-  const addIdentity = (val: unknown) => {
-    if (typeof val === 'string' && val.trim()) {
-      out.add(val.trim().toLowerCase());
-    } else if (val && typeof val === 'object') {
-      const obj = val as Record<string, unknown>;
-      for (const k of ['user_key', 'userKey', 'email', 'username', 'open_id', 'openId', 'name']) {
-        if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
-          out.add((obj[k] as string).trim().toLowerCase());
-        }
-      }
-    }
-  };
-
-  addIdentity(context.assignee);
-  if (Array.isArray(context.assignees)) {
-    for (const a of context.assignees) addIdentity(a);
-  }
-  const owners = context.owners as Record<string, unknown> | undefined;
-  if (owners && typeof owners === 'object') {
-    for (const v of Object.values(owners)) {
-      if (Array.isArray(v)) v.forEach(addIdentity);
-      else addIdentity(v);
-    }
-  }
-  const devNodes = context.developmentNodes as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(devNodes)) {
-    for (const node of devNodes) {
-      addIdentity(node.assignee);
-      if (Array.isArray(node.assignees)) {
-        for (const a of node.assignees) addIdentity(a);
-      }
-    }
-  }
-  return [...out];
 }
 
 const DIGEST_SLOTS: Array<{ label: '09:30' | '13:30' | '18:00'; minuteOfDay: number }> = [
@@ -265,8 +222,7 @@ export class ClockSensor {
   }
 
   /**
-   * P1-13: Uses verified `lark-cli calendar +agenda --as user --start <ISO8601> --end <ISO8601> --json`
-   * (NOT unavailable `calendar +event-list`).
+   * P1-13: Uses verified `lark-cli calendar +agenda --as user --start <ISO8601> --end <ISO8601> --json`.
    */
   private async getUpcomingMeetings(
     nowMs: number,
@@ -432,7 +388,8 @@ export class ClockSensor {
   }
 
   /**
-   * P1-07: Reconciles open Meego cards checking BOTH closed/resolved status AND assignee change.
+   * P1-07: Reconciles open Meego cards using the shared `parseMeegoContextOutput` decoder,
+   * checking BOTH closed/resolved status AND assignee reassignment.
    */
   private async reconcileInflightMeego(nowMs: number, summary: ClockTickSummary): Promise<void> {
     if (!this.ports.listOpenMeegoCards) return;
@@ -497,44 +454,31 @@ export class ClockSensor {
       return { status: '', unavailable: true, reason: res.stderr.trim() || 'meego_fetch_failed' };
     }
 
-    try {
-      const data = JSON.parse(res.stdout) as {
-        ok?: boolean;
-        reason?: string;
-        context?: Record<string, unknown>;
-      };
-      if (!data.ok || !data.context) {
-        return { status: '', unavailable: true, reason: data.reason ?? 'meego_context_invalid' };
-      }
-      const ctx = data.context;
-      const status = String(ctx.status ?? ctx.state ?? '');
-      const closed =
-        Boolean(ctx.is_closed) || /已关闭|已完成|已解决|closed|resolved|done/i.test(status);
-
-      const assignees = extractMeegoAssignees(ctx);
-      let assigneeChanged = false;
-      if (expectedAssignee && assignees.length > 0) {
-        const expNorm = expectedAssignee.trim().toLowerCase();
-        const expPrefix = expNorm.includes('@') ? expNorm.split('@')[0]! : expNorm;
-        assigneeChanged = !assignees.some((a) => a === expNorm || a === expPrefix);
-      }
-
-      return {
-        status,
-        closed,
-        assigneeChanged,
-        assignee: assignees[0],
-      };
-    } catch {
-      return { status: '', unavailable: true, reason: 'meego_json_parse_error' };
+    const parsed = parseMeegoContextOutput(res.stdout);
+    if (!parsed.ok || parsed.unavailable) {
+      return { status: '', unavailable: true, reason: parsed.reason ?? 'meego_context_invalid' };
     }
+
+    const assignees = (parsed.assignees ?? []).map((a) => a.toLowerCase());
+    if (!parsed.status && assignees.length === 0) {
+      return { status: '', unavailable: true, reason: 'meego_missing_status_and_assignee' };
+    }
+
+    let assigneeChanged = false;
+    if (expectedAssignee && assignees.length > 0) {
+      const expNorm = expectedAssignee.trim().toLowerCase();
+      const expPrefix = expNorm.includes('@') ? expNorm.split('@')[0]! : expNorm;
+      assigneeChanged = !assignees.some((a) => a === expNorm || a === expPrefix);
+    }
+
+    return {
+      status: parsed.status ?? '',
+      closed: Boolean(parsed.closed),
+      assigneeChanged,
+      assignee: parsed.assignee,
+    };
   }
 
-  /**
-   * 4-workhour `waits` timeout sweep:
-   * - First timeout (nudged=0): downgrade card to Digest `[催一下（已拟好）][我来]`, set nudged=1, extend deadline by 4 workhours.
-   * - Second timeout (nudged>=1): convert to `🧾 Report`, delete wait, mark job reported.
-   */
   private sweepTimedOutWaits(nowMs: number, summary: ClockTickSummary): void {
     const waits = this.ports.listWaits();
     const timeoutWorkHours = this.triggers.waits.reply_timeout_workhours;

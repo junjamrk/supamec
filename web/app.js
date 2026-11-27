@@ -283,7 +283,7 @@ function clearSavedForm(threadKey, payloadSha) {
 
 function hasRemainingReversibleUndo(item) {
   if (!item) return false;
-  if (!['ok', 'partial_undone', 'failed'].includes(item.outcome)) return false;
+  if (!['ok', 'partial_undone', 'failed', 'unknown'].includes(item.outcome)) return false;
   return Array.isArray(item.undo) && item.undo.some((u) => u && !u.undone && !u.irreversible);
 }
 
@@ -587,9 +587,11 @@ function renderSentAndGrants() {
         const undoLabel =
           item.outcome === 'partial_undone'
             ? `继续撤销 (${remainingUndoCount})`
-            : item.outcome === 'failed'
-              ? `撤销已执行项 (${remainingUndoCount})`
-              : '1 键撤销';
+            : item.outcome === 'unknown'
+              ? `撤销已确认项 (${remainingUndoCount})`
+              : item.outcome === 'failed'
+                ? `撤销已执行项 (${remainingUndoCount})`
+                : '1 键撤销';
         return `
           <div class="ledger-item">
             <div class="ledger-main">
@@ -1184,25 +1186,25 @@ async function executeCardChoice(threadKey, choice, edits, explicitPayloadSha) {
       throw new Error(`HTTP ${status}`);
     }
 
+    // R2-06: Inspect stored outcome BEFORE branching on res.deduped so replayed
+    // failed/unknown receipts preserve unsent edits and render their true outcome.
+    const dedupNote = res?.deduped ? '（重复请求已回放）' : '';
     if (res?.collapsed) {
       clearSavedForm(threadKey, displayedSha);
-      toast(`已自动折叠：${res.collapse_reason || '上下文已变化'}`, 'info');
-    } else if (res?.deduped) {
-      clearSavedForm(threadKey, displayedSha);
-      toast('该操作已执行（幂等去重）', 'info');
+      toast(`已自动折叠：${res.collapse_reason || '上下文已变化'}${dedupNote}`, 'info');
     } else if (res?.outcome === 'unknown') {
-      toast('执行超时或无回执，结果不确定，请人工核对', 'error');
-    } else if (ok && res?.ok) {
+      toast(`执行超时或无回执，结果不确定，请人工核对${dedupNote}`, 'error');
+    } else if (res?.outcome === 'failed' || !ok || !res?.ok) {
+      toast(`${res?.error || `执行失败 (HTTP ${status})`}${dedupNote}`, 'error');
+    } else {
       clearSavedForm(threadKey, displayedSha);
-      toast('已完成 ✓', 'success');
+      toast(res?.deduped ? '该操作已成功执行（重复请求已回放）' : '已完成 ✓', 'success');
       if (res.card && state.openDrawerKey === threadKey) {
         state.drawerSnapshot = res.card;
         state.drawerDisplayedSha = res.card.payload_sha || '';
         state.drawerStalePending = false;
         renderDrawer();
       }
-    } else {
-      toast(res?.error || `执行未完成 (HTTP ${status})`, 'error');
     }
     await refreshLedgerAndGrants();
   } catch (err) {
@@ -1234,12 +1236,27 @@ async function submitGrillAnswers(acceptRecommendedOnly) {
 async function grantOfferForCard(threadKey, explicitSha) {
   const card = state.cards.get(threadKey);
   const cand = card?.detail?.grant_candidate;
+  const displayedSha =
+    explicitSha ||
+    (state.openDrawerKey === threadKey ? state.drawerDisplayedSha : null) ||
+    card?.payload_sha ||
+    undefined;
   try {
     if (cand?.kind && cand?.target) {
-      await apiJson('/api/grant', {
+      const payload = { kind: cand.kind, target: cand.target, thread_key: threadKey };
+      if (displayedSha) payload.payload_sha = displayedSha;
+      const { status, ok, body } = await apiRequest('/api/grant', {
         method: 'POST',
-        body: JSON.stringify({ kind: cand.kind, target: cand.target, thread_key: threadKey }),
+        body: JSON.stringify(payload),
       });
+      if (status === 409 || body?.superseded) {
+        toast('卡片已更新，请查看最新版后再授权', 'info');
+        await refreshCards();
+        return;
+      }
+      if (!ok || body?.ok === false) {
+        throw new Error(body?.error || `HTTP ${status}`);
+      }
       toast(`已授予 30 天长期授权：${cand.kind} (${cand.target})`, 'success');
       if (card) {
         card.grant_offer = false;
@@ -1248,7 +1265,7 @@ async function grantOfferForCard(threadKey, explicitSha) {
       await refreshLedgerAndGrants();
       renderAll();
     } else {
-      await executeCardChoice(threadKey, 'grant_offer', undefined, explicitSha);
+      await executeCardChoice(threadKey, 'grant_offer', undefined, displayedSha);
     }
   } catch (err) {
     toast(`授权失败：${err.message}`, 'error');
@@ -1362,28 +1379,45 @@ async function refreshHealth() {
       state.badge = { ...state.badge, ...data.badge };
     }
     const earAlertFlag = Boolean(data?.ear_alert ?? data?.badge?.ear_alert);
-    const earStatuses = data?.ear_status || data?.ear_statuses || data?.meetings_ear_status;
-    if (earStatuses && typeof earStatuses === 'object') {
-      if (typeof earStatuses.ok === 'boolean') {
-        const mid = earStatuses.meeting_id;
-        if (mid) state.earStatusByMeeting.set(mid, { ok: earStatuses.ok, alert: earStatuses.alert });
-        state.globalEarAlert = earStatuses.ok ? null : earStatuses.alert || DEFAULT_EAR_ALERT;
-      } else {
-        for (const [mid, st] of Object.entries(earStatuses)) {
-          if (st && typeof st === 'object') {
-            state.earStatusByMeeting.set(mid, { ok: Boolean(st.ok), alert: st.alert });
-          }
+
+    // P1-18: Hydrate the full `ear_status_by_meeting` map from GET /api/health
+    const byMeeting = data?.ear_status_by_meeting || data?.ear_statuses || data?.meetings_ear_status;
+    if (byMeeting && typeof byMeeting === 'object' && !Array.isArray(byMeeting)) {
+      state.earStatusByMeeting.clear();
+      for (const [mid, st] of Object.entries(byMeeting)) {
+        if (st && typeof st === 'object') {
+          const okVal = Boolean(st.ok);
+          state.earStatusByMeeting.set(mid, {
+            ok: okVal,
+            alert: okVal ? undefined : st.alert || DEFAULT_EAR_ALERT,
+          });
         }
       }
     }
-    if (earAlertFlag) {
-      const explicitMsg = data?.ear_alert_message || data?.alert || data?.ear_status?.alert;
+
+    // Fallback for single ear_status when not already present in the map
+    const singleEar = data?.ear_status;
+    if (singleEar && typeof singleEar === 'object' && typeof singleEar.ok === 'boolean') {
+      const mid = singleEar.meeting_id;
+      if (mid && !state.earStatusByMeeting.has(mid)) {
+        state.earStatusByMeeting.set(mid, {
+          ok: singleEar.ok,
+          alert: singleEar.ok ? undefined : singleEar.alert || DEFAULT_EAR_ALERT,
+        });
+      }
+      if (!mid) {
+        state.globalEarAlert = singleEar.ok ? null : singleEar.alert || DEFAULT_EAR_ALERT;
+      }
+    }
+
+    const hasPerMeetingAlert = Array.from(state.earStatusByMeeting.values()).some((st) => st && !st.ok);
+    if (hasPerMeetingAlert) {
+      state.globalEarAlert = null;
+    } else if (earAlertFlag) {
+      const explicitMsg = data?.ear_alert_message || data?.alert || singleEar?.alert;
       state.globalEarAlert = explicitMsg || state.globalEarAlert || DEFAULT_EAR_ALERT;
     } else if (data?.ear_alert === false || data?.badge?.ear_alert === false) {
       state.globalEarAlert = null;
-      for (const [mid, st] of state.earStatusByMeeting.entries()) {
-        if (st && !st.ok) state.earStatusByMeeting.set(mid, { ok: true });
-      }
     }
     renderEarAlert();
     renderBadges();
@@ -1530,16 +1564,12 @@ function handleBusEvent(ev) {
           if (!getActiveEarAlertText()) {
             state.globalEarAlert = DEFAULT_EAR_ALERT;
           }
-          // Hydrate exact alert message from server health / active meeting
+          // Hydrate full per-meeting ear status map from server health
           refreshHealth().catch(() => {});
-          if (state.activeMeetingId) {
-            refreshMeeting(state.activeMeetingId).catch(() => {});
-          }
         } else {
           state.globalEarAlert = null;
-          for (const [mid, st] of state.earStatusByMeeting.entries()) {
-            if (st && !st.ok) state.earStatusByMeeting.set(mid, { ok: true });
-          }
+          // Reconcile per-meeting map against authoritative /api/health instead of blindly wiping
+          refreshHealth().catch(() => {});
         }
         renderEarAlert();
         renderBadges();
@@ -1567,12 +1597,14 @@ function handleBusEvent(ev) {
       const alertMsg = okFlag ? undefined : ev.alert || DEFAULT_EAR_ALERT;
       if (ev.meeting_id) {
         noteIncomingMeetingId(ev.meeting_id);
+        // P1-18: Update ONLY this meeting's warning; keep other meetings' active warnings intact!
         state.earStatusByMeeting.set(ev.meeting_id, { ok: okFlag, alert: alertMsg });
-      }
-      if (!okFlag) {
-        state.globalEarAlert = alertMsg;
-      } else if (!ev.meeting_id || !Array.from(state.earStatusByMeeting.values()).some((s) => s && !s.ok)) {
-        state.globalEarAlert = null;
+        const anyOtherAlert = Array.from(state.earStatusByMeeting.values()).some((s) => s && !s.ok);
+        if (okFlag && !anyOtherAlert) {
+          state.globalEarAlert = null;
+        }
+      } else {
+        state.globalEarAlert = okFlag ? null : alertMsg;
       }
       renderEarAlert();
       break;

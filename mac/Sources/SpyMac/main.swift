@@ -10,11 +10,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hud: HUDController?
     private var menuPopover: MenuPopoverController?
     private var streamTask: Task<Void, Never>?
+    private var macIdleThresholdS: Double = 60.0
+    private var earAlertsByMeeting: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let notifier = Notifier { [weak self] threadKey, choice, payloadSha in
-            self?.performExecute(threadKey: threadKey, choice: choice, payloadSha: payloadSha)
-        }
+        let notifier = Notifier(
+            onExecute: { [weak self] threadKey, choice, payloadSha in
+                self?.performExecute(threadKey: threadKey, choice: choice, payloadSha: payloadSha)
+            },
+            onReconfirmRequired: { [weak self] threadKey in
+                self?.openForReconfirmation(threadKey: threadKey)
+            }
+        )
         self.notifier = notifier
 
         // P1-19: Include real `can_notify` capability in every StateProbe heartbeat
@@ -82,12 +89,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let health = await client.fetchHealth() {
                 await MainActor.run {
                     guard let self else { return }
+                    // P1-19: Sync configured `delivery.mac_idle_s` from engine /api/health
+                    if let configuredIdle = health.delivery?.macIdleS, configuredIdle > 0 {
+                        self.macIdleThresholdS = configuredIdle
+                        self.stateProbe?.macIdleThresholdS = configuredIdle
+                    }
                     if let badge = health.badge {
                         self.store.badge = badge
                     }
-                    let alertActive = (health.earAlert ?? health.badge?.earAlert) == true
-                    if alertActive {
+                    if let byMeeting = health.earStatusByMeeting {
+                        self.earAlertsByMeeting.removeAll()
+                        for (mid, st) in byMeeting where !st.ok {
+                            self.earAlertsByMeeting[mid] = st.alert ?? "系统音频无输入，请检查屏幕与系统音频录制权限"
+                        }
+                    }
+                    if let firstActive = self.earAlertsByMeeting.values.first {
+                        self.store.earAlert = firstActive
+                    } else if (health.earAlert ?? health.badge?.earAlert) == true {
                         self.store.earAlert = health.earAlertMessage
+                            ?? health.earStatus?.alert
                             ?? self.store.earAlert
                             ?? "系统音频无输入，请检查屏幕与系统音频录制权限"
                     } else if health.earAlert == false {
@@ -118,8 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuPopover?.updateStatusBarAppearance()
             if card.channel == "interrupt" && card.state == "open" {
                 let snap = stateProbe?.latestSnapshot
+                let threshold = macIdleThresholdS
                 let isLocalMacEligible = snap.map {
-                    $0.canNotify && !$0.locked && $0.idle < 60 && !$0.inMeeting
+                    $0.canNotify && !$0.locked && $0.idle < threshold && !$0.inMeeting
                 } ?? (notifier?.canNotify ?? false)
                 if isLocalMacEligible {
                     notifier?.notifyInterrupt(card: card)
@@ -139,29 +160,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.badge = counts
             if counts.earAlert {
                 if store.earAlert == nil {
-                    store.earAlert = "系统音频无输入，请检查屏幕与系统音频录制权限"
+                    store.earAlert = earAlertsByMeeting.values.first
+                        ?? "系统音频无输入，请检查屏幕与系统音频录制权限"
                 }
-            } else {
+            } else if earAlertsByMeeting.isEmpty {
                 store.earAlert = nil
             }
             menuPopover?.updateStatusBarAppearance()
         case .ledgerUpdate(let entry):
             store.upsertLedger(entry)
-        case .earStatus(_, let ok, let alert):
-            store.earAlert = ok ? nil : (alert ?? "系统音频无输入，请检查屏幕与系统音频录制权限")
+        case .earStatus(let meetingId, let ok, let alert):
+            if let mid = meetingId, !mid.isEmpty {
+                if ok {
+                    earAlertsByMeeting.removeValue(forKey: mid)
+                } else {
+                    earAlertsByMeeting[mid] = alert ?? "系统音频无输入，请检查屏幕与系统音频录制权限"
+                }
+                store.earAlert = earAlertsByMeeting.values.first
+            } else {
+                store.earAlert = ok ? earAlertsByMeeting.values.first : (alert ?? "系统音频无输入，请检查屏幕与系统音频录制权限")
+            }
             menuPopover?.updateStatusBarAppearance()
         }
     }
 
+    /// P0-01 / R2-01: When an action lacks its displayed `payload_sha` (e.g. legacy notification),
+    /// open the popover/card for explicit user reconfirmation rather than substituting store SHA.
+    private func openForReconfirmation(threadKey: String) {
+        store.statusToast = "请核对最新版卡片（\(threadKey)）后再确认操作"
+        refreshAll()
+        menuPopover?.showPopover(selectingTab: .needsYou)
+    }
+
     private func performExecute(threadKey: String, choice: String, payloadSha: String?) {
+        guard let displayedSha = payloadSha, !displayedSha.isEmpty else {
+            openForReconfirmation(threadKey: threadKey)
+            return
+        }
         let client = self.client
-        let effectiveSha = payloadSha ?? store.cardsByKey[threadKey]?.payloadSha
         Task { [weak self] in
             do {
                 let res = try await client.execute(
                     threadKey: threadKey,
                     choice: choice,
-                    payloadSha: effectiveSha
+                    payloadSha: displayedSha
                 )
                 await MainActor.run {
                     guard let self else { return }
@@ -170,6 +212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     if res.superseded == true {
                         self.store.statusToast = "卡片已更新，请查看最新版后再操作"
+                    } else if res.outcome == "unknown" {
+                        self.store.statusToast = "结果不确定，请人工核对"
+                    } else if res.outcome == "failed" {
+                        self.store.statusToast = res.error ?? "执行失败"
                     } else if res.ok {
                         self.store.statusToast = "已完成 ✓"
                     } else {

@@ -100,6 +100,13 @@ export class AttentionEngine {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
+  getDeliveryConfig(): { mac_idle_s: number; mac_heartbeat_stale_s: number } {
+    return {
+      mac_idle_s: this.triggers.delivery.mac_idle_s,
+      mac_heartbeat_stale_s: this.triggers.delivery.mac_heartbeat_stale_s ?? 20,
+    };
+  }
+
   computeSenderWeight(
     input: Pick<AttentionInput, 'senderId' | 'isBoss' | 'isVip' | 'isBot'>,
   ): 0 | 1 | 2 | 3 {
@@ -142,7 +149,7 @@ export class AttentionEngine {
 
   isWithinActiveHours(ts: number = this.now()): boolean {
     const d = new Date(ts);
-    const dayOfWeek = d.getDay(); // 0 = Sun, 6 = Sat
+    const dayOfWeek = d.getDay();
     if (dayOfWeek === 0 || dayOfWeek === 6) return false;
     const { startMin, endMin } = parseWorkdayWindow(this.triggers.active_hours.workday);
     const curMin = d.getHours() * 60 + d.getMinutes();
@@ -175,9 +182,9 @@ export class AttentionEngine {
    * Routes to `'mac'` ONLY IF:
    * - `updated_at > 0`
    * - heartbeat is fresh: `(nowMs - updated_at) <= (mac_heartbeat_stale_s ?? 20) * 1000`
-   * - `can_notify !== false` (Mac app actually holds desktop notification capability)
+   * - AFFIRMATIVE `can_notify === true` (missing or false routes to `'remote'`)
    * - `!locked && !in_meeting && idle < mac_idle_s`
-   * Otherwise falls back to `'remote'` (Feishu bot card).
+   * Otherwise routes to `'remote'`.
    */
   selectDeliveryTarget(
     explicitUserState?: UserStateSnapshot,
@@ -192,7 +199,7 @@ export class AttentionEngine {
     if (ageMs > staleThresholdMs) {
       return 'remote';
     }
-    if (state.can_notify === false) {
+    if (state.can_notify !== true) {
       return 'remote';
     }
     const macActive =
@@ -221,7 +228,6 @@ export class AttentionEngine {
       reasons.push(`确定性打分 ${score}（发送者 ${senderWeight} × 意图 ${intentWeight} × 紧迫 ${urgency}）`);
     }
 
-    // 1. Policy demote ("少来这种")
     if (input.policyKey) {
       const policy = this.db.getPolicy(input.policyKey);
       if (policy && policy.demote > 0) {
@@ -233,7 +239,6 @@ export class AttentionEngine {
       }
     }
 
-    // 2. Active hours / weekend gate (outside active_hours: only P0 may interrupt)
     if (this.triggers.active_hours.p0_only_outside && !this.isWithinActiveHours(now) && !isP0) {
       if (channel === 'interrupt') {
         wouldInterrupt = true;
@@ -245,7 +250,6 @@ export class AttentionEngine {
       }
     }
 
-    // 3. User state modifiers (in_meeting, deep coding IDE, focus mode)
     const state = input.userState ?? this.db.getUserState();
     const staleThresholdMs = (this.triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
     const hasFreshState =
@@ -281,7 +285,6 @@ export class AttentionEngine {
       }
     }
 
-    // 4. 3-day / >=10 samples (>=80% 👍) calibration mode (P0 exempt)
     if (channel === 'interrupt' && !isP0) {
       const cal = this.getCalibrationStatus(now);
       if (!cal.unlocked) {
@@ -295,7 +298,6 @@ export class AttentionEngine {
       }
     }
 
-    // 5. Workday interrupt cap (<=3, P0 exempt; overflow -> decide with would_interrupt=true)
     if (channel === 'interrupt' && !isP0) {
       const day = formatDay(now);
       const used = this.db.getAttentionCount('interrupt', day);

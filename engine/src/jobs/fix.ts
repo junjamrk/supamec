@@ -1,5 +1,7 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   Card,
@@ -21,6 +23,7 @@ import type {
   WorktreePort,
 } from '../types.js';
 import { expandHomePath } from '../runner/codex.js';
+import type { FileLockEntry, GitWorktreeManager } from '../runner/worktree.js';
 import { addWorkHours } from '../sensors/clock.js';
 import type { ParsedMeegoPush, ParsedSocAlert } from '../sensors/feishu.js';
 
@@ -88,6 +91,8 @@ export interface ReviewAxisOutput {
   approved: boolean;
   blockers: ReviewBlocker[];
   judgments: string[];
+  summary?: string;
+  tree_sha?: string;
 }
 
 export interface PrPackageOutput {
@@ -99,11 +104,14 @@ export interface PrPackageOutput {
 
 export interface MeegoContextData {
   ok: boolean;
+  unavailable?: boolean;
+  reason?: string;
   id?: string;
   title?: string;
   description?: string;
   module?: string;
   status?: string;
+  closed?: boolean;
   assignee?: string;
   assignees?: string[];
   reporter_chat_id?: string;
@@ -130,6 +138,8 @@ export interface FixJobPorts {
   collapseCard?(threadKey: string, reason: string): void;
   createJob?(job: JobRecord): void;
   updateJob?(id: string, patch: Partial<JobRecord>): void;
+  getJob?(id: string): JobRecord | null;
+  mergeJobResult?(id: string, patch: Record<string, unknown>): void;
   routeService(criteria: {
     socRule?: string;
     alertService?: string;
@@ -139,6 +149,9 @@ export interface FixJobPorts {
   listServices(): ServiceConfig[];
   fetchMeegoContext?(url: string): Promise<MeegoContextData>;
   isAlertRecovered?(fp: string): boolean;
+  isEpisodeStillOwned?(fp: string, jobId: string, episodeGen?: number): boolean;
+  consumeFixAttempt?(episodeKey: string, maxAttempts: number): { allowed: boolean; attempts: number };
+  saveEpisodeState?(episodeKey: string, state: { base_sha: string; red_locks: FileLockEntry[] }): void;
   onP0RcaCard?(card: Card): Promise<void> | void;
   tryAutoExecuteWithGrant?(card: Card): Promise<ExecuteResponse | null>;
 }
@@ -159,6 +172,7 @@ export interface FixJobOptions {
 
 export interface TddBlueprintInput {
   jobId: string;
+  episodeKey?: string;
   scenario: JobScenario;
   threadKey: string;
   service: ServiceConfig;
@@ -170,6 +184,22 @@ export interface TddBlueprintInput {
   initialCodexThread: string | null;
   extraSkills?: string[];
   isCancelled?: () => boolean;
+}
+
+export interface ReviewAuditRecord {
+  episode: string;
+  tree_sha: string;
+  round: number;
+  axis: 'standards' | 'spec';
+  ok: boolean;
+  timed_out: boolean;
+  passed: boolean;
+  actual_axis: string | null;
+  approved: boolean | null;
+  blocker_count: number;
+  error?: string;
+  raw_output: unknown;
+  raw_text: string;
 }
 
 export interface FailedReviewRecord {
@@ -190,7 +220,9 @@ export interface TddBlueprintResult {
   reviewJudgments: string[];
   reviewBlockers: ReviewBlocker[];
   failedReviews?: FailedReviewRecord[];
+  reviewRecords?: ReviewAuditRecord[];
   baseSha?: string;
+  candidateTreeSha?: string;
   diffStat?: { files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string };
   pr?: PrPackageOutput;
   commitSha?: string;
@@ -206,6 +238,7 @@ export interface FixJobOutcome {
     | 'choose'
     | 'unmatched_repo'
     | 'recovered_downgraded'
+    | 'superseded'
     | 'skipped_human_activity'
     | 'skipped_not_assigned';
   job_id: string;
@@ -234,9 +267,135 @@ export function interpolateCmd(template: string, vars: Record<string, string>): 
   return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
 }
 
+function extractAssigneesFromMeegoContext(c: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  const add = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) {
+      out.add(val.trim());
+    } else if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      for (const k of ['user_key', 'userKey', 'email', 'username', 'open_id', 'openId', 'name']) {
+        if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
+          out.add((obj[k] as string).trim());
+        }
+      }
+    }
+  };
+  add(c.assignee);
+  if (Array.isArray(c.assignees)) c.assignees.forEach(add);
+  const owners = c.owners as Record<string, unknown> | undefined;
+  if (owners && typeof owners === 'object') {
+    for (const v of Object.values(owners)) {
+      if (Array.isArray(v)) v.forEach(add);
+      else add(v);
+    }
+  }
+  const devNodes = c.developmentNodes as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(devNodes)) {
+    for (const n of devNodes) {
+      add(n.assignee);
+      if (Array.isArray(n.assignees)) n.assignees.forEach(add);
+    }
+  }
+  return [...out];
+}
+
 /**
- * Detects whether a command template contains shell control operators outside quotes.
+ * P1-07: Single shared `fetch_meego_context.py` stdout decoder used across S3 admission,
+ * `ClockSensor` reconciliation, and `main.ts` execution freshness checks!
  */
+export function parseMeegoContextOutput(rawStdout: string, fallbackId = ''): MeegoContextData {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) {
+    return { ok: false, unavailable: true, reason: 'empty_meego_output', id: fallbackId };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const obj: unknown = JSON.parse(trimmed);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return { ok: false, unavailable: true, reason: 'invalid_meego_json', id: fallbackId };
+    }
+    parsed = obj as Record<string, unknown>;
+  } catch {
+    return { ok: false, unavailable: true, reason: 'meego_json_parse_error', id: fallbackId };
+  }
+
+  if (parsed.ok === false) {
+    return {
+      ok: false,
+      unavailable: true,
+      reason: String(parsed.reason ?? 'meego_fetch_not_ok'),
+      id: fallbackId,
+    };
+  }
+
+  const c =
+    parsed.context && typeof parsed.context === 'object' && !Array.isArray(parsed.context)
+      ? (parsed.context as Record<string, unknown>)
+      : parsed;
+
+  const req = (c.requirement as Record<string, unknown> | undefined) ?? {};
+  const reporter = (c.reporter as Record<string, unknown> | undefined) ?? {};
+  const assignees = extractAssigneesFromMeegoContext(c);
+
+  const rawStatus =
+    typeof c.status === 'string'
+      ? c.status.trim()
+      : typeof c.state === 'string'
+        ? c.state.trim()
+        : typeof req.status === 'string'
+          ? req.status.trim()
+          : '';
+
+  const closed =
+    Boolean(c.is_closed) ||
+    (rawStatus.length > 0 && /已关闭|已完成|已解决|closed|resolved|done/i.test(rawStatus));
+
+  const reporterChat =
+    typeof c.reporter_chat_id === 'string'
+      ? c.reporter_chat_id.trim()
+      : typeof reporter.chat_id === 'string'
+        ? reporter.chat_id.trim()
+        : undefined;
+  const reporterOpenId =
+    typeof c.reporter_open_id === 'string'
+      ? c.reporter_open_id.trim()
+      : typeof reporter.open_id === 'string'
+        ? reporter.open_id.trim()
+        : undefined;
+
+  return {
+    ok: parsed.ok !== false,
+    unavailable: false,
+    id: String(c.id ?? c.work_item_id ?? req.meegoId ?? fallbackId),
+    title:
+      typeof c.title === 'string'
+        ? c.title
+        : typeof c.name === 'string'
+          ? c.name
+          : typeof req.title === 'string'
+            ? req.title
+            : undefined,
+    description: typeof c.description === 'string' ? c.description : undefined,
+    module:
+      typeof c.module === 'string'
+        ? c.module
+        : typeof req.meegoSpace === 'string'
+          ? req.meegoSpace
+          : undefined,
+    status: rawStatus || undefined,
+    closed,
+    assignee: typeof c.assignee === 'string' && c.assignee.trim() ? c.assignee.trim() : assignees[0],
+    assignees,
+    reporter_chat_id: reporterChat || undefined,
+    reporter_open_id: reporterOpenId || undefined,
+    has_human_activity: Boolean(c.has_human_activity),
+    comments: Array.isArray(c.comments) ? (c.comments as Array<{ author?: string; text?: string }>) : [],
+    raw: c,
+  };
+}
+
 function hasUnquotedShellOperators(template: string): boolean {
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < template.length; i++) {
@@ -264,10 +423,6 @@ function hasUnquotedShellOperators(template: string): boolean {
   return false;
 }
 
-/**
- * Tokenizes a simple command template into argv elements preserving quote boundaries
- * BEFORE variable substitution so spaces/quotes/metacharacters inside vars never split argv.
- */
 export function tokenizeCommandTemplate(
   template: string,
 ): Array<{ text: string; quoted: boolean }> {
@@ -319,11 +474,34 @@ export function tokenizeCommandTemplate(
   return tokens;
 }
 
+const SHELL_INTERPRETER_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh']);
+
+function rewritePlaceholdersToPositional(
+  script: string,
+  vars: Record<string, string>,
+  startIndex = 1,
+): { script: string; positionalArgs: string[] } {
+  const positionalArgs: string[] = [];
+  const placeholderRegex =
+    /'\{\{\s*([a-zA-Z0-9_]+)\s*\}\}'|"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}"|\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
+  const rewritten = script.replace(
+    placeholderRegex,
+    (_match, k1?: string, k2?: string, k3?: string) => {
+      const key = k1 ?? k2 ?? k3 ?? '';
+      positionalArgs.push(vars[key] ?? '');
+      const pos = startIndex + positionalArgs.length - 1;
+      return `"$${pos}"`;
+    },
+  );
+  return { script: rewritten, positionalArgs };
+}
+
 /**
  * P1-02: Safe parameterized execution for templates containing model-derived variables (`pkg`, `file`, `test_name`, `signature`).
- * - Simple commands: tokenized FIRST, variables substituted inside individual argv slots, executed directly without a shell!
- * - Shell pipelines (`&&`, `|`, `;`): placeholders rewritten to positional `"$1"`, `"$2"`, ... and invoked via
- *   `sh -c <script> _ <arg1> <arg2> ...` so spaces, quotes, and `$(...)` can NEVER be interpreted by the shell!
+ * - Explicitly detects shell-interpreter templates (`sh -c`, `/bin/sh -c`, `bash -c`, `zsh -c`, including combined flags like `-lc`)
+ *   and rewrites `{{var}}` inside the `-c` script body to positional `"$1"`, `"$2"`, ... args!
+ * - Shell-operator templates (`&&`, `|`, `;`): rewrites `{{var}}` to positional `"$1"`, `"$2"` via `sh -c <script> _ <args...>`.
+ * - Simple direct commands: tokenizes first and substitutes inside individual argv elements without a shell.
  */
 export async function executeParameterizedCommand(
   cmdRunner: CommandRunner,
@@ -339,6 +517,29 @@ export async function executeParameterizedCommand(
 
   if (!hasUnquotedShellOperators(trimmed)) {
     const rawTokens = tokenizeCommandTemplate(trimmed);
+    const binToken = rawTokens[0]?.text;
+    if (!binToken) {
+      return { code: 127, stdout: '', stderr: 'empty command binary' };
+    }
+
+    // P1-02: Explicitly recognize `sh -c`, `bash -c`, `zsh -c`, `/bin/sh -c` templates!
+    const binName = basename(binToken).toLowerCase();
+    if (SHELL_INTERPRETER_BINS.has(binName)) {
+      const cIdx = rawTokens.findIndex(
+        (t, idx) => idx > 0 && /^-[a-zA-Z]*c$/.test(t.text),
+      );
+      if (cIdx >= 1 && cIdx + 1 < rawTokens.length) {
+        const scriptTemplate = rawTokens[cIdx + 1]!.text;
+        const preFlags = rawTokens.slice(1, cIdx + 1).map((t) => t.text);
+        const trailingRaw = rawTokens.slice(cIdx + 2).map((t) =>
+          t.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? ''),
+        );
+        const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
+        const argv = [...preFlags, script, '_', ...positionalArgs, ...trailingRaw];
+        return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
+      }
+    }
+
     const argv: string[] = [];
     for (const tok of rawTokens) {
       const substituted = tok.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? '');
@@ -354,28 +555,51 @@ export async function executeParameterizedCommand(
     return cmdRunner.run(bin, argv.slice(1), { cwd, timeoutMs });
   }
 
-  // Shell-operator template: rewrite quoted or unquoted `{{var}}` to safe positional `"$N"` parameters
-  const positionalArgs: string[] = [];
-  const placeholderRegex = /'\{\{\s*([a-zA-Z0-9_]+)\s*\}\}'|"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}"|\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
-  const rewritten = trimmed.replace(
-    placeholderRegex,
-    (_match, k1?: string, k2?: string, k3?: string) => {
-      const key = k1 ?? k2 ?? k3 ?? '';
-      positionalArgs.push(vars[key] ?? '');
-      return `"$${positionalArgs.length}"`;
-    },
-  );
-
-  return cmdRunner.run('sh', ['-c', rewritten, '_', ...positionalArgs], { cwd, timeoutMs });
+  const { script, positionalArgs } = rewritePlaceholdersToPositional(trimmed, vars, 1);
+  return cmdRunner.run('sh', ['-c', script, '_', ...positionalArgs], { cwd, timeoutMs });
 }
 
+const BUILD_OR_COLLECTION_ERROR_PATTERNS: RegExp[] = [
+  /\[build failed\]/i,
+  /\[setup failed\]/i,
+  /^\s*\.?\/?[^\s:]+:\d+(?::\d+)?:\s*undefined:\s*\S+/m,
+  /\bundefined:\s*[A-Za-z_][A-Za-z0-9_]*/,
+  /\bSyntaxError:/,
+  /\bCompileError\b/i,
+  /\bfailed to compile\b/i,
+  /\bcompile error\b/i,
+  /\bCompilation failed\b/i,
+  /\bCannot find module\b/i,
+  /\bERR_MODULE_NOT_FOUND\b/,
+  /\bModuleNotFoundError\b/,
+  /\bImportError\b/,
+  /\berror TS\d+:/,
+  /\bcannot find package\b/i,
+  /\bno Go files\b/i,
+  /\bno test files\b/i,
+  /\[no test files\]/i,
+  /\[no tests to run\]/i,
+  /\b0 passed,\s*0 failed\b/i,
+  /\bmatched 0 tests\b/i,
+  /\bfound no tests\b/i,
+  /\bNo tests found\b/i,
+  /\bcollected 0 items\b/i,
+  /\btests\s+0\b/i,
+  /\bcommand not found\b/i,
+  /\bENOENT: no such file or directory\b/i,
+  /\bunknown option\b/i,
+  /^Usage:/m,
+];
+
 /**
- * P0-04: Verifies that a focused red test run ACTUALLY executed a test and failed meaningfully
- * (not timed out, not command-not-found exit 126/127, not missing file/empty crash).
+ * P0-04: Strictly validates that a focused red test run ACTUALLY executed a test and failed!
+ * Rejects build/compile/import/collection errors (`[build failed]`, `undefined:`, `SyntaxError`,
+ * `Cannot find module`, `no test files`, `0 passed, 0 failed`, exit 126/127, timeout) AND requires
+ * positive evidence of an executed failing test.
  */
 export function validateRedTestFailure(
   run: CommandResult,
-  testName?: string,
+  expectedTestName?: string,
 ): { ok: true } | { ok: false; reason: string } {
   if (run.timedOut) {
     return { ok: false, reason: '红测执行超时，未能确定性复现缺陷' };
@@ -392,40 +616,96 @@ export function validateRedTestFailure(
     return { ok: false, reason: `红测退出码 ${run.code} 但无任何测试失败输出` };
   }
 
-  // Reject pure shell/runner invocation failures where no test actually executed
-  const pureInfraFailure =
-    /(?:command not found|not recognized as an internal|ENOENT: no such file or directory|Could not find .*test|no test files|unknown option|Usage:)/i.test(
-      combined,
-    ) && !/(?:AssertionError|TypeError|ReferenceError|RangeError|--- FAIL:|✖|not ok \d|FAIL\s|failed\s*[(:1-9]|Expected|expected)/i.test(combined);
-  if (pureInfraFailure) {
-    return { ok: false, reason: `红测命令执行器异常而非测试断言失败：${combined.slice(0, 160)}` };
+  for (const pat of BUILD_OR_COLLECTION_ERROR_PATTERNS) {
+    if (pat.test(combined)) {
+      return {
+        ok: false,
+        reason: `红测遭遇编译/收集/环境错误而非测试执行失败（命中 ${pat.source}）：${combined.slice(0, 180)}`,
+      };
+    }
   }
 
-  const hasTestFailureSignal =
-    /(?:✖|FAIL|not ok|AssertionError|TypeError|ReferenceError|RangeError|Error:|Expected|expected|actual|fail\s+[1-9]|failed|panic:|Traceback|assert)/i.test(
+  const hasExecutedTestFailure =
+    /(?:---\s*FAIL:\s*\S+|✖\s+\S+|not ok \d+|AssertionError|FAILED\s+\S+::|\bfail\s+[1-9]\d*\b|\b[1-9]\d*\s+failed\b|Expected[\s\S]{0,120}(?:Actual|Received)|TypeError:|ReferenceError:|RangeError:)/i.test(
       combined,
-    ) || (Boolean(testName?.trim()) && combined.includes(testName!.trim()));
+    );
 
-  if (!hasTestFailureSignal) {
+  if (!hasExecutedTestFailure) {
     return {
       ok: false,
-      reason: `红测退出码 ${run.code} 但输出中未包含有效测试失败信号：${combined.slice(0, 160)}`,
+      reason: `红测退出码 ${run.code} 但未检测到实际测试执行失败证据：${combined.slice(0, 180)}`,
     };
+  }
+
+  // If the test runner reported a total test count of 0, reject even if an error line appeared
+  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?)\b/i.test(combined)) {
+    return { ok: false, reason: '红测未实际执行任何测试用例（0 tests）' };
+  }
+
+  if (expectedTestName && expectedTestName.trim().length > 0) {
+    // Soft check: if output explicitly lists test names from node:test/go test/pytest and says 0 matched, reject
+    if (/\btesting:\s*warning:\s*no tests to run\b/i.test(combined)) {
+      return { ok: false, reason: `指定红测 "${expectedTestName}" 未匹配执行` };
+    }
   }
 
   return { ok: true };
 }
 
-function validateReviewAxisResult(
+/**
+ * P0-04: Verifies on green that the focused test actually ran & passed (not 0 tests executed!).
+ */
+export function validateGreenTestExecution(
+  run: CommandResult,
+  expectedTestName?: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (run.timedOut) {
+    return { ok: false, reason: '绿测执行超时' };
+  }
+  if (run.code !== 0) {
+    return { ok: false, reason: `绿测未通过（exit ${run.code}）` };
+  }
+  const combined = `${run.stdout}\n${run.stderr}`.trim();
+  if (
+    /\b(?:tests\s+0|pass\s+0\b|0 passed|0 tests?\s+ran|ran\s+0\s+tests?|no test files|no tests to run|collected 0 items|No tests found|matched 0 tests)\b/i.test(
+      combined,
+    ) ||
+    /\[no test files\]|\[no tests to run\]/i.test(combined)
+  ) {
+    return {
+      ok: false,
+      reason: `绿测返回 exit 0 但未实际执行任何测试${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * P0-03: Strict local validation against ALL required fields & types of `engine/schemas/review.json`.
+ * Rejects missing `judgments`, invalid `blockers` entries, wrong/duplicate `axis`, `approved !== true`,
+ * timeout, or mismatched `tree_sha`!
+ */
+export function validateReviewAxisResult(
   res: CodexExecResult<ReviewAxisOutput>,
   expectedAxis: 'standards' | 'spec',
+  candidateTreeSha?: string,
 ): {
   passed: boolean;
   blockers: ReviewBlocker[];
   judgments: string[];
   failureRecord?: FailedReviewRecord;
+  auditRecord: Omit<ReviewAuditRecord, 'episode' | 'round'>;
   feedback?: string;
 } {
+  const baseAudit = {
+    tree_sha: candidateTreeSha ?? '',
+    axis: expectedAxis,
+    ok: res.ok,
+    timed_out: Boolean(res.timedOut),
+    raw_output: res.output,
+    raw_text: res.rawText,
+  };
+
   if (!res.ok || res.timedOut) {
     const error = res.timedOut
       ? `${expectedAxis} 评审超时`
@@ -443,22 +723,10 @@ function validateReviewAxisResult(
         blocker_count: 0,
         error,
       },
-      feedback: `[${expectedAxis} 轴评审失败] ${error}`,
-    };
-  }
-
-  const out = res.output;
-  if (!out || typeof out !== 'object' || typeof out.approved !== 'boolean' || !Array.isArray(out.blockers)) {
-    const error = `${expectedAxis} 评审缺少合法结构化输出`;
-    return {
-      passed: false,
-      blockers: [],
-      judgments: [],
-      failureRecord: {
-        expected_axis: expectedAxis,
-        ok: true,
-        timed_out: false,
-        actual_axis: out?.axis ?? null,
+      auditRecord: {
+        ...baseAudit,
+        passed: false,
+        actual_axis: null,
         approved: null,
         blocker_count: 0,
         error,
@@ -467,47 +735,143 @@ function validateReviewAxisResult(
     };
   }
 
-  if (out.axis !== expectedAxis) {
-    const error = `${expectedAxis} 评审返回了错误 axis="${String(out.axis)}"`;
+  const rawOut = res.output as unknown;
+  if (!rawOut || typeof rawOut !== 'object' || Array.isArray(rawOut)) {
+    const error = `${expectedAxis} 评审缺少合法 JSON 对象输出`;
     return {
       passed: false,
-      blockers: out.blockers,
-      judgments: Array.isArray(out.judgments) ? out.judgments : [],
+      blockers: [],
+      judgments: [],
       failureRecord: {
         expected_axis: expectedAxis,
         ok: true,
         timed_out: false,
-        actual_axis: String(out.axis),
-        approved: out.approved,
-        blocker_count: out.blockers.length,
+        actual_axis: null,
+        approved: null,
+        blocker_count: 0,
         error,
       },
-      feedback: `[${expectedAxis} 轴评审异常] ${error}`,
+      auditRecord: {
+        ...baseAudit,
+        passed: false,
+        actual_axis: null,
+        approved: null,
+        blocker_count: 0,
+        error,
+      },
+      feedback: `[${expectedAxis} 轴评审失败] ${error}`,
     };
   }
 
-  const judgments = Array.isArray(out.judgments) ? out.judgments : [];
-  if (out.blockers.length > 0) {
+  const out = rawOut as Record<string, unknown>;
+  const actualAxis = typeof out.axis === 'string' ? out.axis : null;
+  const approvedVal = typeof out.approved === 'boolean' ? out.approved : null;
+
+  // Validate required fields of review.json: axis, approved, blockers, judgments (and optional summary/tree_sha types)
+  const schemaErrors: string[] = [];
+  if (actualAxis !== expectedAxis) {
+    schemaErrors.push(`axis 期望 "${expectedAxis}" 实际为 "${String(out.axis)}"`);
+  }
+  if (typeof out.approved !== 'boolean') {
+    schemaErrors.push('缺少布尔字段 approved');
+  }
+  if (!Array.isArray(out.blockers)) {
+    schemaErrors.push('缺少数组字段 blockers');
+  } else {
+    for (let i = 0; i < out.blockers.length; i++) {
+      const b = out.blockers[i] as Record<string, unknown> | null;
+      if (
+        !b ||
+        typeof b !== 'object' ||
+        typeof b.file !== 'string' ||
+        typeof b.line !== 'number' ||
+        !Number.isInteger(b.line) ||
+        typeof b.issue !== 'string' ||
+        typeof b.fix_hint !== 'string'
+      ) {
+        schemaErrors.push(`blockers[${i}] 不符合 schema（需 file/line/issue/fix_hint）`);
+      }
+    }
+  }
+  if (!Array.isArray(out.judgments)) {
+    schemaErrors.push('缺少必填数组字段 judgments');
+  } else if (!out.judgments.every((j) => typeof j === 'string')) {
+    schemaErrors.push('judgments 元素必须全为字符串');
+  }
+  if (out.summary !== undefined && typeof out.summary !== 'string') {
+    schemaErrors.push('summary 必须为字符串');
+  }
+  if (candidateTreeSha && out.tree_sha !== undefined && out.tree_sha !== candidateTreeSha) {
+    schemaErrors.push(`tree_sha 不匹配（期望 ${candidateTreeSha} 实际 ${String(out.tree_sha)}）`);
+  }
+
+  const blockers: ReviewBlocker[] = Array.isArray(out.blockers)
+    ? (out.blockers.filter(
+        (b): b is ReviewBlocker =>
+          Boolean(b && typeof b === 'object' && typeof (b as ReviewBlocker).issue === 'string'),
+      ))
+    : [];
+  const judgments: string[] = Array.isArray(out.judgments)
+    ? out.judgments.filter((j): j is string => typeof j === 'string')
+    : [];
+
+  if (schemaErrors.length > 0) {
+    const error = `${expectedAxis} 评审未通过本地 schema 校验：${schemaErrors.join('；')}`;
     return {
       passed: false,
-      blockers: out.blockers,
+      blockers,
       judgments,
       failureRecord: {
         expected_axis: expectedAxis,
         ok: true,
         timed_out: false,
-        actual_axis: out.axis,
-        approved: out.approved,
-        blocker_count: out.blockers.length,
-        error: `${expectedAxis} 轴发现 ${out.blockers.length} 个阻断项`,
+        actual_axis: actualAxis,
+        approved: approvedVal,
+        blocker_count: blockers.length,
+        error,
       },
-      feedback: out.blockers
+      auditRecord: {
+        ...baseAudit,
+        passed: false,
+        actual_axis: actualAxis,
+        approved: approvedVal,
+        blocker_count: blockers.length,
+        error,
+      },
+      feedback: `[${expectedAxis} 轴评审校验失败] ${error}`,
+    };
+  }
+
+  if (blockers.length > 0) {
+    const error = `${expectedAxis} 轴发现 ${blockers.length} 个阻断项`;
+    return {
+      passed: false,
+      blockers,
+      judgments,
+      failureRecord: {
+        expected_axis: expectedAxis,
+        ok: true,
+        timed_out: false,
+        actual_axis: actualAxis,
+        approved: approvedVal,
+        blocker_count: blockers.length,
+        error,
+      },
+      auditRecord: {
+        ...baseAudit,
+        passed: false,
+        actual_axis: actualAxis,
+        approved: approvedVal,
+        blocker_count: blockers.length,
+        error,
+      },
+      feedback: blockers
         .map((b, i) => `${i + 1}. [${expectedAxis}/${b.file}:${b.line}] ${b.issue}（建议：${b.fix_hint}）`)
         .join('\n'),
     };
   }
 
-  if (out.approved !== true) {
+  if (approvedVal !== true) {
     const error = `${expectedAxis} 轴返回 approved=false（虽 blockers 为空，但明确未批准）`;
     return {
       passed: false,
@@ -517,7 +881,15 @@ function validateReviewAxisResult(
         expected_axis: expectedAxis,
         ok: true,
         timed_out: false,
-        actual_axis: out.axis,
+        actual_axis: actualAxis,
+        approved: false,
+        blocker_count: 0,
+        error,
+      },
+      auditRecord: {
+        ...baseAudit,
+        passed: false,
+        actual_axis: actualAxis,
         approved: false,
         blocker_count: 0,
         error,
@@ -530,6 +902,13 @@ function validateReviewAxisResult(
     passed: true,
     blockers: [],
     judgments,
+    auditRecord: {
+      ...baseAudit,
+      passed: true,
+      actual_axis: actualAxis,
+      approved: true,
+      blocker_count: 0,
+    },
   };
 }
 
@@ -540,39 +919,6 @@ function truncate(text: string, maxLen: number): string {
 
 function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 40) || 'item';
-}
-
-function extractAssigneesFromMeegoContext(c: Record<string, unknown>): string[] {
-  const out = new Set<string>();
-  const add = (val: unknown) => {
-    if (typeof val === 'string' && val.trim()) {
-      out.add(val.trim());
-    } else if (val && typeof val === 'object') {
-      const obj = val as Record<string, unknown>;
-      for (const k of ['user_key', 'userKey', 'email', 'username', 'open_id', 'openId', 'name']) {
-        if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
-          out.add((obj[k] as string).trim());
-        }
-      }
-    }
-  };
-  add(c.assignee);
-  if (Array.isArray(c.assignees)) c.assignees.forEach(add);
-  const owners = c.owners as Record<string, unknown> | undefined;
-  if (owners && typeof owners === 'object') {
-    for (const v of Object.values(owners)) {
-      if (Array.isArray(v)) v.forEach(add);
-      else add(v);
-    }
-  }
-  const devNodes = c.developmentNodes as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(devNodes)) {
-    for (const n of devNodes) {
-      add(n.assignee);
-      if (Array.isArray(n.assignees)) n.assignees.forEach(add);
-    }
-  }
-  return [...out];
 }
 
 export class FixJobRunner {
@@ -612,6 +958,25 @@ export class FixJobRunner {
     return existsSync(p) ? p : undefined;
   }
 
+  /**
+   * P1-11 / P0-03: Merges result patch cleanly without wiping `spec_session` or prior rounds!
+   */
+  private mergeResult(jobId: string, patch: Record<string, unknown>, extraJobPatch?: Partial<JobRecord>): void {
+    if (this.ports.mergeJobResult) {
+      this.ports.mergeJobResult(jobId, patch);
+      if (extraJobPatch) {
+        this.ports.updateJob?.(jobId, { ...extraJobPatch, heartbeat_at: this.now() });
+      }
+      return;
+    }
+    const existing = this.ports.getJob?.(jobId)?.result ?? {};
+    this.ports.updateJob?.(jobId, {
+      ...(extraJobPatch ?? {}),
+      heartbeat_at: this.now(),
+      result: { ...existing, ...patch },
+    });
+  }
+
   private async verifyGitCommit(repoOrWorktreePath: string, candidateCommit: string): Promise<string | null> {
     const trimmed = candidateCommit.trim();
     if (!trimmed || /^HEAD(?:~\d+)?$/i.test(trimmed)) return null;
@@ -625,11 +990,174 @@ export class FixJobRunner {
     return res.stdout.trim();
   }
 
+  private async lockSingleFile(worktreePath: string, relPath: string): Promise<FileLockEntry> {
+    const mgr = this.worktree as Partial<GitWorktreeManager>;
+    if (typeof mgr.lockFile === 'function') {
+      return mgr.lockFile(worktreePath, relPath);
+    }
+    const fullPath = join(worktreePath, relPath);
+    if (!existsSync(fullPath)) {
+      throw new Error(`Locked red test file missing: ${relPath}`);
+    }
+    const st = statSync(fullPath);
+    const mode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
+    const buf = readFileSync(fullPath);
+    const blobSha = createHash('sha256').update(buf).digest('hex');
+    return { path: relPath, mode, blobSha };
+  }
+
+  private async snapshotCandidateTree(worktreePath: string): Promise<string> {
+    const mgr = this.worktree as Partial<GitWorktreeManager>;
+    if (typeof mgr.snapshotCandidateTree === 'function') {
+      return mgr.snapshotCandidateTree(worktreePath);
+    }
+    return this.worktree.headSha(worktreePath, 'HEAD^{tree}');
+  }
+
+  private async verifyRedLocks(
+    worktreePath: string,
+    locks: FileLockEntry[],
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    for (const lock of locks) {
+      let current: FileLockEntry;
+      try {
+        current = await this.lockSingleFile(worktreePath, lock.path);
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `红测文件缺失或不可读（${lock.path}）：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      if (current.blobSha !== lock.blobSha || current.mode !== lock.mode) {
+        return {
+          ok: false,
+          reason: `红测文件被篡改（SHA/mode 校验失败）：${lock.path}`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
   /**
-   * P1-09: Emits unmatched-repo `🔀 Choose` card carrying `resume_after_bind` on BOTH
-   * the `config.bind_repo` op params AND `card.detail.resume_after_bind` so binding
-   * automatically resumes the exact triggering S2/S3 incident!
+   * P0-03 / P0-04: Runs parallel dual-axis code review against the COMPLETE candidate patch
+   * (zero truncation!) + immutable `candidateTreeSha`, validates both responses strictly against
+   * `review.json`, and persists raw outputs & validation records via `mergeResult`.
    */
+  private async runDualAxisReview(params: {
+    input: TddBlueprintInput;
+    episode: string;
+    round: number;
+    baseSha: string;
+    candidateTreeSha: string;
+    stallTimeoutMs: number;
+    allReviewRecords: ReviewAuditRecord[];
+  }): Promise<{
+    passed: boolean;
+    blockers: ReviewBlocker[];
+    judgments: string[];
+    failures: FailedReviewRecord[];
+    feedback: string;
+  }> {
+    const { input, episode, round, baseSha, candidateTreeSha, stallTimeoutMs, allReviewRecords } = params;
+
+    const currentDiff = this.worktree.diffStatSince
+      ? await this.worktree.diffStatSince(input.worktreePath, baseSha)
+      : await this.worktree.diffStat(input.worktreePath, baseSha);
+
+    // Write complete patch to an external temp file (outside worktree so working tree stays clean)
+    // AND inline the COMPLETE patch in prompts (NO 12,000-char silent truncation!).
+    const patchTmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-review-patch-'));
+    const patchFilePath = join(patchTmpDir, 'candidate.patch');
+    writeFileSync(patchFilePath, currentDiff.diff, 'utf8');
+
+    try {
+      const standardsPrompt = [
+        this.readPrompt('review-standards.md', 'Review diff on engineering standards axis.'),
+        '',
+        `Candidate Tree SHA: ${candidateTreeSha}`,
+        `Full Patch File: ${patchFilePath}`,
+        `## Changed Files (${currentDiff.changedFiles.length})`,
+        currentDiff.changedFiles.join('\n'),
+        '',
+        '## Complete Candidate Diff',
+        currentDiff.diff,
+      ].join('\n');
+
+      const specPrompt = [
+        this.readPrompt('review-spec.md', 'Review diff on spec & incident alignment axis.'),
+        '',
+        `Candidate Tree SHA: ${candidateTreeSha}`,
+        `Full Patch File: ${patchFilePath}`,
+        '## Spec / Incident + RCA',
+        input.specContext,
+        `RCA: ${input.diagnose.root_cause}`,
+        `Seam: ${input.diagnose.seam}`,
+        '',
+        `## Changed Files (${currentDiff.changedFiles.length})`,
+        currentDiff.changedFiles.join('\n'),
+        '',
+        '## Complete Candidate Diff',
+        currentDiff.diff,
+      ].join('\n');
+
+      const [stdReview, specReview] = await Promise.all([
+        this.codex.exec<ReviewAxisOutput>({
+          cwd: input.worktreePath,
+          sandbox: 'read-only',
+          ephemeral: true,
+          prompt: standardsPrompt,
+          skills: ['code-review'],
+          outputSchemaPath: this.schemaPath('review.json'),
+          model: this.triggers.codex?.model,
+          stallTimeoutMs,
+        }),
+        this.codex.exec<ReviewAxisOutput>({
+          cwd: input.worktreePath,
+          sandbox: 'read-only',
+          ephemeral: true,
+          prompt: specPrompt,
+          skills: ['code-review'],
+          outputSchemaPath: this.schemaPath('review.json'),
+          model: this.triggers.codex?.model,
+          stallTimeoutMs,
+        }),
+      ]);
+
+      const stdEval = validateReviewAxisResult(stdReview, 'standards', candidateTreeSha);
+      const specEval = validateReviewAxisResult(specReview, 'spec', candidateTreeSha);
+
+      allReviewRecords.push(
+        { episode, round, ...stdEval.auditRecord },
+        { episode, round, ...specEval.auditRecord },
+      );
+
+      const blockers = [...stdEval.blockers, ...specEval.blockers];
+      const judgments = [...stdEval.judgments, ...specEval.judgments];
+      const failures: FailedReviewRecord[] = [];
+      if (stdEval.failureRecord) failures.push(stdEval.failureRecord);
+      if (specEval.failureRecord) failures.push(specEval.failureRecord);
+
+      // Persist full raw review records per (episode, treeSha, round, axis) without erasing spec_session!
+      this.mergeResult(input.jobId, {
+        review_records: allReviewRecords,
+        review_failures: failures,
+        review_blockers: blockers,
+        last_candidate_tree_sha: candidateTreeSha,
+      });
+
+      const feedback = [stdEval.feedback, specEval.feedback].filter(Boolean).join('\n');
+      return {
+        passed: stdEval.passed && specEval.passed,
+        blockers,
+        judgments,
+        failures,
+        feedback,
+      };
+    } finally {
+      rmSync(patchTmpDir, { recursive: true, force: true });
+    }
+  }
+
   private surfaceChooseRepoCard(params: {
     jobId: string;
     scenario: JobScenario;
@@ -738,24 +1266,18 @@ export class FixJobRunner {
   }
 
   /**
-   * Reusable TDD Repair Blueprint Steps 2–5 (§8.1):
-   * - P0-04: Pins `baseSha` before Red; checks ENTIRE candidate tree vs `baseSha` (committed + uncommitted + renames + untracked);
-   *   validates meaningful test failure (no timeout/126/127/infra error); reviews full candidate diff including untracked files!
-   * - P0-05: Hard-clamps max rounds to <=2; increments `round` BEFORE each workspace-write green run; sets `disableRetry: true`!
-   * - P0-03: Parallel dual-axis review requires BOTH `standards` AND `spec` axes to return `ok`, distinct matching `axis`,
-   *   `approved === true`, AND `blockers.length === 0`; preserves failed review details on job `result`!
-   * - P1-02: Executes `focused_test_cmd`, `test_cmd`, `lint_cmd` via parameterized execution (NEVER raw shell interpolation!).
+   * Reusable TDD Repair Blueprint Steps 2–5 (§8.1).
    */
   async runTddRepairSteps(input: TddBlueprintInput): Promise<TddBlueprintResult> {
-    // P0-05: Hard-clamp max fix rounds to 2 regardless of config
     const configuredMax = this.repos.defaults.max_fix_rounds || HARD_MAX_FIX_ROUNDS;
     const maxFixRounds = Math.min(HARD_MAX_FIX_ROUNDS, Math.max(1, configuredMax));
     const stallTimeoutMs = (this.repos.defaults.stall_timeout_s || 300) * 1000;
+    const episodeKey = input.episodeKey ?? input.threadKey;
 
     // P0-04: Pin baseSha BEFORE Step 2 (`red`)
     const baseSha = await this.worktree.headSha(input.worktreePath, 'HEAD');
 
-    // ─── Step 2: RED (test files ONLY, focused test MUST meaningfully FAIL) ───
+    // ─── Step 2: RED ───
     const redPrompt = [
       this.readPrompt('red.md', 'Write ONLY failing reproduction test files.'),
       '',
@@ -795,7 +1317,6 @@ export class FixJobRunner {
       };
     }
 
-    // P0-04: Compare ENTIRE candidate tree (including committed changes since baseSha, renames, untracked)
     const changedInRed = this.worktree.changedFilesSince
       ? await this.worktree.changedFilesSince(input.worktreePath, baseSha)
       : await this.worktree.changedFiles(input.worktreePath);
@@ -827,7 +1348,29 @@ export class FixJobRunner {
       };
     }
 
-    // P1-02: Safe parameterized execution of focused_test_cmd (never raw shell interpolation!)
+    // P0-04: Lock EVERY red test file's `(path, mode, blobSha)` — REJECT immediately if ANY path is missing/unreadable!
+    const redLocks: FileLockEntry[] = [];
+    for (const relPath of changedInRed) {
+      try {
+        redLocks.push(await this.lockSingleFile(input.worktreePath, relPath));
+      } catch (err) {
+        return {
+          ok: false,
+          codexThread: threadId,
+          roundsUsed: 0,
+          redTestFiles: changedInRed,
+          reviewJudgments: [],
+          reviewBlockers: [],
+          baseSha,
+          failureReason: `红测文件锁建立失败（${relPath}）：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    // Persist base_sha & red_locks against the episode so crash recovery enforces them too!
+    this.ports.saveEpisodeState?.(episodeKey, { base_sha: baseSha, red_locks: redLocks });
+    this.mergeResult(input.jobId, { base_sha: baseSha, red_locks: redLocks });
+
     const focusedVars = {
       pkg: redRes.output.focused_test_vars?.pkg ?? '',
       file: redRes.output.focused_test_vars?.file ?? changedInRed[0] ?? '',
@@ -854,17 +1397,7 @@ export class FixJobRunner {
       };
     }
 
-    // Capture blob SHA-256 lock of EVERY red test file
-    const redFileShas = new Map<string, string>();
-    for (const relPath of changedInRed) {
-      const fullPath = join(input.worktreePath, relPath);
-      if (existsSync(fullPath)) {
-        const sha = await this.worktree.fileSha(fullPath);
-        redFileShas.set(relPath, sha);
-      }
-    }
-
-    // ─── Step 3 (Green) + Step 4 (2-Axis Parallel Review) within shared hard-clamped 2-round budget ───
+    // ─── Step 3 (Green) + Step 4 (Dual-Axis Review) within hard-clamped 2-round budget ───
     let roundsUsed = 0;
     let lastFeedback = `红测失败输出：\n${(redRun.stderr || redRun.stdout).slice(0, 2000)}`;
     let activeThread = threadId;
@@ -872,6 +1405,8 @@ export class FixJobRunner {
     let finalJudgments: string[] = [];
     let finalBlockers: ReviewBlocker[] = [];
     let allFailedReviews: FailedReviewRecord[] = [];
+    const allReviewRecords: ReviewAuditRecord[] = [];
+    let reviewedTreeSha = '';
     let greenAndReviewed = false;
 
     while (roundsUsed < maxFixRounds) {
@@ -884,14 +1419,25 @@ export class FixJobRunner {
           reviewJudgments: finalJudgments,
           reviewBlockers: finalBlockers,
           failedReviews: allFailedReviews,
+          reviewRecords: allReviewRecords,
           baseSha,
           cancelled: true,
           failureReason: '告警已恢复或任务已取消',
         };
       }
 
-      // P0-05: Charge/increment round BEFORE invoking workspace-write green Codex run!
-      roundsUsed++;
+      // P0-05: Consume durable attempt BEFORE launching workspace-write green run!
+      if (this.ports.consumeFixAttempt) {
+        const claim = this.ports.consumeFixAttempt(episodeKey, maxFixRounds);
+        if (!claim.allowed) {
+          lastFailureReason = `已达持久化修复上限（${claim.attempts}/${maxFixRounds} 轮）`;
+          break;
+        }
+        roundsUsed = claim.attempts;
+      } else {
+        roundsUsed++;
+      }
+
       this.ports.updateJob?.(input.jobId, { round: roundsUsed, heartbeat_at: this.now() });
 
       const greenPrompt = [
@@ -904,7 +1450,6 @@ export class FixJobRunner {
         lastFeedback,
       ].join('\n');
 
-      // P0-05: ALWAYS disable independent runner retry on workspace-write green runs!
       const greenRes = activeThread
         ? await this.codex.resume<GreenFixOutput>({
             threadId: activeThread,
@@ -935,36 +1480,24 @@ export class FixJobRunner {
         continue;
       }
 
-      // CRITICAL: Verify red test file SHA-256 hashes are completely UNCHANGED
-      let tamperedFile: string | null = null;
-      for (const [relPath, expectedSha] of redFileShas.entries()) {
-        const fullPath = join(input.worktreePath, relPath);
-        if (!existsSync(fullPath)) {
-          tamperedFile = relPath;
-          break;
-        }
-        const curSha = await this.worktree.fileSha(fullPath);
-        if (curSha !== expectedSha) {
-          tamperedFile = relPath;
-          break;
-        }
-      }
-
-      if (tamperedFile) {
-        lastFailureReason = `红测文件被篡改（SHA 校验失败）：${tamperedFile}`;
-        lastFeedback = `硬性违规：红测文件 ${tamperedFile} 的内容被修改，请立即还原该测试文件并仅修改业务代码。`;
+      // Verify exact (path, mode, blobSha) locks on all red test files
+      const lockCheck = await this.verifyRedLocks(input.worktreePath, redLocks);
+      if (!lockCheck.ok) {
+        lastFailureReason = lockCheck.reason;
+        lastFeedback = `硬性违规：${lockCheck.reason}。请立即还原红测文件并仅修改业务代码。`;
         continue;
       }
 
-      // Deterministically run focused test -> full test -> lint (all parameterized)
+      // Run focused test -> verify it actually ran and passed!
       const focusedGreen = await executeParameterizedCommand(
         this.cmd,
         input.service.focused_test_cmd,
         focusedVars,
         input.worktreePath,
       );
-      if (focusedGreen.code !== 0) {
-        lastFailureReason = `第 ${roundsUsed} 轮 focused 测试未通过（exit ${focusedGreen.code}）`;
+      const greenFocusedCheck = validateGreenTestExecution(focusedGreen, focusedVars.test_name);
+      if (!greenFocusedCheck.ok) {
+        lastFailureReason = `第 ${roundsUsed} 轮 focused ${greenFocusedCheck.reason}`;
         lastFeedback = `focused 测试失败：\n${(focusedGreen.stderr || focusedGreen.stdout).slice(0, 2000)}`;
         continue;
       }
@@ -975,8 +1508,9 @@ export class FixJobRunner {
         {},
         input.worktreePath,
       );
-      if (fullTest.code !== 0) {
-        lastFailureReason = `第 ${roundsUsed} 轮全量测试未通过（exit ${fullTest.code}）`;
+      const fullTestCheck = validateGreenTestExecution(fullTest);
+      if (!fullTestCheck.ok) {
+        lastFailureReason = `第 ${roundsUsed} 轮全量${fullTestCheck.reason}`;
         lastFeedback = `全量测试失败：\n${(fullTest.stderr || fullTest.stdout).slice(0, 2000)}`;
         continue;
       }
@@ -995,93 +1529,32 @@ export class FixJobRunner {
         }
       }
 
-      // ─── Step 4: 2-Axis Parallel Read-Only Code Review over FULL candidate tree (including untracked!) ───
-      const currentDiff = this.worktree.diffStatSince
-        ? await this.worktree.diffStatSince(input.worktreePath, baseSha)
-        : await this.worktree.diffStat(input.worktreePath, baseSha);
-      const reviewDiffSnippet = currentDiff.diff.slice(0, 12_000);
+      // P0-03 / P0-04: Snapshot immutable candidate tree BEFORE Step 4 review!
+      const candidateTreeSha = await this.snapshotCandidateTree(input.worktreePath);
+      const rev = await this.runDualAxisReview({
+        input,
+        episode: episodeKey,
+        round: roundsUsed,
+        baseSha,
+        candidateTreeSha,
+        stallTimeoutMs,
+        allReviewRecords,
+      });
 
-      const standardsPrompt = [
-        this.readPrompt('review-standards.md', 'Review diff on engineering standards axis.'),
-        '',
-        `## Changed Files (${currentDiff.changedFiles.length})`,
-        currentDiff.changedFiles.join('\n'),
-        '',
-        '## Candidate Diff',
-        reviewDiffSnippet,
-      ].join('\n');
+      finalBlockers = rev.blockers;
+      finalJudgments = rev.judgments;
 
-      const specPrompt = [
-        this.readPrompt('review-spec.md', 'Review diff on spec & incident alignment axis.'),
-        '',
-        '## Spec / Incident + RCA',
-        input.specContext,
-        `RCA: ${input.diagnose.root_cause}`,
-        `Seam: ${input.diagnose.seam}`,
-        '',
-        `## Changed Files (${currentDiff.changedFiles.length})`,
-        currentDiff.changedFiles.join('\n'),
-        '',
-        '## Candidate Diff',
-        reviewDiffSnippet,
-      ].join('\n');
-
-      const [stdReview, specReview] = await Promise.all([
-        this.codex.exec<ReviewAxisOutput>({
-          cwd: input.worktreePath,
-          sandbox: 'read-only',
-          ephemeral: true,
-          prompt: standardsPrompt,
-          skills: ['code-review'],
-          outputSchemaPath: this.schemaPath('review.json'),
-          model: this.triggers.codex?.model,
-          stallTimeoutMs,
-        }),
-        this.codex.exec<ReviewAxisOutput>({
-          cwd: input.worktreePath,
-          sandbox: 'read-only',
-          ephemeral: true,
-          prompt: specPrompt,
-          skills: ['code-review'],
-          outputSchemaPath: this.schemaPath('review.json'),
-          model: this.triggers.codex?.model,
-          stallTimeoutMs,
-        }),
-      ]);
-
-      // P0-03: Strict validation of BOTH axes (ok, matching distinct axis, approved===true, 0 blockers)
-      const stdEval = validateReviewAxisResult(stdReview, 'standards');
-      const specEval = validateReviewAxisResult(specReview, 'spec');
-
-      const roundBlockers = [...stdEval.blockers, ...specEval.blockers];
-      const roundJudgments = [...stdEval.judgments, ...specEval.judgments];
-      const roundFailures: FailedReviewRecord[] = [];
-      if (stdEval.failureRecord) roundFailures.push(stdEval.failureRecord);
-      if (specEval.failureRecord) roundFailures.push(specEval.failureRecord);
-
-      finalBlockers = roundBlockers;
-      finalJudgments = roundJudgments;
-
-      if (!stdEval.passed || !specEval.passed) {
-        allFailedReviews = [...allFailedReviews, ...roundFailures];
-        this.ports.updateJob?.(input.jobId, {
-          heartbeat_at: this.now(),
-          result: {
-            round: roundsUsed,
-            review_failures: allFailedReviews,
-            review_blockers: roundBlockers,
-          },
-        });
-
-        const failureFeedback = [stdEval.feedback, specEval.feedback].filter(Boolean).join('\n');
+      if (!rev.passed) {
+        allFailedReviews = [...allFailedReviews, ...rev.failures];
         lastFailureReason =
-          roundBlockers.length > 0
-            ? `双轴 Code Review 发现 ${roundBlockers.length} 个硬伤未能消除`
-            : `双轴 Code Review 未通过：${roundFailures.map((f) => f.error).join('；')}`;
-        lastFeedback = `双轴 Code Review 未通过（请修复且不得修改红测文件）：\n${failureFeedback}`;
+          rev.blockers.length > 0
+            ? `双轴 Code Review 发现 ${rev.blockers.length} 个硬伤未能消除`
+            : `双轴 Code Review 未通过：${rev.failures.map((f) => f.error).join('；')}`;
+        lastFeedback = `双轴 Code Review 未通过（请修复且不得修改红测文件）：\n${rev.feedback}`;
         continue;
       }
 
+      reviewedTreeSha = candidateTreeSha;
       greenAndReviewed = true;
       break;
     }
@@ -1095,17 +1568,27 @@ export class FixJobRunner {
         reviewJudgments: finalJudgments,
         reviewBlockers: finalBlockers,
         failedReviews: allFailedReviews,
+        reviewRecords: allReviewRecords,
         baseSha,
         failureReason: lastFailureReason,
       };
     }
 
-    // ─── Step 5: PACKAGE (commit -> rebaseDryRun -> 1 auto-rebase -> diffStatSince -> PR body) ───
+    // ─── Step 5: PACKAGE (commit -> rebaseDryRun -> rebase if behind or conflicted + post-rebase re-gate if tree changes!) ───
     const commitMsg = `fix(${input.service.id}): ${truncate(input.diagnose.summary || input.diagnose.root_cause, 60)}`;
     let commitSha = await this.worktree.commitAll(input.worktreePath, commitMsg);
+    let effectiveBaseSha = baseSha;
+    const preRebaseTreeSha = await this.worktree.headSha(input.worktreePath, 'HEAD^{tree}');
 
     const dryRun = await this.worktree.rebaseDryRun(input.worktreePath, input.baseBranch);
-    if (!dryRun.ok) {
+    const worktreeWithCheck = this.worktree as WorktreePort & {
+      isBaseUpToDate?: (worktreePath: string, baseBranch: string) => Promise<boolean>;
+    };
+    const baseUpToDate = worktreeWithCheck.isBaseUpToDate
+      ? await worktreeWithCheck.isBaseUpToDate(input.worktreePath, input.baseBranch)
+      : true;
+
+    if (!dryRun.ok || !baseUpToDate) {
       const rebased = await this.worktree.rebase(input.worktreePath, input.baseBranch);
       if (!rebased.ok) {
         return {
@@ -1115,15 +1598,166 @@ export class FixJobRunner {
           redTestFiles: changedInRed,
           reviewJudgments: finalJudgments,
           reviewBlockers: finalBlockers,
+          reviewRecords: allReviewRecords,
           baseSha,
           failureReason: `与 ${input.baseBranch} 存在冲突且自动 rebase 失败：${rebased.error ?? dryRun.conflicts.join(', ')}`,
         };
       }
       commitSha = await this.worktree.headSha(input.worktreePath, 'HEAD');
+      const postRebaseTreeSha = await this.worktree.headSha(input.worktreePath, 'HEAD^{tree}');
+
+      // P0-03 / P0-04: If rebase changed the candidate tree SHA from the reviewed tree, re-run gates & dual-axis review!
+      if (postRebaseTreeSha !== preRebaseTreeSha || postRebaseTreeSha !== reviewedTreeSha) {
+        if (roundsUsed >= maxFixRounds) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: finalJudgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha,
+            failureReason: 'rebase 改变了候选代码树且已耗尽 2 轮评审预算，拒绝发布未经复审的 SHA',
+          };
+        }
+
+        if (this.ports.consumeFixAttempt) {
+          const claim = this.ports.consumeFixAttempt(episodeKey, maxFixRounds);
+          if (!claim.allowed) {
+            return {
+              ok: false,
+              codexThread: activeThread,
+              roundsUsed: claim.attempts,
+              redTestFiles: changedInRed,
+              reviewJudgments: finalJudgments,
+              reviewBlockers: finalBlockers,
+              reviewRecords: allReviewRecords,
+              baseSha,
+              failureReason: 'rebase 后持久化复审预算已耗尽，拒绝发布未经复审的 SHA',
+            };
+          }
+          roundsUsed = claim.attempts;
+        } else {
+          roundsUsed++;
+        }
+
+        const lockAfterRebase = await this.verifyRedLocks(input.worktreePath, redLocks);
+        if (!lockAfterRebase.ok) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: finalJudgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha,
+            failureReason: `rebase 后${lockAfterRebase.reason}`,
+          };
+        }
+
+        const fPost = await executeParameterizedCommand(
+          this.cmd,
+          input.service.focused_test_cmd,
+          focusedVars,
+          input.worktreePath,
+        );
+        const fCheck = validateGreenTestExecution(fPost, focusedVars.test_name);
+        if (!fCheck.ok) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: finalJudgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha,
+            failureReason: `rebase 后 focused ${fCheck.reason}`,
+          };
+        }
+
+        const fullPost = await executeParameterizedCommand(
+          this.cmd,
+          input.service.test_cmd,
+          {},
+          input.worktreePath,
+        );
+        const fullCheck = validateGreenTestExecution(fullPost);
+        if (!fullCheck.ok) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: finalJudgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha,
+            failureReason: `rebase 后全量${fullCheck.reason}`,
+          };
+        }
+
+        if (input.service.lint_cmd) {
+          const lintPost = await executeParameterizedCommand(
+            this.cmd,
+            input.service.lint_cmd,
+            {},
+            input.worktreePath,
+          );
+          if (lintPost.code !== 0) {
+            return {
+              ok: false,
+              codexThread: activeThread,
+              roundsUsed,
+              redTestFiles: changedInRed,
+              reviewJudgments: finalJudgments,
+              reviewBlockers: finalBlockers,
+              reviewRecords: allReviewRecords,
+              baseSha,
+              failureReason: `rebase 后 lint 未通过（exit ${lintPost.code}）`,
+            };
+          }
+        }
+
+        // Compute new base ref for post-rebase diff
+        try {
+          effectiveBaseSha = await this.worktree.headSha(input.worktreePath, `origin/${input.baseBranch}`);
+        } catch {
+          effectiveBaseSha = await this.worktree.headSha(input.worktreePath, input.baseBranch);
+        }
+
+        const reReview = await this.runDualAxisReview({
+          input,
+          episode: episodeKey,
+          round: roundsUsed,
+          baseSha: effectiveBaseSha,
+          candidateTreeSha: postRebaseTreeSha,
+          stallTimeoutMs,
+          allReviewRecords,
+        });
+        if (!reReview.passed) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: reReview.judgments,
+            reviewBlockers: reReview.blockers,
+            failedReviews: [...allFailedReviews, ...reReview.failures],
+            reviewRecords: allReviewRecords,
+            baseSha: effectiveBaseSha,
+            failureReason: `rebase 后双轴复审未通过：${reReview.failures.map((f) => f.error).join('；')}`,
+          };
+        }
+        finalJudgments = reReview.judgments;
+        reviewedTreeSha = postRebaseTreeSha;
+      }
     }
 
     const diffStat = this.worktree.diffStatSince
-      ? await this.worktree.diffStatSince(input.worktreePath, baseSha)
+      ? await this.worktree.diffStatSince(input.worktreePath, effectiveBaseSha)
       : await this.worktree.diffStat(input.worktreePath, input.baseBranch);
 
     const prPrompt = [
@@ -1135,7 +1769,7 @@ export class FixJobRunner {
       `Changed Files: ${diffStat.changedFiles.join(', ')}`,
       '',
       '## Diff',
-      diffStat.diff.slice(0, 8_000),
+      diffStat.diff,
     ].join('\n');
 
     const prRes = await this.codex.exec<PrPackageOutput>({
@@ -1170,7 +1804,9 @@ export class FixJobRunner {
       redTestFiles: changedInRed,
       reviewJudgments: finalJudgments,
       reviewBlockers: [],
-      baseSha,
+      reviewRecords: allReviewRecords,
+      baseSha: effectiveBaseSha,
+      candidateTreeSha: reviewedTreeSha,
       diffStat,
       pr,
       commitSha,
@@ -1179,14 +1815,30 @@ export class FixJobRunner {
 
   /**
    * S2 SOC / Risk-Control alert pipeline.
+   * P0-06: Verifies episode ownership (`isEpisodeStillOwned(fp, jobId, episodeGen)`) at entry,
+   * before Phase B, and before card publication so a superseded/cancelled episode NEVER overwrites a newer card!
    */
   async runSocAlert(
     alert: ParsedSocAlert,
-    opts: { fp: string; mergedHits?: number; channel?: CardChannel },
+    opts: {
+      fp: string;
+      jobId?: string;
+      episodeGen?: number;
+      mergedHits?: number;
+      channel?: CardChannel;
+    },
   ): Promise<FixJobOutcome> {
     const nowMs = this.now();
     const threadKey = `soc:${opts.fp}`;
-    const jobId = `s2_${sanitizeId(opts.fp)}_${nowMs}`;
+    const jobId = opts.jobId ?? `s2_${sanitizeId(opts.fp)}_${nowMs}`;
+    const episodeKey = opts.episodeGen !== undefined ? `soc:${opts.fp}:g${opts.episodeGen}` : `soc:${opts.fp}`;
+
+    const checkOwned = (): boolean => {
+      if (this.ports.isEpisodeStillOwned) {
+        return this.ports.isEpisodeStillOwned(opts.fp, jobId, opts.episodeGen);
+      }
+      return true;
+    };
 
     if (alert.recovered) {
       const card = this.ports.upsertCard({
@@ -1211,6 +1863,11 @@ export class FixJobRunner {
       return { status: 'recovered_downgraded', job_id: jobId, thread_key: threadKey, card };
     }
 
+    // P0-06 Entry ownership check
+    if (!checkOwned()) {
+      return { status: 'superseded', job_id: jobId, thread_key: threadKey };
+    }
+
     this.ports.createJob?.({
       id: jobId,
       scenario: 's2_soc',
@@ -1233,6 +1890,7 @@ export class FixJobRunner {
     });
 
     if (!service) {
+      if (!checkOwned()) return { status: 'superseded', job_id: jobId, thread_key: threadKey };
       const card = this.surfaceChooseRepoCard({
         jobId,
         scenario: 's2_soc',
@@ -1324,6 +1982,11 @@ export class FixJobRunner {
       stallTimeoutMs: (this.repos.defaults.stall_timeout_s || 300) * 1000,
     });
 
+    if (!checkOwned()) {
+      this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+      return { status: 'superseded', job_id: jobId, thread_key: threadKey, worktreePath };
+    }
+
     if (!diagRes.ok || !diagRes.output) {
       const card = this.surfaceReportCard({
         jobId,
@@ -1347,8 +2010,11 @@ export class FixJobRunner {
     const diag = diagRes.output;
     let rcaCard: Card | undefined;
 
-    // P0 IMMEDIATE T+3m Interrupt RCA + Mitigation card (P1-03: revert button ONLY if real commit verified!)
     if (alert.is_p0) {
+      if (!checkOwned()) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey, worktreePath };
+      }
       const verifiedCommit = await this.verifyGitCommit(worktreePath, diag.suspect_commit ?? '');
       const mitigationButtons = this.buildMitigationButtons(
         service,
@@ -1401,6 +2067,7 @@ export class FixJobRunner {
     }
 
     if (!diag.reproducible) {
+      if (!checkOwned()) return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
       const card = this.surfaceReportCard({
         jobId,
         scenario: 's2_soc',
@@ -1420,6 +2087,11 @@ export class FixJobRunner {
       return { status: 'report', job_id: jobId, thread_key: threadKey, card, rcaCard, worktreePath };
     }
 
+    // P0-06 Pre-Phase B ownership & recovery check
+    if (!checkOwned()) {
+      this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+      return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
+    }
     if (this.ports.isAlertRecovered?.(opts.fp)) {
       const card = this.downgradeSocRecovered(threadKey, jobId, alert, opts.fp);
       return { status: 'recovered_downgraded', job_id: jobId, thread_key: threadKey, card, rcaCard, worktreePath };
@@ -1427,6 +2099,7 @@ export class FixJobRunner {
 
     const bp = await this.runTddRepairSteps({
       jobId,
+      episodeKey,
       scenario: 's2_soc',
       threadKey,
       service,
@@ -1436,8 +2109,14 @@ export class FixJobRunner {
       specContext,
       diagnose: diag,
       initialCodexThread: diagRes.threadId,
-      isCancelled: () => Boolean(this.ports.isAlertRecovered?.(opts.fp)),
+      isCancelled: () => !checkOwned() || Boolean(this.ports.isAlertRecovered?.(opts.fp)),
     });
+
+    // P0-06 Pre-card-publication ownership check: NEVER overwrite a newer episode's card!
+    if (!checkOwned()) {
+      this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+      return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
+    }
 
     if (bp.cancelled || this.ports.isAlertRecovered?.(opts.fp)) {
       const card = this.downgradeSocRecovered(threadKey, jobId, alert, opts.fp);
@@ -1460,11 +2139,11 @@ export class FixJobRunner {
         why: `修复 Blueprint 经过 ${bp.roundsUsed} 轮仍未通过门禁`,
         extraDetail: { alert_fp: opts.fp, service_id: service.id, seam: diag.seam },
       });
-      this.ports.updateJob?.(jobId, {
-        state: 'reported',
-        heartbeat_at: this.now(),
-        result: { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
-      });
+      this.mergeResult(
+        jobId,
+        { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
+        { state: 'reported' },
+      );
       return {
         status: 'report',
         job_id: jobId,
@@ -1571,10 +2250,6 @@ export class FixJobRunner {
     };
   }
 
-  /**
-   * P1-03: NEVER fabricates `'HEAD~1'`. Only renders `mitigation.revert_pr` when a real commit SHA
-   * was identified by RCA AND verified in git!
-   */
   private buildMitigationButtons(
     service: ServiceConfig,
     alert: ParsedSocAlert,
@@ -1589,10 +2264,7 @@ export class FixJobRunner {
     for (const m of mitigations) {
       if (buttons.length >= 2) break;
       if (m.kind === 'revert_pr') {
-        if (!verifiedCommit) {
-          // Skip revert button when no verified suspect commit exists!
-          continue;
-        }
+        if (!verifiedCommit) continue;
         const shortSha = verifiedCommit.slice(0, 7);
         const labelBase = interpolateCmd(m.label, {
           commit: shortSha,
@@ -1682,12 +2354,12 @@ export class FixJobRunner {
    */
   async runMeegoBug(
     push: ParsedMeegoPush,
-    opts: { channel?: CardChannel; resumeAnswer?: string; existingThread?: string | null } = {},
+    opts: { jobId?: string; channel?: CardChannel; resumeAnswer?: string; existingThread?: string | null } = {},
   ): Promise<FixJobOutcome> {
     const nowMs = this.now();
     const itemId = push.item_id || sanitizeId(push.url);
     const threadKey = `meego:${itemId}`;
-    const jobId = `s3_${sanitizeId(itemId)}_${nowMs}`;
+    const jobId = opts.jobId ?? `s3_${sanitizeId(itemId)}_${nowMs}`;
 
     this.ports.createJob?.({
       id: jobId,
@@ -1708,8 +2380,9 @@ export class FixJobRunner {
     const title = ctx.title || `Meego #${itemId}`;
     const moduleName = ctx.module || '';
 
-    // P1-07: Enforce `only_assigned_to_me` when assignee info & configured identity exist
-    if (this.triggers.meego.only_assigned_to_me && !this.isAssignedToSelf(ctx)) {
+    // P1-07: When `only_assigned_to_me` is enabled, REQUIRE positive assignee match!
+    // Failed fetch or missing assignee data MUST NOT be admitted.
+    if (this.triggers.meego.only_assigned_to_me && !this.isPositivelyAssignedToSelf(ctx)) {
       this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
       return {
         status: 'skipped_not_assigned',
@@ -1834,7 +2507,6 @@ export class FixJobRunner {
       return { status: 'report', job_id: jobId, thread_key: threadKey, card, worktreePath };
     }
 
-    // P1-07: Withhold `❓ Ask` if reporter recipient cannot be resolved (NEVER send to Meego push chat!)
     if (diag.ambiguity_kind === 'ask_reporter' && diag.ambiguity_question.trim()) {
       const validReporterChat =
         ctx.reporter_chat_id && /^oc_/.test(ctx.reporter_chat_id) ? ctx.reporter_chat_id : undefined;
@@ -1880,7 +2552,7 @@ export class FixJobRunner {
       );
       const sendParams: Record<string, unknown> = validReporterChat
         ? { chat_id: validReporterChat, text: diag.ambiguity_question }
-        : { receive_id: validReporterOpenId, text: diag.ambiguity_question };
+        : { user_id: validReporterOpenId, receive_id: validReporterOpenId, text: diag.ambiguity_question };
       const target = validReporterChat ?? validReporterOpenId!;
 
       const card = this.ports.upsertCard({
@@ -1984,6 +2656,7 @@ export class FixJobRunner {
 
     const bp = await this.runTddRepairSteps({
       jobId,
+      episodeKey: `meego:${itemId}`,
       scenario: 's3_meego',
       threadKey,
       service,
@@ -2016,11 +2689,11 @@ export class FixJobRunner {
           seam: diag.seam,
         },
       });
-      this.ports.updateJob?.(jobId, {
-        state: 'reported',
-        heartbeat_at: this.now(),
-        result: { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
-      });
+      this.mergeResult(
+        jobId,
+        { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
+        { state: 'reported' },
+      );
       return {
         status: 'report',
         job_id: jobId,
@@ -2060,7 +2733,6 @@ export class FixJobRunner {
       },
     ];
 
-    // P1-08: Exact canonical `meego.comment` & `meego.transition` op params matching execute.ts
     if (service.meego?.on_pr?.comment !== false) {
       primaryOps.push({
         op: 'meego.comment',
@@ -2173,17 +2845,13 @@ export class FixJobRunner {
     };
   }
 
-  /**
-   * P1-07: Passes configured caller identity flags (`--user-key`, `--requester-email`, `--allow-local-caller`)
-   * to `fetch_meego_context.py` and normalizes requirement title, assignees, and reporter recipient IDs.
-   */
   private async loadMeegoContext(url: string, itemId: string): Promise<MeegoContextData> {
     if (this.ports.fetchMeegoContext) {
       return this.ports.fetchMeegoContext(url);
     }
     const script = join(this.vendorDir, 'meego', 'fetch_meego_context.py');
     if (!existsSync(script)) {
-      return { ok: false, id: itemId };
+      return { ok: false, unavailable: true, reason: 'fetch_meego_context_missing', id: itemId };
     }
     const args = [script, '--url', url];
     if (this.triggers.meego.user_key) {
@@ -2201,56 +2869,25 @@ export class FixJobRunner {
 
     const res = await this.cmd.run('python3', args, { timeoutMs: 30_000 });
     if (res.code !== 0 || !res.stdout.trim()) {
-      return { ok: false, id: itemId };
-    }
-    try {
-      const parsed = JSON.parse(res.stdout) as { ok?: boolean; context?: Record<string, unknown> };
-      const c = parsed.context ?? {};
-      const req = (c.requirement as Record<string, unknown> | undefined) ?? {};
-      const reporter = (c.reporter as Record<string, unknown> | undefined) ?? {};
-      const assignees = extractAssigneesFromMeegoContext(c);
-
-      const reporterChat =
-        typeof c.reporter_chat_id === 'string'
-          ? c.reporter_chat_id
-          : typeof reporter.chat_id === 'string'
-            ? reporter.chat_id
-            : undefined;
-      const reporterOpenId =
-        typeof c.reporter_open_id === 'string'
-          ? c.reporter_open_id
-          : typeof reporter.open_id === 'string'
-            ? reporter.open_id
-            : undefined;
-
       return {
-        ok: Boolean(parsed.ok),
-        id: String(c.id ?? req.meegoId ?? itemId),
-        title:
-          typeof c.title === 'string'
-            ? c.title
-            : typeof c.name === 'string'
-              ? c.name
-              : typeof req.title === 'string'
-                ? req.title
-                : undefined,
-        description: typeof c.description === 'string' ? c.description : undefined,
-        module: typeof c.module === 'string' ? c.module : typeof req.meegoSpace === 'string' ? req.meegoSpace : undefined,
-        status: typeof c.status === 'string' ? c.status : typeof c.state === 'string' ? c.state : undefined,
-        assignee: typeof c.assignee === 'string' ? c.assignee : assignees[0],
-        assignees,
-        reporter_chat_id: reporterChat,
-        reporter_open_id: reporterOpenId,
-        has_human_activity: Boolean(c.has_human_activity),
-        comments: Array.isArray(c.comments) ? (c.comments as Array<{ author?: string; text?: string }>) : [],
-        raw: c,
+        ok: false,
+        unavailable: true,
+        reason: res.stderr.trim() || `meego_exit_${res.code}`,
+        id: itemId,
       };
-    } catch {
-      return { ok: false, id: itemId };
     }
+    return parseMeegoContextOutput(res.stdout, itemId);
   }
 
-  private isAssignedToSelf(ctx: MeegoContextData): boolean {
+  /**
+   * P1-07: Strict positive ownership verification when `triggers.meego.only_assigned_to_me` is true!
+   * Failed fetch (`!ctx.ok` / `ctx.unavailable`) OR missing assignee metadata MUST return `false`!
+   */
+  private isPositivelyAssignedToSelf(ctx: MeegoContextData): boolean {
+    if (!ctx.ok || ctx.unavailable) {
+      return false;
+    }
+
     const candidates = new Set<string>();
     if (ctx.assignee) candidates.add(ctx.assignee.trim().toLowerCase());
     if (Array.isArray(ctx.assignees)) {
@@ -2258,8 +2895,9 @@ export class FixJobRunner {
         if (a.trim()) candidates.add(a.trim().toLowerCase());
       }
     }
-    // If Meego didn't return assignee metadata, don't spuriously drop
-    if (candidates.size === 0) return true;
+    if (candidates.size === 0) {
+      return false;
+    }
 
     const myIds = new Set<string>();
     for (const raw of [
@@ -2274,9 +2912,9 @@ export class FixJobRunner {
       myIds.add(norm);
       if (norm.includes('@')) myIds.add(norm.split('@')[0]!);
     }
-
-    // If no caller identity was configured at all, cannot disprove ownership
-    if (myIds.size === 0) return true;
+    if (myIds.size === 0) {
+      return false;
+    }
 
     for (const c of candidates) {
       if (myIds.has(c)) return true;

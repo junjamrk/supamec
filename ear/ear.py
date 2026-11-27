@@ -11,6 +11,8 @@ import argparse
 import json
 import math
 import os
+import queue
+import signal
 import struct
 import subprocess
 import sys
@@ -18,9 +20,10 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Protocol, Sequence
+from typing import Any, Callable, IO, Iterator, Optional, Protocol, Sequence
 
 # Allow running both as `python3 ear/ear.py` and imported via `ear/tests`
 _EAR_DIR = str(Path(__file__).resolve().parent)
@@ -123,7 +126,11 @@ def load_ear_config(
 
     defaults = GrillConfig()
     reasoning_effort = str(
-        grill_sec.get("reasoning_effort")
+        raw_obj.get("grill_reasoning_effort")
+        or meeting_sec.get("grill_reasoning_effort")
+        or grill_sec.get("grill_reasoning_effort")
+        or grill_sec.get("effort")
+        or grill_sec.get("reasoning_effort")
         or raw_obj.get("reasoning_effort")
         or codex_sec.get("grill_reasoning_effort")
         or defaults.reasoning_effort
@@ -554,8 +561,30 @@ class AudioTeeCapture:
         self._popen_fn = popen_fn
         self._on_error = on_error
         self._proc: Optional[Any] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_tail: deque[str] = deque(maxlen=32)
         self._stopped = False
         self.last_command: list[str] = []
+
+    @property
+    def stderr_lines(self) -> list[str]:
+        return list(self._stderr_tail)
+
+    def _drain_stderr(self, stream: IO[Any]) -> None:
+        try:
+            while True:
+                chunk = stream.readline()
+                if not chunk:
+                    break
+                text = (
+                    chunk.decode("utf-8", errors="replace").strip()
+                    if isinstance(chunk, (bytes, bytearray))
+                    else str(chunk).strip()
+                )
+                if text:
+                    self._stderr_tail.append(text)
+        except Exception:
+            pass
 
     def resolve_command(self) -> list[str]:
         if self._explicit_pids is not None:
@@ -583,6 +612,16 @@ class AudioTeeCapture:
             if self._on_error is not None:
                 self._on_error(msg)
             return
+
+        # P0-11: Continuously drain audiotee stderr in a daemon thread so stderr=PIPE never blocks
+        stderr_stream = getattr(self._proc, "stderr", None)
+        if stderr_stream is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                args=(stderr_stream,),
+                daemon=True,
+            )
+            self._stderr_thread.start()
 
         stdout = getattr(self._proc, "stdout", None)
         if stdout is None:
@@ -625,16 +664,26 @@ class AudioTeeCapture:
 
     def stop(self) -> None:
         self._stopped = True
-        if self._proc is not None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2)
+                proc.terminate()
+                proc.wait(timeout=2)
             except Exception:
                 try:
-                    self._proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
-            self._proc = None
+            for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        if self._stderr_thread is not None and self._stderr_thread.is_alive():
+            self._stderr_thread.join(timeout=0.5)
+        self._stderr_thread = None
 
 
 # Alias for clarity with spec & review naming
@@ -796,6 +845,13 @@ class DualTrackPipeline:
             self._them_health_alerted = True
         return self._emit_ear_status(ok=False, alert=alert)
 
+    def record_them_frame_arrival(self, timestamp_s: float) -> None:
+        """Record raw capture arrival on the `Them` reader thread before slow downstream ASR/Grill (P0-11)."""
+        with self._lock:
+            if self._them_started_at_s is None:
+                self._them_started_at_s = timestamp_s
+            self._last_them_frame_at_s = timestamp_s
+
     def check_them_health(self, now_s: float) -> Optional[dict[str, Any]]:
         """Independent frame-gap watchdog: alerts if no `Them` PCM frame arrived for >= 10s (P0-11)."""
         should_alert = False
@@ -954,6 +1010,179 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class CapturePipelineRunner:
+    """Decouples PCM capture reader threads from synchronous ASR/HTTP/Grill processing (P0-11, P1-14).
+
+    Capture reader threads read & timestamp raw frames immediately into a bounded queue and update
+    the capture-arrival watchdog independently of slow downstream ASR/Grill calls. On stop/SIGTERM,
+    shutdown stops intake, drains both reader threads and the processing worker thread completely,
+    and flushes all buffered uncommitted speech turns before returning.
+    """
+
+    def __init__(
+        self,
+        pipeline: DualTrackPipeline,
+        them_source: Any,
+        me_source: Optional[Any] = None,
+        app_server: Optional[CodexAppServerClient] = None,
+        stop_event: Optional[threading.Event] = None,
+        max_queue_size: int = 256,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.pipeline = pipeline
+        self.them_source = them_source
+        self.me_source = me_source
+        self.app_server = app_server
+        self.stop_event = stop_event or threading.Event()
+        self.clock = clock
+        self._queue: queue.Queue[Optional[tuple[str, bytes, float]]] = queue.Queue(maxsize=max(1, max_queue_size))
+        self._t_them: Optional[threading.Thread] = None
+        self._t_me: Optional[threading.Thread] = None
+        self._t_worker: Optional[threading.Thread] = None
+        self._shut_down = False
+        self.dropped_frames = 0
+
+    def _enqueue_frame(self, item: tuple[str, bytes, float]) -> None:
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            # Drop oldest queued frame to keep capture reader non-blocking under extreme backpressure
+            try:
+                self._queue.get_nowait()
+                self.dropped_frames += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                self.dropped_frames += 1
+
+    def _capture_loop(self, track: str, source: Any) -> None:
+        try:
+            for chunk in source.frames():
+                if self.stop_event.is_set():
+                    break
+                ts = self.clock()
+                if track == "them":
+                    self.pipeline.record_them_frame_arrival(ts)
+                self._enqueue_frame((track, chunk, ts))
+        except Exception as exc:
+            if track == "them" and not self.stop_event.is_set():
+                self.pipeline.report_them_failure(f"系统音频采集线程异常：{exc}")
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            track, chunk, ts = item
+            try:
+                self.pipeline.process_frame(track, chunk, ts)
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        self._t_worker = threading.Thread(target=self._worker_loop, name="spy-ear-worker", daemon=True)
+        self._t_worker.start()
+
+        if self.them_source is not None:
+            self._t_them = threading.Thread(
+                target=self._capture_loop,
+                args=("them", self.them_source),
+                name="spy-ear-them",
+                daemon=True,
+            )
+            self._t_them.start()
+
+        if self.me_source is not None:
+            self._t_me = threading.Thread(
+                target=self._capture_loop,
+                args=("me", self.me_source),
+                name="spy-ear-me",
+                daemon=True,
+            )
+            self._t_me.start()
+
+    def is_capture_alive(self) -> bool:
+        them_alive = self._t_them is not None and self._t_them.is_alive()
+        me_alive = self._t_me is not None and self._t_me.is_alive()
+        return them_alive or me_alive
+
+    def run_until_stopped(self, poll_interval_s: float = 0.25) -> None:
+        self.start()
+        try:
+            while not self.stop_event.is_set() and self.is_capture_alive():
+                self.pipeline.check_them_health(self.clock())
+                self.stop_event.wait(timeout=poll_interval_s)
+        finally:
+            self.shutdown()
+
+    def shutdown(self, drain_timeout_s: float = 10.0) -> None:
+        if self._shut_down:
+            return
+        self._shut_down = True
+        self.stop_event.set()
+
+        if self.them_source is not None and hasattr(self.them_source, "stop"):
+            try:
+                self.them_source.stop()
+            except Exception:
+                pass
+        if self.me_source is not None and hasattr(self.me_source, "stop"):
+            try:
+                self.me_source.stop()
+            except Exception:
+                pass
+
+        # Await both capture reader threads before sending worker drain sentinel
+        for t in (self._t_them, self._t_me):
+            if t is not None and t.is_alive():
+                t.join(timeout=drain_timeout_s)
+
+        if self._t_worker is not None and self._t_worker.is_alive():
+            try:
+                self._queue.put(None, timeout=1.0)
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self._queue.put(None)
+            self._t_worker.join(timeout=drain_timeout_s)
+
+        # Flush ALL buffered uncommitted speech turns to transcript.jsonl & engine before exiting
+        now_s = self.clock()
+        self.pipeline.flush("them", now_s)
+        self.pipeline.flush("me", now_s)
+
+        if self.app_server is not None:
+            self.app_server.close()
+
+
+def install_signal_handlers(stop_event: threading.Event) -> dict[int, Any]:
+    """Install graceful SIGTERM & SIGINT handlers that signal stop_event for clean drain (P1-14)."""
+    previous: dict[int, Any] = {}
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except Exception:
+            pass
+    return previous
+
+
+def restore_signal_handlers(previous: dict[int, Any]) -> None:
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except Exception:
+            pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -996,6 +1225,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     stop_event = threading.Event()
+    prev_signals = install_signal_handlers(stop_event)
+
     pipeline = DualTrackPipeline(
         meeting_id=args.meeting_id,
         meeting_dir=Path(args.meeting_dir),
@@ -1017,36 +1248,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     me_capture = MicrophoneCapture()
 
-    def _pump(track: str, source: Any) -> None:
-        try:
-            for chunk in source.frames():
-                if stop_event.is_set():
-                    break
-                pipeline.process_frame(track, chunk, time.time())
-        except Exception as exc:
-            if track == "them":
-                pipeline.report_them_failure(f"系统音频采集线程异常：{exc}")
-
-    t_them = threading.Thread(target=_pump, args=("them", them_capture), daemon=True)
-    t_me = threading.Thread(target=_pump, args=("me", me_capture), daemon=True)
-    t_them.start()
-    t_me.start()
-
+    runner = CapturePipelineRunner(
+        pipeline=pipeline,
+        them_source=them_capture,
+        me_source=me_capture,
+        app_server=app_server,
+        stop_event=stop_event,
+    )
     try:
-        while not stop_event.is_set() and (t_them.is_alive() or t_me.is_alive()):
-            pipeline.check_them_health(time.time())
-            stop_event.wait(timeout=0.5)
-    except KeyboardInterrupt:
-        pass
+        runner.run_until_stopped(poll_interval_s=0.5)
     finally:
-        stop_event.set()
-        them_capture.stop()
-        me_capture.stop()
-        now_s = time.time()
-        pipeline.flush("them", now_s)
-        pipeline.flush("me", now_s)
-        if app_server is not None:
-            app_server.close()
+        restore_signal_handlers(prev_signals)
 
     return 0
 

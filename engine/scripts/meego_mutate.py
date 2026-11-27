@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Engine-owned Meego OpenAPI mutation CLI adapter.
+
+Reuses the pinned `vendor/aiu/meego/meego_openapi.py` Client and credential
+resolution verbatim without modifying vendored files. Always emits a single
+structured JSON object to stdout and exits 0 only on verified mutation receipts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+VENDOR_MEEGO_DIR = Path(__file__).resolve().parents[2] / "vendor" / "aiu" / "meego"
+if str(VENDOR_MEEGO_DIR) not in sys.path:
+    sys.path.insert(0, str(VENDOR_MEEGO_DIR))
+
+from meego_openapi import (  # noqa: E402
+    Client,
+    MeegoError,
+    credentials,
+    local_caller_email,
+    target_from_url,
+    valid_email,
+    validate_user_key,
+)
+
+
+def _resolve_caller_user_key(
+    client: Client,
+    *,
+    workspace: Path,
+    user_key: str | None,
+    requester_email: str | None,
+    allow_local_caller: bool,
+) -> str:
+    if user_key:
+        return validate_user_key(user_key)
+    email = ""
+    if requester_email:
+        email = valid_email(requester_email)
+    elif allow_local_caller:
+        email = local_caller_email(workspace)
+    if not email:
+        raise MeegoError("caller_identity_required", "caller")
+    body = client.request("user_query", "/open_api/user/query", {"emails": [email]})
+    users = body.get("data")
+    if isinstance(users, list) and users and isinstance(users[0], dict):
+        resolved = users[0].get("user_key")
+        if isinstance(resolved, str) and resolved.strip():
+            return validate_user_key(resolved)
+    raise MeegoError("caller_user_key_not_found", "user_query")
+
+
+def _authenticate(
+    client: Client,
+    env: dict[str, str],
+    supplied_creds: dict[str, Any] | None = None,
+) -> None:
+    plugin_id, plugin_secret = credentials(client, env, supplied=supplied_creds)
+    token_body = client.request(
+        "plugin_token",
+        "/open_api/authen/plugin_token",
+        {"plugin_id": plugin_id, "plugin_secret": plugin_secret},
+    )
+    data = token_body.get("data")
+    token = data.get("token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise MeegoError("missing_plugin_token", "plugin_token")
+    client.token = token.strip()
+
+
+def _extract_comment_id(data: Any) -> str:
+    if isinstance(data, (int, str)) and str(data).strip():
+        return str(data).strip()
+    if isinstance(data, dict):
+        for key in ("comment_id", "id"):
+            val = data.get(key)
+            if isinstance(val, (int, str)) and str(val).strip():
+                return str(val).strip()
+    return ""
+
+
+def _extract_state(data: Any, fallback_requested: str = "") -> str:
+    if isinstance(data, dict):
+        for key in ("state_key", "state", "work_item_status", "current_state"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, dict):
+                nested = val.get("state_key") or val.get("name")
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
+    if isinstance(data, str) and data.strip():
+        return data.strip()
+    return fallback_requested
+
+
+def run_mutation(
+    args: argparse.Namespace,
+    *,
+    env: dict[str, str] | None = None,
+    supplied_creds: dict[str, Any] | None = None,
+    client_factory: Callable[[str], Client] = Client,
+) -> dict[str, Any]:
+    effective_env = dict(os.environ if env is None else env)
+    target = target_from_url(args.url)
+    client = client_factory(target["host"])
+    _authenticate(client, effective_env, supplied_creds)
+    caller_key = _resolve_caller_user_key(
+        client,
+        workspace=Path(args.workspace).resolve(),
+        user_key=args.user_key,
+        requester_email=args.requester_email,
+        allow_local_caller=args.allow_local_caller,
+    )
+    project_key = target["project_key"]
+    work_item_type = target["work_item_type_key"]
+    work_item_id = target["work_item_id"]
+
+    if args.command == "comment":
+        comment_text = (args.comment or "").strip()
+        if not comment_text:
+            raise MeegoError("empty_comment", "comment")
+        path = f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}/comment/create"
+        resp = client.request("comment_create", path, {"content": comment_text}, user_key=caller_key, method="POST")
+        comment_id = _extract_comment_id(resp.get("data"))
+        if not comment_id:
+            raise MeegoError("missing_comment_id_receipt", "comment_create")
+        return {
+            "ok": True,
+            "action": "comment",
+            "work_item_id": str(work_item_id),
+            "comment_id": comment_id,
+            "attempts": client.attempts,
+        }
+
+    if args.command == "delete-comment":
+        comment_id = (args.comment_id or "").strip()
+        if not comment_id:
+            raise MeegoError("missing_comment_id", "delete_comment")
+        path = f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}/comment/{comment_id}"
+        client.request("comment_delete", path, None, user_key=caller_key, method="DELETE")
+        return {
+            "ok": True,
+            "action": "delete-comment",
+            "work_item_id": str(work_item_id),
+            "comment_id": comment_id,
+            "deleted": True,
+            "attempts": client.attempts,
+        }
+
+    if args.command == "transition":
+        target_state = (args.state or "").strip()
+        if not target_state:
+            raise MeegoError("missing_target_state", "transition")
+        path = f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}/node/state_change"
+        resp = client.request(
+            "state_change",
+            path,
+            {"transition_id": target_state, "state_key": target_state},
+            user_key=caller_key,
+            method="POST",
+        )
+        confirmed = _extract_state(resp.get("data"))
+        if not confirmed:
+            raise MeegoError("missing_transition_state_receipt", "state_change")
+        return {
+            "ok": True,
+            "action": "transition",
+            "work_item_id": str(work_item_id),
+            "state": confirmed,
+            "attempts": client.attempts,
+        }
+
+    raise MeegoError("unsupported_command", "cli")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--url", required=True, help="Meego work item URL")
+        p.add_argument("--workspace", default=".", help="Workspace directory")
+        p.add_argument("--user-key", default=None, help="Caller Meego user_key")
+        p.add_argument("--requester-email", default=None, help="Caller email for user_key lookup")
+        p.add_argument("--allow-local-caller", action="store_true", help="Fallback to local caller identity")
+        p.add_argument("--credentials-stdin", action="store_true", help="Read plugin credentials JSON from stdin")
+
+    p_comment = sub.add_parser("comment", help="Create a comment on a Meego work item")
+    add_common(p_comment)
+    p_comment.add_argument("--comment", required=True, help="Comment body text")
+
+    p_delete = sub.add_parser("delete-comment", help="Delete a comment on a Meego work item")
+    add_common(p_delete)
+    p_delete.add_argument("--comment-id", required=True, help="Comment ID to delete")
+
+    p_trans = sub.add_parser("transition", help="Transition a Meego work item state")
+    add_common(p_trans)
+    p_trans.add_argument("--state", required=True, help="Target workflow state")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    supplied = None
+    if args.credentials_stdin:
+        try:
+            raw = sys.stdin.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("input too large")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("expected json object")
+            supplied = parsed
+        except (ValueError, UnicodeError):
+            print(json.dumps({"ok": False, "reason": "invalid_credentials_input"}))
+            return 1
+    try:
+        result = run_mutation(args, supplied_creds=supplied)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except MeegoError as exc:
+        print(json.dumps({"ok": False, "reason": exc.reason, "step": exc.step, "status": exc.status}))
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "reason": "unexpected_error", "error": str(exc)}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

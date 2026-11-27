@@ -6,7 +6,9 @@ import io
 import json
 import math
 import os
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +25,7 @@ if EAR_DIR not in sys.path:
 from ear import (  # noqa: E402
     ASRResult,
     AudioTeeCapture,
+    CapturePipelineRunner,
     DualTrackPipeline,
     EnergyVAD,
     MeetingSilenceMonitor,
@@ -35,9 +38,11 @@ from ear import (  # noqa: E402
     build_arg_parser,
     build_audiotee_command,
     compute_pcm16_rms,
+    install_signal_handlers,
     load_ear_config,
     load_grill_prompt,
     resolve_process_pids,
+    restore_signal_handlers,
 )
 from grill import (  # noqa: E402
     CodexAppServerClient,
@@ -375,7 +380,14 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
             self.assertIn("NO_OP", default_prompt)
             self.assertIn("conflict", default_prompt)
 
-            # Non-default my_names and cadence_s actually drive GrillEngine gating
+            # Non-default my_names, cadence_s, and grill_reasoning_effort loading
+            nested_cfg = load_ear_config(
+                config_json=json.dumps({"codex": {"grill_reasoning_effort": "minimal"}})
+            )
+            self.assertEqual(nested_cfg.grill_config.reasoning_effort, "minimal")
+            top_cfg = load_ear_config(config_json=json.dumps({"grill_reasoning_effort": "medium"}))
+            self.assertEqual(top_cfg.grill_config.reasoning_effort, "medium")
+
             clock = FakeClock()
             backend = StubGrillBackend(lambda _p: GrillDecision(action="NO_OP"))
             engine = GrillEngine(meeting_id="mtg-cfg", backend=backend, config=loaded.grill_config, clock=clock)
@@ -466,6 +478,134 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
             self.assertEqual(parsed["meeting_id"], "mtg-42")
             self.assertEqual(parsed["track"], "them")
             self.assertEqual(parsed["text"], "QPS 目前峰值是 2000")
+
+    def test_p0_11_audiotee_stderr_drain_and_slow_consumer_no_false_alarm(self) -> None:
+        # 1) Real subprocess writing >128KB to stderr BEFORE writing PCM stdout MUST NOT block!
+        script = (
+            "import sys; "
+            "sys.stderr.buffer.write(b'log-line\\n' * 20000); sys.stderr.buffer.flush(); "
+            "sys.stdout.buffer.write(b'\\x01\\x02' * 320); sys.stdout.buffer.flush()"
+        )
+        cap = AudioTeeCapture(
+            pids=[],
+            popen_fn=lambda _cmd, **kw: subprocess.Popen([sys.executable, "-c", script], **kw),
+        )
+        chunks = list(cap.frames())
+        self.assertGreater(sum(len(c) for c in chunks), 0)
+        self.assertTrue(any("log-line" in line for line in cap.stderr_lines))
+
+        # 2) Slow ASR/Grill consumer MUST NOT trigger false 10s no-frame watchdog while capture frames arrive!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            statuses: list[dict[str, Any]] = []
+            speech = make_pcm16(8000, 0.05)
+            quiet = make_pcm16(15, 0.05)
+
+            class SlowASR:
+                def transcribe(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> ASRResult:
+                    # Exceeds the 0.12s watchdog window on purpose!
+                    time.sleep(0.22)
+                    return ASRResult(text="慢速转写完成", confidence=0.95)
+
+            class SteadySource:
+                def __init__(self) -> None:
+                    self._stop = threading.Event()
+
+                def frames(self):
+                    # Emit speech burst -> quiet pause (triggers SlowASR), then keep emitting frames every 25ms
+                    yield speech
+                    yield quiet
+                    for _ in range(14):
+                        if self._stop.is_set():
+                            break
+                        time.sleep(0.025)
+                        yield quiet
+
+                def stop(self) -> None:
+                    self._stop.set()
+
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-slow-asr",
+                meeting_dir=Path(tmpdir),
+                asr=SlowASR(),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=0.0),
+                on_ear_status=statuses.append,
+                zero_rms_window_s=0.12,
+                started_monitoring_at_s=time.time(),
+            )
+            runner = CapturePipelineRunner(
+                pipeline=pipeline,
+                them_source=SteadySource(),
+                me_source=None,
+            )
+            runner.run_until_stopped(poll_interval_s=0.03)
+
+            no_frame_alerts = [
+                s for s in statuses if not s.get("ok") and s.get("alert") == THEM_NO_FRAME_ALERT_MESSAGE
+            ]
+            self.assertEqual(no_frame_alerts, [])
+            lines = (Path(tmpdir) / "transcript.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+
+    def test_p1_14_sigterm_graceful_drain_flushes_buffered_speech(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            posted: list[dict[str, Any]] = []
+            stop_event = threading.Event()
+            speech = make_pcm16(8000, 0.2)
+
+            class NeverCompleteEOU:
+                def is_turn_complete(self, pcm16: bytes, silence_s: float, transcript: str = "") -> bool:
+                    return False
+
+            class StreamingSource:
+                def __init__(self, first_sent: threading.Event) -> None:
+                    self._stop = threading.Event()
+                    self._first_sent = first_sent
+
+                def frames(self):
+                    yield speech
+                    self._first_sent.set()
+                    while not self._stop.is_set():
+                        time.sleep(0.02)
+
+                def stop(self) -> None:
+                    self._stop.set()
+
+            first_sent = threading.Event()
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-sigterm",
+                meeting_dir=Path(tmpdir),
+                asr=StubASR([ASRResult(text="SIGTERM 退出前已刷盘的话轮", confidence=0.96)]),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=NeverCompleteEOU(),
+                on_transcript=posted.append,
+            )
+            runner = CapturePipelineRunner(
+                pipeline=pipeline,
+                them_source=StreamingSource(first_sent),
+                me_source=None,
+                stop_event=stop_event,
+            )
+
+            prev = install_signal_handlers(stop_event)
+            try:
+                def _send_sigterm_after_capture() -> None:
+                    first_sent.wait(timeout=2.0)
+                    time.sleep(0.04)
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                killer = threading.Thread(target=_send_sigterm_after_capture, daemon=True)
+                killer.start()
+                runner.run_until_stopped(poll_interval_s=0.02)
+                killer.join(timeout=2.0)
+            finally:
+                restore_signal_handlers(prev)
+
+            self.assertTrue(stop_event.is_set())
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(posted[0]["text"], "SIGTERM 退出前已刷盘的话轮")
+            lines = (Path(tmpdir) / "transcript.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
 
 
 class TestGrillEngine(unittest.TestCase):
@@ -702,8 +842,8 @@ class TestGrillEngine(unittest.TestCase):
         half = len(whisper_json) // 2
 
         # Real app-server ordering: initialize ack -> thread/start ack -> turn/start ack FIRST ->
-        # interleaved other-turn notifications -> matching item/agentMessage/delta chunks ->
-        # item/completed (same full text, must NOT double-count!) -> turn/completed!
+        # interleaved other-turn AND other-thread notifications -> matching item/agentMessage/delta chunks ->
+        # item/completed (same full text, must NOT double-count!) -> matching turn/completed!
         responses = [
             json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "codex-mock"}}}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"thread": {"id": "th_grill_01"}}}),
@@ -713,14 +853,26 @@ class TestGrillEngine(unittest.TestCase):
                 {
                     "jsonrpc": "2.0",
                     "method": "item/agentMessage/delta",
-                    "params": {"turnId": "turn_other", "delta": '{"action":"WHISPER","kind":"gap","text":"WRONG"}'},
+                    "params": {
+                        "threadId": "th_grill_01",
+                        "turnId": "turn_other",
+                        "delta": '{"action":"WHISPER","kind":"gap","text":"WRONG"}',
+                    },
                 }
             ),
             json.dumps(
                 {
                     "jsonrpc": "2.0",
                     "method": "turn/completed",
-                    "params": {"turnId": "turn_other", "status": "completed"},
+                    "params": {"threadId": "th_grill_01", "turnId": "turn_other", "status": "completed"},
+                }
+            ),
+            # Interleaved completion with matching turnId but WRONG threadId -> must be ignored!
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {"threadId": "th_other_thread", "turnId": "turn_100", "status": "failed"},
                 }
             ),
             # Matching turn deltas
@@ -728,14 +880,14 @@ class TestGrillEngine(unittest.TestCase):
                 {
                     "jsonrpc": "2.0",
                     "method": "item/agentMessage/delta",
-                    "params": {"turnId": "turn_100", "delta": whisper_json[:half]},
+                    "params": {"threadId": "th_grill_01", "turnId": "turn_100", "delta": whisper_json[:half]},
                 }
             ),
             json.dumps(
                 {
                     "jsonrpc": "2.0",
                     "method": "item/agentMessage/delta",
-                    "params": {"turnId": "turn_100", "delta": whisper_json[half:]},
+                    "params": {"threadId": "th_grill_01", "turnId": "turn_100", "delta": whisper_json[half:]},
                 }
             ),
             # Matching item/completed repeating full message -> must NOT corrupt/duplicate JSON
@@ -744,6 +896,7 @@ class TestGrillEngine(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "method": "item/completed",
                     "params": {
+                        "threadId": "th_grill_01",
                         "turnId": "turn_100",
                         "item": {"type": "agentMessage", "text": whisper_json},
                     },
@@ -753,7 +906,7 @@ class TestGrillEngine(unittest.TestCase):
                 {
                     "jsonrpc": "2.0",
                     "method": "turn/completed",
-                    "params": {"turnId": "turn_100", "status": "completed"},
+                    "params": {"threadId": "th_grill_01", "turnId": "turn_100", "status": "completed"},
                 }
             ),
         ]
@@ -779,10 +932,47 @@ class TestGrillEngine(unittest.TestCase):
         )
         # `initialized` is a JSON-RPC notification (no id)
         self.assertNotIn("id", sent_frames[1])
-        self.assertEqual(sent_frames[2]["params"]["reasoningEffort"], "low")
         self.assertEqual(sent_frames[2]["params"]["instructions"], "CUSTOM_PROMPT_INSTRUCTIONS")
         self.assertEqual(sent_frames[2]["params"]["developerInstructions"], "CUSTOM_PROMPT_INSTRUCTIONS")
         self.assertEqual(sent_frames[3]["params"]["threadId"], "th_grill_01")
+        # P0-10 / P1-15: official codex app-server turn/start field is `effort` (NOT `reasoningEffort`)
+        self.assertEqual(sent_frames[3]["params"]["effort"], "low")
+        self.assertNotIn("reasoningEffort", sent_frames[3]["params"])
+
+    def test_p0_10_missing_ack_turn_id_returns_noop_and_resets(self) -> None:
+        sent_buf = io.StringIO()
+        responses = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "codex-mock"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"thread": {"id": "th_missing_turn"}}}),
+            # Ack lacks turnId / turn.id -> MUST fail turn as NO_OP and reset, never accept following completion!
+            json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"status": "inProgress"}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/agentMessage/delta",
+                    "params": {
+                        "threadId": "th_missing_turn",
+                        "turnId": "unrelated_turn",
+                        "delta": '{"action":"WHISPER","kind":"conflict","text":"不应接受","confidence":0.95,"topic":"x"}',
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {"threadId": "th_missing_turn", "turnId": "unrelated_turn", "status": "completed"},
+                }
+            ),
+        ]
+        client = CodexAppServerClient(
+            stdin_stream=sent_buf,
+            stdout_stream=io.StringIO("\n".join(responses) + "\n"),
+        )
+        decision = client.evaluate("QPS 2000")
+        self.assertEqual(decision.action, "NO_OP")
+        self.assertGreaterEqual(client.recovery_count, 1)
+        self.assertIn("turn_id", client.last_error or "")
 
     def test_p0_10_codex_app_server_failed_turn_returns_noop(self) -> None:
         sent_buf = io.StringIO()
@@ -795,6 +985,7 @@ class TestGrillEngine(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "method": "item/agentMessage/delta",
                     "params": {
+                        "threadId": "th_fail",
                         "turnId": "turn_fail",
                         "delta": '{"action":"WHISPER","kind":"gap","text":"不该发出","confidence":0.95,"topic":"x"}',
                     },
@@ -804,7 +995,12 @@ class TestGrillEngine(unittest.TestCase):
                 {
                     "jsonrpc": "2.0",
                     "method": "turn/completed",
-                    "params": {"turnId": "turn_fail", "status": "failed", "error": "context cancelled"},
+                    "params": {
+                        "threadId": "th_fail",
+                        "turnId": "turn_fail",
+                        "status": "failed",
+                        "error": "context cancelled",
+                    },
                 }
             ),
         ]

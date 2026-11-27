@@ -6,7 +6,8 @@ import UserNotifications
 /// so `StateProbe` reports accurate local notification capability to `spy-engine` (P1-19).
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
-    private let onExecute: @MainActor (String, String, String?) -> Void
+    private let onExecute: @MainActor (String, String, String) -> Void
+    private let onReconfirmRequired: @MainActor (String) -> Void
     private let isBundled: Bool
     private var isAuthorized: Bool = false
     private var registeredCategories: Set<UNNotificationCategory> = []
@@ -19,8 +20,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         isBundled && isAuthorized
     }
 
-    init(onExecute: @escaping @MainActor (String, String, String?) -> Void) {
+    init(
+        onExecute: @escaping @MainActor (String, String, String) -> Void,
+        onReconfirmRequired: @escaping @MainActor (String) -> Void
+    ) {
         self.onExecute = onExecute
+        self.onReconfirmRequired = onReconfirmRequired
         self.isBundled =
             Bundle.main.bundleURL.pathExtension == "app"
             && Bundle.main.bundleIdentifier != nil
@@ -147,8 +152,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
 
         if let choice, !choice.isEmpty {
-            Task { @MainActor [weak self] in
-                self?.onExecute(threadKey, choice, payloadSha)
+            if let validSha = payloadSha, !validSha.isEmpty {
+                Task { @MainActor [weak self] in
+                    self?.onExecute(threadKey, choice, validSha)
+                }
+            } else {
+                // P0-01 / R2-01: Legacy notification without payload_sha MUST NOT substitute
+                // current store SHA — open the popover/card for explicit user reconfirmation.
+                Task { @MainActor [weak self] in
+                    self?.onReconfirmRequired(threadKey)
+                }
             }
         }
         completionHandler()

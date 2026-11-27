@@ -144,6 +144,15 @@ final class MenuPopoverController: NSObject {
         }
     }
 
+    func showPopover(selectingTab tab: MenuTab = .needsYou) {
+        store.selectedTab = tab
+        guard let button = statusItem.button else { return }
+        if !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let button = statusItem.button else { return }
         if popover.isShown {
@@ -417,6 +426,7 @@ private struct MenuPopoverView: View {
         let undoTitle: String = {
             switch entry.outcome {
             case "partial_undone": return "继续撤销"
+            case "unknown": return "撤销已确认项"
             case "failed": return "撤销已执行项"
             default: return "撤销"
             }

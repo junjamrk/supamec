@@ -55,7 +55,6 @@ export function stableStringify(value: unknown): string {
 export function normalizeCardLines(lines: string[]): string[] {
   const cleaned = lines.map((l) => l.trim()).filter((l) => l.length > 0);
   if (cleaned.length <= 5) return cleaned;
-  // Preserve the first 4 lines plus the final "因为：..." provenance line if present.
   const last = cleaned[cleaned.length - 1] ?? '';
   if (last.startsWith('因为：') || last.startsWith('因为:')) {
     return [...cleaned.slice(0, 4), last];
@@ -68,9 +67,10 @@ export function normalizeCardButtons(buttons: CardButton[]): CardButton[] {
 }
 
 /**
- * Computes the complete displayed revision digest (P0-01):
- * includes lines, buttons (with ops/urls), draft, spec_markdown, deliverables,
- * candidate_sha, base_sha, questions, branch, diff_stat, dispatch artifacts, and choice_ops.
+ * Computes the complete displayed revision digest (P0-01 & R2-01):
+ * includes lines, buttons (with ops/urls), draft, spec_markdown, structured tickets,
+ * service_id, deliverables, candidate_sha, base_sha, questions, branch, diff_stat,
+ * dispatch artifacts, resume_after_bind, and choice_ops.
  */
 export function computeCardPayloadSha(input: {
   thread_key: string;
@@ -79,6 +79,7 @@ export function computeCardPayloadSha(input: {
   buttons: CardButton[];
   detail: CardDetail;
 }): string {
+  const detailAny = input.detail as Record<string, unknown>;
   const canonical = stableStringify({
     thread_key: input.thread_key,
     type: input.type,
@@ -93,8 +94,10 @@ export function computeCardPayloadSha(input: {
       url: b.url ?? null,
     })),
     draft: input.detail.draft ?? null,
+    service_id: input.detail.service_id ?? null,
     spec_markdown: input.detail.spec_markdown ?? null,
     spec_stage: input.detail.spec_stage ?? null,
+    tickets: detailAny.tickets ?? null,
     deliverables: input.detail.deliverables ?? null,
     candidate_sha: input.detail.candidate_sha ?? null,
     base_sha: input.detail.base_sha ?? null,
@@ -129,10 +132,6 @@ function outcomeStatusText(state: CardState, outcome?: LedgerOutcome, collapseRe
   }
 }
 
-/**
- * Renders a remote Interrupt Feishu interactive card (Schema 2.0):
- * strictly <= 3 lines and <= 2 action buttons carrying `card.action.trigger` value payloads.
- */
 export function renderFeishuInteractiveCard(
   card: Card,
   publicBaseUrl?: string,
@@ -300,27 +299,19 @@ export class CardStore {
     if (allowedList && !allowedList.includes(candidate.kind)) {
       return false;
     }
-    // Already granted & active -> no need to offer again.
     if (this.db.getActiveGrant(candidate.kind, candidate.target, now)) {
       return false;
     }
-    // P0-02: enforce minimum 5 consecutive unedited approvals.
     const threshold = Math.max(5, this.triggers?.grants.offer_after_unedited ?? 5);
     const streak = this.db.getUneditedApprovalStreak(candidate.kind, candidate.target);
     return streak >= threshold;
   }
 
-  /**
-   * P1-11: Do NOT blindly shallow-merge stale stage/episode fields (`questions`, `original_draft`,
-   * `draft`, `alert_recovered`, `collapse_reason`, `deliverables`, `spec_markdown`, `spec_stage`)
-   * from an older revision onto a new stage. Preserve ONLY explicit durable episode identifiers.
-   */
   private buildNextDetail(existing: Card | null, incoming: CardDetail | undefined): CardDetail {
     const next: CardDetail = { ...(incoming ?? {}) };
 
     if (existing) {
       const prev = existing.detail;
-      // Preserve merged alert count only within the same non-recovered alert episode.
       if (
         next.merged_hits === undefined &&
         prev.merged_hits !== undefined &&
@@ -331,7 +322,6 @@ export class CardStore {
         next.merged_hits = prev.merged_hits;
       }
 
-      // Preserve durable meeting channel/identity links within the same meeting episode.
       if (prev.meeting_id && prev.meeting_id === next.meeting_id) {
         if (next.meeting_chat_id === undefined && prev.meeting_chat_id !== undefined) {
           next.meeting_chat_id = prev.meeting_chat_id;
@@ -357,52 +347,63 @@ export class CardStore {
 
   private upsertInternal(input: CardUpsertInput): Card {
     const now = input.updated_at ?? this.now();
-    const existing = this.db.getCard(input.thread_key);
 
-    const lines = normalizeCardLines(input.lines);
-    const buttons = normalizeCardButtons(input.buttons);
-    const detail = this.buildNextDetail(existing, input.detail);
+    const saved = this.db.transaction(() => {
+      const existing = this.db.getCard(input.thread_key);
+      const lines = normalizeCardLines(input.lines);
+      const buttons = normalizeCardButtons(input.buttons);
+      const detail = this.buildNextDetail(existing, input.detail);
 
-    const candidate = this.resolveGrantCandidate(buttons, detail);
-    if (candidate && !detail.grant_candidate) {
-      detail.grant_candidate = candidate;
-    }
+      const candidate = this.resolveGrantCandidate(buttons, detail);
+      if (candidate && !detail.grant_candidate) {
+        detail.grant_candidate = candidate;
+      }
 
-    const grantOffer =
-      input.grant_offer === true ||
-      (input.grant_offer !== false && this.shouldOfferGrant(buttons, detail, now));
+      const grantOffer =
+        input.grant_offer === true ||
+        (input.grant_offer !== false && this.shouldOfferGrant(buttons, detail, now));
 
-    const payloadSha = computeCardPayloadSha({
-      thread_key: input.thread_key,
-      type: input.type,
-      lines,
-      buttons,
-      detail,
+      const payloadSha = computeCardPayloadSha({
+        thread_key: input.thread_key,
+        type: input.type,
+        lines,
+        buttons,
+        detail,
+      });
+
+      // P0-01: When revision changes, atomically cancel any pending pre-execution claims for old revision!
+      if (existing && existing.payload_sha !== payloadSha) {
+        this.db.cancelPendingDecisions(
+          input.thread_key,
+          'card_revision_superseded',
+          existing.payload_sha,
+        );
+      }
+
+      const feishuMsgId =
+        input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
+
+      const card: Card = {
+        thread_key: input.thread_key,
+        job_id: input.job_id !== undefined ? input.job_id : (existing?.job_id ?? null),
+        type: input.type,
+        channel: input.channel,
+        lines,
+        buttons,
+        links: input.links ?? existing?.links ?? {},
+        codex_thread:
+          input.codex_thread !== undefined ? input.codex_thread : (existing?.codex_thread ?? null),
+        payload_sha: payloadSha,
+        state: input.state ?? 'open',
+        feishu_msg_id: feishuMsgId,
+        grant_offer: grantOffer,
+        detail,
+        updated_at: now,
+      };
+
+      return this.db.upsertCard(card);
     });
 
-    // Preserve existing feishu_msg_id on in-place update (e.g., S2 P0 RCA -> Ready upgrade!).
-    const feishuMsgId =
-      input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
-
-    const card: Card = {
-      thread_key: input.thread_key,
-      job_id: input.job_id !== undefined ? input.job_id : (existing?.job_id ?? null),
-      type: input.type,
-      channel: input.channel,
-      lines,
-      buttons,
-      links: input.links ?? existing?.links ?? {},
-      codex_thread:
-        input.codex_thread !== undefined ? input.codex_thread : (existing?.codex_thread ?? null),
-      payload_sha: payloadSha,
-      state: input.state ?? 'open',
-      feishu_msg_id: feishuMsgId,
-      grant_offer: grantOffer,
-      detail,
-      updated_at: now,
-    };
-
-    const saved = this.db.upsertCard(card);
     this.bus.emit({ type: 'card.upsert', card: saved });
     this.emitBadge();
     return saved;
@@ -461,6 +462,10 @@ export class CardStore {
     return saved;
   }
 
+  /**
+   * P0-01: Atomically cancels any `pending` pre-execution claims for `threadKey` AND transitions
+   * the card to `collapsed` with SQL predicate on expected revision and state!
+   */
   async collapse(
     threadKey: string,
     reason: string,
@@ -469,27 +474,37 @@ export class CardStore {
       outcome?: LedgerOutcome;
       ledgerId?: string;
       expectedPayloadSha?: string;
+      requireOpen?: boolean;
     },
   ): Promise<Card | null> {
-    const existing = this.db.getCard(threadKey);
-    if (!existing) return null;
-    if (opts?.expectedPayloadSha && existing.payload_sha !== opts.expectedPayloadSha) {
-      return existing;
-    }
     const now = this.now();
-    const updated = this.db.updateCardState(
-      threadKey,
-      'collapsed',
-      {
-        collapse_reason: reason,
-        ...(opts?.outcome ? { last_outcome: opts.outcome } : {}),
-        ...(opts?.ledgerId ? { last_ledger_id: opts.ledgerId } : {}),
-      },
-      now,
-      undefined,
-      opts?.expectedPayloadSha,
-    );
-    if (!updated) return null;
+    const res = this.db.transaction(() => {
+      const existing = this.db.getCard(threadKey);
+      if (!existing) return { updated: false, card: null as Card | null };
+      if (opts?.expectedPayloadSha && existing.payload_sha !== opts.expectedPayloadSha) {
+        return { updated: false, card: existing };
+      }
+
+      // Cancel any pending pre-execution claims BEFORE/WITH collapse so paused freshness probes abort!
+      this.db.cancelPendingDecisions(threadKey, reason, opts?.expectedPayloadSha);
+
+      return this.db.updateCardState(
+        threadKey,
+        'collapsed',
+        {
+          collapse_reason: reason,
+          ...(opts?.outcome ? { last_outcome: opts.outcome } : {}),
+          ...(opts?.ledgerId ? { last_ledger_id: opts.ledgerId } : {}),
+        },
+        now,
+        undefined,
+        opts?.expectedPayloadSha,
+        opts?.requireOpen ?? false,
+      );
+    });
+
+    if (!res.card || !res.updated) return res.card;
+    const updated = res.card;
 
     if (opts?.countAsAutoCollapse !== false) {
       this.db.incrementAttention('auto_collapsed', 1);
@@ -516,6 +531,11 @@ export class CardStore {
     return updated;
   }
 
+  /**
+   * P0-01: Applies terminal state transitions with SQL predicate
+   * `WHERE thread_key = ? AND payload_sha = ? AND state = 'open'` for execution completions
+   * (`ok` / `unknown` / `failed`), while allowing post-completion `undone` / `partial_undone`.
+   */
   async markDone(
     threadKey: string,
     opts: {
@@ -523,6 +543,7 @@ export class CardStore {
       ledgerId: string;
       summaryLine?: string;
       expectedPayloadSha?: string;
+      requireOpen?: boolean;
     },
   ): Promise<Card | null> {
     const existing = this.db.getCard(threadKey);
@@ -537,7 +558,6 @@ export class CardStore {
     let nextLines = existing.lines;
 
     if (opts.outcome === 'unknown') {
-      // Never hide unknown outcome; keep card visible with explicit manual verification warning.
       nextState = 'open';
       const warning = opts.summaryLine ?? '⚠️ 结果不确定，请核对（未自动重试）';
       const withoutPrevWarn = existing.lines.filter((l) => !l.startsWith('⚠️'));
@@ -556,7 +576,11 @@ export class CardStore {
       nextState = 'open';
     }
 
-    const updated = this.db.updateCardState(
+    // For normal execution completion (ok/unknown/failed), require card to STILL be 'open' at expectedPayloadSha!
+    const requireOpen =
+      opts.requireOpen ?? (opts.outcome !== 'undone' && opts.outcome !== 'partial_undone');
+
+    const res = this.db.updateCardState(
       threadKey,
       nextState,
       {
@@ -567,8 +591,10 @@ export class CardStore {
       now,
       nextLines,
       opts.expectedPayloadSha,
+      requireOpen,
     );
-    if (!updated) return null;
+    if (!res.card || !res.updated) return res.card;
+    const updated = res.card;
 
     this.bus.emit({
       type: 'card.state',

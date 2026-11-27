@@ -8,6 +8,7 @@ final class StateProbe {
     private let client: EngineClient
     private let meetingApps: [String]
     private let canNotifyProvider: @MainActor () -> Bool
+    var macIdleThresholdS: Double = 60.0
     private var isLocked: Bool = false
     private var lastSnapshot: UserStateSnapshot?
     private var lastReportDate: Date = .distantPast
@@ -97,7 +98,7 @@ final class StateProbe {
         if prev.focus != next.focus { return true }
         if prev.inMeeting != next.inMeeting { return true }
         if prev.canNotify != next.canNotify { return true }
-        if (prev.idle < 60) != (next.idle < 60) { return true }
+        if (prev.idle < macIdleThresholdS) != (next.idle < macIdleThresholdS) { return true }
         return false
     }
 

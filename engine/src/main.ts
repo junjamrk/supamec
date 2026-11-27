@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AttentionEngine, type IntentKind } from './attention.js';
@@ -11,10 +19,14 @@ import {
   loadTriggersConfig,
 } from './config.js';
 import { SpyDb } from './db.js';
-import { ActionExecutor } from './execute.js';
+import { ActionExecutor, type ExtendedContinuationHandler } from './execute.js';
 import { Gate, type BudgetLane } from './gate.js';
-import { FixJobRunner, type FixJobOutcome } from './jobs/fix.js';
-import { MeetingJobRunner } from './jobs/meeting.js';
+import {
+  FixJobRunner,
+  parseMeegoContextOutput,
+  type FixJobOutcome,
+} from './jobs/fix.js';
+import { MeetingJobRunner, type MeetingJobPorts } from './jobs/meeting.js';
 import { ReplyJobRunner } from './jobs/reply.js';
 import { SpecJobRunner } from './jobs/spec.js';
 import { FeishuNotifier } from './notify.js';
@@ -32,18 +44,18 @@ import {
   type ParsedMeegoPush,
   type ParsedSocAlert,
 } from './sensors/feishu.js';
-import { LarkWsSensor } from './sensors/lark-ws.js';
+import { LarkWsSensor, type NormalizedMeetingEventIds } from './sensors/lark-ws.js';
 import { createSpyServer, type SpyHttpServer } from './server.js';
 import type {
-  Card,
+  CardChannel,
   CodexRunnerPort,
   CommandRunner,
   FreshnessProbe,
-  JobContinuationHandler,
   JobScenario,
   NotifierPort,
   ReposConfig,
   TriggersConfig,
+  WaitRecord,
   WorktreePort,
 } from './types.js';
 
@@ -87,41 +99,115 @@ function mapIntentHint(hint: IncomingReplyEvent['intent_hint']): IntentKind {
   }
 }
 
-function extractMeegoOwners(obj: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  const pushStr = (v: unknown) => {
-    if (typeof v === 'string' && v.trim()) out.push(v.trim().toLowerCase());
-  };
-  pushStr(obj.assignee);
-  pushStr(obj.owner);
-  for (const key of ['owners', 'current_owners', 'assignees']) {
-    const arr = obj[key];
-    if (Array.isArray(arr)) {
-      for (const item of arr) {
-        if (typeof item === 'string') pushStr(item);
-        else if (item && typeof item === 'object') {
-          const rec = item as Record<string, unknown>;
-          pushStr(rec.user_key);
-          pushStr(rec.email);
-          pushStr(rec.username);
-          pushStr(rec.name);
-        }
-      }
-    }
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
   }
-  const assignments = obj.assignments;
-  if (Array.isArray(assignments)) {
-    for (const a of assignments) {
-      if (a && typeof a === 'object') {
-        const rec = a as Record<string, unknown>;
-        if (Array.isArray(rec.owners)) {
-          for (const o of rec.owners) pushStr(o);
-        }
-      }
-    }
-  }
-  return out;
 }
+
+/**
+ * P0-06: Acquires an exclusive runtime lockfile (`<stateDir>/engine.lock`) using `O_CREAT|O_EXCL`
+ * BEFORE opening SQLite or running orphan recovery, so starting a second engine instance can NEVER
+ * clear a live instance's in-flight fingerprint claims!
+ */
+function acquireRuntimeLock(lockPath: string, token: string): void {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token, started_at: Date.now() }) + '\n',
+        );
+      } finally {
+        closeSync(fd);
+      }
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+
+      let existingPid = -1;
+      try {
+        const raw = readFileSync(lockPath, 'utf8').trim();
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed.pid === 'number') existingPid = parsed.pid;
+      } catch {
+        // Corrupt/unreadable lockfile: if attempt 0, treat as stale and retry
+      }
+
+      if (existingPid > 0 && isPidAlive(existingPid)) {
+        throw new Error(
+          `AIU-SPY engine runtime lock already held by live process pid=${existingPid} (${lockPath})`,
+        );
+      }
+      // Former owner is dead — remove stale lockfile and retry exclusive creation
+      rmSync(lockPath, { force: true });
+    }
+  }
+  throw new Error(`Failed to acquire AIU-SPY runtime lock (${lockPath})`);
+}
+
+function releaseRuntimeLock(lockPath: string, token: string): void {
+  try {
+    if (!existsSync(lockPath)) return;
+    const raw = readFileSync(lockPath, 'utf8').trim();
+    const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
+    if (parsed.pid === process.pid && parsed.token === token) {
+      rmSync(lockPath, { force: true });
+    }
+  } catch {
+    // Ignore cleanup errors on shutdown.
+  }
+}
+
+type PendingJobWork =
+  | {
+      kind: 's1_reply';
+      msg: IncomingReplyEvent;
+      channel: CardChannel;
+      why: string;
+      wouldInterrupt: boolean;
+      calibrationPending: boolean;
+    }
+  | {
+      kind: 's2_soc';
+      fp: string;
+      episodeGen: number;
+      mergedHits: number;
+      alert: ParsedSocAlert;
+    }
+  | {
+      kind: 's3_meego';
+      push: ParsedMeegoPush;
+      channel: CardChannel;
+      resumeAnswer?: string;
+      existingThread?: string | null;
+    }
+  | {
+      kind: 'wait_reply';
+      wait: WaitRecord;
+      replyText: string;
+      replyMsgId: string;
+    }
+  | {
+      kind: 'star_handoff';
+      title: string;
+      description: string;
+      sourceUrl?: string;
+    }
+  | {
+      kind: 'repo_bound';
+      resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> };
+      serviceId: string;
+    };
 
 export interface CreateSpyRuntimeOptions {
   stateDir?: string;
@@ -130,6 +216,7 @@ export interface CreateSpyRuntimeOptions {
   triggersConfigPath?: string;
   webDir?: string;
   vendorDir?: string;
+  meegoMutateScriptPath?: string;
   promptsDir?: string;
   schemasDir?: string;
   selfUserId?: string;
@@ -143,6 +230,8 @@ export interface CreateSpyRuntimeOptions {
   notifier?: NotifierPort;
   worktree?: WorktreePort;
   freshness?: FreshnessProbe;
+  spawnEar?: MeetingJobPorts['spawnEar'];
+  acquireLock?: boolean;
   now?: () => number;
   heartbeatMs?: number;
 }
@@ -178,6 +267,7 @@ export interface SpyRuntime {
   clockSensor: ClockSensor;
   httpServer: SpyHttpServer;
   recoveredOrphanFps: string[];
+  resumedQueuedJobIds: string[];
   tick(): Promise<RuntimeTickResult>;
   flushPending(): Promise<void>;
   start(listenOpts?: { host?: string; port?: number; startWs?: boolean; startTimer?: boolean }): Promise<{
@@ -195,6 +285,7 @@ interface QueuedWorkItem {
   scenario: JobScenario;
   threadKey: string;
   fp?: string;
+  episodeGen?: number;
   run: () => Promise<void>;
 }
 
@@ -206,17 +297,35 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const triggersConfigPath = options.triggersConfigPath ?? join(stateDir, 'triggers.yaml');
   const webDir = options.webDir ?? join(repoRoot, 'web');
   const vendorDir = options.vendorDir ?? join(repoRoot, 'vendor', 'aiu');
+  const meegoMutateScriptPath =
+    options.meegoMutateScriptPath ?? join(repoRoot, 'engine', 'scripts', 'meego_mutate.py');
   const promptsDir = options.promptsDir ?? join(repoRoot, 'engine', 'prompts');
   const schemasDir = options.schemasDir ?? join(repoRoot, 'engine', 'schemas');
   const now = options.now ?? (() => Date.now());
 
+  const useExclusiveLock = options.acquireLock ?? dbPath !== ':memory:';
+  const lockPath = join(stateDir, 'engine.lock');
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
   if (dbPath !== ':memory:') {
     mkdirSync(stateDir, { recursive: true });
-    // P2-05: Ensure logs directory exists on startup so launchd / runtime logs never fail on fresh installs.
     mkdirSync(join(stateDir, 'logs'), { recursive: true });
     mkdirSync(join(stateDir, 'ctx'), { recursive: true });
     mkdirSync(join(stateDir, 'memory'), { recursive: true });
     mkdirSync(join(stateDir, 'meetings'), { recursive: true });
+  }
+
+  // P0-06: Establish exclusive runtime ownership BEFORE opening DB or running orphan recovery!
+  if (useExclusiveLock) {
+    acquireRuntimeLock(lockPath, lockToken);
+  }
+
+  let db: SpyDb;
+  try {
+    db = new SpyDb(dbPath);
+  } catch (err) {
+    if (useExclusiveLock) releaseRuntimeLock(lockPath, lockToken);
+    throw err;
   }
 
   let repos = options.repos ?? loadReposConfig(reposConfigPath);
@@ -227,7 +336,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     process.env.FEISHU_USER_OPEN_ID ??
     'ou_self';
 
-  const db = new SpyDb(dbPath);
   const bus = new EventBus();
   const gate = new Gate(db, triggers, now);
   const attention = new AttentionEngine(db, triggers, now);
@@ -253,11 +361,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
   const cards = new CardStore(db, bus, { notifier, triggers, now });
 
-  // P0-06: On startup, recover any orphaned `inflight_job` claims from a prior crash so they don't stay locked.
+  // P0-06: Recover orphaned `inflight_job` claims ONLY AFTER exclusive lock is acquired!
   const recoveredOrphanFps = gate.recoverOrphanedClaims(new Set(), now());
 
-  // Track background async promises and decoupled lane-bounded job execution (P1-04)
+  // Track background async promises, active tick promises, and lane-bounded job execution (P1-04 / R2-04)
   const pendingAsync = new Set<Promise<unknown>>();
+  const activeTickPromises = new Set<Promise<unknown>>();
   const track = <T>(p: Promise<T>): Promise<T> => {
     pendingAsync.add(p);
     p.finally(() => {
@@ -267,6 +376,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   let stopping = false;
+  let stopped = false;
   const laneQueues: Record<BudgetLane, QueuedWorkItem[]> = {
     reply: [],
     fix: [],
@@ -290,20 +400,21 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         try {
           await item.run();
         } catch (err) {
-          // P1-04: Guarantee failure updates job state & releases owning fingerprint lock on ANY exit.
+          // P1-04 / P2-03: Update the single canonical job row & release owner-checked fingerprint lock on exit!
           const existingJob = db.getJob(item.id);
           if (existingJob && (existingJob.state === 'queued' || existingJob.state === 'running')) {
+            db.mergeJobResult(
+              item.id,
+              { error: err instanceof Error ? err.message : String(err) },
+              now(),
+            );
             db.updateJob(item.id, {
               state: 'reported',
               heartbeat_at: now(),
-              result: {
-                ...(existingJob.result ?? {}),
-                error: err instanceof Error ? err.message : String(err),
-              },
             });
           }
           if (item.fp) {
-            gate.releaseSingleFlight(item.fp, item.id, 0, now());
+            gate.releaseSingleFlight(item.fp, item.id, 0, now(), item.episodeGen);
           }
         } finally {
           laneActiveCount[lane] = Math.max(0, laneActiveCount[lane] - 1);
@@ -318,10 +429,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
   };
 
-  const enqueueLaneWork = (item: QueuedWorkItem): void => {
-    if (stopping) return;
+  const enqueueLaneWork = (item: QueuedWorkItem): 'running' | 'queued' | 'skipped' => {
+    if (stopping) return 'skipped';
+    const cap = Math.max(1, triggers.budget.lanes[item.lane]);
+    const willRunImmediately = laneActiveCount[item.lane] < cap && laneQueues[item.lane].length === 0;
     laneQueues[item.lane].push(item);
     drainLane(item.lane);
+    return willRunImmediately ? 'running' : 'queued';
   };
 
   // State shared across SOC alerts / remote Interrupt dispatch / meetings
@@ -329,7 +443,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const recoveredAlertFps = new Set<string>();
   const remoteInterruptSent = new Set<string>();
   const activeMeetingIds = new Set<string>();
-  const digestedMeetingIds = new Set<string>();
 
   // Forward-declared references so circular callbacks bind cleanly
   let specRunner!: SpecJobRunner;
@@ -339,7 +452,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   let feishuSensor!: FeishuSensor;
   let executor!: ActionExecutor;
 
-  // P1-07: Real Meego status & assignee freshness probe using vendored `fetch_meego_context.py`
+  // P1-07: Shared Meego context decoder (`parseMeegoContextOutput`) across admission, execution, & clock!
   const fetchMeegoStatusImpl = async (
     url: string,
     expectedAssignee?: string,
@@ -364,7 +477,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (triggers.meego.requester_email) {
       args.push('--requester-email', triggers.meego.requester_email);
     }
-    if (triggers.meego.allow_local_caller) {
+    if (
+      triggers.meego.allow_local_caller ||
+      (!triggers.meego.user_key && !triggers.meego.requester_email)
+    ) {
       args.push('--allow-local-caller');
     }
     let res;
@@ -381,48 +497,77 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       return {
         status: 'unknown',
         unavailable: true,
-        reason: res.timedOut ? 'meego_fetch_timeout' : (res.stderr || res.stdout).trim().slice(0, 200) || `exit_${res.code}`,
+        reason: res.timedOut
+          ? 'meego_fetch_timeout'
+          : (res.stderr || res.stdout).trim().slice(0, 200) || `exit_${res.code}`,
       };
     }
-    try {
-      const parsed = JSON.parse(res.stdout) as Record<string, unknown>;
-      if (parsed.ok === false) {
+
+    const ctx = parseMeegoContextOutput(res.stdout);
+    if (!ctx.ok || ctx.unavailable) {
+      return {
+        status: 'unknown',
+        unavailable: true,
+        reason: ctx.reason ?? 'meego_openapi_error',
+      };
+    }
+    if (!ctx.status || !ctx.status.trim()) {
+      return {
+        status: 'unknown',
+        unavailable: true,
+        reason: 'missing_meego_status',
+      };
+    }
+
+    const expectedCandidates = new Set<string>();
+    const pushExpected = (raw?: string) => {
+      if (!raw || !raw.trim()) return;
+      const norm = raw.trim().toLowerCase();
+      expectedCandidates.add(norm);
+      if (norm.includes('@')) expectedCandidates.add(norm.split('@')[0]!);
+    };
+    if (expectedAssignee) {
+      pushExpected(expectedAssignee);
+    } else if (triggers.meego.only_assigned_to_me) {
+      pushExpected(triggers.meego.user_key);
+      pushExpected(triggers.meego.requester_email);
+      pushExpected(triggers.feishu.self_user_id);
+      pushExpected(selfUserId);
+    }
+
+    let assigneeChanged = false;
+    if (expectedCandidates.size > 0) {
+      const owners = new Set<string>();
+      if (ctx.assignee && ctx.assignee.trim()) owners.add(ctx.assignee.trim().toLowerCase());
+      for (const a of ctx.assignees ?? []) {
+        if (a.trim()) owners.add(a.trim().toLowerCase());
+      }
+      if (owners.size === 0) {
         return {
-          status: 'unknown',
+          status: ctx.status,
           unavailable: true,
-          reason: String(parsed.reason ?? 'meego_openapi_error'),
+          reason: 'missing_meego_assignee',
         };
       }
-      const workItem = (parsed.workItem ?? parsed.work_item ?? parsed.data ?? parsed) as Record<string, unknown>;
-      const status = String(
-        workItem.status ?? workItem.work_item_status ?? workItem.state_name ?? parsed.status ?? 'open',
-      );
-      const closed =
-        workItem.closed === true ||
-        /关闭|已关闭|已完成|完成|closed|done|resolved|cancelled|canceled/i.test(status);
-
-      let assigneeChanged = false;
-      const expected = (
-        expectedAssignee ??
-        triggers.meego.user_key ??
-        triggers.meego.requester_email ??
-        ''
-      )
-        .trim()
-        .toLowerCase();
-      if (expected) {
-        const owners = extractMeegoOwners({ ...parsed, ...workItem });
-        if (owners.length > 0 && !owners.includes(expected)) {
-          assigneeChanged = true;
+      let matched = false;
+      for (const owner of owners) {
+        if (expectedCandidates.has(owner)) {
+          matched = true;
+          break;
         }
       }
-      return { status, closed, assigneeChanged };
-    } catch {
-      return { status: 'unknown', unavailable: true, reason: 'invalid_meego_json' };
+      if (!matched) {
+        assigneeChanged = true;
+      }
     }
+
+    return {
+      status: ctx.status,
+      closed: Boolean(ctx.closed),
+      assigneeChanged,
+    };
   };
 
-  // FreshnessProbe combining explicit override or live FeishuSensor / Meego probes
   const freshnessProbe: FreshnessProbe = {
     hasHumanReply: async (chatId, afterMsgId) => {
       if (options.freshness?.hasHumanReply) {
@@ -433,39 +578,103 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     getMeegoStatus: (url, expectedAssignee) => fetchMeegoStatusImpl(url, expectedAssignee),
   };
 
-  const handleMeetingEndedIdempotent = async (meetingId: string): Promise<void> => {
-    activeMeetingIds.delete(meetingId);
-    meetingRunner.stopEar(meetingId);
-    db.endMeeting(meetingId, now());
-    if (digestedMeetingIds.has(meetingId)) return;
-    digestedMeetingIds.add(meetingId);
+  /**
+   * P1-14: Starts `spy-ear` idempotently for the pending preloaded calendar meeting
+   * whenever Mac transitions to `in_meeting: true` (or when preload fires while already `in_meeting`).
+   */
+  const maybeStartPendingMeetingCapture = (ts: number): boolean => {
+    const pending = db.findPendingMeetingForCapture(ts);
+    if (!pending) return false;
+    if (meetingRunner.isEarRunning(pending.id)) {
+      activeMeetingIds.add(pending.id);
+      return true;
+    }
+    const launched = meetingRunner.startEarCapture(pending.id, {
+      startedAt: ts,
+      meetingDir: pending.dir,
+    });
+    if (launched.started) {
+      activeMeetingIds.add(pending.id);
+    }
+    return launched.started;
+  };
+
+  /**
+   * P1-13 & P1-14 / R2-05:
+   * - Resolves canonical meeting ID through persisted SQLite aliases
+   * - Awaits graceful `stopEar()` SIGTERM drain BEFORE reading transcripts
+   * - Claims digest generation in SQLite (`digest_state: idle|failed -> pending -> completed|failed`)
+   *   so it is idempotent across restarts AND retryable on failure!
+   */
+  const handleMeetingEndedIdempotent = async (
+    rawMeetingId: string,
+    links?: NormalizedMeetingEventIds,
+  ): Promise<boolean> => {
+    const aliasMatch =
+      db.findMeetingByAlias(rawMeetingId) ??
+      (links?.vcMeetingId ? db.findMeetingByAlias(links.vcMeetingId) : null) ??
+      (links?.calEventId ? db.findMeetingByAlias(links.calEventId) : null) ??
+      (links?.minuteToken ? db.findMeetingByAlias(links.minuteToken) : null);
+
+    const canonicalId = meetingRunner.linkMeetingIds(aliasMatch?.id ?? rawMeetingId, {
+      vcMeetingId: links?.vcMeetingId,
+      calEventId: links?.calEventId,
+      minuteToken: links?.minuteToken,
+      chatId: links?.chatId,
+    });
+
+    activeMeetingIds.delete(canonicalId);
+    activeMeetingIds.delete(rawMeetingId);
+
+    // P1-14 / R2-05: Wait for `spy-ear` SIGTERM drain & transcript flush BEFORE digest!
+    await meetingRunner.stopEar(canonicalId);
+    db.endMeeting(canonicalId, now());
+
+    const claimed = db.claimMeetingDigest(canonicalId, now());
+    if (!claimed) {
+      return false;
+    }
+
     try {
-      await meetingRunner.generatePostMeetingDigest(meetingId);
-    } catch {
-      // Allow retry if digest generation failed completely.
-      digestedMeetingIds.delete(meetingId);
+      await meetingRunner.generatePostMeetingDigest(canonicalId, {
+        vcMeetingId: links?.vcMeetingId,
+        calEventId: links?.calEventId,
+        chatId: links?.chatId,
+        minutesToken: links?.minuteToken,
+      });
+      db.setMeetingDigestState(canonicalId, 'completed');
+      return true;
+    } catch (err) {
+      db.setMeetingDigestState(canonicalId, 'failed');
+      throw err;
     }
   };
 
   const runClaimedSocAlert = async (
     fp: string,
     jobId: string,
+    episodeGen: number,
     mergedHits: number,
     persistedPayload?: Record<string, unknown> | null,
   ): Promise<FixJobOutcome | null> => {
+    // P0-06: Verify episode owner AND generation at dequeue before doing ANY work!
+    if (!gate.verifyOwner(fp, jobId, episodeGen)) {
+      return null;
+    }
+
     const alert =
       pendingSocAlerts.get(fp) ??
       (persistedPayload && typeof persistedPayload.rule_id === 'string'
         ? (persistedPayload as unknown as ParsedSocAlert)
         : undefined);
     if (!alert) {
-      gate.releaseSingleFlight(fp, jobId, 0, now());
+      gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
       return null;
     }
 
     const fpRec = db.getFingerprint(fp);
     if (fpRec?.recovered_at !== null && fpRec?.recovered_at !== undefined) {
-      gate.releaseSingleFlight(fp, jobId, 0, now());
+      gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
       return null;
     }
 
@@ -478,32 +687,271 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       policyKey: `soc_rules:${alert.rule_id}`,
       now: now(),
     });
+
+    // P0-05: If crash recovery resumed an episode that already exhausted its persisted 2-attempt cap,
+    // surface 🧾 Report immediately with ZERO additional Codex/green launches!
+    const maxAttempts = Math.min(2, Math.max(1, repos.defaults.max_fix_rounds || 2));
+    const persistedAttempts = db.getFixAttempts(`soc:${fp}:g${episodeGen}`);
+    if (persistedAttempts >= maxAttempts) {
+      const reportCard = cards.upsertSync({
+        thread_key: `soc:${fp}`,
+        job_id: jobId,
+        type: 'report',
+        channel: decision.channel,
+        lines: [
+          `🧾 【SOC·${alert.rule_id}】重启恢复后修复轮次已达上限（${persistedAttempts}/${maxAttempts}）`,
+          `证据：崩溃前已消耗 ${persistedAttempts} 轮绿色修复预算，拒绝重置轮次`,
+          '已做：保留现场 worktree 与单测证据，停止自动重试',
+          '最小诉求：请接手终端排查或人工介入',
+          '因为：修复轮次硬上限 <= 2（跨崩溃持久化）',
+        ],
+        buttons: [
+          { id: 'handoff', label: '我来', primary: true, action: 'handoff_terminal' },
+          { id: 'close', label: '关闭', action: 'dismiss' },
+        ],
+        detail: {
+          scenario: 's2_soc',
+          alert_fp: fp,
+          evidence: [`persisted_fix_attempts=${persistedAttempts}/${maxAttempts}`],
+        },
+      });
+      db.updateJob(jobId, { state: 'reported', heartbeat_at: now() });
+      gate.completeFingerprint(fp, jobId, now(), episodeGen);
+      return {
+        status: 'report',
+        job_id: jobId,
+        thread_key: `soc:${fp}`,
+        card: reportCard,
+        roundsUsed: persistedAttempts,
+        failureReason: `persisted fix attempts exhausted (${persistedAttempts}/${maxAttempts})`,
+      };
+    }
+
     attention.recordChannelEvent(decision.channel, { isP0, now: now() });
     gate.consumeCodexRun(`soc:${fp}`, now());
 
     try {
       const outcome = await fixRunner.runSocAlert(alert, {
         fp,
+        jobId,
+        episodeGen,
         mergedHits,
         channel: decision.channel,
       });
-      // P0-06 & P1-09: If unmatched repo, release without cooldown so onRepoBound can resume immediately!
+      if (outcome.status === 'superseded') {
+        // Newer episode owns `fp` now — do NOT touch fingerprint state!
+        return outcome;
+      }
       if (outcome.status === 'unmatched_repo') {
-        gate.releaseSingleFlight(fp, jobId, 0, now());
+        gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
       } else {
-        gate.completeFingerprint(fp, jobId, now());
+        gate.completeFingerprint(fp, jobId, now(), episodeGen);
       }
       return outcome;
     } catch (err) {
-      gate.releaseSingleFlight(fp, jobId, 0, now());
+      gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
       throw err;
     }
   };
 
+  // Executes a single durable `PendingJobWork` record under ONE canonical `jobId`!
+  const executePendingWork = async (jobId: string, work: PendingJobWork): Promise<void> => {
+    db.updateJob(jobId, { state: 'running', heartbeat_at: now() });
+
+    switch (work.kind) {
+      case 's1_reply': {
+        gate.consumeCodexRun(`feishu:${work.msg.chat_id}`, now());
+        const res = await replyRunner.run(work.msg, {
+          channel: work.channel,
+          why: work.why,
+        });
+        if (res.card && (work.wouldInterrupt || work.calibrationPending)) {
+          cards.upsertSync({
+            thread_key: res.card.thread_key,
+            job_id: jobId,
+            type: res.card.type,
+            channel: res.card.channel,
+            lines: res.card.lines,
+            buttons: res.card.buttons,
+            links: res.card.links,
+            codex_thread: res.card.codex_thread,
+            detail: {
+              ...res.card.detail,
+              would_interrupt: work.wouldInterrupt,
+              calibration_pending: work.calibrationPending,
+            },
+          });
+        }
+        const terminalState =
+          res.status === 'collapsed'
+            ? 'cancelled'
+            : res.status === 'failed'
+              ? 'reported'
+              : res.status === 'auto_executed'
+                ? 'done'
+                : 'awaiting_decision';
+        db.updateJob(jobId, { state: terminalState, heartbeat_at: now() });
+        return;
+      }
+
+      case 's2_soc': {
+        await runClaimedSocAlert(work.fp, jobId, work.episodeGen, work.mergedHits, work.alert as unknown as Record<string, unknown>);
+        return;
+      }
+
+      case 's3_meego': {
+        gate.consumeCodexRun(`meego:${work.push.item_id}`, now());
+        await fixRunner.runMeegoBug(work.push, {
+          jobId,
+          channel: work.channel,
+          resumeAnswer: work.resumeAnswer,
+          existingThread: work.existingThread,
+        });
+        return;
+      }
+
+      case 'wait_reply': {
+        // P1-04 / R2-04: Wait continuation runs on bounded lane & deletes wait ONLY AFTER success!
+        await continuation.onWaitReply?.(work.wait, work.replyText, work.replyMsgId);
+        db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
+        return;
+      }
+
+      case 'star_handoff': {
+        await specRunner.start({
+          job_id: jobId,
+          title: work.title,
+          description: work.description,
+          source_url: work.sourceUrl,
+        });
+        return;
+      }
+
+      case 'repo_bound': {
+        const { resume, serviceId } = work;
+        if (resume.scenario === 's2_soc') {
+          const rawPayload = resume.payload;
+          const alert = (
+            rawPayload.alert && typeof rawPayload.alert === 'object' ? rawPayload.alert : rawPayload
+          ) as unknown as ParsedSocAlert;
+          const fp =
+            typeof rawPayload.fp === 'string'
+              ? rawPayload.fp
+              : gate.computeSocFingerprint({
+                  rule_id: alert.rule_id,
+                  service: alert.service,
+                  error: alert.error,
+                });
+          pendingSocAlerts.set(fp, alert);
+          const fpRow = db.getFingerprint(fp);
+          const episodeGen = fpRow?.episode_gen ?? 1;
+          const owned = gate.verifyOwner(fp, jobId, episodeGen);
+          if (!owned) {
+            const claim = gate.claimSingleFlight(
+              fp,
+              jobId,
+              's2_soc',
+              now(),
+              alert as unknown as Record<string, unknown>,
+            );
+            if (!claim.claimed) {
+              db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
+              return;
+            }
+            await runClaimedSocAlert(
+              fp,
+              jobId,
+              claim.record.episode_gen,
+              typeof rawPayload.mergedHits === 'number' ? rawPayload.mergedHits : claim.record.hits,
+              alert as unknown as Record<string, unknown>,
+            );
+          } else {
+            await runClaimedSocAlert(
+              fp,
+              jobId,
+              episodeGen,
+              typeof rawPayload.mergedHits === 'number' ? rawPayload.mergedHits : (fpRow?.hits ?? 1),
+              alert as unknown as Record<string, unknown>,
+            );
+          }
+          return;
+        }
+
+        if (resume.scenario === 's3_meego') {
+          const rawPayload = resume.payload;
+          const push = (
+            rawPayload.push && typeof rawPayload.push === 'object' ? rawPayload.push : rawPayload
+          ) as unknown as ParsedMeegoPush;
+          await fixRunner.runMeegoBug(push, {
+            jobId,
+            channel:
+              rawPayload.channel === 'interrupt' ||
+              rawPayload.channel === 'decide' ||
+              rawPayload.channel === 'digest' ||
+              rawPayload.channel === 'silent'
+                ? rawPayload.channel
+                : 'decide',
+            resumeAnswer:
+              typeof rawPayload.resumeAnswer === 'string' ? rawPayload.resumeAnswer : undefined,
+            existingThread:
+              typeof rawPayload.existingThread === 'string' ? rawPayload.existingThread : null,
+          });
+          return;
+        }
+
+        if (resume.scenario === 's5_spec') {
+          const res = await specRunner.onRepoBound(resume, serviceId);
+          db.updateJob(jobId, {
+            state: res.ok ? 'done' : 'reported',
+            heartbeat_at: now(),
+          });
+          return;
+        }
+      }
+    }
+  };
+
+  const persistAndEnqueueJob = (opts: {
+    id: string;
+    lane: BudgetLane;
+    scenario: JobScenario;
+    threadKey: string;
+    fp?: string;
+    episodeGen?: number;
+    work: PendingJobWork;
+    skipCreate?: boolean;
+  }): 'running' | 'queued' | 'skipped' => {
+    if (!opts.skipCreate) {
+      db.createJob({
+        id: opts.id,
+        scenario: opts.scenario,
+        fp: opts.fp ?? null,
+        thread_key: opts.threadKey,
+        service: null,
+        worktree: null,
+        state: 'queued',
+        round: 0,
+        codex_thread: null,
+        heartbeat_at: now(),
+        result: { pending_work: opts.work, lane: opts.lane },
+        created_at: now(),
+      });
+    }
+    return enqueueLaneWork({
+      id: opts.id,
+      lane: opts.lane,
+      scenario: opts.scenario,
+      threadKey: opts.threadKey,
+      fp: opts.fp,
+      episodeGen: opts.episodeGen,
+      run: () => executePendingWork(opts.id, opts.work),
+    });
+  };
+
   // JobContinuationHandler routes `job.choose`, `job.resume`, `onWaitReply`, `onStartSpec`, and `onRepoBound`
-  const continuation: JobContinuationHandler = {
+  const continuation: ExtendedContinuationHandler = {
     onChoice: async (jobId, choice, edits) => {
-      // 1. S5 Spec sessions (in-memory OR persisted in db.jobs after restart!)
+      // 1. S5 Spec sessions (in-memory OR rehydrated from SQLite after restart!)
       const specSession = specRunner.getSession(jobId);
       const dbJob = db.getJob(jobId);
       if (specSession || dbJob?.scenario === 's5_spec') {
@@ -514,18 +962,30 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               : typeof edits?.draft === 'string' && edits.draft.trim()
                 ? edits.draft
                 : undefined;
-          await specRunner.onSpecApproved(jobId, { specMarkdownOverride: specOverride });
-          return;
+          const res = await specRunner.onSpecApproved(jobId, {
+            specMarkdownOverride: specOverride,
+          });
+          return {
+            ok: res.ok,
+            outcome: res.outcome,
+            error: res.error,
+            card: res.card,
+          };
         }
         const answers =
           edits?.answers && typeof edits.answers === 'object'
             ? (edits.answers as Record<string, string>)
             : undefined;
-        await specRunner.onAnswers(jobId, {
+        const res = await specRunner.onAnswers(jobId, {
           acceptAll: choice === 'accept_all' && !answers,
           answers,
         });
-        return;
+        return {
+          ok: res.ok,
+          outcome: res.outcome,
+          error: res.error,
+          card: res.card,
+        };
       }
 
       // 2. S3 Meego / S2 SOC design-choice resume
@@ -540,12 +1000,18 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           raw_text: card.lines.join('\n'),
           received_at: now(),
         };
-        await fixRunner.runMeegoBug(push, {
+        const res = await fixRunner.runMeegoBug(push, {
+          jobId,
           channel: card.channel,
           resumeAnswer: `用户选择了方案：${choice}${edits?.draft ? ` (${String(edits.draft)})` : ''}`,
           existingThread: card.codex_thread,
         });
-        return;
+        return {
+          ok: res.status !== 'report',
+          outcome: res.status === 'report' ? 'failed' : 'ok',
+          error: res.failureReason,
+          card: res.card,
+        };
       }
 
       throw new Error(`No continuation target found for job "${jobId}" (choice="${choice}")`);
@@ -573,6 +1039,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           received_at: now(),
         };
         await fixRunner.runMeegoBug(push, {
+          jobId: wait.job_id,
           channel: card.channel,
           resumeAnswer: replyText,
           existingThread: card.codex_thread,
@@ -593,14 +1060,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       return started.card;
     },
 
-    // P1-09: Re-enqueue and run the exact triggering S2/S3 incident once user binds repository!
-    onRepoBound: async (resume, _serviceId) => {
+    // P0-12 & P1-09: Persist durable continuation keyed to original incident for S2, S3, AND S5,
+    // and return ACTUAL `{ status: 'queued' | 'running' | 'skipped', job_id, reason? }`!
+    onRepoBound: async (resume, serviceId) => {
       if (resume.scenario === 's2_soc') {
         const rawPayload = resume.payload;
         const alert = (
-          rawPayload.alert && typeof rawPayload.alert === 'object'
-            ? rawPayload.alert
-            : rawPayload
+          rawPayload.alert && typeof rawPayload.alert === 'object' ? rawPayload.alert : rawPayload
         ) as unknown as ParsedSocAlert;
         const fp =
           typeof rawPayload.fp === 'string'
@@ -612,62 +1078,85 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               });
         pendingSocAlerts.set(fp, alert);
         const resumedJobId = `${resume.job_id}_resumed_${now()}`;
-        enqueueLaneWork({
+        const claim = gate.claimSingleFlight(
+          fp,
+          resumedJobId,
+          's2_soc',
+          now(),
+          alert as unknown as Record<string, unknown>,
+        );
+        if (!claim.claimed) {
+          return {
+            status: 'skipped',
+            reason: 'fingerprint_busy_or_cooldown',
+          };
+        }
+        const status = persistAndEnqueueJob({
           id: resumedJobId,
           lane: 'fix',
           scenario: 's2_soc',
           threadKey: `soc:${fp}`,
           fp,
-          run: async () => {
-            const claim = gate.claimSingleFlight(
-              fp,
-              resumedJobId,
-              's2_soc',
-              now(),
-              alert as unknown as Record<string, unknown>,
-            );
-            if (!claim.claimed) return;
-            await runClaimedSocAlert(
-              fp,
-              resumedJobId,
-              typeof rawPayload.mergedHits === 'number' ? rawPayload.mergedHits : claim.record.hits,
-              alert as unknown as Record<string, unknown>,
-            );
+          episodeGen: claim.record.episode_gen,
+          work: {
+            kind: 'repo_bound',
+            resume,
+            serviceId,
           },
         });
-        return;
+        if (status === 'skipped') {
+          gate.releaseSingleFlight(fp, resumedJobId, 0, now(), claim.record.episode_gen);
+          return { status: 'skipped', job_id: resumedJobId, reason: 'runtime_stopping' };
+        }
+        return { status, job_id: resumedJobId };
       }
 
       if (resume.scenario === 's3_meego') {
         const rawPayload = resume.payload;
         const push = (
-          rawPayload.push && typeof rawPayload.push === 'object'
-            ? rawPayload.push
-            : rawPayload
+          rawPayload.push && typeof rawPayload.push === 'object' ? rawPayload.push : rawPayload
         ) as unknown as ParsedMeegoPush;
         const resumedJobId = `${resume.job_id}_resumed_${now()}`;
-        enqueueLaneWork({
+        const status = persistAndEnqueueJob({
           id: resumedJobId,
           lane: 'fix',
           scenario: 's3_meego',
           threadKey: `meego:${push.item_id}`,
-          run: async () => {
-            await fixRunner.runMeegoBug(push, {
-              channel:
-                rawPayload.channel === 'interrupt' ||
-                rawPayload.channel === 'decide' ||
-                rawPayload.channel === 'digest' ||
-                rawPayload.channel === 'silent'
-                  ? rawPayload.channel
-                  : 'decide',
-              resumeAnswer:
-                typeof rawPayload.resumeAnswer === 'string' ? rawPayload.resumeAnswer : undefined,
-              existingThread:
-                typeof rawPayload.existingThread === 'string' ? rawPayload.existingThread : null,
-            });
+          work: {
+            kind: 'repo_bound',
+            resume,
+            serviceId,
           },
         });
+        return {
+          status,
+          job_id: resumedJobId,
+          ...(status === 'skipped' ? { reason: 'runtime_stopping' } : {}),
+        };
       }
+
+      if (resume.scenario === 's5_spec') {
+        const specJobId = String(resume.payload.spec_job_id ?? resume.job_id);
+        const resumedJobId = `${specJobId}_bind_${now()}`;
+        const status = persistAndEnqueueJob({
+          id: resumedJobId,
+          lane: 'grill',
+          scenario: 's5_spec',
+          threadKey: `spec:${specJobId}`,
+          work: {
+            kind: 'repo_bound',
+            resume,
+            serviceId,
+          },
+        });
+        return {
+          status,
+          job_id: resumedJobId,
+          ...(status === 'skipped' ? { reason: 'runtime_stopping' } : {}),
+        };
+      }
+
+      return { status: 'skipped', reason: `unsupported_scenario:${String(resume.scenario)}` };
     },
   };
 
@@ -680,6 +1169,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     reposConfigPath,
     stateDir,
     vendorDir,
+    meegoMutateScriptPath,
     runner: commandRunner,
     worktree,
     notifier,
@@ -741,6 +1231,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       updateJob: (id, patch) => {
         db.updateJob(id, patch);
       },
+      getJob: (id) => db.getJob(id),
+      mergeJobResult: (id, patch) => {
+        db.mergeJobResult(id, patch, now());
+      },
       routeService: (criteria) =>
         router.route({
           soc_rule: criteria.socRule,
@@ -753,6 +1247,24 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         if (recoveredAlertFps.has(fp)) return true;
         const rec = db.getFingerprint(fp);
         return rec?.recovered_at !== null && rec?.recovered_at !== undefined;
+      },
+      isEpisodeStillOwned: (fp, jobId, episodeGen) => {
+        if (episodeGen !== undefined) {
+          return gate.verifyOwner(fp, jobId, episodeGen);
+        }
+        const existing = db.getFingerprint(fp);
+        if (!existing) return true;
+        return gate.verifyOwner(fp, jobId);
+      },
+      consumeFixAttempt: (episodeKey, maxAttempts) =>
+        db.consumeFixAttempt(episodeKey, maxAttempts, now()),
+      saveEpisodeState: (episodeKey, state) => {
+        db.saveEpisodeRedState(
+          episodeKey,
+          state.base_sha,
+          { red_locks: state.red_locks },
+          now(),
+        );
       },
       tryAutoExecuteWithGrant: (card) => executor.tryAutoExecuteWithGrant(card),
     },
@@ -777,6 +1289,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       },
       updateJob: (id, patch) => {
         db.updateJob(id, patch);
+      },
+      mergeJobResult: (id, patch) => {
+        db.mergeJobResult(id, patch, now());
       },
       getJob: (id) => db.getJob(id),
       routeService: (criteria) =>
@@ -804,10 +1319,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     ports: {
       upsertCard: (input) => cards.upsertSync(input),
       upsertMeeting: (meeting) => {
-        activeMeetingIds.add(meeting.id);
+        if (meeting.ended_at === null) {
+          activeMeetingIds.add(meeting.id);
+        }
         db.upsertMeeting(meeting);
       },
       getMeeting: (meetingId) => db.getMeeting(meetingId),
+      findMeetingByAlias: (anyId) => db.findMeetingByAlias(anyId),
       recordWhisper: (whisper) => {
         if (whisper.id === undefined) {
           db.addWhisper(whisper);
@@ -816,6 +1334,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       getTranscripts: (meetingId) => db.getMeetingDetails(meetingId).transcripts,
       getBookmarkedWhispers: (meetingId) => db.getMeetingDetails(meetingId).bookmarks,
       matchServicesByKeywords: (text) => router.routeAll({ text }).map((m) => m.service),
+      spawnEar: options.spawnEar,
       onEarExited: (meetingId, code, signal) => {
         if (code !== 0 && code !== null && !signal) {
           cards.setEarAlert(true);
@@ -891,8 +1410,51 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           await cards.collapse(c.thread_key, '你已在飞书手动回复');
         }
       },
+      // P1-04 / R2-04: Route wait replies onto durable bounded lanes instead of blocking poll()!
       onWaitReply: async (wait, replyText, replyMsgId) => {
-        await continuation.onWaitReply?.(wait, replyText, replyMsgId);
+        const origJob = db.getJob(wait.job_id);
+        const lane: BudgetLane = origJob?.scenario === 's3_meego' ? 'fix' : 'reply';
+        const scenario: JobScenario = origJob?.scenario ?? 's1_reply';
+        const waitJobId = `wait_${wait.job_id}_${replyMsgId}`;
+        db.transaction(() => {
+          db.insertEvent({
+            source: 'feishu',
+            ext_id: replyMsgId,
+            chat_id: wait.chat_id,
+            sender_id: wait.target_user ?? 'reporter',
+            kind: 'wait_reply',
+            fp: null,
+            score: 0,
+            channel: 'decide',
+            payload: { wait_job_id: wait.job_id, reply_msg_id: replyMsgId, text: replyText },
+            received_at: now(),
+          });
+          db.createJob({
+            id: waitJobId,
+            scenario,
+            fp: null,
+            thread_key: origJob?.thread_key ?? `feishu:${wait.chat_id}`,
+            service: origJob?.service ?? null,
+            worktree: origJob?.worktree ?? null,
+            state: 'queued',
+            round: 0,
+            codex_thread: origJob?.codex_thread ?? null,
+            heartbeat_at: now(),
+            result: {
+              pending_work: { kind: 'wait_reply', wait, replyText, replyMsgId } satisfies PendingJobWork,
+              lane,
+            },
+            created_at: now(),
+          });
+        });
+        persistAndEnqueueJob({
+          id: waitJobId,
+          lane,
+          scenario,
+          threadKey: origJob?.thread_key ?? `feishu:${wait.chat_id}`,
+          work: { kind: 'wait_reply', wait, replyText, replyMsgId },
+          skipCreate: true,
+        });
       },
       onSocAlert: async (alert) => {
         const fp = gate.computeSocFingerprint({
@@ -914,7 +1476,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         });
 
         if (alert.recovered) {
-          // P0-06: Mark recovered in DB -> clears inflight_job AND cancels pending group_until!
           recoveredAlertFps.add(fp);
           gate.cancelFingerprint(fp, now());
           const existingHits = db.getFingerprint(fp)?.hits ?? 0;
@@ -934,19 +1495,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         });
 
         if (decision.action === 'claim') {
-          enqueueLaneWork({
+          persistAndEnqueueJob({
             id: decision.jobId,
             lane: 'fix',
             scenario: 's2_soc',
             threadKey: `soc:${fp}`,
             fp,
-            run: async () => {
-              await runClaimedSocAlert(
-                fp,
-                decision.jobId,
-                decision.hits,
-                alert as unknown as Record<string, unknown>,
-              );
+            episodeGen: decision.episodeGen,
+            work: {
+              kind: 's2_soc',
+              fp,
+              episodeGen: decision.episodeGen,
+              mergedHits: decision.hits,
+              alert,
             },
           });
         } else if (decision.action === 'merge') {
@@ -973,6 +1534,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
         }
       },
+      // P1-04 / P2-03: Atomically persist dedup event + durable queued job with ONE canonical job ID!
       onMeegoPush: async (push) => {
         const budget = gate.checkBudget('fix', now());
         if (!budget.allowed && budget.reason?.startsWith('daily_codex_cap')) return;
@@ -982,18 +1544,50 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           now: now(),
         });
         attention.recordChannelEvent(decision.channel, { now: now() });
-        const queueJobId = `s3_q_${push.item_id}_${now()}`;
-        enqueueLaneWork({
-          id: queueJobId,
+        const canonicalJobId = `s3_${push.item_id}_${now()}`;
+        const work: PendingJobWork = {
+          kind: 's3_meego',
+          push,
+          channel: decision.channel,
+        };
+        db.transaction(() => {
+          db.insertEvent({
+            source: 'meego',
+            ext_id: push.message_id,
+            chat_id: push.chat_id,
+            sender_id: 'meego',
+            kind: 'meego_push',
+            fp: `meego:${push.item_id}`,
+            score: decision.score,
+            channel: decision.channel,
+            payload: push as unknown as Record<string, unknown>,
+            received_at: push.received_at,
+          });
+          db.createJob({
+            id: canonicalJobId,
+            scenario: 's3_meego',
+            fp: `meego:${push.item_id}`,
+            thread_key: `meego:${push.item_id}`,
+            service: null,
+            worktree: null,
+            state: 'queued',
+            round: 0,
+            codex_thread: null,
+            heartbeat_at: now(),
+            result: { pending_work: work, lane: 'fix' },
+            created_at: now(),
+          });
+        });
+        persistAndEnqueueJob({
+          id: canonicalJobId,
           lane: 'fix',
           scenario: 's3_meego',
           threadKey: `meego:${push.item_id}`,
-          run: async () => {
-            gate.consumeCodexRun(`meego:${push.item_id}`, now());
-            await fixRunner.runMeegoBug(push, { channel: decision.channel });
-          },
+          work,
+          skipCreate: true,
         });
       },
+      // P1-04 / P2-03: Atomically persist dedup event + durable queued job together!
       onReplyMessage: async (msg) => {
         const ignoreCheck = gate.shouldIgnoreMessage({
           text: msg.text,
@@ -1011,62 +1605,118 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           now: now(),
         });
 
-        db.insertEvent({
-          source: 'feishu',
-          ext_id: msg.ext_id,
-          chat_id: msg.chat_id,
-          sender_id: msg.sender_id,
-          kind: 'reply',
-          fp: null,
-          score: decision.score,
-          channel: decision.channel,
-          payload: msg as unknown as Record<string, unknown>,
-          received_at: msg.received_at,
-        });
         attention.recordChannelEvent(decision.channel, { now: now() });
 
-        if (decision.channel === 'silent') return;
+        if (decision.channel === 'silent') {
+          db.insertEvent({
+            source: 'feishu',
+            ext_id: msg.ext_id,
+            chat_id: msg.chat_id,
+            sender_id: msg.sender_id,
+            kind: 'reply',
+            fp: null,
+            score: decision.score,
+            channel: decision.channel,
+            payload: msg as unknown as Record<string, unknown>,
+            received_at: msg.received_at,
+          });
+          return;
+        }
 
         const budget = gate.checkBudget('reply', now());
         if (!budget.allowed && budget.reason?.startsWith('daily_codex_cap')) return;
 
-        const queueJobId = `s1_q_${msg.message_id}_${now()}`;
-        enqueueLaneWork({
-          id: queueJobId,
+        const canonicalJobId = `s1_${msg.message_id}_${now()}`;
+        const work: PendingJobWork = {
+          kind: 's1_reply',
+          msg,
+          channel: decision.channel,
+          why: decision.reasons.join(' · '),
+          wouldInterrupt: decision.wouldInterrupt,
+          calibrationPending: decision.calibrationPending,
+        };
+        db.transaction(() => {
+          db.insertEvent({
+            source: 'feishu',
+            ext_id: msg.ext_id,
+            chat_id: msg.chat_id,
+            sender_id: msg.sender_id,
+            kind: 'reply',
+            fp: null,
+            score: decision.score,
+            channel: decision.channel,
+            payload: msg as unknown as Record<string, unknown>,
+            received_at: msg.received_at,
+          });
+          db.createJob({
+            id: canonicalJobId,
+            scenario: 's1_reply',
+            fp: null,
+            thread_key: `feishu:${msg.chat_id}`,
+            service: null,
+            worktree: null,
+            state: 'queued',
+            round: 0,
+            codex_thread: null,
+            heartbeat_at: now(),
+            result: { pending_work: work, lane: 'reply' },
+            created_at: now(),
+          });
+        });
+
+        persistAndEnqueueJob({
+          id: canonicalJobId,
           lane: 'reply',
           scenario: 's1_reply',
           threadKey: `feishu:${msg.chat_id}`,
-          run: async () => {
-            gate.consumeCodexRun(`feishu:${msg.chat_id}`, now());
-            const res = await replyRunner.run(msg, {
-              channel: decision.channel,
-              why: decision.reasons.join(' · '),
-            });
-            if (res.card && (decision.wouldInterrupt || decision.calibrationPending)) {
-              cards.upsertSync({
-                thread_key: res.card.thread_key,
-                job_id: res.card.job_id,
-                type: res.card.type,
-                channel: res.card.channel,
-                lines: res.card.lines,
-                buttons: res.card.buttons,
-                links: res.card.links,
-                codex_thread: res.card.codex_thread,
-                detail: {
-                  ...res.card.detail,
-                  would_interrupt: decision.wouldInterrupt,
-                  calibration_pending: decision.calibrationPending,
-                },
-              });
-            }
-          },
+          work,
+          skipCreate: true,
         });
       },
+      // P1-04 / R2-04: Route star handoff S5 onto durable `'grill'` lane instead of running inline in poll()!
       onStarHandoff: async (msg) => {
         const title = msg.text.replace(/\s+/g, ' ').trim().slice(0, 40) || '飞书星标需求';
-        await specRunner.start({
+        const canonicalJobId = `s5_star_${msg.message_id}`;
+        const work: PendingJobWork = {
+          kind: 'star_handoff',
           title,
           description: msg.text,
+        };
+        db.transaction(() => {
+          db.insertEvent({
+            source: 'feishu',
+            ext_id: msg.ext_id,
+            chat_id: msg.chat_id,
+            sender_id: msg.sender_id,
+            kind: 'star_handoff',
+            fp: null,
+            score: 9,
+            channel: 'decide',
+            payload: msg as unknown as Record<string, unknown>,
+            received_at: msg.received_at,
+          });
+          db.createJob({
+            id: canonicalJobId,
+            scenario: 's5_spec',
+            fp: null,
+            thread_key: `spec:${canonicalJobId}`,
+            service: null,
+            worktree: null,
+            state: 'queued',
+            round: 0,
+            codex_thread: null,
+            heartbeat_at: now(),
+            result: { pending_work: work, lane: 'grill' },
+            created_at: now(),
+          });
+        });
+        persistAndEnqueueJob({
+          id: canonicalJobId,
+          lane: 'grill',
+          scenario: 's5_spec',
+          threadKey: `spec:${canonicalJobId}`,
+          work,
+          skipCreate: true,
         });
       },
     },
@@ -1078,11 +1728,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     executor,
     notifier,
     cards: { get: (threadKey) => cards.get(threadKey) },
-    onMeetingEnded: async (meetingId) => {
-      await handleMeetingEndedIdempotent(meetingId);
+    onMeetingEnded: async (meetingId, payload) => {
+      const normalized = payload?._normalized as NormalizedMeetingEventIds | undefined;
+      await handleMeetingEndedIdempotent(meetingId, normalized);
     },
-    onMinutesGenerated: async (meetingId, minutesToken) => {
-      await meetingRunner.reconcileWithMinutes(meetingId, minutesToken);
+    onMinutesGenerated: async (meetingId, minutesToken, payload) => {
+      const normalized = payload?._normalized as NormalizedMeetingEventIds | undefined;
+      await meetingRunner.reconcileWithMinutes(meetingId, minutesToken, undefined, {
+        vcMeetingId: normalized?.vcMeetingId,
+        calEventId: normalized?.calEventId,
+        chatId: normalized?.chatId,
+      });
     },
   });
 
@@ -1108,7 +1764,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         db.updateJob(jobId, { state });
       },
       listOpenMeegoCards: () =>
-        cards.list({ state: 'open' }).filter((c) => c.detail.scenario === 's3_meego' && Boolean(c.detail.meego_url)),
+        cards
+          .list({ state: 'open' })
+          .filter((c) => c.detail.scenario === 's3_meego' && Boolean(c.detail.meego_url)),
       getPendingStyleDiffs: (dayKey) => {
         const dayStart = Date.parse(`${dayKey}T00:00:00`);
         const diffs = db.listStyleDiffs(Number.isFinite(dayStart) ? dayStart : 0, 20);
@@ -1122,6 +1780,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       onMeetingPreload: async (meeting) => {
         activeMeetingIds.add(meeting.id);
         await meetingRunner.preloadMeeting(meeting);
+        // P1-14: If user is already in a meeting when preload fires, start ear capture immediately!
+        if (db.getUserState().in_meeting) {
+          maybeStartPendingMeetingCapture(now());
+        }
       },
       onDigestSlot: async (slot, dayKey) => {
         const lines = attention.formatDigest(slot, { day: dayKey });
@@ -1145,8 +1807,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
-  // Note: `notifier` is omitted here so meeting whisper Watch nudges flow through the single
-  // `EventBus` listener -> `meetingRunner.onWhisper` (never duplicate).
+  // P1-14: Wire `onUserStateChanged` so Mac `in_meeting: true` starts ear capture for pending calendar meeting!
   const httpServer = createSpyServer({
     db,
     bus,
@@ -1156,6 +1817,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     webDir,
     continuation,
     onMeetingEnded: (meetingId) => handleMeetingEndedIdempotent(meetingId),
+    onUserStateChanged: (_prev, next) => {
+      if (next.in_meeting) {
+        maybeStartPendingMeetingCapture(now());
+      }
+    },
     heartbeatMs: options.heartbeatMs,
     now,
     handoffStreamer: async (threadId, text, cwd, onChunk) => {
@@ -1172,64 +1838,131 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
+  // P1-04 / P2-03 / P1-11: Resume any durable queued jobs (and interrupted S5 implementation jobs) on startup!
+  const resumedQueuedJobIds: string[] = [];
+  const persistedQueued = db.listJobs({ state: 'queued', limit: 200 }).reverse();
+  for (const job of persistedQueued) {
+    const work = job.result?.pending_work as PendingJobWork | undefined;
+    if (!work || typeof work !== 'object' || !('kind' in work)) continue;
+    const lane: BudgetLane =
+      job.result?.lane === 'reply' || job.result?.lane === 'fix' || job.result?.lane === 'grill'
+        ? job.result.lane
+        : job.scenario === 's1_reply'
+          ? 'reply'
+          : job.scenario === 's5_spec'
+            ? 'grill'
+            : 'fix';
+    resumedQueuedJobIds.push(job.id);
+    persistAndEnqueueJob({
+      id: job.id,
+      lane,
+      scenario: job.scenario,
+      threadKey: job.thread_key,
+      fp: job.fp ?? undefined,
+      episodeGen: work.kind === 's2_soc' ? work.episodeGen : undefined,
+      work,
+      skipCreate: true,
+    });
+  }
+
+  // Also resume interrupted S5 spec implementation jobs that crashed mid-`implementing`!
+  const persistedRunningSpecs = db.listJobs({ state: 'running', scenario: 's5_spec', limit: 50 });
+  for (const specJob of persistedRunningSpecs) {
+    const sess = specJob.result?.spec_session as { stage?: string; jobId?: string } | undefined;
+    if (sess?.stage === 'implementing' && sess.jobId === specJob.id) {
+      resumedQueuedJobIds.push(specJob.id);
+      enqueueLaneWork({
+        id: specJob.id,
+        lane: 'grill',
+        scenario: 's5_spec',
+        threadKey: specJob.thread_key,
+        run: async () => {
+          await specRunner.onSpecApproved(specJob.id);
+        },
+      });
+    }
+  }
+
   let tickTimer: NodeJS.Timeout | null = null;
   let tickInFlight = false;
   let startedHttp = false;
 
   /**
-   * P1-04: Decoupled tick loop — Feishu poll, SOC group_wait dispatch, and Clock ticks run in
-   * separate try/catch blocks, and accepted repair/reply jobs execute asynchronously on bounded lanes
-   * so long repairs NEVER block clock ticks, recovery detection, or meeting preloads!
+   * P1-04 / R2-04: Decoupled tick loop tracked in `activeTickPromises` so `stop()` awaits
+   * any in-flight poll/clock tick BEFORE closing SQLite!
    */
-  const tick = async (): Promise<RuntimeTickResult> => {
-    let feishu: RuntimeTickResult['feishu'] = null;
-    let feishuError: string | undefined;
-    try {
-      feishu = await feishuSensor.poll();
-    } catch (err) {
-      feishuError = err instanceof Error ? err.message : String(err);
-    }
-
-    const claimedSocFps: string[] = [];
-    try {
-      const dueClaimed = gate.flushDueGroupWaits((fpRec) => `s2_${fpRec.fp}_${now()}`, now());
-      for (const item of dueClaimed) {
-        claimedSocFps.push(item.fp);
-        enqueueLaneWork({
-          id: item.jobId,
-          lane: 'fix',
-          scenario: 's2_soc',
-          threadKey: `soc:${item.fp}`,
-          fp: item.fp,
-          run: async () => {
-            await runClaimedSocAlert(item.fp, item.jobId, item.hits, item.payload);
-          },
-        });
+  const tick = (): Promise<RuntimeTickResult> => {
+    const runPromise = (async (): Promise<RuntimeTickResult> => {
+      if (stopping) {
+        return { feishu: null, claimedSocFps: [], clock: null };
       }
-    } catch {
-      // Never let due-wait flushing prevent clock ticks.
-    }
 
-    let clock: ClockTickSummary | null = null;
-    let clockError: string | undefined;
-    try {
-      clock = await clockSensor.tick();
-    } catch (err) {
-      clockError = err instanceof Error ? err.message : String(err);
-    }
+      let feishu: RuntimeTickResult['feishu'] = null;
+      let feishuError: string | undefined;
+      try {
+        feishu = await feishuSensor.poll();
+      } catch (err) {
+        feishuError = err instanceof Error ? err.message : String(err);
+      }
 
-    return {
-      feishu,
-      ...(feishuError ? { feishuError } : {}),
-      claimedSocFps,
-      clock,
-      ...(clockError ? { clockError } : {}),
-    };
+      const claimedSocFps: string[] = [];
+      try {
+        const dueClaimed = gate.flushDueGroupWaits((fpRec) => `s2_${fpRec.fp}_${now()}`, now());
+        for (const item of dueClaimed) {
+          claimedSocFps.push(item.fp);
+          const alertPayload = item.payload as unknown as ParsedSocAlert;
+          persistAndEnqueueJob({
+            id: item.jobId,
+            lane: 'fix',
+            scenario: 's2_soc',
+            threadKey: `soc:${item.fp}`,
+            fp: item.fp,
+            episodeGen: item.episodeGen,
+            work: {
+              kind: 's2_soc',
+              fp: item.fp,
+              episodeGen: item.episodeGen,
+              mergedHits: item.hits,
+              alert: alertPayload,
+            },
+          });
+        }
+      } catch {
+        // Never let due-wait flushing prevent clock ticks.
+      }
+
+      let clock: ClockTickSummary | null = null;
+      let clockError: string | undefined;
+      try {
+        clock = await clockSensor.tick();
+      } catch (err) {
+        clockError = err instanceof Error ? err.message : String(err);
+      }
+
+      if (!stopping && db.getUserState().in_meeting) {
+        maybeStartPendingMeetingCapture(now());
+      }
+
+      return {
+        feishu,
+        ...(feishuError ? { feishuError } : {}),
+        claimedSocFps,
+        clock,
+        ...(clockError ? { clockError } : {}),
+      };
+    })();
+
+    activeTickPromises.add(runPromise);
+    runPromise.finally(() => {
+      activeTickPromises.delete(runPromise);
+    });
+    return runPromise;
   };
 
   const flushPending = async (): Promise<void> => {
     await larkWsSensor.flushPending();
     while (
+      activeTickPromises.size > 0 ||
       activeJobPromises.size > 0 ||
       pendingAsync.size > 0 ||
       laneQueues.reply.length > 0 ||
@@ -1239,7 +1972,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       drainLane('reply');
       drainLane('fix');
       drainLane('grill');
-      await Promise.allSettled([...activeJobPromises, ...pendingAsync]);
+      await Promise.allSettled([...activeTickPromises, ...activeJobPromises, ...pendingAsync]);
     }
   };
 
@@ -1261,7 +1994,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (listenOpts.startTimer !== false && !tickTimer) {
       const intervalMs = Math.max(1000, triggers.feishu.poll_interval_s * 1000);
       tickTimer = setInterval(() => {
-        if (tickInFlight) return;
+        if (tickInFlight || stopping) return;
         tickInFlight = true;
         void tick()
           .catch(() => {})
@@ -1276,21 +2009,31 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   const stop = async (): Promise<void> => {
+    if (stopped) return;
     stopping = true;
+    stopped = true;
+
     if (tickTimer) {
       clearInterval(tickTimer);
       tickTimer = null;
     }
-    // Drop unstarted queued items on shutdown, but await all actively running background jobs!
+
+    // Clear in-memory queues (persisted SQLite `state = 'queued'` rows remain intact for restart recovery!)
     laneQueues.reply.length = 0;
     laneQueues.fix.length = 0;
     laneQueues.grill.length = 0;
 
     larkWsSensor.stop();
-    for (const mtgId of [...activeMeetingIds]) {
-      meetingRunner.stopEar(mtgId);
+
+    // R2-04: Await any in-flight poll/clock tick BEFORE stopping DB!
+    while (activeTickPromises.size > 0) {
+      await Promise.allSettled([...activeTickPromises]);
     }
+
+    // Gracefully drain any running spy-ear processes
+    const earStops = [...activeMeetingIds].map((mtgId) => meetingRunner.stopEar(mtgId));
     activeMeetingIds.clear();
+    await Promise.allSettled(earStops);
 
     await larkWsSensor.flushPending();
     while (activeJobPromises.size > 0 || pendingAsync.size > 0) {
@@ -1302,6 +2045,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       startedHttp = false;
     }
     db.close();
+    if (useExclusiveLock) {
+      releaseRuntimeLock(lockPath, lockToken);
+    }
   };
 
   return {
@@ -1327,6 +2073,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     clockSensor,
     httpServer,
     recoveredOrphanFps,
+    resumedQueuedJobIds,
     tick,
     flushPending,
     start,

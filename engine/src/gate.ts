@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { SpyDb } from './db.js';
-import type { FingerprintRecord, JobScenario, TriggersConfig } from './types.js';
+import type { ExtendedFingerprintRecord, SpyDb } from './db.js';
+import type { JobScenario, TriggersConfig } from './types.js';
 
 export type BudgetLane = 'reply' | 'fix' | 'grill';
 
@@ -17,8 +17,8 @@ export interface IgnoreCheckResult {
 }
 
 export type GateAlertDecision =
-  | { action: 'wait'; fp: string; groupUntil: number; hits: number }
-  | { action: 'claim'; fp: string; jobId: string; hits: number }
+  | { action: 'wait'; fp: string; groupUntil: number; hits: number; episodeGen: number }
+  | { action: 'claim'; fp: string; jobId: string; hits: number; episodeGen: number }
   | {
       action: 'merge';
       fp: string;
@@ -26,6 +26,7 @@ export type GateAlertDecision =
       hits: number;
       inflightJob: string | null;
       cooldownUntil: number | null;
+      episodeGen: number;
     };
 
 export interface BudgetCheckResult {
@@ -151,8 +152,8 @@ export class Gate {
   }
 
   /**
-   * Handles alert ingestion with persisted episode payload, fresh group_wait per episode,
-   * atomic Single-Flight locking, recovery suppression, and cooldown (P0-06).
+   * Handles alert ingestion with persisted episode payload, durable `episode_gen`,
+   * fresh group_wait per episode, atomic Single-Flight locking, recovery suppression, and cooldown (P0-06).
    */
   ingestAlert(opts: {
     fp: string;
@@ -169,7 +170,6 @@ export class Gate {
     return this.db.transaction(() => {
       const existing = this.db.getFingerprint(opts.fp);
 
-      // Already inflight or inside active cooldown -> atomic Single-Flight fails & increments hits.
       if (
         existing &&
         (existing.inflight_job !== null ||
@@ -183,10 +183,10 @@ export class Gate {
           hits: claim.record.hits,
           inflightJob: claim.record.inflight_job,
           cooldownUntil: claim.record.cooldown_until,
+          episodeGen: claim.record.episode_gen,
         };
       }
 
-      // Active pending group_wait window for the current episode -> accumulate hit and keep waiting.
       if (
         existing &&
         existing.recovered_at === null &&
@@ -200,10 +200,10 @@ export class Gate {
           fp: opts.fp,
           groupUntil: existing.group_until,
           hits: updated.hits,
+          episodeGen: updated.episode_gen,
         };
       }
 
-      // Brand-new episode (never seen, recovered, or cooldown expired without an active group_until).
       const isNewEpisode =
         !existing ||
         existing.recovered_at !== null ||
@@ -220,15 +220,26 @@ export class Gate {
             now,
             opts.payload,
           );
-          return { action: 'wait', fp: opts.fp, groupUntil, hits: started.hits };
+          return {
+            action: 'wait',
+            fp: opts.fp,
+            groupUntil,
+            hits: started.hits,
+            episodeGen: started.episode_gen,
+          };
         }
         this.db.startFingerprintEpisode(opts.fp, scenario, null, now, opts.payload);
       }
 
-      // Group wait elapsed or immediate -> attempt atomic Single-Flight lock.
       const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario, opts.payload);
       if (claim.claimed) {
-        return { action: 'claim', fp: opts.fp, jobId: opts.jobId, hits: claim.record.hits };
+        return {
+          action: 'claim',
+          fp: opts.fp,
+          jobId: opts.jobId,
+          hits: claim.record.hits,
+          episodeGen: claim.record.episode_gen,
+        };
       }
       return {
         action: 'merge',
@@ -237,6 +248,7 @@ export class Gate {
         hits: claim.record.hits,
         inflightJob: claim.record.inflight_job,
         cooldownUntil: claim.record.cooldown_until,
+        episodeGen: claim.record.episode_gen,
       };
     });
   }
@@ -247,18 +259,20 @@ export class Gate {
     scenario: string = 's2_soc',
     now: number = this.now(),
     payload?: Record<string, unknown> | null,
-  ): { claimed: boolean; record: FingerprintRecord } {
+  ): { claimed: boolean; record: ExtendedFingerprintRecord } {
     return this.db.claimFingerprint(fp, jobId, now, scenario, payload);
   }
 
   flushDueGroupWaits(
-    makeJobId: (fp: FingerprintRecord) => string,
+    makeJobId: (fp: ExtendedFingerprintRecord) => string,
     now: number = this.now(),
   ): Array<{
     fp: string;
     jobId: string;
     hits: number;
     scenario: string;
+    episodeGen: number;
+    fixAttempts: number;
     payload: Record<string, unknown> | null;
   }> {
     const due = this.db.listDueFingerprints(now);
@@ -267,6 +281,8 @@ export class Gate {
       jobId: string;
       hits: number;
       scenario: string;
+      episodeGen: number;
+      fixAttempts: number;
       payload: Record<string, unknown> | null;
     }> = [];
     for (const item of due) {
@@ -278,6 +294,8 @@ export class Gate {
           jobId,
           hits: res.record.hits,
           scenario: item.scenario,
+          episodeGen: res.record.episode_gen,
+          fixAttempts: res.record.fix_attempts,
           payload: res.record.payload ?? null,
         });
       }
@@ -286,32 +304,35 @@ export class Gate {
   }
 
   /**
-   * Completes a fingerprint episode and enters cooldown.
-   * Supports both `completeFingerprint(fp, jobId, now)` (owner-checked P0-06) and legacy `completeFingerprint(fp, now)`.
+   * P0-06: Verifies BOTH `inflight_job === jobId` AND `episode_gen === expectedGen`.
    */
-  completeFingerprint(fp: string, jobIdOrNow?: string | number, nowArg?: number): boolean {
+  verifyOwner(fp: string, jobId: string, expectedGen?: number): boolean {
+    return this.db.verifyFingerprintOwner(fp, jobId, expectedGen);
+  }
+
+  completeFingerprint(
+    fp: string,
+    jobIdOrNow?: string | number,
+    nowArg?: number,
+    expectedGen?: number,
+  ): boolean {
     const cooldownMs = this.triggers.soc.cooldown_min * 60_000;
     if (typeof jobIdOrNow === 'string') {
-      return this.db.releaseFingerprint(fp, cooldownMs, nowArg ?? this.now(), jobIdOrNow);
+      return this.db.releaseFingerprint(fp, cooldownMs, nowArg ?? this.now(), jobIdOrNow, expectedGen);
     }
     return this.db.releaseFingerprint(fp, cooldownMs, jobIdOrNow ?? this.now());
   }
 
-  /**
-   * Owner-checked Single-Flight release (P0-06): only releases if `inflight_job = jobId`.
-   */
   releaseSingleFlight(
     fp: string,
     jobId: string,
     cooldownMs: number = 0,
     now: number = this.now(),
+    expectedGen?: number,
   ): boolean {
-    return this.db.releaseFingerprint(fp, cooldownMs, now, jobId);
+    return this.db.releaseFingerprint(fp, cooldownMs, now, jobId, expectedGen);
   }
 
-  /**
-   * P0-06: Cancels inflight work and pending `group_until` on alert recovery.
-   */
   cancelFingerprint(fp: string, now: number = this.now(), expectedJobId?: string): boolean {
     return this.db.markFingerprintRecovered(fp, now, expectedJobId);
   }

@@ -162,7 +162,7 @@ struct LedgerRecord: Codable, Sendable, Identifiable {
     let undo: [UndoDescriptorStub]?
 
     var canUndo: Bool {
-        guard outcome == "ok" || outcome == "partial_undone" || outcome == "failed" else {
+        guard outcome == "ok" || outcome == "partial_undone" || outcome == "failed" || outcome == "unknown" else {
             return false
         }
         return undo?.contains(where: { !($0.undone ?? false) && !($0.irreversible ?? false) }) ?? false
@@ -246,17 +246,45 @@ struct UndoResponse: Codable, Sendable {
     let error: String?
 }
 
+struct DeliverySettings: Codable, Sendable {
+    let macIdleS: Double?
+    let macHeartbeatStaleS: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case macIdleS = "mac_idle_s"
+        case macHeartbeatStaleS = "mac_heartbeat_stale_s"
+    }
+}
+
+struct EarStatusSnapshot: Codable, Sendable {
+    let meetingId: String?
+    let ok: Bool
+    let alert: String?
+
+    enum CodingKeys: String, CodingKey {
+        case meetingId = "meeting_id"
+        case ok
+        case alert
+    }
+}
+
 struct HealthSnapshot: Codable, Sendable {
     let ok: Bool?
     let earAlert: Bool?
     let earAlertMessage: String?
+    let earStatus: EarStatusSnapshot?
+    let earStatusByMeeting: [String: EarStatusSnapshot]?
     let badge: BadgeCounts?
+    let delivery: DeliverySettings?
 
     enum CodingKeys: String, CodingKey {
         case ok
         case earAlert = "ear_alert"
         case earAlertMessage = "ear_alert_message"
+        case earStatus = "ear_status"
+        case earStatusByMeeting = "ear_status_by_meeting"
         case badge
+        case delivery
     }
 }
 

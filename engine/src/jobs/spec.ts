@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   Card,
@@ -14,6 +14,7 @@ import type {
   ExecutionOp,
   GrillQuestion,
   JobRecord,
+  JobScenario,
   ReposConfig,
   ServiceConfig,
   TriggersConfig,
@@ -74,6 +75,7 @@ export interface SpecJobPorts {
   upsertCard(input: SpecCardUpsertInput): Card;
   createJob?(job: JobRecord): void;
   updateJob?(id: string, patch: Partial<JobRecord>): void;
+  mergeJobResult?(id: string, patch: Record<string, unknown>): void;
   getJob?(id: string): JobRecord | null;
   routeService(criteria: {
     socRule?: string;
@@ -105,6 +107,22 @@ export interface SpecJobOptions {
   now?: () => number;
 }
 
+export interface PersistedRepoWorkspaceProgress {
+  repoKey: string;
+  serviceId: string;
+  repoPath: string;
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+  repoBaseSha: string;
+  headSha: string;
+  prTitle: string;
+  prBody: string;
+  prSummary: string;
+  judgments: string[];
+  completedTicketIds: string[];
+}
+
 export interface SpecSessionState {
   jobId: string;
   threadKey: string;
@@ -118,6 +136,27 @@ export interface SpecSessionState {
   codexThread: string | null;
   lastQuestions: GrillQuestion[];
   spec?: SpecPackageOutput;
+  completedTicketIds?: string[];
+  repoProgress?: Record<string, PersistedRepoWorkspaceProgress>;
+}
+
+export interface SpecAnswersResult {
+  ok: boolean;
+  outcome: 'ok' | 'failed';
+  stage: 'grill' | 'spec' | 'report';
+  card: Card;
+  dispatchCard?: Card;
+  error?: string;
+}
+
+export interface SpecApproveResult {
+  ok: boolean;
+  outcome: 'ok' | 'failed';
+  status: 'pr_ready' | 'unmatched_repo' | 'report';
+  card: Card;
+  worktreePath?: string;
+  deliverables?: DeliverableSpec[];
+  error?: string;
 }
 
 function truncate(text: string, maxLen: number): string {
@@ -127,6 +166,19 @@ function truncate(text: string, maxLen: number): string {
 
 function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 32) || 'spec';
+}
+
+/**
+ * P0-12: Canonicalizes repository path via `realpathSync` so two services pointing to the same
+ * repo (e.g. via symlink or relative path) collapse into ONE worktree, ONE branch, and ONE PR!
+ */
+export function canonicalRepoPath(repoPath: string): string {
+  const expanded = expandHomePath(repoPath);
+  try {
+    return realpathSync(expanded);
+  } catch {
+    return resolve(expanded);
+  }
 }
 
 export class SpecJobRunner {
@@ -170,6 +222,8 @@ export class SpecJobRunner {
           upsertCard: (c) => opts.ports.upsertCard(c),
           createJob: opts.ports.createJob,
           updateJob: opts.ports.updateJob,
+          getJob: opts.ports.getJob,
+          mergeJobResult: opts.ports.mergeJobResult,
           routeService: (q) => opts.ports.routeService(q),
           listServices: () => opts.ports.listServices(),
         },
@@ -180,10 +234,6 @@ export class SpecJobRunner {
       });
   }
 
-  /**
-   * P1-11: Looks up in-memory session and transparently rehydrates from persisted `db.jobs.result`
-   * so S5 survives process restarts without losing stage, spec, tickets, or codex_thread!
-   */
   getSession(jobId: string): SpecSessionState | null {
     const cached = this.sessions.get(jobId);
     if (cached) return cached;
@@ -197,26 +247,42 @@ export class SpecJobRunner {
     return null;
   }
 
+  /**
+   * P1-11: Uses `mergeJobResult` (when available) so S5 session state & ticket progress are NEVER
+   * overwritten by review/step records (and vice-versa)!
+   */
   private persistSession(
     session: SpecSessionState,
     jobState: JobRecord['state'],
     extraResult?: Record<string, unknown>,
   ): void {
     this.sessions.set(session.jobId, session);
-    this.ports.updateJob?.(session.jobId, {
-      state: jobState,
-      round: session.round,
-      codex_thread: session.codexThread,
-      heartbeat_at: this.now(),
-      result: {
-        spec_session: session,
-        stage: session.stage,
-        spec_markdown: session.spec?.spec_markdown,
-        tickets: session.spec?.tickets ?? [],
-        questions: session.lastQuestions,
-        ...(extraResult ?? {}),
-      },
-    });
+    const patch: Record<string, unknown> = {
+      spec_session: structuredClone(session),
+      stage: session.stage,
+      spec_markdown: session.spec?.spec_markdown,
+      tickets: session.spec?.tickets ?? [],
+      questions: session.lastQuestions,
+      ...(extraResult ?? {}),
+    };
+    if (this.ports.mergeJobResult) {
+      this.ports.mergeJobResult(session.jobId, patch);
+      this.ports.updateJob?.(session.jobId, {
+        state: jobState,
+        round: session.round,
+        codex_thread: session.codexThread,
+        heartbeat_at: this.now(),
+      });
+    } else {
+      const existing = this.ports.getJob?.(session.jobId)?.result ?? {};
+      this.ports.updateJob?.(session.jobId, {
+        state: jobState,
+        round: session.round,
+        codex_thread: session.codexThread,
+        heartbeat_at: this.now(),
+        result: { ...existing, ...patch },
+      });
+    }
   }
 
   private readPrompt(name: string, fallback: string): string {
@@ -246,10 +312,6 @@ export class SpecJobRunner {
     return dir;
   }
 
-  /**
-   * P1-10: Invokes `fetch_meego_context.py --url <url>` (for Meego context) AND
-   * `gather_facts.py --output-dir <dir>` with coordination JSON on stdin (NEVER `--url` to `gather_facts.py`!).
-   */
   private async preloadFacts(jobId: string, sourceUrl?: string): Promise<string> {
     if (!sourceUrl) return '';
     const artifactsDir = this.ensureSpecArtifactsDir(jobId);
@@ -262,7 +324,6 @@ export class SpecJobRunner {
 
     const parts: string[] = [];
 
-    // 1. Fetch Meego context via `fetch_meego_context.py --url <url>`
     const fetchScript = join(this.vendorDir, 'meego', 'fetch_meego_context.py');
     if (existsSync(fetchScript)) {
       const fetchArgs = [fetchScript, '--url', sourceUrl];
@@ -284,7 +345,6 @@ export class SpecJobRunner {
       }
     }
 
-    // 2. Run `gather_facts.py --output-dir <dir>` passing coordination JSON via stdin
     const gatherScript = join(this.vendorDir, 'meego', 'gather_facts.py');
     if (existsSync(gatherScript)) {
       const factsOutDir = join(artifactsDir, 'facts');
@@ -310,17 +370,15 @@ export class SpecJobRunner {
     return parts.join('\n\n');
   }
 
-  /**
-   * Step 0 -> Step ①: Start S5 Spec-to-Ship pipeline.
-   */
   async start(input: {
+    job_id?: string;
     title: string;
     source_url?: string;
     description?: string;
     service_id?: string;
   }): Promise<{ job_id: string; thread_key: string; card: Card }> {
     const nowMs = this.now();
-    const jobId = `s5_${sanitizeId(input.title)}_${nowMs}`;
+    const jobId = input.job_id ?? `s5_${sanitizeId(input.title)}_${nowMs}`;
     const threadKey = `spec:${jobId}`;
 
     const session: SpecSessionState = {
@@ -335,6 +393,8 @@ export class SpecJobRunner {
       round: 1,
       codexThread: null,
       lastQuestions: [],
+      completedTicketIds: [],
+      repoProgress: {},
     };
 
     this.ports.createJob?.({
@@ -415,14 +475,12 @@ export class SpecJobRunner {
   }
 
   /**
-   * Tap #1 continuation: receives user's answers (or `acceptAll: true`),
-   * rehydrates session from DB if needed, resumes headless `grill-with-docs`,
-   * and surfaces next Grill round, Spec card, or `🧾 Report` on failure!
+   * P1-11: Returns typed `{ ok, outcome, stage, card, dispatchCard?, error? }` so ledger accurately reflects failures!
    */
   async onAnswers(
     jobId: string,
     opts: { acceptAll?: boolean; answers?: Record<string, string> } = {},
-  ): Promise<{ stage: 'grill' | 'spec' | 'report'; card: Card; dispatchCard?: Card }> {
+  ): Promise<SpecAnswersResult> {
     const session = this.getSession(jobId);
     if (!session) {
       throw new Error(`Spec session not found: ${jobId}`);
@@ -464,6 +522,7 @@ export class SpecJobRunner {
     session.codexThread = nextRes.threadId ?? session.codexThread;
 
     if (!nextRes.ok || !nextRes.output) {
+      const errMsg = nextRes.error ?? 'grill-with-docs 续跑未返回有效结果';
       const failCard = this.ports.upsertCard({
         thread_key: session.threadKey,
         job_id: jobId,
@@ -471,7 +530,7 @@ export class SpecJobRunner {
         channel: 'decide',
         lines: [
           `🧾 【需求·${truncate(session.title, 14)}】Grill 第 ${session.round} 轮失败`,
-          `证据：${truncate(nextRes.error ?? 'grill-with-docs 续跑未返回有效结果', 68)}`,
+          `证据：${truncate(errMsg, 68)}`,
           '已做：保留当前会话上下文，未跳过澄清生成假规格',
           '最小诉求：在终端接手继续或重试',
           '因为：S5 澄清阶段失败',
@@ -481,10 +540,10 @@ export class SpecJobRunner {
           { id: 'close', label: '关闭', action: 'dismiss' },
         ],
         codex_thread: session.codexThread,
-        detail: { scenario: 's5_spec', spec_stage: 'grill', evidence: [nextRes.error ?? 'grill_resume_failed'] },
+        detail: { scenario: 's5_spec', spec_stage: 'grill', evidence: [errMsg] },
       });
-      this.persistSession(session, 'reported', { error: nextRes.error ?? 'grill_resume_failed' });
-      return { stage: 'report', card: failCard };
+      this.persistSession(session, 'reported', { error: errMsg });
+      return { ok: false, outcome: 'failed', stage: 'report', card: failCard, error: errMsg };
     }
 
     if (!nextRes.output.done && nextRes.output.questions.length > 0) {
@@ -492,11 +551,18 @@ export class SpecJobRunner {
       session.lastQuestions = nextRes.output.questions;
       const card = this.surfaceGrillCard(session, nextRes.output);
       this.persistSession(session, 'awaiting_decision');
-      return { stage: 'grill', card };
+      return { ok: true, outcome: 'ok', stage: 'grill', card };
     }
 
-    const { ok, specCard, dispatchCard } = await this.generateSpecWithOptionalDispatch(session);
-    return { stage: ok ? 'spec' : 'report', card: specCard, dispatchCard };
+    const { ok, specCard, dispatchCard, error } = await this.generateSpecWithOptionalDispatch(session);
+    return {
+      ok,
+      outcome: ok ? 'ok' : 'failed',
+      stage: ok ? 'spec' : 'report',
+      card: specCard,
+      dispatchCard,
+      error,
+    };
   }
 
   private surfaceGrillCard(session: SpecSessionState, grill: GrillRoundOutput): Card {
@@ -541,13 +607,9 @@ export class SpecJobRunner {
     });
   }
 
-  /**
-   * P1-11: NEVER synthesizes a fake "completed" spec when Codex `to-spec` fails!
-   * Surfaces a `🧾 Report` error card loudly instead.
-   */
   private async generateSpecWithOptionalDispatch(
     session: SpecSessionState,
-  ): Promise<{ ok: boolean; specCard: Card; dispatchCard?: Card }> {
+  ): Promise<{ ok: boolean; specCard: Card; dispatchCard?: Card; error?: string }> {
     const cwd = this.resolveWorkingDir(session.serviceId, `${session.title} ${session.description}`);
     const prompt = [
       'Produce the finalized technical specification with explicit test seams and scoped implementation tickets.',
@@ -579,7 +641,6 @@ export class SpecJobRunner {
 
     session.codexThread = specRes.threadId ?? session.codexThread;
 
-    // P1-11: Fail loudly with `🧾 Report` if Codex to-spec fails or returns empty spec!
     if (!specRes.ok || !specRes.output || !specRes.output.spec_markdown?.trim()) {
       const errMsg = specRes.error || 'to-spec 未返回合法的规格文档';
       const failCard = this.ports.upsertCard({
@@ -606,13 +667,35 @@ export class SpecJobRunner {
         },
       });
       this.persistSession(session, 'reported', { error: errMsg });
-      return { ok: false, specCard: failCard };
+      return { ok: false, specCard: failCard, error: errMsg };
     }
 
     const spec = specRes.output;
     session.spec = spec;
     session.stage = 'spec_review';
     session.lastQuestions = [];
+
+    // R2-01: Pin structured tickets plan (with resolved service_id) in BOTH button op params AND detail
+    // so `computeCardPayloadSha` cryptographically binds the exact ticket plan being approved!
+    const pinnedTicketPlan = spec.tickets.map((t) => {
+      const resolved = this.resolveTicketService(t, session);
+      return {
+        id: t.id,
+        title: t.title,
+        seam: t.seam,
+        service_id: resolved?.id ?? t.service_id,
+      };
+    });
+
+    const specDetail: CardDetail & { tickets?: typeof pinnedTicketPlan } = {
+      scenario: 's5_spec',
+      spec_stage: 'spec_review',
+      spec_markdown: spec.spec_markdown,
+      seam: spec.seams.join(', '),
+      service_id: session.serviceId,
+      meego_url: session.sourceUrl,
+      tickets: pinnedTicketPlan,
+    };
 
     const specCard = this.ports.upsertCard({
       thread_key: session.threadKey,
@@ -631,28 +714,30 @@ export class SpecJobRunner {
           id: 'approve_spec',
           label: '批准 spec',
           primary: true,
-          ops: [{ op: 'job.choose', params: { job_id: session.jobId, choice: 'approve_spec' } }],
+          ops: [
+            {
+              op: 'job.choose',
+              params: {
+                job_id: session.jobId,
+                choice: 'approve_spec',
+                tickets: pinnedTicketPlan,
+              },
+            },
+          ],
         },
         { id: 'edit_spec', label: '改', action: 'open_detail' },
         { id: 'terminal', label: '在终端接手', action: 'handoff_terminal' },
       ],
       links: { detail: `/cards/${encodeURIComponent(session.threadKey)}` },
       codex_thread: session.codexThread,
-      detail: {
-        scenario: 's5_spec',
-        spec_stage: 'spec_review',
-        spec_markdown: spec.spec_markdown,
-        seam: spec.seams.join(', '),
-        service_id: session.serviceId,
-        meego_url: session.sourceUrl,
-      },
+      detail: specDetail,
     });
 
-    this.persistSession(session, 'awaiting_decision');
+    this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedTicketPlan });
 
     let dispatchCard: Card | undefined;
     if (spec.needs_team_dispatch) {
-      const preview = await this.buildDispatchPreview(session.jobId, spec);
+      const preview = await this.buildDispatchPreview(session, spec);
       if (preview) {
         dispatchCard = this.ports.upsertCard({
           thread_key: `${session.threadKey}:dispatch`,
@@ -698,24 +783,37 @@ export class SpecJobRunner {
   }
 
   /**
-   * P1-10: Invokes `dispatch.mjs --input <plan-file>` WITHOUT `--preview` (default IS preview!),
-   * checks JSON `outcome`, and persists exact plan file + SHA-256 digest!
+   * P1-10: Generates the EXACT validated plan shape accepted by pinned
+   * `vendor/aiu/task-ops/skills/aiu-task-operations/scripts/dispatch.mjs` (NO `task.summary`!),
+   * runs `dispatch.mjs --input <planFile>` (default IS preview!), checks JSON `outcome`,
+   * and persists exact plan file + SHA-256 digest!
    */
   private async buildDispatchPreview(
-    jobId: string,
+    session: SpecSessionState,
     spec: SpecPackageOutput,
   ): Promise<{ outcome: string; summary: string; planFile: string; planSha: string; payload: Record<string, unknown> } | null> {
-    const artifactsDir = this.ensureSpecArtifactsDir(jobId);
+    const artifactsDir = this.ensureSpecArtifactsDir(session.jobId);
     const planFile = join(artifactsDir, 'dispatch-plan.json');
+
+    const rawAssignee =
+      this.triggers.meego.requester_email?.split('@')[0] ??
+      this.triggers.meego.user_key ??
+      'aiu-spy-owner';
+    const assignee = rawAssignee.replace(/,/g, '').trim() || 'aiu-spy-owner';
+
+    const goal = (spec.dispatch_reason || spec.summary || spec.title).trim();
     const planObj = {
-      requestId: `req_${jobId}`,
-      scope: { groupId: 'default', taskKey: sanitizeId(spec.title), action: 'create' },
+      requestId: `spy-spec-${session.jobId}`,
+      scope: {
+        groupId: 'spy-default-group',
+        taskKey: sanitizeId(spec.title),
+        action: 'create-only',
+      },
       task: {
-        title: spec.title,
-        goal: spec.summary || spec.title,
-        summary: spec.dispatch_reason || spec.summary,
-        seams: spec.seams,
-        tickets: spec.tickets,
+        title: spec.title.trim() || session.title,
+        goal,
+        assignees: [assignee],
+        preset: 'backend-development',
       },
     };
     const planContent = JSON.stringify(planObj, null, 2) + '\n';
@@ -746,7 +844,6 @@ export class SpecJobRunner {
     );
     if (!existsSync(script)) return null;
 
-    // P1-10: Default mode of dispatch.mjs IS preview (passing `--preview` fails with Unknown option!)
     const res = await this.cmd
       .run('node', [script, '--input', planFile], { timeoutMs: 20_000 })
       .catch(() => null);
@@ -755,7 +852,7 @@ export class SpecJobRunner {
     try {
       const parsed = JSON.parse(res.stdout) as { outcome?: string; summary?: string };
       const outcome = String(parsed.outcome ?? '');
-      if (!outcome || outcome === 'blocked' || outcome === 'uncertain') {
+      if (outcome !== 'preview' && outcome !== 'ready') {
         return null;
       }
       return {
@@ -771,13 +868,16 @@ export class SpecJobRunner {
   }
 
   /**
-   * P0-12: Resolves a ticket to an EXPLICIT `ServiceConfig` — NEVER silently falls back to `services[0]`.
+   * P0-12: Strictly resolves a ticket to an explicit `ServiceConfig`:
+   * - If `ticket.service_id` is explicitly provided and NOT found in `listServices()`,
+   *   treats it as UNRESOLVED (`null`) — NEVER falls through to `session.serviceId` or `services[0]`!
+   * - Only when `ticket.service_id` is empty/omitted does it check `session.serviceId` -> `routeService`.
    */
   private resolveTicketService(ticket: SpecTicket, session: SpecSessionState): ServiceConfig | null {
     const services = this.ports.listServices();
-    if (ticket.service_id?.trim()) {
-      const exact = services.find((s) => s.id === ticket.service_id.trim());
-      if (exact) return exact;
+    const explicitId = ticket.service_id?.trim() ?? '';
+    if (explicitId) {
+      return services.find((s) => s.id === explicitId) ?? null;
     }
     if (session.serviceId?.trim()) {
       const fromSession = services.find((s) => s.id === session.serviceId!.trim());
@@ -789,11 +889,47 @@ export class SpecJobRunner {
   }
 
   /**
+   * P0-12: Handles `config.bind_repo` continuation for S5: binds the exact unresolved ticket
+   * to `serviceId`, persists the updated session, and resumes `onSpecApproved()`!
+   */
+  async onRepoBound(
+    resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> },
+    serviceId: string,
+  ): Promise<SpecApproveResult> {
+    const jobId = String(resume.payload.spec_job_id ?? resume.job_id);
+    const session = this.getSession(jobId);
+    if (!session || !session.spec) {
+      throw new Error(`Spec session not found for repo binding: ${jobId}`);
+    }
+
+    const unresolvedTicketId =
+      typeof resume.payload.unresolved_ticket_id === 'string'
+        ? resume.payload.unresolved_ticket_id
+        : undefined;
+    if (unresolvedTicketId) {
+      for (const t of session.spec.tickets) {
+        if (t.id === unresolvedTicketId) {
+          t.service_id = serviceId;
+        }
+      }
+    } else if (!session.serviceId) {
+      session.serviceId = serviceId;
+    }
+
+    const specOverride =
+      typeof resume.payload.spec_markdown === 'string' && resume.payload.spec_markdown.trim()
+        ? resume.payload.spec_markdown
+        : undefined;
+
+    this.persistSession(session, 'running');
+    return this.onSpecApproved(jobId, { specMarkdownOverride: specOverride });
+  }
+
+  /**
    * Tap #2 -> Tap #3:
-   * - P1-11: Rehydrates session from DB if needed; applies `edits.spec_markdown`!
-   * - P0-12: Resolves EVERY ticket explicitly (emits `🔀` choose-repo card if unresolved — NEVER falls back to `services[0]`);
-   *   carries sequential tickets targeting the SAME repository on the SAME worktree/branch;
-   *   collects EVERY repository's `DeliverableSpec` into `detail.deliverables` and emits one `git.draft_pr` op per repository!
+   * - Groups worktrees & final PRs by CANONICAL repository path (`realpathSync`) rather than `service.id`!
+   * - Persists per-ticket progress in `spec_session` via `mergeJobResult`!
+   * - Returns typed `SpecApproveResult` (`{ ok, outcome, status, card, deliverables?, error? }`)!
    */
   async onSpecApproved(
     jobId: string,
@@ -801,7 +937,7 @@ export class SpecJobRunner {
       specMarkdownOverride?: string;
       edits?: { spec_markdown?: string; draft?: string };
     } = {},
-  ): Promise<{ ok: boolean; status?: 'pr_ready' | 'unmatched_repo' | 'report'; card: Card; worktreePath?: string; deliverables?: DeliverableSpec[] }> {
+  ): Promise<SpecApproveResult> {
     const session = this.getSession(jobId);
     if (!session || !session.spec) {
       throw new Error(`Approved spec not found for job: ${jobId}`);
@@ -831,8 +967,8 @@ export class SpecJobRunner {
             },
           ];
 
-    // P0-12: Pre-resolve EVERY ticket explicitly BEFORE starting implementation!
-    const resolvedTickets: Array<{ ticket: SpecTicket; service: ServiceConfig }> = [];
+    // Pre-resolve EVERY ticket explicitly BEFORE starting implementation
+    const resolvedTickets: Array<{ ticket: SpecTicket; service: ServiceConfig; repoKey: string }> = [];
     for (const ticket of tickets) {
       const service = this.resolveTicketService(ticket, session);
       if (!service) {
@@ -885,51 +1021,50 @@ export class SpecJobRunner {
           },
         });
         this.persistSession(session, 'awaiting_decision');
-        return { ok: false, status: 'unmatched_repo', card: chooseCard };
+        return {
+          ok: false,
+          outcome: 'failed',
+          status: 'unmatched_repo',
+          card: chooseCard,
+          error: `unresolved_ticket_service:${ticket.id}`,
+        };
       }
-      resolvedTickets.push({ ticket, service });
+      resolvedTickets.push({ ticket, service, repoKey: canonicalRepoPath(service.repo) });
     }
 
     session.stage = 'implementing';
+    session.completedTicketIds = session.completedTicketIds ?? [];
+    session.repoProgress = session.repoProgress ?? {};
     this.persistSession(session, 'running');
 
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
-    const completedSummaries: string[] = [];
     let lastThread = session.codexThread;
 
-    // Track per-repository worktree & branch so multiple tickets for the SAME repo carry forward sequentially!
-    const repoWorkspaces = new Map<
-      string,
-      {
-        service: ServiceConfig;
-        repoPath: string;
-        worktreePath: string;
-        branch: string;
-        baseBranch: string;
-        repoBaseSha: string;
-        headSha: string;
-        prTitle: string;
-        prBody: string;
-        prSummary: string;
-        judgments: string[];
-        ticketTitles: string[];
-      }
-    >();
+    // P0-12: Group workspaces strictly by CANONICAL repository path (`realpathSync`)!
+    const repoWorkspaces = new Map<string, PersistedRepoWorkspaceProgress>(
+      Object.entries(session.repoProgress),
+    );
 
-    for (const { ticket, service } of resolvedTickets) {
-      let ws = repoWorkspaces.get(service.id);
-      if (!ws) {
-        const repoPath = expandHomePath(service.repo);
-        const wtPath = join(worktreeRoot, `${jobId}-${sanitizeId(service.id)}`);
-        const branch = `spy/spec-${sanitizeId(service.id)}-${sanitizeId(jobId).slice(-8)}-${this.now() % 10000}`;
+    for (const { ticket, service, repoKey } of resolvedTickets) {
+      if (session.completedTicketIds.includes(ticket.id) && repoWorkspaces.has(repoKey)) {
+        continue;
+      }
+
+      let ws = repoWorkspaces.get(repoKey);
+      if (!ws || !existsSync(ws.worktreePath)) {
+        const repoPath = repoKey;
+        const repoTag = sanitizeId(service.id);
+        const wtPath = join(worktreeRoot, `${jobId}-${repoTag}`);
+        const branch = `spy/spec-${repoTag}-${sanitizeId(jobId).slice(-8)}-${this.now() % 10000}`;
 
         await this.worktree.fetch(repoPath);
         await this.worktree.create(repoPath, wtPath, baseBranch, branch);
         const repoBaseSha = await this.worktree.headSha(wtPath, 'HEAD');
 
         ws = {
-          service,
+          repoKey,
+          serviceId: service.id,
           repoPath,
           worktreePath: wtPath,
           branch,
@@ -940,9 +1075,11 @@ export class SpecJobRunner {
           prBody: '',
           prSummary: truncate(spec.summary || spec.title, 24),
           judgments: [],
-          ticketTitles: [],
+          completedTicketIds: [],
         };
-        repoWorkspaces.set(service.id, ws);
+        repoWorkspaces.set(repoKey, ws);
+        session.repoProgress[repoKey] = ws;
+        this.persistSession(session, 'running');
       }
 
       const syntheticDiag: DiagnoseOutput = {
@@ -963,6 +1100,7 @@ export class SpecJobRunner {
 
       const bp = await this.fixRunner.runTddRepairSteps({
         jobId,
+        episodeKey: `${session.threadKey}:${ticket.id}`,
         scenario: 's5_spec',
         threadKey: session.threadKey,
         service,
@@ -978,6 +1116,7 @@ export class SpecJobRunner {
       lastThread = bp.codexThread ?? lastThread;
 
       if (!bp.ok || !bp.pr || !bp.diffStat || !bp.commitSha) {
+        const errMsg = bp.failureReason ?? '实现失败';
         const failCard = this.ports.upsertCard({
           thread_key: session.threadKey,
           job_id: jobId,
@@ -985,8 +1124,8 @@ export class SpecJobRunner {
           channel: 'decide',
           lines: [
             `🧾 【Spec·${truncate(spec.title, 14)}】${ticket.id} 未能在 2 轮内通过`,
-            `证据：${truncate(bp.failureReason ?? '实现失败', 68)}`,
-            `已做：已完成 ${completedSummaries.length}/${tickets.length} 个 ticket，保留 worktree`,
+            `证据：${truncate(errMsg, 68)}`,
+            `已做：已完成 ${session.completedTicketIds.length}/${tickets.length} 个 ticket，保留 worktree`,
             '最小诉求：接手 worktree 排查剩余问题',
             '因为：S5 实现阶段触及 2 轮门禁上限',
           ],
@@ -1000,12 +1139,19 @@ export class SpecJobRunner {
             spec_stage: 'implementing',
             worktree_path: ws.worktreePath,
             spec_markdown: effectiveMarkdown,
-            evidence: [bp.failureReason ?? 'failed'],
+            evidence: [errMsg],
           },
         });
         session.codexThread = lastThread;
-        this.persistSession(session, 'reported', { error: bp.failureReason ?? 'failed' });
-        return { ok: false, status: 'report', card: failCard, worktreePath: ws.worktreePath };
+        this.persistSession(session, 'reported', { error: errMsg });
+        return {
+          ok: false,
+          outcome: 'failed',
+          status: 'report',
+          card: failCard,
+          worktreePath: ws.worktreePath,
+          error: errMsg,
+        };
       }
 
       ws.headSha = bp.commitSha;
@@ -1013,11 +1159,13 @@ export class SpecJobRunner {
       ws.prSummary = bp.pr.summary;
       ws.prBody = ws.prBody ? `${ws.prBody}\n\n### ${ticket.id}: ${ticket.title}\n${bp.pr.body}` : bp.pr.body;
       ws.judgments.push(...bp.reviewJudgments);
-      ws.ticketTitles.push(`${ticket.id}:${ticket.title}`);
-      completedSummaries.push(`${ticket.id}:${ticket.title}`);
+      ws.completedTicketIds.push(ticket.id);
+      session.completedTicketIds.push(ticket.id);
+      session.repoProgress[repoKey] = ws;
+      session.codexThread = lastThread;
+      this.persistSession(session, 'running');
     }
 
-    // P0-12: Build complete DeliverableSpec collection across EVERY touched repository!
     const deliverables: DeliverableSpec[] = [];
     const prOps: ExecutionOp[] = [];
     let totalFiles = 0;
@@ -1035,7 +1183,7 @@ export class SpecJobRunner {
       writeFileSync(bodyFile, ws.prBody, 'utf8');
 
       const deliverable: DeliverableSpec = {
-        service_id: ws.service.id,
+        service_id: ws.serviceId,
         repo_path: ws.repoPath,
         worktree_path: ws.worktreePath,
         branch: ws.branch,
@@ -1057,14 +1205,14 @@ export class SpecJobRunner {
       totalInsertions += fullStat.insertions;
       totalDeletions += fullStat.deletions;
       allJudgments.push(...ws.judgments);
-      combinedDiffs.push(`# Repo: ${ws.service.id} (${ws.branch})\n${fullStat.diff}`);
+      combinedDiffs.push(`# Repo: ${ws.serviceId} (${ws.branch})\n${fullStat.diff}`);
 
       prOps.push({
         op: 'git.draft_pr',
         grant_kind: 'git.draft_pr',
-        target: ws.service.id,
+        target: ws.serviceId,
         params: {
-          service_id: ws.service.id,
+          service_id: ws.serviceId,
           repo_path: ws.repoPath,
           worktree_path: ws.worktreePath,
           branch: ws.branch,
@@ -1141,6 +1289,7 @@ export class SpecJobRunner {
 
     return {
       ok: true,
+      outcome: 'ok',
       status: 'pr_ready',
       card: prCard,
       worktreePath: primaryDeliverable.worktree_path,

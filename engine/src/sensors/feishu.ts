@@ -24,6 +24,7 @@ const ENGINE_ROOT = resolveEngineRoot(MODULE_DIR);
 
 const MAX_SEEN_CACHE = 5_000;
 const MAX_CHAT_PAGES = 5;
+const MAX_CHAT_LIST_PAGES = 20;
 
 export interface FeishuChatSummary {
   chat_id: string;
@@ -129,6 +130,7 @@ export interface FeishuSensorOptions {
 interface ChatCursorState {
   ts: number;
   msg_id?: string;
+  resume_page_token?: string;
 }
 
 class BoundedSeenCache {
@@ -186,6 +188,25 @@ export function toTimestampMs(val: unknown): number {
 }
 
 /**
+ * P1-05: Checks whether a parsed `lark-cli` response actually contains a recognized list envelope
+ * (prevents empty `{}` or error objects `{ code: 9999 }` from masquerading as an empty chat!).
+ */
+export function isRecognizedLarkListEnvelope(payload: unknown): boolean {
+  if (Array.isArray(payload)) return true;
+  if (!payload || typeof payload !== 'object') return false;
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.code === 'number' && obj.code !== 0) return false;
+  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
+  const keys = ['items', 'chats', 'messages', 'groups', 'events', 'feed_group_items', 'feed_groups'];
+  for (const k of keys) {
+    if (Array.isArray(obj[k]) || (data && Array.isArray(data[k]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * P1-05: Shared `lark-cli` JSON envelope normalizer used across `sensors/feishu.ts`,
  * `sensors/clock.ts`, and `jobs/reply.ts`. Handles bare arrays, top-level keys, and `data.*` envelopes.
  */
@@ -225,9 +246,10 @@ export function extractLarkPageToken(payload: unknown): string | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const obj = payload as Record<string, unknown>;
   const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
-  const hasMore = Boolean(obj.has_more ?? data?.has_more ?? false);
+  const rawHasMore = obj.has_more ?? data?.has_more;
+  const hasMore = rawHasMore === undefined ? true : Boolean(rawHasMore);
   const token = obj.page_token ?? data?.page_token;
-  if (typeof token === 'string' && token.trim() && (hasMore || obj.has_more === undefined)) {
+  if (hasMore && typeof token === 'string' && token.trim()) {
     return token.trim();
   }
   return null;
@@ -244,6 +266,10 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
       return {
         ts: typeof obj.ts === 'number' && Number.isFinite(obj.ts) ? obj.ts : 0,
         msg_id: typeof obj.msg_id === 'string' && obj.msg_id.trim() ? obj.msg_id.trim() : undefined,
+        resume_page_token:
+          typeof obj.resume_page_token === 'string' && obj.resume_page_token.trim()
+            ? obj.resume_page_token.trim()
+            : undefined,
       };
     }
   }
@@ -256,6 +282,32 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
 
 function formatChatCursor(state: ChatCursorState): string {
   return JSON.stringify(state);
+}
+
+/**
+ * P0-07: Deterministic total ordering over `(create_time, message_id)` so same-millisecond
+ * messages never get dropped by `ts <= prevCursor.ts`.
+ */
+function compareMessageTuple(
+  a: { ts: number; msgId: string },
+  b: { ts: number; msgId: string },
+): number {
+  if (a.ts !== b.ts) return a.ts - b.ts;
+  if (a.msgId === b.msgId) return 0;
+  return a.msgId < b.msgId ? -1 : 1;
+}
+
+function isAtOrBeforeCursor(msg: FeishuRawMessage, cursor: ChatCursorState): boolean {
+  if (cursor.msg_id && msg.message_id === cursor.msg_id) {
+    return true;
+  }
+  if (cursor.ts > 0 && msg.create_time > 0) {
+    if (msg.create_time < cursor.ts) return true;
+    if (msg.create_time === cursor.ts && cursor.msg_id) {
+      return msg.message_id <= cursor.msg_id;
+    }
+  }
+  return false;
 }
 
 export function extractLarkMessageText(raw: Record<string, unknown>): string {
@@ -393,6 +445,11 @@ export function parseSocAlertMessage(
   };
 }
 
+interface DeferredAmbiguousItem {
+  event: IncomingReplyEvent;
+  onOutcome: (ok: boolean) => void;
+}
+
 export class FeishuSensor implements FreshnessProbe {
   private readonly triggers: TriggersConfig;
   private readonly cmd: CommandRunner;
@@ -406,7 +463,6 @@ export class FeishuSensor implements FreshnessProbe {
   private readonly now: () => number;
 
   private readonly vipIds = new Set<string>();
-  // P2-03: Bounded LRU cache recorded ONLY AFTER successful dispatch (paired with DB `hasProcessedEvent`)
   private readonly seenMessages = new BoundedSeenCache(MAX_SEEN_CACHE);
   private lastAtMeSweepAt = 0;
 
@@ -444,14 +500,22 @@ export class FeishuSensor implements FreshnessProbe {
     this.seenMessages.add(extId);
   }
 
+  /**
+   * P1-05: Consistently appends configured `--profile <app_profile>` on sensor reads
+   * so reads and outbound writes use the exact same Lark identity/profile!
+   */
   private async runLarkCli(args: string[]): Promise<unknown> {
-    const res = await this.cmd.run(this.larkCliBin, args, { timeoutMs: 25_000 });
+    const finalArgs = [...args];
+    if (this.triggers.feishu.app_profile && !finalArgs.includes('--profile')) {
+      finalArgs.push('--profile', this.triggers.feishu.app_profile);
+    }
+    const res = await this.cmd.run(this.larkCliBin, finalArgs, { timeoutMs: 25_000 });
     if (res.code !== 0) {
-      throw new Error(`lark-cli ${args.join(' ')} failed (${res.code}): ${res.stderr.trim()}`);
+      throw new Error(`lark-cli ${finalArgs.join(' ')} failed (${res.code}): ${res.stderr.trim()}`);
     }
     const parsed = safeJsonParse(res.stdout);
     if (parsed === null && res.stdout.trim().length > 0) {
-      throw new Error(`lark-cli ${args.join(' ')} returned invalid JSON`);
+      throw new Error(`lark-cli ${finalArgs.join(' ')} returned invalid JSON`);
     }
     return parsed;
   }
@@ -478,7 +542,8 @@ export class FeishuSensor implements FreshnessProbe {
 
   /**
    * P1-06: Match an incoming non-self, non-bot message against ALL active waits in the chat.
-   * Respects `after_msg_id`, `sent_at` ordering, `target_user`, and `thread_id`/`parent_id`.
+   * When multiple waits exist in the same chat, requires an UNAMBIGUOUS respondent/thread/parent match
+   * (NEVER blindly consumes the oldest wait on an unrelated message!).
    */
   private selectMatchingWait(msg: FeishuRawMessage, waits: WaitRecord[]): WaitRecord | null {
     if (waits.length === 0) return null;
@@ -493,7 +558,6 @@ export class FeishuSensor implements FreshnessProbe {
 
       let score = 0;
 
-      // Exact reply to our question message ID is the strongest signal
       if (msg.parent_id && msg.parent_id === w.after_msg_id) {
         score += 100;
       }
@@ -521,6 +585,14 @@ export class FeishuSensor implements FreshnessProbe {
       return (a.wait.sent_at ?? 0) - (b.wait.sent_at ?? 0);
     });
 
+    // P1-06: With >1 active wait in this chat, require an unambiguous positive match (no blind tie-break!)
+    if (waits.length > 1) {
+      const top = scored[0]!;
+      const second = scored[1];
+      if (top.score === 0) return null;
+      if (second && second.score === top.score) return null;
+    }
+
     return scored[0]!.wait;
   }
 
@@ -539,14 +611,62 @@ export class FeishuSensor implements FreshnessProbe {
   }
 
   /**
-   * P0-07: Fetch incremental chat messages paging back to `prevCursor` (bounded by MAX_CHAT_PAGES).
+   * P0-07: Pages through ALL `+chat-list` pages using `--page-token`.
+   */
+  private async fetchAllChats(): Promise<FeishuChatSummary[]> {
+    const byId = new Map<string, FeishuChatSummary>();
+    let pageToken: string | null = null;
+
+    for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
+      const args = [
+        'im',
+        '+chat-list',
+        '--types=p2p,group',
+        '--sort-type',
+        'ByActiveTimeDesc',
+        '--exclude-muted',
+        '--json',
+      ];
+      if (pageToken) {
+        args.push('--page-token', pageToken);
+      }
+      const chatListRaw = await this.runLarkCli(args);
+      for (const c of extractLarkItems(chatListRaw)) {
+        const chatId = String(c.chat_id ?? c.id ?? '').trim();
+        if (!chatId) continue;
+        const isMuted = Boolean(c.is_muted ?? c.muted);
+        if (this.triggers.feishu.ignore.muted && isMuted) continue;
+        const rawTime = c.last_message_time ?? c.updated_at ?? c.last_active_time;
+        const parsedTime = rawTime !== undefined && rawTime !== null && rawTime !== '' ? toTimestampMs(rawTime) : 0;
+        const chatType = String(c.chat_type ?? c.chat_mode ?? 'group').trim() || 'group';
+        byId.set(chatId, {
+          chat_id: chatId,
+          name: typeof c.name === 'string' ? c.name : undefined,
+          chat_type: chatType,
+          last_message_time: parsedTime > 0 ? parsedTime : null,
+          is_muted: isMuted,
+        });
+      }
+      const nextToken = extractLarkPageToken(chatListRaw);
+      if (!nextToken || nextToken === pageToken) break;
+      pageToken = nextToken;
+    }
+
+    return [...byId.values()];
+  }
+
+  /**
+   * P0-07: Fetches incremental chat messages paging back to `prevCursor`, breaking timestamp ties
+   * via `(ts, msgId)` tuple comparison, and returning `pendingPageToken` if `MAX_CHAT_PAGES` was hit
+   * so we never advance the cursor across an unread gap!
    */
   private async fetchIncrementalChatMessages(
     chat: FeishuChatSummary,
     prevCursor: ChatCursorState | null,
-  ): Promise<FeishuRawMessage[]> {
+  ): Promise<{ messages: FeishuRawMessage[]; pendingPageToken?: string }> {
     const collected: FeishuRawMessage[] = [];
-    let pageToken: string | null = null;
+    let pageToken: string | null = prevCursor?.resume_page_token ?? null;
+    let pendingPageToken: string | undefined;
 
     for (let page = 0; page < MAX_CHAT_PAGES; page++) {
       const args = ['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json'];
@@ -560,133 +680,174 @@ export class FeishuSensor implements FreshnessProbe {
       for (const row of rows) {
         const msg = normalizeLarkMessage(row, chat.chat_id, chat.chat_type);
         if (!msg) continue;
-        if (prevCursor?.msg_id && msg.message_id === prevCursor.msg_id) {
-          reachedCursor = true;
-          continue;
-        }
-        if (prevCursor && prevCursor.ts > 0 && msg.create_time > 0 && msg.create_time <= prevCursor.ts) {
+        if (prevCursor && isAtOrBeforeCursor(msg, prevCursor)) {
           reachedCursor = true;
           continue;
         }
         collected.push(msg);
       }
 
-      if (reachedCursor) break;
+      if (reachedCursor) {
+        pendingPageToken = undefined;
+        break;
+      }
+
       const nextToken = extractLarkPageToken(raw);
-      if (!nextToken || nextToken === pageToken) break;
+      if (!nextToken || nextToken === pageToken) {
+        pendingPageToken = undefined;
+        break;
+      }
       pageToken = nextToken;
+      if (page === MAX_CHAT_PAGES - 1) {
+        pendingPageToken = nextToken;
+      }
     }
 
-    // Deduplicate within page results and sort oldest-first
     const byId = new Map<string, FeishuRawMessage>();
     for (const m of collected) {
       byId.set(m.message_id, m);
     }
-    return [...byId.values()].sort((a, b) => a.create_time - b.create_time);
+    const messages = [...byId.values()].sort((a, b) =>
+      compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+    );
+    return { messages, pendingPageToken };
   }
 
   /**
-   * P0-07: L0 20s poll normalizing documented `lark-cli im +chat-list` rows (`chat_mode`, missing timestamp).
-   * Unseen chats or chats without an activity timestamp are ALWAYS fetched, and the per-chat cursor
-   * advances ONLY AFTER successful message processing.
+   * P0-07: Pages all chats, fetches unseen/timestamp-less chats, and advances each chat's cursor
+   * strictly through CONTIGUOUS successfully processed message IDs (even when ambiguous messages
+   * are deferred into the batched L1 triage call!).
    */
   async pollChats(): Promise<{ chatsChecked: number; messagesProcessed: number; triaged: number }> {
-    const chatListRaw = await this.runLarkCli([
-      'im',
-      '+chat-list',
-      '--types=p2p,group',
-      '--sort-type',
-      'ByActiveTimeDesc',
-      '--exclude-muted',
-      '--json',
-    ]);
-
-    const chats: FeishuChatSummary[] = extractLarkItems(chatListRaw)
-      .map((c) => {
-        const rawTime = c.last_message_time ?? c.updated_at ?? c.last_active_time;
-        const parsedTime = rawTime !== undefined && rawTime !== null && rawTime !== '' ? toTimestampMs(rawTime) : 0;
-        const chatType = String(c.chat_type ?? c.chat_mode ?? 'group').trim() || 'group';
-        return {
-          chat_id: String(c.chat_id ?? c.id ?? '').trim(),
-          name: typeof c.name === 'string' ? c.name : undefined,
-          chat_type: chatType,
-          last_message_time: parsedTime > 0 ? parsedTime : null,
-          is_muted: Boolean(c.is_muted ?? c.muted),
-        };
-      })
-      .filter((c) => Boolean(c.chat_id) && (!this.triggers.feishu.ignore.muted || !c.is_muted));
+    const chats = await this.fetchAllChats();
 
     let chatsChecked = 0;
     let messagesProcessed = 0;
-    const ambiguousBatch: Array<{
-      event: IncomingReplyEvent;
+    const ambiguousBatch: DeferredAmbiguousItem[] = [];
+
+    interface ChatCommitTracker {
       cursorKey: string;
-      cursorState: ChatCursorState;
-    }> = [];
+      prevCursor: ChatCursorState | null;
+      chatLastTime: number | null;
+      pendingPageToken?: string;
+      entries: Array<{ msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' }>;
+    }
+    const trackers: ChatCommitTracker[] = [];
 
     for (const chat of chats) {
       const cursorKey = `feishu:chat:${chat.chat_id}`;
       const prevCursor = parseChatCursor(this.ports.getCursor(cursorKey));
 
-      // Skip ONLY if we have a previous cursor AND the chat reports a timestamp <= cursor timestamp
-      if (prevCursor && chat.last_message_time !== null && chat.last_message_time <= prevCursor.ts) {
+      // Skip ONLY if we have a completed cursor (no pending page gap) AND chat reports a strictly older timestamp!
+      // Same-millisecond timestamps are NOT skipped so tie arrivals are never dropped!
+      if (
+        prevCursor &&
+        !prevCursor.resume_page_token &&
+        chat.last_message_time !== null &&
+        chat.last_message_time < prevCursor.ts
+      ) {
         continue;
       }
 
       chatsChecked++;
-      let messages: FeishuRawMessage[];
+      let fetched: { messages: FeishuRawMessage[]; pendingPageToken?: string };
       try {
-        messages = await this.fetchIncrementalChatMessages(chat, prevCursor);
+        fetched = await this.fetchIncrementalChatMessages(chat, prevCursor);
       } catch {
-        // Transient fetch error -> do not advance cursor; retry next poll
         continue;
       }
 
-      let maxTime = prevCursor?.ts ?? 0;
-      let lastMsgId = prevCursor?.msg_id;
-      let chatFailed = false;
-      let hasDeferredAmbiguous = false;
+      const tracker: ChatCommitTracker = {
+        cursorKey,
+        prevCursor,
+        chatLastTime: chat.last_message_time,
+        pendingPageToken: fetched.pendingPageToken,
+        entries: [],
+      };
+      trackers.push(tracker);
 
-      for (const msg of messages) {
+      for (const msg of fetched.messages) {
         if (!msg.chat_type && chat.chat_type) {
           msg.chat_type = chat.chat_type;
         }
+        const entry: { msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' } = {
+          msg,
+          status: 'ok',
+        };
+        tracker.entries.push(entry);
+
         const pendingBefore = ambiguousBatch.length;
         try {
-          const processed = await this.processMessage(msg, ambiguousBatch, cursorKey);
+          const processed = await this.processMessage(msg, ambiguousBatch, (ok) => {
+            entry.status = ok ? 'ok' : 'failed';
+          });
           if (processed) messagesProcessed++;
           if (ambiguousBatch.length > pendingBefore) {
-            hasDeferredAmbiguous = true;
-          } else {
-            if (msg.create_time > maxTime) maxTime = msg.create_time;
-            lastMsgId = msg.message_id;
+            entry.status = 'deferred';
           }
         } catch {
-          // P2-03: Stop advancing this chat's cursor at the failed message so next poll retries it!
-          chatFailed = true;
+          entry.status = 'failed';
           break;
         }
       }
+    }
 
-      if (!chatFailed && !hasDeferredAmbiguous) {
-        const finalTs = Math.max(maxTime, chat.last_message_time ?? 0);
-        if (finalTs > (prevCursor?.ts ?? 0) || (lastMsgId && lastMsgId !== prevCursor?.msg_id) || !prevCursor) {
-          this.ports.setCursor(
-            cursorKey,
-            formatChatCursor({ ts: finalTs, msg_id: lastMsgId }),
-            this.now(),
-          );
-        }
-      } else if (!chatFailed && (maxTime > (prevCursor?.ts ?? 0) || (lastMsgId && lastMsgId !== prevCursor?.msg_id))) {
+    // Flush batched L1 triage BEFORE committing contiguous cursors!
+    const triaged = await this.flushAmbiguousBatch(ambiguousBatch);
+
+    for (const tracker of trackers) {
+      // If pagination hit MAX_CHAT_PAGES before reaching prevCursor, persist resume_page_token
+      // without advancing past the unread older gap!
+      if (tracker.pendingPageToken) {
         this.ports.setCursor(
-          cursorKey,
-          formatChatCursor({ ts: maxTime, msg_id: lastMsgId }),
+          tracker.cursorKey,
+          formatChatCursor({
+            ts: tracker.prevCursor?.ts ?? 0,
+            msg_id: tracker.prevCursor?.msg_id,
+            resume_page_token: tracker.pendingPageToken,
+          }),
+          this.now(),
+        );
+        continue;
+      }
+
+      // Compute longest contiguous prefix of `'ok'` messages!
+      let contiguousMaxTs = tracker.prevCursor?.ts ?? 0;
+      let contiguousMsgId = tracker.prevCursor?.msg_id;
+      let allSucceeded = true;
+
+      for (const e of tracker.entries) {
+        if (e.status !== 'ok') {
+          allSucceeded = false;
+          break;
+        }
+        const curTuple = { ts: contiguousMaxTs, msgId: contiguousMsgId ?? '' };
+        const nextTuple = { ts: e.msg.create_time, msgId: e.msg.message_id };
+        if (compareMessageTuple(nextTuple, curTuple) > 0 || !contiguousMsgId) {
+          contiguousMaxTs = Math.max(contiguousMaxTs, e.msg.create_time);
+          contiguousMsgId = e.msg.message_id;
+        }
+      }
+
+      if (allSucceeded && tracker.chatLastTime !== null && tracker.chatLastTime > contiguousMaxTs) {
+        contiguousMaxTs = tracker.chatLastTime;
+      }
+
+      const changed =
+        !tracker.prevCursor ||
+        Boolean(tracker.prevCursor.resume_page_token) ||
+        contiguousMaxTs > tracker.prevCursor.ts ||
+        (contiguousMsgId !== undefined && contiguousMsgId !== tracker.prevCursor.msg_id);
+
+      if (changed && (allSucceeded || contiguousMsgId !== tracker.prevCursor?.msg_id || contiguousMaxTs > (tracker.prevCursor?.ts ?? 0))) {
+        this.ports.setCursor(
+          tracker.cursorKey,
+          formatChatCursor({ ts: contiguousMaxTs, msg_id: contiguousMsgId }),
           this.now(),
         );
       }
     }
 
-    const triaged = await this.flushAmbiguousBatch(ambiguousBatch);
     return { chatsChecked, messagesProcessed, triaged };
   }
 
@@ -694,15 +855,9 @@ export class FeishuSensor implements FreshnessProbe {
    * L0 120s sweep: @me search + starred/flagged handoff + VIP feed group refresh.
    */
   async sweepAtMeAndFlags(): Promise<{ atMeCount: number; flaggedCount: number }> {
-    await this.refreshVipFeedGroup().catch(() => {
-      // non-fatal if user has no feed groups configured
-    });
+    await this.refreshVipFeedGroup().catch(() => {});
 
-    const ambiguousBatch: Array<{
-      event: IncomingReplyEvent;
-      cursorKey: string;
-      cursorState: ChatCursorState;
-    }> = [];
+    const ambiguousBatch: DeferredAmbiguousItem[] = [];
     let atMeCount = 0;
     let flaggedCount = 0;
 
@@ -715,8 +870,10 @@ export class FeishuSensor implements FreshnessProbe {
       const atMeMsgs = extractLarkItems(atMeRaw)
         .map((m) => normalizeLarkMessage(m))
         .filter((m): m is FeishuRawMessage => m !== null)
-        .filter((m) => m.create_time === 0 || m.create_time > prevAtMe)
-        .sort((a, b) => a.create_time - b.create_time);
+        .filter((m) => m.create_time === 0 || m.create_time >= prevAtMe)
+        .sort((a, b) =>
+          compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+        );
 
       for (const msg of atMeMsgs) {
         msg.is_at_me = true;
@@ -746,8 +903,10 @@ export class FeishuSensor implements FreshnessProbe {
         const flaggedMsgs = extractLarkItems(flagRaw)
           .map((m) => normalizeLarkMessage(m))
           .filter((m): m is FeishuRawMessage => m !== null)
-          .filter((m) => m.create_time === 0 || m.create_time > prevFlag)
-          .sort((a, b) => a.create_time - b.create_time);
+          .filter((m) => m.create_time === 0 || m.create_time >= prevFlag)
+          .sort((a, b) =>
+            compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+          );
 
         for (const msg of flaggedMsgs) {
           msg.is_starred = true;
@@ -820,30 +979,26 @@ export class FeishuSensor implements FreshnessProbe {
    */
   async processMessage(
     msg: FeishuRawMessage,
-    ambiguousBatch?: Array<{ event: IncomingReplyEvent; cursorKey: string; cursorState: ChatCursorState }>,
-    cursorKey?: string,
+    ambiguousBatch?: DeferredAmbiguousItem[],
+    onDeferredOutcome?: (ok: boolean) => void,
   ): Promise<boolean> {
     if (this.isAlreadyProcessed(msg.message_id)) return false;
 
-    // 1. Self-message detection: NEVER trigger jobs; immediately auto-collapse open cards for this chat.
     if (msg.sender_id && msg.sender_id === this.selfUserId) {
       await this.ports.onSelfReply(msg.chat_id, msg.message_id);
       this.markProcessed(msg.message_id);
       return true;
     }
 
-    // 2. P1-06: Active wait-reply detection across ALL waits in this chat (ignoring bots/older/wrong-thread/wrong-user).
     const activeWaits = this.getActiveWaitsForChat(msg.chat_id);
     const matchedWait = this.selectMatchingWait(msg, activeWaits);
     if (matchedWait) {
       await this.ports.onWaitReply(matchedWait, msg.text, msg.message_id);
-      // Consume wait & mark processed ONLY AFTER continuation succeeds!
       this.ports.consumeWait?.(matchedWait.job_id);
       this.markProcessed(msg.message_id);
       return true;
     }
 
-    // 3. SOC alert chat routing (takes precedence even if sender is a bot)
     if (this.triggers.soc.chats.includes(msg.chat_id)) {
       const alert = parseSocAlertMessage(msg, this.triggers.soc);
       await this.ports.onSocAlert(alert);
@@ -851,7 +1006,6 @@ export class FeishuSensor implements FreshnessProbe {
       return true;
     }
 
-    // 4. Meego push routing (allowed from Meego bot sender)
     const meegoRegex = new RegExp(this.triggers.meego.url_regex, 'i');
     const meegoMatch = msg.text.match(meegoRegex);
     const isMeegoSender =
@@ -872,7 +1026,6 @@ export class FeishuSensor implements FreshnessProbe {
       return true;
     }
 
-    // 5. Ignore bots & configured chatter patterns
     if (this.triggers.feishu.ignore.bots && (msg.sender_type === 'bot' || msg.sender_type === 'app')) {
       this.markProcessed(msg.message_id);
       return false;
@@ -882,7 +1035,6 @@ export class FeishuSensor implements FreshnessProbe {
       return false;
     }
 
-    // 6. Normal DM / @me / VIP -> S1 reply event (or batched L1 triage if ambiguous)
     const isAtMe =
       Boolean(msg.is_at_me) || Boolean(msg.mentions && msg.mentions.includes(this.selfUserId));
     const isDm = msg.chat_type === 'p2p';
@@ -908,8 +1060,7 @@ export class FeishuSensor implements FreshnessProbe {
     if (heuristic.intent === 'ambiguous' && ambiguousBatch && this.codex) {
       ambiguousBatch.push({
         event,
-        cursorKey: cursorKey ?? `feishu:chat:${msg.chat_id}`,
-        cursorState: { ts: msg.create_time, msg_id: msg.message_id },
+        onOutcome: onDeferredOutcome ?? (() => {}),
       });
       return true;
     }
@@ -942,17 +1093,19 @@ export class FeishuSensor implements FreshnessProbe {
     };
   }
 
-  /**
-   * Batched L1 ambiguous-intent triage:
-   * Merges ALL uncertain messages from a poll cycle into at most ONE ephemeral read-only codex call.
-   * Performs 0 codex calls when quiet (empty batch).
-   */
   async triageAmbiguousBatch(
     messages: IncomingReplyEvent[],
   ): Promise<Map<string, TriageItemResult>> {
+    const res = await this.runTriageBatch(messages);
+    return res.items;
+  }
+
+  private async runTriageBatch(
+    messages: IncomingReplyEvent[],
+  ): Promise<{ ok: boolean; items: Map<string, TriageItemResult> }> {
     const out = new Map<string, TriageItemResult>();
     if (messages.length === 0 || !this.codex) {
-      return out;
+      return { ok: true, items: out };
     }
 
     const promptPath = join(this.promptsDir, 'triage.md');
@@ -972,31 +1125,47 @@ export class FeishuSensor implements FreshnessProbe {
     }));
 
     const prompt = `${template}\n\n## Messages Batch\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\``;
-    const res = await this.codex.exec<{ items: TriageItemResult[] }>({
-      cwd: this.codexCwd,
-      sandbox: 'read-only',
-      ephemeral: true,
-      skipGitRepoCheck: true,
-      outputSchemaPath: existsSync(schemaPath) ? schemaPath : undefined,
-      prompt,
-      model: this.triggers.codex?.model,
-    });
+    let res: { ok: boolean; output: { items: TriageItemResult[] } | null };
+    try {
+      res = await this.codex.exec<{ items: TriageItemResult[] }>({
+        cwd: this.codexCwd,
+        sandbox: 'read-only',
+        ephemeral: true,
+        skipGitRepoCheck: true,
+        outputSchemaPath: existsSync(schemaPath) ? schemaPath : undefined,
+        prompt,
+        model: this.triggers.codex?.model,
+      });
+    } catch {
+      return { ok: false, items: out };
+    }
 
-    if (res.ok && res.output && Array.isArray(res.output.items)) {
-      for (const item of res.output.items) {
-        if (item && typeof item.ext_id === 'string') {
-          out.set(item.ext_id, item);
-        }
+    if (!res.ok || !res.output || !Array.isArray(res.output.items)) {
+      return { ok: false, items: out };
+    }
+
+    for (const item of res.output.items) {
+      if (item && typeof item.ext_id === 'string') {
+        out.set(item.ext_id, item);
       }
     }
-    return out;
+    return { ok: true, items: out };
   }
 
-  private async flushAmbiguousBatch(
-    batch: Array<{ event: IncomingReplyEvent; cursorKey: string; cursorState: ChatCursorState }>,
-  ): Promise<number> {
+  private async flushAmbiguousBatch(batch: DeferredAmbiguousItem[]): Promise<number> {
     if (batch.length === 0) return 0;
-    const results = await this.triageAmbiguousBatch(batch.map((b) => b.event));
+    const triage = await this.runTriageBatch(batch.map((b) => b.event));
+    if (!triage.ok) {
+      // P0-07: If batched L1 triage fails/times out, mark every deferred item failed so
+      // per-chat cursors stop strictly BEFORE the failed message and retry cleanly next poll!
+      for (const item of batch) {
+        item.onOutcome(false);
+      }
+      return 0;
+    }
+
+    const results = triage.items;
+    let processed = 0;
 
     for (const item of batch) {
       const msg = item.event;
@@ -1004,7 +1173,8 @@ export class FeishuSensor implements FreshnessProbe {
       if (classified) {
         if (classified.intent === 'chatter' && !classified.needs_reply) {
           this.markProcessed(msg.ext_id);
-          this.ports.setCursor(item.cursorKey, formatChatCursor(item.cursorState), this.now());
+          item.onOutcome(true);
+          processed++;
           continue;
         }
         msg.intent_hint = classified.intent;
@@ -1015,36 +1185,78 @@ export class FeishuSensor implements FreshnessProbe {
       try {
         await this.ports.onReplyMessage(msg);
         this.markProcessed(msg.ext_id);
-        this.ports.setCursor(item.cursorKey, formatChatCursor(item.cursorState), this.now());
+        item.onOutcome(true);
+        processed++;
       } catch {
-        // Leave unprocessed so next poll retries
+        item.onOutcome(false);
       }
     }
 
-    return batch.length;
+    return processed;
   }
 
   /**
    * P1-05: FreshnessProbe implementation returning structured `FreshnessCheckResult`:
-   * - `{ status: 'stale', reason }` when the user already replied in Feishu
-   * - `{ status: 'fresh' }` when verified no self-reply occurred after `afterMsgId`
-   * - `{ status: 'unavailable', reason }` when `lark-cli` fails (NEVER swallows errors as `false`!)
+   * - Requires configured `selfUserId`
+   * - Validates `+chat-messages-list` response envelope (rejects unrecognized/empty envelope as `unavailable`)
+   * - Pages back until `afterMsgId` is located! If anchor is unreachable across pages, returns `unavailable`!
    */
   async hasHumanReply(chatId: string, afterMsgId: string): Promise<FreshnessCheckResult> {
+    if (!this.selfUserId || !this.selfUserId.trim()) {
+      return { status: 'unavailable', reason: '未配置 selfUserId，无法核验是否已手动回复' };
+    }
     try {
-      const raw = await this.runLarkCli([
-        'im',
-        '+chat-messages-list',
-        '--chat-id',
-        chatId,
-        '--json',
-      ]);
-      const msgs = extractLarkItems(raw)
-        .map((m) => normalizeLarkMessage(m, chatId))
-        .filter((m): m is FeishuRawMessage => m !== null)
-        .sort((a, b) => a.create_time - b.create_time);
+      const collected: FeishuRawMessage[] = [];
+      let pageToken: string | null = null;
+      let anchorFound = !afterMsgId;
+      let truncatedBeforeAnchor = false;
 
-      const idx = msgs.findIndex((m) => m.message_id === afterMsgId);
+      for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+        const args = ['im', '+chat-messages-list', '--chat-id', chatId, '--json'];
+        if (pageToken) {
+          args.push('--page-token', pageToken);
+        }
+        const raw = await this.runLarkCli(args);
+        if (!isRecognizedLarkListEnvelope(raw)) {
+          return { status: 'unavailable', reason: '飞书消息列表返回格式不可识别' };
+        }
+        const rows = extractLarkItems(raw);
+        for (const r of rows) {
+          const norm = normalizeLarkMessage(r, chatId);
+          if (!norm) continue;
+          collected.push(norm);
+          if (afterMsgId && norm.message_id === afterMsgId) {
+            anchorFound = true;
+          }
+        }
+        if (anchorFound) break;
+
+        const nextToken = extractLarkPageToken(raw);
+        if (!nextToken || nextToken === pageToken) {
+          break;
+        }
+        pageToken = nextToken;
+        if (page === MAX_CHAT_PAGES - 1) {
+          truncatedBeforeAnchor = true;
+        }
+      }
+
+      const byId = new Map<string, FeishuRawMessage>();
+      for (const m of collected) byId.set(m.message_id, m);
+      const msgs = [...byId.values()].sort((a, b) =>
+        compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+      );
+
+      if (afterMsgId && !anchorFound) {
+        return {
+          status: 'unavailable',
+          reason: truncatedBeforeAnchor
+            ? '分页上限内未到达基准消息，无法确认新鲜度'
+            : '消息列表中未找到基准消息，无法确认新鲜度',
+        };
+      }
+
+      const idx = afterMsgId ? msgs.findIndex((m) => m.message_id === afterMsgId) : -1;
       const later = idx >= 0 ? msgs.slice(idx + 1) : msgs;
       if (later.some((m) => m.sender_id === this.selfUserId)) {
         return { status: 'stale', reason: '你已在飞书手动回复' };

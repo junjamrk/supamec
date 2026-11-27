@@ -121,6 +121,9 @@ function getTzParts(ms: number, timeZone: string): {
     const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
     const weekday = wdMap[map.get('weekday') ?? 'Mon'] ?? 1;
     const rawOffset = map.get('timeZoneName') ?? 'GMT+8';
+    if (rawOffset === 'GMT' || rawOffset === 'UTC') {
+      return { year, month, day, weekday, offsetStr: '+00:00' };
+    }
     const om = rawOffset.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
     const offsetStr = om
       ? `${om[1]}${String(om[2]).padStart(2, '0')}:${String(om[3] ?? '00').padStart(2, '0')}`
@@ -147,20 +150,19 @@ function addDaysToYmd(year: number, month: number, day: number, addDays: number)
 }
 
 /**
- * P1-16: Converts free-form human due expressions (e.g., "今天下班", "16 点", "周三", "2026-12-01")
- * into a strictly valid `lark-cli task +create --due` value (`ISO 8601`, `date:YYYY-MM-DD`, or `relative:+Nd`).
- * Returns `undefined` for unparseable text (NEVER emits raw strings like "今天下班" or "待定").
+ * P1-16: Single shared timezone-aware due-date normalizer using `Intl.DateTimeFormat` (`timeZone`).
+ * - `"今天"` / `"今天下班"` in `Asia/Taipei` produces `YYYY-MM-DDT18:00:00+08:00` (NEVER `18:00Z`!).
+ * - Returns `ISO 8601`, `date:YYYY-MM-DD`, or `relative:+Nd`; returns `undefined` for unparseable text.
  */
-export function resolveLarkDueDate(
+export function normalizeTodoDue(
   rawDue: string | undefined | null,
-  nowMs: number,
   timeZone = 'Asia/Shanghai',
+  nowMs: number = Date.now(),
 ): string | undefined {
   if (!rawDue) return undefined;
   const s = rawDue.trim();
   if (!s) return undefined;
 
-  // Already valid `lark-cli task +create --due` formats
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(s)) {
     return s;
   }
@@ -171,7 +173,6 @@ export function resolveLarkDueDate(
     return s.toLowerCase();
   }
 
-  // Plain YYYY-MM-DD
   const ymd = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (ymd) {
     return `date:${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
@@ -179,14 +180,12 @@ export function resolveLarkDueDate(
 
   const { year, month, day, weekday, offsetStr } = getTzParts(nowMs, timeZone);
 
-  // Relative N days: "3天后" / "+3d"
   const relDays = s.match(/^(\d+)\s*天后$|^\+(\d+)d$/i);
   if (relDays) {
     const n = Number(relDays[1] ?? relDays[2]);
     if (Number.isFinite(n) && n > 0) return `relative:+${n}d`;
   }
 
-  // Explicit hour today or tomorrow: "今天 16 点", "16点", "16:30", "明天 10 点"
   const hourMatch = s.match(/(明天|后天|今天|今晚|下午|上午)?\s*(\d{1,2})\s*(?:[:：](\d{2})|[点时](半|(\d{1,2})分?)?)/);
   if (hourMatch) {
     const dayPrefix = hourMatch[1] ?? '';
@@ -204,10 +203,9 @@ export function resolveLarkDueDate(
     }
   }
 
-  // Named day keywords
   if (/今天下班|今日下班|今天内|今天|今日|今晚|EOD/i.test(s)) {
     const dateStr = addDaysToYmd(year, month, day, 0);
-    return `${dateStr}T19:00:00${offsetStr}`;
+    return `${dateStr}T18:00:00${offsetStr}`;
   }
   if (/明天|明日|tomorrow/i.test(s)) {
     return `date:${addDaysToYmd(year, month, day, 1)}`;
@@ -216,7 +214,6 @@ export function resolveLarkDueDate(
     return `date:${addDaysToYmd(year, month, day, 2)}`;
   }
 
-  // Chinese weekday: "周三", "本周五", "下周一"
   const wdMatch = s.match(/(下)?(?:本)?(?:周|星期)([一二三四五六日天])/);
   if (wdMatch) {
     const isNextWeek = Boolean(wdMatch[1]);
@@ -224,11 +221,21 @@ export function resolveLarkDueDate(
     const targetWd = chMap[wdMatch[2]!] ?? 1;
     let delta = (targetWd - weekday + 7) % 7;
     if (isNextWeek) delta += 7;
-    else if (delta === 0) delta = 0;
     return `date:${addDaysToYmd(year, month, day, delta)}`;
   }
 
   return undefined;
+}
+
+/**
+ * Alias preserving `(rawDue, nowMs, timeZone)` argument order for backward compatibility.
+ */
+export function resolveLarkDueDate(
+  rawDue: string | undefined | null,
+  nowMs: number,
+  timeZone = 'Asia/Shanghai',
+): string | undefined {
+  return normalizeTodoDue(rawDue, timeZone, nowMs);
 }
 
 /**
@@ -283,20 +290,17 @@ export class ReplyJobRunner {
     }
   }
 
-  /**
-   * P1-05: Uses shared `extractLarkItems` & `normalizeLarkMessage` handling `data.items`, `items`, `data.messages`, and bare arrays.
-   */
   private async fetchChatHistory(chatId: string): Promise<Array<{ sender: string; text: string }>> {
     if (this.ports.getRecentMessages) {
       return this.ports.getRecentMessages(chatId, 50);
     }
     if (!this.cmd) return [];
     try {
-      const res = await this.cmd.run(
-        'lark-cli',
-        ['im', '+chat-messages-list', '--chat-id', chatId, '--json'],
-        { timeoutMs: 15_000 },
-      );
+      const args = ['im', '+chat-messages-list', '--chat-id', chatId, '--json'];
+      if (this.triggers.feishu.app_profile) {
+        args.push('--profile', this.triggers.feishu.app_profile);
+      }
+      const res = await this.cmd.run('lark-cli', args, { timeoutMs: 15_000 });
       if (res.code !== 0 || !res.stdout.trim()) return [];
       const parsed: unknown = JSON.parse(res.stdout);
       const items = extractLarkItems(parsed);
@@ -359,9 +363,6 @@ export class ReplyJobRunner {
     ].join('\n');
   }
 
-  /**
-   * Executes S1 read-only reply job (`<= 90s` target).
-   */
   async run(
     event: IncomingReplyEvent,
     routing: { channel: CardChannel; why: string },
@@ -403,7 +404,6 @@ export class ReplyJobRunner {
       stallTimeoutMs: 90_000,
     });
 
-    // P1-05: Structured Freshness check BEFORE surfacing (`stale` -> collapse, `unavailable` -> block auto-grant!)
     let freshnessUnavailable = false;
     if (this.ports.freshness?.hasHumanReply) {
       const rawFreshness = await this.ports.freshness.hasHumanReply(event.chat_id, event.message_id);
@@ -456,7 +456,6 @@ export class ReplyJobRunner {
       result: out as unknown as Record<string, unknown>,
     });
 
-    // Check Earned Grant auto-execution ONLY for `ready` replies AND ONLY when freshness was verified!
     if (out.kind === 'ready' && !freshnessUnavailable && this.ports.tryAutoExecuteWithGrant) {
       const autoRes = await this.ports.tryAutoExecuteWithGrant(card);
       if (autoRes && autoRes.ok) {
@@ -479,9 +478,6 @@ export class ReplyJobRunner {
     };
   }
 
-  /**
-   * Resumes an S1 `❓ Ask` thread when the sender replies to our clarification question.
-   */
   async resumeOnWaitReply(
     wait: WaitRecord,
     replyText: string,
@@ -625,11 +621,10 @@ export class ReplyJobRunner {
         draft = `我看一下，${eta}前回你`;
       }
       const todoTitle = out.follow_up_title.trim() || `跟进 ${event.sender_name}：${truncate(event.text, 30)}`;
-      // P1-16: Resolve due date to valid lark-cli format using configured timezone; omit if unresolvable
-      const resolvedDue = resolveLarkDueDate(
+      const resolvedDue = normalizeTodoDue(
         eta,
-        this.now(),
         this.triggers.active_hours.timezone ?? 'Asia/Shanghai',
+        this.now(),
       );
       const todoParams: Record<string, unknown> = {
         title: todoTitle,

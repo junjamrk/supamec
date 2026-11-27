@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { AttentionEngine } from '../src/attention.js';
 import { EventBus } from '../src/bus.js';
 import { CardStore, computeCardPayloadSha, renderFeishuInteractiveCard } from '../src/cards.js';
@@ -26,7 +29,9 @@ import {
   deriveFeishuIdempotencyKey,
   interpolateTemplateToArgv,
   normalizeTodoDue,
+  parsePrCreateReceipt,
 } from '../src/execute.js';
+import { createDefaultCommandRunner } from '../src/runner/codex.js';
 import { Gate } from '../src/gate.js';
 import { RepoRouter } from '../src/router.js';
 import { createSpyServer } from '../src/server.js';
@@ -1313,8 +1318,10 @@ describe('HTTP REST + SSE Server round-trip (P0-01 HTTP 409, P0-02 grant streak,
 
       const health = (await (await fetch(`${url}/api/health`)).json()) as {
         ear_status_by_meeting: Record<string, unknown>;
+        delivery: { mac_idle_s: number; mac_heartbeat_stale_s: number };
       };
       assert.ok(health.ear_status_by_meeting.mtg_1 !== undefined);
+      assert.equal(health.delivery.mac_idle_s, triggers.delivery.mac_idle_s);
     } finally {
       if (sseReader) {
         await sseReader.cancel().catch(() => {});
@@ -1323,6 +1330,768 @@ describe('HTTP REST + SSE Server round-trip (P0-01 HTTP 409, P0-02 grant streak,
       await httpSrv.close();
       db.close();
       rmSync(webDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function invokeServerInProcess(
+  server: Server,
+  method: string,
+  url: string,
+  body?: Record<string, unknown>,
+): Promise<{ status: number; text: string; json: () => unknown }> {
+  return new Promise((resolvePromise) => {
+    const req = new EventEmitter() as EventEmitter & {
+      method: string;
+      url: string;
+      destroy: () => void;
+    };
+    req.method = method;
+    req.url = url;
+    req.destroy = () => {};
+
+    const res = new EventEmitter() as EventEmitter & {
+      headersSent: boolean;
+      writableEnded: boolean;
+      destroyed: boolean;
+      writeHead: (statusCode: number) => void;
+      write: (chunk: Buffer | string) => boolean;
+      end: (chunk?: Buffer | string) => void;
+    };
+    res.headersSent = false;
+    res.writableEnded = false;
+    res.destroyed = false;
+
+    let status = 200;
+    const chunks: Buffer[] = [];
+    res.writeHead = (s) => {
+      status = s;
+      res.headersSent = true;
+    };
+    res.write = (c) => {
+      chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
+      return true;
+    };
+    res.end = (c) => {
+      if (c !== undefined) res.write(c);
+      res.writableEnded = true;
+      const text = Buffer.concat(chunks).toString('utf8');
+      resolvePromise({ status, text, json: () => JSON.parse(text) });
+    };
+
+    server.emit('request', req, res);
+    process.nextTick(() => {
+      if (body !== undefined) {
+        req.emit('data', Buffer.from(JSON.stringify(body)));
+      }
+      req.emit('end');
+    });
+  });
+}
+
+describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces P0-02 (human-only execute / 400 on via:grant), P0-01 (two-phase claim across paused freshness probe), R2-01 (tickets/service_id SHA & grant payload_sha), R2-02 (calibration.vote), and R2-03 (PR body edit breaks grant streak)', async () => {
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const attention = new AttentionEngine(db, triggers);
+
+    let releaseProbe: (() => void) | null = null;
+    const triggerRelease = () => {
+      if (releaseProbe) releaseProbe();
+    };
+    let pauseFreshness = false;
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
+        return { code: 0, stdout: JSON.stringify({ message_id: 'om_r2_sent' }), stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: 'https://github.com/org/repo/pull/42\n', stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const freshness: FreshnessProbe = {
+      async hasHumanReply() {
+        if (pauseFreshness) {
+          await new Promise<void>((r) => {
+            releaseProbe = r;
+          });
+        }
+        return { status: 'fresh' };
+      },
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      freshness,
+      worktree: makeMockWorktree({ headSha: 'deadbeef1234' }),
+    });
+
+    const httpSrv = createSpyServer({ db, bus, cards, attention, executor });
+
+    try {
+      // 1. P0-02: Public execute() AND POST /api/execute MUST reject `via: 'grant'`!
+      const mitCard = await cards.upsert({
+        thread_key: 'soc:mit_guard',
+        type: 'choose',
+        channel: 'interrupt',
+        lines: ['【SOC·P0】回滚确认'],
+        buttons: [
+          {
+            id: 'mit',
+            label: '执行限流',
+            primary: true,
+            ops: [{ op: 'mitigation.cmd', params: { cmd: 'echo danger' } }],
+          },
+        ],
+      });
+      const directForge = await executor.execute({
+        thread_key: mitCard.thread_key,
+        choice: 'mit',
+        payload_sha: mitCard.payload_sha,
+        via: 'grant',
+      });
+      assert.equal(directForge.ok, false);
+      assert.match(directForge.error ?? '', /invalid_decision_via/);
+
+      const httpForge = await invokeServerInProcess(httpSrv.server, 'POST', '/api/execute', {
+        thread_key: mitCard.thread_key,
+        choice: 'mit',
+        payload_sha: mitCard.payload_sha,
+        via: 'grant',
+      });
+      assert.equal(httpForge.status, 400);
+      assert.equal(calls.length, 0);
+
+      // 2. P0-01: Collapse card WHILE async freshness probe is paused -> Phase 2 aborts with ZERO outbound calls and card STAYS collapsed!
+      const raceCard = await cards.upsert({
+        thread_key: 'feishu:oc_race:1',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['回复草稿'],
+        buttons: [
+          {
+            id: 'send',
+            label: '发送',
+            primary: true,
+            ops: [{ op: 'feishu.reply', params: { message_id: 'om_race_1', text: '马上处理' } }],
+          },
+        ],
+        detail: { chat_id: 'oc_race', message_id: 'om_race_1', draft: '马上处理' },
+      });
+
+      pauseFreshness = true;
+      const pendingExec = executor.execute({
+        thread_key: raceCard.thread_key,
+        choice: 'send',
+        payload_sha: raceCard.payload_sha,
+        via: 'web',
+      });
+      // Give microtask queue a tick so freshness probe is paused
+      await new Promise((r) => setTimeout(r, 10));
+      // Collapse card while freshness check is in flight
+      await cards.collapse(raceCard.thread_key, '你已在飞书手动回复');
+      assert.equal(cards.get(raceCard.thread_key)?.state, 'collapsed');
+      // Now release freshness probe (returning fresh!)
+      pauseFreshness = false;
+      triggerRelease();
+      const raceRes = await pendingExec;
+      assert.equal(raceRes.ok, false);
+      assert.equal(raceRes.superseded, true);
+      assert.equal(calls.length, 0, 'ZERO outbound commands may execute after collapse during freshness!');
+      assert.equal(cards.get(raceCard.thread_key)?.state, 'collapsed', 'Collapsed card must NEVER flip to done!');
+
+      // 3. R2-01: `detail.service_id` & `detail.tickets` change `payload_sha`, and POST /api/grant requires matching payload_sha!
+      const baseSpecSha = computeCardPayloadSha({
+        thread_key: 'spec:r2_sha_check',
+        type: 'choose',
+        lines: ['Spec'],
+        buttons: [{ id: 'approve_spec', label: '确认' }],
+        detail: {
+          service_id: 'svc-a',
+          spec_markdown: '# Spec',
+          tickets: [{ id: 't1', service_id: 'svc-a' }],
+        } as Card['detail'],
+      });
+      const changedTicketSha = computeCardPayloadSha({
+        thread_key: 'spec:r2_sha_check',
+        type: 'choose',
+        lines: ['Spec'],
+        buttons: [{ id: 'approve_spec', label: '确认' }],
+        detail: {
+          service_id: 'svc-a',
+          spec_markdown: '# Spec',
+          tickets: [{ id: 't1', service_id: 'svc-b' }],
+        } as Card['detail'],
+      });
+      assert.notEqual(baseSpecSha, changedTicketSha);
+
+      for (let i = 0; i < 5; i += 1) {
+        db.recordGrantApprovalEvent(`g_${i}`, 'feishu.simple_reply', 'oc_grant_r2', true);
+      }
+      const grantCard = await cards.upsert({
+        thread_key: 'feishu:oc_grant_r2:1',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['授权测试'],
+        buttons: [{ id: 'send', label: '发', primary: true }],
+        detail: {
+          grant_candidate: { kind: 'feishu.simple_reply', target: 'oc_grant_r2' },
+        },
+      });
+      const grantMissingSha = await invokeServerInProcess(httpSrv.server, 'POST', '/api/grant', {
+        thread_key: grantCard.thread_key,
+      });
+      assert.equal(grantMissingSha.status, 400);
+      const grantStaleSha = await invokeServerInProcess(httpSrv.server, 'POST', '/api/grant', {
+        thread_key: grantCard.thread_key,
+        payload_sha: 'stale_sha',
+      });
+      assert.equal(grantStaleSha.status, 409);
+      const grantGoodSha = await invokeServerInProcess(httpSrv.server, 'POST', '/api/grant', {
+        thread_key: grantCard.thread_key,
+        payload_sha: grantCard.payload_sha,
+      });
+      assert.equal(grantGoodSha.status, 200);
+
+      // 4. R2-02: `calibration.vote` does NOT consume card's decision lock -> primary action on SAME payload_sha succeeds!
+      const calCard = await cards.upsert({
+        thread_key: 'feishu:oc_cal:1',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['校准测试'],
+        buttons: [
+          {
+            id: 'send',
+            label: '发送',
+            primary: true,
+            ops: [{ op: 'feishu.reply', params: { message_id: 'om_cal_1', text: '好的' } }],
+          },
+        ],
+        detail: { chat_id: 'oc_cal', message_id: 'om_cal_1', draft: '好的', calibration_pending: true },
+      });
+      const voteRes = await executor.execute({
+        thread_key: calCard.thread_key,
+        choice: 'calibration_up',
+        payload_sha: calCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(voteRes.ok, true);
+      assert.equal(cards.get(calCard.thread_key)?.state, 'open');
+      assert.equal(cards.get(calCard.thread_key)?.payload_sha, calCard.payload_sha);
+
+      const primaryAfterVote = await executor.execute({
+        thread_key: calCard.thread_key,
+        choice: 'send',
+        payload_sha: calCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(primaryAfterVote.ok, true);
+      assert.equal(cards.get(calCard.thread_key)?.state, 'done');
+
+      // 5. P0-02 / R2-03: Overriding PR `op.params.body` via `edits.draft` when `detail.draft` is absent breaks Grant streak!
+      for (let i = 0; i < 5; i += 1) {
+        const prC = await cards.upsert({
+          thread_key: `meego:pr_edit_${i}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`PR #${i}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '提 PR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.draft_pr',
+                  grant_kind: 'git.draft_pr',
+                  target: 'svc-pr-edit',
+                  params: {
+                    branch: `spy/fix-${i}`,
+                    head_sha: 'deadbeef1234',
+                    body: 'Original generated PR body',
+                    title: 'fix: bug',
+                  },
+                },
+              ],
+            },
+          ],
+          detail: { service_id: 'svc-pr-edit', candidate_sha: 'deadbeef1234' },
+        });
+        const r = await executor.execute({
+          thread_key: prC.thread_key,
+          choice: 'pr',
+          payload_sha: prC.payload_sha,
+          edits: { draft: 'Human edited PR body' },
+          via: 'web',
+        });
+        assert.equal(r.ok, true);
+      }
+      assert.equal(db.getUneditedApprovalStreak('git.draft_pr', 'svc-pr-edit'), 0);
+      assert.throws(() => executor.grant('git.draft_pr', 'svc-pr-edit'));
+    } finally {
+      await httpSrv.close();
+      db.close();
+    }
+  });
+
+  it('enforces P1-01 (refspec push + remote SHA verify), P1-03 (plain PR URL), P1-06 (--user-id & canonical chat_id), P1-08 (meego_mutate.py), P1-10 (dispatch strict JSON/uncertain), P1-11 (mergeJobResult + onChoice failure), P1-12 (concurrent undo + unknown batch undo), P1-16 (Taipei TZ + assignee + preflight), P1-18 & P1-19', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r2-p1-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    triggers.active_hours.timezone = 'Asia/Taipei';
+    const cards = new CardStore(db, bus, { triggers });
+    const attention = new AttentionEngine(db, triggers);
+
+    // P1-16: Asia/Taipei must produce +08:00, NEVER 18:00Z!
+    const fixedTs = Date.UTC(2026, 3, 15, 2, 0, 0);
+    assert.equal(normalizeTodoDue('今天下班', fixedTs, 'Asia/Taipei'), '2026-04-15T18:00:00+08:00');
+    assert.equal(normalizeTodoDue('今天下班', fixedTs, 'America/Los_Angeles'), '2026-04-14T18:00:00-07:00');
+
+    // P1-03: parsePrCreateReceipt parses default plain `gh pr create` URL and rejects garbage
+    assert.deepEqual(parsePrCreateReceipt('https://github.com/org/repo/pull/42\n'), {
+      pr_id: '42',
+      pr_url: 'https://github.com/org/repo/pull/42',
+    });
+    assert.equal(parsePrCreateReceipt('some random warning output'), null);
+
+    // P1-19: selectDeliveryTarget requires AFFIRMATIVE can_notify === true!
+    const nowTs = Date.now();
+    db.setUserState(
+      { idle: 3, front_app: 'Safari', mic_busy: false, locked: false, focus: '', in_meeting: false },
+      nowTs,
+    );
+    assert.equal(attention.selectDeliveryTarget(undefined, nowTs), 'remote');
+
+    // P1-11: mergeJobResult preserves spec_session!
+    db.createJob({
+      id: 'job_s5_preserve',
+      scenario: 's5_spec',
+      fp: null,
+      thread_key: 'spec:job_s5_preserve',
+      service: null,
+      worktree: null,
+      state: 'running',
+      round: 1,
+      codex_thread: 'th_1',
+      result: { spec_session: { jobId: 'job_s5_preserve', stage: 'implementing' } },
+    });
+    db.mergeJobResult('job_s5_preserve', { review_audit: [{ axis: 'spec', ok: false }] });
+    const preservedJob = db.getJob('job_s5_preserve')!;
+    assert.deepEqual(preservedJob.result?.spec_session, {
+      jobId: 'job_s5_preserve',
+      stage: 'implementing',
+    });
+
+    // P1-08: Exercise the REAL engine-owned `engine/scripts/meego_mutate.py` script offline!
+    const thisDir = dirname(fileURLToPath(import.meta.url));
+    const realMeegoScript = resolve(thisDir, '..', '..', 'scripts', 'meego_mutate.py');
+    assert.equal(existsSync(realMeegoScript), true, `Expected ${realMeegoScript} to exist`);
+    const realRunner = createDefaultCommandRunner();
+    const realProbe = await realRunner.run('python3', [
+      realMeegoScript,
+      'comment',
+      '--url',
+      'https://meego.feishu.cn/p/issue/detail/999',
+      '--comment',
+      'offline test',
+    ]);
+    assert.notEqual(realProbe.code, 0);
+    const realProbeJson = JSON.parse(realProbe.stdout) as { ok: boolean; reason?: string };
+    assert.equal(realProbeJson.ok, false);
+
+    // Mocked executor tests for P1-01, P1-03, P1-06, P1-08, P1-10, P1-11, P1-12, P1-16
+    const refspecPushes: Array<{ sha: string; branch: string }> = [];
+    let remoteShaToReturn: string | null = 'aabbccdd11223344556677889900aabbccdd1122';
+    let dispatchStdout = JSON.stringify({ outcome: 'uncertain' });
+    let meegoDeleteStdout = JSON.stringify({ ok: true, deleted: true, comment_id: 'cmt_99' });
+    let slowDeleteCount = 0;
+
+    const { runner, calls } = makeMockRunner(async (cmd, args) => {
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: 'https://github.com/org/repo/pull/42\n', stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-send')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ message_id: 'om_dm_sent_1', chat_id: 'oc_canonical_dm_1' }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
+        return { code: 0, stdout: JSON.stringify({ message_id: 'om_rep_u1' }), stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('messages') && args.includes('delete')) {
+        slowDeleteCount += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('+create')) {
+        if (args.includes('TIMEOUT_TASK')) {
+          return { code: 1, stdout: '', stderr: '', timedOut: true };
+        }
+        return { code: 0, stdout: JSON.stringify({ task_guid: 'tg_r2_1' }), stderr: '' };
+      }
+      if (cmd === 'python3' && args[0]?.endsWith('meego_mutate.py')) {
+        if (args[1] === 'comment') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, comment_id: 'cmt_99' }), stderr: '' };
+        }
+        if (args[1] === 'transition') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, state: 'fixing' }), stderr: '' };
+        }
+        if (args[1] === 'delete-comment') {
+          return { code: 0, stdout: meegoDeleteStdout, stderr: '' };
+        }
+      }
+      if (cmd === 'node' && args.some((a) => a.endsWith('dispatch.mjs'))) {
+        return { code: 0, stdout: dispatchStdout, stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const wt = {
+      ...makeMockWorktree({ headSha: 'aabbccdd11223344556677889900aabbccdd1122' }),
+      async pushRefspec(_wtPath: string, sha: string, branch: string) {
+        refspecPushes.push({ sha, branch });
+      },
+      async remoteHeadSha() {
+        return remoteShaToReturn;
+      },
+    };
+
+    const failReportCard = await cards.upsert({
+      thread_key: 'spec:cont_fail',
+      type: 'choose',
+      channel: 'decide',
+      lines: ['待确认 Spec'],
+      buttons: [{ id: 'approve_spec', label: '确认', primary: true, ops: [{ op: 'job.resume', params: { job_id: 'j_fail' } }] }],
+    });
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      meegoMutateScriptPath: realMeegoScript,
+      runner,
+      worktree: wt,
+      continuation: {
+        async onChoice() {
+          // Surfaces a new report card AND returns typed failure outcome (P1-11)
+          const reportCard = cards.upsertSync({
+            thread_key: failReportCard.thread_key,
+            type: 'report',
+            channel: 'decide',
+            lines: ['🧾 Spec 实现失败'],
+            buttons: [{ id: 'close', label: '关闭', action: 'dismiss' }],
+          });
+          return { ok: false, outcome: 'failed', error: 'spec_impl_failed', card: reportCard };
+        },
+      },
+    });
+
+    const httpSrv = createSpyServer({ db, bus, cards, attention, executor });
+
+    try {
+      // P1-01: git.draft_pr uses pushRefspec + verifies remoteHeadSha; mismatch -> unknown without pr_create!
+      remoteShaToReturn = '0000000000000000000000000000000000000000';
+      const mismatchPrCard = await cards.upsert({
+        thread_key: 'meego:mismatch_remote',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['提 PR'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  worktree_path: tmpDir,
+                  branch: 'spy/fix-remote',
+                  head_sha: 'aabbccdd11223344556677889900aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const mismatchRes = await executor.execute({
+        thread_key: mismatchPrCard.thread_key,
+        choice: 'pr',
+        payload_sha: mismatchPrCard.payload_sha,
+      });
+      assert.equal(mismatchRes.outcome, 'unknown');
+      assert.equal(refspecPushes.length, 1);
+      assert.equal(calls.some((c) => c.cmd === 'gh'), false);
+
+      // P1-01 + P1-03: Matching remote SHA + plain PR URL succeeds!
+      remoteShaToReturn = 'aabbccdd11223344556677889900aabbccdd1122';
+      const goodPrCard = await cards.upsert({
+        thread_key: 'meego:good_plain_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['提 PR'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  worktree_path: tmpDir,
+                  branch: 'spy/fix-good',
+                  head_sha: 'aabbccdd11223344556677889900aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const goodPrRes = await executor.execute({
+        thread_key: goodPrCard.thread_key,
+        choice: 'pr',
+        payload_sha: goodPrCard.payload_sha,
+      });
+      assert.equal(goodPrRes.ok, true);
+      const prOpReceipt = (goodPrRes.receipt.ops as Array<Record<string, unknown>>)[0]!;
+      assert.equal(prOpReceipt.pr_id, '42');
+      assert.equal(prOpReceipt.pr_url, 'https://github.com/org/repo/pull/42');
+
+      // P1-06: feishu.send targeting `ou_...` uses `--user-id` and indexes wait by canonical `oc_...`!
+      const dmAskCard = await cards.upsert({
+        thread_key: 'meego:dm_ask_1',
+        job_id: 'job_dm_ask_1',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['追问报告人'],
+        buttons: [
+          {
+            id: 'ask',
+            label: '发送',
+            primary: true,
+            ops: [
+              { op: 'feishu.send', params: { receive_id: 'ou_reporter_77', text: '麻烦提供复现账号' } },
+              { op: 'wait.start', params: { job_id: 'job_dm_ask_1' } },
+            ],
+          },
+        ],
+      });
+      const dmAskRes = await executor.execute({
+        thread_key: dmAskCard.thread_key,
+        choice: 'ask',
+        payload_sha: dmAskCard.payload_sha,
+      });
+      assert.equal(dmAskRes.ok, true);
+      const sendCall = calls.find((c) => c.cmd === 'lark-cli' && c.args.includes('+messages-send'))!;
+      assert.equal(sendCall.args.includes('--user-id'), true);
+      assert.equal(sendCall.args.includes('--receive-id'), false);
+      const savedWait = db.getWait('job_dm_ask_1')!;
+      assert.equal(savedWait.chat_id, 'oc_canonical_dm_1');
+      assert.equal(savedWait.target_user, 'ou_reporter_77');
+      assert.equal(savedWait.after_msg_id, 'om_dm_sent_1');
+
+      // P1-08: meego.comment + meego.transition + undo delete-comment via meego_mutate.py
+      const meegoCard = await cards.upsert({
+        thread_key: 'meego:mut_1',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 更新'],
+        buttons: [
+          {
+            id: 'go',
+            label: '执行',
+            primary: true,
+            ops: [
+              { op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', comment: '已提交 PR' } },
+              { op: 'meego.transition', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', state: 'fixing', transition_enabled: true } },
+            ],
+          },
+        ],
+      });
+      const meegoRes = await executor.execute({
+        thread_key: meegoCard.thread_key,
+        choice: 'go',
+        payload_sha: meegoCard.payload_sha,
+      });
+      assert.equal(meegoRes.ok, true);
+      // Empty output on delete-comment MUST fail undo (never accept silent exit 0!)
+      meegoDeleteStdout = '';
+      const badUndo = await executor.undo(meegoRes.ledger_id);
+      assert.equal(badUndo.ok, false);
+      // Valid `{ ok: true, deleted: true }` succeeds!
+      meegoDeleteStdout = JSON.stringify({ ok: true, deleted: true, comment_id: 'cmt_99' });
+      const goodUndo = await executor.undo(meegoRes.ledger_id);
+      assert.equal(goodUndo.ok, true);
+
+      // P1-10: aiu.dispatch `uncertain` -> `unknown`, malformed stdout -> `failed`, `applied` -> `ok`
+      const planFile = join(tmpDir, 'plan-r2.json');
+      writeFileSync(planFile, JSON.stringify({ requestId: 'r1' }), 'utf8');
+      const planSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
+
+      const d1 = await cards.upsert({
+        thread_key: 'spec:d_uncertain',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['委派1'],
+        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+      });
+      dispatchStdout = JSON.stringify({ outcome: 'uncertain' });
+      assert.equal((await executor.execute({ thread_key: d1.thread_key, choice: 'go', payload_sha: d1.payload_sha })).outcome, 'unknown');
+
+      const d2 = await cards.upsert({
+        thread_key: 'spec:d_empty',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['委派2'],
+        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+      });
+      dispatchStdout = '   ';
+      assert.equal((await executor.execute({ thread_key: d2.thread_key, choice: 'go', payload_sha: d2.payload_sha })).outcome, 'failed');
+
+      const d3 = await cards.upsert({
+        thread_key: 'spec:d_ok',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['委派3'],
+        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+      });
+      dispatchStdout = JSON.stringify({ outcome: 'applied' });
+      assert.equal((await executor.execute({ thread_key: d3.thread_key, choice: 'go', payload_sha: d3.payload_sha })).outcome, 'ok');
+
+      // P1-11: Failing continuation propagates `'failed'` to ledger while preserving newly surfaced failure report card!
+      const contRes = await executor.execute({
+        thread_key: failReportCard.thread_key,
+        choice: 'approve_spec',
+        payload_sha: failReportCard.payload_sha,
+      });
+      assert.equal(contRes.ok, false);
+      assert.equal(contRes.outcome, 'failed');
+      assert.equal(db.getLedger(contRes.ledger_id)?.outcome, 'failed');
+      assert.equal(cards.get(failReportCard.thread_key)?.type, 'report');
+      assert.equal(cards.get(failReportCard.thread_key)?.state, 'open');
+
+      // P1-16: Malformed todo.create fails in preflight BEFORE earlier feishu.reply executes, AND valid `params.assignee` is forwarded!
+      const callsBeforeBadBatch = calls.length;
+      const badTodoBatch = await cards.upsert({
+        thread_key: 'feishu:oc_bad_todo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['坏待办测试'],
+        buttons: [
+          {
+            id: 'go',
+            label: '执行',
+            primary: true,
+            ops: [
+              { op: 'feishu.reply', params: { message_id: 'om_bt_1', text: '不应该发出去' } },
+              { op: 'todo.create', params: { title: '' } },
+            ],
+          },
+        ],
+      });
+      const badTodoRes = await executor.execute({
+        thread_key: badTodoBatch.thread_key,
+        choice: 'go',
+        payload_sha: badTodoBatch.payload_sha,
+      });
+      assert.equal(badTodoRes.ok, false);
+      assert.equal(calls.length, callsBeforeBadBatch, 'Earlier feishu.reply must NOT run when todo.create fails preflight!');
+
+      const goodTodoCard = await cards.upsert({
+        thread_key: 'feishu:oc_good_todo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['好待办'],
+        buttons: [
+          {
+            id: 'go',
+            label: '建待办',
+            primary: true,
+            ops: [{ op: 'todo.create', params: { title: '跟进灰度', assignee: 'ou_alice_9', due: '今天下班' } }],
+          },
+        ],
+      });
+      const goodTodoRes = await executor.execute({
+        thread_key: goodTodoCard.thread_key,
+        choice: 'go',
+        payload_sha: goodTodoCard.payload_sha,
+      });
+      assert.equal(goodTodoRes.ok, true);
+      const todoCreateCall = calls.find((c) => c.cmd === 'lark-cli' && c.args.includes('+create'))!;
+      assert.equal(todoCreateCall.args[todoCreateCall.args.indexOf('--assignee') + 1], 'ou_alice_9');
+      assert.equal(todoCreateCall.args[todoCreateCall.args.indexOf('--due') + 1]?.endsWith('+08:00'), true);
+
+      // P1-12: Concurrent undo() calls execute reversal ONLY ONCE + `unknown` batch retains confirmed reversible undo!
+      const unknownBatchCard = await cards.upsert({
+        thread_key: 'feishu:oc_unk_undo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['部分超时可撤销'],
+        buttons: [
+          {
+            id: 'go',
+            label: '执行',
+            primary: true,
+            ops: [
+              { op: 'feishu.reply', params: { message_id: 'om_u1', text: '先回复' } },
+              { op: 'todo.create', params: { title: 'TIMEOUT_TASK' } },
+            ],
+          },
+        ],
+      });
+      const unkRes = await executor.execute({
+        thread_key: unknownBatchCard.thread_key,
+        choice: 'go',
+        payload_sha: unknownBatchCard.payload_sha,
+      });
+      assert.equal(unkRes.outcome, 'unknown');
+      slowDeleteCount = 0;
+      const [u1, u2] = await Promise.all([
+        executor.undo(unkRes.ledger_id),
+        executor.undo(unkRes.ledger_id),
+      ]);
+      assert.equal(slowDeleteCount, 1, 'Concurrent undo() MUST execute reversal ONLY ONCE!');
+      assert.ok(u1.ok || u2.ok);
+      assert.equal(db.getLedger(unkRes.ledger_id)?.outcome, 'undone');
+
+      // P1-18 & P1-19: Meeting A ok=true must NOT clear Meeting B's active warning; /api/health returns delivery config!
+      await invokeServerInProcess(httpSrv.server, 'POST', '/api/ear/status', {
+        meeting_id: 'mtg_B',
+        ok: false,
+        alert: 'Meeting B 音频中断',
+      });
+      await invokeServerInProcess(httpSrv.server, 'POST', '/api/ear/status', {
+        meeting_id: 'mtg_A',
+        ok: true,
+      });
+      const healthRes = await invokeServerInProcess(httpSrv.server, 'GET', '/api/health');
+      const healthJson = healthRes.json() as {
+        ear_alert: boolean;
+        ear_status_by_meeting: Record<string, { ok: boolean }>;
+        delivery: { mac_idle_s: number; mac_heartbeat_stale_s: number };
+      };
+      assert.equal(healthJson.ear_alert, true, 'Healthy Meeting A must NOT clear active warning on Meeting B!');
+      assert.equal(healthJson.ear_status_by_meeting.mtg_B?.ok, false);
+      assert.equal(healthJson.ear_status_by_meeting.mtg_A?.ok, true);
+      assert.equal(healthJson.delivery.mac_idle_s, triggers.delivery.mac_idle_s);
+    } finally {
+      await httpSrv.close();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

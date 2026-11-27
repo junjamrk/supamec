@@ -1,8 +1,15 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CommandRunner, WorktreePort } from '../types.js';
 import { createDefaultCommandRunner } from './codex.js';
+
+export interface FileLockEntry {
+  path: string;
+  mode: string;
+  blobSha: string;
+}
 
 export class GitWorktreeManager implements WorktreePort {
   private readonly cmd: CommandRunner;
@@ -11,8 +18,16 @@ export class GitWorktreeManager implements WorktreePort {
     this.cmd = cmd ?? createDefaultCommandRunner();
   }
 
-  private async git(cwd: string, args: string[], timeoutMs = 60_000) {
-    return this.cmd.run('git', args, { cwd, timeoutMs });
+  private async git(
+    cwd: string,
+    args: string[],
+    opts: { timeoutMs?: number; env?: Record<string, string | undefined> } = {},
+  ) {
+    return this.cmd.run('git', args, {
+      cwd,
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      env: opts.env,
+    });
   }
 
   private async hasRef(cwd: string, ref: string): Promise<boolean> {
@@ -20,14 +35,36 @@ export class GitWorktreeManager implements WorktreePort {
     return res.code === 0;
   }
 
-  private async resolveBaseRef(cwd: string, baseBranch: string): Promise<string> {
-    if (await this.hasRef(cwd, `origin/${baseBranch}`)) {
-      return `origin/${baseBranch}`;
+  private async hasOriginRemote(cwd: string): Promise<boolean> {
+    const remotes = await this.git(cwd, ['remote']);
+    if (remotes.code !== 0) return false;
+    return remotes.stdout
+      .split('\n')
+      .map((s) => s.trim())
+      .includes('origin');
+  }
+
+  private async resolveBaseRef(
+    cwd: string,
+    baseBranch: string,
+    opts: { requireRemoteWhenOriginExists?: boolean } = {},
+  ): Promise<{ ref: string | null; error?: string }> {
+    const hasOrigin = await this.hasOriginRemote(cwd);
+    if (hasOrigin) {
+      if (await this.hasRef(cwd, `origin/${baseBranch}`)) {
+        return { ref: `origin/${baseBranch}` };
+      }
+      if (opts.requireRemoteWhenOriginExists) {
+        return {
+          ref: null,
+          error: `configured remote base ref origin/${baseBranch} could not be resolved`,
+        };
+      }
     }
     if (await this.hasRef(cwd, baseBranch)) {
-      return baseBranch;
+      return { ref: baseBranch };
     }
-    return 'HEAD';
+    return { ref: 'HEAD' };
   }
 
   async fetch(repoPath: string): Promise<void> {
@@ -35,7 +72,7 @@ export class GitWorktreeManager implements WorktreePort {
     if (remotes.code !== 0 || !remotes.stdout.trim()) {
       return;
     }
-    const res = await this.git(repoPath, ['fetch', '--prune'], 120_000);
+    const res = await this.git(repoPath, ['fetch', '--prune'], { timeoutMs: 120_000 });
     if (res.code !== 0) {
       throw new Error(`git fetch failed in ${repoPath}: ${res.stderr.trim() || res.stdout.trim()}`);
     }
@@ -43,7 +80,8 @@ export class GitWorktreeManager implements WorktreePort {
 
   async create(repoPath: string, worktreePath: string, baseBranch: string, branchName: string): Promise<void> {
     mkdirSync(dirname(worktreePath), { recursive: true });
-    const startPoint = await this.resolveBaseRef(repoPath, baseBranch);
+    const resolved = await this.resolveBaseRef(repoPath, baseBranch);
+    const startPoint = resolved.ref ?? 'HEAD';
 
     let res = await this.git(repoPath, ['worktree', 'add', '-b', branchName, worktreePath, startPoint]);
     if (res.code !== 0 && res.stderr.includes('already exists')) {
@@ -64,8 +102,18 @@ export class GitWorktreeManager implements WorktreePort {
     }
   }
 
+  /**
+   * P1-01: When remote `origin` exists, REQUIRE `origin/<baseBranch>` to resolve instead of
+   * silently falling back to a potentially stale local branch ref.
+   */
   async rebaseDryRun(worktreePath: string, baseBranch: string): Promise<{ ok: boolean; conflicts: string[] }> {
-    const targetRef = await this.resolveBaseRef(worktreePath, baseBranch);
+    const resolved = await this.resolveBaseRef(worktreePath, baseBranch, {
+      requireRemoteWhenOriginExists: true,
+    });
+    if (!resolved.ref) {
+      return { ok: false, conflicts: [resolved.error ?? `origin/${baseBranch} not found`] };
+    }
+    const targetRef = resolved.ref;
     const mergeTree = await this.git(worktreePath, ['merge-tree', '--write-tree', targetRef, 'HEAD']);
 
     if (mergeTree.code === 0) {
@@ -101,8 +149,13 @@ export class GitWorktreeManager implements WorktreePort {
   }
 
   async rebase(worktreePath: string, baseBranch: string): Promise<{ ok: boolean; error?: string }> {
-    const targetRef = await this.resolveBaseRef(worktreePath, baseBranch);
-    const res = await this.git(worktreePath, ['rebase', targetRef]);
+    const resolved = await this.resolveBaseRef(worktreePath, baseBranch, {
+      requireRemoteWhenOriginExists: true,
+    });
+    if (!resolved.ref) {
+      return { ok: false, error: resolved.error ?? `origin/${baseBranch} not found` };
+    }
+    const res = await this.git(worktreePath, ['rebase', resolved.ref]);
     if (res.code === 0) {
       return { ok: true };
     }
@@ -113,38 +166,101 @@ export class GitWorktreeManager implements WorktreePort {
     };
   }
 
-  private async listUntrackedFiles(worktreePath: string): Promise<string[]> {
-    const res = await this.git(worktreePath, ['ls-files', '--others', '--exclude-standard']);
-    if (res.code !== 0) return [];
-    return res.stdout
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
+  /**
+   * Returns true iff the resolved base branch ref is already an ancestor of `HEAD`
+   * (i.e., the base branch has NOT moved ahead since this branch was created/rebased).
+   */
+  async isBaseUpToDate(worktreePath: string, baseBranch: string): Promise<boolean> {
+    const resolved = await this.resolveBaseRef(worktreePath, baseBranch, {
+      requireRemoteWhenOriginExists: true,
+    });
+    if (!resolved.ref) {
+      return false;
+    }
+    const res = await this.git(worktreePath, ['merge-base', '--is-ancestor', resolved.ref, 'HEAD']);
+    return res.code === 0;
   }
 
   /**
-   * P0-04: Returns EVERY file changed relative to `baseSha`:
-   * committed changes since `baseSha`, staged/unstaged modifications,
-   * BOTH old and new paths of renames/copies, AND untracked files.
+   * P0-04: Uses `-z` so non-ASCII and quoted paths are read verbatim without Git octal escaping.
+   */
+  private async listUntrackedFiles(worktreePath: string): Promise<string[]> {
+    const res = await this.git(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z']);
+    if (res.code !== 0) return [];
+    return res.stdout.split('\0').filter((s) => s.length > 0);
+  }
+
+  /**
+   * P0-04: Materializes an immutable Git tree SHA representing the EXACT candidate tree
+   * (`HEAD` + staged + unstaged + untracked non-ignored files) using a temporary `GIT_INDEX_FILE`
+   * so the worktree's real index and working tree are NEVER mutated!
+   */
+  async snapshotCandidateTree(worktreePath: string): Promise<string> {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-tree-'));
+    const tmpIndex = join(tmpDir, 'index');
+    try {
+      const env = { GIT_INDEX_FILE: tmpIndex };
+      // Seed temp index from HEAD (ignore if repo has no commits yet)
+      await this.git(worktreePath, ['read-tree', 'HEAD'], { env });
+      const addRes = await this.git(worktreePath, ['add', '-A'], { env });
+      if (addRes.code !== 0) {
+        throw new Error(`snapshotCandidateTree git add -A failed: ${addRes.stderr.trim()}`);
+      }
+      const treeRes = await this.git(worktreePath, ['write-tree'], { env });
+      if (treeRes.code !== 0 || !treeRes.stdout.trim()) {
+        throw new Error(`snapshotCandidateTree git write-tree failed: ${treeRes.stderr.trim()}`);
+      }
+      return treeRes.stdout.trim();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * P0-04: Computes exact `(path, mode, blobSha)` lock for a red test file.
+   * Throws immediately if the file is missing or unreadable (NEVER silently skips!).
+   */
+  async lockFile(worktreePath: string, relPath: string): Promise<FileLockEntry> {
+    const fullPath = join(worktreePath, relPath);
+    if (!existsSync(fullPath)) {
+      throw new Error(`Locked file does not exist: ${relPath}`);
+    }
+    const st = statSync(fullPath);
+    if (!st.isFile()) {
+      throw new Error(`Locked path is not a regular file: ${relPath}`);
+    }
+    const mode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
+    const buf = readFileSync(fullPath);
+    const blobSha = createHash('sha256').update(buf).digest('hex');
+    return { path: relPath, mode, blobSha };
+  }
+
+  /**
+   * P0-04: Returns EVERY file changed relative to `baseSha` using NUL-delimited `-z` output:
+   * committed changes since `baseSha`, staged/unstaged modifications, BOTH old and new paths
+   * of renames/copies, AND untracked files (preserving exact UTF-8 / non-ASCII paths).
    */
   async changedFilesSince(worktreePath: string, baseSha: string): Promise<string[]> {
     const files = new Set<string>();
 
-    const diffRes = await this.git(worktreePath, ['diff', '--name-status', '-M', baseSha]);
+    const diffRes = await this.git(worktreePath, ['diff', '--name-status', '-M', '-z', baseSha]);
     if (diffRes.code !== 0) {
-      throw new Error(`git diff --name-status ${baseSha} failed: ${diffRes.stderr.trim()}`);
+      throw new Error(`git diff --name-status -z ${baseSha} failed: ${diffRes.stderr.trim()}`);
     }
 
-    for (const rawLine of diffRes.stdout.split('\n')) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const parts = line.split('\t');
-      const status = parts[0] ?? '';
-      if ((status.startsWith('R') || status.startsWith('C')) && parts.length >= 3) {
-        if (parts[1]) files.add(parts[1].trim());
-        if (parts[2]) files.add(parts[2].trim());
-      } else if (parts[1]) {
-        files.add(parts[1].trim());
+    const tokens = diffRes.stdout.split('\0');
+    let i = 0;
+    while (i < tokens.length) {
+      const status = tokens[i++];
+      if (!status) continue;
+      if (status.startsWith('R') || status.startsWith('C')) {
+        const oldPath = tokens[i++];
+        const newPath = tokens[i++];
+        if (oldPath) files.add(oldPath);
+        if (newPath) files.add(newPath);
+      } else {
+        const filePath = tokens[i++];
+        if (filePath) files.add(filePath);
       }
     }
 
@@ -157,16 +273,15 @@ export class GitWorktreeManager implements WorktreePort {
   }
 
   /**
-   * P0-04: Returns full diff stat + unified diff for the ENTIRE candidate tree against `baseSha`,
-   * including committed changes since `baseSha`, staged/unstaged changes, renames, AND full
-   * contents of untracked non-ignored files that Step 5 `commitAll` will stage.
+   * P0-04: Returns full diff stat + COMPLETE unified diff (including full contents of untracked files)
+   * for the entire candidate tree against `baseSha`, using `-z` for non-ASCII path safety.
    */
   async diffStatSince(
     worktreePath: string,
     baseSha: string,
   ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }> {
     const [numstatRes, diffRes, allChanged, untracked] = await Promise.all([
-      this.git(worktreePath, ['diff', '--numstat', '-M', baseSha]),
+      this.git(worktreePath, ['diff', '--numstat', '-M', '-z', baseSha]),
       this.git(worktreePath, ['diff', '-M', baseSha]),
       this.changedFilesSince(worktreePath, baseSha),
       this.listUntrackedFiles(worktreePath),
@@ -176,17 +291,29 @@ export class GitWorktreeManager implements WorktreePort {
     let deletions = 0;
     const trackedSet = new Set<string>();
 
-    for (const line of numstatRes.stdout.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const parts = trimmed.split('\t');
+    // Parse `git diff --numstat -M -z`:
+    // Regular entry: `<ins>\t<del>\t<path>\0`
+    // Rename entry: `<ins>\t<del>\t\0<old_path>\0<new_path>\0`
+    const numTokens = numstatRes.stdout.split('\0');
+    let idx = 0;
+    while (idx < numTokens.length) {
+      const rec = numTokens[idx++];
+      if (!rec) continue;
+      const parts = rec.split('\t');
       if (parts.length < 3) continue;
       const ins = Number.parseInt(parts[0] ?? '0', 10);
       const del = Number.parseInt(parts[1] ?? '0', 10);
-      const file = parts.slice(2).join('\t');
       if (!Number.isNaN(ins)) insertions += ins;
       if (!Number.isNaN(del)) deletions += del;
-      if (file) trackedSet.add(file);
+      const inlinePath = parts.slice(2).join('\t');
+      if (inlinePath === '') {
+        const oldPath = numTokens[idx++];
+        const newPath = numTokens[idx++];
+        if (oldPath) trackedSet.add(oldPath);
+        if (newPath) trackedSet.add(newPath);
+      } else {
+        trackedSet.add(inlinePath);
+      }
     }
 
     const untrackedDiffParts: string[] = [];
@@ -233,28 +360,33 @@ export class GitWorktreeManager implements WorktreePort {
   ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }> {
     let ref = baseRef;
     if (ref && !(await this.hasRef(worktreePath, ref))) {
-      ref = await this.resolveBaseRef(worktreePath, ref);
+      const resolved = await this.resolveBaseRef(worktreePath, ref);
+      ref = resolved.ref ?? 'HEAD';
     }
     return this.diffStatSince(worktreePath, ref ?? 'HEAD');
   }
 
+  /**
+   * P0-04: Uses `git status --porcelain=v1 -z -uall` so non-ASCII and quoted paths are never escaped.
+   */
   async changedFiles(worktreePath: string): Promise<string[]> {
-    const res = await this.git(worktreePath, ['status', '--porcelain=v1', '-uall']);
+    const res = await this.git(worktreePath, ['status', '--porcelain=v1', '-z', '-uall']);
     if (res.code !== 0) {
-      throw new Error(`git status failed: ${res.stderr.trim()}`);
+      throw new Error(`git status -z failed: ${res.stderr.trim()}`);
     }
     const files = new Set<string>();
-    for (const line of res.stdout.split('\n')) {
-      if (line.length < 4) continue;
-      const pathPart = line.slice(3).trim();
-      if (pathPart.includes(' -> ')) {
-        for (const seg of pathPart.split(' -> ')) {
-          const cleaned = seg.trim().replace(/^"|"$/g, '');
-          if (cleaned) files.add(cleaned);
-        }
-      } else {
-        const cleaned = pathPart.replace(/^"|"$/g, '');
-        if (cleaned) files.add(cleaned);
+    const tokens = res.stdout.split('\0');
+    let i = 0;
+    while (i < tokens.length) {
+      const entry = tokens[i++];
+      if (!entry || entry.length < 4) continue;
+      const x = entry[0] ?? ' ';
+      const y = entry[1] ?? ' ';
+      const pathPart = entry.slice(3);
+      if (pathPart) files.add(pathPart);
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+        const origPath = tokens[i++];
+        if (origPath) files.add(origPath);
       }
     }
     return [...files].sort();
@@ -303,10 +435,52 @@ export class GitWorktreeManager implements WorktreePort {
   }
 
   async push(worktreePath: string, branch: string): Promise<void> {
-    const res = await this.git(worktreePath, ['push', '-u', 'origin', branch], 120_000);
+    const res = await this.git(worktreePath, ['push', '-u', 'origin', branch], { timeoutMs: 120_000 });
     if (res.code !== 0) {
       throw new Error(`git push failed: ${res.stderr.trim() || res.stdout.trim()}`);
     }
+  }
+
+  /**
+   * P1-01: Pushes an explicit reviewed SHA as the refspec source to `refs/heads/<branch>`
+   * so detached/moved local branch names can NEVER push an unreviewed commit.
+   */
+  async pushRefspec(worktreePath: string, sha: string, branch: string): Promise<void> {
+    const cleanSha = sha.trim();
+    const cleanBranch = branch.trim().replace(/^refs\/heads\//, '');
+    if (!cleanSha || !cleanBranch) {
+      throw new Error('pushRefspec requires non-empty sha and branch');
+    }
+    const res = await this.git(
+      worktreePath,
+      ['push', 'origin', `${cleanSha}:refs/heads/${cleanBranch}`],
+      { timeoutMs: 120_000 },
+    );
+    if (res.code !== 0) {
+      throw new Error(`git push refspec failed: ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+  }
+
+  /**
+   * P1-01: Queries remote destination SHA via `git ls-remote origin refs/heads/<branch>`.
+   */
+  async remoteHeadSha(worktreePath: string, branch: string): Promise<string | null> {
+    const cleanBranch = branch.trim().replace(/^refs\/heads\//, '');
+    const res = await this.git(
+      worktreePath,
+      ['ls-remote', 'origin', `refs/heads/${cleanBranch}`],
+      { timeoutMs: 30_000 },
+    );
+    if (res.code !== 0) {
+      throw new Error(`git ls-remote failed: ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+    const firstLine = res.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (!firstLine) return null;
+    const sha = firstLine.split(/\s+/)[0]?.trim();
+    return sha && /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
   }
 
   /**
