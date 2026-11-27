@@ -186,6 +186,7 @@ export class LarkWsSensor {
 
   private wsClient: lark.WSClient | null = null;
   private readonly pending = new Set<Promise<void>>();
+  private readonly patchQueues = new Map<string, Promise<void>>();
 
   constructor(opts: LarkWsSensorOptions) {
     this.appId = opts.appId ?? process.env.FEISHU_APP_ID;
@@ -243,11 +244,37 @@ export class LarkWsSensor {
   }
 
   /**
+   * R3-32: Serializes Feishu card patches per `messageId` and ALWAYS re-reads the latest canonical
+   * persisted card immediately before sending each queued patch (NEVER overlaying ephemeral click outcomes!).
+   */
+  private enqueueCanonicalPatch(
+    threadKey: string,
+    targetMsgId: string,
+    fallbackCard?: Card,
+  ): Promise<void> {
+    const prev = this.patchQueues.get(targetMsgId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        const canonicalCard = this.cards ? this.cards.get(threadKey) : (fallbackCard ?? null);
+        if (!canonicalCard) return;
+        await this.notifier.patchCard(targetMsgId, canonicalCard);
+      });
+    const tracked = next.finally(() => {
+      if (this.patchQueues.get(targetMsgId) === tracked) {
+        this.patchQueues.delete(targetMsgId);
+      }
+    });
+    this.patchQueues.set(targetMsgId, tracked);
+    return tracked;
+  }
+
+  /**
    * Handles Feishu `card.action.trigger` callback:
    * - IMMEDIATELY returns toast `<3s` SLA (reporting stale notice immediately when canonical card is already superseded/closed for a different revision).
    * - P0-01: Forwards the displayed `payload_sha` into `execute()`.
-   * - P1-20: When `execute()` returns `superseded` / stale rejection, NEVER copies that stale click's
-   *   failure onto the canonical card — patches Feishu strictly from the canonical persisted card and its winning outcome!
+   * - P1-20 / R3-32: NEVER overlays an ephemeral click outcome onto a card snapshot — ALWAYS re-reads
+   *   the latest canonical persisted card from `cards.get(threadKey)` inside a per-message serialized patch queue!
    */
   handleCardAction(event: CardActionCallbackPayload): CardActionToastResponse {
     const parsed = parseActionValue(event.action);
@@ -275,14 +302,6 @@ export class LarkWsSensor {
           via: 'feishu',
         });
 
-        // Always prefer the canonical persisted card from CardStore!
-        const canonicalCard = this.cards?.get(parsed.thread_key) ?? res.card ?? null;
-        const targetMsgId = messageId ?? canonicalCard?.feishu_msg_id ?? null;
-
-        if (!canonicalCard || !targetMsgId) return;
-
-        // P1-20: On superseded/stale rejection, NEVER copy the stale failure onto the canonical card!
-        // Patch Feishu strictly from the canonical persisted card and its winning ledger outcome.
         const isSupersededOrStale =
           Boolean(res.superseded) ||
           res.error === 'stale_or_closed_card' ||
@@ -292,24 +311,18 @@ export class LarkWsSensor {
 
         if (isSupersededOrStale) {
           this.onStaleAction?.(parsed.thread_key, res);
-          await this.notifier.patchCard(targetMsgId, canonicalCard);
-          return;
         }
 
-        // Only attach `res.outcome` when `res` actually belongs to the canonical card's revision
-        const sameRevision =
-          !parsed.payload_sha || canonicalCard.payload_sha === parsed.payload_sha;
-        const cardForPatch: Card =
-          sameRevision && res.outcome && canonicalCard.detail.last_outcome !== res.outcome
-            ? {
-                ...canonicalCard,
-                detail: {
-                  ...canonicalCard.detail,
-                  last_outcome: res.outcome,
-                },
-              }
-            : canonicalCard;
-        await this.notifier.patchCard(targetMsgId, cardForPatch);
+        const latestCard = this.cards?.get(parsed.thread_key) ?? res.card ?? null;
+        const targetMsgId = messageId ?? latestCard?.feishu_msg_id ?? null;
+        if (!targetMsgId) return;
+
+        // R3-32: Patch strictly from canonical persisted state through the serialized per-message queue!
+        await this.enqueueCanonicalPatch(
+          parsed.thread_key,
+          targetMsgId,
+          this.cards ? undefined : res.card,
+        );
       } catch (err) {
         this.onError(err);
       }
@@ -331,7 +344,11 @@ export class LarkWsSensor {
     };
   }
 
-  async handleMeetingEvent(
+  /**
+   * R3-27: Registers ALL `vc.meeting.participant_meeting_ended_v1` and `minutes.minute.generated_v1`
+   * callback promises in `this.pending` BEFORE dispatch so `flushPending()` / shutdown ALWAYS awaits them!
+   */
+  handleMeetingEvent(
     type: 'vc.meeting.participant_meeting_ended_v1' | 'minutes.minute.generated_v1',
     payload: Record<string, unknown>,
   ): Promise<void> {
@@ -340,11 +357,23 @@ export class LarkWsSensor {
       ...payload,
       _normalized: ids,
     };
-    if (type === 'vc.meeting.participant_meeting_ended_v1') {
-      await this.onMeetingEnded?.(ids.meetingId, enrichedPayload);
-      return;
-    }
-    await this.onMinutesGenerated?.(ids.meetingId, ids.minuteToken ?? '', enrichedPayload);
+    const task = (async () => {
+      try {
+        if (type === 'vc.meeting.participant_meeting_ended_v1') {
+          await this.onMeetingEnded?.(ids.meetingId, enrichedPayload);
+          return;
+        }
+        await this.onMinutesGenerated?.(ids.meetingId, ids.minuteToken ?? '', enrichedPayload);
+      } catch (err) {
+        this.onError(err);
+      }
+    })();
+
+    this.pending.add(task);
+    void task.finally(() => {
+      this.pending.delete(task);
+    });
+    return task;
   }
 
   async flushPending(): Promise<void> {

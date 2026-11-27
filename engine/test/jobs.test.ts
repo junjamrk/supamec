@@ -741,6 +741,7 @@ test('FeishuSensor normalizes chat_mode rows without timestamps, uses --feed-gro
           throw new Error('continuation db busy');
         }
         waitMatches.push(`${w.job_id}:${text}`);
+        return { finalized: true };
       },
       onSocAlert: () => {},
       onMeegoPush: () => {},
@@ -803,11 +804,11 @@ test('S1 ReplyJobRunner enforces freshness unavailable guard, resolves valid tas
   const store = new InMemoryCardStore();
   const fixedNow = new Date('2026-11-27T10:00:00+08:00').getTime();
 
-  // P1-16 due/assignee helper tests
+  // P1-16 / R3-29 due/assignee helper tests (lark-cli 1.0.50-valid formats: YYYY-MM-DD / ISO 8601)
   assert.equal(resolveLarkDueDate('今天下班', fixedNow, 'Asia/Shanghai'), '2026-11-27T18:00:00+08:00');
   assert.equal(resolveLarkDueDate('16 点', fixedNow, 'Asia/Shanghai'), '2026-11-27T16:00:00+08:00');
-  assert.equal(resolveLarkDueDate('2026-12-01', fixedNow, 'Asia/Shanghai'), 'date:2026-12-01');
-  assert.equal(resolveLarkDueDate('3天后', fixedNow, 'Asia/Shanghai'), 'relative:+3d');
+  assert.equal(resolveLarkDueDate('2026-12-01', fixedNow, 'Asia/Shanghai'), '2026-12-01');
+  assert.equal(resolveLarkDueDate('3天后', fixedNow, 'Asia/Shanghai'), '2026-11-30');
   assert.equal(resolveLarkDueDate('待定', fixedNow, 'Asia/Shanghai'), undefined);
   assert.equal(resolveLarkAssignee('ou_12345'), 'ou_12345');
   assert.equal(resolveLarkAssignee('待指定'), undefined);
@@ -1697,7 +1698,11 @@ test('S5 SpecJobRunner handles 2 tickets in 1 repo sequentially, 2 tickets acros
       };
 
       const runner1 = new SpecJobRunner({ repos, triggers, codex: makeCodex(), worktree, cmd, ports: sharedPorts });
-      const started = await runner1.start({ title: '同仓两票顺序实现', service_id: 'checkout-web' });
+      const started = await runner1.start({
+        title: '同仓两票顺序实现',
+        service_id: 'checkout-web',
+        dispatch_group_id: 'oc_team_dispatch_1',
+      });
       const afterGrill = await runner1.onAnswers(started.job_id, { acceptAll: true });
       assert.equal(afterGrill.stage, 'spec');
       assert.ok(afterGrill.dispatchCard?.detail.dispatch_plan_file, 'P1-10 must persist dispatch_plan_file');
@@ -1895,6 +1900,7 @@ test('S5 SpecJobRunner handles 2 tickets in 1 repo sequentially, 2 tickets acros
         title: 'Meego 需求',
         source_url: 'https://meego.feishu.cn/proj/story/detail/999',
         service_id: 'checkout-web',
+        dispatch_group_id: 'oc_team_dispatch_2',
       });
       const gatherCall = seenInvocations.find((i) => i.args[0]?.endsWith('gather_facts.py'));
       const dispatchCall = seenInvocations.find((i) => i.args[0]?.endsWith('dispatch.mjs'));
@@ -2036,14 +2042,16 @@ test('S4 MeetingJobRunner separates T-10 preload from startEarCapture with custo
 
     // P1-13 + P1-14 + P1-16: Post-meeting digest without valid `oc_` chat_id MUST omit group-send button!
     const post1 = await meetingRunner.generatePostMeetingDigest('mtg_no_chat');
+    assert.equal(post1.ok, true);
+    assert.equal(post1.digestSuccess, true);
     assert.equal(earKilled, true);
     assert.equal(
-      post1.card.buttons.some((b) => b.id === 'send_minutes'),
+      post1.card!.buttons.some((b) => b.id === 'send_minutes'),
       false,
       'must NOT offer group-send button or pass meetingId as chat_id when no valid oc_ chat_id exists',
     );
-    const todoOps = post1.card.buttons.find((b) => b.id === 'create_todos')?.ops ?? [];
-    assert.equal(todoOps[0]?.params.due, 'date:2026-11-28', '明天 must resolve to date:YYYY-MM-DD');
+    const todoOps = post1.card!.buttons.find((b) => b.id === 'create_todos')?.ops ?? [];
+    assert.equal(todoOps[0]?.params.due, '2026-11-28', '明天 must resolve to lark-cli 1.0.50 plain YYYY-MM-DD');
     assert.equal(todoOps[0]?.params.assignee, undefined, 'display name 张三 must NOT be passed as --assignee');
     assert.equal(todoOps[1]?.params.assignee, 'ou_owner_99', 'valid ou_ ID preserved');
     assert.equal(todoOps[1]?.params.due, undefined, 'unparseable 待定 must be omitted');
@@ -2256,11 +2264,11 @@ test('Round 2 GitWorktreeManager handles non-ASCII -z paths, non-destructive can
     });
     assert.equal(stagedAfter, stagedBefore, 'snapshotCandidateTree must NOT mutate worktree index');
 
-    // lockFile captures mode + blobSha (SHA-256) and rejects missing files
+    // lockFile captures Git tree mode + 40-char gitBlobSha and rejects missing files
     const lock1 = await mgr.lockFile(wt, utf8TestRel);
     assert.equal(lock1.path, utf8TestRel);
     assert.equal(lock1.mode, '100644');
-    assert.match(lock1.blobSha, /^[0-9a-f]{64}$/);
+    assert.match(lock1.blobSha, /^[0-9a-f]{40}$/);
     await assert.rejects(() => mgr.lockFile(wt, 'test/does-not-exist.test.mjs'));
 
     chmodSync(join(wt, utf8TestRel), 0o755);
@@ -2351,7 +2359,7 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
       true,
     );
 
-    // P0-03: validateReviewAxisResult rejects missing judgments or mismatched tree_sha
+    // P0-03 / R3-33: validateReviewAxisResult enforces required fields AND additionalProperties: false!
     assert.equal(
       validateReviewAxisResult(
         {
@@ -2371,21 +2379,21 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
         {
           ok: true,
           threadId: null,
-          output: { axis: 'spec', approved: true, blockers: [], judgments: [], tree_sha: 'b'.repeat(40) },
+          output: { axis: 'spec', approved: true, blockers: [], judgments: [], unexpected: true } as unknown as ReviewAxisOutput,
           rawText: '',
         },
         'spec',
         'a'.repeat(40),
       ).passed,
       false,
-      'mismatched tree_sha must fail validation',
+      'unexpected extra property must fail additionalProperties: false validation',
     );
     assert.equal(
       validateReviewAxisResult(
         {
           ok: true,
           threadId: null,
-          output: { axis: 'spec', approved: true, blockers: [], judgments: [], tree_sha: 'a'.repeat(40) },
+          output: { axis: 'spec', approved: true, blockers: [], judgments: [] },
           rawText: '',
         },
         'spec',
@@ -2509,7 +2517,7 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
               return {
                 ok: true,
                 threadId: null,
-                output: { axis, approved: true, blockers: [], judgments: ['looks good'], tree_sha: treeMatch?.[1] } as unknown as T,
+                output: { axis, approved: true, blockers: [], judgments: ['looks good'] } as unknown as T,
                 rawText: JSON.stringify({ axis, approved: true }),
               };
             }
@@ -2627,7 +2635,6 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
                     approved: false,
                     blockers: [{ file: 'src/sku.mjs', line: 1, issue: 'add explicit comment', fix_hint: 'add comment' }],
                     judgments: [],
-                    tree_sha: treeMatch?.[1],
                   } as unknown as T,
                   rawText: '',
                 };
@@ -2635,7 +2642,7 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
               return {
                 ok: true,
                 threadId: null,
-                output: { axis, approved: true, blockers: [], judgments: [], tree_sha: treeMatch?.[1] } as unknown as T,
+                output: { axis, approved: true, blockers: [], judgments: [] } as unknown as T,
                 rawText: '',
               };
             }
@@ -2991,7 +2998,10 @@ test('Round 2 SpecJobRunner rejects unknown ticket.service_id and resumes via on
         },
       });
 
-      const started = await runner.start({ title: '同仓别名合并与真实派单预览' });
+      const started = await runner.start({
+        title: '同仓别名合并与真实派单预览',
+        dispatch_group_id: 'oc_real_dispatch_grp',
+      });
       // REAL pinned dispatch.mjs preview succeeded and surfaced dispatch card with validated plan JSON!
       const dispatchCard = store.get(`spec:${started.job_id}:dispatch`);
       assert.ok(dispatchCard, 'real vendored dispatch.mjs preview must succeed and emit dispatch card');
@@ -3163,14 +3173,22 @@ test('Round 2 FeishuSensor paginates +chat-list with --profile, breaks same-ms t
   assert.ok(cliArgsSeen.every((a) => a.includes('--profile') && a.includes('aiu-spy')), 'every lark-cli call must pass --profile');
 
   // Contiguous cursor on oc_p2 MUST stop at om_g1, NOT advance to om_g3!
-  assert.deepEqual(JSON.parse(cursors.get('feishu:chat:oc_p2') ?? '{}'), { ts: 1764210001000, msg_id: 'om_g1' });
+  assert.deepEqual(JSON.parse(cursors.get('feishu:chat:oc_p2') ?? '{}'), {
+    ts: 1764210001000,
+    msg_id: 'om_g1',
+    last_ts_ids: ['om_g1'],
+  });
 
   // Poll 2: om_same_002 arrives with IDENTICAL timestamp as om_same_001 -> MUST be processed; om_g2 retries and succeeds!
   pollRound = 2;
   await sensor.pollChats();
   assert.ok(routedReplies.some((r) => r.message_id === 'om_same_002'), 'same-ms tie must not drop om_same_002');
   assert.ok(routedReplies.some((r) => r.message_id === 'om_g2'), 'deferred failed ambiguous message om_g2 must retry on next poll');
-  assert.deepEqual(JSON.parse(cursors.get('feishu:chat:oc_p2') ?? '{}'), { ts: 1764210003000, msg_id: 'om_g3' });
+  assert.deepEqual(JSON.parse(cursors.get('feishu:chat:oc_p2') ?? '{}'), {
+    ts: 1764210003000,
+    msg_id: 'om_g3',
+    last_ts_ids: ['om_g3'],
+  });
 
   // P1-05: hasHumanReply returns `unavailable` on unrecognized `{}` envelope AND when anchor is unreachable
   const unrecSensor = new FeishuSensor({
@@ -3412,9 +3430,10 @@ test('Round 2 LarkWsSensor, MeetingJobRunner, and normalizeTodoDue protect canon
 
     // Digest MUST await graceful ear exit so transcript.jsonl flushed during SIGTERM IS read!
     const post = await runner1.generatePostMeetingDigest('vc_r2');
+    assert.equal(post.ok, true);
     assert.equal(post.skipped, undefined);
     assert.match(observedDigestPrompt, /SIGTERM 优雅退出刷盘的最后一句关键结论/);
-    const todoOp = post.card.buttons.find((b) => b.id === 'create_todos')?.ops?.[0];
+    const todoOp = post.card!.buttons.find((b) => b.id === 'create_todos')?.ops?.[0];
     assert.equal(todoOp?.params.due, '2026-11-27T18:00:00+08:00');
 
     // Bare minute title / metadata JSON MUST be rejected, and fallback CLI must use `minutes minutes get --as user --params ... --json`!
@@ -3475,6 +3494,1121 @@ test('Round 2 LarkWsSensor, MeetingJobRunner, and normalizeTodoDue protect canon
     assert.equal(okReconcile.upgraded, true);
     assert.equal(okReconcile.card?.thread_key, 'meeting:cal_r2', 'persisted alias lookup must resolve canonical meeting ID');
     assert.equal(okReconcile.card?.detail.reconciled_from_minutes, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+// ─── 17. Round 3 R3-01, R3-02, R3-33: Git-tree diff/commitTree, symlink red-lock attack, strict focused/full validators & additionalProperties: false ───
+
+test('Round 3 R3-01/R3-02/R3-33: diffTrees/commitTree preserve modes & exact tree, symlink red-lock fails, focused/full test gates & review additionalProperties enforced', async () => {
+  const tmp = createTempDir('r3-tdd');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+
+    // 17a. R3-02: Strict focused red/green & full-suite Go `[no test files]` multi-package validation
+    assert.equal(
+      validateRedTestFailure({ code: 1, stdout: '', stderr: 'TypeError: foo is not a function\n    at file:///repo/test/a.test.mjs:1:1' }, 'null sku').ok,
+      false,
+      'loader TypeError outside test runner must be rejected on red',
+    );
+    assert.equal(
+      validateRedTestFailure({ code: 1, stdout: 'not ok 1 - unrelatedTest\n# tests 1\n# fail 1\n', stderr: '' }, 'targetTest').ok,
+      false,
+      'failure from unrelated test must be rejected when expectedTestName is specified',
+    );
+    assert.equal(
+      validateRedTestFailure({ code: 1, stdout: 'not ok 1 - targetTest handles null\n# tests 1\n# fail 1\n', stderr: '' }, 'targetTest').ok,
+      true,
+    );
+    assert.equal(
+      validateGreenTestExecution({ code: 0, stdout: '', stderr: '' }, 'targetTest').ok,
+      false,
+      'exit 0 with empty stdout must be rejected on green',
+    );
+    assert.equal(
+      validateGreenTestExecution({ code: 0, stdout: 'ok 1 - unrelatedTest\n# tests 1\n# pass 1\n', stderr: '' }, 'targetTest').ok,
+      false,
+      'unrelated passing test must be rejected when expectedTestName is specified',
+    );
+    assert.equal(
+      validateGreenTestExecution(
+        { code: 0, stdout: '?   example/types   [no test files]\nok  example/payment 0.012s\n', stderr: '' },
+        undefined,
+        { mode: 'full' },
+      ).ok,
+      true,
+      'valid multi-package Go full suite containing one [no test files] package must be accepted',
+    );
+    assert.equal(
+      validateGreenTestExecution(
+        { code: 0, stdout: '?   example/types   [no test files]\n', stderr: '' },
+        undefined,
+        { mode: 'full' },
+      ).ok,
+      false,
+      'Go suite where ZERO packages passed tests must be rejected',
+    );
+
+    // 17b. R3-33: validateReviewAxisResult enforces `additionalProperties: false` on top-level & blockers!
+    assert.equal(
+      validateReviewAxisResult(
+        {
+          ok: true,
+          threadId: null,
+          output: { axis: 'standards', approved: true, blockers: [], judgments: [], unexpected: true } as unknown as ReviewAxisOutput,
+          rawText: '',
+        },
+        'standards',
+      ).passed,
+      false,
+      'unexpected top-level field must fail additionalProperties: false',
+    );
+    assert.equal(
+      validateReviewAxisResult(
+        {
+          ok: true,
+          threadId: null,
+          output: {
+            axis: 'standards',
+            approved: false,
+            blockers: [{ file: 'a.ts', line: 1, issue: 'x', fix_hint: 'y', extra_prop: 1 } as unknown as { file: string; line: number; issue: string; fix_hint: string }],
+            judgments: [],
+          },
+          rawText: '',
+        },
+        'standards',
+      ).passed,
+      false,
+      'unexpected blocker field must fail additionalProperties: false',
+    );
+
+    // 17c. R3-01: diffTrees captures executable mode 100755, symlink mode 120000 & binary patch directly from Git!
+    // And commitTree commits the EXACT reviewed tree SHA even if a live worktree file is mutated afterwards!
+    const repoDir = createTempGitRepo(tmp, {
+      'src/sku.mjs': 'export function formatSku(item) { return item.sku.trim(); }\n',
+      'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+    });
+    const wt1 = join(tmp, 'wt-diff-trees');
+    await mgr.create(repoDir, wt1, 'main', 'spy/diff-trees');
+    const baseSha = await mgr.headSha(wt1, 'HEAD');
+
+    writeFileSync(join(wt1, 'run.sh'), '#!/bin/sh\necho hi\n', 'utf8');
+    chmodSync(join(wt1, 'run.sh'), 0o755);
+    symlinkSync('src/sku.mjs', join(wt1, 'sku-link.mjs'));
+    writeFileSync(join(wt1, 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]));
+
+    const candTree = await mgr.snapshotCandidateTree(wt1);
+    const treeDiff = await mgr.diffTrees(wt1, baseSha, candTree);
+    assert.match(treeDiff.diff, /new file mode 100755/, 'diffTrees must preserve real executable mode 100755');
+    assert.match(treeDiff.diff, /new file mode 120000/, 'diffTrees must preserve real symlink mode 120000');
+    assert.match(treeDiff.diff, /GIT binary patch/, 'diffTrees must include real Git binary patch');
+
+    // Mutate live worktree file AFTER snapshotting `candTree`, then commit exact `candTree`!
+    writeFileSync(join(wt1, 'unreviewed-sneak.txt'), 'sneaked after review\n', 'utf8');
+    const exactCommit = await mgr.commitTree(wt1, candTree, 'commit exact reviewed tree');
+    assert.equal(await mgr.headSha(wt1, `${exactCommit}^{tree}`), candTree, 'commitTree must commit EXACT reviewed tree SHA');
+    assert.equal(existsSync(join(wt1, 'unreviewed-sneak.txt')), false, 'unreviewed live file must NOT be in committed tree');
+    await mgr.remove(repoDir, wt1);
+
+    // 17d. R3-02: Replacing locked regular test file (100644) with a symlink (120000) to IDENTICAL bytes is REJECTED!
+    const wtRoot = join(tmp, 'worktrees');
+    const repos = makeReposConfig(repoDir, wtRoot);
+    const triggers = makeBaseTriggers();
+    const store = new InMemoryCardStore();
+
+    const symRunner = new FixJobRunner({
+      repos,
+      triggers,
+      worktree: mgr,
+      cmd,
+      codex: {
+        async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+          if (opts.outputSchemaPath?.endsWith('diagnose.json')) {
+            const d: DiagnoseOutput = {
+              reproducible: true,
+              summary: 'null sku',
+              root_cause: 'missing guard',
+              hypotheses: ['null'],
+              evidence: ['src/sku.mjs:1'],
+              seam: 'formatSku',
+              test_plan: 'formatSku({sku:null})===""',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '',
+              ambiguity_kind: 'none',
+              ambiguity_question: '',
+              design_options: [],
+            };
+            return { ok: true, threadId: 'th_sym', output: d as unknown as T, rawText: '' };
+          }
+          const redContent =
+            'import test from "node:test"; import assert from "node:assert/strict"; import { formatSku } from "../src/sku.mjs"; test("sym null", () => assert.equal(formatSku({ sku: null }), ""));\n';
+          writeFileSync(join(opts.cwd, 'test/sym.test.mjs'), redContent, 'utf8');
+          return {
+            ok: true,
+            threadId: 'th_sym',
+            output: {
+              test_files: ['test/sym.test.mjs'],
+              focused_test_vars: { pkg: '', file: 'test/sym.test.mjs', test_name: 'sym null' },
+              expected_failure_reason: 'err',
+            } as unknown as T,
+            rawText: '',
+          };
+        },
+        async resume<T>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+          writeFileSync(join(opts.cwd, 'src/sku.mjs'), 'export function formatSku(i) { return (i?.sku ?? "").trim(); }\n', 'utf8');
+          // Attack: copy identical bytes elsewhere and replace regular file with a symlink (120000)!
+          const origBytes = readFileSync(join(opts.cwd, 'test/sym.test.mjs'));
+          const decoyTarget = join(tmp, 'decoy-identical.mjs');
+          writeFileSync(decoyTarget, origBytes);
+          rmSync(join(opts.cwd, 'test/sym.test.mjs'));
+          symlinkSync(decoyTarget, join(opts.cwd, 'test/sym.test.mjs'));
+          return {
+            ok: true,
+            threadId: opts.threadId,
+            output: { summary: 'fix', edited_files: ['src/sku.mjs'], fix_explanation: 'ok', addressed_blockers: [] } as unknown as T,
+            rawText: '',
+          };
+        },
+      },
+      ports: {
+        upsertCard: (c) => store.upsert(c),
+        routeService: () => repos.services[0]!,
+        listServices: () => repos.services,
+        fetchMeegoContext: async () => ({ ok: true, id: '555', title: 'sym', module: '下单页', assignee: 'user_me' }),
+      },
+    });
+    const symRes = await symRunner.runMeegoBug({
+      chat_id: 'oc_m',
+      message_id: 'om_sym',
+      url: 'https://meego.feishu.cn/proj/issue/detail/555',
+      item_type: 'issue',
+      item_id: '555',
+      raw_text: 'sym',
+      received_at: Date.now(),
+    });
+    assert.equal(symRes.status, 'report', 'replacing locked regular test with symlink to identical bytes MUST fail');
+    assert.match(symRes.failureReason ?? '', /120000|mode\/blob/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 18. Round 3 R3-04, R3-17, R3-18, R3-24: Atomic P0 publish, S3 worktree resume, role-aware Meego assignee, shell -c $0/$1/${10} ───
+
+test('Round 3 R3-04/R3-17/R3-18/R3-24: shell -c preserves $0/$1/${10}, Meego role separation & conflict check, atomic P0 upsertIfFingerprintOwned, and S3 worktree resume', async () => {
+  const tmp = createTempDir('r3-fix-misc');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    // 18a. R3-24: `sh -c 'printf "%s" "$1"' _ value` prints `value`, NOT `_`, and appended vars use braced `${N}`!
+    const rPlain = await executeParameterizedCommand(cmd, `sh -c 'printf "%s" "$1"' _ value`, {}, tmp);
+    assert.equal(rPlain.code, 0);
+    assert.equal(rPlain.stdout, 'value', 'existing $0 and $1 must NOT be shifted');
+
+    const rMixed = await executeParameterizedCommand(
+      cmd,
+      `sh -c 'printf "%s|%s|%s" "$1" "$2" "{{v}}"' mysh arg1 arg2`,
+      { v: 'arg3 val' },
+      tmp,
+    );
+    assert.equal(rMixed.code, 0);
+    assert.equal(rMixed.stdout, 'arg1|arg2|arg3 val');
+
+    const rTen = await executeParameterizedCommand(
+      cmd,
+      `sh -c 'printf "%s-%s" "$9" "{{tenth}}"' _ a1 a2 a3 a4 a5 a6 a7 a8 a9`,
+      { tenth: 'TENTH_OK' },
+      tmp,
+    );
+    assert.equal(rTen.code, 0);
+    assert.equal(rTen.stdout, 'a9-TENTH_OK', 'double-digit positional "${10}" must work without parsing as $1 + 0');
+
+    // 18b. R3-18: Non-assignee roles (`qa`, `reporter`, `pm`, `watcher`) MUST NOT satisfy `only_assigned_to_me`, and conflicting dev node rejects!
+    const nonAssigneeParsed = parseMeegoContextOutput(
+      JSON.stringify({
+        ok: true,
+        context: {
+          work_item_id: '701',
+          title: 'role check',
+          status: '处理中',
+          assignee: 'other_dev',
+          owners: { qa: ['user_me'], reporter: 'user_me', pm: ['user_me'], watcher: ['user_me'] },
+        },
+      }),
+    );
+    assert.deepEqual(nonAssigneeParsed.assignees, ['other_dev']);
+    assert.equal(nonAssigneeParsed.assignee_conflict, false);
+
+    const conflictParsed = parseMeegoContextOutput(
+      JSON.stringify({
+        ok: true,
+        context: {
+          work_item_id: '702',
+          title: 'conflict check',
+          status: '处理中',
+          assignee: 'user_me',
+          developmentNodes: [{ status: 'in_progress', assignee: 'other_dev' }],
+        },
+      }),
+    );
+    assert.equal(conflictParsed.assignee_conflict, true);
+
+    const repoDir = createTempGitRepo(tmp, {
+      'src/sku.mjs': 'export function formatSku(item) { return item.sku.trim(); }\n',
+      'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+    });
+    const wtRoot = join(tmp, 'worktrees');
+    const repos = makeReposConfig(repoDir, wtRoot);
+    const triggers = makeBaseTriggers();
+    const mgr = new GitWorktreeManager(cmd);
+
+    // Both non-assignee and conflict contexts skip admission under `only_assigned_to_me`!
+    for (const ctx of [nonAssigneeParsed, conflictParsed]) {
+      const store = new InMemoryCardStore();
+      const runner = new FixJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec() { throw new Error('must not execute codex'); },
+          async resume() { throw new Error('unexpected'); },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          routeService: () => repos.services[0]!,
+          listServices: () => repos.services,
+          fetchMeegoContext: async () => ctx,
+        },
+      });
+      const res = await runner.runMeegoBug({
+        chat_id: 'oc_m',
+        message_id: 'om_role',
+        url: 'https://meego.feishu.cn/proj/issue/detail/701',
+        item_type: 'issue',
+        item_id: '701',
+        raw_text: 'role',
+        received_at: Date.now(),
+      });
+      assert.equal(res.status, 'skipped_not_assigned');
+    }
+
+    // 18c. R3-04: P0 mitigation card publication uses atomic `upsertIfFingerprintOwned` AFTER async commit check!
+    {
+      const store = new InMemoryCardStore();
+      let onP0Called = false;
+      let atomicChecked = false;
+      const runner = new FixJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec<T>(): Promise<CodexExecResult<T>> {
+            return {
+              ok: true,
+              threadId: 'th_p0_race',
+              output: {
+                reproducible: false,
+                summary: 'P0 race',
+                root_cause: 'err',
+                hypotheses: ['h'],
+                evidence: ['e'],
+                seam: 's',
+                test_plan: '',
+                recommended_mitigation: 'revert',
+                suspect_commit: 'abc1234',
+                minimal_ask: 'check',
+                ambiguity_kind: 'none',
+                ambiguity_question: '',
+                design_options: [],
+              } as unknown as T,
+              rawText: '',
+            };
+          },
+          async resume() { throw new Error('unexpected'); },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          upsertIfFingerprintOwned: () => {
+            atomicChecked = true;
+            // Simulate ownership lost during async `verifyGitCommit`!
+            return null;
+          },
+          onP0RcaCard: () => { onP0Called = true; },
+          routeService: () => repos.services[0]!,
+          listServices: () => repos.services,
+        },
+      });
+      const res = await runner.runSocAlert(
+        {
+          chat_id: 'oc_soc',
+          message_id: 'om_p0_r3',
+          rule_id: 'RC_BLOCK_RACE',
+          service: 'risk.gateway.api',
+          error: 'err',
+          recovered: false,
+          is_p0: true,
+          rate_per_min: 200,
+          raw_text: 'P0',
+          received_at: Date.now(),
+        },
+        { fp: 'fp_p0_race', jobId: 'job_old_p0', episodeGen: 1 },
+      );
+      assert.equal(atomicChecked, true);
+      assert.equal(res.status, 'superseded');
+      assert.equal(onP0Called, false, 'superseded P0 worker must NOT emit mitigation card');
+      assert.equal(store.upsertHistory.length, 0);
+    }
+
+    // 18d. R3-17: S3 job resume reuses persisted worktree & branch WITHOUT calling `git worktree add` onto existing path!
+    {
+      const store = new InMemoryCardStore();
+      const jobsDb = new Map<string, JobRecord>();
+      let createCalls = 0;
+      const countingWorktree = new Proxy(mgr, {
+        get(target, prop, receiver) {
+          if (prop === 'create') {
+            return (...args: Parameters<GitWorktreeManager['create']>) => {
+              createCalls++;
+              return target.create(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+      const runner = new FixJobRunner({
+        repos,
+        triggers,
+        worktree: countingWorktree,
+        cmd,
+        codex: {
+          async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+            if (opts.outputSchemaPath?.endsWith('diagnose.json')) {
+              const hasAnswer = opts.prompt.includes('选择方案 A');
+              const d: DiagnoseOutput = {
+                reproducible: true,
+                summary: 'null sku',
+                root_cause: 'missing guard',
+                hypotheses: ['null'],
+                evidence: ['src/sku.mjs:1'],
+                seam: 'formatSku',
+                test_plan: 'formatSku({sku:null})===""',
+                recommended_mitigation: 'none',
+                suspect_commit: '',
+                minimal_ask: '',
+                ambiguity_kind: hasAnswer ? 'none' : 'choose_design',
+                ambiguity_question: hasAnswer ? '' : '选方案 A 还是 B？',
+                design_options: hasAnswer
+                  ? []
+                  : [
+                      { id: 'A', label: '返回空串', tradeoff: '安全回退', recommended: true },
+                      { id: 'B', label: '抛业务错误', tradeoff: '严格校验', recommended: false },
+                    ],
+              };
+              return { ok: true, threadId: 'th_s3_res', output: d as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('red.json')) {
+              writeFileSync(
+                join(opts.cwd, 'test/s3res.test.mjs'),
+                'import test from "node:test"; import assert from "node:assert/strict"; import { formatSku } from "../src/sku.mjs"; test("s3 resume", () => assert.equal(formatSku({ sku: null }), ""));\n',
+                'utf8',
+              );
+              return { ok: true, threadId: 'th_s3_res', output: { test_files: ['test/s3res.test.mjs'], focused_test_vars: { pkg: '', file: 'test/s3res.test.mjs', test_name: 's3 resume' }, expected_failure_reason: 'err' } as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('review.json')) {
+              const axis = opts.prompt.includes('Engineering Standards') ? 'standards' : 'spec';
+              return { ok: true, threadId: null, output: { axis, approved: true, blockers: [], judgments: [] } as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('pr.json')) {
+              return { ok: true, threadId: null, output: { title: 'fix: s3 resumed', summary: '已恢复并修好', body: 'body', meego_comment: 'done' } as unknown as T, rawText: '' };
+            }
+            throw new Error(`unexpected ${opts.outputSchemaPath}`);
+          },
+          async resume<T>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+            writeFileSync(join(opts.cwd, 'src/sku.mjs'), 'export function formatSku(i) { return (i?.sku ?? "").trim(); }\n', 'utf8');
+            return { ok: true, threadId: opts.threadId, output: { summary: 'ok', edited_files: ['src/sku.mjs'], fix_explanation: 'ok', addressed_blockers: [] } as unknown as T, rawText: '' };
+          },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          createJob: (j) => { jobsDb.set(j.id, j); },
+          getJob: (id) => jobsDb.get(id) ?? null,
+          updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+          mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+          routeService: () => repos.services[0]!,
+          listServices: () => repos.services,
+          fetchMeegoContext: async () => ({ ok: true, id: '717', title: 'resume test', module: '下单页', assignee: 'user_me' }),
+        },
+      });
+
+      const push: ParsedMeegoPush = {
+        chat_id: 'oc_m',
+        message_id: 'om_717',
+        url: 'https://meego.feishu.cn/proj/issue/detail/717',
+        item_type: 'issue',
+        item_id: '717',
+        raw_text: 'resume',
+        received_at: Date.now(),
+      };
+      const first = await runner.runMeegoBug(push, { jobId: 'job_s3_resume_717' });
+      assert.equal(first.status, 'choose');
+      assert.equal(createCalls, 1);
+
+      // Resume SAME jobId with user choice -> MUST reuse existing worktree (createCalls remains 1!) and succeed!
+      const second = await runner.runMeegoBug(push, {
+        jobId: 'job_s3_resume_717',
+        resumeAnswer: '选择方案 A',
+        existingThread: 'th_s3_res',
+      });
+      assert.equal(second.status, 'ready', `got ${second.status}: ${second.failureReason}`);
+      assert.equal(createCalls, 1, 'S3 resume MUST reuse persisted worktree instead of calling git worktree add again');
+      assert.equal(second.worktreePath, first.worktreePath);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 19. Round 3 R3-06, R3-09, R3-19, R3-20: S5 pinned plan drift check, no fake dispatch defaults, persisted empty-ticket t1 bind, verified-HEAD skip/restore ───
+
+test('Round 3 R3-06/R3-09/R3-19/R3-20: S5 pins full ticket plan & detects repo drift, omits fake dispatch group, persists empty-ticket t1 across bind, and verifies/restores HEAD before skip', async () => {
+  const tmp = createTempDir('r3-spec');
+  try {
+    const repoA = createTempGitRepo(
+      tmp,
+      {
+        'src/a.mjs': 'export function calcA(x) { return x; }\n',
+        'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+      },
+      'repo-a',
+    );
+    const repoB = createTempGitRepo(
+      tmp,
+      {
+        'src/a.mjs': 'export function calcA(x) { return x * 100; }\n',
+        'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("base", () => assert.ok(true));\n',
+      },
+      'repo-b',
+    );
+    const wtRoot = join(tmp, 'worktrees');
+    const triggers = makeBaseTriggers();
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+
+    // 19a. R3-06 + R3-09: Pinned ticket plan includes `description`/`canonical_repo`; live repo drift surfaces re-approval card; missing dispatch_group_id omits fake `spy-default-group`!
+    {
+      const repos = makeReposConfig(repoA, wtRoot);
+      const store = new InMemoryCardStore();
+      const jobsDb = new Map<string, JobRecord>();
+      let liveServices = [...repos.services];
+      const runner = new SpecJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec<T>(): Promise<CodexExecResult<T>> {
+            return { ok: true, threadId: 'th_drift', output: { done: true, summary: 'ok', questions: [] } as unknown as T, rawText: '' };
+          },
+          async resume<T>(): Promise<CodexExecResult<T>> {
+            const spec: SpecPackageOutput = {
+              title: '漂移检测与派单守卫',
+              summary: '规格',
+              spec_markdown: '# Spec',
+              seams: ['calcA'],
+              tickets: [{ id: 't1', title: '改 A', description: 'exact pinned description', seam: 'calcA', service_id: 'checkout-web' }],
+              needs_team_dispatch: true,
+              dispatch_reason: '需协同',
+            };
+            return { ok: true, threadId: 'th_drift', output: spec as unknown as T, rawText: '' };
+          },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          createJob: (j) => { jobsDb.set(j.id, j); },
+          updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+          mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+          getJob: (id) => jobsDb.get(id) ?? null,
+          routeService: () => null,
+          listServices: () => liveServices,
+        },
+      });
+
+      const started = await runner.start({ title: '漂移检测与派单守卫' });
+      // R3-09: Without explicit dispatch_group_id, NO dispatch card with fake `'spy-default-group'` is emitted!
+      assert.equal(store.get(`spec:${started.job_id}:dispatch`), null, 'must NOT emit dispatch preview with fake spy-default-group');
+
+      // R3-06: Pinned plan includes `description` and `canonical_repo`
+      const pinnedOpTickets = started.card.buttons[0]?.ops?.[0]?.params.tickets as Array<Record<string, unknown>>;
+      assert.equal(pinnedOpTickets[0]?.description, 'exact pinned description');
+      assert.equal(pinnedOpTickets[0]?.canonical_repo, canonicalRepoPath(repoA));
+
+      // Mutate live `checkout-web` service to point to repoB while card is open!
+      liveServices = [{ ...repos.services[0]!, repo: repoB }];
+      const driftRes = await runner.onSpecApproved(started.job_id);
+      assert.equal(driftRes.ok, false);
+      assert.match(driftRes.error ?? '', /^pinned_repo_drift:t1/);
+      assert.notEqual(driftRes.card.payload_sha, started.card.payload_sha, 'must surface a fresh revision for re-approval');
+    }
+
+    // 19b. R3-19: Empty `spec.tickets: []` with unknown session service materializes & persists `t1` BEFORE bind, so `onRepoBound` binds `t1` and ships!
+    {
+      const repos = makeReposConfig(repoA, wtRoot);
+      const store = new InMemoryCardStore();
+      const jobsDb = new Map<string, JobRecord>();
+      const runner = new SpecJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+            if (opts.outputSchemaPath?.endsWith('grill-round.json')) {
+              return { ok: true, threadId: 'th_empty_t', output: { done: true, summary: 'ok', questions: [] } as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('red.json')) {
+              writeFileSync(join(opts.cwd, 'test/t1_gen.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { calcA } from "../src/a.mjs"; test("t1 gen", () => assert.equal(calcA(2), 4));\n', 'utf8');
+              return { ok: true, threadId: 'th_t1g', output: { test_files: ['test/t1_gen.test.mjs'], focused_test_vars: { pkg: '', file: 'test/t1_gen.test.mjs', test_name: 't1 gen' }, expected_failure_reason: '2!=4' } as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('review.json')) {
+              const axis = opts.prompt.includes('Engineering Standards') ? 'standards' : 'spec';
+              return { ok: true, threadId: null, output: { axis, approved: true, blockers: [], judgments: [] } as unknown as T, rawText: '' };
+            }
+            if (opts.outputSchemaPath?.endsWith('pr.json')) {
+              return { ok: true, threadId: null, output: { title: 'feat: empty t1 bound', summary: '默认票已绑定', body: 'body', meego_comment: '' } as unknown as T, rawText: '' };
+            }
+            throw new Error(`unexpected ${opts.outputSchemaPath}`);
+          },
+          async resume<T>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+            if (opts.outputSchemaPath?.endsWith('spec.json')) {
+              return {
+                ok: true,
+                threadId: opts.threadId,
+                output: {
+                  title: '空票列表默认生成t1',
+                  summary: '规格',
+                  spec_markdown: '# Empty Tickets Spec',
+                  seams: ['calcA'],
+                  tickets: [],
+                  needs_team_dispatch: false,
+                  dispatch_reason: '',
+                } as unknown as T,
+                rawText: '',
+              };
+            }
+            writeFileSync(join(opts.cwd, 'src/a.mjs'), 'export function calcA(x) { return x * 2; }\n', 'utf8');
+            return { ok: true, threadId: opts.threadId, output: { summary: 'ok', edited_files: ['src/a.mjs'], fix_explanation: 'ok', addressed_blockers: [] } as unknown as T, rawText: '' };
+          },
+        },
+        ports: {
+          upsertCard: (c) => store.upsert(c),
+          createJob: (j) => { jobsDb.set(j.id, j); },
+          updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+          mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+          getJob: (id) => jobsDb.get(id) ?? null,
+          routeService: () => null,
+          listServices: () => repos.services,
+        },
+      });
+
+      const started = await runner.start({ title: '空票列表默认生成t1', service_id: 'ghost-unknown-svc' });
+      const unmatched = await runner.onSpecApproved(started.job_id);
+      assert.equal(unmatched.status, 'unmatched_repo');
+      const boundRes = await runner.onRepoBound(unmatched.card.detail.resume_after_bind!, 'checkout-web');
+      assert.equal(boundRes.ok, true, `expected pr_ready after binding persisted t1, got ${boundRes.status}: ${boundRes.error}`);
+      assert.equal(boundRes.status, 'pr_ready');
+    }
+
+    // 19c. R3-20: Before skipping completed ticket `t1`, missing worktree is recreated at saved reviewed commit AND diverged HEAD is reset to saved reviewed commit!
+    {
+      const repos = makeReposConfig(repoA, wtRoot);
+      const store = new InMemoryCardStore();
+      const jobsDb = new Map<string, JobRecord>();
+      let redTicketsRun: string[] = [];
+
+      const makeCodex = (failTicket2: boolean): CodexRunnerPort => ({
+        async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+          if (opts.outputSchemaPath?.endsWith('grill-round.json')) {
+            return { ok: true, threadId: 'th_r20', output: { done: true, summary: 'ok', questions: [] } as unknown as T, rawText: '' };
+          }
+          if (opts.outputSchemaPath?.endsWith('red.json')) {
+            if (opts.prompt.includes('Current Ticket (t1)')) {
+              redTicketsRun.push('t1');
+              writeFileSync(join(opts.cwd, 'test/r20_1.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { calcA } from "../src/a.mjs"; test("r20 t1", () => assert.equal(calcA(3), 6));\n', 'utf8');
+              return { ok: true, threadId: 'th_r20_1', output: { test_files: ['test/r20_1.test.mjs'], focused_test_vars: { pkg: '', file: 'test/r20_1.test.mjs', test_name: 'r20 t1' }, expected_failure_reason: '3!=6' } as unknown as T, rawText: '' };
+            }
+            redTicketsRun.push('t2');
+            if (failTicket2) {
+              return { ok: false, threadId: 'th_r20_2', output: null, rawText: '', error: 'simulated crash before t2' };
+            }
+            // Verify Ticket 1's test file IS present and any unverified rogue commit was reset away!
+            assert.equal(existsSync(join(opts.cwd, 'test/r20_1.test.mjs')), true, 'recreated worktree must contain t1 commit');
+            assert.equal(existsSync(join(opts.cwd, 'rogue.txt')), false, 'diverged rogue commit must be reset before t2');
+            writeFileSync(join(opts.cwd, 'test/r20_2.test.mjs'), 'import test from "node:test"; import assert from "node:assert/strict"; import { calcA } from "../src/a.mjs"; test("r20 t2", () => assert.equal(calcA(-2), 0));\n', 'utf8');
+            return { ok: true, threadId: 'th_r20_2', output: { test_files: ['test/r20_2.test.mjs'], focused_test_vars: { pkg: '', file: 'test/r20_2.test.mjs', test_name: 'r20 t2' }, expected_failure_reason: '-4!=0' } as unknown as T, rawText: '' };
+          }
+          if (opts.outputSchemaPath?.endsWith('review.json')) {
+            const axis = opts.prompt.includes('Engineering Standards') ? 'standards' : 'spec';
+            return { ok: true, threadId: null, output: { axis, approved: true, blockers: [], judgments: [] } as unknown as T, rawText: '' };
+          }
+          if (opts.outputSchemaPath?.endsWith('pr.json')) {
+            return { ok: true, threadId: null, output: { title: 'feat: r20', summary: '已校验恢复', body: 'body', meego_comment: '' } as unknown as T, rawText: '' };
+          }
+          throw new Error(`unexpected ${opts.outputSchemaPath}`);
+        },
+        async resume<T>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+          if (opts.outputSchemaPath?.endsWith('spec.json')) {
+            return {
+              ok: true,
+              threadId: opts.threadId,
+              output: {
+                title: '断点恢复校验HEAD',
+                summary: '规格',
+                spec_markdown: '# R3-20 Spec',
+                seams: ['calcA'],
+                tickets: [
+                  { id: 't1', title: '票1', description: 'calcA*2', seam: 'calcA', service_id: 'checkout-web' },
+                  { id: 't2', title: '票2', description: 'calcA<0=>0', seam: 'calcA', service_id: 'checkout-web' },
+                ],
+                needs_team_dispatch: false,
+                dispatch_reason: '',
+              } as unknown as T,
+              rawText: '',
+            };
+          }
+          if (redTicketsRun[redTicketsRun.length - 1] === 't1') {
+            writeFileSync(join(opts.cwd, 'src/a.mjs'), 'export function calcA(x) { return x * 2; }\n', 'utf8');
+          } else {
+            writeFileSync(join(opts.cwd, 'src/a.mjs'), 'export function calcA(x) { return x < 0 ? 0 : x * 2; }\n', 'utf8');
+          }
+          return { ok: true, threadId: opts.threadId, output: { summary: 'ok', edited_files: ['src/a.mjs'], fix_explanation: 'ok', addressed_blockers: [] } as unknown as T, rawText: '' };
+        },
+      });
+
+      const sharedPorts = {
+        upsertCard: (c: Parameters<InMemoryCardStore['upsert']>[0]) => store.upsert(c),
+        createJob: (j: JobRecord) => { jobsDb.set(j.id, j); },
+        updateJob: (id: string, p: Partial<JobRecord>) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+        mergeJobResult: (id: string, patch: Record<string, unknown>) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+        getJob: (id: string) => jobsDb.get(id) ?? null,
+        routeService: () => null,
+        listServices: () => repos.services,
+      };
+
+      const r1 = new SpecJobRunner({ repos, triggers, worktree: mgr, cmd, codex: makeCodex(true), ports: sharedPorts });
+      const started = await r1.start({ title: '断点恢复校验HEAD' });
+      const partialFail = await r1.onSpecApproved(started.job_id);
+      assert.equal(partialFail.status, 'report');
+      const savedWt = partialFail.worktreePath!;
+      assert.ok(existsSync(savedWt));
+
+      // Mutate HEAD with a rogue unverified commit AND then test recreating/resetting!
+      writeFileSync(join(savedWt, 'rogue.txt'), 'unverified rogue edit\n', 'utf8');
+      await mgr.commitAll(savedWt, 'rogue unverified commit');
+
+      // Also test removing worktree completely and letting R3-20 recreate it at savedReviewedCommitSha!
+      await mgr.remove(repoA, savedWt);
+      assert.equal(existsSync(savedWt), false);
+
+      redTicketsRun = [];
+      const r2 = new SpecJobRunner({ repos, triggers, worktree: mgr, cmd, codex: makeCodex(false), ports: sharedPorts });
+      const resumed = await r2.onSpecApproved(started.job_id);
+      assert.equal(resumed.ok, true, `expected pr_ready after recreating at verified HEAD, got ${resumed.status}: ${resumed.error}`);
+      assert.deepEqual(redTicketsRun, ['t2'], 't1 must be skipped ONLY after recreating/verifying saved HEAD');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 20. Round 3 R3-11, R3-12, R3-16 (FeishuSensor) & R3-13, R3-29 (ReplyJobRunner) ───
+
+test('Round 3 R3-11/R3-12/R3-13/R3-16/R3-29: FeishuSensor rejects {} envelopes, tracks boundary IDs, keeps waits on enqueue, empty selfUserId unavailable, ReplyJobRunner reuses existingJobId & NY DST -04:00', async () => {
+  // 20a. R3-29: NY spring-forward DST transition (`2026-03-08 01:00 EST (-05:00)` -> `今天下班` = `2026-03-08T18:00:00-04:00`!)
+  const nySpringMorning = new Date('2026-03-08T01:00:00-05:00').getTime();
+  assert.equal(
+    normalizeTodoDue('今天下班', 'America/New_York', nySpringMorning),
+    '2026-03-08T18:00:00-04:00',
+    'NY spring DST target 18:00 must use -04:00, NOT morning -05:00',
+  );
+  assert.equal(normalizeTodoDue('date:2026-12-01', 'Asia/Shanghai', nySpringMorning), '2026-12-01');
+  assert.equal(normalizeTodoDue('relative:+2d', 'America/New_York', nySpringMorning), '2026-03-10');
+  assert.equal(normalizeTodoDue('明天', 'America/New_York', nySpringMorning), '2026-03-09');
+
+  // 20b. R3-11: `{}` malformed envelope NEVER advances chat cursor to `chat.last_message_time`; late lexically-smaller ID at same ms is NOT skipped!
+  const triggers = makeBaseTriggers();
+  const tsBase = 1764210001000;
+  const tsLex = 1764210002000;
+  const cursors = new Map<string, string>([
+    ['feishu:chat:oc_env', JSON.stringify({ ts: tsBase, msg_id: 'om_0', last_ts_ids: ['om_0'] })],
+    ['feishu:chat:oc_lex', JSON.stringify({ ts: tsLex, msg_id: 'om_zzz', last_ts_ids: ['om_zzz'] })],
+  ]);
+  const receivedIds: string[] = [];
+  let envReturnValid = false;
+
+  const sensor = new FeishuSensor({
+    triggers,
+    selfUserId: '',
+    cmd: {
+      async run(_c, args) {
+        if (args.includes('+chat-list')) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                items: [
+                  { chat_id: 'oc_env', chat_mode: 'p2p', last_message_time: String(tsBase + 100) },
+                  { chat_id: 'oc_lex', chat_mode: 'p2p', last_message_time: String(tsLex) },
+                ],
+              },
+            }),
+            stderr: '',
+          };
+        }
+        const chatId = args[args.indexOf('--chat-id') + 1];
+        if (chatId === 'oc_env') {
+          if (!envReturnValid) {
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                items: [
+                  {
+                    message_id: 'om_1050',
+                    chat_id: 'oc_env',
+                    sender: { id: 'ou_u', sender_type: 'user', name: 'U' },
+                    body: { content: JSON.stringify({ text: '帮我查下日志？' }) },
+                    create_time: String(tsBase + 50),
+                  },
+                ],
+              },
+            }),
+            stderr: '',
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              items: [
+                {
+                  message_id: 'om_aaa',
+                  chat_id: 'oc_lex',
+                  sender: { id: 'ou_u', sender_type: 'user', name: 'U' },
+                  body: { content: JSON.stringify({ text: '同一毫秒但字典序更小的消息？' }) },
+                  create_time: String(tsLex),
+                },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      },
+    },
+    ports: {
+      getCursor: (k) => cursors.get(k) ?? null,
+      setCursor: (k, v) => { cursors.set(k, v); },
+      getWaitByChat: () => null,
+      onSelfReply: () => {},
+      onWaitReply: () => {},
+      onSocAlert: () => {},
+      onMeegoPush: () => {},
+      onReplyMessage: (m) => { receivedIds.push(m.message_id); },
+    },
+  });
+
+  // Poll 1: oc_env returns `{}` -> cursor MUST stay at tsBase (NOT jump to tsBase+100!); oc_lex receives late `om_aaa` at same tsLex!
+  await sensor.pollChats();
+  assert.equal(JSON.parse(cursors.get('feishu:chat:oc_env')!).ts, tsBase, 'malformed {} envelope must NOT advance cursor');
+  assert.ok(receivedIds.includes('om_aaa'), 'late lexically smaller ID at exact boundary ms must NOT be skipped');
+  assert.deepEqual(JSON.parse(cursors.get('feishu:chat:oc_lex')!).last_ts_ids, ['om_zzz', 'om_aaa']);
+
+  // Poll 2: oc_env now returns valid envelope with msg at ts=1050 -> MUST be delivered!
+  envReturnValid = true;
+  await sensor.pollChats();
+  assert.ok(receivedIds.includes('om_1050'), 'msg at t+50 must not be discarded after earlier {} response');
+
+  // 20c. R3-12: Empty selfUserId returns `{ status: 'unavailable', reason: 'self_user_id_unavailable' }`
+  const freshCheck = await sensor.hasHumanReply('oc_env', 'om_1050');
+  assert.deepEqual(freshCheck, { status: 'unavailable', reason: 'self_user_id_unavailable' });
+
+  // 20d. R3-16: Wait matched with enqueue-only `onWaitReply` (returning void) MUST NOT call `consumeWait`!
+  let consumeCalled = false;
+  const waitSensor = new FeishuSensor({
+    triggers,
+    selfUserId: 'ou_me',
+    cmd: { async run() { return { code: 0, stdout: '{}', stderr: '' }; } },
+    ports: {
+      getCursor: () => null,
+      setCursor: () => {},
+      getWaitByChat: () => ({
+        job_id: 'w_enq',
+        chat_id: 'oc_w',
+        after_msg_id: 'om_q',
+        deadline: Date.now() + 99999,
+        nudged: 0,
+        target_user: 'ou_alice',
+        sent_at: 1000,
+      }),
+      consumeWait: () => { consumeCalled = true; },
+      onSelfReply: () => {},
+      onWaitReply: async () => { /* enqueue durable job; do NOT finalize yet */ },
+      onSocAlert: () => {},
+      onMeegoPush: () => {},
+      onReplyMessage: () => {},
+    },
+  });
+  await waitSensor.processMessage({
+    message_id: 'om_reply_enq',
+    chat_id: 'oc_w',
+    sender_id: 'ou_alice',
+    text: '是 prod 环境',
+    create_time: 2000,
+  });
+  assert.equal(consumeCalled, false, 'enqueueing wait continuation must NOT immediately delete wait');
+
+  // 20e. R3-13: ReplyJobRunner.run(..., existingJobId) updates pre-allocated job ID without calling createJob!
+  const store = new InMemoryCardStore();
+  let createJobCount = 0;
+  const updatedJobIds: string[] = [];
+  const replyRunner = new ReplyJobRunner({
+    triggers,
+    codex: {
+      async exec<T>(): Promise<CodexExecResult<T>> {
+        return {
+          ok: true,
+          threadId: 'th_r13',
+          output: {
+            conclusion: 'ok',
+            evidence: ['e'],
+            draft: '收到',
+            kind: 'ready',
+            confidence: 0.9,
+            follow_up_title: '',
+            follow_up_eta: '',
+          } as unknown as T,
+          rawText: '',
+        };
+      },
+      async resume() { throw new Error('unexpected'); },
+    },
+    ports: {
+      upsertCard: (c) => store.upsert(c),
+      collapseCard: (k, r) => store.collapse(k, r),
+      createJob: () => { createJobCount++; },
+      updateJob: (id) => { updatedJobIds.push(id); },
+    },
+  });
+  const replyRes = await replyRunner.run(
+    {
+      ext_id: 'om_r13',
+      chat_id: 'oc_r13',
+      chat_type: 'p2p',
+      message_id: 'om_r13',
+      sender_id: 'ou_alice',
+      sender_name: 'Alice',
+      text: '在吗？',
+      is_at_me: false,
+      is_vip: true,
+      is_boss: false,
+      is_starred: false,
+      received_at: Date.now(),
+    },
+    { channel: 'decide', why: 'VIP' },
+    'prealloc_s1_job_42',
+  );
+  assert.equal(replyRes.job_id, 'prealloc_s1_job_42');
+  assert.equal(createJobCount, 0, 'existingJobId must NOT call createJob again');
+  assert.ok(updatedJobIds.includes('prealloc_s1_job_42'));
+});
+
+// ─── 21. Round 3 R3-26, R3-27, R3-28, R3-32: Meeting forced-kill partial_capture & Codex failure, strict minutes parsing, LarkWsSensor pending drain & canonical serialized patch ───
+
+test('Round 3 R3-26/R3-27/R3-28/R3-32: MeetingJobRunner marks partial_capture & fails cleanly on Codex error, rejects diagnostic/metadata minutes, and LarkWsSensor drains meeting callbacks & patches strictly canonical state', async () => {
+  const tmp = createTempDir('r3-mtg-ws');
+  try {
+    const triggers = makeBaseTriggers();
+    const store = new InMemoryCardStore();
+    const notifier = new FeishuNotifier({
+      userOpenId: 'ou_me',
+      client: {
+        im: {
+          v1: {
+            message: {
+              async create() { return { code: 0, data: { message_id: 'om_ws_r3' } }; },
+              async patch() { return { code: 0 }; },
+            },
+          },
+        },
+      },
+    });
+
+    // 21a. R3-26: Hung ear process force-killed -> records partial_capture=true; failed Codex returns `{ ok: false, digestSuccess: false }`!
+    let codexShouldFail = true;
+    const signalsSeen: Array<NodeJS.Signals | undefined> = [];
+    const mtgRunner = new MeetingJobRunner({
+      triggers,
+      meetingsDir: join(tmp, 'meetings'),
+      notifier,
+      cmd: {
+        async run(_c, args) {
+          if (args[0] === 'vc') {
+            // Plain 30-char diagnostic text (NOT JSON!) -> R3-28 MUST reject!
+            return { code: 0, stdout: 'Error: failed to export notes for token', stderr: '' };
+          }
+          // `minutes minutes get` metadata-only response -> R3-28 MUST NOT treat as transcript content!
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: { minute: { token: 'min_r3', title: '评审会', url: 'https://feishu.cn/minutes/min_r3', summary: '仅标题元数据' } },
+            }),
+            stderr: '',
+          };
+        },
+      },
+      codex: {
+        async exec<T>(): Promise<CodexExecResult<T>> {
+          if (codexShouldFail) {
+            return { ok: false, threadId: null, output: null, rawText: '', error: 'codex crashed' };
+          }
+          const out: MeetingDigestOutput = {
+            title: '评审会',
+            summary: 'ok',
+            decisions: ['d1'],
+            action_items: [],
+            open_questions: [],
+            group_message_draft: 'draft',
+          };
+          return { ok: true, threadId: 'th_m_ok', output: out as unknown as T, rawText: '' };
+        },
+        async resume<T>(): Promise<CodexExecResult<T>> { return { ok: true, threadId: null, output: null, rawText: '' }; },
+      },
+      ports: {
+        upsertCard: (c) => store.upsert(c),
+        spawnEar: () => {
+          let resolveExit!: () => void;
+          const waitForExit = new Promise<void>((r) => { resolveExit = r; });
+          return {
+            pid: 999,
+            waitForExit,
+            kill: (sig) => {
+              signalsSeen.push(sig);
+              if (sig === 'SIGKILL') {
+                setTimeout(resolveExit, 5);
+              }
+            },
+          };
+        },
+      },
+    });
+
+    await mtgRunner.preloadMeeting({ id: 'mtg_r3', title: '评审会', start_time: Date.now() + 60_000 });
+    mtgRunner.startEarCapture('mtg_r3');
+    await mtgRunner.stopEar('mtg_r3', 30);
+    assert.deepEqual(signalsSeen, ['SIGTERM', 'SIGKILL']);
+    assert.equal(mtgRunner.wasPartialCapture('mtg_r3'), true);
+
+    // Failed Codex MUST return `{ ok: false, digestSuccess: false }` and NOT publish a fake fallback card!
+    const failedDigest = await mtgRunner.generatePostMeetingDigest('mtg_r3');
+    assert.equal(failedDigest.ok, false);
+    assert.equal(failedDigest.digestSuccess, false);
+    assert.equal(failedDigest.partialCapture, true);
+    assert.equal(store.get('meeting:mtg_r3'), null, 'failed Codex digest must NOT emit fake fallback card');
+
+    // Retry succeeds and carries `partial_capture: true` on card detail!
+    codexShouldFail = false;
+    const okDigest = await mtgRunner.generatePostMeetingDigest('mtg_r3');
+    assert.equal(okDigest.ok, true);
+    assert.equal(okDigest.digestSuccess, true);
+    assert.equal((okDigest.card?.detail as { partial_capture?: boolean }).partial_capture, true);
+
+    // 21b. R3-28: Diagnostic plain stdout & metadata-only `minutes minutes get` JSON MUST NOT reconcile!
+    const diagRejected = await mtgRunner.reconcileWithMinutes('mtg_r3', 'min_r3');
+    assert.equal(diagRejected.upgraded, false, 'diagnostic stdout and metadata-only minutes.get must NOT mark reconciled_from_minutes=true');
+
+    // 21c. R3-27 + R3-32: LarkWsSensor registers meeting/minutes callbacks in `pending` AND patches strictly canonical persisted card without ephemeral overlay!
+    let meetingEndedDone = false;
+    let minutesDone = false;
+    const patchedStates: Array<{ state: string; last_outcome?: string }> = [];
+    const wsNotifier = new FeishuNotifier({
+      userOpenId: 'ou_me',
+      client: {
+        im: {
+          v1: {
+            message: {
+              async create() { return { code: 0, data: { message_id: 'om_r3_patch' } }; },
+              async patch(p) {
+                const body = p.data.content;
+                patchedStates.push({
+                  state: body.includes('已自动折叠') ? 'collapsed' : 'other',
+                  last_outcome: body.includes('已完成 ✓') ? 'ok' : undefined,
+                });
+                return { code: 0 };
+              },
+            },
+          },
+        },
+      },
+    });
+
+    // Canonical card was concurrently collapsed while `execute()` returned same-revision `outcome: 'ok'`!
+    const canonicalCollapsed: Card = {
+      thread_key: 'feishu:oc_race',
+      job_id: 'j_r',
+      type: 'ready',
+      channel: 'interrupt',
+      lines: ['已收起'],
+      buttons: [{ id: 'send', label: '发', primary: true }],
+      links: {},
+      codex_thread: null,
+      payload_sha: 'sha_same',
+      state: 'collapsed',
+      feishu_msg_id: 'om_r3_patch',
+      grant_offer: false,
+      detail: { collapse_reason: '你已在飞书手动回复' },
+      updated_at: Date.now(),
+    };
+
+    const ws = new LarkWsSensor({
+      notifier: wsNotifier,
+      cards: { get: () => canonicalCollapsed },
+      executor: {
+        async execute() {
+          return { ok: true, ledger_id: 'ldg_1', outcome: 'ok', receipt: {} };
+        },
+      },
+      onMeetingEnded: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        meetingEndedDone = true;
+      },
+      onMinutesGenerated: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        minutesDone = true;
+      },
+    });
+
+    // Fire meeting & minutes callbacks WITHOUT awaiting them directly -> `flushPending()` MUST drain BOTH!
+    void ws.handleMeetingEvent('vc.meeting.participant_meeting_ended_v1', { meeting_id: 'vc_1' });
+    void ws.handleMeetingEvent('minutes.minute.generated_v1', { minute_token: 'min_1', minute_source: { source_entity_id: 'vc_1' } });
+    ws.handleCardAction({
+      open_message_id: 'om_r3_patch',
+      action: { value: { thread_key: 'feishu:oc_race', choice: 'send', payload_sha: 'sha_same' } },
+    });
+
+    await ws.flushPending();
+    assert.equal(meetingEndedDone, true, 'R3-27: flushPending must await in-flight onMeetingEnded');
+    assert.equal(minutesDone, true, 'R3-27: flushPending must await in-flight onMinutesGenerated');
+    assert.equal(patchedStates.length, 1);
+    assert.equal(patchedStates[0]!.state, 'collapsed', 'R3-32: must patch strictly from canonical collapsed card');
+    assert.equal(patchedStates[0]!.last_outcome, undefined, 'R3-32: must NOT overlay ephemeral outcome onto canonical collapsed card');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

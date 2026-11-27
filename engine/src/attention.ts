@@ -202,6 +202,10 @@ export class AttentionEngine {
     if (state.can_notify !== true) {
       return 'remote';
     }
+    const canNotifyAt = (state as UserStateSnapshot & { can_notify_at?: number }).can_notify_at;
+    if (canNotifyAt !== undefined && (canNotifyAt <= 0 || nowMs - canNotifyAt > staleThresholdMs)) {
+      return 'remote';
+    }
     const macActive =
       !state.locked &&
       state.idle < this.triggers.delivery.mac_idle_s &&

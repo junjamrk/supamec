@@ -192,22 +192,26 @@ function validFeishuChatId(raw?: string | null): string | undefined {
 }
 
 /**
- * P1-13: Validates that fetched minutes text contains substantive transcript/notes content
- * rather than bare metadata JSON (`{"code":0}`) or a lone minute title.
+ * P1-13 / R3-28: Validates that extracted transcript/notes text contains substantive meeting content
+ * rather than bare metadata JSON, lone titles, or short CLI diagnostic lines.
  */
 function isSubstantiveMinutesText(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 15) return false;
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
     try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      // Raw JSON metadata envelope without extracted prose is NOT minutes transcript content
-      if ('code' in obj || 'msg' in obj || 'minute_token' in obj) {
-        return false;
-      }
+      JSON.parse(trimmed);
+      // Raw JSON payloads (metadata envelopes, CLI status dumps) are NEVER prose minutes text
+      return false;
     } catch {
-      // not valid JSON; treat as plain text
+      // not valid JSON
     }
+  }
+  if (/^(?:error|warn(?:ing)?|info|debug|usage|status|ok|failed|not\s+found|no\s+notes)[:：\s]/i.test(trimmed)) {
+    return false;
   }
   return true;
 }
@@ -230,8 +234,9 @@ export class MeetingJobRunner {
   private readonly externalIdMap = new Map<string, string>();
   private readonly finalizedDigests = new Map<
     string,
-    { card: Card; digest: MeetingDigestOutput; reconciled: boolean }
+    { card: Card; digest: MeetingDigestOutput; reconciled: boolean; partialCapture?: boolean }
   >();
+  private readonly partialCaptureMeetings = new Set<string>();
 
   constructor(opts: MeetingJobOptions) {
     this.triggers = opts.triggers;
@@ -566,8 +571,9 @@ export class MeetingJobRunner {
   }
 
   /**
-   * P1-14 / R2-05: Sends `SIGTERM` AND awaits graceful child drain/exit up to `timeoutMs`
-   * (escalating to `SIGKILL` only after timeout) so buffered transcripts flush cleanly BEFORE digest runs!
+   * P1-14 / R2-05 / R3-26: Sends `SIGTERM` AND awaits actual child drain/exit up to `timeoutMs`.
+   * Only escalates to `SIGKILL` after grace timeout, still awaits child exit after `SIGKILL`,
+   * and records `partial_capture = true` whenever capture had to be force-killed before clean drain!
    */
   async stopEar(meetingId: string, timeoutMs = 5_000): Promise<boolean> {
     const canonicalId = this.resolveCanonicalMeetingId(meetingId);
@@ -581,12 +587,17 @@ export class MeetingJobRunner {
     }
 
     if (handle.waitForExit) {
+      let exitedCleanly = false;
+      let forcedKill = false;
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          handle.waitForExit,
+          handle.waitForExit.then(() => {
+            exitedCleanly = true;
+          }),
           new Promise<void>((resolveTimeout) => {
             timer = setTimeout(() => {
+              forcedKill = true;
               try {
                 handle.kill('SIGKILL');
               } catch {
@@ -600,10 +611,32 @@ export class MeetingJobRunner {
       } finally {
         if (timer) clearTimeout(timer);
       }
+
+      if (forcedKill && !exitedCleanly) {
+        this.partialCaptureMeetings.add(canonicalId);
+        // Still wait briefly for the OS to reap the SIGKILLed child before returning
+        let reapTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            handle.waitForExit,
+            new Promise<void>((resolveReap) => {
+              reapTimer = setTimeout(resolveReap, 1_500);
+              reapTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (reapTimer) clearTimeout(reapTimer);
+        }
+      }
     }
 
     this.earProcesses.delete(canonicalId);
     return true;
+  }
+
+  wasPartialCapture(meetingId: string): boolean {
+    const canonicalId = this.resolveCanonicalMeetingId(meetingId);
+    return this.partialCaptureMeetings.has(canonicalId);
   }
 
   isEarRunning(meetingId: string): boolean {
@@ -634,7 +667,15 @@ export class MeetingJobRunner {
       reconciledFromMinutes?: boolean;
       forceRegenerate?: boolean;
     } = {},
-  ): Promise<{ card: Card; digest: MeetingDigestOutput; skipped?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    digestSuccess: boolean;
+    card?: Card;
+    digest?: MeetingDigestOutput;
+    skipped?: boolean;
+    partialCapture?: boolean;
+    error?: string;
+  }> {
     const canonicalId = this.linkMeetingIds(meetingId, {
       calEventId: opts.calEventId,
       vcMeetingId: opts.vcMeetingId,
@@ -642,12 +683,13 @@ export class MeetingJobRunner {
       chatId: opts.chatId,
     });
 
-    // P1-14: Await graceful SIGTERM drain before reading transcript.jsonl!
+    // P1-14 / R3-26: Await actual ear child exit before reading transcript.jsonl!
     await this.stopEar(canonicalId);
+    const partialCapture = this.partialCaptureMeetings.has(canonicalId);
 
     const existingDigest = this.finalizedDigests.get(canonicalId);
     if (existingDigest && !opts.reconciledFromMinutes && !opts.forceRegenerate) {
-      return { ...existingDigest, skipped: true };
+      return { ok: true, digestSuccess: true, ...existingDigest, skipped: true };
     }
 
     const meetingRec =
@@ -724,20 +766,23 @@ export class MeetingJobRunner {
       stallTimeoutMs: 60_000,
     });
 
-    const digest: MeetingDigestOutput = res.output ?? {
-      title,
-      summary: truncate(`${title} 纪要已生成`, 24),
-      decisions: [],
-      action_items: [],
-      open_questions: bookmarkedWhispers.map((w) => w.text),
-      group_message_draft: `【${title} 纪要】\n待追问：\n${bookmarkedWhispers.map((w) => `- ${w.text}`).join('\n') || '无'}`,
-    };
+    // R3-26: NEVER fabricate a fallback digest card and pretend completion when Codex failed!
+    if (!res.ok || !res.output) {
+      return {
+        ok: false,
+        digestSuccess: false,
+        partialCapture,
+        error: res.error || 'meeting_digest_codex_failed',
+      };
+    }
+
+    const digest: MeetingDigestOutput = res.output;
 
     const missingOwners = digest.action_items.filter((a) => a.missing_owner || !a.owner.trim());
     const missingOwnerTag =
       missingOwners.length > 0 ? `（⚠️ ${missingOwners.length} 项缺 Owner）` : '';
 
-    // P1-16: Use shared timezone-aware `normalizeTodoDue` + strict `resolveLarkAssignee`
+    // P1-16 / R3-29: Use shared timezone-aware `normalizeTodoDue` + strict `resolveLarkAssignee`
     const timeZone = this.triggers.active_hours.timezone ?? 'Asia/Shanghai';
     const nowMs = this.now();
     const todoOps: ExecutionOp[] = digest.action_items.map((item) => {
@@ -759,12 +804,14 @@ export class MeetingJobRunner {
     });
 
     const reconciledTag = opts.reconciledFromMinutes ? '（已用飞书妙记校正）' : '';
+    const partialTag = partialCapture && !opts.reconciledFromMinutes ? '（⚠️ 录音非优雅退出，待妙记补齐）' : '';
     const threadKey = `meeting:${canonicalId}`;
 
     const evidenceItems = [
       `决定 ${digest.decisions.length} 项`,
       `待办 ${digest.action_items.length} 项${missingOwnerTag}`,
       `未决 ${digest.open_questions.length} 项`,
+      ...(partialCapture ? ['录音进程曾超时强杀（partial_capture）'] : []),
       ...(opts.reconciledFromMinutes ? ['已用飞书妙记校正'] : []),
     ];
 
@@ -805,12 +852,33 @@ export class MeetingJobRunner {
     });
     buttons.push({ id: 'archive', label: '仅存档', action: 'dismiss' });
 
+    const cardDetail: CardDetail & { partial_capture?: boolean } = {
+      scenario: 's4_meeting',
+      meeting_id: canonicalId,
+      meeting_chat_id: resolvedChatId,
+      meeting_vc_id: opts.vcMeetingId ?? meetingRec?.vc_meeting_id ?? undefined,
+      meeting_minute_token: opts.minutesToken ?? meetingRec?.minute_token ?? undefined,
+      reconciled_from_minutes: Boolean(opts.reconciledFromMinutes),
+      ...(partialCapture ? { partial_capture: true } : {}),
+      chat_id: resolvedChatId,
+      draft: digest.group_message_draft,
+      original_draft: digest.group_message_draft,
+      evidence: [
+        ...(partialCapture ? ['⚠️ 录音进程未能在宽限期内优雅退出（partial_capture）'] : []),
+        ...digest.decisions.map((d) => `决定：${d}`),
+        ...digest.action_items.map(
+          (a) => `待办：${a.task} [Owner:${a.owner || '缺失 ⚠️'} DDL:${a.ddl || '待定'}]`,
+        ),
+        ...digest.open_questions.map((q) => `未决：${q}`),
+      ],
+    };
+
     const card = this.ports.upsertCard({
       thread_key: threadKey,
       type: 'ready',
       channel: 'decide',
       lines: [
-        `【会后纪要·${truncate(digest.title, 14)}】${truncate(digest.summary, 18)}${reconciledTag}`,
+        `【会后纪要·${truncate(digest.title, 14)}】${truncate(digest.summary, 18)}${reconciledTag}${partialTag}`,
         `证据：${evidenceItems.join(' · ')}`,
         missingOwners.length > 0
           ? `缺 Owner：${truncate(missingOwners.map((m) => m.task).join('；'), 58)}`
@@ -821,24 +889,7 @@ export class MeetingJobRunner {
       buttons,
       links: { detail: `/cards/${encodeURIComponent(threadKey)}` },
       codex_thread: res.threadId,
-      detail: {
-        scenario: 's4_meeting',
-        meeting_id: canonicalId,
-        meeting_chat_id: resolvedChatId,
-        meeting_vc_id: opts.vcMeetingId ?? meetingRec?.vc_meeting_id ?? undefined,
-        meeting_minute_token: opts.minutesToken ?? meetingRec?.minute_token ?? undefined,
-        reconciled_from_minutes: Boolean(opts.reconciledFromMinutes),
-        chat_id: resolvedChatId,
-        draft: digest.group_message_draft,
-        original_draft: digest.group_message_draft,
-        evidence: [
-          ...digest.decisions.map((d) => `决定：${d}`),
-          ...digest.action_items.map(
-            (a) => `待办：${a.task} [Owner:${a.owner || '缺失 ⚠️'} DDL:${a.ddl || '待定'}]`,
-          ),
-          ...digest.open_questions.map((q) => `未决：${q}`),
-        ],
-      },
+      detail: cardDetail,
     });
 
     if (meetingRec) {
@@ -851,18 +902,22 @@ export class MeetingJobRunner {
       });
     }
 
-    const result = { card, digest };
+    const result = { ok: true, digestSuccess: true, card, digest, partialCapture };
     this.finalizedDigests.set(canonicalId, {
-      ...result,
+      card,
+      digest,
       reconciled: Boolean(opts.reconciledFromMinutes),
+      partialCapture,
     });
     return result;
   }
 
   /**
-   * P1-13: Fetches real minutes content via `lark-cli vc +notes` (validating token-scoped non-empty
-   * transcript/notes content — rejecting bare titles or metadata JSON!), with verified fallback
-   * `lark-cli minutes minutes get --as user --params '{"minute_token":"<token>"}' --json`!
+   * P1-13 / R3-28: Fetches real minutes content via `lark-cli vc +notes` (requiring documented
+   * structured transcript/notes fields or token-scoped artifact files — NEVER arbitrary plain stdout
+   * diagnostics or metadata-only `minutes minutes get` JSON!).
+   * Uses `lark-cli minutes minutes get --as user --params '{"minute_token":"<token>"}' --json`
+   * strictly for minute metadata identification (e.g., title/token validation).
    */
   async reconcileWithMinutes(
     meetingId: string,
@@ -893,6 +948,8 @@ export class MeetingJobRunner {
       }
     }
 
+    let minuteTitleFromMetadata: string | undefined;
+
     if (!minutesText && this.cmd && minutesToken.trim()) {
       const cleanToken = minutesToken.trim();
       const notesDir = join(meetingDir, 'vc-notes', cleanToken.replace(/[^a-zA-Z0-9_-]/g, '_'));
@@ -917,7 +974,8 @@ export class MeetingJobRunner {
         minutesText = this.extractNotesOutput(notesDir, notesRes.stdout, cleanToken);
       }
 
-      // P1-13: Verified fallback argv: `--as user --params '{"minute_token":"<token>"}' --json`
+      // R3-28: `minutes minutes get` is metadata-only in lark-cli — call strictly to identify/validate
+      // the minute metadata (never treating metadata-only responses as transcript content!).
       if (!minutesText) {
         const getArgs = [
           'minutes',
@@ -934,7 +992,7 @@ export class MeetingJobRunner {
         }
         const getRes = await this.cmd.run('lark-cli', getArgs, { timeoutMs: 20_000 }).catch(() => null);
         if (getRes && getRes.code === 0 && getRes.stdout.trim()) {
-          minutesText = this.extractMinutesJsonText(getRes.stdout, cleanToken);
+          minuteTitleFromMetadata = this.extractMinuteTitleMetadata(getRes.stdout, cleanToken);
         }
       }
     }
@@ -942,11 +1000,14 @@ export class MeetingJobRunner {
     if (!minutesText || !isSubstantiveMinutesText(minutesText)) {
       return {
         upgraded: false,
-        reason: '未获取到有效飞书妙记正文内容，保留原纪要卡',
+        reason: minuteTitleFromMetadata
+          ? `仅获取到妙记元数据（${minuteTitleFromMetadata}），暂无正文逐字稿，保留原纪要卡`
+          : '未获取到有效飞书妙记正文内容，保留原纪要卡',
       };
     }
 
     const updated = await this.generatePostMeetingDigest(canonicalId, {
+      title: minuteTitleFromMetadata,
       vcMeetingId: opts.vcMeetingId,
       calEventId: opts.calEventId,
       chatId: opts.chatId,
@@ -956,11 +1017,33 @@ export class MeetingJobRunner {
       forceRegenerate: true,
     });
 
+    if (!updated.ok || !updated.digestSuccess || !updated.card) {
+      return {
+        upgraded: false,
+        reason: updated.error || '妙记校正汇总失败，保留原纪要卡',
+      };
+    }
+
     return {
       upgraded: true,
       card: updated.card,
       digest: updated.digest,
     };
+  }
+
+  private extractMinuteTitleMetadata(rawStdout: string, expectedToken?: string): string | undefined {
+    try {
+      const parsed = JSON.parse(rawStdout.trim()) as Record<string, unknown>;
+      if (typeof parsed.code === 'number' && parsed.code !== 0) return undefined;
+      const data = (parsed.data as Record<string, unknown> | undefined) ?? parsed;
+      const minute = (data.minute as Record<string, unknown> | undefined) ?? {};
+      const respToken = String(data.minute_token ?? minute.token ?? '').trim();
+      if (expectedToken && respToken && respToken !== expectedToken) return undefined;
+      const title = String(minute.title ?? data.title ?? '').trim();
+      return title || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private extractNotesOutput(notesDir: string, stdout: string, minuteToken: string): string {
@@ -985,20 +1068,22 @@ export class MeetingJobRunner {
         return contents.join('\n\n');
       }
     } catch {
-      // fall through to stdout
+      // fall through to structured stdout parsing
     }
     return this.extractMinutesJsonText(stdout, minuteToken);
   }
 
   /**
-   * P1-13: Extracts ONLY actual transcript/notes/content fields (NEVER a bare minute `title`
-   * or raw metadata envelope!), verifying token match if token metadata is present.
+   * P1-13 / R3-28: Strictly extracts ONLY documented structured transcript/notes fields
+   * (`transcript`, `paragraphs`, `segments`, `notes`, `content`) from valid JSON!
+   * NEVER falls back to arbitrary non-JSON plain stdout text or metadata-only fields (`title`/`url`)!
    */
   private extractMinutesJsonText(rawStdout: string, expectedToken?: string): string {
     const trimmed = rawStdout.trim();
     if (!trimmed) return '';
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
       if (typeof parsed.code === 'number' && parsed.code !== 0) {
         return '';
       }
@@ -1013,21 +1098,19 @@ export class MeetingJobRunner {
 
       const candidates: unknown[] = [
         data.transcript,
-        data.content,
         data.notes,
-        data.summary,
+        data.content,
         minute.transcript,
-        minute.content,
         minute.notes,
-        minute.summary,
+        minute.content,
       ];
 
-      // Also support paragraphs/segments array shapes
-      const paragraphs = (data.paragraphs ?? minute.paragraphs ?? data.segments) as unknown;
+      // Support structured paragraphs/segments arrays
+      const paragraphs = (data.paragraphs ?? minute.paragraphs ?? data.segments ?? minute.segments) as unknown;
       if (Array.isArray(paragraphs) && paragraphs.length > 0) {
         const joined = paragraphs
           .map((p) => {
-            if (typeof p === 'string') return p;
+            if (typeof p === 'string') return p.trim();
             if (p && typeof p === 'object') {
               const po = p as Record<string, unknown>;
               return String(po.text ?? po.content ?? '').trim();
@@ -1046,7 +1129,8 @@ export class MeetingJobRunner {
       }
       return '';
     } catch {
-      return isSubstantiveMinutesText(trimmed) ? trimmed : '';
+      // R3-28: NEVER accept arbitrary non-JSON stdout diagnostic strings as transcript text!
+      return '';
     }
   }
 }

@@ -70,7 +70,7 @@ export const ReposConfigSchema = z.object({
       stall_timeout_s: z.number().int().positive().default(300),
       pr_create: z
         .string()
-        .default('gh pr create --draft --title {{title}} --body-file {{body_file}}'),
+        .default('gh pr create --draft --head {{branch}} --base {{base_branch}} --title {{title}} --body-file {{body_file}}'),
       pr_ready: z.string().default('gh pr ready {{pr_id}}'),
       pr_close: z.string().default('gh pr close {{pr_id}}').optional(),
     })

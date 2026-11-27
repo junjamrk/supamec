@@ -845,12 +845,18 @@ class DualTrackPipeline:
             self._them_health_alerted = True
         return self._emit_ear_status(ok=False, alert=alert)
 
+    @property
+    def last_them_frame_at_s(self) -> Optional[float]:
+        with self._lock:
+            return self._last_them_frame_at_s
+
     def record_them_frame_arrival(self, timestamp_s: float) -> None:
-        """Record raw capture arrival on the `Them` reader thread before slow downstream ASR/Grill (P0-11)."""
+        """Sole owner of the monotonic `Them` capture arrival heartbeat (P0-11, R3-27)."""
         with self._lock:
             if self._them_started_at_s is None:
                 self._them_started_at_s = timestamp_s
-            self._last_them_frame_at_s = timestamp_s
+            if self._last_them_frame_at_s is None or timestamp_s > self._last_them_frame_at_s:
+                self._last_them_frame_at_s = timestamp_s
 
     def check_them_health(self, now_s: float) -> Optional[dict[str, Any]]:
         """Independent frame-gap watchdog: alerts if no `Them` PCM frame arrived for >= 10s (P0-11)."""
@@ -880,9 +886,8 @@ class DualTrackPipeline:
         with self._lock:
             rms = compute_pcm16_rms(pcm16)
             if track == "them":
-                if self._them_started_at_s is None:
-                    self._them_started_at_s = timestamp_s
-                self._last_them_frame_at_s = timestamp_s
+                # R3-27: Never overwrite `_last_them_frame_at_s` on the worker thread;
+                # `record_them_frame_arrival()` on the capture reader owns arrival timestamps.
                 if self._them_health_alerted and rms >= ZERO_RMS_THRESHOLD:
                     self._them_health_alerted = False
                     recovered_them_health = True

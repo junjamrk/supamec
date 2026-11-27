@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CommandRunner, WorktreePort } from '../types.js';
@@ -217,22 +217,193 @@ export class GitWorktreeManager implements WorktreePort {
   }
 
   /**
-   * P0-04: Computes exact `(path, mode, blobSha)` lock for a red test file.
-   * Throws immediately if the file is missing or unreadable (NEVER silently skips!).
+   * R3-02: Locks a file directly against a Git tree object via `git ls-tree -z <treeSha> -- <relPath>`,
+   * capturing the exact Git `(path, mode, gitBlobSha)` WITHOUT following symlinks!
+   * Replacing a `100644` regular test file with a `120000` symlink breaks BOTH mode and blobSha immediately!
+   */
+  async lockFileInTree(worktreePath: string, treeSha: string, relPath: string): Promise<FileLockEntry> {
+    const res = await this.git(worktreePath, ['ls-tree', '-z', treeSha, '--', relPath]);
+    if (res.code !== 0) {
+      throw new Error(`git ls-tree failed for ${relPath}: ${res.stderr.trim()}`);
+    }
+    const entries = res.stdout.split('\0').filter((s) => s.length > 0);
+    if (entries.length === 0) {
+      throw new Error(`Locked file does not exist in Git tree ${treeSha.slice(0, 12)}: ${relPath}`);
+    }
+    // Format: `<mode> <type> <sha>\t<path>`
+    const entry = entries[0]!;
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx <= 0) {
+      throw new Error(`Malformed git ls-tree output for ${relPath}`);
+    }
+    const metaParts = entry.slice(0, tabIdx).trim().split(/\s+/);
+    const entryPath = entry.slice(tabIdx + 1);
+    const mode = metaParts[0] ?? '';
+    const objType = metaParts[1] ?? '';
+    const blobSha = metaParts[2] ?? '';
+    if (objType !== 'blob' || !mode || !/^[0-9a-f]{40}$/i.test(blobSha) || entryPath !== relPath) {
+      throw new Error(`Locked entry is not a valid blob (${mode} ${objType}) for ${relPath}`);
+    }
+    return { path: relPath, mode, blobSha };
+  }
+
+  /**
+   * P0-04 / R3-02: Computes exact Git `(path, mode, gitBlobSha)` lock for a red test file
+   * via candidate tree snapshot + `git ls-tree -z` (NEVER `fs.stat` following symlinks!).
    */
   async lockFile(worktreePath: string, relPath: string): Promise<FileLockEntry> {
-    const fullPath = join(worktreePath, relPath);
-    if (!existsSync(fullPath)) {
-      throw new Error(`Locked file does not exist: ${relPath}`);
+    const treeSha = await this.snapshotCandidateTree(worktreePath);
+    return this.lockFileInTree(worktreePath, treeSha, relPath);
+  }
+
+  /**
+   * R3-01: Generates exact Git diff directly between `baseSha` and immutable `candidateTreeSha`
+   * using `git diff --binary --full-index -M` (preserving `100755`, `120000` symlinks, binary patches,
+   * renames, and all untracked files materialized inside `candidateTreeSha` — ZERO synthesized text!).
+   */
+  async diffTrees(
+    worktreePath: string,
+    baseSha: string,
+    candidateTreeSha: string,
+  ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }> {
+    const [numstatRes, nameStatusRes, diffRes] = await Promise.all([
+      this.git(worktreePath, ['diff', '--numstat', '-M', '-z', baseSha, candidateTreeSha]),
+      this.git(worktreePath, ['diff', '--name-status', '-M', '-z', baseSha, candidateTreeSha]),
+      this.git(worktreePath, ['diff', '--binary', '--full-index', '-M', baseSha, candidateTreeSha]),
+    ]);
+    if (diffRes.code !== 0) {
+      throw new Error(`git diff ${baseSha} ${candidateTreeSha} failed: ${diffRes.stderr.trim()}`);
     }
-    const st = statSync(fullPath);
-    if (!st.isFile()) {
-      throw new Error(`Locked path is not a regular file: ${relPath}`);
+
+    const changedSet = new Set<string>();
+    const nsTokens = nameStatusRes.stdout.split('\0');
+    let nsi = 0;
+    while (nsi < nsTokens.length) {
+      const st = nsTokens[nsi++];
+      if (!st) continue;
+      if (st.startsWith('R') || st.startsWith('C')) {
+        const oldP = nsTokens[nsi++];
+        const newP = nsTokens[nsi++];
+        if (oldP) changedSet.add(oldP);
+        if (newP) changedSet.add(newP);
+      } else {
+        const p = nsTokens[nsi++];
+        if (p) changedSet.add(p);
+      }
     }
-    const mode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
-    const buf = readFileSync(fullPath);
-    const blobSha = createHash('sha256').update(buf).digest('hex');
-    return { path: relPath, mode, blobSha };
+
+    let insertions = 0;
+    let deletions = 0;
+    const numTokens = numstatRes.stdout.split('\0');
+    let ni = 0;
+    while (ni < numTokens.length) {
+      const rec = numTokens[ni++];
+      if (!rec) continue;
+      const parts = rec.split('\t');
+      if (parts.length < 3) continue;
+      const ins = Number.parseInt(parts[0] ?? '0', 10);
+      const del = Number.parseInt(parts[1] ?? '0', 10);
+      if (!Number.isNaN(ins)) insertions += ins;
+      if (!Number.isNaN(del)) deletions += del;
+      const inlinePath = parts.slice(2).join('\t');
+      if (inlinePath === '') {
+        ni += 2;
+      }
+    }
+
+    const changedFiles = [...changedSet].sort();
+    return {
+      files: changedFiles.length,
+      insertions,
+      deletions,
+      changedFiles,
+      diff: diffRes.stdout,
+    };
+  }
+
+  /**
+   * R3-01: Commits the EXACT reviewed immutable Git tree object onto `HEAD` using `git commit-tree`
+   * and updates the branch & working tree to that exact commit (`git reset --hard`), guaranteeing
+   * no pre-commit formatter or intervening edit can alter the shipped tree after review!
+   */
+  async commitTree(worktreePath: string, treeSha: string, message: string): Promise<string> {
+    const currentTree = await this.headSha(worktreePath, 'HEAD^{tree}');
+    if (currentTree === treeSha) {
+      return this.headSha(worktreePath, 'HEAD');
+    }
+    const parentSha = await this.headSha(worktreePath, 'HEAD');
+    let commitRes = await this.git(worktreePath, ['commit-tree', treeSha, '-p', parentSha, '-m', message]);
+    if (commitRes.code !== 0 && /user\.name|user\.email|Author identity/i.test(commitRes.stderr)) {
+      commitRes = await this.git(worktreePath, [
+        '-c',
+        'user.name=aiu-spy',
+        '-c',
+        'user.email=aiu-spy@local',
+        'commit-tree',
+        treeSha,
+        '-p',
+        parentSha,
+        '-m',
+        message,
+      ]);
+    }
+    if (commitRes.code !== 0 || !commitRes.stdout.trim()) {
+      throw new Error(`git commit-tree ${treeSha} failed: ${commitRes.stderr.trim() || commitRes.stdout.trim()}`);
+    }
+    const newCommitSha = commitRes.stdout.trim();
+    const resetRes = await this.git(worktreePath, ['reset', '--hard', newCommitSha]);
+    if (resetRes.code !== 0) {
+      throw new Error(`git reset --hard ${newCommitSha} failed: ${resetRes.stderr.trim()}`);
+    }
+    // Remove any unreviewed untracked files created after `snapshotCandidateTree` so worktree matches exact reviewed tree!
+    await this.git(worktreePath, ['clean', '-fd']);
+    const verifyTree = await this.headSha(worktreePath, 'HEAD^{tree}');
+    if (verifyTree !== treeSha) {
+      throw new Error(`Committed tree mismatch: expected ${treeSha}, got ${verifyTree}`);
+    }
+    return newCommitSha;
+  }
+
+  /**
+   * R3-20: Recreates a missing worktree & branch pinned at an exact verified commit SHA.
+   */
+  async createAtCommit(
+    repoPath: string,
+    worktreePath: string,
+    branchName: string,
+    commitSha: string,
+  ): Promise<void> {
+    mkdirSync(dirname(worktreePath), { recursive: true });
+    const verify = await this.git(repoPath, ['rev-parse', '--verify', '--quiet', `${commitSha}^{commit}`]);
+    if (verify.code !== 0) {
+      throw new Error(`Saved commit not found in repo: ${commitSha}`);
+    }
+    const res = await this.git(repoPath, ['worktree', 'add', '-B', branchName, worktreePath, verify.stdout.trim()]);
+    if (res.code !== 0) {
+      throw new Error(`git worktree add -B ${branchName} at ${commitSha} failed: ${res.stderr.trim()}`);
+    }
+  }
+
+  /**
+   * R3-20: Reconciles a diverged/dirty worktree back to an exact verified commit SHA.
+   */
+  async resetHard(worktreePath: string, commitSha: string): Promise<void> {
+    const res = await this.git(worktreePath, ['reset', '--hard', commitSha]);
+    if (res.code !== 0) {
+      throw new Error(`git reset --hard ${commitSha} failed: ${res.stderr.trim()}`);
+    }
+    await this.git(worktreePath, ['clean', '-fd']);
+  }
+
+  /**
+   * R3-17: Returns the current checked-out branch name for an existing worktree.
+   */
+  async currentBranch(worktreePath: string): Promise<string> {
+    const res = await this.git(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (res.code !== 0) {
+      throw new Error(`git rev-parse --abbrev-ref HEAD failed: ${res.stderr.trim()}`);
+    }
+    return res.stdout.trim();
   }
 
   /**

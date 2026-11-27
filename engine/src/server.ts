@@ -53,6 +53,13 @@ export interface SpyServerDeps {
 
 export interface SpyHttpServer {
   server: Server;
+  reportEarStatus(update: {
+    meeting_id?: string;
+    ok: boolean;
+    alert?: string;
+    ended?: boolean;
+    updated_at?: number;
+  }): { ear_alert: boolean; meeting_id?: string };
   listen(host?: string, port?: number): Promise<{ host: string; port: number; url: string }>;
   close(): Promise<void>;
 }
@@ -156,8 +163,8 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
   const resolvedWebDir = deps.webDir ? resolve(deps.webDir) : null;
   const sseClients = new Set<{ res: ServerResponse; cleanup: () => void }>();
 
-  // P1-18: Track per-meeting and unscoped ear warning status independently so Meeting A ok=true
-  // NEVER clears Meeting B's active warning!
+  // P1-18 & R3-30: Single authoritative per-meeting ear status store for HTTP reports,
+  // unexpected capture child exits (`onEarExited`), and meeting-end events!
   const earStatusByMeeting = new Map<string, EarMeetingStatus>();
   let latestUnscopedEarStatus: EarMeetingStatus | null = null;
   let latestEarStatus: EarMeetingStatus | null = null;
@@ -182,6 +189,47 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
       activeAlert: activeAlerts[0] ?? null,
       activeAlerts,
     };
+  };
+
+  /**
+   * R3-30: Single unified status update path for ALL ear sources (`POST /api/ear/status`,
+   * unexpected `onEarExited`, and meeting end). Derives global `ear_alert` across ALL active
+   * entries and emits `ear.status` + updated `badge`!
+   */
+  const reportEarStatus = (update: {
+    meeting_id?: string;
+    ok: boolean;
+    alert?: string;
+    ended?: boolean;
+    updated_at?: number;
+  }): { ear_alert: boolean; meeting_id?: string } => {
+    const rawId = update.meeting_id?.trim() || undefined;
+    const canonicalMeetingId = rawId
+      ? (deps.db.findMeetingByAlias(rawId)?.id ?? rawId)
+      : undefined;
+    const statusEntry: EarMeetingStatus = {
+      meeting_id: canonicalMeetingId,
+      ok: update.ok,
+      alert: update.alert,
+      ended: Boolean(update.ended),
+      updated_at: update.updated_at ?? now(),
+    };
+    latestEarStatus = statusEntry;
+    if (canonicalMeetingId) {
+      earStatusByMeeting.set(canonicalMeetingId, statusEntry);
+    } else {
+      latestUnscopedEarStatus = statusEntry;
+    }
+
+    const derived = computeGlobalEarAlert();
+    deps.cards.setEarAlert(derived.earAlert);
+    deps.bus.emit({
+      type: 'ear.status',
+      meeting_id: canonicalMeetingId,
+      ok: statusEntry.ok,
+      alert: statusEntry.alert,
+    });
+    return { ear_alert: derived.earAlert, meeting_id: canonicalMeetingId };
   };
 
   const serveStatic = (pathname: string, res: ServerResponse): boolean => {
@@ -231,7 +279,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 1. GET /api/health (P1-18 & P1-19: exposes derived ear_alert, full ear_status_by_meeting, & delivery config)
+      // 1. GET /api/health (P1-18, R3-30 & P1-19)
       if (method === 'GET' && pathname === '/api/health') {
         const badge = deps.cards.getBadgeCounts();
         const derived = computeGlobalEarAlert();
@@ -241,7 +289,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
           db_tables: deps.db.listTables().length,
           sse_clients: sseClients.size,
           badge,
-          ear_alert: derived.earAlert || badge.ear_alert,
+          ear_alert: derived.earAlert,
           ear_status: derived.activeAlert ?? latestEarStatus,
           ear_status_by_meeting: Object.fromEntries(earStatusByMeeting.entries()),
           delivery: deps.attention.getDeliveryConfig(),
@@ -249,7 +297,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 2. GET /api/stream (SSE with heartbeat; replays all active ear warnings on connect)
+      // 2. GET /api/stream (SSE with heartbeat; replays all active ear warnings from the unified map)
       if (method === 'GET' && pathname === '/api/stream') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -341,7 +389,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 6. POST /api/execute (P0-02: reject caller-supplied `via: 'grant'` with HTTP 400; P0-01: 409 on superseded)
+      // 6. POST /api/execute (P0-02: reject via:grant with 400; P0-01: 409 on superseded)
       if (method === 'POST' && pathname === '/api/execute') {
         const body = await readJsonBody(req);
         const threadKey = typeof body.thread_key === 'string' ? body.thread_key : '';
@@ -373,7 +421,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 7. POST /api/handoff (streams codex exec resume chunks over SSE)
+      // 7. POST /api/handoff
       if (method === 'POST' && pathname === '/api/handoff') {
         const body = await readJsonBody(req);
         const threadKey = typeof body.thread_key === 'string' ? body.thread_key : '';
@@ -423,7 +471,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 8. POST /api/grant (P0-02 & R2-01: when thread_key is supplied, REQUIRE matching open payload_sha!)
+      // 8. POST /api/grant (P0-02 & R2-01)
       if (method === 'POST' && pathname === '/api/grant') {
         const body = await readJsonBody(req);
         const threadKey = typeof body.thread_key === 'string' ? body.thread_key.trim() : '';
@@ -519,14 +567,16 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 11. POST /api/undo/:ledger_id (P1-12: distinguishes ok, partial_undone/in_progress, and no_reversible_effects)
+      // 11. POST /api/undo/:ledger_id (P1-12 & R3-21: 409 on execution_in_progress / undo_in_progress / partial_undone)
       const undoMatch = pathname.match(/^\/api\/undo\/([^/]+)$/);
       if (method === 'POST' && undoMatch?.[1]) {
         const ledgerId = decodeURIComponent(undoMatch[1]);
         const result = await deps.executor.undo(ledgerId);
         const status = result.ok
           ? 200
-          : result.ledger?.outcome === 'partial_undone' || result.error === 'undo_in_progress'
+          : result.ledger?.outcome === 'partial_undone' ||
+              result.error === 'undo_in_progress' ||
+              result.error === 'execution_in_progress'
             ? 409
             : 400;
         sendJson(res, status, result);
@@ -542,7 +592,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 13. POST /api/state (P1-14 & P1-19: stores can_notify + notifies runtime on in_meeting transitions!)
+      // 13. POST /api/state (P1-14, P1-19 & R3-31)
       if (method === 'POST' && pathname === '/api/state') {
         const body = await readJsonBody(req);
         const patch: Partial<Omit<UserStateSnapshot, 'updated_at'>> = {};
@@ -560,7 +610,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
           try {
             await deps.onUserStateChanged(prevState, state);
           } catch {
-            // Do not fail Mac heartbeat response if meeting ear launch fails (errors emit ear.status).
+            // Do not fail Mac heartbeat response if ear launch fails.
           }
         }
         sendJson(res, 200, {
@@ -599,7 +649,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 16. Meeting routes: POST /api/meeting/:id/{whisper,transcript,bookmark} & GET /api/meeting/:id
+      // 16. Meeting routes
       const meetingPostMatch = pathname.match(/^\/api\/meeting\/([^/]+)\/(whisper|transcript|bookmark)$/);
       if (method === 'POST' && meetingPostMatch?.[1] && meetingPostMatch[2]) {
         const rawMeetingId = decodeURIComponent(meetingPostMatch[1]);
@@ -718,7 +768,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 17. POST /api/ear/status (P1-14/R2-05: SQLite digest_state retryable; P1-18: derive global ear_alert across ALL active meetings!)
+      // 17. POST /api/ear/status (R3-30 unified per-meeting status + R3-26 SQLite digest_state)
       if (method === 'POST' && pathname === '/api/ear/status') {
         const body = await readJsonBody(req);
         const ok = body.ok === undefined ? true : Boolean(body.ok);
@@ -726,30 +776,18 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
           typeof body.meeting_id === 'string' && body.meeting_id.trim()
             ? body.meeting_id.trim()
             : undefined;
-        const meetingId = rawMeetingId
-          ? (deps.db.findMeetingByAlias(rawMeetingId)?.id ?? rawMeetingId)
-          : undefined;
         const alert = typeof body.alert === 'string' ? body.alert : undefined;
         const ended = body.ended === true;
         const ts = now();
 
-        const statusEntry: EarMeetingStatus = {
-          meeting_id: meetingId,
+        const reported = reportEarStatus({
+          meeting_id: rawMeetingId,
           ok,
           alert,
           ended,
           updated_at: ts,
-        };
-        latestEarStatus = statusEntry;
-        if (meetingId) {
-          earStatusByMeeting.set(meetingId, statusEntry);
-        } else {
-          latestUnscopedEarStatus = statusEntry;
-        }
-
-        const derived = computeGlobalEarAlert();
-        deps.cards.setEarAlert(derived.earAlert);
-        deps.bus.emit({ type: 'ear.status', meeting_id: meetingId, ok, alert });
+        });
+        const meetingId = reported.meeting_id;
 
         let digestTriggered = false;
         if (ended && meetingId) {
@@ -775,7 +813,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
 
         sendJson(res, 200, {
           ok: true,
-          ear_alert: derived.earAlert,
+          ear_alert: reported.ear_alert,
           ended,
           digest_triggered: digestTriggered,
         });
@@ -855,6 +893,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
 
   return {
     server,
+    reportEarStatus,
     listen(host = '127.0.0.1', port = 7788) {
       return new Promise((resolvePromise, reject) => {
         server.once('error', reject);

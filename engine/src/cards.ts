@@ -67,10 +67,11 @@ export function normalizeCardButtons(buttons: CardButton[]): CardButton[] {
 }
 
 /**
- * Computes the complete displayed revision digest (P0-01 & R2-01):
- * includes lines, buttons (with ops/urls), draft, spec_markdown, structured tickets,
- * service_id, deliverables, candidate_sha, base_sha, questions, branch, diff_stat,
- * dispatch artifacts, resume_after_bind, and choice_ops.
+ * Computes the complete displayed revision digest (P0-01, R2-01, R3-06):
+ * includes lines, buttons (with ops/urls), draft, spec_markdown, structured tickets
+ * (including descriptions/service_id/canonical_repo/repo_path), service_id, deliverables,
+ * candidate_sha, base_sha, questions, branch, diff_stat, dispatch artifacts, resume_after_bind,
+ * and choice_ops.
  */
 export function computeCardPayloadSha(input: {
   thread_key: string;
@@ -261,6 +262,8 @@ export class CardStore {
   private readonly notifier?: NotifierPort;
   private readonly triggers?: TriggersConfig;
   private readonly now: () => number;
+  // R3-32: Serialized per-feishu_msg_id patch queue so unordered patches NEVER overwrite newer canonical state!
+  private readonly patchQueues = new Map<string, Promise<void>>();
 
   constructor(
     private readonly db: SpyDb,
@@ -270,6 +273,51 @@ export class CardStore {
     this.notifier = opts?.notifier;
     this.triggers = opts?.triggers;
     this.now = opts?.now ?? (() => Date.now());
+  }
+
+  /**
+   * R3-32: Serializes Feishu card patches per `feishu_msg_id` AND re-reads the latest
+   * canonical persisted card from SQLite immediately before calling `notifier.patchCard`.
+   */
+  scheduleFeishuPatch(feishuMsgId: string, threadKey: string): Promise<void> {
+    if (!this.notifier || !feishuMsgId) return Promise.resolve();
+    const prev = this.patchQueues.get(feishuMsgId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        const canonical = this.db.getCard(threadKey);
+        if (!canonical || !this.notifier) return;
+        try {
+          await this.notifier.patchCard(feishuMsgId, canonical);
+        } catch {
+          // Never fail local persistence on transient Feishu patch error.
+        }
+      });
+    const tracked = next.finally(() => {
+      if (this.patchQueues.get(feishuMsgId) === tracked) {
+        this.patchQueues.delete(feishuMsgId);
+      }
+    });
+    this.patchQueues.set(feishuMsgId, tracked);
+    return tracked;
+  }
+
+  /**
+   * R3-32: Public entry point for external callers (e.g. LarkWsSensor) to patch Feishu strictly
+   * from the canonical persisted SQLite card through the serialized per-message queue.
+   */
+  async patchFromCanonical(threadKey: string, feishuMsgId?: string): Promise<boolean> {
+    const canonical = this.db.getCard(threadKey);
+    const targetMsgId = feishuMsgId || canonical?.feishu_msg_id || '';
+    if (!canonical || !targetMsgId || !this.notifier) return false;
+    await this.scheduleFeishuPatch(targetMsgId, threadKey);
+    return true;
+  }
+
+  async flushPatches(): Promise<void> {
+    while (this.patchQueues.size > 0) {
+      await Promise.allSettled([...this.patchQueues.values()]);
+    }
   }
 
   private resolveGrantCandidate(
@@ -345,74 +393,142 @@ export class CardStore {
     return next;
   }
 
-  private upsertInternal(input: CardUpsertInput): Card {
-    const now = input.updated_at ?? this.now();
+  private performUpsertInTx(input: CardUpsertInput, now: number): Card {
+    const existing = this.db.getCard(input.thread_key);
+    const lines = normalizeCardLines(input.lines);
+    const buttons = normalizeCardButtons(input.buttons);
+    const detail = this.buildNextDetail(existing, input.detail);
 
-    const saved = this.db.transaction(() => {
-      const existing = this.db.getCard(input.thread_key);
-      const lines = normalizeCardLines(input.lines);
-      const buttons = normalizeCardButtons(input.buttons);
-      const detail = this.buildNextDetail(existing, input.detail);
+    const candidate = this.resolveGrantCandidate(buttons, detail);
+    if (candidate && !detail.grant_candidate) {
+      detail.grant_candidate = candidate;
+    }
 
-      const candidate = this.resolveGrantCandidate(buttons, detail);
-      if (candidate && !detail.grant_candidate) {
-        detail.grant_candidate = candidate;
-      }
+    const grantOffer =
+      input.grant_offer === true ||
+      (input.grant_offer !== false && this.shouldOfferGrant(buttons, detail, now));
 
-      const grantOffer =
-        input.grant_offer === true ||
-        (input.grant_offer !== false && this.shouldOfferGrant(buttons, detail, now));
-
-      const payloadSha = computeCardPayloadSha({
-        thread_key: input.thread_key,
-        type: input.type,
-        lines,
-        buttons,
-        detail,
-      });
-
-      // P0-01: When revision changes, atomically cancel any pending pre-execution claims for old revision!
-      if (existing && existing.payload_sha !== payloadSha) {
-        this.db.cancelPendingDecisions(
-          input.thread_key,
-          'card_revision_superseded',
-          existing.payload_sha,
-        );
-      }
-
-      const feishuMsgId =
-        input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
-
-      const card: Card = {
-        thread_key: input.thread_key,
-        job_id: input.job_id !== undefined ? input.job_id : (existing?.job_id ?? null),
-        type: input.type,
-        channel: input.channel,
-        lines,
-        buttons,
-        links: input.links ?? existing?.links ?? {},
-        codex_thread:
-          input.codex_thread !== undefined ? input.codex_thread : (existing?.codex_thread ?? null),
-        payload_sha: payloadSha,
-        state: input.state ?? 'open',
-        feishu_msg_id: feishuMsgId,
-        grant_offer: grantOffer,
-        detail,
-        updated_at: now,
-      };
-
-      return this.db.upsertCard(card);
+    const payloadSha = computeCardPayloadSha({
+      thread_key: input.thread_key,
+      type: input.type,
+      lines,
+      buttons,
+      detail,
     });
 
+    // P0-01: When revision changes, atomically cancel any pending pre-execution claims for old revision!
+    if (existing && existing.payload_sha !== payloadSha) {
+      this.db.cancelPendingDecisions(
+        input.thread_key,
+        'card_revision_superseded',
+        existing.payload_sha,
+      );
+    }
+
+    const feishuMsgId =
+      input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
+
+    const card: Card = {
+      thread_key: input.thread_key,
+      job_id: input.job_id !== undefined ? input.job_id : (existing?.job_id ?? null),
+      type: input.type,
+      channel: input.channel,
+      lines,
+      buttons,
+      links: input.links ?? existing?.links ?? {},
+      codex_thread:
+        input.codex_thread !== undefined ? input.codex_thread : (existing?.codex_thread ?? null),
+      payload_sha: payloadSha,
+      state: input.state ?? 'open',
+      feishu_msg_id: feishuMsgId,
+      grant_offer: grantOffer,
+      detail,
+      updated_at: now,
+    };
+
+    return this.db.upsertCard(card);
+  }
+
+  private upsertInternal(input: CardUpsertInput): Card {
+    const now = input.updated_at ?? this.now();
+    const saved = this.db.transaction(() => this.performUpsertInTx(input, now));
     this.bus.emit({ type: 'card.upsert', card: saved });
     this.emitBadge();
     return saved;
   }
 
+  /**
+   * R3-04: Atomically verifies `verifyFingerprintOwner(fp, jobId, episodeGen)` AND upserts the card
+   * inside ONE SQLite transaction so a stale worker can NEVER replace a newer episode's card after an `await`!
+   */
+  upsertIfFingerprintOwned(
+    input: CardUpsertInput,
+    ownership: { fp: string; jobId: string; episodeGen?: number },
+  ): Card | null {
+    const now = input.updated_at ?? this.now();
+    const saved = this.db.transaction(() => {
+      if (ownership.episodeGen !== undefined) {
+        if (!this.db.verifyFingerprintOwner(ownership.fp, ownership.jobId, ownership.episodeGen)) {
+          return null;
+        }
+      } else {
+        const existingFp = this.db.getFingerprint(ownership.fp);
+        if (existingFp && !this.db.verifyFingerprintOwner(ownership.fp, ownership.jobId)) {
+          return null;
+        }
+      }
+      return this.performUpsertInTx(input, now);
+    });
+
+    if (!saved) return null;
+    this.bus.emit({ type: 'card.upsert', card: saved });
+    this.emitBadge();
+    if (saved.feishu_msg_id && this.notifier) {
+      void this.scheduleFeishuPatch(saved.feishu_msg_id, saved.thread_key);
+    }
+    return saved;
+  }
+
+  /**
+   * R3-13: Updates classification metadata (`would_interrupt`, `calibration_pending`) inside `detail`
+   * WITHOUT altering `state`, `payload_sha`, `lines`, or `buttons` (never reopening an auto-executed or collapsed card!).
+   */
+  patchDetailMetadata(
+    threadKey: string,
+    patch: Partial<Pick<CardDetail, 'would_interrupt' | 'calibration_pending'>>,
+  ): Card | null {
+    const now = this.now();
+    const res = this.db.transaction(() => {
+      const existing = this.db.getCard(threadKey);
+      if (!existing) return null;
+      const merged: CardDetail = {
+        ...existing.detail,
+        ...(patch.would_interrupt !== undefined ? { would_interrupt: patch.would_interrupt } : {}),
+        ...(patch.calibration_pending !== undefined
+          ? { calibration_pending: patch.calibration_pending }
+          : {}),
+      };
+      const updated = this.db.updateCardState(
+        threadKey,
+        existing.state,
+        merged,
+        now,
+        undefined,
+        existing.payload_sha,
+        false,
+      );
+      return updated.updated ? updated.card : existing;
+    });
+    if (res) {
+      this.bus.emit({ type: 'card.upsert', card: res });
+    }
+    return res;
+  }
+
   upsertSync(input: CardUpsertInput): Card {
     const saved = this.upsertInternal(input);
     if (saved.feishu_msg_id && this.notifier) {
-      void this.notifier.patchCard(saved.feishu_msg_id, saved).catch(() => {});
+      void this.scheduleFeishuPatch(saved.feishu_msg_id, saved.thread_key);
     }
     return saved;
   }
@@ -420,11 +536,7 @@ export class CardStore {
   async upsert(input: CardUpsertInput): Promise<Card> {
     const saved = this.upsertInternal(input);
     if (saved.feishu_msg_id && this.notifier) {
-      try {
-        await this.notifier.patchCard(saved.feishu_msg_id, saved);
-      } catch {
-        // Never fail local CardStore persistence when Feishu patch encounters transient network failure.
-      }
+      await this.scheduleFeishuPatch(saved.feishu_msg_id, saved.thread_key);
     }
     return saved;
   }
@@ -463,8 +575,8 @@ export class CardStore {
   }
 
   /**
-   * P0-01: Atomically cancels any `pending` pre-execution claims for `threadKey` AND transitions
-   * the card to `collapsed` with SQL predicate on expected revision and state!
+   * P0-01 & R3-07: Atomically cancels any `pending` pre-execution claims for `threadKey` AND transitions
+   * the card to `collapsed` with SQL predicate on expected revision and open state!
    */
   async collapse(
     threadKey: string,
@@ -478,10 +590,14 @@ export class CardStore {
     },
   ): Promise<Card | null> {
     const now = this.now();
+    const requireOpen = opts?.requireOpen ?? false;
     const res = this.db.transaction(() => {
       const existing = this.db.getCard(threadKey);
       if (!existing) return { updated: false, card: null as Card | null };
       if (opts?.expectedPayloadSha && existing.payload_sha !== opts.expectedPayloadSha) {
+        return { updated: false, card: existing };
+      }
+      if (requireOpen && existing.state !== 'open') {
         return { updated: false, card: existing };
       }
 
@@ -499,7 +615,7 @@ export class CardStore {
         now,
         undefined,
         opts?.expectedPayloadSha,
-        opts?.requireOpen ?? false,
+        requireOpen,
       );
     });
 
@@ -521,20 +637,17 @@ export class CardStore {
     this.emitBadge();
 
     if (updated.feishu_msg_id && this.notifier) {
-      try {
-        await this.notifier.patchCard(updated.feishu_msg_id, updated);
-      } catch {
-        // Ignore transient patch failure.
-      }
+      await this.scheduleFeishuPatch(updated.feishu_msg_id, updated.thread_key);
     }
 
     return updated;
   }
 
   /**
-   * P0-01: Applies terminal state transitions with SQL predicate
+   * P0-01 & R3-32: Applies terminal state transitions with SQL predicate
    * `WHERE thread_key = ? AND payload_sha = ? AND state = 'open'` for execution completions
-   * (`ok` / `unknown` / `failed`), while allowing post-completion `undone` / `partial_undone`.
+   * (`ok` / `unknown` / `failed`), while allowing post-completion `undone` / `partial_undone`
+   * and patching Feishu strictly via the serialized canonical patch queue!
    */
   async markDone(
     threadKey: string,
@@ -576,7 +689,6 @@ export class CardStore {
       nextState = 'open';
     }
 
-    // For normal execution completion (ok/unknown/failed), require card to STILL be 'open' at expectedPayloadSha!
     const requireOpen =
       opts.requireOpen ?? (opts.outcome !== 'undone' && opts.outcome !== 'partial_undone');
 
@@ -607,11 +719,7 @@ export class CardStore {
     this.emitBadge();
 
     if (updated.feishu_msg_id && this.notifier) {
-      try {
-        await this.notifier.patchCard(updated.feishu_msg_id, updated);
-      } catch {
-        // Ignore transient patch failure.
-      }
+      await this.scheduleFeishuPatch(updated.feishu_msg_id, updated.thread_key);
     }
 
     return updated;

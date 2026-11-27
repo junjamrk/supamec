@@ -299,6 +299,24 @@ export class SpyDb {
     this.ensureColumn('meetings', 'minute_token', 'TEXT');
     this.ensureColumn('meetings', 'active_at', 'INT');
     this.ensureColumn('meetings', 'digest_state', "TEXT DEFAULT 'idle'");
+
+    // R3-22: Backfill legacy Round 2 calibration-only ledger rows so they NEVER block real decisions!
+    const calCandidates = this.db
+      .prepare(
+        `SELECT id, ops FROM ledger
+         WHERE COALESCE(record_kind, 'decision') = 'decision'
+           AND ops LIKE '%calibration.vote%'`,
+      )
+      .all() as SqlRow[];
+    if (calCandidates.length > 0) {
+      const markCal = this.db.prepare(`UPDATE ledger SET record_kind = 'calibration' WHERE id = ?`);
+      for (const r of calCandidates) {
+        const ops = safeJsonParse<ExecutionOp[]>(r.ops, []);
+        if (ops.length > 0 && ops.every((o) => o && o.op === 'calibration.vote')) {
+          markCal.run(String(r.id));
+        }
+      }
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -1054,6 +1072,32 @@ export class SpyDb {
     return rows.map((r) => this.mapJob(r));
   }
 
+  /**
+   * R3-14: Pages through ALL recoverable jobs in `states` ordered oldest-first (`rowid ASC`)
+   * with NO bounded ceiling so older queued/running work is never stranded on startup!
+   */
+  listAllJobsByStates(states: JobState[], pageSize: number = 200): JobRecord[] {
+    if (states.length === 0) return [];
+    const placeholders = states.map(() => '?').join(', ');
+    const results: JobRecord[] = [];
+    let lastRowId = 0;
+    const stmt = this.db.prepare(
+      `SELECT rowid AS _rid, * FROM jobs
+       WHERE state IN (${placeholders}) AND rowid > ?
+       ORDER BY rowid ASC LIMIT ?`,
+    );
+    while (true) {
+      const rows = stmt.all(...states, lastRowId, pageSize) as SqlRow[];
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        lastRowId = Number(r._rid ?? lastRowId);
+        results.push(this.mapJob(r));
+      }
+      if (rows.length < pageSize) break;
+    }
+    return results;
+  }
+
   countRunningJobsByScenario(scenarios: JobScenario[]): number {
     if (scenarios.length === 0) return 0;
     const placeholders = scenarios.map(() => '?').join(', ');
@@ -1438,6 +1482,87 @@ export class SpyDb {
   }
 
   /**
+   * R3-07: Conditionally deletes an unstarted `pending` pre-execution reservation (e.g. when a
+   * freshness probe throws or returns `unavailable`), never touching an `executing` or `done` row!
+   */
+  releasePendingDecision(ledgerId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM ledger WHERE id = ? AND claim_status = 'pending'`)
+      .run(ledgerId);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * R3-07: Under the exclusive runtime flock lock at startup, cancels stale `pending` reservations
+   * left behind by a dead prior process while preserving `executing` rows as uncertain (`unknown`)!
+   */
+  cancelStalePendingDecisions(reason: string = 'runtime_restart_stale_pending'): number {
+    const receiptJson = JSON.stringify({ cancelled: true, reason });
+    const res = this.db
+      .prepare(
+        `UPDATE ledger
+         SET claim_status = 'cancelled', outcome = 'failed', receipt = ?
+         WHERE claim_status = 'pending'`,
+      )
+      .run(receiptJson);
+    return Number(res.changes);
+  }
+
+  /**
+   * R3-21: Atomically merges a single undo descriptor by `id` inside SQLite so forward execution
+   * NEVER clobbers persisted undo state with a stale in-memory array!
+   */
+  upsertUndoDescriptor(
+    ledgerId: string,
+    descriptor: StatefulUndoDescriptor,
+    patch?: {
+      receipt?: Record<string, unknown>;
+      outcome?: LedgerOutcome;
+      claim_status?: ClaimStatus;
+    },
+  ): StatefulUndoDescriptor[] | null {
+    return this.transaction(() => {
+      const existing = this.getLedger(ledgerId);
+      if (!existing) return null;
+      const list = (existing.undo ?? []).map((d, idx) => ({
+        ...d,
+        id: d.id ?? `undo_${idx}_${d.op}`,
+      })) as StatefulUndoDescriptor[];
+      const targetId = descriptor.id ?? `undo_${list.length}_${descriptor.op}`;
+      const normalized: StatefulUndoDescriptor = { ...descriptor, id: targetId };
+      const idx = list.findIndex((d) => d.id === targetId);
+      if (idx >= 0) {
+        const cur = list[idx]!;
+        list[idx] = {
+          ...normalized,
+          undone: cur.undone || normalized.undone,
+          undone_at: cur.undone_at ?? normalized.undone_at,
+          status: cur.status === 'undone' || cur.status === 'undoing' ? cur.status : (normalized.status ?? 'pending'),
+        };
+      } else {
+        list.push(normalized);
+      }
+      this.db
+        .prepare(
+          `UPDATE ledger
+           SET undo = ?,
+               receipt = ?,
+               outcome = ?,
+               claim_status = ?
+           WHERE id = ?`,
+        )
+        .run(
+          JSON.stringify(list),
+          JSON.stringify(patch?.receipt ?? existing.receipt ?? {}),
+          patch?.outcome ?? existing.outcome,
+          patch?.claim_status ?? existing.claim_status,
+          ledgerId,
+        );
+      return list;
+    });
+  }
+
+  /**
    * P1-12: Atomically claims ONE undo descriptor (`pending` -> `undoing`) in SQLite BEFORE I/O
    * so two concurrent `POST /api/undo/:id` requests NEVER double-execute the same reversal!
    */
@@ -1813,6 +1938,29 @@ export class SpyDb {
     return Number(res.changes) > 0;
   }
 
+  /**
+   * R3-16: Lists DM waits whose canonical `oc_...` chat_id is still pending resolution.
+   */
+  listUnresolvedWaits(): WaitRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM waits
+         WHERE (chat_id IS NULL OR chat_id = '')
+           AND target_user IS NOT NULL
+           AND after_msg_id != ''
+         ORDER BY COALESCE(sent_at, 0) ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map((r) => this.mapWait(r));
+  }
+
+  updateWaitChatId(jobId: string, canonicalChatId: string): boolean {
+    const res = this.db
+      .prepare('UPDATE waits SET chat_id = ? WHERE job_id = ?')
+      .run(canonicalChatId, jobId);
+    return Number(res.changes) === 1;
+  }
+
   private mapWait(row: SqlRow): WaitRecord {
     return {
       job_id: String(row.job_id),
@@ -1946,10 +2094,15 @@ export class SpyDb {
 
   // ==================== user_state ====================
 
+  /**
+   * R3-31: Tracks `can_notify` capability freshness separately AND clears `can_notify` to `false`
+   * whenever a delivery heartbeat omits `can_notify`, so a legacy heartbeat NEVER refreshes a
+   * stale affirmative notification capability!
+   */
   setUserState(
     patch: Partial<Omit<UserStateSnapshot, 'updated_at'>>,
     at: number = Date.now(),
-  ): UserStateSnapshot {
+  ): UserStateSnapshot & { can_notify_at?: number } {
     const stmt = this.db.prepare(
       `INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)
        ON CONFLICT(k) DO UPDATE SET v = excluded.v, at = excluded.at`,
@@ -1961,13 +2114,20 @@ export class SpyDb {
       if (patch.locked !== undefined) stmt.run('locked', patch.locked ? '1' : '0', at);
       if (patch.focus !== undefined) stmt.run('focus', String(patch.focus), at);
       if (patch.in_meeting !== undefined) stmt.run('in_meeting', patch.in_meeting ? '1' : '0', at);
-      if (patch.can_notify !== undefined) stmt.run('can_notify', patch.can_notify ? '1' : '0', at);
+      if (patch.can_notify !== undefined) {
+        stmt.run('can_notify', patch.can_notify ? '1' : '0', at);
+        stmt.run('can_notify_at', String(at), at);
+      } else {
+        // Legacy or partial heartbeat without affirmative `can_notify` clears stale capability
+        stmt.run('can_notify', '0', at);
+        stmt.run('can_notify_at', '0', at);
+      }
       stmt.run('_updated_at', String(at), at);
     });
     return this.getUserState();
   }
 
-  getUserState(): UserStateSnapshot {
+  getUserState(): UserStateSnapshot & { can_notify_at?: number } {
     const rows = this.db.prepare('SELECT k, v, at FROM user_state').all() as SqlRow[];
     const map = new Map<string, { v: string; at: number }>();
     let maxAt = 0;
@@ -1981,6 +2141,7 @@ export class SpyDb {
       return val === '1' || val === 'true';
     };
     const canNotifyRaw = map.get('can_notify')?.v;
+    const canNotifyAtRaw = map.get('can_notify_at')?.v;
     return {
       idle: Number(map.get('idle')?.v ?? 0),
       front_app: map.get('front_app')?.v ?? '',
@@ -1991,6 +2152,7 @@ export class SpyDb {
       ...(canNotifyRaw !== undefined
         ? { can_notify: canNotifyRaw === '1' || canNotifyRaw === 'true' }
         : {}),
+      ...(canNotifyAtRaw !== undefined ? { can_notify_at: Number(canNotifyAtRaw) } : {}),
       updated_at: maxAt,
     };
   }
@@ -2189,6 +2351,34 @@ export class SpyDb {
     this.db
       .prepare('UPDATE meetings SET digest_state = ? WHERE id = ?')
       .run(state, meetingId);
+  }
+
+  /**
+   * R3-26: Under the exclusive runtime flock lock at startup, reconciles orphaned `digest_state = 'pending'`
+   * meetings against whether a persisted digest card (`meeting:<id>`) already exists!
+   * - If the digest card exists -> mark `'completed'`.
+   * - Otherwise -> reset to `'failed'` so meeting-end retry can cleanly generate the digest.
+   */
+  reconcileOrphanedPendingDigests(): { completed: string[]; resetToFailed: string[] } {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare(`SELECT id FROM meetings WHERE digest_state = 'pending'`)
+        .all() as SqlRow[];
+      const completed: string[] = [];
+      const resetToFailed: string[] = [];
+      for (const r of rows) {
+        const id = String(r.id);
+        const card = this.getCard(`meeting:${id}`);
+        if (card && card.type === 'ready') {
+          this.setMeetingDigestState(id, 'completed');
+          completed.push(id);
+        } else {
+          this.setMeetingDigestState(id, 'failed');
+          resetToFailed.push(id);
+        }
+      }
+      return { completed, resetToFailed };
+    });
   }
 
   listMeetings(limit: number = 50): ExtendedMeetingRecord[] {

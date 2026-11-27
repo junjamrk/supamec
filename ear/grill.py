@@ -540,8 +540,14 @@ class CodexAppServerClient:
             for buffered in pre_ack_notifications:
                 _handle_notification(buffered)
 
-            # Handle synchronous completion if a mock/server already completed inside turn/start ack
-            if not turn_done and ack_status in ("completed", "failed", "interrupted", "cancelled"):
+            # R3-34: Synchronous terminal-ack shortcut requires BOTH matching thread_id AND non-empty turn_id.
+            # If the ack omits thread_id, do NOT short-circuit — wait for correlated turn/completed notification.
+            if (
+                not turn_done
+                and ack_thread_id == self._thread_id
+                and bool(turn_id)
+                and ack_status in ("completed", "failed", "interrupted", "cancelled")
+            ):
                 if ack_status != "completed" or ack_result.get("error") or ack_turn.get("error"):
                     turn_failed = True
                 elif not deltas and not completed_item_text:

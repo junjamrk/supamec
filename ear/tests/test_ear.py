@@ -607,6 +607,38 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
             lines = (Path(tmpdir) / "transcript.jsonl").read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), 1)
 
+    def test_r3_27_worker_processing_older_frame_never_regresses_arrival_heartbeat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            statuses: list[dict[str, Any]] = []
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-r3-27",
+                meeting_dir=Path(tmpdir),
+                asr=StubASR([ASRResult(text="历史排队帧", confidence=0.95)]),
+                on_ear_status=statuses.append,
+                zero_rms_window_s=10.0,
+                started_monitoring_at_s=90.0,
+            )
+
+            # Capture reader records fresh arrival heartbeat at t = 120.0
+            pipeline.record_them_frame_arrival(120.0)
+            self.assertEqual(pipeline.last_them_frame_at_s, 120.0)
+
+            # Out-of-order / older arrival cannot regress monotonic heartbeat
+            pipeline.record_them_frame_arrival(115.0)
+            self.assertEqual(pipeline.last_them_frame_at_s, 120.0)
+
+            # Worker thread dequeues & processes an older queued frame stamped t = 100.0
+            pipeline.process_frame("them", make_pcm16(8000, 0.2), 100.0)
+            self.assertEqual(pipeline.last_them_frame_at_s, 120.0)
+
+            # Watchdog at t = 125.0 (only 5s since 120.0, NOT 25s since 100.0!) MUST NOT alert
+            self.assertIsNone(pipeline.check_them_health(125.0))
+            self.assertEqual(statuses, [])
+
+            # Advancing arrival monotonically works as expected
+            pipeline.record_them_frame_arrival(125.0)
+            self.assertEqual(pipeline.last_them_frame_at_s, 125.0)
+
 
 class TestGrillEngine(unittest.TestCase):
     def _make_turn(
@@ -973,6 +1005,86 @@ class TestGrillEngine(unittest.TestCase):
         self.assertEqual(decision.action, "NO_OP")
         self.assertGreaterEqual(client.recovery_count, 1)
         self.assertIn("turn_id", client.last_error or "")
+
+    def test_r3_34_terminal_ack_without_thread_id_does_not_short_circuit(self) -> None:
+        # 1) Ack has status="completed" + turnId, but NO threadId -> MUST NOT short-circuit;
+        # must wait for correlated turn/completed notification carrying both threadId & turnId!
+        sent_buf = io.StringIO()
+        responses = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "codex-mock"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"thread": {"id": "th_r3_34"}}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "result": {
+                        "turn": {
+                            "id": "turn_sync_no_tid",
+                            "status": "completed",
+                            "outputText": json.dumps(
+                                {
+                                    "action": "WHISPER",
+                                    "kind": "gap",
+                                    "text": "ACK_SHORTCUT_SHOULD_NOT_WIN",
+                                    "confidence": 0.99,
+                                    "topic": "wrong",
+                                }
+                            ),
+                        }
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/agentMessage/delta",
+                    "params": {
+                        "threadId": "th_r3_34",
+                        "turnId": "turn_sync_no_tid",
+                        "delta": json.dumps(
+                            {
+                                "action": "WHISPER",
+                                "kind": "owner",
+                                "text": "关联通知返回的真实结果？",
+                                "confidence": 0.92,
+                                "topic": "correlated_owner",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "th_r3_34",
+                        "turnId": "turn_sync_no_tid",
+                        "status": "completed",
+                    },
+                }
+            ),
+        ]
+        client = CodexAppServerClient(
+            stdin_stream=sent_buf,
+            stdout_stream=io.StringIO("\n".join(responses) + "\n"),
+        )
+        decision = client.evaluate("后续再跟进")
+        self.assertEqual(decision.action, "WHISPER")
+        self.assertEqual(decision.kind, "owner")
+        self.assertEqual(decision.text, "关联通知返回的真实结果？")
+        self.assertEqual(decision.topic, "correlated_owner")
+
+        # 2) If stream ends after threadless terminal ack without correlated turn/completed -> NO_OP + reset!
+        eof_responses = responses[:3]
+        client_eof = CodexAppServerClient(
+            stdin_stream=io.StringIO(),
+            stdout_stream=io.StringIO("\n".join(eof_responses) + "\n"),
+        )
+        decision_eof = client_eof.evaluate("后续再跟进")
+        self.assertEqual(decision_eof.action, "NO_OP")
+        self.assertGreaterEqual(client_eof.recovery_count, 1)
 
     def test_p0_10_codex_app_server_failed_turn_returns_noop(self) -> None:
         sent_buf = io.StringIO()

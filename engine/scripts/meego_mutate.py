@@ -117,9 +117,9 @@ def run_mutation(
         requester_email=args.requester_email,
         allow_local_caller=args.allow_local_caller,
     )
-    project_key = target["project_key"]
-    work_item_type = target["work_item_type_key"]
-    work_item_id = target["work_item_id"]
+    project_key = str(target["project"])
+    work_item_type = str(target["type"])
+    work_item_id = str(target["id"])
 
     if args.command == "comment":
         comment_text = (args.comment or "").strip()
@@ -129,11 +129,19 @@ def run_mutation(
         resp = client.request("comment_create", path, {"content": comment_text}, user_key=caller_key, method="POST")
         comment_id = _extract_comment_id(resp.get("data"))
         if not comment_id:
-            raise MeegoError("missing_comment_id_receipt", "comment_create")
+            return {
+                "ok": False,
+                "action": "comment",
+                "work_item_id": work_item_id,
+                "write_attempted": True,
+                "uncertain": True,
+                "reason": "missing_comment_id_receipt",
+                "attempts": client.attempts,
+            }
         return {
             "ok": True,
             "action": "comment",
-            "work_item_id": str(work_item_id),
+            "work_item_id": work_item_id,
             "comment_id": comment_id,
             "attempts": client.attempts,
         }
@@ -147,7 +155,7 @@ def run_mutation(
         return {
             "ok": True,
             "action": "delete-comment",
-            "work_item_id": str(work_item_id),
+            "work_item_id": work_item_id,
             "comment_id": comment_id,
             "deleted": True,
             "attempts": client.attempts,
@@ -167,11 +175,19 @@ def run_mutation(
         )
         confirmed = _extract_state(resp.get("data"))
         if not confirmed:
-            raise MeegoError("missing_transition_state_receipt", "state_change")
+            return {
+                "ok": False,
+                "action": "transition",
+                "work_item_id": work_item_id,
+                "write_attempted": True,
+                "uncertain": True,
+                "reason": "missing_transition_state_receipt",
+                "attempts": client.attempts,
+            }
         return {
             "ok": True,
             "action": "transition",
-            "work_item_id": str(work_item_id),
+            "work_item_id": work_item_id,
             "state": confirmed,
             "attempts": client.attempts,
         }
@@ -225,9 +241,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = run_mutation(args, supplied_creds=supplied)
         print(json.dumps(result, ensure_ascii=False))
-        return 0
+        return 0 if result.get("ok") else 1
     except MeegoError as exc:
-        print(json.dumps({"ok": False, "reason": exc.reason, "step": exc.step, "status": exc.status}))
+        write_steps = {"comment_create", "comment_delete", "state_change"}
+        uncertain = exc.step in write_steps and exc.reason in {"api_transport_error", "invalid_api_response", "empty_api_data"}
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "reason": exc.reason,
+                    "step": exc.step,
+                    "status": exc.status,
+                    "write_attempted": exc.step in write_steps,
+                    "uncertain": uncertain,
+                }
+            )
+        )
         return 1
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "reason": "unexpected_error", "error": str(exc)}))

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { defaultReposConfig, defaultTriggersConfig } from '../src/config.js';
 import { createSpyRuntime } from '../src/main.js';
 import type {
@@ -115,8 +117,12 @@ function makeTrackingNotifier(): {
   return { notifier, interruptCardsSent, patchedCards, watchNudges, digestMessages };
 }
 
-function makeMockWorktree(): WorktreePort {
+function makeMockWorktree(): WorktreePort & {
+  pushRefspec: (wtPath: string, sha: string, branch: string) => Promise<void>;
+  remoteHeadSha: (wtPath: string, branch: string) => Promise<string | null>;
+} {
   let stage: 'red' | 'green' = 'red';
+  let lastPushedSha: string | null = null;
   return {
     async fetch() {},
     async create(_repoPath, worktreePath) {
@@ -166,7 +172,15 @@ function makeMockWorktree(): WorktreePort {
     async commitAll() {
       return 'cafebabe5678';
     },
-    async push() {},
+    async push() {
+      lastPushedSha = 'cafebabe5678';
+    },
+    async pushRefspec(_wtPath: string, sha: string, _branch: string) {
+      lastPushedSha = sha;
+    },
+    async remoteHeadSha() {
+      return lastPushedSha ?? 'cafebabe5678';
+    },
   };
 }
 
@@ -502,11 +516,11 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         if (joined.includes('fake-test-focused')) {
           focusedCalls += 1;
           return focusedCalls === 1
-            ? { code: 1, stdout: 'FAIL test/feature.test.ts', stderr: 'AssertionError: expected gray flag to work' }
-            : { code: 0, stdout: 'PASS', stderr: '' };
+            ? { code: 1, stdout: '✖ gray flag\nFAIL test/feature.test.ts', stderr: 'AssertionError: expected gray flag to work' }
+            : { code: 0, stdout: '✔ gray flag (1.1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: 'ALL PASS', stderr: '' };
+          return { code: 0, stdout: '✔ gray flag (1.1ms)\nℹ tests 5\nℹ pass 5\nℹ fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
@@ -1220,11 +1234,11 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         if (joined.includes('fake-test-focused')) {
           focusedCalls += 1;
           return focusedCalls === 1
-            ? { code: 1, stdout: 'FAIL test/feature.test.ts', stderr: 'AssertionError: expected x' }
-            : { code: 0, stdout: 'PASS 1 passed', stderr: '' };
+            ? { code: 1, stdout: '✖ gray flag\nFAIL test/feature.test.ts', stderr: 'AssertionError: expected x' }
+            : { code: 0, stdout: '✔ gray flag (1.0ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: 'PASS 5 passed', stderr: '' };
+          return { code: 0, stdout: '✔ gray flag (1.0ms)\nℹ tests 5\nℹ pass 5\nℹ fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'OK', stderr: '' };
@@ -1468,6 +1482,420 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       await rt2.flushPending();
       assert.ok(rt2.cards.get('feishu:oc_restart_dm') !== null);
       assert.notEqual(rt2.db.getJob('s1_durable_restart_1')?.state, 'queued');
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 3 R3-03: OS-kernel flock blocks a second process on the same stateDir, never unlinks engine.lock, and recovers immediately after SIGKILL', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-flock-'));
+    const dbPath = join(stateDir, 'spy.db');
+    const lockPath = join(stateDir, 'engine.lock');
+    const thisDir = dirname(fileURLToPath(import.meta.url));
+    const mainModuleUrl = new URL('../src/main.js', `file://${thisDir}/`).href;
+
+    const childScript = `
+      import { createSpyRuntime } from ${JSON.stringify(mainModuleUrl)};
+      const rt = createSpyRuntime({ stateDir: process.argv[1], dbPath: process.argv[2] });
+      rt.gate.claimSingleFlight('fp_sigkill_orphan', 'job_sigkill_1', 's2_soc', Date.now(), {
+        chat_id: 'oc_sigkill',
+        message_id: 'm_sk',
+        rule_id: 'RC_SK',
+        service: 'svc-sk',
+        error: 'err',
+        recovered: false,
+        is_p0: false,
+        rate_per_min: 1,
+        raw_text: 'err',
+        received_at: Date.now(),
+      });
+      process.stdout.write('CHILD_LOCKED\\n');
+      setInterval(() => {}, 10000);
+    `;
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childScript, stateDir, dbPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let childOutput = '';
+    let childErr = '';
+    child.stderr?.on('data', (chunk) => {
+      childErr += String(chunk);
+    });
+
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timer = setTimeout(() => rejectReady(new Error(`Timed out waiting for child lock. stderr=${childErr}`)), 8000);
+        child.stdout?.on('data', (chunk) => {
+          childOutput += String(chunk);
+          if (childOutput.includes('CHILD_LOCKED')) {
+            clearTimeout(timer);
+            resolveReady();
+          }
+        });
+        child.once('exit', (code) => {
+          if (!childOutput.includes('CHILD_LOCKED')) {
+            clearTimeout(timer);
+            rejectReady(new Error(`Child exited early (${code}). stderr=${childErr}`));
+          }
+        });
+      });
+
+      assert.equal(existsSync(lockPath), true);
+
+      // Second runtime in parent process MUST fail with kernel flock BUSY!
+      assert.throws(
+        () => createSpyRuntime({ stateDir, dbPath }),
+        /runtime lock already held/i,
+      );
+
+      // SIGKILL the child process directly!
+      const exitP = new Promise<void>((resolveExit) => {
+        child.once('exit', () => resolveExit());
+      });
+      child.kill('SIGKILL');
+      await exitP;
+      // Brief pause for OS pipe EOF -> python3 flock holder immediate exit
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Lockfile MUST still exist (never unlinked!) and parent runtime acquires kernel flock cleanly!
+      assert.equal(existsSync(lockPath), true);
+      const rtRecovered = createSpyRuntime({ stateDir, dbPath });
+      try {
+        assert.ok(rtRecovered.recoveredOrphanFps.includes('fp_sigkill_orphan'));
+      } finally {
+        await rtRecovered.stop();
+      }
+      // Lockfile stays on disk even after clean stop() (stable inode, never unlinked!)
+      assert.equal(existsSync(lockPath), true);
+    } finally {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 3 R3-07/R3-12/R3-13/R3-14/R3-15/R3-26/R3-30: startup recovery (pending decisions, >200 queued + running pre-write jobs, orphaned digests), no fake ou_self, S1 single jobId & metadata patch without reopening collapsed card, star handoff dedup, failed Codex digest -> failed, and unified ear status on unexpected exit', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-rt-'));
+    const dbPath = join(stateDir, 'spy.db');
+    const { notifier } = makeTrackingNotifier();
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('meeting-digest.json')) {
+          // Simulate non-throwing Codex failure (output: null, ok: false) for R3-26!
+          return { ok: false, threadId: null, rawText: '', output: null, error: 'codex_timeout' };
+        }
+        return {
+          ok: true,
+          threadId: 'th_r3_s1',
+          rawText: '{}',
+          output: {
+            conclusion: '收到',
+            evidence: ['无'],
+            draft: '好的，收到。',
+            kind: 'ready',
+            confidence: 0.95,
+            follow_up_title: '',
+            follow_up_eta: '',
+          } as T,
+        };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(): Promise<CommandResult> {
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    // Seed pre-crash SQLite state inside rt1
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos: defaultReposConfig(),
+      triggers: defaultTriggersConfig(),
+      commandRunner,
+      codexRunner,
+      notifier,
+      // R3-12: intentionally omit selfUserId!
+    });
+
+    try {
+      // R3-12: Without configured selfUserId, hasHumanReply MUST return 'unavailable' (NEVER probe fake 'ou_self'!)
+      const probeRes = await rt1.feishuSensor.hasHumanReply('oc_dm_1', 'om_1');
+      assert.equal(probeRes.status, 'unavailable');
+
+      // Seed R3-07 stale pending decision + executing decision
+      rt1.db
+        .raw()
+        .prepare(
+          `INSERT INTO ledger (id, idem_key, thread_key, choice, payload_sha, ops, receipt, undo, via, outcome, decided_at, executed_at, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, '[]', '{}', '[]', 'web', 'unknown', ?, ?, ?, 'decision')`,
+        )
+        .run('led_r3_pending', 'idem_r3_p', 'card:p', 'go', 's1', Date.now(), Date.now(), 'pending');
+      rt1.db
+        .raw()
+        .prepare(
+          `INSERT INTO ledger (id, idem_key, thread_key, choice, payload_sha, ops, receipt, undo, via, outcome, decided_at, executed_at, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, '[]', '{}', '[]', 'web', 'unknown', ?, ?, ?, 'decision')`,
+        )
+        .run('led_r3_exec', 'idem_r3_e', 'card:e', 'go', 's2', Date.now(), Date.now(), 'executing');
+
+      // Seed R3-26 two orphaned digest_state='pending' meetings:
+      // mtg_orphan_has_card HAS a persisted meeting card -> should reconcile to 'completed'
+      // mtg_orphan_no_card has NO card -> should reconcile to 'failed'
+      rt1.db.upsertMeeting({
+        id: 'mtg_orphan_has_card',
+        cal_event: null,
+        started_at: Date.now() - 60_000,
+        ended_at: Date.now(),
+        dir: '',
+        whispers: 0,
+      });
+      rt1.db.setMeetingDigestState('mtg_orphan_has_card', 'pending');
+      await rt1.cards.upsert({
+        thread_key: 'meeting:mtg_orphan_has_card',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['纪要就绪'],
+        buttons: [{ id: 'ok', label: 'OK' }],
+      });
+      rt1.db.upsertMeeting({
+        id: 'mtg_orphan_no_card',
+        cal_event: null,
+        started_at: Date.now() - 60_000,
+        ended_at: Date.now(),
+        dir: '',
+        whispers: 0,
+      });
+      rt1.db.setMeetingDigestState('mtg_orphan_no_card', 'pending');
+
+      // Seed R3-14: 205 queued jobs (exceeding old 200 cap! Last one has real S1 pending_work!)
+      // + 1 running pre-write job (MUST resume!) + 1 running post-write job (MUST stay ambiguous 'reported'!)
+      for (let i = 0; i < 204; i += 1) {
+        rt1.db.createJob({
+          id: `q_overflow_${i}`,
+          scenario: 's2_soc',
+          fp: null,
+          thread_key: `soc:overflow_${i}`,
+          service: null,
+          worktree: null,
+          state: 'queued',
+          codex_thread: null,
+          result: { lane: 'fix' },
+        });
+      }
+      rt1.db.createJob({
+        id: 'q_overflow_204',
+        scenario: 's1_reply',
+        fp: null,
+        thread_key: 'feishu:oc_q_204',
+        service: null,
+        worktree: null,
+        state: 'queued',
+        codex_thread: null,
+        result: {
+          lane: 'reply',
+          pending_work: {
+            kind: 's1_reply',
+            msg: {
+              ext_id: 'om_q_204',
+              chat_id: 'oc_q_204',
+              chat_type: 'p2p',
+              message_id: 'om_q_204',
+              sender_id: 'ou_q_204',
+              sender_name: 'Q204',
+              text: '确认第 205 条任务被恢复',
+              is_at_me: false,
+              is_vip: false,
+              is_boss: true,
+              is_starred: false,
+              received_at: Date.now(),
+            },
+            channel: 'decide',
+            why: 'r3-14 overflow test',
+            wouldInterrupt: false,
+            calibrationPending: false,
+          },
+        },
+      });
+      rt1.db.createJob({
+        id: 'running_pre_write_1',
+        scenario: 's1_reply',
+        fp: null,
+        thread_key: 'feishu:oc_prewrite_1',
+        service: null,
+        worktree: null,
+        state: 'running',
+        codex_thread: null,
+        result: {
+          lane: 'reply',
+          pending_work: {
+            kind: 's1_reply',
+            msg: {
+              ext_id: 'om_prewrite_1',
+              chat_id: 'oc_prewrite_1',
+              chat_type: 'p2p',
+              message_id: 'om_prewrite_1',
+              sender_id: 'ou_pw',
+              sender_name: 'PreWrite',
+              text: '中断的运行中任务应当恢复',
+              is_at_me: false,
+              is_vip: false,
+              is_boss: true,
+              is_starred: false,
+              received_at: Date.now(),
+            },
+            channel: 'decide',
+            why: 'r3-14 running pre-write test',
+            wouldInterrupt: false,
+            calibrationPending: false,
+          },
+        },
+      });
+      rt1.db.createJob({
+        id: 'running_post_write_1',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:running_post_write_1',
+        service: null,
+        worktree: null,
+        state: 'running',
+        codex_thread: null,
+        result: { lane: 'grill', external_write_started: true },
+      });
+    } finally {
+      await rt1.stop();
+    }
+
+    // Reopen SAME SQLite DB in rt2 -> verify ALL startup reconciliations!
+    const earExitHolder: { cb: ((code: number | null, signal: NodeJS.Signals | null) => void) | null } = { cb: null };
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos: defaultReposConfig(),
+      triggers: defaultTriggersConfig(),
+      commandRunner,
+      codexRunner,
+      notifier,
+      spawnEar: (args) => {
+        earExitHolder.cb = (code, signal) => args.onExit?.(code, signal);
+        return {
+          pid: 99999,
+          waitForExit: new Promise(() => {}),
+          kill: () => {},
+        };
+      },
+    });
+
+    try {
+      // R3-07: Stale pending decision cancelled, executing preserved
+      assert.equal(rt2.cancelledStalePendingDecisions, 1);
+      assert.equal(rt2.db.getLedger('led_r3_pending')?.claim_status, 'cancelled');
+      assert.equal(rt2.db.getLedger('led_r3_exec')?.claim_status, 'executing');
+
+      // R3-26: Orphaned pending digests reconciled accurately
+      assert.equal(rt2.db.getMeeting('mtg_orphan_has_card')?.digest_state, 'completed');
+      assert.equal(rt2.db.getMeeting('mtg_orphan_no_card')?.digest_state, 'failed');
+
+      // R3-14: ALL >200 queued jobs visited, 205th queued job AND running pre-write job resumed,
+      // AND post-write running job preserved as ambiguous 'reported'!
+      assert.equal(rt2.resumedQueuedJobIds.includes('q_overflow_204'), true);
+      assert.equal(rt2.resumedQueuedJobIds.includes('running_pre_write_1'), true);
+      assert.equal(rt2.db.getJob('running_post_write_1')?.state, 'reported');
+      await rt2.flushPending();
+      assert.equal(rt2.db.listAllJobsByStates(['queued']).length, 0);
+      assert.ok(rt2.cards.get('feishu:oc_q_204') !== null);
+      assert.ok(rt2.cards.get('feishu:oc_prewrite_1') !== null);
+      // R3-13: S1 execution MUST NOT create a duplicate second job row for the same thread!
+      const q204Jobs = rt2.db.listJobs({ scenario: 's1_reply' }).filter((j) => j.thread_key === 'feishu:oc_q_204');
+      assert.equal(q204Jobs.length, 1);
+      assert.equal(q204Jobs[0]?.id, 'q_overflow_204');
+
+      // R3-26: Non-throwing Codex digest failure (ok: false, output: null) marks digest_state='failed', NOT 'completed'!
+      rt2.db.upsertMeeting({
+        id: 'mtg_codex_fail',
+        cal_event: null,
+        started_at: Date.now() - 10_000,
+        ended_at: null,
+        dir: '',
+        whispers: 0,
+      });
+      rt2.db.addTranscript({
+        meeting_id: 'mtg_codex_fail',
+        track: 'them',
+        text: '我们讨论一下下周发版计划',
+        confidence: 0.95,
+        started_at: Date.now() - 5_000,
+        ended_at: Date.now() - 2_000,
+      });
+      const failDigestEnd = await invokeInProcess(rt2.httpServer.server, 'POST', '/api/ear/status', {
+        meeting_id: 'mtg_codex_fail',
+        ok: true,
+        ended: true,
+      });
+      assert.equal(failDigestEnd.status, 500);
+      assert.equal(rt2.db.getMeeting('mtg_codex_fail')?.digest_state, 'failed');
+
+      // R3-13: patchDetailMetadata updates calibration/would_interrupt metadata WITHOUT reopening an already-collapsed card!
+      const autoCollapsed = await rt2.cards.upsert({
+        thread_key: 'feishu:oc_r3_13_auto',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['自动执行测试'],
+        buttons: [{ id: 'send', label: '发', primary: true }],
+      });
+      await rt2.cards.collapse(autoCollapsed.thread_key, '已自动执行');
+      const afterMeta = rt2.cards.patchDetailMetadata(autoCollapsed.thread_key, {
+        would_interrupt: true,
+        calibration_pending: true,
+      });
+      assert.equal(afterMeta?.state, 'collapsed');
+      assert.equal(afterMeta?.detail.would_interrupt, true);
+      assert.equal(afterMeta?.detail.calibration_pending, true);
+      assert.equal(afterMeta?.detail.collapse_reason, '已自动执行');
+
+      // R3-30: Unexpected onEarExited on Meeting B updates ear_status_by_meeting; Meeting A ok:true MUST NOT clear ear_alert!
+      rt2.db.upsertMeeting({
+        id: 'mtg_ear_B',
+        cal_event: null,
+        started_at: Date.now(),
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_ear_B'),
+        whispers: 0,
+      });
+      await invokeInProcess(rt2.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      assert.ok(earExitHolder.cb !== null, 'Expected spawnEar to be invoked for mtg_ear_B');
+      // Simulate unexpected spy-ear crash on mtg_ear_B!
+      earExitHolder.cb(1, null);
+      // Meeting A posts healthy status -> MUST NOT wipe out mtg_ear_B's active ear_alert!
+      await invokeInProcess(rt2.httpServer.server, 'POST', '/api/ear/status', {
+        meeting_id: 'mtg_ear_A',
+        ok: true,
+      });
+      const healthRes = await invokeInProcess(rt2.httpServer.server, 'GET', '/api/health');
+      const health = healthRes.json() as {
+        ear_alert: boolean;
+        ear_status_by_meeting: Record<string, { ok: boolean; alert?: string }>;
+      };
+      assert.equal(health.ear_alert, true);
+      assert.equal(health.ear_status_by_meeting.mtg_ear_B?.ok, false);
+      assert.equal(health.ear_status_by_meeting.mtg_ear_A?.ok, true);
     } finally {
       await rt2.stop();
       rmSync(stateDir, { recursive: true, force: true });

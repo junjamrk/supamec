@@ -14,8 +14,9 @@
     "start": "node engine/dist/src/main.js",
     "test": "npm run build && node --test engine/dist/test/*.test.js",
     "test:ear": "python3 -m unittest discover -s ear/tests -v",
+    "test:scripts": "python3 -m unittest discover -s engine/scripts -v",
     "build:mac": "swift build --package-path mac",
-    "test:all": "npm run typecheck && npm test && npm run test:ear && npm run build:mac"
+    "test:all": "npm run typecheck && npm test && npm run test:scripts && npm run test:ear && npm run build:mac"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.59.0",

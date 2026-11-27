@@ -20,6 +20,7 @@ import type {
   TriggersConfig,
   WorktreePort,
 } from '../types.js';
+import type { GitWorktreeManager } from '../runner/worktree.js';
 import { expandHomePath } from '../runner/codex.js';
 import { FixJobRunner, type DiagnoseOutput } from './fix.js';
 
@@ -49,6 +50,17 @@ export interface SpecTicket {
   service_id: string;
 }
 
+export interface PinnedSpecTicket {
+  id: string;
+  title: string;
+  description: string;
+  seam: string;
+  service_id: string;
+  resolved_service_id: string | null;
+  repo_path: string | null;
+  canonical_repo: string | null;
+}
+
 export interface SpecPackageOutput {
   title: string;
   summary: string;
@@ -57,6 +69,8 @@ export interface SpecPackageOutput {
   tickets: SpecTicket[];
   needs_team_dispatch: boolean;
   dispatch_reason: string;
+  dispatch_group_id?: string;
+  dispatch_assignees?: string[];
 }
 
 export interface SpecCardUpsertInput {
@@ -131,11 +145,14 @@ export interface SpecSessionState {
   description: string;
   sourceUrl?: string;
   serviceId?: string;
+  dispatchGroupId?: string;
+  dispatchAssignees?: string[];
   factsContext: string;
   round: number;
   codexThread: string | null;
   lastQuestions: GrillQuestion[];
   spec?: SpecPackageOutput;
+  pinnedTickets?: PinnedSpecTicket[];
   completedTicketIds?: string[];
   repoProgress?: Record<string, PersistedRepoWorkspaceProgress>;
 }
@@ -376,6 +393,8 @@ export class SpecJobRunner {
     source_url?: string;
     description?: string;
     service_id?: string;
+    dispatch_group_id?: string;
+    dispatch_assignees?: string[];
   }): Promise<{ job_id: string; thread_key: string; card: Card }> {
     const nowMs = this.now();
     const jobId = input.job_id ?? `s5_${sanitizeId(input.title)}_${nowMs}`;
@@ -389,6 +408,8 @@ export class SpecJobRunner {
       description: input.description ?? '',
       sourceUrl: input.source_url,
       serviceId: input.service_id,
+      dispatchGroupId: input.dispatch_group_id,
+      dispatchAssignees: input.dispatch_assignees,
       factsContext: '',
       round: 1,
       codexThread: null,
@@ -671,68 +692,30 @@ export class SpecJobRunner {
     }
 
     const spec = specRes.output;
+    // R3-19: Materialize & persist default ticket `t1` immediately when `to-tickets` returns empty array
+    // so `pinnedTicketPlan`, card hash, and `onRepoBound` always operate on a persisted ticket!
+    if (!Array.isArray(spec.tickets) || spec.tickets.length === 0) {
+      spec.tickets = [
+        {
+          id: 't1',
+          title: spec.title,
+          description: spec.spec_markdown,
+          seam: spec.seams[0] ?? 'primary seam',
+          service_id: session.serviceId ?? '',
+        },
+      ];
+    }
+
     session.spec = spec;
     session.stage = 'spec_review';
     session.lastQuestions = [];
 
-    // R2-01: Pin structured tickets plan (with resolved service_id) in BOTH button op params AND detail
-    // so `computeCardPayloadSha` cryptographically binds the exact ticket plan being approved!
-    const pinnedTicketPlan = spec.tickets.map((t) => {
-      const resolved = this.resolveTicketService(t, session);
-      return {
-        id: t.id,
-        title: t.title,
-        seam: t.seam,
-        service_id: resolved?.id ?? t.service_id,
-      };
-    });
+    // R2-01 / R3-06: Pin COMPLETE executable ticket plan (including `description`, `resolved_service_id`,
+    // `repo_path`, and `canonical_repo`) inside BOTH card `detail.tickets` AND `approve_spec` op params!
+    const pinnedTicketPlan = this.buildPinnedTicketPlan(spec.tickets, session);
+    session.pinnedTickets = pinnedTicketPlan;
 
-    const specDetail: CardDetail & { tickets?: typeof pinnedTicketPlan } = {
-      scenario: 's5_spec',
-      spec_stage: 'spec_review',
-      spec_markdown: spec.spec_markdown,
-      seam: spec.seams.join(', '),
-      service_id: session.serviceId,
-      meego_url: session.sourceUrl,
-      tickets: pinnedTicketPlan,
-    };
-
-    const specCard = this.ports.upsertCard({
-      thread_key: session.threadKey,
-      job_id: session.jobId,
-      type: 'choose',
-      channel: 'decide',
-      lines: [
-        `【Spec·${truncate(spec.title, 14)}】${truncate(spec.summary, 20)}`,
-        `证据：已定义 ${spec.seams.length} 个测试 seam，拆分为 ${spec.tickets.length} 个 ticket`,
-        '已做：完成 Grill 澄清并生成可执行 Spec（批准后无人值守实现）',
-        `Seam：${truncate(spec.seams.join(' / '), 64)}`,
-        '因为：S5 触点② · 批准后自动走 TDD + 双轴 Review 并出 PR 卡',
-      ],
-      buttons: [
-        {
-          id: 'approve_spec',
-          label: '批准 spec',
-          primary: true,
-          ops: [
-            {
-              op: 'job.choose',
-              params: {
-                job_id: session.jobId,
-                choice: 'approve_spec',
-                tickets: pinnedTicketPlan,
-              },
-            },
-          ],
-        },
-        { id: 'edit_spec', label: '改', action: 'open_detail' },
-        { id: 'terminal', label: '在终端接手', action: 'handoff_terminal' },
-      ],
-      links: { detail: `/cards/${encodeURIComponent(session.threadKey)}` },
-      codex_thread: session.codexThread,
-      detail: specDetail,
-    });
-
+    const specCard = this.upsertSpecReviewCard(session, spec, pinnedTicketPlan);
     this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedTicketPlan });
 
     let dispatchCard: Card | undefined;
@@ -782,37 +765,140 @@ export class SpecJobRunner {
     return { ok: true, specCard, dispatchCard };
   }
 
+  private buildPinnedTicketPlan(tickets: SpecTicket[], session: SpecSessionState): PinnedSpecTicket[] {
+    return tickets.map((t) => {
+      const resolved = this.resolveTicketService(t, session);
+      const repoPath = resolved ? expandHomePath(resolved.repo) : null;
+      const canonical = resolved ? canonicalRepoPath(resolved.repo) : null;
+      return {
+        id: t.id,
+        title: t.title,
+        description: t.description,
+        seam: t.seam,
+        service_id: t.service_id,
+        resolved_service_id: resolved?.id ?? null,
+        repo_path: repoPath,
+        canonical_repo: canonical,
+      };
+    });
+  }
+
+  private upsertSpecReviewCard(
+    session: SpecSessionState,
+    spec: SpecPackageOutput,
+    pinnedTicketPlan: PinnedSpecTicket[],
+    driftNotice?: string,
+  ): Card {
+    const specDetail: CardDetail & { tickets?: PinnedSpecTicket[] } = {
+      scenario: 's5_spec',
+      spec_stage: 'spec_review',
+      spec_markdown: spec.spec_markdown,
+      seam: spec.seams.join(', '),
+      service_id: session.serviceId,
+      meego_url: session.sourceUrl,
+      tickets: pinnedTicketPlan,
+      ...(driftNotice ? { evidence: [driftNotice] } : {}),
+    };
+
+    return this.ports.upsertCard({
+      thread_key: session.threadKey,
+      job_id: session.jobId,
+      type: 'choose',
+      channel: 'decide',
+      lines: [
+        `【Spec·${truncate(spec.title, 14)}】${truncate(driftNotice ?? spec.summary, 20)}`,
+        `证据：已定义 ${spec.seams.length} 个测试 seam，拆分为 ${pinnedTicketPlan.length} 个 ticket`,
+        driftNotice
+          ? `注意：${truncate(driftNotice, 64)}`
+          : '已做：完成 Grill 澄清并生成可执行 Spec（批准后无人值守实现）',
+        `Seam：${truncate(spec.seams.join(' / '), 64)}`,
+        '因为：S5 触点② · 批准后自动走 TDD + 双轴 Review 并出 PR 卡',
+      ],
+      buttons: [
+        {
+          id: 'approve_spec',
+          label: driftNotice ? '重新批准 spec' : '批准 spec',
+          primary: true,
+          ops: [
+            {
+              op: 'job.choose',
+              params: {
+                job_id: session.jobId,
+                choice: 'approve_spec',
+                tickets: pinnedTicketPlan,
+              },
+            },
+          ],
+        },
+        { id: 'edit_spec', label: '改', action: 'open_detail' },
+        { id: 'terminal', label: '在终端接手', action: 'handoff_terminal' },
+      ],
+      links: { detail: `/cards/${encodeURIComponent(session.threadKey)}` },
+      codex_thread: session.codexThread,
+      detail: specDetail,
+    });
+  }
+
   /**
-   * P1-10: Generates the EXACT validated plan shape accepted by pinned
-   * `vendor/aiu/task-ops/skills/aiu-task-operations/scripts/dispatch.mjs` (NO `task.summary`!),
-   * runs `dispatch.mjs --input <planFile>` (default IS preview!), checks JSON `outcome`,
-   * and persists exact plan file + SHA-256 digest!
+   * P1-10 / R3-09: Generates the EXACT validated plan shape accepted by pinned
+   * `vendor/aiu/task-ops/skills/aiu-task-operations/scripts/dispatch.mjs` (NO `task.summary`!).
+   * NEVER falls back to hard-coded `'spy-default-group'` or `'aiu-spy-owner'` — only surfaces
+   * the optional dispatch preview when explicit `groupId` AND `assignees` are resolved!
    */
   private async buildDispatchPreview(
     session: SpecSessionState,
     spec: SpecPackageOutput,
   ): Promise<{ outcome: string; summary: string; planFile: string; planSha: string; payload: Record<string, unknown> } | null> {
-    const artifactsDir = this.ensureSpecArtifactsDir(session.jobId);
-    const planFile = join(artifactsDir, 'dispatch-plan.json');
+    const groupId = (
+      session.dispatchGroupId ??
+      spec.dispatch_group_id ??
+      process.env.AIU_DISPATCH_GROUP_ID ??
+      ''
+    ).trim();
 
-    const rawAssignee =
+    const explicitAssignees = (
+      session.dispatchAssignees ??
+      spec.dispatch_assignees ??
+      []
+    )
+      .map((a) => a.replace(/,/g, '').trim())
+      .filter(Boolean);
+
+    const configuredAssignee = (
       this.triggers.meego.requester_email?.split('@')[0] ??
       this.triggers.meego.user_key ??
-      'aiu-spy-owner';
-    const assignee = rawAssignee.replace(/,/g, '').trim() || 'aiu-spy-owner';
+      ''
+    )
+      .replace(/,/g, '')
+      .trim();
+
+    const assignees =
+      explicitAssignees.length > 0
+        ? explicitAssignees
+        : configuredAssignee
+          ? [configuredAssignee]
+          : [];
+
+    // R3-09: Refuse to emit preview with fake default group or assignee!
+    if (!groupId || assignees.length === 0) {
+      return null;
+    }
+
+    const artifactsDir = this.ensureSpecArtifactsDir(session.jobId);
+    const planFile = join(artifactsDir, 'dispatch-plan.json');
 
     const goal = (spec.dispatch_reason || spec.summary || spec.title).trim();
     const planObj = {
       requestId: `spy-spec-${session.jobId}`,
       scope: {
-        groupId: 'spy-default-group',
+        groupId,
         taskKey: sanitizeId(spec.title),
         action: 'create-only',
       },
       task: {
         title: spec.title.trim() || session.title,
         goal,
-        assignees: [assignee],
+        assignees,
         preset: 'backend-development',
       },
     };
@@ -830,7 +916,7 @@ export class SpecJobRunner {
         summary: custom.summary,
         planFile,
         planSha,
-        payload: custom.payload,
+        payload: { group_id: groupId, assignees, ...custom.payload },
       };
     }
 
@@ -860,7 +946,7 @@ export class SpecJobRunner {
         summary: parsed.summary || `dispatch ${outcome}`,
         planFile,
         planSha,
-        payload: { outcome },
+        payload: { outcome, group_id: groupId, assignees },
       };
     } catch {
       return null;
@@ -889,8 +975,49 @@ export class SpecJobRunner {
   }
 
   /**
-   * P0-12: Handles `config.bind_repo` continuation for S5: binds the exact unresolved ticket
-   * to `serviceId`, persists the updated session, and resumes `onSpecApproved()`!
+   * R3-20: Verifies that a persisted worktree still exists AND its `HEAD` matches the saved reviewed
+   * commit with a clean working tree. Recreates missing worktrees at `ws.headSha` or resets diverged
+   * checkouts back to `ws.headSha`; returns `false` if the verified state cannot be restored!
+   */
+  private async verifyOrRestoreRepoWorkspace(ws: PersistedRepoWorkspaceProgress): Promise<boolean> {
+    if (!ws.headSha) return false;
+    const mgr = this.worktree as Partial<GitWorktreeManager>;
+
+    if (!existsSync(ws.worktreePath)) {
+      if (typeof mgr.createAtCommit !== 'function') {
+        return false;
+      }
+      try {
+        await mgr.createAtCommit(ws.repoPath, ws.worktreePath, ws.branch, ws.headSha);
+      } catch {
+        return false;
+      }
+    }
+
+    try {
+      const actualHead = await this.worktree.headSha(ws.worktreePath, 'HEAD');
+      const dirty = await this.worktree.changedFiles(ws.worktreePath);
+      if (actualHead !== ws.headSha || dirty.length > 0) {
+        if (typeof mgr.resetHard !== 'function') {
+          return false;
+        }
+        await mgr.resetHard(ws.worktreePath, ws.headSha);
+        const recheckedHead = await this.worktree.headSha(ws.worktreePath, 'HEAD');
+        if (recheckedHead !== ws.headSha) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * P0-12 / R3-06 / R3-19: Handles `config.bind_repo` continuation for S5:
+   * - Updates the exact persisted ticket (including materialized default `t1`!) AND updates `pinnedTickets`
+   *   with its newly resolved `{ resolved_service_id, repo_path, canonical_repo }`
+   * - Persists the updated session & resumes `onSpecApproved()`!
    */
   async onRepoBound(
     resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> },
@@ -902,40 +1029,83 @@ export class SpecJobRunner {
       throw new Error(`Spec session not found for repo binding: ${jobId}`);
     }
 
-    const unresolvedTicketId =
-      typeof resume.payload.unresolved_ticket_id === 'string'
-        ? resume.payload.unresolved_ticket_id
-        : undefined;
-    if (unresolvedTicketId) {
-      for (const t of session.spec.tickets) {
-        if (t.id === unresolvedTicketId) {
-          t.service_id = serviceId;
-        }
-      }
-    } else if (!session.serviceId) {
-      session.serviceId = serviceId;
-    }
-
     const specOverride =
       typeof resume.payload.spec_markdown === 'string' && resume.payload.spec_markdown.trim()
         ? resume.payload.spec_markdown
         : undefined;
 
-    this.persistSession(session, 'running');
-    return this.onSpecApproved(jobId, { specMarkdownOverride: specOverride });
+    // R3-19: Ensure materialized `t1` exists in persisted `session.spec.tickets` even for pre-R3 sessions
+    if (!Array.isArray(session.spec.tickets) || session.spec.tickets.length === 0) {
+      session.spec.tickets = [
+        {
+          id: 't1',
+          title: session.spec.title,
+          description: specOverride ?? session.spec.spec_markdown,
+          seam: session.spec.seams[0] ?? 'primary seam',
+          service_id: serviceId,
+        },
+      ];
+    }
+
+    const unresolvedTicketId =
+      typeof resume.payload.unresolved_ticket_id === 'string'
+        ? resume.payload.unresolved_ticket_id
+        : undefined;
+
+    const services = this.ports.listServices();
+    const boundService = services.find((s) => s.id === serviceId) ?? null;
+
+    if (unresolvedTicketId) {
+      let matchedAny = false;
+      for (const t of session.spec.tickets) {
+        if (t.id === unresolvedTicketId) {
+          t.service_id = serviceId;
+          matchedAny = true;
+        }
+      }
+      if (!matchedAny && session.spec.tickets.length === 1) {
+        session.spec.tickets[0]!.service_id = serviceId;
+      }
+      if (session.pinnedTickets) {
+        for (const p of session.pinnedTickets) {
+          if (p.id === unresolvedTicketId) {
+            p.service_id = serviceId;
+            p.resolved_service_id = boundService?.id ?? null;
+            p.repo_path = boundService ? expandHomePath(boundService.repo) : null;
+            p.canonical_repo = boundService ? canonicalRepoPath(boundService.repo) : null;
+          }
+        }
+      }
+    } else {
+      session.serviceId = serviceId;
+    }
+
+    // Recompute pinned plan if not yet initialized
+    if (!session.pinnedTickets || session.pinnedTickets.length === 0) {
+      session.pinnedTickets = this.buildPinnedTicketPlan(session.spec.tickets, session);
+    }
+
+    this.persistSession(session, 'running', { pinned_tickets: session.pinnedTickets });
+    return this.onSpecApproved(jobId, {
+      specMarkdownOverride: specOverride,
+      pinnedTickets: session.pinnedTickets,
+    });
   }
 
   /**
    * Tap #2 -> Tap #3:
-   * - Groups worktrees & final PRs by CANONICAL repository path (`realpathSync`) rather than `service.id`!
-   * - Persists per-ticket progress in `spec_session` via `mergeJobResult`!
-   * - Returns typed `SpecApproveResult` (`{ ok, outcome, status, card, deliverables?, error? }`)!
+   * - R3-06: Executes the EXACT pinned execution plan (`pinnedTickets`) rather than re-routing against
+   *   live `repos.yaml`! Surfaces a fresh approval card revision if a pinned target's repo drifted!
+   * - R3-19: Persists generated default `t1` BEFORE emitting any bind card!
+   * - R3-20: Verifies/restores checkout & reviewed commit SHA BEFORE skipping completed tickets or continuing!
+   * - P0-12: Groups worktrees & final PRs by CANONICAL repository path (`realpathSync`)!
    */
   async onSpecApproved(
     jobId: string,
     opts: {
       specMarkdownOverride?: string;
       edits?: { spec_markdown?: string; draft?: string };
+      pinnedTickets?: PinnedSpecTicket[];
     } = {},
   ): Promise<SpecApproveResult> {
     const session = this.getSession(jobId);
@@ -954,88 +1124,128 @@ export class SpecJobRunner {
       spec.spec_markdown = effectiveMarkdown;
     }
 
-    const tickets: SpecTicket[] =
-      spec.tickets.length > 0
-        ? spec.tickets
-        : [
-            {
-              id: 't1',
-              title: spec.title,
-              description: effectiveMarkdown,
-              seam: spec.seams[0] ?? 'primary seam',
-              service_id: session.serviceId ?? '',
-            },
-          ];
+    // R3-19: Always materialize & persist default `t1` into `session.spec.tickets` before any resolution/bind!
+    if (!Array.isArray(spec.tickets) || spec.tickets.length === 0) {
+      spec.tickets = [
+        {
+          id: 't1',
+          title: spec.title,
+          description: effectiveMarkdown,
+          seam: spec.seams[0] ?? 'primary seam',
+          service_id: session.serviceId ?? '',
+        },
+      ];
+    }
 
-    // Pre-resolve EVERY ticket explicitly BEFORE starting implementation
+    const pinnedList: PinnedSpecTicket[] =
+      opts.pinnedTickets && opts.pinnedTickets.length > 0
+        ? opts.pinnedTickets
+        : session.pinnedTickets && session.pinnedTickets.length > 0
+          ? session.pinnedTickets
+          : this.buildPinnedTicketPlan(spec.tickets, session);
+    session.pinnedTickets = pinnedList;
+
+    const services = this.ports.listServices();
+
+    // R3-06: Consume the EXACT pinned plan — NEVER silently re-route to a different checkout!
     const resolvedTickets: Array<{ ticket: SpecTicket; service: ServiceConfig; repoKey: string }> = [];
-    for (const ticket of tickets) {
-      const service = this.resolveTicketService(ticket, session);
-      if (!service) {
-        const candidates = this.ports.listServices().slice(0, 2);
-        const matchValue = ticket.service_id?.trim() || truncate(ticket.title, 16);
-        const resumeAfterBind = {
-          job_id: jobId,
-          scenario: 's5_spec' as const,
-          payload: {
-            spec_job_id: jobId,
-            unresolved_ticket_id: ticket.id,
-            spec_markdown: effectiveMarkdown,
-          },
-        };
-        const buttons: CardButton[] = candidates.map((svc, idx) => ({
-          id: `bind_${svc.id}`,
-          label: idx === 0 ? `${svc.id}·推荐` : svc.id,
-          primary: idx === 0,
-          ops: [
-            {
-              op: 'config.bind_repo',
-              params: {
-                service_id: svc.id,
-                field: 'keywords',
-                value: matchValue,
-                resume_after_bind: resumeAfterBind,
-              },
-            },
-          ],
-        }));
-        buttons.push({ id: 'close', label: '关闭', action: 'dismiss' });
+    for (const pinned of pinnedList) {
+      const ticket: SpecTicket = {
+        id: pinned.id,
+        title: pinned.title,
+        description: pinned.description,
+        seam: pinned.seam,
+        service_id: pinned.service_id,
+      };
 
-        const chooseCard = this.ports.upsertCard({
-          thread_key: session.threadKey,
-          job_id: jobId,
-          type: 'choose',
-          channel: 'decide',
-          lines: [
-            `【Spec·${truncate(spec.title, 14)}】ticket ${ticket.id} 未匹配到目标仓库`,
-            `证据：未在 repos.yaml 匹配到 ${matchValue}（拒绝静默回退默认仓库）`,
-            '已做：已暂停实现阶段，绑定仓库后将自动续跑',
-            '因为：每个 ticket 必须明确归属目标代码库',
-          ],
-          buttons,
-          detail: {
-            scenario: 's5_spec',
-            spec_stage: 'spec_review',
-            spec_markdown: effectiveMarkdown,
-            resume_after_bind: resumeAfterBind,
-          },
-        });
-        this.persistSession(session, 'awaiting_decision');
-        return {
-          ok: false,
-          outcome: 'failed',
-          status: 'unmatched_repo',
-          card: chooseCard,
-          error: `unresolved_ticket_service:${ticket.id}`,
-        };
+      if (pinned.resolved_service_id && pinned.canonical_repo) {
+        const matchedSvc = services.find((s) => s.id === pinned.resolved_service_id) ?? null;
+        const currentCanonical = matchedSvc ? canonicalRepoPath(matchedSvc.repo) : null;
+        if (!matchedSvc || currentCanonical !== pinned.canonical_repo) {
+          // R3-06: Target repo changed while card was open -> surface a FRESH approval card revision!
+          const refreshedPlan = this.buildPinnedTicketPlan(spec.tickets, session);
+          session.pinnedTickets = refreshedPlan;
+          const driftMsg = `ticket ${ticket.id} 的目标仓库映射已变更（原 ${pinned.canonical_repo}），需重新批准`;
+          const reapprovalCard = this.upsertSpecReviewCard(session, spec, refreshedPlan, driftMsg);
+          this.persistSession(session, 'awaiting_decision', {
+            pinned_tickets: refreshedPlan,
+            drift_reason: driftMsg,
+          });
+          return {
+            ok: false,
+            outcome: 'failed',
+            status: 'unmatched_repo',
+            card: reapprovalCard,
+            error: `pinned_repo_drift:${ticket.id}`,
+          };
+        }
+        resolvedTickets.push({ ticket, service: matchedSvc, repoKey: pinned.canonical_repo });
+        continue;
       }
-      resolvedTickets.push({ ticket, service, repoKey: canonicalRepoPath(service.repo) });
+
+      // Ticket had no pinned resolved service -> surface unmatched-repo Choose card (persisting session & t1!)
+      const candidates = services.slice(0, 2);
+      const matchValue = ticket.service_id?.trim() || truncate(ticket.title, 16);
+      const resumeAfterBind = {
+        job_id: jobId,
+        scenario: 's5_spec' as const,
+        payload: {
+          spec_job_id: jobId,
+          unresolved_ticket_id: ticket.id,
+          spec_markdown: effectiveMarkdown,
+        },
+      };
+      const buttons: CardButton[] = candidates.map((svc, idx) => ({
+        id: `bind_${svc.id}`,
+        label: idx === 0 ? `${svc.id}·推荐` : svc.id,
+        primary: idx === 0,
+        ops: [
+          {
+            op: 'config.bind_repo',
+            params: {
+              service_id: svc.id,
+              field: 'keywords',
+              value: matchValue,
+              resume_after_bind: resumeAfterBind,
+            },
+          },
+        ],
+      }));
+      buttons.push({ id: 'close', label: '关闭', action: 'dismiss' });
+
+      const chooseCard = this.ports.upsertCard({
+        thread_key: session.threadKey,
+        job_id: jobId,
+        type: 'choose',
+        channel: 'decide',
+        lines: [
+          `【Spec·${truncate(spec.title, 14)}】ticket ${ticket.id} 未匹配到目标仓库`,
+          `证据：未在 repos.yaml 匹配到 ${matchValue}（拒绝静默回退默认仓库）`,
+          '已做：已暂停实现阶段，绑定仓库后将自动续跑',
+          '因为：每个 ticket 必须明确归属目标代码库',
+        ],
+        buttons,
+        detail: {
+          scenario: 's5_spec',
+          spec_stage: 'spec_review',
+          spec_markdown: effectiveMarkdown,
+          resume_after_bind: resumeAfterBind,
+        },
+      });
+      this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedList });
+      return {
+        ok: false,
+        outcome: 'failed',
+        status: 'unmatched_repo',
+        card: chooseCard,
+        error: `unresolved_ticket_service:${ticket.id}`,
+      };
     }
 
     session.stage = 'implementing';
     session.completedTicketIds = session.completedTicketIds ?? [];
     session.repoProgress = session.repoProgress ?? {};
-    this.persistSession(session, 'running');
+    this.persistSession(session, 'running', { pinned_tickets: pinnedList });
 
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
@@ -1046,12 +1256,51 @@ export class SpecJobRunner {
       Object.entries(session.repoProgress),
     );
 
+    // R3-20: Verify/restore EVERY persisted repo workspace BEFORE deciding which tickets can be skipped!
+    for (const [rk, existingWs] of [...repoWorkspaces.entries()]) {
+      if (existingWs.completedTicketIds.length > 0) {
+        const verified = await this.verifyOrRestoreRepoWorkspace(existingWs);
+        if (!verified) {
+          // Persisted checkout/commit cannot be verified -> invalidate its completed tickets so they re-run cleanly!
+          const invalidated = new Set(existingWs.completedTicketIds);
+          session.completedTicketIds = session.completedTicketIds.filter((id) => !invalidated.has(id));
+          repoWorkspaces.delete(rk);
+          delete session.repoProgress[rk];
+          this.persistSession(session, 'running', { pinned_tickets: pinnedList });
+        }
+      }
+    }
+
     for (const { ticket, service, repoKey } of resolvedTickets) {
-      if (session.completedTicketIds.includes(ticket.id) && repoWorkspaces.has(repoKey)) {
-        continue;
+      let ws = repoWorkspaces.get(repoKey);
+
+      if (session.completedTicketIds.includes(ticket.id) && ws) {
+        // R3-20: Double-check checkout & saved reviewed commit before skipping!
+        const ok = await this.verifyOrRestoreRepoWorkspace(ws);
+        if (ok) {
+          continue;
+        }
+        const invalidated = new Set(ws.completedTicketIds);
+        session.completedTicketIds = session.completedTicketIds.filter((id) => !invalidated.has(id));
+        repoWorkspaces.delete(repoKey);
+        delete session.repoProgress[repoKey];
+        ws = undefined;
+        this.persistSession(session, 'running', { pinned_tickets: pinnedList });
       }
 
-      let ws = repoWorkspaces.get(repoKey);
+      if (ws) {
+        // R3-20: Ensure existing workspace is cleanly at its verified `ws.headSha` before running next ticket!
+        const ok = await this.verifyOrRestoreRepoWorkspace(ws);
+        if (!ok) {
+          const invalidated = new Set(ws.completedTicketIds);
+          session.completedTicketIds = session.completedTicketIds.filter((id) => !invalidated.has(id));
+          repoWorkspaces.delete(repoKey);
+          delete session.repoProgress[repoKey];
+          ws = undefined;
+          this.persistSession(session, 'running', { pinned_tickets: pinnedList });
+        }
+      }
+
       if (!ws || !existsSync(ws.worktreePath)) {
         const repoPath = repoKey;
         const repoTag = sanitizeId(service.id);
@@ -1079,7 +1328,7 @@ export class SpecJobRunner {
         };
         repoWorkspaces.set(repoKey, ws);
         session.repoProgress[repoKey] = ws;
-        this.persistSession(session, 'running');
+        this.persistSession(session, 'running', { pinned_tickets: pinnedList });
       }
 
       const syntheticDiag: DiagnoseOutput = {
@@ -1125,7 +1374,7 @@ export class SpecJobRunner {
           lines: [
             `🧾 【Spec·${truncate(spec.title, 14)}】${ticket.id} 未能在 2 轮内通过`,
             `证据：${truncate(errMsg, 68)}`,
-            `已做：已完成 ${session.completedTicketIds.length}/${tickets.length} 个 ticket，保留 worktree`,
+            `已做：已完成 ${session.completedTicketIds.length}/${resolvedTickets.length} 个 ticket，保留 worktree`,
             '最小诉求：接手 worktree 排查剩余问题',
             '因为：S5 实现阶段触及 2 轮门禁上限',
           ],
@@ -1238,7 +1487,7 @@ export class SpecJobRunner {
       channel: 'decide',
       lines: [
         `【Spec·${truncate(spec.title, 14)}】${truncate(spec.summary || primaryDeliverable.pr_title, 20)}`,
-        `证据：${tickets.length} 个 ticket / ${deliverables.length} 个仓库红→绿 · Review 0 硬伤`,
+        `证据：${resolvedTickets.length} 个 ticket / ${deliverables.length} 个仓库红→绿 · Review 0 硬伤`,
         '已做：implement-spec + TDD + 双轴评审 + PR 正文就绪',
         `diff：${totalFiles} 文件 +${totalInsertions}/-${totalDeletions}`,
         '因为：S5 触点③ · 点击即可推分支建 Draft PR',

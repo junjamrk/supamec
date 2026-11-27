@@ -97,6 +97,61 @@ function truncate(text: string, maxLen: number): string {
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`;
 }
 
+function getOffsetMinutesAt(ms: number, timeZone: string): number {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    timeZoneName: 'shortOffset',
+  });
+  const parts = dtf.formatToParts(new Date(ms));
+  const rawOffset = parts.find((p) => p.type === 'timeZoneName')?.value ?? 'GMT+0';
+  if (rawOffset === 'GMT' || rawOffset === 'UTC') return 0;
+  const om = rawOffset.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
+  if (!om) return 0;
+  const sign = om[1] === '-' ? -1 : 1;
+  const hours = Number(om[2]);
+  const mins = Number(om[3] ?? '0');
+  return sign * (hours * 60 + mins);
+}
+
+function formatOffsetMinutes(offsetMin: number): string {
+  const sign = offsetMin < 0 ? '-' : '+';
+  const abs = Math.abs(offsetMin);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `${sign}${hh}:${mm}`;
+}
+
+/**
+ * R3-29: Resolves the exact IANA timezone offset AT the target local wall-clock date/time
+ * via fixed-point iteration so DST transition days (e.g. `America/New_York` `2026-03-08 18:00`)
+ * receive the target instant's offset (`-04:00`) rather than the morning's pre-DST offset (`-05:00`)!
+ */
+function resolveOffsetAtTargetLocalTime(
+  ymd: string,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): string {
+  const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '+08:00';
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const utcWall = Date.UTC(year, month - 1, day, hour, minute, 0);
+  try {
+    let offsetMin = getOffsetMinutesAt(utcWall, timeZone);
+    for (let i = 0; i < 3; i++) {
+      const candidateInstant = utcWall - offsetMin * 60_000;
+      const nextOffset = getOffsetMinutesAt(candidateInstant, timeZone);
+      if (nextOffset === offsetMin) break;
+      offsetMin = nextOffset;
+    }
+    return formatOffsetMinutes(offsetMin);
+  } catch {
+    return '+08:00';
+  }
+}
+
 function getTzParts(ms: number, timeZone: string): {
   year: number;
   month: number;
@@ -111,7 +166,6 @@ function getTzParts(ms: number, timeZone: string): {
       month: '2-digit',
       day: '2-digit',
       weekday: 'short',
-      timeZoneName: 'shortOffset',
     });
     const parts = dtf.formatToParts(new Date(ms));
     const map = new Map(parts.map((p) => [p.type, p.value]));
@@ -120,14 +174,7 @@ function getTzParts(ms: number, timeZone: string): {
     const day = Number(map.get('day'));
     const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
     const weekday = wdMap[map.get('weekday') ?? 'Mon'] ?? 1;
-    const rawOffset = map.get('timeZoneName') ?? 'GMT+8';
-    if (rawOffset === 'GMT' || rawOffset === 'UTC') {
-      return { year, month, day, weekday, offsetStr: '+00:00' };
-    }
-    const om = rawOffset.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
-    const offsetStr = om
-      ? `${om[1]}${String(om[2]).padStart(2, '0')}:${String(om[3] ?? '00').padStart(2, '0')}`
-      : '+08:00';
+    const offsetStr = formatOffsetMinutes(getOffsetMinutesAt(ms, timeZone));
     return { year, month, day, weekday, offsetStr };
   } catch {
     const d = new Date(ms);
@@ -150,9 +197,11 @@ function addDaysToYmd(year: number, month: number, day: number, addDays: number)
 }
 
 /**
- * P1-16: Single shared timezone-aware due-date normalizer using `Intl.DateTimeFormat` (`timeZone`).
- * - `"今天"` / `"今天下班"` in `Asia/Taipei` produces `YYYY-MM-DDT18:00:00+08:00` (NEVER `18:00Z`!).
- * - Returns `ISO 8601`, `date:YYYY-MM-DD`, or `relative:+Nd`; returns `undefined` for unparseable text.
+ * P1-16 / R3-29: Single shared timezone-aware due-date normalizer emitting ONLY `lark-cli 1.0.50`-valid formats:
+ * - Plain `YYYY-MM-DD` (NEVER `date:YYYY-MM-DD` or `relative:+Nd`!)
+ * - ISO 8601 `YYYY-MM-DDTHH:mm:ss±HH:MM` (with IANA offset resolved AT the target local date/time!)
+ * - Unix ms timestamp (`^\d{13}$`)
+ * - Returns `undefined` for unparseable text.
  */
 export function normalizeTodoDue(
   rawDue: string | undefined | null,
@@ -166,24 +215,27 @@ export function normalizeTodoDue(
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(s)) {
     return s;
   }
-  if (/^date:\d{4}-\d{2}-\d{2}$/.test(s)) {
+  if (/^\d{13}$/.test(s)) {
     return s;
   }
-  if (/^relative:\+\d+d$/i.test(s)) {
-    return s.toLowerCase();
+
+  // Strip legacy `date:` prefix to lark-cli 1.0.50-valid `YYYY-MM-DD`
+  const legacyDate = s.match(/^date:(\d{4})-(\d{2})-(\d{2})$/i);
+  if (legacyDate) {
+    return `${legacyDate[1]}-${legacyDate[2]}-${legacyDate[3]}`;
   }
 
   const ymd = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (ymd) {
-    return `date:${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
+    return `${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
   }
 
-  const { year, month, day, weekday, offsetStr } = getTzParts(nowMs, timeZone);
+  const { year, month, day, weekday } = getTzParts(nowMs, timeZone);
 
-  const relDays = s.match(/^(\d+)\s*天后$|^\+(\d+)d$/i);
+  const relDays = s.match(/^(?:relative:)?\+(\d+)d$|^(\d+)\s*天后$/i);
   if (relDays) {
     const n = Number(relDays[1] ?? relDays[2]);
-    if (Number.isFinite(n) && n > 0) return `relative:+${n}d`;
+    if (Number.isFinite(n) && n > 0) return addDaysToYmd(year, month, day, n);
   }
 
   const hourMatch = s.match(/(明天|后天|今天|今晚|下午|上午)?\s*(\d{1,2})\s*(?:[:：](\d{2})|[点时](半|(\d{1,2})分?)?)/);
@@ -199,19 +251,21 @@ export function normalizeTodoDue(
     if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
       const addD = dayPrefix === '明天' ? 1 : dayPrefix === '后天' ? 2 : 0;
       const dateStr = addDaysToYmd(year, month, day, addD);
-      return `${dateStr}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00${offsetStr}`;
+      const targetOffset = resolveOffsetAtTargetLocalTime(dateStr, hour, minute, timeZone);
+      return `${dateStr}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00${targetOffset}`;
     }
   }
 
   if (/今天下班|今日下班|今天内|今天|今日|今晚|EOD/i.test(s)) {
     const dateStr = addDaysToYmd(year, month, day, 0);
-    return `${dateStr}T18:00:00${offsetStr}`;
+    const targetOffset = resolveOffsetAtTargetLocalTime(dateStr, 18, 0, timeZone);
+    return `${dateStr}T18:00:00${targetOffset}`;
   }
   if (/明天|明日|tomorrow/i.test(s)) {
-    return `date:${addDaysToYmd(year, month, day, 1)}`;
+    return addDaysToYmd(year, month, day, 1);
   }
   if (/后天/.test(s)) {
-    return `date:${addDaysToYmd(year, month, day, 2)}`;
+    return addDaysToYmd(year, month, day, 2);
   }
 
   const wdMatch = s.match(/(下)?(?:本)?(?:周|星期)([一二三四五六日天])/);
@@ -221,7 +275,7 @@ export function normalizeTodoDue(
     const targetWd = chMap[wdMatch[2]!] ?? 1;
     let delta = (targetWd - weekday + 7) % 7;
     if (isNextWeek) delta += 7;
-    return `date:${addDaysToYmd(year, month, day, delta)}`;
+    return addDaysToYmd(year, month, day, delta);
   }
 
   return undefined;
@@ -366,25 +420,34 @@ export class ReplyJobRunner {
   async run(
     event: IncomingReplyEvent,
     routing: { channel: CardChannel; why: string },
+    existingJobId?: string,
   ): Promise<ReplyJobRunResult> {
     const nowMs = this.now();
-    const jobId = `s1_${event.message_id}_${nowMs}`;
+    const jobId = existingJobId?.trim() || `s1_${event.message_id}_${nowMs}`;
     const threadKey = `feishu:${event.chat_id}`;
 
-    this.ports.createJob?.({
-      id: jobId,
-      scenario: 's1_reply',
-      fp: null,
-      thread_key: threadKey,
-      service: null,
-      worktree: null,
-      state: 'running',
-      round: 1,
-      codex_thread: null,
-      heartbeat_at: nowMs,
-      result: null,
-      created_at: nowMs,
-    });
+    if (existingJobId?.trim()) {
+      // R3-13: Update the single pre-allocated durable job instead of creating/replacing with a second job ID!
+      this.ports.updateJob?.(jobId, {
+        state: 'running',
+        heartbeat_at: nowMs,
+      });
+    } else {
+      this.ports.createJob?.({
+        id: jobId,
+        scenario: 's1_reply',
+        fp: null,
+        thread_key: threadKey,
+        service: null,
+        worktree: null,
+        state: 'running',
+        round: 1,
+        codex_thread: null,
+        heartbeat_at: nowMs,
+        result: null,
+        created_at: nowMs,
+      });
+    }
 
     const [history, styleRules] = await Promise.all([
       this.fetchChatHistory(event.chat_id),

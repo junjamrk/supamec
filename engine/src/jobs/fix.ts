@@ -91,8 +91,6 @@ export interface ReviewAxisOutput {
   approved: boolean;
   blockers: ReviewBlocker[];
   judgments: string[];
-  summary?: string;
-  tree_sha?: string;
 }
 
 export interface PrPackageOutput {
@@ -114,6 +112,8 @@ export interface MeegoContextData {
   closed?: boolean;
   assignee?: string;
   assignees?: string[];
+  assignee_conflict?: boolean;
+  roles?: Record<string, string[]>;
   reporter_chat_id?: string;
   reporter_open_id?: string;
   has_human_activity?: boolean;
@@ -135,6 +135,11 @@ export interface FixCardUpsertInput {
 
 export interface FixJobPorts {
   upsertCard(input: FixCardUpsertInput): Card;
+  /** R3-04: Optional atomic conditional card publication verifying fingerprint owner & generation in ONE SQLite tx. */
+  upsertIfFingerprintOwned?(
+    input: FixCardUpsertInput,
+    ownership: { fp: string; jobId: string; episodeGen?: number },
+  ): Card | null | { upserted: boolean; card?: Card };
   collapseCard?(threadKey: string, reason: string): void;
   createJob?(job: JobRecord): void;
   updateJob?(id: string, patch: Partial<JobRecord>): void;
@@ -240,7 +245,8 @@ export interface FixJobOutcome {
     | 'recovered_downgraded'
     | 'superseded'
     | 'skipped_human_activity'
-    | 'skipped_not_assigned';
+    | 'skipped_not_assigned'
+    | 'failed';
   job_id: string;
   thread_key: string;
   card?: Card;
@@ -267,37 +273,102 @@ export function interpolateCmd(template: string, vars: Record<string, string>): 
   return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
 }
 
-function extractAssigneesFromMeegoContext(c: Record<string, unknown>): string[] {
-  const out = new Set<string>();
-  const add = (val: unknown) => {
-    if (typeof val === 'string' && val.trim()) {
-      out.add(val.trim());
-    } else if (val && typeof val === 'object') {
-      const obj = val as Record<string, unknown>;
+const ASSIGNEE_OWNER_ROLE_KEY =
+  /^(?:current_?assignee|assignee|assignees|dev|developer|developers|rd|backend|frontend|engineer|engineers|owner)$/i;
+const NON_ASSIGNEE_ROLE_KEY =
+  /^(?:reporter|creator|author|qa|tester|testers|pm|product|watcher|watchers|follower|followers|cc|reviewer|reviewers|manager|design|designer|ui|ux|ops)$/i;
+
+function extractPersonIds(val: unknown): string[] {
+  const out: string[] = [];
+  const add = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) {
+      out.push(v.trim());
+    } else if (Array.isArray(v)) {
+      for (const item of v) add(item);
+    } else if (v && typeof v === 'object') {
+      const obj = v as Record<string, unknown>;
       for (const k of ['user_key', 'userKey', 'email', 'username', 'open_id', 'openId', 'name']) {
         if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
-          out.add((obj[k] as string).trim());
+          out.push((obj[k] as string).trim());
         }
       }
     }
   };
-  add(c.assignee);
-  if (Array.isArray(c.assignees)) c.assignees.forEach(add);
+  add(val);
+  return [...new Set(out)];
+}
+
+/**
+ * R3-18: Preserves role distinctions when extracting authoritative current assignees!
+ * - Uses authoritative `current_assignee` / `assignee` / `assignees` first.
+ * - Checks active development nodes (`developmentNodes`) and detects conflicts if explicit assignee
+ *   and active dev-node assignee disagree with zero overlap.
+ * - NEVER unions non-assignee roles (`reporter`, `qa`, `pm`, `watcher`, `cc`, `reviewer`, etc.) from `owners`!
+ */
+function extractAuthoritativeAssignees(c: Record<string, unknown>): {
+  assignees: string[];
+  conflict: boolean;
+  roles: Record<string, string[]>;
+} {
+  const roles: Record<string, string[]> = {};
+
   const owners = c.owners as Record<string, unknown> | undefined;
-  if (owners && typeof owners === 'object') {
-    for (const v of Object.values(owners)) {
-      if (Array.isArray(v)) v.forEach(add);
-      else add(v);
+  const ownerAssigneeIds: string[] = [];
+  if (owners && typeof owners === 'object' && !Array.isArray(owners)) {
+    for (const [roleKey, rawVal] of Object.entries(owners)) {
+      const ids = extractPersonIds(rawVal);
+      if (ids.length > 0) {
+        roles[roleKey] = ids;
+      }
+      if (!NON_ASSIGNEE_ROLE_KEY.test(roleKey) && ASSIGNEE_OWNER_ROLE_KEY.test(roleKey)) {
+        ownerAssigneeIds.push(...ids);
+      }
     }
   }
+
+  const directIds = [
+    ...extractPersonIds(c.current_assignee),
+    ...extractPersonIds(c.assignee),
+    ...extractPersonIds(c.assignees),
+  ];
+  const uniqueDirect = [...new Set(directIds)];
+
+  const devNodeIds: string[] = [];
   const devNodes = c.developmentNodes as Array<Record<string, unknown>> | undefined;
   if (Array.isArray(devNodes)) {
-    for (const n of devNodes) {
-      add(n.assignee);
-      if (Array.isArray(n.assignees)) n.assignees.forEach(add);
+    const activeNodes = devNodes.filter((n) => {
+      if (!n || typeof n !== 'object') return false;
+      const st = String(n.status ?? n.state ?? '').trim().toLowerCase();
+      if (n.active === true || n.is_current === true || n.current === true) return true;
+      if (!st) return true;
+      return !/^(?:done|closed|completed|finished|skipped|cancelled|canceled|已完成|已关闭)$/.test(st);
+    });
+    for (const n of activeNodes) {
+      devNodeIds.push(...extractPersonIds(n.current_assignee));
+      devNodeIds.push(...extractPersonIds(n.assignee));
+      devNodeIds.push(...extractPersonIds(n.assignees));
     }
   }
-  return [...out];
+  const uniqueDevNodes = [...new Set(devNodeIds)];
+
+  // Detect explicit conflict between direct authoritative assignee and active development-node assignee
+  let conflict = false;
+  if (uniqueDirect.length > 0 && uniqueDevNodes.length > 0) {
+    const directLower = new Set(uniqueDirect.map((s) => s.toLowerCase()));
+    const overlaps = uniqueDevNodes.some((id) => directLower.has(id.toLowerCase()));
+    if (!overlaps) {
+      conflict = true;
+    }
+  }
+
+  if (uniqueDirect.length > 0) {
+    return { assignees: uniqueDirect, conflict, roles };
+  }
+  if (uniqueDevNodes.length > 0) {
+    return { assignees: uniqueDevNodes, conflict: false, roles };
+  }
+  const uniqueOwnerAssignees = [...new Set(ownerAssigneeIds)];
+  return { assignees: uniqueOwnerAssignees, conflict: false, roles };
 }
 
 /**
@@ -337,7 +408,7 @@ export function parseMeegoContextOutput(rawStdout: string, fallbackId = ''): Mee
 
   const req = (c.requirement as Record<string, unknown> | undefined) ?? {};
   const reporter = (c.reporter as Record<string, unknown> | undefined) ?? {};
-  const assignees = extractAssigneesFromMeegoContext(c);
+  const { assignees, conflict: assigneeConflict, roles } = extractAuthoritativeAssignees(c);
 
   const rawStatus =
     typeof c.status === 'string'
@@ -386,8 +457,15 @@ export function parseMeegoContextOutput(rawStdout: string, fallbackId = ''): Mee
           : undefined,
     status: rawStatus || undefined,
     closed,
-    assignee: typeof c.assignee === 'string' && c.assignee.trim() ? c.assignee.trim() : assignees[0],
+    assignee:
+      typeof c.current_assignee === 'string' && c.current_assignee.trim()
+        ? c.current_assignee.trim()
+        : typeof c.assignee === 'string' && c.assignee.trim()
+          ? c.assignee.trim()
+          : assignees[0],
     assignees,
+    assignee_conflict: assigneeConflict,
+    roles,
     reporter_chat_id: reporterChat || undefined,
     reporter_open_id: reporterOpenId || undefined,
     has_human_activity: Boolean(c.has_human_activity),
@@ -490,17 +568,19 @@ function rewritePlaceholdersToPositional(
       const key = k1 ?? k2 ?? k3 ?? '';
       positionalArgs.push(vars[key] ?? '');
       const pos = startIndex + positionalArgs.length - 1;
-      return `"$${pos}"`;
+      // R3-24: Always emit braced `"${N}"` so double-digit indices (`"${10}"`) never parse as `$1` + `0`!
+      return `"\${${pos}}"`;
     },
   );
   return { script: rewritten, positionalArgs };
 }
 
 /**
- * P1-02: Safe parameterized execution for templates containing model-derived variables (`pkg`, `file`, `test_name`, `signature`).
- * - Explicitly detects shell-interpreter templates (`sh -c`, `/bin/sh -c`, `bash -c`, `zsh -c`, including combined flags like `-lc`)
- *   and rewrites `{{var}}` inside the `-c` script body to positional `"$1"`, `"$2"`, ... args!
- * - Shell-operator templates (`&&`, `|`, `;`): rewrites `{{var}}` to positional `"$1"`, `"$2"` via `sh -c <script> _ <args...>`.
+ * P1-02 / R3-24: Safe parameterized execution for templates containing model-derived variables (`pkg`, `file`, `test_name`, `signature`).
+ * - Explicitly detects shell-interpreter templates (`sh -c`, `/bin/sh -c`, `bash -c`, `zsh -c`, including combined flags like `-lc`),
+ *   preserves the template's original `$0` and any existing positional arguments (`$1`, `$2`, ...), and appends
+ *   generated placeholder values AFTER existing arguments starting at `existingArgCount + 1` with braced `"${N}"` refs!
+ * - Shell-operator templates (`&&`, `|`, `;`): rewrites `{{var}}` to positional `"${1}"`, `"${2}"` via `sh -c <script> _ <args...>`.
  * - Simple direct commands: tokenizes first and substitutes inside individual argv elements without a shell.
  */
 export async function executeParameterizedCommand(
@@ -522,7 +602,7 @@ export async function executeParameterizedCommand(
       return { code: 127, stdout: '', stderr: 'empty command binary' };
     }
 
-    // P1-02: Explicitly recognize `sh -c`, `bash -c`, `zsh -c`, `/bin/sh -c` templates!
+    // P1-02 / R3-24: Explicitly recognize `sh -c`, `bash -c`, `zsh -c`, `/bin/sh -c` templates!
     const binName = basename(binToken).toLowerCase();
     if (SHELL_INTERPRETER_BINS.has(binName)) {
       const cIdx = rawTokens.findIndex(
@@ -534,8 +614,22 @@ export async function executeParameterizedCommand(
         const trailingRaw = rawTokens.slice(cIdx + 2).map((t) =>
           t.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? ''),
         );
+        if (trailingRaw.length > 0) {
+          const originalArg0 = trailingRaw[0]!;
+          const existingPositionals = trailingRaw.slice(1);
+          const { script, positionalArgs } = rewritePlaceholdersToPositional(
+            scriptTemplate,
+            vars,
+            existingPositionals.length + 1,
+          );
+          const argv = [...preFlags, script, originalArg0, ...existingPositionals, ...positionalArgs];
+          return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
+        }
         const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
-        const argv = [...preFlags, script, '_', ...positionalArgs, ...trailingRaw];
+        const argv =
+          positionalArgs.length > 0
+            ? [...preFlags, script, '_', ...positionalArgs]
+            : [...preFlags, script];
         return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
       }
     }
@@ -591,11 +685,54 @@ const BUILD_OR_COLLECTION_ERROR_PATTERNS: RegExp[] = [
   /^Usage:/m,
 ];
 
+function extractFailedTestNames(output: string): string[] {
+  const names: string[] = [];
+  const patterns = [
+    /^\s*---\s*FAIL:\s*(.+)$/gm,
+    /^\s*not ok\s+\d+\s*(?:-\s*)?(.+)$/gm,
+    /^\s*✖\s+(.+)$/gm,
+    /^\s*FAILED\s+(.+)$/gm,
+    /^\s*(?:✕|×|●)\s+(.+)$/gm,
+    /^\s*test\s+(.+?)\s+\.\.\.\s+FAILED\s*$/gm,
+  ];
+  for (const pat of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = pat.exec(output)) !== null) {
+      const name = (m[1] ?? '').trim();
+      if (name) names.push(name);
+    }
+  }
+  return names;
+}
+
+function extractPassedTestNames(output: string): string[] {
+  const names: string[] = [];
+  const patterns = [
+    /^\s*---\s*PASS:\s*(.+)$/gm,
+    /^\s*ok\s+\d+\s*(?:-\s*)?(.+)$/gm,
+    /^\s*✔\s+(.+)$/gm,
+    /^\s*PASSED\s+(.+)$/gm,
+    /^\s*(?:✓|√)\s+(.+)$/gm,
+    /^\s*test\s+(.+?)\s+\.\.\.\s+ok\s*$/gm,
+  ];
+  for (const pat of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = pat.exec(output)) !== null) {
+      const name = (m[1] ?? '').trim();
+      if (name) names.push(name);
+    }
+  }
+  return names;
+}
+
 /**
- * P0-04: Strictly validates that a focused red test run ACTUALLY executed a test and failed!
- * Rejects build/compile/import/collection errors (`[build failed]`, `undefined:`, `SyntaxError`,
- * `Cannot find module`, `no test files`, `0 passed, 0 failed`, exit 126/127, timeout) AND requires
- * positive evidence of an executed failing test.
+ * P0-04 / R3-02: Strictly validates that a focused red test run ACTUALLY executed the test runner
+ * and failed the targeted test!
+ * - Rejects build/compile/import/loader/collection errors (`[build failed]`, `undefined:`, `SyntaxError`,
+ *   bare loader `TypeError`/`ReferenceError` outside test runner, `Cannot find module`, `no test files`,
+ *   `0 passed, 0 failed`, exit 126/127, timeout).
+ * - Requires POSITIVE runner test-failure evidence (and when `expectedTestName` is specified,
+ *   rejects failures from unrelated tests!).
  */
 export function validateRedTestFailure(
   run: CommandResult,
@@ -625,15 +762,17 @@ export function validateRedTestFailure(
     }
   }
 
-  const hasExecutedTestFailure =
-    /(?:---\s*FAIL:\s*\S+|✖\s+\S+|not ok \d+|AssertionError|FAILED\s+\S+::|\bfail\s+[1-9]\d*\b|\b[1-9]\d*\s+failed\b|Expected[\s\S]{0,120}(?:Actual|Received)|TypeError:|ReferenceError:|RangeError:)/i.test(
+  // R3-02: Require actual test-runner failure lines (NEVER accept bare top-level loader TypeError/ReferenceError!)
+  const failedTestLines = extractFailedTestNames(combined);
+  const hasRunnerFailureSummary =
+    /(?:^#\s*fail\s+[1-9]\d*\b|=+\s*[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failed\b.*\b(?:passed|total)\b|test result:\s*FAILED\.\s*\d+\s+passed;\s*[1-9]\d*\s+failed)/im.test(
       combined,
     );
 
-  if (!hasExecutedTestFailure) {
+  if (failedTestLines.length === 0 && !hasRunnerFailureSummary) {
     return {
       ok: false,
-      reason: `红测退出码 ${run.code} 但未检测到实际测试执行失败证据：${combined.slice(0, 180)}`,
+      reason: `红测退出码 ${run.code} 但未检测到测试运行器失败结果（疑似模块加载/启动异常）：${combined.slice(0, 180)}`,
     };
   }
 
@@ -643,9 +782,16 @@ export function validateRedTestFailure(
   }
 
   if (expectedTestName && expectedTestName.trim().length > 0) {
-    // Soft check: if output explicitly lists test names from node:test/go test/pytest and says 0 matched, reject
     if (/\btesting:\s*warning:\s*no tests to run\b/i.test(combined)) {
       return { ok: false, reason: `指定红测 "${expectedTestName}" 未匹配执行` };
+    }
+    const needle = expectedTestName.trim().toLowerCase();
+    const matchedExpected = failedTestLines.some((line) => line.toLowerCase().includes(needle));
+    if (!matchedExpected) {
+      return {
+        ok: false,
+        reason: `红测失败用例（${failedTestLines.slice(0, 3).join(', ') || '无命名用例'}）未包含目标聚焦用例 "${expectedTestName}"`,
+      };
     }
   }
 
@@ -653,11 +799,16 @@ export function validateRedTestFailure(
 }
 
 /**
- * P0-04: Verifies on green that the focused test actually ran & passed (not 0 tests executed!).
+ * P0-04 / R3-02: Verifies on green that tests actually ran & passed!
+ * - Rejects exit 0 with empty stdout/stderr or 0 executed tests!
+ * - Focused mode (`mode !== 'full'`): requires positive runner pass evidence for `expectedTestName` when specified.
+ * - Full-suite mode (`mode === 'full'`): evaluates counts across packages so a valid multi-package Go suite
+ *   containing `[no test files]` for some packages is ACCEPTED as long as at least one package/test passed!
  */
 export function validateGreenTestExecution(
   run: CommandResult,
   expectedTestName?: string,
+  opts: { mode?: 'focused' | 'full' } = {},
 ): { ok: true } | { ok: false; reason: string } {
   if (run.timedOut) {
     return { ok: false, reason: '绿测执行超时' };
@@ -665,25 +816,85 @@ export function validateGreenTestExecution(
   if (run.code !== 0) {
     return { ok: false, reason: `绿测未通过（exit ${run.code}）` };
   }
+
   const combined = `${run.stdout}\n${run.stderr}`.trim();
-  if (
-    /\b(?:tests\s+0|pass\s+0\b|0 passed|0 tests?\s+ran|ran\s+0\s+tests?|no test files|no tests to run|collected 0 items|No tests found|matched 0 tests)\b/i.test(
+  if (!combined) {
+    return {
+      ok: false,
+      reason: `绿测返回 exit 0 但无任何测试执行输出${expectedTestName ? ` (${expectedTestName})` : ''}`,
+    };
+  }
+
+  const mode = opts.mode ?? (expectedTestName ? 'focused' : 'focused');
+  const passedTestLines = extractPassedTestNames(combined);
+  const hasGoPackagePass = /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(combined);
+  const hasPositiveSummary =
+    /(?:^#\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
       combined,
-    ) ||
-    /\[no test files\]|\[no tests to run\]/i.test(combined)
-  ) {
+    );
+  const hasAnyPositivePass = passedTestLines.length > 0 || hasGoPackagePass || hasPositiveSummary;
+
+  // Unconditional 0-test summary rejection
+  const hasExplicitZeroTotal =
+    /(?:^#\s*tests\s+0\b|^#\s*pass\s+0\b|\b0\s+passed\b|\b0\s+tests?\s+ran\b|\bran\s+0\s+tests?\b|\bcollected 0 items\b|\bNo tests found\b|\bmatched 0 tests\b|\btesting:\s*warning:\s*no tests to run\b)/im.test(
+      combined,
+    );
+  if (hasExplicitZeroTotal && !hasAnyPositivePass) {
     return {
       ok: false,
       reason: `绿测返回 exit 0 但未实际执行任何测试${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
     };
   }
+
+  if (mode === 'full') {
+    // R3-02: In multi-package full suites (e.g. `go test ./...`), one `[no test files]` package is fine
+    // as long as at least one package/test positively executed and passed!
+    if (!hasAnyPositivePass) {
+      return {
+        ok: false,
+        reason: `全量测试返回 exit 0 但未检测到任何实际通过的测试包/用例：${combined.slice(0, 160)}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // Focused mode: reject `[no test files]` / `[no tests to run]` and require positive pass evidence
+  if (/\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(combined)) {
+    return {
+      ok: false,
+      reason: `绿测返回 exit 0 但未找到可执行测试${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
+    };
+  }
+
+  if (!hasAnyPositivePass) {
+    return {
+      ok: false,
+      reason: `绿测返回 exit 0 但缺少测试运行器通过证据${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
+    };
+  }
+
+  if (expectedTestName && expectedTestName.trim().length > 0) {
+    const needle = expectedTestName.trim().toLowerCase();
+    const matchedExpected = passedTestLines.some((line) => line.toLowerCase().includes(needle));
+    if (!matchedExpected) {
+      return {
+        ok: false,
+        reason: `绿测通过用例（${passedTestLines.slice(0, 3).join(', ') || '无命名用例'}）未包含目标聚焦用例 "${expectedTestName}"`,
+      };
+    }
+  }
+
   return { ok: true };
 }
 
+const ALLOWED_REVIEW_TOP_KEYS = new Set(['axis', 'approved', 'blockers', 'judgments']);
+const ALLOWED_REVIEW_BLOCKER_KEYS = new Set(['file', 'line', 'issue', 'fix_hint']);
+
 /**
- * P0-03: Strict local validation against ALL required fields & types of `engine/schemas/review.json`.
- * Rejects missing `judgments`, invalid `blockers` entries, wrong/duplicate `axis`, `approved !== true`,
- * timeout, or mismatched `tree_sha`!
+ * P0-03 / R3-33: Strict local validation against ALL required fields, types, AND `additionalProperties: false`
+ * of `engine/schemas/review.json`!
+ * Rejects unknown top-level or blocker properties, missing `judgments`, invalid `blockers` entries,
+ * wrong/duplicate `axis`, `approved !== true`, or timeout!
  */
 export function validateReviewAxisResult(
   res: CodexExecResult<ReviewAxisOutput>,
@@ -767,8 +978,13 @@ export function validateReviewAxisResult(
   const actualAxis = typeof out.axis === 'string' ? out.axis : null;
   const approvedVal = typeof out.approved === 'boolean' ? out.approved : null;
 
-  // Validate required fields of review.json: axis, approved, blockers, judgments (and optional summary/tree_sha types)
+  // R3-33: Enforce `additionalProperties: false` + all required fields/types matching `engine/schemas/review.json`
   const schemaErrors: string[] = [];
+  for (const key of Object.keys(out)) {
+    if (!ALLOWED_REVIEW_TOP_KEYS.has(key)) {
+      schemaErrors.push(`包含 review.json 不允许的额外字段 "${key}"`);
+    }
+  }
   if (actualAxis !== expectedAxis) {
     schemaErrors.push(`axis 期望 "${expectedAxis}" 实际为 "${String(out.axis)}"`);
   }
@@ -783,6 +999,7 @@ export function validateReviewAxisResult(
       if (
         !b ||
         typeof b !== 'object' ||
+        Array.isArray(b) ||
         typeof b.file !== 'string' ||
         typeof b.line !== 'number' ||
         !Number.isInteger(b.line) ||
@@ -790,6 +1007,12 @@ export function validateReviewAxisResult(
         typeof b.fix_hint !== 'string'
       ) {
         schemaErrors.push(`blockers[${i}] 不符合 schema（需 file/line/issue/fix_hint）`);
+      } else {
+        for (const bk of Object.keys(b)) {
+          if (!ALLOWED_REVIEW_BLOCKER_KEYS.has(bk)) {
+            schemaErrors.push(`blockers[${i}] 包含不允许的额外字段 "${bk}"`);
+          }
+        }
       }
     }
   }
@@ -797,12 +1020,6 @@ export function validateReviewAxisResult(
     schemaErrors.push('缺少必填数组字段 judgments');
   } else if (!out.judgments.every((j) => typeof j === 'string')) {
     schemaErrors.push('judgments 元素必须全为字符串');
-  }
-  if (out.summary !== undefined && typeof out.summary !== 'string') {
-    schemaErrors.push('summary 必须为字符串');
-  }
-  if (candidateTreeSha && out.tree_sha !== undefined && out.tree_sha !== candidateTreeSha) {
-    schemaErrors.push(`tree_sha 不匹配（期望 ${candidateTreeSha} 实际 ${String(out.tree_sha)}）`);
   }
 
   const blockers: ReviewBlocker[] = Array.isArray(out.blockers)
@@ -990,8 +1207,19 @@ export class FixJobRunner {
     return res.stdout.trim();
   }
 
-  private async lockSingleFile(worktreePath: string, relPath: string): Promise<FileLockEntry> {
+  /**
+   * R3-02: Locks a file directly against an immutable Git tree via `git ls-tree -z <treeSha> -- <path>`,
+   * NEVER following symlinks via `fs.stat`!
+   */
+  private async lockSingleFile(
+    worktreePath: string,
+    relPath: string,
+    treeSha?: string,
+  ): Promise<FileLockEntry> {
     const mgr = this.worktree as Partial<GitWorktreeManager>;
+    if (treeSha && typeof mgr.lockFileInTree === 'function') {
+      return mgr.lockFileInTree(worktreePath, treeSha, relPath);
+    }
     if (typeof mgr.lockFile === 'function') {
       return mgr.lockFile(worktreePath, relPath);
     }
@@ -1017,21 +1245,23 @@ export class FixJobRunner {
   private async verifyRedLocks(
     worktreePath: string,
     locks: FileLockEntry[],
+    treeSha?: string,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const targetTreeSha = treeSha ?? (await this.snapshotCandidateTree(worktreePath));
     for (const lock of locks) {
       let current: FileLockEntry;
       try {
-        current = await this.lockSingleFile(worktreePath, lock.path);
+        current = await this.lockSingleFile(worktreePath, lock.path, targetTreeSha);
       } catch (err) {
         return {
           ok: false,
           reason: `红测文件缺失或不可读（${lock.path}）：${err instanceof Error ? err.message : String(err)}`,
         };
       }
-      if (current.blobSha !== lock.blobSha || current.mode !== lock.mode) {
+      if (current.mode === '120000' || current.blobSha !== lock.blobSha || current.mode !== lock.mode) {
         return {
           ok: false,
-          reason: `红测文件被篡改（SHA/mode 校验失败）：${lock.path}`,
+          reason: `红测文件被篡改（Git tree mode/blob 校验失败：期望 ${lock.mode}/${lock.blobSha.slice(0, 10)} 实际 ${current.mode}/${current.blobSha.slice(0, 10)}）：${lock.path}`,
         };
       }
     }
@@ -1039,9 +1269,10 @@ export class FixJobRunner {
   }
 
   /**
-   * P0-03 / P0-04: Runs parallel dual-axis code review against the COMPLETE candidate patch
-   * (zero truncation!) + immutable `candidateTreeSha`, validates both responses strictly against
-   * `review.json`, and persists raw outputs & validation records via `mergeResult`.
+   * P0-03 / P0-04 / R3-01: Runs parallel dual-axis code review against the EXACT Git tree diff
+   * between `baseSha` and immutable `candidateTreeSha` (`git diff --binary --full-index -M`),
+   * validates both responses strictly against `review.json` (`additionalProperties: false`),
+   * and persists raw outputs & validation records via `mergeResult`.
    */
   private async runDualAxisReview(params: {
     input: TddBlueprintInput;
@@ -1060,9 +1291,13 @@ export class FixJobRunner {
   }> {
     const { input, episode, round, baseSha, candidateTreeSha, stallTimeoutMs, allReviewRecords } = params;
 
-    const currentDiff = this.worktree.diffStatSince
-      ? await this.worktree.diffStatSince(input.worktreePath, baseSha)
-      : await this.worktree.diffStat(input.worktreePath, baseSha);
+    const mgr = this.worktree as Partial<GitWorktreeManager>;
+    const currentDiff =
+      typeof mgr.diffTrees === 'function'
+        ? await mgr.diffTrees(input.worktreePath, baseSha, candidateTreeSha)
+        : this.worktree.diffStatSince
+          ? await this.worktree.diffStatSince(input.worktreePath, baseSha)
+          : await this.worktree.diffStat(input.worktreePath, baseSha);
 
     // Write complete patch to an external temp file (outside worktree so working tree stays clean)
     // AND inline the COMPLETE patch in prompts (NO 12,000-char silent truncation!).
@@ -1348,11 +1583,17 @@ export class FixJobRunner {
       };
     }
 
-    // P0-04: Lock EVERY red test file's `(path, mode, blobSha)` — REJECT immediately if ANY path is missing/unreadable!
+    // P0-04 / R3-02: Snapshot red tree & lock EVERY red test file directly from Git tree (`git ls-tree -z`)!
+    // Reject symlinks (`120000`) or missing/unreadable entries immediately!
+    const redTreeSha = await this.snapshotCandidateTree(input.worktreePath);
     const redLocks: FileLockEntry[] = [];
     for (const relPath of changedInRed) {
       try {
-        redLocks.push(await this.lockSingleFile(input.worktreePath, relPath));
+        const lock = await this.lockSingleFile(input.worktreePath, relPath, redTreeSha);
+        if (lock.mode === '120000') {
+          throw new Error(`红测文件不得为符号链接（120000）：${relPath}`);
+        }
+        redLocks.push(lock);
       } catch (err) {
         return {
           ok: false,
@@ -1480,8 +1721,11 @@ export class FixJobRunner {
         continue;
       }
 
-      // Verify exact (path, mode, blobSha) locks on all red test files
-      const lockCheck = await this.verifyRedLocks(input.worktreePath, redLocks);
+      // P0-03 / P0-04 / R3-01 / R3-02: Snapshot immutable candidate tree BEFORE verifying red locks & review!
+      const candidateTreeSha = await this.snapshotCandidateTree(input.worktreePath);
+
+      // Verify exact Git-tree (path, mode, gitBlobSha) locks on all red test files (catches 120000 symlink swaps!)
+      const lockCheck = await this.verifyRedLocks(input.worktreePath, redLocks, candidateTreeSha);
       if (!lockCheck.ok) {
         lastFailureReason = lockCheck.reason;
         lastFeedback = `硬性违规：${lockCheck.reason}。请立即还原红测文件并仅修改业务代码。`;
@@ -1495,7 +1739,7 @@ export class FixJobRunner {
         focusedVars,
         input.worktreePath,
       );
-      const greenFocusedCheck = validateGreenTestExecution(focusedGreen, focusedVars.test_name);
+      const greenFocusedCheck = validateGreenTestExecution(focusedGreen, focusedVars.test_name, { mode: 'focused' });
       if (!greenFocusedCheck.ok) {
         lastFailureReason = `第 ${roundsUsed} 轮 focused ${greenFocusedCheck.reason}`;
         lastFeedback = `focused 测试失败：\n${(focusedGreen.stderr || focusedGreen.stdout).slice(0, 2000)}`;
@@ -1508,7 +1752,7 @@ export class FixJobRunner {
         {},
         input.worktreePath,
       );
-      const fullTestCheck = validateGreenTestExecution(fullTest);
+      const fullTestCheck = validateGreenTestExecution(fullTest, undefined, { mode: 'full' });
       if (!fullTestCheck.ok) {
         lastFailureReason = `第 ${roundsUsed} 轮全量${fullTestCheck.reason}`;
         lastFeedback = `全量测试失败：\n${(fullTest.stderr || fullTest.stdout).slice(0, 2000)}`;
@@ -1529,14 +1773,24 @@ export class FixJobRunner {
         }
       }
 
-      // P0-03 / P0-04: Snapshot immutable candidate tree BEFORE Step 4 review!
-      const candidateTreeSha = await this.snapshotCandidateTree(input.worktreePath);
+      // Re-snapshot right after test/lint to guarantee tests/linters didn't mutate files silently
+      const postGateTreeSha = await this.snapshotCandidateTree(input.worktreePath);
+      const finalReviewTreeSha = postGateTreeSha;
+      if (postGateTreeSha !== candidateTreeSha) {
+        const postLock = await this.verifyRedLocks(input.worktreePath, redLocks, postGateTreeSha);
+        if (!postLock.ok) {
+          lastFailureReason = postLock.reason;
+          lastFeedback = `硬性违规：${postLock.reason}`;
+          continue;
+        }
+      }
+
       const rev = await this.runDualAxisReview({
         input,
         episode: episodeKey,
         round: roundsUsed,
         baseSha,
-        candidateTreeSha,
+        candidateTreeSha: finalReviewTreeSha,
         stallTimeoutMs,
         allReviewRecords,
       });
@@ -1554,7 +1808,7 @@ export class FixJobRunner {
         continue;
       }
 
-      reviewedTreeSha = candidateTreeSha;
+      reviewedTreeSha = finalReviewTreeSha;
       greenAndReviewed = true;
       break;
     }
@@ -1574,19 +1828,20 @@ export class FixJobRunner {
       };
     }
 
-    // ─── Step 5: PACKAGE (commit -> rebaseDryRun -> rebase if behind or conflicted + post-rebase re-gate if tree changes!) ───
+    // ─── Step 5: PACKAGE (commit exact reviewed tree -> optional rebase -> UNCONDITIONAL tree-equality gate!) ───
     const commitMsg = `fix(${input.service.id}): ${truncate(input.diagnose.summary || input.diagnose.root_cause, 60)}`;
-    let commitSha = await this.worktree.commitAll(input.worktreePath, commitMsg);
+    const wtMgr = this.worktree as Partial<GitWorktreeManager>;
+    let commitSha =
+      typeof wtMgr.commitTree === 'function' && reviewedTreeSha
+        ? await wtMgr.commitTree(input.worktreePath, reviewedTreeSha, commitMsg)
+        : await this.worktree.commitAll(input.worktreePath, commitMsg);
     let effectiveBaseSha = baseSha;
-    const preRebaseTreeSha = await this.worktree.headSha(input.worktreePath, 'HEAD^{tree}');
 
     const dryRun = await this.worktree.rebaseDryRun(input.worktreePath, input.baseBranch);
-    const worktreeWithCheck = this.worktree as WorktreePort & {
-      isBaseUpToDate?: (worktreePath: string, baseBranch: string) => Promise<boolean>;
-    };
-    const baseUpToDate = worktreeWithCheck.isBaseUpToDate
-      ? await worktreeWithCheck.isBaseUpToDate(input.worktreePath, input.baseBranch)
-      : true;
+    const baseUpToDate =
+      typeof wtMgr.isBaseUpToDate === 'function'
+        ? await wtMgr.isBaseUpToDate(input.worktreePath, input.baseBranch)
+        : true;
 
     if (!dryRun.ok || !baseUpToDate) {
       const rebased = await this.worktree.rebase(input.worktreePath, input.baseBranch);
@@ -1604,161 +1859,163 @@ export class FixJobRunner {
         };
       }
       commitSha = await this.worktree.headSha(input.worktreePath, 'HEAD');
-      const postRebaseTreeSha = await this.worktree.headSha(input.worktreePath, 'HEAD^{tree}');
-
-      // P0-03 / P0-04: If rebase changed the candidate tree SHA from the reviewed tree, re-run gates & dual-axis review!
-      if (postRebaseTreeSha !== preRebaseTreeSha || postRebaseTreeSha !== reviewedTreeSha) {
-        if (roundsUsed >= maxFixRounds) {
-          return {
-            ok: false,
-            codexThread: activeThread,
-            roundsUsed,
-            redTestFiles: changedInRed,
-            reviewJudgments: finalJudgments,
-            reviewBlockers: finalBlockers,
-            reviewRecords: allReviewRecords,
-            baseSha,
-            failureReason: 'rebase 改变了候选代码树且已耗尽 2 轮评审预算，拒绝发布未经复审的 SHA',
-          };
-        }
-
-        if (this.ports.consumeFixAttempt) {
-          const claim = this.ports.consumeFixAttempt(episodeKey, maxFixRounds);
-          if (!claim.allowed) {
-            return {
-              ok: false,
-              codexThread: activeThread,
-              roundsUsed: claim.attempts,
-              redTestFiles: changedInRed,
-              reviewJudgments: finalJudgments,
-              reviewBlockers: finalBlockers,
-              reviewRecords: allReviewRecords,
-              baseSha,
-              failureReason: 'rebase 后持久化复审预算已耗尽，拒绝发布未经复审的 SHA',
-            };
-          }
-          roundsUsed = claim.attempts;
-        } else {
-          roundsUsed++;
-        }
-
-        const lockAfterRebase = await this.verifyRedLocks(input.worktreePath, redLocks);
-        if (!lockAfterRebase.ok) {
-          return {
-            ok: false,
-            codexThread: activeThread,
-            roundsUsed,
-            redTestFiles: changedInRed,
-            reviewJudgments: finalJudgments,
-            reviewBlockers: finalBlockers,
-            reviewRecords: allReviewRecords,
-            baseSha,
-            failureReason: `rebase 后${lockAfterRebase.reason}`,
-          };
-        }
-
-        const fPost = await executeParameterizedCommand(
-          this.cmd,
-          input.service.focused_test_cmd,
-          focusedVars,
-          input.worktreePath,
-        );
-        const fCheck = validateGreenTestExecution(fPost, focusedVars.test_name);
-        if (!fCheck.ok) {
-          return {
-            ok: false,
-            codexThread: activeThread,
-            roundsUsed,
-            redTestFiles: changedInRed,
-            reviewJudgments: finalJudgments,
-            reviewBlockers: finalBlockers,
-            reviewRecords: allReviewRecords,
-            baseSha,
-            failureReason: `rebase 后 focused ${fCheck.reason}`,
-          };
-        }
-
-        const fullPost = await executeParameterizedCommand(
-          this.cmd,
-          input.service.test_cmd,
-          {},
-          input.worktreePath,
-        );
-        const fullCheck = validateGreenTestExecution(fullPost);
-        if (!fullCheck.ok) {
-          return {
-            ok: false,
-            codexThread: activeThread,
-            roundsUsed,
-            redTestFiles: changedInRed,
-            reviewJudgments: finalJudgments,
-            reviewBlockers: finalBlockers,
-            reviewRecords: allReviewRecords,
-            baseSha,
-            failureReason: `rebase 后全量${fullCheck.reason}`,
-          };
-        }
-
-        if (input.service.lint_cmd) {
-          const lintPost = await executeParameterizedCommand(
-            this.cmd,
-            input.service.lint_cmd,
-            {},
-            input.worktreePath,
-          );
-          if (lintPost.code !== 0) {
-            return {
-              ok: false,
-              codexThread: activeThread,
-              roundsUsed,
-              redTestFiles: changedInRed,
-              reviewJudgments: finalJudgments,
-              reviewBlockers: finalBlockers,
-              reviewRecords: allReviewRecords,
-              baseSha,
-              failureReason: `rebase 后 lint 未通过（exit ${lintPost.code}）`,
-            };
-          }
-        }
-
-        // Compute new base ref for post-rebase diff
-        try {
-          effectiveBaseSha = await this.worktree.headSha(input.worktreePath, `origin/${input.baseBranch}`);
-        } catch {
-          effectiveBaseSha = await this.worktree.headSha(input.worktreePath, input.baseBranch);
-        }
-
-        const reReview = await this.runDualAxisReview({
-          input,
-          episode: episodeKey,
-          round: roundsUsed,
-          baseSha: effectiveBaseSha,
-          candidateTreeSha: postRebaseTreeSha,
-          stallTimeoutMs,
-          allReviewRecords,
-        });
-        if (!reReview.passed) {
-          return {
-            ok: false,
-            codexThread: activeThread,
-            roundsUsed,
-            redTestFiles: changedInRed,
-            reviewJudgments: reReview.judgments,
-            reviewBlockers: reReview.blockers,
-            failedReviews: [...allFailedReviews, ...reReview.failures],
-            reviewRecords: allReviewRecords,
-            baseSha: effectiveBaseSha,
-            failureReason: `rebase 后双轴复审未通过：${reReview.failures.map((f) => f.error).join('；')}`,
-          };
-        }
-        finalJudgments = reReview.judgments;
-        reviewedTreeSha = postRebaseTreeSha;
+      try {
+        effectiveBaseSha = await this.worktree.headSha(input.worktreePath, `origin/${input.baseBranch}`);
+      } catch {
+        effectiveBaseSha = await this.worktree.headSha(input.worktreePath, input.baseBranch);
       }
     }
 
-    const diffStat = this.worktree.diffStatSince
-      ? await this.worktree.diffStatSince(input.worktreePath, effectiveBaseSha)
-      : await this.worktree.diffStat(input.worktreePath, input.baseBranch);
+    // R3-01: UNCONDITIONALLY compare packaged commit `HEAD^{tree}` against `reviewedTreeSha`
+    // on EVERY path (not just rebase!) — re-run red locks, focused/full/lint tests, and dual-axis review on ANY difference!
+    const packagedTreeSha = await this.worktree.headSha(input.worktreePath, 'HEAD^{tree}');
+    if (packagedTreeSha !== reviewedTreeSha) {
+      if (roundsUsed >= maxFixRounds) {
+        return {
+          ok: false,
+          codexThread: activeThread,
+          roundsUsed,
+          redTestFiles: changedInRed,
+          reviewJudgments: finalJudgments,
+          reviewBlockers: finalBlockers,
+          reviewRecords: allReviewRecords,
+          baseSha: effectiveBaseSha,
+          failureReason: '打包后的代码树与已评审树不一致且已耗尽 2 轮评审预算，拒绝发布未经复审的 SHA',
+        };
+      }
+
+      if (this.ports.consumeFixAttempt) {
+        const claim = this.ports.consumeFixAttempt(episodeKey, maxFixRounds);
+        if (!claim.allowed) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed: claim.attempts,
+            redTestFiles: changedInRed,
+            reviewJudgments: finalJudgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha: effectiveBaseSha,
+            failureReason: '打包后持久化复审预算已耗尽，拒绝发布未经复审的 SHA',
+          };
+        }
+        roundsUsed = claim.attempts;
+      } else {
+        roundsUsed++;
+      }
+
+      const lockAfterPackage = await this.verifyRedLocks(input.worktreePath, redLocks, packagedTreeSha);
+      if (!lockAfterPackage.ok) {
+        return {
+          ok: false,
+          codexThread: activeThread,
+          roundsUsed,
+          redTestFiles: changedInRed,
+          reviewJudgments: finalJudgments,
+          reviewBlockers: finalBlockers,
+          reviewRecords: allReviewRecords,
+          baseSha: effectiveBaseSha,
+          failureReason: `打包后${lockAfterPackage.reason}`,
+        };
+      }
+
+      const fPost = await executeParameterizedCommand(
+        this.cmd,
+        input.service.focused_test_cmd,
+        focusedVars,
+        input.worktreePath,
+      );
+      const fCheck = validateGreenTestExecution(fPost, focusedVars.test_name, { mode: 'focused' });
+      if (!fCheck.ok) {
+        return {
+          ok: false,
+          codexThread: activeThread,
+          roundsUsed,
+          redTestFiles: changedInRed,
+          reviewJudgments: finalJudgments,
+          reviewBlockers: finalBlockers,
+          reviewRecords: allReviewRecords,
+          baseSha: effectiveBaseSha,
+          failureReason: `打包后 focused ${fCheck.reason}`,
+        };
+      }
+
+      const fullPost = await executeParameterizedCommand(
+        this.cmd,
+        input.service.test_cmd,
+        {},
+        input.worktreePath,
+      );
+      const fullCheck = validateGreenTestExecution(fullPost, undefined, { mode: 'full' });
+      if (!fullCheck.ok) {
+        return {
+          ok: false,
+          codexThread: activeThread,
+          roundsUsed,
+          redTestFiles: changedInRed,
+          reviewJudgments: finalJudgments,
+          reviewBlockers: finalBlockers,
+          reviewRecords: allReviewRecords,
+          baseSha: effectiveBaseSha,
+          failureReason: `打包后全量${fullCheck.reason}`,
+        };
+      }
+
+      if (input.service.lint_cmd) {
+        const lintPost = await executeParameterizedCommand(
+          this.cmd,
+          input.service.lint_cmd,
+          {},
+          input.worktreePath,
+        );
+        if (lintPost.code !== 0) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: finalJudgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha: effectiveBaseSha,
+            failureReason: `打包后 lint 未通过（exit ${lintPost.code}）`,
+          };
+        }
+      }
+
+      const reReview = await this.runDualAxisReview({
+        input,
+        episode: episodeKey,
+        round: roundsUsed,
+        baseSha: effectiveBaseSha,
+        candidateTreeSha: packagedTreeSha,
+        stallTimeoutMs,
+        allReviewRecords,
+      });
+      if (!reReview.passed) {
+        return {
+          ok: false,
+          codexThread: activeThread,
+          roundsUsed,
+          redTestFiles: changedInRed,
+          reviewJudgments: reReview.judgments,
+          reviewBlockers: reReview.blockers,
+          failedReviews: [...allFailedReviews, ...reReview.failures],
+          reviewRecords: allReviewRecords,
+          baseSha: effectiveBaseSha,
+          failureReason: `打包后双轴复审未通过：${reReview.failures.map((f) => f.error).join('；')}`,
+        };
+      }
+      finalJudgments = reReview.judgments;
+      reviewedTreeSha = packagedTreeSha;
+    }
+
+    const diffStat =
+      typeof wtMgr.diffTrees === 'function'
+        ? await wtMgr.diffTrees(input.worktreePath, effectiveBaseSha, reviewedTreeSha)
+        : this.worktree.diffStatSince
+          ? await this.worktree.diffStatSince(input.worktreePath, effectiveBaseSha)
+          : await this.worktree.diffStat(input.worktreePath, input.baseBranch);
 
     const prPrompt = [
       'Generate a concise, high-signal Draft PR title, summary (<=24 Chinese chars), markdown PR body, and Meego comment based on the diagnosis and diff.',
@@ -2010,12 +2267,26 @@ export class FixJobRunner {
     const diag = diagRes.output;
     let rcaCard: Card | undefined;
 
-    if (alert.is_p0) {
-      if (!checkOwned()) {
-        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
-        return { status: 'superseded', job_id: jobId, thread_key: threadKey, worktreePath };
+    const publishSocCard = (input: FixCardUpsertInput): Card | null => {
+      if (this.ports.upsertIfFingerprintOwned) {
+        const res = this.ports.upsertIfFingerprintOwned(input, {
+          fp: opts.fp,
+          jobId,
+          episodeGen: opts.episodeGen,
+        });
+        if (!res) return null;
+        if ('upserted' in res) {
+          return res.upserted ? (res.card ?? null) : null;
+        }
+        return res;
       }
+      if (!checkOwned()) return null;
+      return this.ports.upsertCard(input);
+    };
+
+    if (alert.is_p0) {
       const verifiedCommit = await this.verifyGitCommit(worktreePath, diag.suspect_commit ?? '');
+      // R3-04: Verify ownership ATOMICALLY at publication AFTER async `verifyGitCommit`!
       const mitigationButtons = this.buildMitigationButtons(
         service,
         alert,
@@ -2025,7 +2296,7 @@ export class FixJobRunner {
         baseBranch,
       );
       const hitsSuffix = opts.mergedHits && opts.mergedHits > 1 ? ` (+${opts.mergedHits - 1} 已合并)` : '';
-      rcaCard = this.ports.upsertCard({
+      const publishedRca = publishSocCard({
         thread_key: threadKey,
         job_id: jobId,
         type: 'choose',
@@ -2063,6 +2334,11 @@ export class FixJobRunner {
           },
         },
       });
+      if (!publishedRca) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey, worktreePath };
+      }
+      rcaCard = publishedRca;
       await this.ports.onP0RcaCard?.(rcaCard);
     }
 
@@ -2112,7 +2388,7 @@ export class FixJobRunner {
       isCancelled: () => !checkOwned() || Boolean(this.ports.isAlertRecovered?.(opts.fp)),
     });
 
-    // P0-06 Pre-card-publication ownership check: NEVER overwrite a newer episode's card!
+    // P0-06 / R3-04 Pre-card-publication ownership check: NEVER overwrite a newer episode's card!
     if (!checkOwned()) {
       this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
       return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
@@ -2159,7 +2435,7 @@ export class FixJobRunner {
     const bodyFile = join(worktreePath, '.spy-pr-body.md');
     writeFileSync(bodyFile, bp.pr.body, 'utf8');
 
-    const readyCard = this.ports.upsertCard({
+    const readyCard = publishSocCard({
       thread_key: threadKey,
       job_id: jobId,
       type: 'ready',
@@ -2232,6 +2508,10 @@ export class FixJobRunner {
         },
       },
     });
+    if (!readyCard) {
+      this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+      return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
+    }
 
     this.ports.updateJob?.(jobId, {
       state: 'awaiting_decision',
@@ -2351,6 +2631,9 @@ export class FixJobRunner {
 
   /**
    * S3 Meego Bug Repair Blueprint (§7 S3 & §8.1).
+   * R3-17: When resuming an existing S3 job (choice or reporter reply), inspects & reuses the persisted
+   * worktree/branch if already created (NEVER calls `git worktree add` onto an existing path!) and returns
+   * explicit typed status (`ready | choose | ask | report | skipped_* | failed`).
    */
   async runMeegoBug(
     push: ParsedMeegoPush,
@@ -2360,28 +2643,37 @@ export class FixJobRunner {
     const itemId = push.item_id || sanitizeId(push.url);
     const threadKey = `meego:${itemId}`;
     const jobId = opts.jobId ?? `s3_${sanitizeId(itemId)}_${nowMs}`;
+    const existingJob = opts.jobId ? (this.ports.getJob?.(opts.jobId) ?? null) : null;
 
-    this.ports.createJob?.({
-      id: jobId,
-      scenario: 's3_meego',
-      fp: `meego:${itemId}`,
-      thread_key: threadKey,
-      service: null,
-      worktree: null,
-      state: 'running',
-      round: 0,
-      codex_thread: opts.existingThread ?? null,
-      heartbeat_at: nowMs,
-      result: null,
-      created_at: nowMs,
-    });
+    if (existingJob) {
+      this.ports.updateJob?.(jobId, {
+        state: 'running',
+        codex_thread: opts.existingThread ?? existingJob.codex_thread,
+        heartbeat_at: nowMs,
+      });
+    } else {
+      this.ports.createJob?.({
+        id: jobId,
+        scenario: 's3_meego',
+        fp: `meego:${itemId}`,
+        thread_key: threadKey,
+        service: null,
+        worktree: null,
+        state: 'running',
+        round: 0,
+        codex_thread: opts.existingThread ?? null,
+        heartbeat_at: nowMs,
+        result: null,
+        created_at: nowMs,
+      });
+    }
 
     const ctx = await this.loadMeegoContext(push.url, itemId);
     const title = ctx.title || `Meego #${itemId}`;
     const moduleName = ctx.module || '';
 
-    // P1-07: When `only_assigned_to_me` is enabled, REQUIRE positive assignee match!
-    // Failed fetch or missing assignee data MUST NOT be admitted.
+    // P1-07 / R3-18: When `only_assigned_to_me` is enabled, REQUIRE positive authoritative assignee match!
+    // Failed fetch, missing assignee, non-assignee role, or conflicting assignee MUST NOT be admitted.
     if (this.triggers.meego.only_assigned_to_me && !this.isPositivelyAssignedToSelf(ctx)) {
       this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
       return {
@@ -2400,10 +2692,14 @@ export class FixJobRunner {
       };
     }
 
-    const service = this.ports.routeService({
-      meegoModule: moduleName || undefined,
-      text: `${title} ${moduleName} ${ctx.description ?? ''} ${push.raw_text}`,
-    });
+    const service =
+      (existingJob?.service
+        ? this.ports.listServices().find((s) => s.id === existingJob.service) ?? null
+        : null) ??
+      this.ports.routeService({
+        meegoModule: moduleName || undefined,
+        text: `${title} ${moduleName} ${ctx.description ?? ''} ${push.raw_text}`,
+      });
 
     if (!service) {
       const card = this.surfaceChooseRepoCard({
@@ -2428,14 +2724,75 @@ export class FixJobRunner {
     const repoPath = expandHomePath(service.repo);
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
-    const worktreePath = join(worktreeRoot, jobId);
-    const branchName = `spy/meego-${sanitizeId(itemId)}-${nowMs % 10000}`;
+    const savedWorktree = existingJob?.worktree ?? null;
+    const savedBranch =
+      typeof existingJob?.result?.branch === 'string' && existingJob.result.branch.trim()
+        ? existingJob.result.branch.trim()
+        : undefined;
+    const savedBaseSha =
+      typeof existingJob?.result?.base_sha === 'string' && existingJob.result.base_sha.trim()
+        ? existingJob.result.base_sha.trim()
+        : undefined;
 
-    await this.worktree.fetch(repoPath);
-    await this.worktree.create(repoPath, worktreePath, baseBranch, branchName);
-    const mainHeadSha = await this.worktree.headSha(worktreePath, 'HEAD');
+    let worktreePath = savedWorktree || join(worktreeRoot, jobId);
+    let branchName = savedBranch || `spy/meego-${sanitizeId(itemId)}-${nowMs % 10000}`;
+    let mainHeadSha = savedBaseSha ?? '';
+
+    const wtMgr = this.worktree as Partial<GitWorktreeManager>;
+    try {
+      let reusedExisting = false;
+      if (existsSync(worktreePath)) {
+        // R3-17: Inspect & verify persisted worktree/branch instead of calling `git worktree add` onto existing path!
+        try {
+          const headSha = await this.worktree.headSha(worktreePath, 'HEAD');
+          const actualBranch =
+            typeof wtMgr.currentBranch === 'function'
+              ? await wtMgr.currentBranch(worktreePath)
+              : branchName;
+          if (savedBranch && actualBranch && actualBranch !== savedBranch && actualBranch !== 'HEAD') {
+            throw new Error(`persisted worktree branch mismatch: expected ${savedBranch}, got ${actualBranch}`);
+          }
+          if (actualBranch && actualBranch !== 'HEAD') {
+            branchName = actualBranch;
+          }
+          mainHeadSha = savedBaseSha || headSha;
+          reusedExisting = true;
+        } catch (verifyErr) {
+          if (savedWorktree) {
+            const msg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+            this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+            return {
+              status: 'failed',
+              job_id: jobId,
+              thread_key: threadKey,
+              worktreePath,
+              failureReason: `复用既有 S3 worktree 校验失败：${msg}`,
+            };
+          }
+          // Non-persisted collision path: allocate a unique worktree directory
+          worktreePath = join(worktreeRoot, `${jobId}_${nowMs % 100000}`);
+        }
+      }
+
+      if (!reusedExisting) {
+        await this.worktree.fetch(repoPath);
+        await this.worktree.create(repoPath, worktreePath, baseBranch, branchName);
+        mainHeadSha = await this.worktree.headSha(worktreePath, 'HEAD');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+      return {
+        status: 'failed',
+        job_id: jobId,
+        thread_key: threadKey,
+        worktreePath,
+        failureReason: `S3 worktree 准备失败：${msg}`,
+      };
+    }
 
     this.ports.updateJob?.(jobId, { service: service.id, worktree: worktreePath, heartbeat_at: this.now() });
+    this.mergeResult(jobId, { branch: branchName, base_sha: mainHeadSha, worktree_path: worktreePath });
 
     const specContext = [
       `Meego URL: ${push.url}`,
@@ -2880,11 +3237,12 @@ export class FixJobRunner {
   }
 
   /**
-   * P1-07: Strict positive ownership verification when `triggers.meego.only_assigned_to_me` is true!
-   * Failed fetch (`!ctx.ok` / `ctx.unavailable`) OR missing assignee metadata MUST return `false`!
+   * P1-07 / R3-18: Strict positive authoritative ownership verification when `triggers.meego.only_assigned_to_me` is true!
+   * Failed fetch (`!ctx.ok` / `ctx.unavailable`), conflicting assignee evidence (`ctx.assignee_conflict`),
+   * non-assignee role membership, OR missing assignee metadata MUST return `false`!
    */
   private isPositivelyAssignedToSelf(ctx: MeegoContextData): boolean {
-    if (!ctx.ok || ctx.unavailable) {
+    if (!ctx.ok || ctx.unavailable || ctx.assignee_conflict) {
       return false;
     }
 

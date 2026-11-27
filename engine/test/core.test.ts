@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AttentionEngine } from '../src/attention.js';
@@ -134,18 +135,30 @@ function makeMockWorktree(
     rebaseOk?: boolean;
     conflicts?: string[];
     headSha?: string;
+    remoteHeadSha?: string | null;
+    omitRemoteHeadSha?: boolean;
+    onRebaseDryRun?: () => Promise<{ ok: boolean; conflicts: string[] }>;
+    onHeadSha?: () => Promise<string>;
     onPush?: (wt: string, branch: string) => void;
     onRevert?: (repo: string, wt: string, base: string, branch: string, commit: string) => void;
   } = {},
-): WorktreePort {
+): WorktreePort & {
+  pushRefspec?: (wtPath: string, sha: string, branch: string) => Promise<void>;
+  remoteHeadSha?: (wtPath: string, branch: string) => Promise<string | null>;
+} {
   const rebaseOk = opts.rebaseOk ?? true;
   const conflicts = opts.conflicts ?? [];
   const head = opts.headSha ?? 'deadbeef1234';
-  return {
+  let lastPushedSha: string | null = null;
+  const wt: WorktreePort & {
+    pushRefspec?: (wtPath: string, sha: string, branch: string) => Promise<void>;
+    remoteHeadSha?: (wtPath: string, branch: string) => Promise<string | null>;
+  } = {
     async fetch() {},
     async create() {},
     async remove() {},
     async rebaseDryRun() {
+      if (opts.onRebaseDryRun) return opts.onRebaseDryRun();
       return { ok: rebaseOk, conflicts };
     },
     async rebase() {
@@ -161,19 +174,30 @@ function makeMockWorktree(
       return 'sha_dummy';
     },
     async headSha() {
+      if (opts.onHeadSha) return opts.onHeadSha();
       return head;
     },
     async commitAll() {
       return 'cafebabe';
     },
-    async push(wt, branch) {
-      opts.onPush?.(wt, branch);
+    async push(wtPath, branch) {
+      lastPushedSha = head;
+      opts.onPush?.(wtPath, branch);
     },
-    async createRevertBranch(repo, wt, base, branch, commit) {
-      opts.onRevert?.(repo, wt, base, branch, commit);
+    async pushRefspec(wtPath: string, sha: string, branch: string) {
+      lastPushedSha = sha;
+      opts.onPush?.(wtPath, branch);
+    },
+    async createRevertBranch(repo, wtPath, base, branch, commit) {
+      opts.onRevert?.(repo, wtPath, base, branch, commit);
       return { revertSha: 'feedface9999' };
     },
   };
+  if (!opts.omitRemoteHeadSha) {
+    wt.remoteHeadSha = async () =>
+      opts.remoteHeadSha !== undefined ? opts.remoteHeadSha : (lastPushedSha ?? head);
+  }
+  return wt;
 }
 
 describe('SpyDb schema, P2-01 txDepth recovery & Config/Router (P0-02, P0-05)', () => {
@@ -870,10 +894,10 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
       '/tmp/my body.md',
     ]);
 
-    // P1-16 due normalizer check
+    // P1-16 / R3-29 due normalizer check (lark-cli 1.0.50 plain YYYY-MM-DD for date-only!)
     const fixedTs = Date.UTC(2026, 3, 15, 2, 0, 0); // 2026-04-15 10:00 +08:00
     assert.equal(normalizeTodoDue('今天下班', fixedTs, 'Asia/Shanghai'), '2026-04-15T18:00:00+08:00');
-    assert.equal(normalizeTodoDue('明天', fixedTs, 'Asia/Shanghai'), 'date:2026-04-16');
+    assert.equal(normalizeTodoDue('明天', fixedTs, 'Asia/Shanghai'), '2026-04-16');
     assert.equal(normalizeTodoDue('nonsense_text', fixedTs, 'Asia/Shanghai'), undefined);
 
     let failPrCreate = true;
@@ -1960,7 +1984,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
         buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
       });
       dispatchStdout = '   ';
-      assert.equal((await executor.execute({ thread_key: d2.thread_key, choice: 'go', payload_sha: d2.payload_sha })).outcome, 'failed');
+      assert.equal((await executor.execute({ thread_key: d2.thread_key, choice: 'go', payload_sha: d2.payload_sha })).outcome, 'unknown');
 
       const d3 = await cards.upsert({
         thread_key: 'spec:d_ok',
@@ -2066,7 +2090,8 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
       ]);
       assert.equal(slowDeleteCount, 1, 'Concurrent undo() MUST execute reversal ONLY ONCE!');
       assert.ok(u1.ok || u2.ok);
-      assert.equal(db.getLedger(unkRes.ledger_id)?.outcome, 'undone');
+      assert.equal(db.getLedger(unkRes.ledger_id)?.outcome, 'unknown');
+      assert.equal(db.getLedger(unkRes.ledger_id)?.receipt.known_effects_undone, true);
 
       // P1-18 & P1-19: Meeting A ok=true must NOT clear Meeting B's active warning; /api/health returns delivery config!
       await invokeServerInProcess(httpSrv.server, 'POST', '/api/ear/status', {
@@ -2088,6 +2113,781 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
       assert.equal(healthJson.ear_status_by_meeting.mtg_B?.ok, false);
       assert.equal(healthJson.ear_status_by_meeting.mtg_A?.ok, true);
       assert.equal(healthJson.delivery.mac_idle_s, triggers.delivery.mac_idle_s);
+    } finally {
+      await httpSrv.close();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R3-04 (atomic upsertIfFingerprintOwned), R3-07 (thrown git freshness -> unavailable + pending release + requireOpen collapse + cancelStalePendingDecisions), R3-22 (legacy calibration migration backfill), R3-23 (verbatim whitespace edit breaks grant streak), R3-31 (can_notify_at freshness & legacy heartbeat downgrade), and R3-32 (serialized canonical Feishu patch queue)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-core1-'));
+    const dbPath = join(tmpDir, 'r3-mig.db');
+
+    // R3-22: Build a legacy DB with a calibration.vote-only row wrongly marked record_kind='decision'
+    // plus a real feishu.reply decision row, close it, reopen with SpyDb, and verify ONLY calibration row is backfilled!
+    {
+      const seedDb = new SpyDb(dbPath);
+      seedDb.createJob({
+        id: 'j_r3_mig',
+        scenario: 's1_reply',
+        fp: null,
+        thread_key: 'feishu:oc_mig:1',
+        service: null,
+        worktree: null,
+        state: 'done',
+        codex_thread: null,
+      });
+      seedDb.upsertCard({
+        thread_key: 'feishu:oc_mig:1',
+        job_id: null,
+        type: 'ready',
+        channel: 'decide',
+        lines: ['迁移测试'],
+        buttons: [{ id: 'send', label: '发送', primary: true }],
+        links: {},
+        codex_thread: null,
+        payload_sha: 'sha_mig_1',
+        state: 'open',
+        feishu_msg_id: null,
+        grant_offer: false,
+        detail: {},
+        updated_at: Date.now(),
+      });
+      seedDb.raw()
+        .prepare(
+          `INSERT INTO ledger (id, idem_key, thread_key, choice, payload_sha, ops, receipt, undo, via, outcome, decided_at, executed_at, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'led_legacy_cal',
+          'idem_legacy_cal',
+          'feishu:oc_mig:1',
+          'calibration_up',
+          'sha_mig_1',
+          JSON.stringify([{ op: 'calibration.vote', params: { vote: 'up' } }]),
+          '{}',
+          '[]',
+          'web',
+          'ok',
+          Date.now(),
+          Date.now(),
+          'done',
+          'decision',
+        );
+      seedDb.raw()
+        .prepare(
+          `INSERT INTO ledger (id, idem_key, thread_key, choice, payload_sha, ops, receipt, undo, via, outcome, decided_at, executed_at, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'led_legacy_real',
+          'idem_legacy_real',
+          'feishu:oc_mig:2',
+          'send',
+          'sha_mig_2',
+          JSON.stringify([{ op: 'feishu.reply', params: { message_id: 'om_1', text: 'hi' } }]),
+          '{}',
+          '[]',
+          'web',
+          'ok',
+          Date.now(),
+          Date.now(),
+          'done',
+          'decision',
+        );
+      seedDb.close();
+
+      // Double-check via raw node:sqlite that the legacy DB genuinely started with record_kind='decision'
+      const rawCheck = new DatabaseSync(dbPath);
+      const beforeRow = rawCheck
+        .prepare('SELECT record_kind FROM ledger WHERE id = ?')
+        .get('led_legacy_cal') as { record_kind: string };
+      assert.equal(beforeRow.record_kind, 'decision');
+      rawCheck.close();
+    }
+
+    const db = new SpyDb(dbPath);
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    triggers.delivery.mac_heartbeat_stale_s = 20;
+
+    // R3-32: Custom notifier whose first patchCard pauses so a rapid collapse queues behind it
+    const firstPatchGate: { release: (() => void) | null } = { release: null };
+    let patchCallIndex = 0;
+    const patchHistory: Array<{ messageId: string; state: string; reason?: string }> = [];
+    const r3Notifier: NotifierPort = {
+      async sendInterruptCard() {
+        return { messageId: 'om_int_r3' };
+      },
+      async patchCard(messageId, card) {
+        patchCallIndex += 1;
+        if (patchCallIndex === 1) {
+          await new Promise<void>((resolvePatch) => {
+            firstPatchGate.release = resolvePatch;
+          });
+        }
+        patchHistory.push({
+          messageId,
+          state: card.state,
+          reason: card.detail.collapse_reason,
+        });
+        return true;
+      },
+      async sendWatchNudge() {
+        return true;
+      },
+      async sendDigestMessage() {
+        return true;
+      },
+    };
+
+    const cards = new CardStore(db, bus, { notifier: r3Notifier, triggers });
+    const attention = new AttentionEngine(db, triggers);
+    const gate = new Gate(db, triggers);
+
+    let throwOnGitFreshness = true;
+    const { runner } = makeMockRunner((cmd, args) => {
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: 'https://github.com/org/repo/pull/307\n', stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
+        return { code: 0, stdout: JSON.stringify({ message_id: 'om_r3_ws' }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: makeMockWorktree({
+        headSha: 'abc123456789',
+        onRebaseDryRun: async () => {
+          if (throwOnGitFreshness) {
+            throw new Error('git_fetch_network_error');
+          }
+          return { ok: true, conflicts: [] };
+        },
+      }),
+    });
+
+    try {
+      // Verify R3-22 backfill result!
+      const rawAfter = db
+        .raw()
+        .prepare('SELECT id, record_kind FROM ledger WHERE id IN (?, ?)')
+        .all('led_legacy_cal', 'led_legacy_real') as Array<{ id: string; record_kind: string }>;
+      const kindById = new Map(rawAfter.map((r) => [r.id, r.record_kind]));
+      assert.equal(kindById.get('led_legacy_cal'), 'calibration');
+      assert.equal(kindById.get('led_legacy_real'), 'decision');
+
+      // R3-04: Atomic upsertIfFingerprintOwned checks inflight_job + episode_gen inside SQLite tx!
+      const claim = gate.claimSingleFlight('fp_r3_04', 'job_owner_1', 's2_soc', Date.now());
+      assert.equal(claim.claimed, true);
+      const gen = claim.record.episode_gen;
+
+      const wrongJobCard = await cards.upsertIfFingerprintOwned(
+        {
+          thread_key: 'soc:fp_r3_04',
+          type: 'ready',
+          channel: 'decide',
+          lines: ['stale job should not write'],
+          buttons: [{ id: 'ok', label: 'OK' }],
+        },
+        { fp: 'fp_r3_04', jobId: 'job_stale_other', episodeGen: gen },
+      );
+      assert.equal(wrongJobCard, null);
+      assert.equal(cards.get('soc:fp_r3_04'), null);
+
+      const wrongGenCard = await cards.upsertIfFingerprintOwned(
+        {
+          thread_key: 'soc:fp_r3_04',
+          type: 'ready',
+          channel: 'decide',
+          lines: ['stale gen should not write'],
+          buttons: [{ id: 'ok', label: 'OK' }],
+        },
+        { fp: 'fp_r3_04', jobId: 'job_owner_1', episodeGen: gen + 1 },
+      );
+      assert.equal(wrongGenCard, null);
+
+      const ownedCard = await cards.upsertIfFingerprintOwned(
+        {
+          thread_key: 'soc:fp_r3_04',
+          type: 'ready',
+          channel: 'decide',
+          lines: ['active owner writes cleanly'],
+          buttons: [{ id: 'ok', label: 'OK' }],
+        },
+        { fp: 'fp_r3_04', jobId: 'job_owner_1', episodeGen: gen },
+      );
+      assert.ok(ownedCard !== null);
+
+      gate.cancelFingerprint('fp_r3_04', Date.now());
+      const afterCancelCard = await cards.upsertIfFingerprintOwned(
+        {
+          thread_key: 'soc:fp_r3_04',
+          type: 'ready',
+          channel: 'decide',
+          lines: ['must not write after recovery cancel'],
+          buttons: [{ id: 'ok', label: 'OK' }],
+        },
+        { fp: 'fp_r3_04', jobId: 'job_owner_1', episodeGen: gen },
+      );
+      assert.equal(afterCancelCard, null);
+
+      // R3-07: Thrown Git freshness probe converts to unavailable AND releases pending claim so retry succeeds!
+      const gitPrCard = await cards.upsert({
+        thread_key: 'meego:r3_07_git_throw',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['PR Freshness Throw Test'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  branch: 'spy/r3-07',
+                  head_sha: 'abc123456789',
+                  worktree_path: tmpDir,
+                  title: 'fix: freshness throw retry',
+                },
+              },
+            ],
+          },
+        ],
+        detail: { worktree_path: tmpDir, branch: 'spy/r3-07', candidate_sha: 'abc123456789' },
+      });
+
+      const unavail = await executor.execute({
+        thread_key: gitPrCard.thread_key,
+        choice: 'pr',
+        payload_sha: gitPrCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(unavail.ok, false);
+      assert.match(unavail.error ?? '', /freshness_unavailable/);
+      assert.equal(cards.get(gitPrCard.thread_key)?.state, 'open');
+
+      // Retry after git probe recovers -> MUST succeed cleanly (pending row was released, not stuck!)
+      throwOnGitFreshness = false;
+      const retried = await executor.execute({
+        thread_key: gitPrCard.thread_key,
+        choice: 'pr',
+        payload_sha: gitPrCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(retried.ok, true);
+      assert.equal(cards.get(gitPrCard.thread_key)?.state, 'done');
+
+      // R3-07: cancelStalePendingDecisions cancels ONLY 'pending', preserving 'executing'!
+      db.raw()
+        .prepare(
+          `INSERT INTO ledger (id, idem_key, thread_key, choice, payload_sha, ops, receipt, undo, via, outcome, decided_at, executed_at, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, '[]', '{}', '[]', 'web', 'unknown', ?, ?, ?, 'decision')`,
+        )
+        .run('led_stale_pending', 'idem_sp_1', 'card:sp1', 'go', 'sha1', Date.now(), Date.now(), 'pending');
+      db.raw()
+        .prepare(
+          `INSERT INTO ledger (id, idem_key, thread_key, choice, payload_sha, ops, receipt, undo, via, outcome, decided_at, executed_at, claim_status, record_kind)
+           VALUES (?, ?, ?, ?, ?, '[]', '{}', '[]', 'web', 'unknown', ?, ?, ?, 'decision')`,
+        )
+        .run('led_still_exec', 'idem_se_1', 'card:se1', 'go', 'sha2', Date.now(), Date.now(), 'executing');
+      const cancelledCount = db.cancelStalePendingDecisions('test_restart');
+      assert.equal(cancelledCount, 1);
+      assert.equal(db.getLedger('led_stale_pending')?.claim_status, 'cancelled');
+      assert.equal(db.getLedger('led_still_exec')?.claim_status, 'executing');
+
+      // R3-07: collapse with requireOpen: true MUST NOT overwrite an already-collapsed card's reason!
+      const alreadyCollapsed = await cards.upsert({
+        thread_key: 'card:r3_07_require_open',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['折叠保护测试'],
+        buttons: [{ id: 'dismiss', label: '忽略', action: 'dismiss' }],
+      });
+      await cards.collapse(alreadyCollapsed.thread_key, '已自动执行');
+      await cards.collapse(alreadyCollapsed.thread_key, '后来误覆盖的原因', { requireOpen: true });
+      assert.equal(cards.get(alreadyCollapsed.thread_key)?.detail.collapse_reason, '已自动执行');
+
+      // R3-23: Whitespace-only edit (`'  ' + draft`) MUST break Grant unedited approval streak!
+      const wsReplyCard = await cards.upsert({
+        thread_key: 'feishu:oc_r3_ws:1',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['空格编辑测试'],
+        buttons: [
+          {
+            id: 'send',
+            label: '发送',
+            primary: true,
+            ops: [
+              {
+                op: 'feishu.reply',
+                grant_kind: 'feishu.simple_reply',
+                target: 'oc_r3_ws',
+                params: { message_id: 'om_ws_in', text: '收到' },
+              },
+            ],
+          },
+        ],
+        detail: { chat_id: 'oc_r3_ws', message_id: 'om_ws_in', draft: '收到', original_draft: '收到' },
+      });
+      const wsExec = await executor.execute({
+        thread_key: wsReplyCard.thread_key,
+        choice: 'send',
+        payload_sha: wsReplyCard.payload_sha,
+        edits: { draft: '  收到' },
+        via: 'web',
+      });
+      assert.equal(wsExec.ok, true);
+      assert.equal(db.getUneditedApprovalStreak('feishu.simple_reply', 'oc_r3_ws'), 0);
+
+      // R3-31: Affirmative can_notify=true -> 'mac'; subsequent legacy heartbeat omitting can_notify -> 'remote'!
+      const t0 = Date.UTC(2026, 3, 15, 6, 0, 0);
+      const macOk = db.setUserState(
+        { idle: 2, front_app: 'Safari', locked: false, in_meeting: false, can_notify: true },
+        t0,
+      );
+      assert.equal(attention.selectDeliveryTarget(macOk, t0 + 2_000), 'mac');
+      const legacyHb = db.setUserState(
+        { idle: 3, front_app: 'Safari', locked: false, in_meeting: false },
+        t0 + 5_000,
+      );
+      assert.equal(legacyHb.can_notify, false);
+      assert.equal(attention.selectDeliveryTarget(legacyHb, t0 + 6_000), 'remote');
+
+      // R3-32: Serialized per-feishu_msg_id patch queue re-reads latest canonical card so fast collapse NEVER gets overwritten by slow earlier patch!
+      patchCallIndex = 0;
+      patchHistory.length = 0;
+      const racePatchP = cards.upsert({
+        thread_key: 'feishu:oc_r3_patch:1',
+        type: 'ready',
+        channel: 'interrupt',
+        lines: ['并发补丁测试'],
+        buttons: [{ id: 'send', label: '发', primary: true }],
+        feishu_msg_id: 'om_r3_patch_msg',
+      });
+      // Give patch #1 a tick to enter r3Notifier.patchCard and pause on releaseFirstPatch
+      await new Promise((r) => setTimeout(r, 10));
+      const collapseP = cards.collapse('feishu:oc_r3_patch:1', '已在飞书回复');
+      firstPatchGate.release?.();
+      await Promise.all([racePatchP, collapseP]);
+      await cards.flushPatches();
+      assert.ok(patchHistory.length >= 2);
+      const lastPatch = patchHistory[patchHistory.length - 1]!;
+      assert.equal(lastPatch.messageId, 'om_r3_patch_msg');
+      assert.equal(lastPatch.state, 'collapsed');
+      assert.equal(lastPatch.reason, '已在飞书回复');
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces R3-08 (Meego non-zero uncertain -> unknown), R3-09 (aiu.dispatch non-zero uncertain & exit-0 malformed -> unknown), R3-10 & R3-25 (strict remote verification, explicit --head/--base, strict PR URL/ref parsing), R3-16 (unresolved wait chat_id="" + resolveWaitChatId), R3-21 (409 on executing undo + upsertUndoDescriptor merge), and R3-29 (DST wall-time offset, lark-cli 1.0.50 due formats, structured todo ID)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-core2-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const attention = new AttentionEngine(db, triggers);
+
+    // R3-10: Default pr_create template includes --head {{branch}} --base {{base_branch}}
+    const defaults = defaultReposConfig().defaults;
+    assert.ok(defaults.pr_create.includes('--head {{branch}}'));
+    assert.ok(defaults.pr_create.includes('--base {{base_branch}}'));
+
+    // R3-25: Strict parsePrCreateReceipt rejects /issues/42, arbitrary URLs, and mismatched refs!
+    assert.equal(parsePrCreateReceipt('https://github.com/org/repo/issues/42'), null);
+    assert.equal(
+      parsePrCreateReceipt(JSON.stringify({ url: 'https://github.com/org/repo/issues/42', number: 42 })),
+      null,
+    );
+    assert.equal(parsePrCreateReceipt('https://example.com/status/500'), null);
+    assert.equal(
+      parsePrCreateReceipt(
+        JSON.stringify({
+          pr_id: '42',
+          url: 'https://github.com/org/repo/pull/42',
+          headRefName: 'wrong-branch',
+          baseRefName: 'main',
+        }),
+        { expectedHeadRef: 'spy/fix-1', expectedBaseRef: 'main' },
+      ),
+      null,
+    );
+    assert.deepEqual(
+      parsePrCreateReceipt('https://gitlab.example.com/team/app/-/merge_requests/99'),
+      { pr_id: '99', pr_url: 'https://gitlab.example.com/team/app/-/merge_requests/99' },
+    );
+
+    // R3-29: DST-aware local wall-time offset + lark-cli 1.0.50 due formats!
+    // Spring-forward day in America/New_York: 2026-03-08 12:00 UTC is 08:00 EDT (-04:00), and earlier 06:00 UTC is 01:00 EST (-05:00)
+    // At 2026-03-08 06:00 UTC (01:00 EST, BEFORE 02:00 spring-forward), "今天下班" (18:00 local) MUST get -04:00 (NOT -05:00)!
+    assert.equal(
+      normalizeTodoDue('今天下班', Date.UTC(2026, 2, 8, 6, 0, 0), 'America/New_York'),
+      '2026-03-08T18:00:00-04:00',
+    );
+    // Fall-back day in America/New_York: 2026-11-01 04:00 UTC (00:00 EDT, BEFORE 02:00 fall-back), "今天下班" (18:00 local) MUST get -05:00!
+    assert.equal(
+      normalizeTodoDue('今天下班', Date.UTC(2026, 10, 1, 4, 0, 0), 'America/New_York'),
+      '2026-11-01T18:00:00-05:00',
+    );
+    assert.equal(normalizeTodoDue('date:2026-12-01'), '2026-12-01');
+    assert.equal(
+      normalizeTodoDue('relative:+2d', Date.UTC(2026, 3, 15, 2, 0, 0), 'Asia/Shanghai'),
+      '2026-04-17',
+    );
+
+    const thisDir = dirname(fileURLToPath(import.meta.url));
+    const realMeegoScript = resolve(thisDir, '..', '..', 'scripts', 'meego_mutate.py');
+
+    let meegoBehavior: 'uncertain_exit1' | 'prewrite_exit1' | 'transition_uncertain' = 'uncertain_exit1';
+    let dispatchResult: CommandResult = { code: 1, stdout: JSON.stringify({ outcome: 'uncertain' }), stderr: '' };
+    let messageGetChatId: string | null = null;
+    let todoStdout = 'Task created successfully (not json)';
+    const op2Gate: { release: (() => void) | null } = { release: null };
+    let shouldPauseOp2 = false;
+
+    const { runner, calls } = makeMockRunner(async (cmd, args) => {
+      if (cmd === 'python3' && args[0]?.endsWith('meego_mutate.py')) {
+        if (args[1] === 'comment' && meegoBehavior === 'uncertain_exit1') {
+          return {
+            code: 1,
+            stdout: JSON.stringify({ ok: false, write_attempted: true, uncertain: true, reason: 'missing_comment_id' }),
+            stderr: '',
+          };
+        }
+        if (args[1] === 'comment' && meegoBehavior === 'prewrite_exit1') {
+          return {
+            code: 1,
+            stdout: JSON.stringify({ ok: false, write_attempted: false, uncertain: false, reason: 'auth_failed' }),
+            stderr: '',
+          };
+        }
+        if (args[1] === 'transition' && meegoBehavior === 'transition_uncertain') {
+          return {
+            code: 1,
+            stdout: JSON.stringify({ ok: false, write_attempted: true, uncertain: true, reason: 'http_504' }),
+            stderr: '',
+          };
+        }
+      }
+      if (cmd === 'node' && args.some((a) => a.endsWith('dispatch.mjs'))) {
+        return dispatchResult;
+      }
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: 'https://github.com/org/repo/pull/310\n', stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-send')) {
+        return { code: 0, stdout: JSON.stringify({ message_id: 'om_dm_unresolved_1' }), stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('messages') && args.includes('get')) {
+        return messageGetChatId
+          ? { code: 0, stdout: JSON.stringify({ data: { items: [{ chat_id: messageGetChatId }] } }), stderr: '' }
+          : { code: 1, stdout: '', stderr: 'not_found' };
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
+        return { code: 0, stdout: JSON.stringify({ message_id: 'om_r3_21_sent' }), stderr: '' };
+      }
+      if (cmd === 'lark-cli' && args.includes('task') && args.includes('+create')) {
+        if (shouldPauseOp2) {
+          await new Promise<void>((r) => {
+            op2Gate.release = r;
+          });
+          return { code: 1, stdout: '', stderr: '', timedOut: true };
+        }
+        return { code: 0, stdout: todoStdout, stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      meegoMutateScriptPath: realMeegoScript,
+      runner,
+      worktree: makeMockWorktree({ headSha: '112233445566' }),
+    });
+    const httpSrv = createSpyServer({ db, bus, cards, attention, executor });
+
+    try {
+      // R3-08: Meego non-zero with uncertain:true -> outcome='unknown'; pre-write uncertain:false -> outcome='failed'
+      const m1 = await cards.upsert({
+        thread_key: 'meego:r3_08_unc',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 不确定'],
+        buttons: [
+          {
+            id: 'go',
+            label: '评论',
+            primary: true,
+            ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', comment: 'hi' } }],
+          },
+        ],
+      });
+      meegoBehavior = 'uncertain_exit1';
+      assert.equal((await executor.execute({ thread_key: m1.thread_key, choice: 'go', payload_sha: m1.payload_sha })).outcome, 'unknown');
+
+      const m2 = await cards.upsert({
+        thread_key: 'meego:r3_08_fail',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 预写失败'],
+        buttons: [
+          {
+            id: 'go',
+            label: '评论',
+            primary: true,
+            ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', comment: 'hi' } }],
+          },
+        ],
+      });
+      meegoBehavior = 'prewrite_exit1';
+      assert.equal((await executor.execute({ thread_key: m2.thread_key, choice: 'go', payload_sha: m2.payload_sha })).outcome, 'failed');
+
+      const m3 = await cards.upsert({
+        thread_key: 'meego:r3_08_trans',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 状态不确定'],
+        buttons: [
+          {
+            id: 'go',
+            label: '流转',
+            primary: true,
+            ops: [{ op: 'meego.transition', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', state: 'fixing', transition_enabled: true } }],
+          },
+        ],
+      });
+      meegoBehavior = 'transition_uncertain';
+      assert.equal((await executor.execute({ thread_key: m3.thread_key, choice: 'go', payload_sha: m3.payload_sha })).outcome, 'unknown');
+
+      // R3-09: aiu.dispatch non-zero uncertain -> unknown; non-zero failed -> failed; exit 0 malformed -> unknown
+      const planFile = join(tmpDir, 'plan-r3.json');
+      writeFileSync(planFile, JSON.stringify({ tasks: [] }), 'utf8');
+      const planSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
+
+      const runDispatch = async (key: string, res: CommandResult) => {
+        dispatchResult = res;
+        const c = await cards.upsert({
+          thread_key: key,
+          type: 'ready',
+          channel: 'decide',
+          lines: [key],
+          buttons: [{ id: 'go', label: '委派', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+        });
+        return executor.execute({ thread_key: c.thread_key, choice: 'go', payload_sha: c.payload_sha });
+      };
+      assert.equal(
+        (await runDispatch('spec:r3_09_nz_unc', { code: 1, stdout: JSON.stringify({ outcome: 'uncertain' }), stderr: '' })).outcome,
+        'unknown',
+      );
+      assert.equal(
+        (await runDispatch('spec:r3_09_nz_fail', { code: 1, stdout: JSON.stringify({ outcome: 'failed', error: 'bad_arg' }), stderr: '' })).outcome,
+        'failed',
+      );
+      assert.equal(
+        (await runDispatch('spec:r3_09_z_bad', { code: 0, stdout: 'not json at all', stderr: '' })).outcome,
+        'unknown',
+      );
+
+      // R3-10: Worktree WITHOUT remoteHeadSha MUST reject git.draft_pr (never claim verified_remote!)
+      const noVerifyExecutor = new ActionExecutor({
+        db,
+        cards,
+        bus,
+        triggers,
+        repos: makeSampleRepos(),
+        runner,
+        worktree: makeMockWorktree({ headSha: '112233445566', omitRemoteHeadSha: true }),
+      });
+      const noVerifyCard = await cards.upsert({
+        thread_key: 'meego:r3_10_noverify',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['缺少远端校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [{ op: 'git.draft_pr', params: { branch: 'spy/no-verify', head_sha: '112233445566', worktree_path: tmpDir } }],
+          },
+        ],
+      });
+      const noVerifyRes = await noVerifyExecutor.execute({
+        thread_key: noVerifyCard.thread_key,
+        choice: 'pr',
+        payload_sha: noVerifyCard.payload_sha,
+      });
+      assert.equal(noVerifyRes.ok, false);
+      assert.match(noVerifyRes.error ?? '', /remoteHeadSha|pushRefspec/i);
+
+      // R3-10: Even when pr_create omits --head/--base (like makeSampleRepos), gh pr create gets explicit --head & --base!
+      const explicitPrCard = await cards.upsert({
+        thread_key: 'meego:r3_10_explicit_refs',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['显式 Head/Base PR'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [{ op: 'git.draft_pr', params: { branch: 'spy/explicit-ref', base_branch: 'release/v2', head_sha: '112233445566', worktree_path: tmpDir, title: 'fix: explicit refs' } }],
+          },
+        ],
+      });
+      const explicitPrRes = await executor.execute({
+        thread_key: explicitPrCard.thread_key,
+        choice: 'pr',
+        payload_sha: explicitPrCard.payload_sha,
+      });
+      assert.equal(explicitPrRes.ok, true);
+      const ghPrCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('create')).pop()!;
+      assert.equal(ghPrCall.args[ghPrCall.args.indexOf('--head') + 1], 'spy/explicit-ref');
+      assert.equal(ghPrCall.args[ghPrCall.args.indexOf('--base') + 1], 'release/v2');
+
+      // R3-16: Unresolved feishu.send DM stores waits.chat_id === '' (NEVER ou_...) and resolveWaitChatId heals it!
+      messageGetChatId = null;
+      const unresolvedWaitCard = await cards.upsert({
+        thread_key: 'meego:r3_16_wait',
+        job_id: 'job_r3_16',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['DM 未解析 chat_id 测试'],
+        buttons: [
+          {
+            id: 'ask',
+            label: '发送',
+            primary: true,
+            ops: [
+              { op: 'feishu.send', params: { receive_id: 'ou_bob_88', text: '请问复现环境？' } },
+              { op: 'wait.start', params: { job_id: 'job_r3_16' } },
+            ],
+          },
+        ],
+      });
+      const waitRes = await executor.execute({
+        thread_key: unresolvedWaitCard.thread_key,
+        choice: 'ask',
+        payload_sha: unresolvedWaitCard.payload_sha,
+      });
+      assert.equal(waitRes.ok, true);
+      const unresolvedWait = db.getWait('job_r3_16')!;
+      assert.equal(unresolvedWait.chat_id, '');
+      assert.equal(unresolvedWait.target_user, 'ou_bob_88');
+      assert.equal(db.listUnresolvedWaits().some((w) => w.job_id === 'job_r3_16'), true);
+
+      // Heal once `lark-cli im messages get` returns canonical oc_... chat for the sent message
+      messageGetChatId = 'oc_healed_bob_88';
+      const healedChatId = await executor.resolveWaitChatId(unresolvedWait);
+      assert.equal(healedChatId, 'oc_healed_bob_88');
+      assert.equal(db.getWait('job_r3_16')?.chat_id, 'oc_healed_bob_88');
+      assert.equal(db.listUnresolvedWaits().some((w) => w.job_id === 'job_r3_16'), false);
+
+      // R3-29: todo.create with non-JSON plain stdout -> outcome='unknown' (no fake 'stdout' ID); nested data.task.guid -> 'ok'!
+      const badTodoCard = await cards.upsert({
+        thread_key: 'feishu:r3_29_plain_todo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非 JSON Todo'],
+        buttons: [{ id: 'go', label: '建待办', primary: true, ops: [{ op: 'todo.create', params: { title: 'plain stdout test' } }] }],
+      });
+      todoStdout = 'Task created!';
+      const badTodoRes = await executor.execute({
+        thread_key: badTodoCard.thread_key,
+        choice: 'go',
+        payload_sha: badTodoCard.payload_sha,
+      });
+      assert.equal(badTodoRes.outcome, 'unknown');
+
+      const nestedTodoCard = await cards.upsert({
+        thread_key: 'feishu:r3_29_nested_todo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['嵌套 JSON Todo'],
+        buttons: [{ id: 'go', label: '建待办', primary: true, ops: [{ op: 'todo.create', params: { title: 'nested guid test' } }] }],
+      });
+      todoStdout = JSON.stringify({ code: 0, data: { task: { guid: 'tg_nested_29' } } });
+      const nestedTodoRes = await executor.execute({
+        thread_key: nestedTodoCard.thread_key,
+        choice: 'go',
+        payload_sha: nestedTodoCard.payload_sha,
+      });
+      assert.equal(nestedTodoRes.ok, true);
+      const savedTodoLedger = db.getLedger(nestedTodoRes.ledger_id)!;
+      assert.equal(savedTodoLedger.undo?.[0]?.params.task_guid, 'tg_nested_29');
+
+      // R3-21: undo() during claim_status='executing' returns execution_in_progress (HTTP 409) & upsertUndoDescriptor merges by id!
+      shouldPauseOp2 = true;
+      const inflightCard = await cards.upsert({
+        thread_key: 'feishu:r3_21_inflight',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['执行中禁止 Undo'],
+        buttons: [
+          {
+            id: 'go',
+            label: '执行',
+            primary: true,
+            ops: [
+              { op: 'feishu.reply', params: { message_id: 'om_r3_21_in', text: '已收到' } },
+              { op: 'todo.create', params: { title: 'slow second op' } },
+            ],
+          },
+        ],
+      });
+      const inflightP = executor.execute({
+        thread_key: inflightCard.thread_key,
+        choice: 'go',
+        payload_sha: inflightCard.payload_sha,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const inflightLedger = db.listLedger(5).find((l) => l.thread_key === 'feishu:r3_21_inflight')!;
+      assert.equal(inflightLedger.claim_status, 'executing');
+
+      // Direct undo AND HTTP POST /api/undo/:id MUST reject with execution_in_progress / 409!
+      const undoDuringExec = await executor.undo(inflightLedger.id);
+      assert.equal(undoDuringExec.ok, false);
+      assert.equal(undoDuringExec.error, 'execution_in_progress');
+      const httpUndo409 = await invokeServerInProcess(
+        httpSrv.server,
+        'POST',
+        `/api/undo/${encodeURIComponent(inflightLedger.id)}`,
+      );
+      assert.equal(httpUndo409.status, 409);
+
+      // Test db.upsertUndoDescriptor merges distinct IDs without clobbering
+      const mergedUndos = db.upsertUndoDescriptor(inflightLedger.id, {
+        id: 'extra_test_undo',
+        op: 'grant.offer',
+        params: { kind: 'feishu.simple_reply', target: 'oc_dummy' },
+        receipt: {},
+      });
+      assert.ok((mergedUndos?.length ?? 0) >= 2);
+
+      // Release paused op2 (times out -> outcome='unknown'), then verify undo preserves outcome='unknown'!
+      shouldPauseOp2 = false;
+      op2Gate.release?.();
+      const finishedInflight = await inflightP;
+      assert.equal(finishedInflight.outcome, 'unknown');
     } finally {
       await httpSrv.close();
       db.close();
