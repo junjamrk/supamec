@@ -2753,16 +2753,28 @@ export class SpyDb {
   }
 
   /**
-   * P1-14: Finds an active/preloaded meeting eligible to start ear capture when `in_meeting: true` arrives.
+   * P1-14 & R4-19: Finds an active/preloaded meeting eligible to start ear capture when `in_meeting: true` arrives.
+   * Any open meeting that was ALREADY activated (`active_at IS NOT NULL AND ended_at IS NULL`) remains
+   * recoverable regardless of how long ago it started (e.g. >2h long meetings), prioritized ahead of
+   * not-yet-active preloaded calendar meetings inside `[now - windowAfterMs, now + windowBeforeMs]`.
    */
-  findPendingMeetingForCapture(now: number = Date.now(), windowBeforeMs = 15 * 60_000, windowAfterMs = 2 * 3_600_000): ExtendedMeetingRecord | null {
+  findPendingMeetingForCapture(
+    now: number = Date.now(),
+    windowBeforeMs = 15 * 60_000,
+    windowAfterMs = 2 * 3_600_000,
+  ): ExtendedMeetingRecord | null {
     const rows = this.db
       .prepare(
         `SELECT * FROM meetings
          WHERE ended_at IS NULL
-           AND started_at >= ?
-           AND started_at <= ?
-         ORDER BY ABS(started_at - ?) ASC LIMIT 1`,
+           AND (
+             active_at IS NOT NULL
+             OR (started_at >= ? AND started_at <= ?)
+           )
+         ORDER BY
+           CASE WHEN active_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+           CASE WHEN active_at IS NOT NULL THEN -active_at ELSE ABS(started_at - ?) END ASC
+         LIMIT 1`,
       )
       .all(now - windowAfterMs, now + windowBeforeMs, now) as SqlRow[];
     return rows[0] ? this.mapMeeting(rows[0]) : null;

@@ -26,6 +26,21 @@ const MAX_SEEN_CACHE = 5_000;
 const MAX_CHAT_PAGES = 5;
 const MAX_CHAT_LIST_PAGES = 20;
 
+export class LarkCliError extends Error {
+  readonly kind: 'nonzero_exit' | 'invalid_json' | 'timeout';
+  readonly diagnostic: string;
+  constructor(
+    kind: 'nonzero_exit' | 'invalid_json' | 'timeout',
+    message: string,
+    diagnostic: string,
+  ) {
+    super(message);
+    this.name = 'LarkCliError';
+    this.kind = kind;
+    this.diagnostic = diagnostic;
+  }
+}
+
 export interface FeishuChatSummary {
   chat_id: string;
   name?: string;
@@ -627,8 +642,10 @@ export class FeishuSensor implements FreshnessProbe {
   }
 
   /**
-   * P1-05: Consistently appends configured `--profile <app_profile>` on sensor reads
+   * P1-05 / R4-22: Consistently appends configured `--profile <app_profile>` on sensor reads
    * so reads and outbound writes use the exact same Lark identity/profile!
+   * Separates provider `diagnostic` from echoed CLI args inside `LarkCliError` so downstream
+   * classifiers NEVER match `--page-token` CLI flags against `returned invalid JSON`!
    */
   private async runLarkCli(args: string[]): Promise<unknown> {
     const finalArgs = [...args];
@@ -636,12 +653,28 @@ export class FeishuSensor implements FreshnessProbe {
       finalArgs.push('--profile', this.triggers.feishu.app_profile);
     }
     const res = await this.cmd.run(this.larkCliBin, finalArgs, { timeoutMs: 25_000 });
+    if (res.timedOut) {
+      throw new LarkCliError(
+        'timeout',
+        `lark-cli ${finalArgs.join(' ')} timed out`,
+        res.stderr.trim(),
+      );
+    }
     if (res.code !== 0) {
-      throw new Error(`lark-cli ${finalArgs.join(' ')} failed (${res.code}): ${res.stderr.trim()}`);
+      const diagnostic = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join('\n');
+      throw new LarkCliError(
+        'nonzero_exit',
+        `lark-cli ${finalArgs.join(' ')} failed (${res.code}): ${res.stderr.trim()}`,
+        diagnostic,
+      );
     }
     const parsed = safeJsonParse(res.stdout);
     if (parsed === null && res.stdout.trim().length > 0) {
-      throw new Error(`lark-cli ${finalArgs.join(' ')} returned invalid JSON`);
+      throw new LarkCliError(
+        'invalid_json',
+        `lark-cli ${finalArgs.join(' ')} returned invalid JSON`,
+        res.stdout.trim().slice(0, 300),
+      );
     }
     return parsed;
   }
@@ -1135,8 +1168,26 @@ export class FeishuSensor implements FreshnessProbe {
           try {
             flagRaw = await this.runLarkCli(args);
           } catch (cliErr) {
-            const errMsg = cliErr instanceof Error ? cliErr.message : String(cliErr);
-            if (page === 0 && savedPageToken && !resetAndRetriedFromPage1 && isDefinitiveTokenRejection(errMsg)) {
+            // R4-22: NEVER treat `invalid_json` (e.g. HTML 502 error page) or `timeout` as a
+            // pagination-token rejection, and classify strictly against provider `diagnostic`
+            // (NEVER against echoed CLI args like `--page-token p21`!).
+            const canResetForToken = !(
+              cliErr instanceof LarkCliError &&
+              (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
+            );
+            const providerDiagnostic =
+              cliErr instanceof LarkCliError
+                ? cliErr.diagnostic
+                : cliErr instanceof Error
+                  ? cliErr.message
+                  : String(cliErr);
+            if (
+              page === 0 &&
+              savedPageToken &&
+              !resetAndRetriedFromPage1 &&
+              canResetForToken &&
+              isDefinitiveTokenRejection(providerDiagnostic)
+            ) {
               // R4-22: Saved continuation token was rejected -> reset cursor and rescan from page 1!
               this.ports.setCursor(flagPageTokenCursorKey, '', this.now());
               savedPageToken = '';
@@ -1544,6 +1595,7 @@ export class FeishuSensor implements FreshnessProbe {
       let anchorInThreadReplyIdx = -1;
       let anchorInThreadMsg: FeishuRawMessage | null = null;
       let truncatedBeforeAnchor = false;
+      let truncatedAtPageLimit = false;
       let sourceCounter = 0;
 
       for (let page = 0; page < MAX_CHAT_PAGES; page++) {
@@ -1556,7 +1608,6 @@ export class FeishuSensor implements FreshnessProbe {
           return { status: 'unavailable', reason: '飞书消息列表返回格式不可识别' };
         }
         const rows = extractLarkItems(raw);
-        let sawStrictlyOlderThanAnchor = false;
         for (const r of rows) {
           const norm = normalizeLarkMessage(r, chatId);
           if (!norm) continue;
@@ -1595,11 +1646,38 @@ export class FeishuSensor implements FreshnessProbe {
               anchorTs = anchorInThreadMsg.create_time;
               anchorThreadId = rawThreadId;
             }
-          } else if (anchorFound && anchorTs > 0 && norm.create_time > 0 && norm.create_time < anchorTs) {
-            sawStrictlyOlderThanAnchor = true;
+          }
+
+          // R4-10: Safe immediate short-circuit as soon as a confirmed strictly newer self-reply
+          // is observed (without stopping pagination early on older top-level hosts, which can
+          // still carry strictly newer replies inside `thread_replies` on later pages!).
+          if (!afterMsgId) {
+            if (norm.sender_id === this.selfUserId) {
+              return { status: 'stale', reason: '你已在飞书手动回复' };
+            }
+            if (threadReplies.some((tr) => tr.sender_id === this.selfUserId)) {
+              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+            }
+          } else if (anchorFound && anchorTs > 0) {
+            if (
+              norm.message_id !== afterMsgId &&
+              norm.sender_id === this.selfUserId &&
+              norm.create_time > anchorTs
+            ) {
+              return { status: 'stale', reason: '你已在飞书手动回复' };
+            }
+            if (
+              threadReplies.some(
+                (tr) =>
+                  tr.message_id !== afterMsgId &&
+                  tr.sender_id === this.selfUserId &&
+                  tr.create_time > anchorTs,
+              )
+            ) {
+              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+            }
           }
         }
-        if (anchorFound && (sawStrictlyOlderThanAnchor || !afterMsgId)) break;
 
         const pag = extractLarkPagination(raw);
         if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
@@ -1612,6 +1690,7 @@ export class FeishuSensor implements FreshnessProbe {
         pageToken = pag.pageToken;
         if (page === MAX_CHAT_PAGES - 1) {
           truncatedBeforeAnchor = !anchorFound;
+          truncatedAtPageLimit = true;
         }
       }
 
@@ -1639,6 +1718,12 @@ export class FeishuSensor implements FreshnessProbe {
         }
         if (hasIncompleteThread) {
           return { status: 'unavailable', reason: '话题回复展开不完整，无法确认新鲜度' };
+        }
+        if (truncatedAtPageLimit) {
+          return {
+            status: 'unavailable',
+            reason: '消息分页超过检查上限，无法确认更早话题中是否存在新回复',
+          };
         }
         return { status: 'fresh' };
       }
@@ -1827,10 +1912,17 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      // 3. R4-10: If matching thread expansion was truncated (`thread_has_more: true`) or errored
-      // (`thread_replies_error: true`) and no self-reply was confirmed, fail closed as `unavailable`!
+      // 3. R4-10: If any thread expansion was truncated (`thread_has_more: true`) or errored
+      // (`thread_replies_error: true`), OR pagination hit `MAX_CHAT_PAGES` with `has_more: true`,
+      // and no self-reply was confirmed, fail closed as `unavailable`!
       if (incompleteThreadExpansion) {
         return { status: 'unavailable', reason: '话题回复展开不完整，无法确认新鲜度' };
+      }
+      if (truncatedAtPageLimit) {
+        return {
+          status: 'unavailable',
+          reason: '消息分页超过检查上限，无法确认更早话题中是否存在新回复',
+        };
       }
 
       return { status: 'fresh' };

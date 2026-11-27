@@ -7809,7 +7809,9 @@ test('Round 7 R4-02: real Node 24 spec & TAP reporters reject beforeEach/before/
     assert.equal(validateRedTestFailure(edgeSpecRun, 'prim_checkout').ok, false, 'R4-02 (spec): primitive throw without stack/failureType must be rejected');
     assert.equal(validateRedTestFailure(edgeSpecRun, 'cancelled_leaf').ok, false, 'R4-02 (spec): parent-cancelled leaf must be rejected');
 
-    // 37c. Genuine executed test body throws `Error("before balance is incorrect")` -> ACCEPTED in BOTH TAP and spec reporters!
+    // 37c. Genuine executed test body throws `Error("before balance is incorrect")`:
+    // - TAP emits structured `failureType: 'testCodeFailure'` -> ACCEPTED!
+    // - Node spec reporter omits `failureType` (cannot distinguish async hook vs body!) -> fails closed!
     const bodyWordBeforeFile = join(tmp, 'body-before.test.mjs');
     writeFileSync(
       bodyWordBeforeFile,
@@ -7819,15 +7821,20 @@ test('Round 7 R4-02: real Node 24 spec & TAP reporters reject beforeEach/before/
       ].join('\n'),
       'utf8',
     );
-    for (const reporter of ['spec', 'tap'] as const) {
-      const run = await cmd.run(process.execPath, ['--test', `--test-reporter=${reporter}`, bodyWordBeforeFile], { cwd: tmp });
-      assert.notEqual(run.code, 0);
-      assert.equal(
-        validateRedTestFailure(run, 'checkout').ok,
-        true,
-        `R4-02 (${reporter}): genuine testCodeFailure with "before" in Error message MUST be accepted`,
-      );
-    }
+    const tapBeforeRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', bodyWordBeforeFile], { cwd: tmp });
+    assert.notEqual(tapBeforeRun.code, 0);
+    assert.equal(
+      validateRedTestFailure(tapBeforeRun, 'checkout').ok,
+      true,
+      'R4-02 (tap): genuine testCodeFailure with "before" in Error message MUST be accepted',
+    );
+    const specBeforeRun = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', bodyWordBeforeFile], { cwd: tmp });
+    assert.notEqual(specBeforeRun.code, 0);
+    assert.equal(
+      validateRedTestFailure(specBeforeRun, 'checkout').ok,
+      false,
+      'R4-02 (spec): unstructured Node spec reporter without failureType MUST fail closed on red',
+    );
 
     // 37d. End-to-end FixJobRunner with default Node spec reporter rejects `beforeEach` failure BEFORE entering green phase!
     const repoDir = createTempGitRepo(tmp, {
@@ -8662,6 +8669,416 @@ test('Round 7 R4-17/R4-19/S5-drift: shared-repo Round 4 revalidation runs ALL se
       assert.equal(rebound.ok, true, `S5 restart gap: onRepoBound MUST resume cleanly, got ${rebound.error}`);
       assert.equal(rebound.status, 'pr_ready');
       assert.equal(jobsDb.get('job_r7_drift')?.result?.implementation_owner, 'job_r7_drift');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 41. Round 8 R4-02 (P0), R4-10, R4-17, R4-22: setImmediate beforeEach rejection + auto TAP, cross-page thread self-reply, Round 7 shared-repo gate coverage, HTML invalid_json cursor preservation ───
+
+test('Round 8 R4-02/R4-10/R4-17/R4-22: setImmediate beforeEach fails red in spec & TAP (auto-TAP injects structured failureType), hasHumanReply scans page 2+ older threads, Round 7 shared-repo revalidates missing gate fingerprints, and HTML 502 preserves bookmark cursor', async () => {
+  const tmp = createTempDir('r8-all-4');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+    const triggers = makeBaseTriggers();
+
+    // 41a. R4-02 (P0): Codex's EXACT probe — async `beforeEach` rejecting inside `setImmediate`!
+    // Rejected in BOTH `--test-reporter=spec` AND `--test-reporter=tap`, AND auto-TAP `node --test {{file}}`!
+    // Executed test body rejecting inside `setImmediate` is ACCEPTED in `--test-reporter=tap` AND `node --test {{file}}`!
+    {
+      const hookMarker = join(tmp, 'r8-hook-body.marker');
+      const asyncHookFile = join(tmp, 'r8-setimmediate-hook.test.mjs');
+      writeFileSync(
+        asyncHookFile,
+        [
+          'import { describe, test, beforeEach } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          'describe("suite", () => {',
+          '  beforeEach(() => new Promise((_, reject) => setImmediate(() => reject(new Error("setup broke")))));',
+          `  test("checkout", () => { writeFileSync(${JSON.stringify(hookMarker)}, "ran"); });`,
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      for (const reporter of ['spec', 'tap'] as const) {
+        const run = await cmd.run(process.execPath, ['--test', `--test-reporter=${reporter}`, asyncHookFile], { cwd: tmp });
+        assert.notEqual(run.code, 0);
+        assert.equal(existsSync(hookMarker), false, `${reporter}: test body must not run`);
+        assert.equal(
+          validateRedTestFailure(run, 'checkout').ok,
+          false,
+          `R4-02 (${reporter}): async beforeEach rejecting inside setImmediate MUST be rejected`,
+        );
+      }
+
+      // `executeParameterizedCommand` with plain `node --test {{file}}` auto-injects `--test-reporter=tap`!
+      const autoHookRun = await executeParameterizedCommand(
+        cmd,
+        `${process.execPath} --test {{file}}`,
+        { file: asyncHookFile },
+        tmp,
+      );
+      assert.equal(validateRedTestFailure(autoHookRun, 'checkout').ok, false, 'R4-02: auto-TAP rejects setImmediate beforeEach');
+
+      const asyncBodyFile = join(tmp, 'r8-setimmediate-body.test.mjs');
+      writeFileSync(
+        asyncBodyFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => new Promise((_, reject) => setImmediate(() => reject(new Error("body broke")))));',
+        ].join('\n'),
+        'utf8',
+      );
+      const autoBodyRun = await executeParameterizedCommand(
+        cmd,
+        `${process.execPath} --test {{file}}`,
+        { file: asyncBodyFile },
+        tmp,
+      );
+      assert.notEqual(autoBodyRun.code, 0);
+      assert.equal(
+        validateRedTestFailure(autoBodyRun, 'checkout').ok,
+        true,
+        'R4-02: auto-TAP accepts executed test body rejecting inside setImmediate (failureType: testCodeFailure)',
+      );
+    }
+
+    // 41b. R4-10: Codex's EXACT probe — page 1 has anchor + older top-level message + `has_more: true`,
+    // page 2 has an older top-level thread host carrying a STRICTLY NEWER self-reply in `thread_replies`!
+    // MUST scan page 2 and return `{ status: 'stale' }`; hitting `MAX_CHAT_PAGES` with `has_more: true` returns `unavailable`!
+    {
+      let pagesFetched = 0;
+      const pagedSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            pagesFetched++;
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'page_2',
+                    items: [
+                      { message_id: 'om_anchor_p1', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_older_p1', sender: { id: 'ou_bob' }, create_time: '1764210001000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_old_thread_host_p2',
+                      thread_id: 'omt_old_2',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210000500',
+                      thread_replies: [
+                        { message_id: 'om_newer_self_reply_p2', sender: { id: 'ou_me' }, create_time: '1764210006000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res = await pagedSensor.hasHumanReply('oc_p2', 'om_anchor_p1');
+      assert.equal(pagesFetched, 2, 'R4-10: MUST NOT stop pagination at older top-level message on page 1');
+      assert.equal(res.status, 'stale', 'R4-10: newer self-reply inside older thread on page 2 MUST return stale');
+
+      // Hitting MAX_CHAT_PAGES (5) with `has_more: true` and no self-reply -> `unavailable`!
+      let pageNum = 0;
+      const truncatedSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run() {
+            pageNum++;
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: true,
+                  page_token: `tok_${pageNum + 1}`,
+                  items: [
+                    pageNum === 1
+                      ? { message_id: 'om_anchor_cap', sender: { id: 'ou_alice' }, create_time: '1764210005000' }
+                      : { message_id: `om_old_${pageNum}`, sender: { id: 'ou_bob' }, create_time: String(1764210005000 - pageNum * 1000) },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const capRes = await truncatedSensor.hasHumanReply('oc_cap', 'om_anchor_cap');
+      assert.equal(pageNum, 5);
+      assert.equal(capRes.status, 'unavailable', 'R4-10: hitting MAX_CHAT_PAGES with has_more=true MUST return unavailable');
+    }
+
+    // 41c. R4-17: Codex's EXACT probe — replay a Round 7 (`107103c`) shared-repo checkpoint where
+    // `reviewedTreeSha === committedTreeSha` ALREADY matches yet `reviewedGateFingerprints` is MISSING!
+    // MUST run BOTH A's and B's gates (and fail closed if B fails; succeed and persist fingerprints when both pass)!
+    {
+      const sharedRepo = createTempGitRepo(
+        tmp,
+        {
+          'src/shared.mjs': 'export function calc(x) { return x; }\n',
+          'test/a.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("svcA", () => assert.ok(true));\n',
+          'test/b.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("svcB", () => assert.ok(true));\n',
+        },
+        'r8-shared-repo',
+      );
+      const wtRoot = join(tmp, 'worktrees');
+      const s5Wt = join(wtRoot, 'job_r8_17-mono');
+      await mgr.create(sharedRepo, s5Wt, 'main', 'spy/spec-r8-17');
+      const repoBaseSha = await mgr.headSha(s5Wt, 'HEAD');
+      writeFileSync(join(s5Wt, 'src/shared.mjs'), 'export function calc(x) { return x * 4; }\n', 'utf8');
+      const committedSha = await mgr.commitAll(s5Wt, 'feat: Round 7 shared-repo commit');
+      const committedTreeSha = await mgr.headSha(s5Wt, `${committedSha}^{tree}`);
+      const canonShared = canonicalRepoPath(sharedRepo);
+
+      const ranLog = join(tmp, 'r8-17-ran.log');
+      const svcA: ServiceConfig = {
+        id: 'svc-a',
+        repo: sharedRepo,
+        match: { keywords: ['svc-a'] },
+        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:a\\n"); const r = require("node:child_process").spawnSync(process.execPath, ["--test", "--test-reporter=tap", "test/a.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
+        focused_test_cmd: 'node --test --test-reporter=tap {{file}}',
+        lint_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "lint:a\\n"); process.exit(0);'`,
+      };
+      const svcBPass: ServiceConfig = {
+        id: 'svc-b',
+        repo: sharedRepo,
+        match: { keywords: ['svc-b'] },
+        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:b\\n"); const r = require("node:child_process").spawnSync(process.execPath, ["--test", "--test-reporter=tap", "test/b.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
+        focused_test_cmd: 'node --test --test-reporter=tap {{file}}',
+        lint_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "lint:b\\n"); process.exit(0);'`,
+      };
+      const svcBFail: ServiceConfig = {
+        ...svcBPass,
+        test_cmd: 'node -e "process.exit(1)"',
+      };
+
+      const makeRound7Job = (id: string): JobRecord => ({
+        id,
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: `spec:${id}`,
+        service: 'svc-a',
+        worktree: s5Wt,
+        state: 'running',
+        round: 1,
+        codex_thread: 'th_r8_17',
+        heartbeat_at: Date.now(),
+        result: {
+          implementation_owner: id,
+          spec_session: {
+            jobId: id,
+            threadKey: `spec:${id}`,
+            stage: 'implementing',
+            title: 'Round 7 Shared Repo Upgrade',
+            description: '',
+            factsContext: '',
+            round: 1,
+            codexThread: 'th_r8_17',
+            lastQuestions: [],
+            spec: {
+              title: 'Round 7 Shared Repo Upgrade',
+              summary: 'monorepo',
+              spec_markdown: '# Mono Spec',
+              seams: ['calc'],
+              tickets: [
+                { id: 'tA', title: 'Ticket A', description: 'a', seam: 'calc', service_id: 'svc-a' },
+                { id: 'tB', title: 'Ticket B', description: 'b', seam: 'calc', service_id: 'svc-b' },
+              ],
+              needs_team_dispatch: false,
+              dispatch_reason: '',
+            },
+            pinnedTickets: [
+              { id: 'tA', title: 'Ticket A', description: 'a', seam: 'calc', service_id: 'svc-a', resolved_service_id: 'svc-a', repo_path: sharedRepo, canonical_repo: canonShared },
+              { id: 'tB', title: 'Ticket B', description: 'b', seam: 'calc', service_id: 'svc-b', resolved_service_id: 'svc-b', repo_path: sharedRepo, canonical_repo: canonShared },
+            ],
+            completedTicketIds: ['tA', 'tB'],
+            repoProgress: {
+              [canonShared]: {
+                repoKey: canonShared,
+                serviceId: 'svc-a',
+                repoPath: canonShared,
+                worktreePath: s5Wt,
+                branch: 'spy/spec-r8-17',
+                baseBranch: 'main',
+                repoBaseSha,
+                headSha: committedSha,
+                // Round 7 (107103c) checkpoint: reviewedTreeSha ALREADY matches committedTreeSha,
+                // but NO `reviewedGateFingerprints`!
+                reviewedTreeSha: committedTreeSha,
+                prTitle: 'feat: mono',
+                prBody: 'mono body',
+                prSummary: 'mono',
+                judgments: [],
+                completedTicketIds: ['tA', 'tB'],
+              },
+            },
+          },
+        },
+        created_at: Date.now(),
+      });
+
+      // Sub-probe 1: Service B's gate fails -> MUST fail closed to Report (NEVER package on stale Round 7 reviewedTreeSha!)
+      {
+        const jobsDb = new Map<string, JobRecord>([['job_r8_17_fail', makeRound7Job('job_r8_17_fail')]]);
+        const store = new InMemoryCardStore();
+        const failRepos: ReposConfig = { ...makeReposConfig(sharedRepo, wtRoot), services: [svcA, svcBFail] };
+        const runner = new SpecJobRunner({
+          repos: failRepos,
+          triggers,
+          worktree: mgr,
+          cmd,
+          codex: {
+            async exec() { throw new Error('must fail at svc-b test before review'); },
+            async resume() { throw new Error('unused'); },
+          },
+          ports: {
+            upsertCard: (c) => store.upsert(c),
+            getJob: (id) => jobsDb.get(id) ?? null,
+            updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+            mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+            routeService: () => null,
+            listServices: () => failRepos.services,
+          },
+        });
+        const failRes = await runner.onSpecApproved('job_r8_17_fail', { resumeImplementing: true });
+        assert.equal(failRes.ok, false, 'R4-17: failing svc-b gate on Round 7 checkpoint MUST fail closed');
+        assert.equal(failRes.status, 'report');
+      }
+
+      // Sub-probe 2: Both A and B pass -> MUST run BOTH A & B test+lint cmds, persist reviewedGateFingerprints, and reach pr_ready!
+      {
+        writeFileSync(ranLog, '', 'utf8');
+        const jobsDb = new Map<string, JobRecord>([['job_r8_17_ok', makeRound7Job('job_r8_17_ok')]]);
+        const store = new InMemoryCardStore();
+        const passRepos: ReposConfig = { ...makeReposConfig(sharedRepo, wtRoot), services: [svcA, svcBPass] };
+        let reviewCalls = 0;
+        const runner = new SpecJobRunner({
+          repos: passRepos,
+          triggers,
+          worktree: mgr,
+          cmd,
+          codex: {
+            async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+              if (opts.outputSchemaPath?.endsWith('review.json')) {
+                reviewCalls++;
+                const axis = opts.prompt.includes('Engineering Standards') ? 'standards' : 'spec';
+                return { ok: true, threadId: null, output: { axis, approved: true, blockers: [], judgments: [] } as unknown as T, rawText: '' };
+              }
+              throw new Error(`unexpected ${opts.outputSchemaPath}`);
+            },
+            async resume() { throw new Error('unused'); },
+          },
+          ports: {
+            upsertCard: (c) => store.upsert(c),
+            getJob: (id) => jobsDb.get(id) ?? null,
+            updateJob: (id, p) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, ...p }); },
+            mergeJobResult: (id, patch) => { const cur = jobsDb.get(id); if (cur) jobsDb.set(id, { ...cur, result: { ...(cur.result ?? {}), ...patch } }); },
+            routeService: () => null,
+            listServices: () => passRepos.services,
+          },
+        });
+        const okRes = await runner.onSpecApproved('job_r8_17_ok', { resumeImplementing: true });
+        assert.equal(okRes.ok, true, `R4-17: Round 7 checkpoint must revalidate both services cleanly, got ${okRes.error}`);
+        assert.equal(okRes.status, 'pr_ready');
+        assert.equal(reviewCalls, 2);
+        assert.deepEqual(
+          readFileSync(ranLog, 'utf8').trim().split('\n'),
+          ['test:a', 'test:b', 'lint:a', 'lint:b'],
+          'R4-17: Round 7 shared-repo checkpoint MUST run BOTH A & B test+lint gates before packaging',
+        );
+        const savedSession = jobsDb.get('job_r8_17_ok')?.result?.spec_session as {
+          repoProgress?: Record<string, { reviewedGateFingerprints?: string[] }>;
+        };
+        assert.equal(savedSession?.repoProgress?.[canonShared]?.reviewedGateFingerprints?.length, 2);
+      }
+    }
+
+    // 41d. R4-22 (P2): Codex's EXACT probe — saved token `p21` + malformed HTML response `<html>502</html>`
+    // MUST throw `invalid_json` and PRESERVE cursor `p21` (NOT match `--page-token` in echoed command against `invalid JSON`!)
+    {
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const calls: string[] = [];
+      let failKind: 'html502' | 'generic_invalid_stderr' = 'html502';
+      const sensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            calls.push(ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1');
+            if (failKind === 'html502') {
+              return { code: 0, stdout: '<html>502 Bad Gateway</html>', stderr: '' };
+            }
+            return { code: 1, stdout: '', stderr: 'upstream returned invalid response' };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+
+      await sensor.sweepAtMeAndFlags();
+      assert.deepEqual(calls, ['p21'], 'R4-22: HTML 502 invalid JSON MUST NOT reset cursor or retry from page 1');
+      assert.equal(cursors.get('feishu:flags_page_token'), 'p21');
+
+      failKind = 'generic_invalid_stderr';
+      await sensor.sweepAtMeAndFlags();
+      assert.deepEqual(calls, ['p21', 'p21'], 'R4-22: stderr without page_token MUST NOT match echoed --page-token CLI arg');
+      assert.equal(cursors.get('feishu:flags_page_token'), 'p21');
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

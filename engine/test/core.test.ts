@@ -4347,3 +4347,217 @@ describe('Round 7 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 8 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (full nested namespace path, scheme-relative non-default port preservation, explicit repo_slug conflict rejection against origin) and R4-19 (findPendingMeetingForCapture recovers >2h old active open meetings)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r8-core-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-27T14:00:00+08:00').getTime();
+
+    // 1. R4-19 DB query probe: open already-active meeting started 3 hours ago (> 2h preload window!)
+    //    MUST still be returned by findPendingMeetingForCapture and prioritized over preloaded meetings!
+    db.upsertMeeting({
+      id: 'mtg_r8_long_active',
+      cal_event: null,
+      started_at: fixedNow - 3 * 3_600_000,
+      ended_at: null,
+      dir: join(tmpDir, 'mtg_r8_long_active'),
+      whispers: 0,
+      active_at: fixedNow - 3 * 3_600_000,
+    });
+    db.upsertMeeting({
+      id: 'mtg_r8_preloaded_nearby',
+      cal_event: 'cal_nearby',
+      started_at: fixedNow + 5 * 60_000,
+      ended_at: null,
+      dir: join(tmpDir, 'mtg_r8_preloaded_nearby'),
+      whispers: 0,
+      active_at: null,
+    });
+    assert.equal(
+      db.findPendingMeetingForCapture(fixedNow)?.id,
+      'mtg_r8_long_active',
+      'Open active meeting (>2h old) MUST be recoverable and prioritized over unactivated preload!',
+    );
+    db.upsertMeeting({
+      id: 'mtg_r8_long_active',
+      cal_event: null,
+      started_at: fixedNow - 3 * 3_600_000,
+      ended_at: fixedNow - 60_000,
+      dir: join(tmpDir, 'mtg_r8_long_active'),
+      whispers: 0,
+      active_at: fixedNow - 3 * 3_600_000,
+    });
+    assert.equal(
+      db.findPendingMeetingForCapture(fixedNow)?.id,
+      'mtg_r8_preloaded_nearby',
+      'Once ended, long active meeting falls back cleanly to nearby preloaded meeting!',
+    );
+
+    // 2. R4-08 Probes: full nested namespace, non-default scheme port, and conflicting explicit repo_slug
+    let originRemote = 'https://forge.example/group-a/team/shop.git';
+    let readbackUrl = 'https://forge.example/group-b/team/shop/-/merge_requests/7';
+    let readbackHeadRepo: Record<string, unknown> = {
+      path_with_namespace: 'group-b/team/shop',
+      web_url: 'https://forge.example/group-b/team/shop',
+    };
+    let readbackHeadOwner: Record<string, unknown> | undefined;
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: `${originRemote}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 7,
+            url: readbackUrl,
+            headRefName: 'fix',
+            headRefOid: 'aabbccdd1122',
+            baseRefName: 'main',
+            headRepository: readbackHeadRepo,
+            ...(readbackHeadOwner ? { headRepositoryOwner: readbackHeadOwner } : {}),
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'gh' && args.includes('ready')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe A1: Nested GitLab group mismatch (`group-a/team/shop` vs `group-b/team/shop`) -> REJECTED!
+      const readyBeforeA = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cNsMismatch = await cards.upsert({
+        thread_key: 'meego:r8_08_ns_mismatch',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['嵌套命名空间校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const nsMismatchRes = await executor.execute({
+        thread_key: cNsMismatch.thread_key,
+        choice: 'pr',
+        payload_sha: cNsMismatch.payload_sha,
+      });
+      assert.equal(
+        nsMismatchRes.outcome,
+        'unknown',
+        'group-b/team/shop MUST be rejected when origin is group-a/team/shop!',
+      );
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeA);
+
+      // Probe A2: Exact matching nested namespace (`group-a/team/shop`) -> SUCCEEDS!
+      readbackUrl = 'https://forge.example/group-a/team/shop/-/merge_requests/7';
+      readbackHeadRepo = {
+        path_with_namespace: 'group-a/team/shop',
+        web_url: 'https://forge.example/group-a/team/shop',
+      };
+      const cNsMatch = await cards.upsert({
+        thread_key: 'meego:r8_08_ns_match',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['嵌套命名空间匹配'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const nsMatchRes = await executor.execute({
+        thread_key: cNsMatch.thread_key,
+        choice: 'pr',
+        payload_sha: cNsMatch.payload_sha,
+      });
+      assert.equal(nsMatchRes.ok, true);
+      const readyNs = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).pop()!;
+      assert.ok(readyNs.args.includes('https://forge.example/group-a/team/shop/-/merge_requests/7'));
+
+      // Probe B1: Non-default port `:80` on `https://` MUST NOT be stripped to match default HTTPS port 443!
+      originRemote = 'https://forge.example:80/org/repo.git';
+      readbackUrl = 'https://forge.example/org/repo/pull/7';
+      readbackHeadRepo = { name: 'repo', url: 'https://forge.example/org/repo' };
+      readbackHeadOwner = { login: 'org' };
+      const readyBeforeB = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cPortMismatch = await cards.upsert({
+        thread_key: 'meego:r8_08_port_mismatch',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非默认端口校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const portMismatchRes = await executor.execute({
+        thread_key: cPortMismatch.thread_key,
+        choice: 'pr',
+        payload_sha: cPortMismatch.payload_sha,
+      });
+      assert.equal(
+        portMismatchRes.outcome,
+        'unknown',
+        'https://forge.example/org/repo/pull/7 MUST NOT match https://forge.example:80/org/repo!',
+      );
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeB);
+
+      // Probe B2: Matching `https://forge.example:80/org/repo/pull/7` -> SUCCEEDS!
+      readbackUrl = 'https://forge.example:80/org/repo/pull/7';
+      readbackHeadRepo = { name: 'repo', url: 'https://forge.example:80/org/repo' };
+      const cPortMatch = await cards.upsert({
+        thread_key: 'meego:r8_08_port_match',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非默认端口匹配'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const portMatchRes = await executor.execute({
+        thread_key: cPortMatch.thread_key,
+        choice: 'pr',
+        payload_sha: cPortMatch.payload_sha,
+      });
+      assert.equal(portMatchRes.ok, true);
+
+      // Probe C: Conflicting hostless `repo_slug` on corporate origin MUST NEVER drop origin host to allow GitHub readback!
+      originRemote = 'https://git.corp.example/acme/shop.git';
+      readbackUrl = 'https://github.com/evil/other/pull/7';
+      readbackHeadRepo = { name: 'other', url: 'https://github.com/evil/other' };
+      readbackHeadOwner = { login: 'evil' };
+      const readyBeforeC = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const viewBeforeC = calls.filter((c) => c.cmd === 'gh' && c.args.includes('view')).length;
+      const cSlugConflict = await cards.upsert({
+        thread_key: 'meego:r8_08_slug_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['显式 repo_slug 冲突校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', repo_slug: 'evil/other', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const slugConflictRes = await executor.execute({
+        thread_key: cSlugConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cSlugConflict.payload_sha,
+      });
+      assert.equal(
+        slugConflictRes.outcome,
+        'unknown',
+        'Conflicting hostless repo_slug MUST fail with unknown instead of dropping origin host!',
+      );
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('view')).length, viewBeforeC);
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeC);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

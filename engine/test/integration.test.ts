@@ -3328,4 +3328,465 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('Round 8 R4-13/R4-19/Additional S5 restart gap: follow-up reply during active wait_reply run triggers second turn with combined replies before wait deletion, >2h active meeting recovers ear capture on in_meeting, and stranded awaiting_decision/spec_review with stale implementation_owner reconciles on restart and live bind', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r8-rt-'));
+    const dbPath = join(stateDir, 'spy.db');
+    let nowMs = new Date('2026-11-27T15:00:00+08:00').getTime();
+    const { notifier } = makeTrackingNotifier();
+
+    let diagCalls = 0;
+    const seenDiagPrompts: string[] = [];
+    const turn1Gate: { release: (() => void) | null; entered: boolean } = {
+      release: null,
+      entered: false,
+    };
+    let waitAliveAtTurn2Start = false;
+    let activeRtRef: ReturnType<typeof createSpyRuntime> | null = null;
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('diagnose.json')) {
+          diagCalls += 1;
+          seenDiagPrompts.push(opts.prompt);
+          if (diagCalls === 1) {
+            turn1Gate.entered = true;
+            await new Promise<void>((resolve) => {
+              turn1Gate.release = resolve;
+            });
+          } else if (diagCalls === 2) {
+            waitAliveAtTurn2Start = activeRtRef?.db.getWait('job_s3_r8_inflight') !== null;
+          }
+          return {
+            ok: true,
+            threadId: `th_r8_diag_${diagCalls}`,
+            rawText: '{}',
+            output: {
+              reproducible: true,
+              summary: `第 ${diagCalls} 轮分析完成`,
+              root_cause: '配置不一致',
+              hypotheses: ['h1'],
+              evidence: ['ev1'],
+              seam: 's1',
+              test_plan: 't1',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '',
+              ambiguity_kind: 'choose_design',
+              ambiguity_question: '选哪个方案？',
+              design_options: [
+                { id: 'opt_a', label: 'A', recommended: true, tradeoff: '稳妥' },
+                { id: 'opt_b', label: 'B', recommended: false, tradeoff: '激进' },
+              ],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_r8_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'python3' && args.some((a) => a.endsWith('fetch_meego_context.py'))) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              status: 'fixing',
+              closed: false,
+              assignee: 'ou_me',
+              module: '风控',
+            }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'risk-gateway',
+          repo: stateDir,
+          match: { meego_modules: ['风控'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.meego.only_assigned_to_me = false;
+
+    const spawnedMeetingIds: string[] = [];
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      spawnEar: (args) => {
+        spawnedMeetingIds.push(args.meetingId);
+        let resolveExit!: () => void;
+        const waitForExit = new Promise<void>((r) => {
+          resolveExit = r;
+        });
+        return {
+          pid: 89001,
+          waitForExit,
+          kill: () => {
+            args.onExit?.(0, null);
+            resolveExit();
+          },
+        };
+      },
+    });
+    activeRtRef = rt1;
+
+    try {
+      // 1. R4-13: Follow-up reply arrives WHILE wait_reply continuation Turn #1 is actively running!
+      rt1.db.createJob({
+        id: 'job_s3_r8_inflight',
+        scenario: 's3_meego',
+        fp: 'meego:9813',
+        thread_key: 'meego:9813',
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'waiting_reply',
+        codex_thread: 'th_orig_9813',
+      });
+      await rt1.cards.upsert({
+        thread_key: 'meego:9813',
+        job_id: 'job_s3_r8_inflight',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['等待回复 R8 运行中追发'],
+        buttons: [{ id: 'ok', label: 'OK' }],
+        detail: {
+          scenario: 's3_meego',
+          meego_url: 'https://meego.feishu.cn/p/issue/detail/9813',
+          meego_id: '9813',
+          chat_id: 'oc_wait_r8',
+        },
+      });
+      rt1.db.upsertWait({
+        job_id: 'job_s3_r8_inflight',
+        chat_id: 'oc_wait_r8',
+        after_msg_id: 'om_r8_anchor',
+        deadline: nowMs + 3_600_000,
+        nudged: 0,
+        target_user: 'ou_rep_r8',
+      });
+
+      // Deliver Reply #1 -> starts Turn #1 and pauses mid-flight!
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r8_reply_1',
+        chat_id: 'oc_wait_r8',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r8',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: 'FIRST_INFLIGHT_TOKEN',
+        create_time: nowMs,
+        mentions: [],
+      });
+      for (let i = 0; i < 40 && !turn1Gate.entered; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(turn1Gate.entered, true, 'Turn #1 should be actively running!');
+
+      // Deliver Reply #2 WHILE Turn #1 is actively running!
+      nowMs += 2_000;
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r8_reply_2',
+        chat_id: 'oc_wait_r8',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r8',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: 'SECOND_INFLIGHT_TOKEN',
+        create_time: nowMs,
+        mentions: [],
+      });
+      assert.equal(rt1.db.getJob('wait_job_s3_r8_inflight_om_r8_reply_2'), null);
+      const midPending = rt1.db.getJob('wait_job_s3_r8_inflight_om_r8_reply_1')?.result
+        ?.pending_work as { replyText?: string; replyRev?: number } | undefined;
+      assert.equal(midPending?.replyRev, 2);
+      assert.ok(midPending?.replyText?.includes('FIRST_INFLIGHT_TOKEN'));
+      assert.ok(midPending?.replyText?.includes('SECOND_INFLIGHT_TOKEN'));
+
+      // Release Turn #1 -> MUST NOT delete wait yet, MUST automatically run Turn #2 with BOTH replies,
+      // and ONLY THEN finalize wait and mark job `done`!
+      turn1Gate.release?.();
+      await rt1.flushPending();
+      assert.equal(diagCalls, 2, 'Must re-run Turn #2 after follow-up merged during Turn #1!');
+      assert.equal(
+        waitAliveAtTurn2Start,
+        true,
+        'Wait MUST remain alive until Turn #2 finishes processing Reply #2!',
+      );
+      assert.ok(seenDiagPrompts[0]?.includes('FIRST_INFLIGHT_TOKEN'));
+      assert.equal(seenDiagPrompts[0]?.includes('SECOND_INFLIGHT_TOKEN'), false);
+      assert.ok(seenDiagPrompts[1]?.includes('FIRST_INFLIGHT_TOKEN'));
+      assert.ok(seenDiagPrompts[1]?.includes('SECOND_INFLIGHT_TOKEN'));
+      assert.equal(rt1.db.getWait('job_s3_r8_inflight'), null);
+      assert.equal(rt1.db.getJob('wait_job_s3_r8_inflight_om_r8_reply_1')?.state, 'done');
+
+      // 2. R4-19: Open already-active meeting started 3 hours ago (> 2h preload window)
+      //    MUST still restart ear capture when `POST /api/state { in_meeting: true }` arrives!
+      rt1.db.upsertMeeting({
+        id: 'mtg_r8_long_3h',
+        cal_event: null,
+        started_at: nowMs - 3 * 3_600_000,
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_r8_long_3h'),
+        whispers: 0,
+        active_at: nowMs - 3 * 3_600_000,
+      });
+      await invokeInProcess(rt1.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      assert.equal(
+        spawnedMeetingIds.includes('mtg_r8_long_3h'),
+        true,
+        'Long (>2h) open active meeting MUST restart ear capture on in_meeting heartbeat!',
+      );
+
+      // 3a. Seed a Round 7 stranded S5 bind-card parent (`awaiting_decision` + `spec_review` + stale `implementation_owner`, NO `pending_work`)
+      rt1.db.createJob({
+        id: 'spec_r8_stranded_restart',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r8_stranded_restart',
+        service: null,
+        worktree: null,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r7_spec',
+        result: {
+          implementation_owner: 'spec_r8_stranded_restart',
+          spec_session: {
+            jobId: 'spec_r8_stranded_restart',
+            threadKey: 'spec:spec_r8_stranded_restart',
+            title: 'R7 遗留绑定卡重启恢复',
+            stage: 'spec_review',
+            codexThread: 'th_r7_spec',
+            spec: {
+              title: 'R7 遗留绑定卡重启恢复',
+              summary: 's',
+              spec_markdown: '# Spec R7',
+              seams: ['seam1'],
+              tickets: [
+                {
+                  id: 't1',
+                  title: 't1',
+                  description: 'd1',
+                  seam: 'seam1',
+                  service_id: 'unbound-svc',
+                },
+              ],
+              needs_team_dispatch: false,
+              dispatch_reason: '',
+            },
+          },
+        },
+      });
+    } finally {
+      await rt1.stop();
+    }
+
+    // Restart rt2 on the SAME DB -> startup recovery MUST reconcile stale `implementation_owner`
+    // AND both upgraded bind card & live stranded bind card MUST proceed (NEVER `spec_already_implementing`)!
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+    });
+    try {
+      assert.equal(
+        rt2.db.getJob('spec_r8_stranded_restart')?.result?.implementation_owner,
+        null,
+        'Startup recovery MUST clear stale implementation_owner on awaiting_decision/spec_review parent!',
+      );
+
+      const bindCardRestart = await rt2.cards.upsert({
+        thread_key: 'bind:spec_r8_stranded_restart',
+        job_id: 'spec_r8_stranded_restart',
+        type: 'choose',
+        channel: 'decide',
+        lines: ['请绑定仓库 (重启后)'],
+        buttons: [
+          {
+            id: 'bind_rg',
+            label: '绑定 risk-gateway',
+            primary: true,
+            ops: [
+              {
+                op: 'config.bind_repo',
+                params: {
+                  service_id: 'risk-gateway',
+                  field: 'keywords',
+                  value: 'r8_kw_restart',
+                  resume_after_bind: {
+                    job_id: 'spec_r8_stranded_restart',
+                    scenario: 's5_spec',
+                    payload: {
+                      spec_job_id: 'spec_r8_stranded_restart',
+                      unresolved_ticket_id: 't1',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const bindRestartRes = await rt2.executor.execute({
+        thread_key: bindCardRestart.thread_key,
+        choice: 'bind_rg',
+        payload_sha: bindCardRestart.payload_sha,
+        via: 'web',
+      });
+      assert.equal(bindRestartRes.ok, true, `bindRestartRes failed: ${JSON.stringify(bindRestartRes)}`);
+      const bindRestartOpReceipt = (
+        bindRestartRes.receipt.ops as Array<{
+          resumed?: boolean;
+          continuation_status?: string;
+          reason?: string;
+        }>
+      )?.[0];
+      assert.equal(
+        bindRestartOpReceipt?.resumed,
+        true,
+        `Restarted bind card MUST resume cleanly, got: ${JSON.stringify(bindRestartOpReceipt)}`,
+      );
+      assert.notEqual(
+        bindRestartOpReceipt?.continuation_status,
+        'skipped',
+        `Restarted bind card MUST NOT return skipped, got: ${JSON.stringify(bindRestartOpReceipt)}`,
+      );
+      await rt2.flushPending();
+
+      // 3b. Live runtime without restart: seed a second stranded awaiting_decision/spec_review row directly
+      rt2.db.createJob({
+        id: 'spec_r8_stranded_live',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r8_stranded_live',
+        service: null,
+        worktree: null,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r7_spec_live',
+        result: {
+          implementation_owner: 'spec_r8_stranded_live',
+          spec_session: {
+            jobId: 'spec_r8_stranded_live',
+            threadKey: 'spec:spec_r8_stranded_live',
+            title: 'R7 遗留绑定卡在线自愈',
+            stage: 'spec_review',
+            codexThread: 'th_r7_spec_live',
+            spec: {
+              title: 'R7 遗留绑定卡在线自愈',
+              summary: 's',
+              spec_markdown: '# Spec R7 Live',
+              seams: ['seam1'],
+              tickets: [
+                {
+                  id: 't1',
+                  title: 't1',
+                  description: 'd1',
+                  seam: 'seam1',
+                  service_id: 'unbound-svc',
+                },
+              ],
+              needs_team_dispatch: false,
+              dispatch_reason: '',
+            },
+          },
+        },
+      });
+      const bindCardLive = await rt2.cards.upsert({
+        thread_key: 'bind:spec_r8_stranded_live',
+        job_id: 'spec_r8_stranded_live',
+        type: 'choose',
+        channel: 'decide',
+        lines: ['请绑定仓库 (在线自愈)'],
+        buttons: [
+          {
+            id: 'bind_rg',
+            label: '绑定 risk-gateway',
+            primary: true,
+            ops: [
+              {
+                op: 'config.bind_repo',
+                params: {
+                  service_id: 'risk-gateway',
+                  field: 'keywords',
+                  value: 'r8_kw_live',
+                  resume_after_bind: {
+                    job_id: 'spec_r8_stranded_live',
+                    scenario: 's5_spec',
+                    payload: {
+                      spec_job_id: 'spec_r8_stranded_live',
+                      unresolved_ticket_id: 't1',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const bindLiveRes = await rt2.executor.execute({
+        thread_key: bindCardLive.thread_key,
+        choice: 'bind_rg',
+        payload_sha: bindCardLive.payload_sha,
+        via: 'web',
+      });
+      assert.equal(bindLiveRes.ok, true, `bindLiveRes failed: ${JSON.stringify(bindLiveRes)}`);
+      const bindLiveOpReceipt = (
+        bindLiveRes.receipt.ops as Array<{
+          resumed?: boolean;
+          continuation_status?: string;
+          reason?: string;
+        }>
+      )?.[0];
+      assert.equal(
+        bindLiveOpReceipt?.resumed,
+        true,
+        `Live bind card MUST reconcile stale implementation_owner, got: ${JSON.stringify(bindLiveOpReceipt)}`,
+      );
+      assert.notEqual(
+        bindLiveOpReceipt?.continuation_status,
+        'skipped',
+        `Live bind card MUST NOT return skipped, got: ${JSON.stringify(bindLiveOpReceipt)}`,
+      );
+      await rt2.flushPending();
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -213,6 +213,7 @@ type PendingJobWork =
       wait: WaitRecord;
       replyText: string;
       replyMsgId: string;
+      replyRev?: number;
     }
   | {
       kind: 'star_handoff';
@@ -849,6 +850,115 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
   };
 
+  // R5/R6/R8 S5 single-owner guard: distinguishes genuinely active/completed implementation
+  // from a stranded `awaiting_decision` + `spec_review` bind card carrying stale `implementation_owner`!
+  const isParentSpecActivelyImplementing = (
+    specJobId: string,
+    resumedSet?: ReadonlySet<string>,
+  ): boolean => {
+    if (inFlightSpecJobIds.has(specJobId) || resumedSet?.has(specJobId)) {
+      return true;
+    }
+    const parentJob = db.getJob(specJobId);
+    if (!parentJob) return false;
+    const parentStage = (parentJob.result?.spec_session as { stage?: string } | undefined)?.stage;
+    const parentImplOwner =
+      typeof parentJob.result?.implementation_owner === 'string'
+        ? parentJob.result.implementation_owner
+        : undefined;
+
+    if (
+      parentJob.state === 'awaiting_decision' &&
+      parentStage === 'spec_review' &&
+      parentImplOwner === specJobId
+    ) {
+      db.mergeJobResult(
+        specJobId,
+        { implementation_owner: null, checkpoint: 'reconciled_stale_impl_owner' },
+        now(),
+      );
+      return false;
+    }
+
+    return (
+      parentStage === 'implementing' ||
+      parentStage === 'pr_ready' ||
+      parentJob.state === 'done' ||
+      (parentImplOwner === specJobId &&
+        (parentJob.state === 'running' || parentJob.state === 'queued'))
+    );
+  };
+
+  // Explicit status mapper for S3 Meego continuation outcomes (R3-17)
+  const mapS3ContinuationOutcome = (
+    res: FixJobOutcome,
+  ): { ok: boolean; outcome: 'ok' | 'failed'; error?: string; card?: FixJobOutcome['card'] } => {
+    switch (res.status) {
+      case 'ready':
+      case 'choose':
+      case 'ask':
+        return { ok: true, outcome: 'ok', card: res.card };
+      case 'report':
+      case 'unmatched_repo':
+      case 'skipped_human_activity':
+      case 'skipped_not_assigned':
+      case 'recovered_downgraded':
+      case 'superseded':
+      default:
+        return {
+          ok: false,
+          outcome: 'failed',
+          error: res.failureReason ?? `s3_continuation_${res.status}`,
+          card: res.card,
+        };
+    }
+  };
+
+  // R3-16, R3-17 & R4-13: Executes ONE wait-reply model turn without touching wait claim/deletion
+  // so `case 'wait_reply'` can atomically re-check `replyRev` before finalizing!
+  const executeWaitReplyTurn = async (
+    wait: WaitRecord,
+    replyText: string,
+    replyMsgId: string,
+  ): Promise<void> => {
+    const job = db.getJob(wait.job_id);
+    const card =
+      (job ? cards.get(job.thread_key) : null) ??
+      cards.list().find((c) => c.job_id === wait.job_id) ??
+      null;
+    if (!card) {
+      throw new Error(`No card found for wait job "${wait.job_id}"`);
+    }
+
+    if (job?.scenario === 's3_meego' && card.detail.meego_url) {
+      const push: ParsedMeegoPush = {
+        chat_id: wait.chat_id,
+        message_id: replyMsgId,
+        url: card.detail.meego_url,
+        item_type: 'issue',
+        item_id: card.detail.meego_id ?? wait.job_id,
+        raw_text: replyText,
+        received_at: now(),
+      };
+      const res = await fixRunner.runMeegoBug(push, {
+        jobId: wait.job_id,
+        channel: card.channel,
+        resumeAnswer: replyText,
+        existingThread: card.codex_thread,
+      });
+      const mapped = mapS3ContinuationOutcome(res);
+      if (!mapped.ok) {
+        throw new Error(mapped.error ?? `S3 wait continuation returned ${res.status}`);
+      }
+      return;
+    }
+
+    const res = await replyRunner.resumeOnWaitReply(wait, replyText, replyMsgId, card);
+    if (res.status === 'failed') {
+      throw new Error(`Wait reply continuation failed: ${res.reason ?? 'unknown'}`);
+    }
+  };
+
   // Executes a single durable `PendingJobWork` record under ONE canonical `jobId`!
   const executePendingWork = async (jobId: string, work: PendingJobWork): Promise<void> => {
     db.mergeJobResult(jobId, { checkpoint: 'started', checkpoint_at: now() }, now());
@@ -934,65 +1044,116 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 'wait_reply': {
-        // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`,
-        // reading the latest combined `replyText` from SQLite in case follow-up replies arrived while queued;
-        // on failure release the wait claim and keep the saved continuation `queued` with retry backoff!
-        const liveWait = db.getWait(work.wait.job_id);
-        if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
-          db.mergeJobResult(jobId, { checkpoint: 'wait_anchor_gone' }, now());
-          db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
-          return;
-        }
-        const latestJob = db.getJob(jobId);
-        const latestPending = latestJob?.result?.pending_work as PendingJobWork | undefined;
-        const effectiveReplyText =
-          latestPending && latestPending.kind === 'wait_reply'
-            ? latestPending.replyText
-            : work.replyText;
-        const claimedWait: WaitRecord = {
-          ...liveWait,
-          claim_job_id: jobId,
-          claim_reply_msg_id: work.replyMsgId,
-        };
-        try {
-          await continuation.onWaitReply?.(claimedWait, effectiveReplyText, work.replyMsgId);
-        } catch (err) {
-          db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
-          const ts = now();
-          const existingJob = db.getJob(jobId);
-          const prevRetries = Number(existingJob?.result?.retry_count ?? 0);
-          const nextRetries = (Number.isFinite(prevRetries) ? prevRetries : 0) + 1;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const maxRetries = 3;
-          if (nextRetries <= maxRetries) {
-            db.mergeJobResult(
-              jobId,
-              {
-                checkpoint: 'retry_queued',
-                retry_count: nextRetries,
-                next_retry_at: ts + waitRetryBackoffMs,
-                last_error: errMsg,
-              },
-              ts,
-            );
-            db.updateJob(jobId, { state: 'queued', heartbeat_at: ts });
-          } else {
-            db.mergeJobResult(
-              jobId,
-              {
-                checkpoint: 'retry_exhausted',
-                retry_count: nextRetries,
-                last_error: errMsg,
-              },
-              ts,
-            );
-            db.updateJob(jobId, { state: 'reported', heartbeat_at: ts });
+        // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`.
+        // Snapshot `replyRev` before each model turn and atomically compare against the latest persisted
+        // `replyRev` after the turn finishes: if a follow-up reply merged into `pending_work.replyText`
+        // WHILE the model call was in flight, DO NOT delete the wait or mark `done` — immediately re-run
+        // with the combined text until the latest merged revision has been processed!
+        while (true) {
+          const liveWait = db.getWait(work.wait.job_id);
+          if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
+            db.mergeJobResult(jobId, { checkpoint: 'wait_anchor_gone' }, now());
+            db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
+            return;
           }
-          return;
+          const latestJob = db.getJob(jobId);
+          const latestPending = latestJob?.result?.pending_work as PendingJobWork | undefined;
+          const activeWork =
+            latestPending && latestPending.kind === 'wait_reply' ? latestPending : work;
+          const snapshotRev =
+            typeof activeWork.replyRev === 'number' && Number.isFinite(activeWork.replyRev)
+              ? activeWork.replyRev
+              : 1;
+          const effectiveReplyText = activeWork.replyText;
+          const claimedWait: WaitRecord = {
+            ...liveWait,
+            claim_job_id: jobId,
+            claim_reply_msg_id: activeWork.replyMsgId,
+          };
+
+          try {
+            await executeWaitReplyTurn(claimedWait, effectiveReplyText, activeWork.replyMsgId);
+          } catch (err) {
+            db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
+            const ts = now();
+            const existingJob = db.getJob(jobId);
+            const prevRetries = Number(existingJob?.result?.retry_count ?? 0);
+            const nextRetries = (Number.isFinite(prevRetries) ? prevRetries : 0) + 1;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const maxRetries = 3;
+            if (nextRetries <= maxRetries) {
+              db.mergeJobResult(
+                jobId,
+                {
+                  checkpoint: 'retry_queued',
+                  retry_count: nextRetries,
+                  next_retry_at: ts + waitRetryBackoffMs,
+                  last_error: errMsg,
+                },
+                ts,
+              );
+              db.updateJob(jobId, { state: 'queued', heartbeat_at: ts });
+            } else {
+              db.mergeJobResult(
+                jobId,
+                {
+                  checkpoint: 'retry_exhausted',
+                  retry_count: nextRetries,
+                  last_error: errMsg,
+                },
+                ts,
+              );
+              db.updateJob(jobId, { state: 'reported', heartbeat_at: ts });
+            }
+            return;
+          }
+
+          const commitDecision = db.transaction(() => {
+            const curJob = db.getJob(jobId);
+            const curPending = curJob?.result?.pending_work as PendingJobWork | undefined;
+            const latestRev =
+              curPending &&
+              curPending.kind === 'wait_reply' &&
+              typeof curPending.replyRev === 'number' &&
+              Number.isFinite(curPending.replyRev)
+                ? curPending.replyRev
+                : 1;
+            if (latestRev > snapshotRev) {
+              db.mergeJobResult(
+                jobId,
+                {
+                  checkpoint: 'followup_merged_rerun',
+                  processed_reply_rev: snapshotRev,
+                  retry_count: 0,
+                },
+                now(),
+              );
+              db.updateJob(jobId, { state: 'running', heartbeat_at: now() });
+              return 'rerun' as const;
+            }
+            db.finalizeWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
+            db.mergeJobResult(
+              jobId,
+              { checkpoint: 'completed', processed_reply_rev: snapshotRev },
+              now(),
+            );
+            db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
+            return 'done' as const;
+          });
+
+          if (commitDecision === 'done') {
+            return;
+          }
+          if (stopping) {
+            db.mergeJobResult(
+              jobId,
+              { checkpoint: 'followup_queued_for_restart', next_retry_at: 0 },
+              now(),
+            );
+            db.updateJob(jobId, { state: 'queued', heartbeat_at: now() });
+            return;
+          }
         }
-        db.mergeJobResult(jobId, { checkpoint: 'completed' }, now());
-        db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
-        return;
       }
 
       case 'star_handoff': {
@@ -1119,22 +1280,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
 
         if (resume.scenario === 's5_spec') {
-          // R5/R6 S5 single-owner guard: if parent spec is already implementing/pr_ready/done, carries
-          // `implementation_owner === targetSpecJobId`, or is in-flight, DO NOT launch a concurrent run!
+          // R5/R6/R8 S5 single-owner guard: deduplicate ONLY when parent is genuinely active/completed;
+          // stranded `awaiting_decision` + `spec_review` bind cards clear stale `implementation_owner` and proceed!
           const targetSpecJobId = String(resume.payload.spec_job_id ?? resume.job_id);
-          const parentJob = db.getJob(targetSpecJobId);
-          const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
-          const parentImplOwner =
-            typeof parentJob?.result?.implementation_owner === 'string'
-              ? parentJob.result.implementation_owner
-              : undefined;
-          if (
-            inFlightSpecJobIds.has(targetSpecJobId) ||
-            parentStage === 'implementing' ||
-            parentStage === 'pr_ready' ||
-            parentImplOwner === targetSpecJobId ||
-            parentJob?.state === 'done'
-          ) {
+          if (isParentSpecActivelyImplementing(targetSpecJobId)) {
             db.mergeJobResult(
               jobId,
               {
@@ -1198,31 +1347,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       episodeGen: opts.episodeGen,
       run: () => executePendingWork(opts.id, opts.work),
     });
-  };
-
-  // Explicit status mapper for S3 Meego continuation outcomes (R3-17)
-  const mapS3ContinuationOutcome = (
-    res: FixJobOutcome,
-  ): { ok: boolean; outcome: 'ok' | 'failed'; error?: string; card?: FixJobOutcome['card'] } => {
-    switch (res.status) {
-      case 'ready':
-      case 'choose':
-      case 'ask':
-        return { ok: true, outcome: 'ok', card: res.card };
-      case 'report':
-      case 'unmatched_repo':
-      case 'skipped_human_activity':
-      case 'skipped_not_assigned':
-      case 'recovered_downgraded':
-      case 'superseded':
-      default:
-        return {
-          ok: false,
-          outcome: 'failed',
-          error: res.failureReason ?? `s3_continuation_${res.status}`,
-          card: res.card,
-        };
-    }
   };
 
   const continuation: ExtendedContinuationHandler = {
@@ -1326,62 +1450,21 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
 
     onWaitReply: async (wait, replyText, replyMsgId) => {
-      // R3-16, R3-17 & R4-13: Finalize wait ONLY on typed continuation success (`mapped.ok === true`,
-      // i.e. `ready | choose | ask` — NEVER on `report`!), releasing the exact claim on failure!
-      const finalizeOwnedWait = (): void => {
-        if (wait.claim_job_id) {
-          db.finalizeWaitContinuation(wait.job_id, wait.after_msg_id, wait.claim_job_id);
-        } else {
-          db.deleteWait(wait.job_id);
-        }
-      };
-      const releaseOwnedWait = (): void => {
+      // Direct fallback entry point (runtime `case 'wait_reply'` calls `executeWaitReplyTurn`
+      // inside its atomic `replyRev` loop).
+      try {
+        await executeWaitReplyTurn(wait, replyText, replyMsgId);
+      } catch (err) {
         if (wait.claim_job_id) {
           db.releaseWaitContinuation(wait.job_id, wait.after_msg_id, wait.claim_job_id);
         }
-      };
-
-      const job = db.getJob(wait.job_id);
-      const card =
-        (job ? cards.get(job.thread_key) : null) ??
-        cards.list().find((c) => c.job_id === wait.job_id) ??
-        null;
-      if (!card) {
-        releaseOwnedWait();
-        throw new Error(`No card found for wait job "${wait.job_id}"`);
+        throw err;
       }
-
-      if (job?.scenario === 's3_meego' && card.detail.meego_url) {
-        const push: ParsedMeegoPush = {
-          chat_id: wait.chat_id,
-          message_id: replyMsgId,
-          url: card.detail.meego_url,
-          item_type: 'issue',
-          item_id: card.detail.meego_id ?? wait.job_id,
-          raw_text: replyText,
-          received_at: now(),
-        };
-        const res = await fixRunner.runMeegoBug(push, {
-          jobId: wait.job_id,
-          channel: card.channel,
-          resumeAnswer: replyText,
-          existingThread: card.codex_thread,
-        });
-        const mapped = mapS3ContinuationOutcome(res);
-        if (mapped.ok) {
-          finalizeOwnedWait();
-          return;
-        }
-        releaseOwnedWait();
-        throw new Error(mapped.error ?? `S3 wait continuation returned ${res.status}`);
+      if (wait.claim_job_id) {
+        db.finalizeWaitContinuation(wait.job_id, wait.after_msg_id, wait.claim_job_id);
+      } else {
+        db.deleteWait(wait.job_id);
       }
-
-      const res = await replyRunner.resumeOnWaitReply(wait, replyText, replyMsgId, card);
-      if (res.status === 'failed') {
-        releaseOwnedWait();
-        throw new Error(`Wait reply continuation failed: ${res.reason ?? 'unknown'}`);
-      }
-      finalizeOwnedWait();
     },
 
     onStartSpec: async (payload) => {
@@ -1506,19 +1589,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
       if (resume.scenario === 's5_spec') {
         const specJobId = String(resume.payload.spec_job_id ?? resume.job_id);
-        const parentJob = db.getJob(specJobId);
-        const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
-        const parentImplOwner =
-          typeof parentJob?.result?.implementation_owner === 'string'
-            ? parentJob.result.implementation_owner
-            : undefined;
-        if (
-          inFlightSpecJobIds.has(specJobId) ||
-          parentStage === 'implementing' ||
-          parentStage === 'pr_ready' ||
-          parentImplOwner === specJobId ||
-          parentJob?.state === 'done'
-        ) {
+        if (isParentSpecActivelyImplementing(specJobId)) {
           return {
             status: 'skipped',
             reason: 'spec_already_implementing',
@@ -1841,16 +1912,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         const lane: BudgetLane = origJob?.scenario === 's3_meego' ? 'fix' : 'reply';
         const scenario: JobScenario = origJob?.scenario ?? 's1_reply';
         const waitJobId = `wait_${wait.job_id}_${replyMsgId}`;
-        const work: PendingJobWork = { kind: 'wait_reply', wait, replyText, replyMsgId };
+        const work: PendingJobWork = { kind: 'wait_reply', wait, replyText, replyMsgId, replyRev: 1 };
 
         const inserted = db.transaction(() => {
           const extId = `wait_reply:${wait.job_id}:${replyMsgId}`;
           if (db.getEventByExtId(extId)) return false;
 
           // R4-13: If a queued/retrying/running continuation ALREADY reserves this outbound wait anchor,
-          // record the follow-up reply's dedup event and append/combine its text into the existing
-          // continuation's `pending_work.replyText` in ONE SQLite tx so neither reply is lost and
-          // Reply #2 NEVER displaces Reply #1!
+          // record the follow-up reply's dedup event, append its text into the existing continuation's
+          // `pending_work.replyText`, and monotonically bump `replyRev` in ONE SQLite tx so neither
+          // reply is lost (even if the continuation is mid-flight!) and Reply #2 NEVER displaces Reply #1!
           const existingCont = db.findActiveWaitContinuation(wait.job_id, wait.after_msg_id);
           if (existingCont) {
             const evRes = db.insertEvent({
@@ -1881,6 +1952,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               const extraIds = Array.isArray(prevWork.extraReplyMsgIds)
                 ? [...prevWork.extraReplyMsgIds, replyMsgId]
                 : [replyMsgId];
+              const nextRev =
+                (typeof prevWork.replyRev === 'number' && Number.isFinite(prevWork.replyRev)
+                  ? prevWork.replyRev
+                  : 1) + 1;
               db.mergeJobResult(
                 existingCont.id,
                 {
@@ -1888,6 +1963,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                     ...prevWork,
                     replyText: combinedText,
                     extraReplyMsgIds: extraIds,
+                    replyRev: nextRev,
                   },
                 },
                 now(),
@@ -2486,7 +2562,21 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
-  // R3-14, R4-13 & R5 S5 single-owner restart recovery:
+  // R3-14, R4-13 & R5/R8 S5 single-owner restart recovery:
+  // First reconcile any stranded Round 7 bind-card parents in `awaiting_decision` + `spec_review`
+  // carrying a stale `implementation_owner` so binding a repo after upgrade proceeds cleanly!
+  for (const awaitingJob of db.listAllJobsByStates(['awaiting_decision'])) {
+    if (awaitingJob.scenario !== 's5_spec') continue;
+    const awaitingSess = awaitingJob.result?.spec_session as { stage?: string } | undefined;
+    if (awaitingSess?.stage === 'spec_review' && awaitingJob.result?.implementation_owner != null) {
+      db.mergeJobResult(
+        awaitingJob.id,
+        { implementation_owner: null, checkpoint: 'reconciled_stale_impl_owner_on_restart' },
+        now(),
+      );
+    }
+  }
+
   // Order non-`repo_bound` jobs BEFORE `repo_bound` child jobs so parent `s5_spec` implementing jobs
   // claim durable ownership first and redundant child `repo_bound` jobs are deduplicated cleanly!
   const resumedQueuedJobIds: string[] = [];
@@ -2554,7 +2644,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       if (specSess?.stage === 'pr_ready') {
         resumedSpecJobIds.add(job.id);
       }
-      db.mergeJobResult(job.id, { pending_work: null, checkpoint: 'preserved_spec_session_on_restart' }, now());
+      db.mergeJobResult(
+        job.id,
+        {
+          pending_work: null,
+          ...(specSess?.stage === 'spec_review' ? { implementation_owner: null } : {}),
+          checkpoint: 'preserved_spec_session_on_restart',
+        },
+        now(),
+      );
       db.updateJob(job.id, { state: 'awaiting_decision', heartbeat_at: now() });
       continue;
     }
@@ -2615,23 +2713,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
 
-    // R5/R6 S5 restart single-owner check: deduplicate child `repo_bound` when parent spec is already
-    // resumed / implementing / pr_ready / done / carries implementation_owner so two grill slots NEVER race!
+    // R5/R6/R8 S5 restart single-owner check: deduplicate child `repo_bound` when parent spec is genuinely
+    // resumed / implementing / pr_ready / done, while reconciling stranded `awaiting_decision/spec_review`!
     if (work.kind === 'repo_bound' && work.resume.scenario === 's5_spec') {
       const targetSpecJobId = String(work.resume.payload.spec_job_id ?? work.resume.job_id);
-      const parentJob = db.getJob(targetSpecJobId);
-      const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
-      const parentImplOwner =
-        typeof parentJob?.result?.implementation_owner === 'string'
-          ? parentJob.result.implementation_owner
-          : undefined;
-      if (
-        resumedSpecJobIds.has(targetSpecJobId) ||
-        parentStage === 'implementing' ||
-        parentStage === 'pr_ready' ||
-        parentImplOwner === targetSpecJobId ||
-        parentJob?.state === 'done'
-      ) {
+      if (isParentSpecActivelyImplementing(targetSpecJobId, resumedSpecJobIds)) {
         db.mergeJobResult(
           job.id,
           {

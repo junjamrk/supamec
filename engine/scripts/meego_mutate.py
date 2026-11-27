@@ -261,6 +261,9 @@ def run_mutation(
         max_pages = 50
         exists = False
         exhausted = False
+        seen_comment_ids: set[str] = set()
+        seen_unidentified = 0
+        observed_total: int | None = None
         for page_num in range(1, max_pages + 1):
             path = (
                 f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}"
@@ -310,41 +313,48 @@ def run_mutation(
                 total = _extract_nonneg_int(data.get("total"))
             if total is None:
                 total = _extract_nonneg_int(resp.get("total"))
+            if total is not None:
+                observed_total = total if observed_total is None else max(observed_total, total)
 
-            if has_more is None and total is not None:
-                if total == 0:
-                    has_more = False
-                else:
-                    eff_page_num = (
-                        _extract_nonneg_int(pagination.get("page_num")) if pagination else None
-                    ) or page_num
-                    eff_page_size = (
-                        _extract_nonneg_int(pagination.get("page_size")) if pagination else None
-                    ) or page_size
-                    if eff_page_num < 1:
-                        eff_page_num = page_num
-                    if eff_page_size < 1:
-                        eff_page_size = page_size
-                    covered = (eff_page_num - 1) * eff_page_size + len(items)
-                    has_more = total > covered
-
+            prev_unique_seen = len(seen_comment_ids) + seen_unidentified
             for entry in items:
                 if isinstance(entry, dict):
                     cid = _extract_comment_id(entry)
-                    if cid and cid == comment_id:
-                        exists = True
-                        break
+                    if cid:
+                        if cid == comment_id:
+                            exists = True
+                            break
+                        seen_comment_ids.add(cid)
+                    else:
+                        seen_unidentified += 1
+                else:
+                    seen_unidentified += 1
             if exists:
                 break
-            # R4-07: Only confirmed exhaustion establishes absence!
-            # Honor SDK top-level `pagination` (`total`, `page_num`, `page_size`) & `has_more`.
-            # If server claims more comments exist (`has_more is True`) yet returns an empty page,
-            # abort with `exhausted = False` -> `status: "uncertain"`!
+
+            unique_seen = len(seen_comment_ids) + seen_unidentified
+            made_progress = unique_seen > prev_unique_seen
+
+            # R4-07: Only confirmed full listing establishes absence!
+            # Track cumulative distinct items actually delivered (`unique_seen`) against advertised
+            # `observed_total` rather than assuming `(page_num - 1) * page_size + len(items)` was delivered.
+            if observed_total is not None:
+                if unique_seen < observed_total:
+                    if len(items) == 0 or not made_progress or has_more is False:
+                        break
+                    continue
+                if has_more is True:
+                    if len(items) == 0 or not made_progress:
+                        break
+                    continue
+                exhausted = True
+                break
+
             if has_more is True:
-                if len(items) == 0:
+                if len(items) == 0 or not made_progress:
                     break
                 continue
-            if has_more is False or (has_more is None and total is None and len(items) < page_size):
+            if has_more is False or (has_more is None and len(items) < page_size):
                 exhausted = True
                 break
         if not exists and not exhausted:

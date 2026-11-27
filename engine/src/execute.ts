@@ -351,9 +351,16 @@ interface RepoIdentity {
 function normalizeGitHost(rawHost: string, protocol?: string): string {
   let h = rawHost.trim().toLowerCase();
   if (!h) return '';
-  if (protocol === 'ssh:' && h.endsWith(':22')) h = h.slice(0, -3);
-  if (h.endsWith(':443')) h = h.slice(0, -4);
-  if (h.endsWith(':80')) h = h.slice(0, -3);
+  // R4-08: Only strip a scheme's OWN default port so non-default ports (e.g. `https://forge.example:80/...`
+  // or `http://forge.example:443/...`) are NEVER collapsed to default-port hosts!
+  const proto = protocol?.trim().toLowerCase();
+  if (proto === 'https:') {
+    if (h.endsWith(':443')) h = h.slice(0, -4);
+  } else if (proto === 'http:') {
+    if (h.endsWith(':80')) h = h.slice(0, -3);
+  } else if (proto === 'ssh:') {
+    if (h.endsWith(':22')) h = h.slice(0, -3);
+  }
   return h;
 }
 
@@ -375,25 +382,26 @@ function extractHostFromUrl(rawUrl: string): string | undefined {
 }
 
 function extractRepoIdentityFromRemoteUrl(rawUrl: string): RepoIdentity | undefined {
-  const trimmed = rawUrl.trim().replace(/\.git$/i, '');
+  const trimmed = rawUrl.trim().replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '');
   if (!trimmed) return undefined;
-  // SCP-style SSH form: git@git.corp.example:acme/shop
+  // SCP-style SSH form: git@git.corp.example:group-a/team/shop
   const ssh = trimmed.match(/^[^@\s/]+@([^:\s/]+):\/?(.+)$/);
   if (ssh?.[1] && ssh[2]) {
     const host = normalizeGitHost(ssh[1], 'ssh:');
     const parts = ssh[2].split('/').filter(Boolean);
     if (host && parts.length >= 2) {
-      const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+      // R4-08: Preserve FULL namespace path segments (e.g. GitLab nested groups `group-a/team/shop`).
+      const slug = parts.join('/').toLowerCase();
       return { host, slug, full: `${host}/${slug}` };
     }
   }
-  // URL form: https://git.corp.example/acme/shop or ssh://git@git.corp.example:22/acme/shop
+  // URL form: https://git.corp.example/group-a/team/shop or ssh://git@git.corp.example:22/group-a/team/shop
   try {
     const u = new URL(trimmed);
     const host = normalizeGitHost(u.host, u.protocol);
     const parts = u.pathname.split('/').filter(Boolean);
     if (host && parts.length >= 2) {
-      const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+      const slug = parts.join('/').toLowerCase();
       return { host, slug, full: `${host}/${slug}` };
     }
   } catch {
@@ -403,19 +411,23 @@ function extractRepoIdentityFromRemoteUrl(rawUrl: string): RepoIdentity | undefi
 }
 
 function parseRepoIdentitySpec(raw: string): RepoIdentity | undefined {
-  const trimmed = raw.trim().replace(/\.git$/i, '');
+  const trimmed = raw.trim().replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '');
   if (!trimmed) return undefined;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || /^[^@\s/]+@[^:\s/]+:/.test(trimmed)) {
     return extractRepoIdentityFromRemoteUrl(trimmed);
   }
   const parts = trimmed.split('/').filter(Boolean);
-  if (parts.length >= 3 && (parts[0]!.includes('.') || parts[0]!.includes(':') || parts[0]!.toLowerCase() === 'localhost')) {
+  if (
+    parts.length >= 3 &&
+    (parts[0]!.includes('.') || parts[0]!.includes(':') || parts[0]!.toLowerCase() === 'localhost')
+  ) {
     const host = normalizeGitHost(parts[0]!);
-    const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+    // R4-08: Preserve FULL namespace path after host (`forge.example/group-a/team/shop`).
+    const slug = parts.slice(1).join('/').toLowerCase();
     return host ? { host, slug, full: `${host}/${slug}` } : { slug, full: slug };
   }
   if (parts.length >= 2) {
-    const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+    const slug = parts.join('/').toLowerCase();
     return { slug, full: slug };
   }
   return undefined;
@@ -447,10 +459,9 @@ function extractPrUrlDetails(rawUrl: string): {
       ? prefixSegments.slice(0, -1)
       : prefixSegments;
   const repoHost = normalizeGitHost(parsedUrl.host, parsedUrl.protocol) || undefined;
+  // R4-08: Preserve FULL namespace path (`group-a/team/shop`, NEVER truncating to last 2 segments!)
   const repoSlug =
-    cleanedPrefix.length >= 2
-      ? `${cleanedPrefix[cleanedPrefix.length - 2]}/${cleanedPrefix[cleanedPrefix.length - 1]}`.toLowerCase()
-      : undefined;
+    cleanedPrefix.length >= 2 ? cleanedPrefix.join('/').toLowerCase() : undefined;
   const repoFull = repoHost && repoSlug ? `${repoHost}/${repoSlug}` : undefined;
   return {
     pr_id: match[2],
@@ -491,14 +502,22 @@ function extractRepoIdentityFromRepoObject(
   fallbackHost?: string,
 ): RepoIdentity | undefined {
   if (!repoObj) return undefined;
-  const explicitUrl = extractStringField(repoObj, ['url', 'html_url', 'web_url', 'http_url_to_repo', 'ssh_url_to_repo']);
+  const explicitUrl = extractStringField(repoObj, [
+    'html_url',
+    'web_url',
+    'http_url_to_repo',
+    'ssh_url_to_repo',
+    'url',
+  ]);
   const urlIdentity = explicitUrl ? extractRepoIdentityFromRemoteUrl(explicitUrl) : undefined;
   const explicitHost = explicitUrl ? extractHostFromUrl(explicitUrl) : undefined;
 
   const fullName = extractStringField(repoObj, ['full_name', 'nameWithOwner', 'path_with_namespace']);
   let slug: string | undefined;
   if (fullName && fullName.includes('/')) {
-    slug = fullName.toLowerCase();
+    slug = fullName.split('/').filter(Boolean).join('/').toLowerCase();
+  } else if (urlIdentity?.slug) {
+    slug = urlIdentity.slug;
   } else {
     const repoName = extractStringField(repoObj, ['name']);
     const embeddedOwner =
@@ -509,8 +528,6 @@ function extractRepoIdentityFromRepoObject(
       (ownerObj ? extractStringField(ownerObj, ['login', 'name', 'username']) : undefined) ?? embeddedOwner;
     if (owner && repoName) {
       slug = `${owner}/${repoName}`.toLowerCase();
-    } else if (urlIdentity?.slug) {
-      slug = urlIdentity.slug;
     }
   }
   if (!slug) return undefined;
@@ -2473,9 +2490,26 @@ export class ActionExecutor {
     }
     const parsedExplicit = parseRepoIdentitySpec(explicitStr);
     if (!parsedExplicit) {
-      return undefined;
+      throw new UnknownOutcomeError(
+        `Invalid explicit repo_slug "${explicitStr}" cannot be verified against origin repository`,
+        { explicit_repo_slug: explicitStr, origin_repo: originId?.full },
+      );
     }
-    if (!parsedExplicit.host && originId?.host && parsedExplicit.slug === originId.slug) {
+    if (originId) {
+      // R4-08: Explicit repo_slug MUST NEVER override or drop a known origin host/port/namespace!
+      const conflict = parsedExplicit.host
+        ? parsedExplicit.full !== originId.full
+        : parsedExplicit.slug !== originId.slug;
+      if (conflict) {
+        throw new UnknownOutcomeError(
+          `Explicit repo_slug "${explicitStr}" conflicts with origin repository "${originId.full}"`,
+          {
+            explicit_repo_slug: explicitStr,
+            explicit_parsed: parsedExplicit.full,
+            origin_repo: originId.full,
+          },
+        );
+      }
       return originId;
     }
     return parsedExplicit;

@@ -134,6 +134,8 @@ export interface PersistedRepoWorkspaceProgress {
   headSha: string;
   /** R4-05: Exact immutable Git tree SHA that passed tests, lint, and dual-axis review. */
   reviewedTreeSha?: string;
+  /** R4-17: Sorted canonical gate fingerprints (`serviceId::test_cmd::lint_cmd`) verified on `reviewedTreeSha`. */
+  reviewedGateFingerprints?: string[];
   prTitle: string;
   prBody: string;
   prSummary: string;
@@ -141,6 +143,10 @@ export interface PersistedRepoWorkspaceProgress {
   completedTicketIds: string[];
   /** R4-17: Content+repo hashes of completed tickets so duplicate/modified tickets cannot inherit completion. */
   completedTicketKeys?: string[];
+}
+
+function serviceGateFingerprint(svc: ServiceConfig): string {
+  return `${svc.id}::${(svc.test_cmd ?? '').trim()}::${(svc.lint_cmd ?? '').trim()}`;
 }
 
 export interface SpecSessionState {
@@ -1933,8 +1939,17 @@ export class SpecJobRunner {
         };
       }
 
+      const prevReviewedTree = ws.reviewedTreeSha;
+      const ticketGateFp = serviceGateFingerprint(service);
       ws.headSha = bp.commitSha;
       ws.reviewedTreeSha = ticketReviewedTree;
+      if (prevReviewedTree && prevReviewedTree === ticketReviewedTree) {
+        const merged = new Set(ws.reviewedGateFingerprints ?? []);
+        merged.add(ticketGateFp);
+        ws.reviewedGateFingerprints = [...merged].sort();
+      } else {
+        ws.reviewedGateFingerprints = [ticketGateFp];
+      }
       ws.prTitle = bp.pr.title;
       ws.prSummary = bp.pr.summary;
       ws.prBody = ws.prBody ? `${ws.prBody}\n\n### ${ticket.id}: ${ticket.title}\n${bp.pr.body}` : bp.pr.body;
@@ -1970,19 +1985,37 @@ export class SpecJobRunner {
         committedTreeSha = '';
       }
 
-      // R4-17: Genuine Round 4 (`608088b`) workspace has persisted `headSha` & `completedTicketIds`
-      // without `reviewedTreeSha`. Revalidate the saved commit across ALL distinct services mapped to `rk`
-      // (every distinct `test_cmd` & `lint_cmd` + exact tree equality + dual-axis parallel review) BEFORE packaging!
+      const repoServices: ServiceConfig[] = [];
+      const seenServiceIds = new Set<string>();
+      for (const r of resolvedTickets) {
+        if (r.repoKey !== rk) continue;
+        if (seenServiceIds.has(r.service.id)) continue;
+        seenServiceIds.add(r.service.id);
+        repoServices.push(r.service);
+      }
+      const requiredGateFingerprints = [
+        ...new Set(repoServices.map((s) => serviceGateFingerprint(s))),
+      ].sort();
+      const needsGateCoverageCheck =
+        repoServices.length > 1 || Array.isArray(ws.reviewedGateFingerprints);
+      const hasAllRequiredGates = (covered: string[] | undefined): boolean => {
+        if (!needsGateCoverageCheck) return true;
+        const set = new Set(covered ?? []);
+        return requiredGateFingerprints.every((fp) => set.has(fp));
+      };
+
+      // R4-17: Revalidate committed tree whenever:
+      // 1. `!ws.reviewedTreeSha` (Round 4 `608088b` checkpoint missing `reviewedTreeSha`), OR
+      // 2. `ws.reviewedTreeSha === committedTreeSha` yet gate coverage across ALL services sharing `rk`
+      //    cannot be established (e.g. Round 7 `107103c` shared-repo checkpoint persisted without
+      //    `reviewedGateFingerprints`, or multi-service repo where a later ticket changed the tree)!
       let revalidationFailure: string | undefined;
-      if (!ws.reviewedTreeSha && committedTreeSha) {
-        const repoServices: ServiceConfig[] = [];
-        const seenServiceIds = new Set<string>();
-        for (const r of resolvedTickets) {
-          if (r.repoKey !== rk) continue;
-          if (seenServiceIds.has(r.service.id)) continue;
-          seenServiceIds.add(r.service.id);
-          repoServices.push(r.service);
-        }
+      const needsRevalidation =
+        Boolean(committedTreeSha) &&
+        (!ws.reviewedTreeSha ||
+          (ws.reviewedTreeSha === committedTreeSha &&
+            !hasAllRequiredGates(ws.reviewedGateFingerprints)));
+      if (needsRevalidation) {
         const primaryService = repoServices[0];
         if (primaryService) {
           const serviceIdsLabel = repoServices.map((s) => s.id).join(', ');
@@ -2004,6 +2037,7 @@ export class SpecJobRunner {
           });
           if (reval.ok && reval.reviewedTreeSha === committedTreeSha) {
             ws.reviewedTreeSha = committedTreeSha;
+            ws.reviewedGateFingerprints = requiredGateFingerprints;
             ws.judgments.push(...reval.judgments);
             session.repoProgress[rk] = ws;
             this.persistSession(session, 'running', { pinned_tickets: pinnedList });
@@ -2013,7 +2047,12 @@ export class SpecJobRunner {
         }
       }
 
-      if (!ws.reviewedTreeSha || committedTreeSha !== ws.reviewedTreeSha) {
+      if (
+        Boolean(revalidationFailure) ||
+        !ws.reviewedTreeSha ||
+        committedTreeSha !== ws.reviewedTreeSha ||
+        !hasAllRequiredGates(ws.reviewedGateFingerprints)
+      ) {
         const errMsg =
           revalidationFailure ??
           `交付物树校验失败 (${ws.serviceId}): committed tree ${committedTreeSha || 'missing'} !== reviewed tree ${ws.reviewedTreeSha ?? 'missing'}`;

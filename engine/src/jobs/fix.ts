@@ -675,7 +675,19 @@ export async function executeParameterizedCommand(
     if (!bin) {
       return { code: 127, stdout: '', stderr: 'empty command binary' };
     }
-    return cmdRunner.run(bin, argv.slice(1), { cwd, timeoutMs });
+    const execArgs = argv.slice(1);
+    // R4-02: Auto-inject `--test-reporter=tap` for `node --test` when no `--test-reporter` is
+    // specified so Node emits structured YAML `failureType` (`hookFailed` vs `testCodeFailure`)!
+    const binBase = basename(bin).toLowerCase();
+    const nodeTestIdx = execArgs.indexOf('--test');
+    if (
+      (binBase === 'node' || binBase === 'node.exe') &&
+      nodeTestIdx >= 0 &&
+      !execArgs.some((a) => a === '--test-reporter' || a.startsWith('--test-reporter='))
+    ) {
+      execArgs.splice(nodeTestIdx + 1, 0, '--test-reporter=tap');
+    }
+    return cmdRunner.run(bin, execArgs, { cwd, timeoutMs });
   }
 
   const { script, positionalArgs } = rewritePlaceholdersToPositional(trimmed, vars, 1);
@@ -769,10 +781,11 @@ function parseExecutedTestOutcomes(output: string): {
   const specIndentsWithChildren = new Set<number>();
   let inSpecFailingSection = false;
   let hasSpecFailingSection = false;
+  let hasNodeSpecMarkers = false;
   const specFailingClassByName = new Map<string, { hasBody: boolean; hasHookOrCancelled: boolean }>();
   const inlineSpecHookNames = new Set<string>();
   const inlineSpecBodyNames = new Set<string>();
-  const specTreeOutcomeIndices: number[] = [];
+  const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i]!;
@@ -850,6 +863,7 @@ function parseExecutedTestOutcomes(output: string): {
       const cleanName = stripTrailingTiming(rawName);
 
       // Parse optional TAP YAML diagnostic block directly following this TAP line
+      let hasYamlBlock = false;
       let yamlType = '';
       let yamlFailureType = '';
       let yamlError = '';
@@ -862,6 +876,7 @@ function parseExecutedTestOutcomes(output: string): {
       if (nextLine !== undefined && /^\s*---\s*$/.test(nextLine)) {
         const yamlIndent = nextLine.length - nextLine.trimStart().length;
         if (yamlIndent > indent) {
+          hasYamlBlock = true;
           let j = i + 2;
           while (j < lines.length) {
             const yRaw = lines[j]!;
@@ -908,12 +923,14 @@ function parseExecutedTestOutcomes(output: string): {
         yamlFailureType === 'filefailure' ||
         isLikelyTestFileName(cleanName);
       // R4-02: Give structured `yamlFailureType` STRICT precedence over error wording!
-      // Genuine body failures (`failureType: 'testCodeFailure'` with e.g. `Error("before balance is incorrect")`)
-      // MUST NOT be discarded because the message happens to contain the word "before"!
+      // When a Node TAP YAML diagnostic block is present on a failing test, REQUIRE a structured
+      // `yamlFailureType` NOT in `NON_BODY_FAILURE_TYPES` (e.g. `testcodefailure`, `assertionerror`)!
       const yamlStack = yamlStackLines.join('\n');
       const isHookOrCancelled = yamlFailureType
         ? NON_BODY_FAILURE_TYPES.has(yamlFailureType)
-        : NODE_CANCELLED_MSG_PATTERN.test(yamlError) || NODE_HOOK_STACK_PATTERN.test(yamlStack);
+        : (!isOk && hasYamlBlock) ||
+          NODE_CANCELLED_MSG_PATTERN.test(yamlError) ||
+          NODE_HOOK_STACK_PATTERN.test(yamlStack);
       const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
       outcomes.push({
@@ -927,9 +944,14 @@ function parseExecutedTestOutcomes(output: string): {
       continue;
     }
 
-    // 4a. `node --test` spec reporter suite header: `▶ suite name`
+    // 4a. `node --test` spec reporter suite header (`▶ suite`), info summary (`ℹ tests`), or location (`test at `)
+    if (/^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(trimmed) || /^test at\s+/.test(trimmed)) {
+      hasNodeSpecMarkers = true;
+      continue;
+    }
     const specHeaderMatch = trimmed.match(/^▶\s+(.+)$/);
     if (specHeaderMatch) {
+      hasNodeSpecMarkers = true;
       inSpecFailingSection = false;
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
@@ -960,6 +982,7 @@ function parseExecutedTestOutcomes(output: string): {
 
     // 4c. `node --test` spec reporter failing summary section header: `✖ failing tests:`
     if (/^✖\s+failing tests:?$/i.test(trimmed)) {
+      hasNodeSpecMarkers = true;
       inSpecFailingSection = true;
       hasSpecFailingSection = true;
       continue;
@@ -974,6 +997,7 @@ function parseExecutedTestOutcomes(output: string): {
       const isPass = nodeSpecMatch[1] === '✔';
       const rest = nodeSpecMatch[2]!.trim();
       const isSkipDirective = /#\s*(?:SKIP|TODO)\b/i.test(rest);
+      const hasTiming = /\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/i.test(rest);
       const cleanName = stripTrailingTiming(
         isSkipDirective ? rest.replace(/\s*#\s*(?:SKIP|TODO).*$/i, '').trim() : rest,
       );
@@ -985,12 +1009,13 @@ function parseExecutedTestOutcomes(output: string): {
       specIndentsWithChildren.delete(indent);
       activeSpecSuiteIndents.delete(indent);
 
-      // R4-02: Scan the indented error/detail block directly below `✖ <name>` (both inline AND inside
-      // `✖ failing tests:`) so `beforeEach`/`before`/`after`/`afterEach` hook failures (`TestHook.run` /
-      // `Suite.runHook` / `Test.runHook` / `failureType: 'hookFailed'`) and parent cancellations are
-      // strictly excluded from executed-leaf evidence!
+      // R4-02: Node's spec reporter strips `failureType`, so arbitrary stack frames (e.g.
+      // `at Immediate.<anonymous>` from an async `beforeEach` rejecting inside `setImmediate`)
+      // CANNOT prove executed-body failure! REQUIRE an explicit structured `failureType:` (NOT in
+      // `NON_BODY_FAILURE_TYPES`) to confirm a Node spec-reporter failure as executed-body!
       let detailHookOrCancelled = false;
       let detailConfirmedBody = false;
+      let hasDetailBlock = false;
       if (!isPass && !isSkipDirective) {
         const detailLines: string[] = [];
         let lastConsumed = i;
@@ -1027,8 +1052,9 @@ function parseExecutedTestOutcomes(output: string): {
           j++;
         }
         i = lastConsumed;
+        hasDetailBlock = detailLines.length > 0;
 
-        if (detailLines.length > 0 || inSpecFailingSection) {
+        if (hasDetailBlock || inSpecFailingSection) {
           const detailBlock = detailLines.join('\n');
           const ftMatch = detailBlock.match(/^\s*failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/m);
           if (ftMatch?.[1]) {
@@ -1038,17 +1064,9 @@ function parseExecutedTestOutcomes(output: string): {
             } else {
               detailConfirmedBody = true;
             }
-          } else if (
-            NODE_HOOK_STACK_PATTERN.test(detailBlock) ||
-            NODE_CANCELLED_MSG_PATTERN.test(detailBlock)
-          ) {
-            detailHookOrCancelled = true;
-          } else if (/^\s*at\s+\S+/m.test(detailBlock)) {
-            detailConfirmedBody = true;
-          } else if (inSpecFailingSection) {
-            // Node spec reporter strips `failureType` on primitive throws / timeouts (e.g. `'setup broke'`,
-            // `'test timed out...'`); without stack-frame or `failureType` evidence we cannot confirm
-            // executed-body failure -> fail closed as non-body!
+          } else {
+            // Unstructured Node spec-reporter detail without `failureType:` (including async
+            // `setImmediate` hook rejections) CANNOT verify test-body execution -> fail closed!
             detailHookOrCancelled = true;
           }
 
@@ -1078,7 +1096,7 @@ function parseExecutedTestOutcomes(output: string): {
         isHookOrCancelled: detailHookOrCancelled,
       });
       if (!inSpecFailingSection && !isPass && !isSkipDirective) {
-        specTreeOutcomeIndices.push(idx);
+        specTreeOutcomes.push({ idx, hasTiming, hasDetail: hasDetailBlock });
       }
       continue;
     }
@@ -1145,10 +1163,10 @@ function parseExecutedTestOutcomes(output: string): {
   }
 
   // R4-02: Propagate Node spec-reporter failure classification from `✖ failing tests:` (and inline
-  // detail blocks) back to duplicate tree-section `✖ <name>` rows so setup/hook/cancelled failures
-  // cannot slip through via the detail-less tree line!
+  // detail blocks / Node spec markers) back to duplicate tree-section `✖ <name>` rows so unstructured
+  // Node spec failures (which omit `failureType`) NEVER pass as executed-body red evidence!
   if (hasSpecFailingSection) {
-    for (const idx of specTreeOutcomeIndices) {
+    for (const { idx } of specTreeOutcomes) {
       const o = outcomes[idx];
       if (!o || o.status !== 'fail') continue;
       const summary = specFailingClassByName.get(o.name);
@@ -1156,11 +1174,13 @@ function parseExecutedTestOutcomes(output: string): {
         o.isHookOrCancelled = true;
       }
     }
-  } else if (inlineSpecHookNames.size > 0) {
-    for (const idx of specTreeOutcomeIndices) {
+  } else {
+    for (const { idx, hasTiming, hasDetail } of specTreeOutcomes) {
       const o = outcomes[idx];
       if (!o || o.status !== 'fail') continue;
-      if (inlineSpecHookNames.has(o.name) && !inlineSpecBodyNames.has(o.name)) {
+      const isNodeSpecRow =
+        hasNodeSpecMarkers || hasTiming || hasDetail || inlineSpecHookNames.has(o.name);
+      if (isNodeSpecRow && !inlineSpecBodyNames.has(o.name)) {
         o.isHookOrCancelled = true;
       }
     }

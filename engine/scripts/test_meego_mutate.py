@@ -493,6 +493,109 @@ class TestMeegoMutate(unittest.TestCase):
         self.assertTrue(res_trunc["uncertain"])
         self.assertEqual(res_trunc["reason"], "comment_listing_incomplete")
 
+    def test_r8_r4_07_check_comment_tracks_cumulative_received_items_not_page_offset(self) -> None:
+        parser = meego_mutate.build_parser()
+
+        # Codex R8 exact probe: page_size=200, total=2; page 1 returns 1 unrelated item, page 2 returns [].
+        # Previous formula `(2 - 1) * 200 + 0 = 200 >= 2` falsely declared exhausted/absent!
+        class ShortPageLargePageSizeClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+                self.pages: list[str] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_r8"}}
+                self.pages.append(path)
+                if "page_num=1" in path:
+                    return {
+                        "err_code": 0,
+                        "data": [{"id": "c_other_1"}],
+                        "pagination": {"page_num": 1, "page_size": 200, "total": 2},
+                    }
+                return {
+                    "err_code": 0,
+                    "data": [],
+                    "pagination": {"page_num": 2, "page_size": 200, "total": 2},
+                }
+
+        args_short = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "c_missing"]
+        )
+        res_short = meego_mutate.run_mutation(
+            args_short, env=self.ENV, client_factory=ShortPageLargePageSizeClient
+        )
+        self.assertFalse(res_short["ok"])
+        self.assertEqual(res_short["status"], "uncertain")
+        self.assertTrue(res_short["uncertain"])
+        self.assertEqual(res_short["reason"], "comment_listing_incomplete")
+        self.assertNotIn("exists", res_short)
+
+        # Duplicate page probe: server ignores page_num and repeats page 1 item on page 2 while total=2 -> uncertain!
+        class RepeatedPageClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+                self.pages: list[str] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_r8_dup"}}
+                self.pages.append(path)
+                return {
+                    "err_code": 0,
+                    "data": [{"id": "c_other_only"}],
+                    "pagination": {"page_num": 1, "page_size": 200, "total": 2},
+                }
+
+        dup_clients: list[RepeatedPageClient] = []
+
+        def make_dup_client(host: str):
+            c = RepeatedPageClient(host)
+            dup_clients.append(c)
+            return c
+
+        res_dup = meego_mutate.run_mutation(args_short, env=self.ENV, client_factory=make_dup_client)
+        self.assertEqual(len(dup_clients[0].pages), 2)
+        self.assertFalse(res_dup["ok"])
+        self.assertEqual(res_dup["status"], "uncertain")
+        self.assertEqual(res_dup["reason"], "comment_listing_incomplete")
+
+        # Complete cumulative coverage across 2 short pages (1 + 1 == total 2) -> confirmed absent (`exists: False`)!
+        class CompleteShortPagesClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_r8_ok"}}
+                if "page_num=1" in path:
+                    return {
+                        "err_code": 0,
+                        "data": [{"id": "c_other_1"}],
+                        "pagination": {"page_num": 1, "page_size": 200, "total": 2},
+                    }
+                return {
+                    "err_code": 0,
+                    "data": [{"id": "c_other_2"}],
+                    "pagination": {"page_num": 2, "page_size": 200, "total": 2},
+                }
+
+        res_ok = meego_mutate.run_mutation(
+            args_short, env=self.ENV, client_factory=CompleteShortPagesClient
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertFalse(res_ok["exists"])
+
 
 if __name__ == "__main__":
     unittest.main()
