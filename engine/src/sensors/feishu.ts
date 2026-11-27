@@ -2050,14 +2050,18 @@ export class FeishuSensor implements FreshnessProbe {
             }
             adj.add(olderId);
           };
-          const canReach = (start: string, target: string): boolean => {
+          const canReachIn = (
+            graph: Map<string, Set<string>>,
+            start: string,
+            target: string,
+          ): boolean => {
             if (start === target) return false;
             const visited = new Set<string>([start]);
             const queue: string[] = [start];
             let head = 0;
             while (head < queue.length) {
               const cur = queue[head++]!;
-              const nexts = newerEdges.get(cur);
+              const nexts = graph.get(cur);
               if (!nexts) continue;
               for (const nxt of nexts) {
                 if (nxt === target) return true;
@@ -2209,19 +2213,43 @@ export class FeishuSensor implements FreshnessProbe {
             }
           }
 
+          // R4-10 (P1 #6): Build the undisputed condensation edge subgraph `undisputedEdges` by
+          // removing every edge `u -> v` that participates in a directed cycle (`canReachIn(newerEdges, v, u)`),
+          // so a disputed intermediate ordering (`C <-> D`) can NEVER certify `B -> C -> D -> A` as `stale`
+          // or `A -> C -> D -> B` as `fresh`, while an undisputed direct edge `B -> A` still proves `stale`!
+          const undisputedEdges = new Map<string, Set<string>>();
+          let hasGraphCycle = false;
+          for (const [u, nexts] of newerEdges) {
+            for (const v of nexts) {
+              if (canReachIn(newerEdges, v, u)) {
+                hasGraphCycle = true;
+                continue;
+              }
+              let adj = undisputedEdges.get(u);
+              if (!adj) {
+                adj = new Set<string>();
+                undisputedEdges.set(u, adj);
+              }
+              adj.add(v);
+            }
+          }
+
           // Final unified transitive reachability verdict across ALL tied self-replies!
           for (const id of allTiedSelfIds) {
-            const sawLater = canReach(id, afterMsgId);
-            const sawEarlier = canReach(afterMsgId, id);
-            if (sawLater && !sawEarlier) {
+            const sawUndisputedLater = canReachIn(undisputedEdges, id, afterMsgId);
+            const sawUndisputedEarlier = canReachIn(undisputedEdges, afterMsgId, id);
+            if (sawUndisputedLater && !sawUndisputedEarlier) {
               return {
                 status: 'stale',
                 reason: fromThreadIds.has(id) ? '你已在飞书话题中手动回复' : '你已在飞书手动回复',
               };
             }
-            if (sawLater && sawEarlier) {
+            if (
+              (canReachIn(newerEdges, id, afterMsgId) && canReachIn(newerEdges, afterMsgId, id)) ||
+              hasGraphCycle
+            ) {
               unresolvedTieReason ??= '跨视图/重叠分页同时间戳消息先后顺序冲突，无法确认新鲜度';
-            } else if (!sawEarlier || ambiguousCoOccurrenceIds.has(id)) {
+            } else if (!sawUndisputedEarlier || ambiguousCoOccurrenceIds.has(id)) {
               unresolvedTieReason ??= '同时间戳消息先后顺序无法确认，无法确认新鲜度';
             }
           }

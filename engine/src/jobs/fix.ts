@@ -649,16 +649,18 @@ export async function executeParameterizedCommand(
             vars,
             existingPositionals.length + 1,
           );
-          const argv = [...preFlags, script, originalArg0, ...existingPositionals, ...positionalArgs];
+          const finalScript = maybeInjectNodeTapReporterInShellScript(script);
+          const argv = [...preFlags, finalScript, originalArg0, ...existingPositionals, ...positionalArgs];
           return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
         }
         const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
+        const finalScript = maybeInjectNodeTapReporterInShellScript(script);
         // R4-26: Preserve original interpreter invocation name (`binToken`, e.g. `sh`, `/bin/sh`, `bash`)
         // as implicit `$0` instead of substituting `_` when no explicit `$0` was passed!
         const argv =
           positionalArgs.length > 0
-            ? [...preFlags, script, binToken, ...positionalArgs]
-            : [...preFlags, script];
+            ? [...preFlags, finalScript, binToken, ...positionalArgs]
+            : [...preFlags, finalScript];
         return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
       }
     }
@@ -680,7 +682,8 @@ export async function executeParameterizedCommand(
   }
 
   const { script, positionalArgs } = rewritePlaceholdersToPositional(trimmed, vars, 1);
-  return cmdRunner.run('sh', ['-c', script, '_', ...positionalArgs], { cwd, timeoutMs });
+  const finalScript = maybeInjectNodeTapReporterInShellScript(script);
+  return cmdRunner.run('sh', ['-c', finalScript, '_', ...positionalArgs], { cwd, timeoutMs });
 }
 
 const BUILD_OR_COLLECTION_ERROR_PATTERNS: RegExp[] = [
@@ -725,6 +728,7 @@ interface ParsedTestOutcome {
   isSuiteAmbiguous?: boolean;
   isHookOrCancelled?: boolean;
   isLoaderOrEnvError?: boolean;
+  tapSegmentIdx?: number;
 }
 
 function stripTrailingTiming(raw: string): string {
@@ -828,6 +832,241 @@ function maybeInjectNodeTapReporter(bin: string, args: string[]): string[] {
   return out;
 }
 
+const SHELL_COMMAND_PREFIX_KEYWORDS = new Set([
+  'then',
+  'do',
+  'else',
+  'elif',
+  '!',
+  'exec',
+  'time',
+  'command',
+]);
+
+/**
+ * R4-02 (P1 #1): Inject `--test-reporter=tap` into `node --test` invocations inside shell scripts
+ * (`sh -c 'node --test ...'` or compound `node --test ... && node --version`) without mutating
+ * quoted strings, comments, or non-test scripts (`node scripts/qa.mjs --test ...`).
+ */
+function maybeInjectNodeTapReporterInShellScript(script: string): string {
+  interface ShellWord {
+    rawStart: number;
+    rawEnd: number;
+    text: string;
+    hasUnquotedEq: boolean;
+    hasQuotesOrEscapes: boolean;
+  }
+  const segments: ShellWord[][] = [];
+  let curSeg: ShellWord[] = [];
+  let i = 0;
+  const n = script.length;
+
+  const flushSeg = (): void => {
+    if (curSeg.length > 0) {
+      segments.push(curSeg);
+      curSeg = [];
+    }
+  };
+
+  while (i < n) {
+    const ch = script[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
+      flushSeg();
+      i++;
+      continue;
+    }
+    if (ch === '&' || ch === '|') {
+      flushSeg();
+      if (i + 1 < n && script[i + 1] === ch) {
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    // Unquoted `#` at the start of a word begins a shell comment until end of line
+    if (ch === '#') {
+      while (i < n && script[i] !== '\n') i++;
+      continue;
+    }
+
+    const rawStart = i;
+    let text = '';
+    let hasUnquotedEq = false;
+    let hasQuotesOrEscapes = false;
+
+    while (i < n) {
+      const c = script[i]!;
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === ';' || c === '(' || c === ')' || c === '{' || c === '}') {
+        break;
+      }
+      if (c === '&' || c === '|') {
+        // Allow inline fd redirections like `2>&1`, `>&2`, `<&0` inside a single word
+        if (i > rawStart && (script[i - 1] === '>' || script[i - 1] === '<') && c === '&') {
+          text += c;
+          i++;
+          continue;
+        }
+        break;
+      }
+      if (c === "'") {
+        hasQuotesOrEscapes = true;
+        i++;
+        while (i < n && script[i] !== "'") {
+          text += script[i]!;
+          i++;
+        }
+        if (i < n) i++;
+        continue;
+      }
+      if (c === '"') {
+        hasQuotesOrEscapes = true;
+        i++;
+        while (i < n && script[i] !== '"') {
+          if (script[i] === '\\' && i + 1 < n) {
+            const nxt = script[i + 1]!;
+            if (nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
+              text += nxt;
+              i += 2;
+              continue;
+            }
+            if (nxt === '\n') {
+              i += 2;
+              continue;
+            }
+          }
+          text += script[i]!;
+          i++;
+        }
+        if (i < n) i++;
+        continue;
+      }
+      if (c === '\\' && i + 1 < n) {
+        hasQuotesOrEscapes = true;
+        const nxt = script[i + 1]!;
+        if (nxt === '\n') {
+          i += 2;
+          continue;
+        }
+        text += nxt;
+        i += 2;
+        continue;
+      }
+      if (c === '=' && !hasQuotesOrEscapes) {
+        hasUnquotedEq = true;
+      }
+      text += c;
+      i++;
+    }
+
+    if (i > rawStart) {
+      curSeg.push({
+        rawStart,
+        rawEnd: i,
+        text,
+        hasUnquotedEq,
+        hasQuotesOrEscapes,
+      });
+    }
+  }
+  flushSeg();
+
+  const isRedirOperatorOnly = (w: ShellWord): boolean =>
+    !w.hasQuotesOrEscapes && /^(?:\d*(?:>>?|<<?-?|<>|>&|<&)|&>>?)$/.test(w.text);
+  const isRedirWithTarget = (w: ShellWord): boolean =>
+    !w.hasQuotesOrEscapes && /^(?:\d*(?:>>?|<<?-?|<>|>&|<&)|&>>?)\S+$/.test(w.text);
+
+  const insertionOffsets: number[] = [];
+
+  for (const words of segments) {
+    let idx = 0;
+    while (idx < words.length) {
+      const w = words[idx]!;
+      if (!w.hasQuotesOrEscapes && SHELL_COMMAND_PREFIX_KEYWORDS.has(w.text)) {
+        idx++;
+        continue;
+      }
+      if (w.hasUnquotedEq && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w.text)) {
+        idx++;
+        continue;
+      }
+      if (isRedirOperatorOnly(w)) {
+        idx += 2;
+        continue;
+      }
+      if (isRedirWithTarget(w)) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+
+    if (idx >= words.length) continue;
+    const binWord = words[idx]!;
+    const binBase = basename(binWord.text).toLowerCase();
+    if (binBase !== 'node' && binBase !== 'node.exe') {
+      continue;
+    }
+
+    let nodeTestWord: ShellWord | null = null;
+    let hasTestReporter = false;
+    for (let j = idx + 1; j < words.length; j++) {
+      const w = words[j]!;
+      if (isRedirOperatorOnly(w)) {
+        j++;
+        continue;
+      }
+      if (isRedirWithTarget(w)) {
+        continue;
+      }
+      const arg = w.text;
+      if (arg === '--') break;
+      if (!arg.startsWith('-') || arg === '-') break;
+      if (
+        arg === '-e' ||
+        arg === '--eval' ||
+        arg === '-p' ||
+        arg === '--print' ||
+        arg.startsWith('--eval=') ||
+        arg.startsWith('--print=')
+      ) {
+        break;
+      }
+      if (arg === '--test') {
+        if (!nodeTestWord) nodeTestWord = w;
+        continue;
+      }
+      if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
+        hasTestReporter = true;
+        if (arg === '--test-reporter') j++;
+        continue;
+      }
+      if (!arg.includes('=') && NODE_OPTIONS_TAKING_VALUE.has(arg)) {
+        j++;
+      }
+    }
+
+    if (nodeTestWord && !hasTestReporter) {
+      insertionOffsets.push(nodeTestWord.rawEnd);
+    }
+  }
+
+  if (insertionOffsets.length === 0) {
+    return script;
+  }
+
+  let out = script;
+  for (let k = insertionOffsets.length - 1; k >= 0; k--) {
+    const pos = insertionOffsets[k]!;
+    out = `${out.slice(0, pos)} --test-reporter=tap${out.slice(pos)}`;
+  }
+  return out;
+}
+
 const CONFIRMED_NODE_BODY_FAILURE_TYPES = new Set([
   'testcodefailure',
   'assertionerror',
@@ -922,6 +1161,7 @@ interface ScannedLine {
   preTap?: boolean;
   inZeroPassTapSegment?: boolean;
   inZeroFailTapSegment?: boolean;
+  tapSegmentIdx?: number;
 }
 
 interface ScannedTestStream {
@@ -937,6 +1177,8 @@ interface ScannedTestStream {
   specSummaryBlocks: NodeSummaryBlock[];
   authoritativeTapBlocks: NodeSummaryBlock[];
   authoritativeSpecBlocks: NodeSummaryBlock[];
+  tapSegmentCount: number;
+  tapSegmentAuthBlocks: Array<NodeSummaryBlock | undefined>;
 }
 
 function parseContiguousNodeSummaryBlocks(
@@ -1189,33 +1431,52 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     specSummaryBlocks.length > 0 ||
     /^\s*ℹ\s+tests\s+\d+\s*$/m.test(nonDiagText) ||
     /^\s*✖\s+failing tests:?\s*$/m.test(nonDiagText);
-  const hasTapStream =
-    !hasNodeSpecFooter &&
-    ((/^[\t ]*TAP version 1[34]\s*$/m.test(nonDiagText) &&
-      (/^[\t ]*(?:ok|not ok)\s+\d+/m.test(nonDiagText) ||
-        /^[\t ]*1\.\.\d+\s*$/m.test(nonDiagText) ||
-        tapSummaryBlocks.length > 0)) ||
-      (/^[\t ]*(?:ok|not ok)\s+\d+(?:\s*-\s*|\s+).+$/m.test(nonDiagText) &&
-        (/^[\t ]*1\.\.\d+\s*$/m.test(nonDiagText) ||
-          tapSummaryBlocks.length > 0 ||
-          /^[\t ]*#\s*(?:tests|pass|fail|skipped|todo)\s+\d+\b/m.test(nonDiagText) ||
-          hadTruncatedYaml)));
-  const isNodeSpecStream =
-    hasNodeSpecFooter ||
-    (!hasTapStream &&
-      (/^\s*▶\s+\S/m.test(nonDiagText) ||
-        /^\s*test at\s+\S/m.test(nonDiagText) ||
-        /^\s*[✔✖⚠]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(nonDiagText)));
 
-  // R4-02 (P0 #2 / P0 #4 / P1 #2): Segment-wise TAP scoping & per-line `goEligible` tracking!
+  // R4-02 (P1 #3): A genuine `TAP version 13/14` stream MUST NOT be reclassified as `spec` by a
+  // stray logged `ℹ tests 1` line (e.g. under `--test-isolation=none --test-reporter=tap`), UNLESS
+  // a complete 8-field Node spec footer appears AFTER the last TAP signal (blocking a spec run from
+  // spoofing a leading TAP document before its real spec footer!).
+  let lastTapSignalIdx = -1;
+  for (const l of nonDiagLines) {
+    if (/^TAP version 1[34]\s*$/.test(l.trimmed) && l.index > lastTapSignalIdx) {
+      lastTapSignalIdx = l.index;
+    }
+  }
+  for (const b of tapSummaryBlocks) {
+    if (b.endLineIdx > lastTapSignalIdx) lastTapSignalIdx = b.endLineIdx;
+  }
+  const hasFullSpecFooterAfterLastTap =
+    lastTapSignalIdx >= 0 &&
+    specSummaryBlocks.some((b) => b.isFullNodeFooter && b.endLineIdx > lastTapSignalIdx);
+  const hasExplicitBanneredTap =
+    !hasFullSpecFooterAfterLastTap &&
+    /^[\t ]*TAP version 1[34]\s*$/m.test(nonDiagText) &&
+    (/^[\t ]*(?:ok|not ok)\s+\d+/m.test(nonDiagText) ||
+      /^[\t ]*1\.\.\d+\s*$/m.test(nonDiagText) ||
+      tapSummaryBlocks.length > 0);
+  const hasBannerlessTap =
+    /^[\t ]*(?:ok|not ok)\s+\d+(?:\s*-\s*|\s+).+$/m.test(nonDiagText) &&
+    (/^[\t ]*1\.\.\d+\s*$/m.test(nonDiagText) ||
+      tapSummaryBlocks.length > 0 ||
+      /^[\t ]*#\s*(?:tests|pass|fail|skipped|todo)\s+\d+\b/m.test(nonDiagText) ||
+      hadTruncatedYaml);
+  const hasTapStream = hasExplicitBanneredTap || (!hasNodeSpecFooter && hasBannerlessTap);
+  const isNodeSpecStream =
+    !hasExplicitBanneredTap &&
+    (hasNodeSpecFooter ||
+      (!hasTapStream &&
+        (/^\s*▶\s+\S/m.test(nonDiagText) ||
+          /^\s*test at\s+\S/m.test(nonDiagText) ||
+          /^\s*[✔✖⚠]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(nonDiagText))));
+
+  // R4-02 (P0 #1 / P0 #2 / P0 #4 / P1 #2): Segment-wise TAP scoping & per-line `goEligible` tracking!
   // - When `hasTapStream` has explicit `TAP version 1[34]` headers, each header opens a distinct
-  //   TAP run segment: lines BEFORE the first header are marked `preTap` (blocking top-level
-  //   `--test-isolation=none` `console.log(...)` spoofs), ONLY the FINAL authoritative summary
-  //   block in each segment counts (blocking mid-run logged 8-field TAP footers), and lines are
-  //   `goEligible` ONLY strictly AFTER a segment's final authoritative footer and BEFORE the next
-  //   `TAP version` header (supporting `TAP -> Go -> TAP` while blocking mid-run `ok fake/pkg`!).
-  // - On `spec` / headerless Node streams, `goEligible` is true only after a completed authoritative
-  //   footer and before the next Node run begins; on pure non-Node streams, every line is eligible.
+  //   TAP run segment (`tapSegmentIdx`): lines BEFORE the first header are `preTap`, ONLY the FINAL
+  //   authoritative summary block in each segment counts, and lines are `goEligible` ONLY strictly
+  //   AFTER a segment's final authoritative footer and BEFORE the next `TAP version` header.
+  // - On `spec` / headerless Node streams, `seenFirstAuthFooter` opens ONLY after an authoritative
+  //   footer that was preceded by at least one real Node test/file/suite row (`sawNodeRowSinceLastFooter`),
+  //   so a bare logged 8-field spec footer can NEVER make a pre-footer Go line eligible!
   const tapHeaderIndices = hasTapStream
     ? nonDiagLines
         .filter((l) => /^TAP version 1[34]\s*$/.test(l.trimmed))
@@ -1223,9 +1484,9 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     : [];
 
   let finalAuthoritativeTapBlocks = authoritativeTapBlocks;
+  const tapSegmentAuthBlocks: Array<NodeSummaryBlock | undefined> = [];
   if (hasTapStream && tapHeaderIndices.length > 0) {
     const firstTapHeaderIdx = tapHeaderIndices[0]!;
-    const segAuthBlocks: Array<NodeSummaryBlock | undefined> = [];
     finalAuthoritativeTapBlocks = [];
     for (let s = 0; s < tapHeaderIndices.length; s++) {
       const segStart = tapHeaderIndices[s]!;
@@ -1235,7 +1496,7 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
       );
       const selected = selectAuthoritativeSummaryBlocks(segCandidates);
       const lastAuth = selected.length > 0 ? selected[selected.length - 1] : undefined;
-      segAuthBlocks.push(lastAuth);
+      tapSegmentAuthBlocks.push(lastAuth);
       if (lastAuth) finalAuthoritativeTapBlocks.push(lastAuth);
     }
 
@@ -1252,7 +1513,8 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
       ) {
         segCursor++;
       }
-      const segAuth = segAuthBlocks[segCursor];
+      line.tapSegmentIdx = segCursor;
+      const segAuth = tapSegmentAuthBlocks[segCursor];
       if (!segAuth) {
         line.goEligible = false;
         continue;
@@ -1281,6 +1543,7 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     const isNodeStream = isNodeSpecStream || hasTapStream;
     let insideNodeRun = false;
     let seenFirstAuthFooter = false;
+    let sawNodeRowSinceLastFooter = false;
     for (const line of nonDiagLines) {
       if (!isNodeStream) {
         line.goEligible = true;
@@ -1295,20 +1558,28 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
         line.goEligible = false;
         if (authFooterEndSet.has(line.index)) {
           insideNodeRun = false;
-          seenFirstAuthFooter = true;
+          if (sawNodeRowSinceLastFooter) {
+            seenFirstAuthFooter = true;
+          }
+          sawNodeRowSinceLastFooter = false;
         } else {
           insideNodeRun = true;
         }
         continue;
       }
-      const startsNodeRun =
-        /^TAP version 1[34]\s*$/.test(t) ||
-        /^#\s*Subtest:\s*/.test(t) ||
-        /^(?:not ok|ok)\s+\d+(?:\s|$)/.test(t) ||
-        /^1\.\.\d+\s*$/.test(t) ||
+      const isNodeResultRow =
         /^▶\s+/.test(t) ||
         /^[✔✖⚠]\s+/.test(t) ||
         /^[﹣−-]\s+.+?\s+#\s*(?:SKIP|TODO)\b/i.test(t) ||
+        /^(?:not ok|ok)\s+\d+(?:\s|$)/.test(t);
+      if (isNodeResultRow) {
+        sawNodeRowSinceLastFooter = true;
+      }
+      const startsNodeRun =
+        isNodeResultRow ||
+        /^TAP version 1[34]\s*$/.test(t) ||
+        /^#\s*Subtest:\s*/.test(t) ||
+        /^1\.\.\d+\s*$/.test(t) ||
         /^test at\s+/.test(t) ||
         /^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(t);
       if (startsNodeRun) {
@@ -1333,6 +1604,8 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     specSummaryBlocks,
     authoritativeTapBlocks: finalAuthoritativeTapBlocks,
     authoritativeSpecBlocks,
+    tapSegmentCount: hasTapStream ? tapHeaderIndices.length : 0,
+    tapSegmentAuthBlocks,
   };
 }
 
@@ -1342,17 +1615,32 @@ function parseExecutedTestOutcomes(
 ): {
   outcomes: ParsedTestOutcome[];
   goJsonPackagePasses: number;
+  goJsonPackagePassLineIndices: number[];
+  tapIntegrityViolation: boolean;
   scanned: ScannedTestStream;
 } {
   const outcomes: ParsedTestOutcome[] = [];
-  let goJsonPackagePasses = 0;
+  const goJsonPackagesWithNoTests = new Set<string>();
+  const goJsonPackagesWithTestPass = new Set<string>();
+  const goJsonPackagePassRecords: Array<{ pkg: string; lineIdx: number }> = [];
   // R4-02: Strip ANSI escape sequences FIRST so `FORCE_COLOR=1` codes before `ℹ tests`,
   // `✖ failing tests:`, `▶`, `✔`, `✖` can NEVER defeat stream format detection!
   const cleanOutput = stripAnsi(output);
   const scanned = preScanned ?? scanTestStream(cleanOutput);
   const { rawLines, hasTapStream, isNodeSpecStream } = scanned;
 
-  // TAP subtest & Node spec-reporter nesting state
+  // TAP subtest, scope-stack integrity validator, & Node spec-reporter nesting state
+  interface TapScopeState {
+    seq: number;
+    count: number;
+    planned?: number;
+    planWasTrailing: boolean;
+  }
+  const tapScopes = new Map<number, TapScopeState>();
+  let tapIntegrityViolation = false;
+  let currentTapSeg = -1;
+  let segNonSuitePassCount = 0;
+  let segNonSuiteFailCount = 0;
   const activeTapSubtestIndents = new Set<number>();
   const tapIndentsWithChildren = new Set<number>();
   const specSuiteHeaders = new Set<string>();
@@ -1363,6 +1651,39 @@ function parseExecutedTestOutcomes(
   let hasNodeSpecMarkers = isNodeSpecStream;
   const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
 
+  const finalizeScopesDeeperThan = (minIndent: number): void => {
+    for (const [ind, scope] of Array.from(tapScopes.entries())) {
+      if (ind > minIndent) {
+        if (scope.planned !== undefined && scope.count !== scope.planned) {
+          tapIntegrityViolation = true;
+        }
+        tapScopes.delete(ind);
+      }
+    }
+  };
+
+  const finalizeTapSegment = (segIdx: number): void => {
+    finalizeScopesDeeperThan(-1);
+    const segAuth =
+      segIdx >= 0
+        ? scanned.tapSegmentAuthBlocks[segIdx]
+        : scanned.authoritativeTapBlocks.length === 1
+          ? scanned.authoritativeTapBlocks[0]
+          : undefined;
+    if (segAuth) {
+      if (segAuth.pass !== undefined && segNonSuitePassCount > segAuth.pass) {
+        tapIntegrityViolation = true;
+      }
+      if (segAuth.fail !== undefined && segNonSuiteFailCount > segAuth.fail) {
+        tapIntegrityViolation = true;
+      }
+    }
+    segNonSuitePassCount = 0;
+    segNonSuiteFailCount = 0;
+    activeTapSubtestIndents.clear();
+    tapIndentsWithChildren.clear();
+  };
+
   const iterLines = scanned.nonDiagLines;
   for (let idxPos = 0; idxPos < iterLines.length; idxPos++) {
     const sc = iterLines[idxPos]!;
@@ -1371,14 +1692,23 @@ function parseExecutedTestOutcomes(
     const indent = sc.indent;
 
     if (sc.goEligible) {
-      // 1. Go `-json` event line
+      // 1. Go `-json` event line (R4-02 P0 #4: track `[no tests to run]` per package so 0-test
+      // packages with `Action: "pass"` NEVER satisfy full green!)
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
           const ev = JSON.parse(trimmed) as Record<string, unknown>;
           const action = typeof ev.Action === 'string' ? ev.Action.toLowerCase() : '';
+          const pkg = typeof ev.Package === 'string' ? ev.Package.trim() : '';
           const testName = typeof ev.Test === 'string' ? ev.Test.trim() : '';
+          if (action === 'output' && pkg && typeof ev.Output === 'string') {
+            if (/testing:\s*warning:\s*no tests to run|\[no tests? to run\]|\[no test files\]/i.test(ev.Output)) {
+              goJsonPackagesWithNoTests.add(pkg);
+            }
+            continue;
+          }
           if (testName) {
             if (action === 'pass') {
+              if (pkg) goJsonPackagesWithTestPass.add(pkg);
               outcomes.push({ runner: 'go', name: testName, status: 'pass' });
             } else if (action === 'fail') {
               outcomes.push({ runner: 'go', name: testName, status: 'fail' });
@@ -1386,8 +1716,8 @@ function parseExecutedTestOutcomes(
               outcomes.push({ runner: 'go', name: testName, status: 'skip' });
             }
             continue;
-          } else if (action === 'pass' && typeof ev.Package === 'string') {
-            goJsonPackagePasses++;
+          } else if (action === 'pass' && pkg) {
+            goJsonPackagePassRecords.push({ pkg, lineIdx: i });
             continue;
           }
         } catch {
@@ -1410,6 +1740,16 @@ function parseExecutedTestOutcomes(
     }
 
     if (!isNodeSpecStream && !sc.preTap) {
+      if (hasTapStream && sc.tapSegmentIdx !== undefined && sc.tapSegmentIdx !== currentTapSeg) {
+        if (currentTapSeg >= 0) {
+          finalizeTapSegment(currentTapSeg);
+        }
+        currentTapSeg = sc.tapSegmentIdx;
+      }
+      if (hasTapStream && /^TAP version 1[34]\s*$/.test(trimmed)) {
+        continue;
+      }
+
       // 3a. TAP `# Subtest: <name>` header & subtest plan `1..N`
       if (/^#\s*Subtest:\s*/.test(trimmed)) {
         for (const parentIndent of activeTapSubtestIndents) {
@@ -1419,15 +1759,37 @@ function parseExecutedTestOutcomes(
         tapIndentsWithChildren.delete(indent);
         continue;
       }
-      if (/^1\.\.\d+$/.test(trimmed)) {
+      const planMatch = trimmed.match(/^1\.\.(\d+)$/);
+      if (planMatch) {
         for (const parentIndent of activeTapSubtestIndents) {
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+        }
+        if (hasTapStream) {
+          const planned = Number(planMatch[1]!);
+          finalizeScopesDeeperThan(indent);
+          let scope = tapScopes.get(indent);
+          if (!scope) {
+            scope = { seq: 0, count: 0, planWasTrailing: false };
+            tapScopes.set(indent, scope);
+          }
+          if (scope.planned !== undefined) {
+            tapIntegrityViolation = true;
+          } else if (scope.count === 0) {
+            scope.planned = planned;
+            scope.planWasTrailing = false;
+          } else {
+            if (scope.count !== planned) {
+              tapIntegrityViolation = true;
+            }
+            scope.planned = planned;
+            scope.planWasTrailing = true;
+          }
         }
         continue;
       }
 
       // 3b. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name` + attached YAML diagnostic block (`  ---` ... `  ...`)
-      const tapMatch = trimmed.match(/^(not ok|ok)\s+\d+(?:\s*-\s*|\s+)(.+)$/);
+      const tapMatch = trimmed.match(/^(not ok|ok)\s+(\d+)(?:\s*-\s*|\s+)(.+)$/);
       if (tapMatch) {
         for (const parentIndent of activeTapSubtestIndents) {
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
@@ -1436,8 +1798,23 @@ function parseExecutedTestOutcomes(
         tapIndentsWithChildren.delete(indent);
         activeTapSubtestIndents.delete(indent);
 
+        if (hasTapStream) {
+          const tapNum = Number(tapMatch[2]!);
+          finalizeScopesDeeperThan(indent);
+          let scope = tapScopes.get(indent);
+          if (!scope) {
+            scope = { seq: 0, count: 0, planWasTrailing: false };
+            tapScopes.set(indent, scope);
+          }
+          if (scope.planWasTrailing || tapNum !== scope.seq + 1) {
+            tapIntegrityViolation = true;
+          }
+          scope.seq = tapNum;
+          scope.count++;
+        }
+
         const isOk = tapMatch[1] === 'ok';
-        const rest = tapMatch[2]!.trim();
+        const rest = tapMatch[3]!.trim();
         const directiveMatch = rest.match(/^(.*?)\s*#\s*(SKIP|TODO)\b/i);
         const rawName = directiveMatch ? directiveMatch[1]!.trim() : rest;
         const cleanName = stripTrailingTiming(rawName);
@@ -1518,6 +1895,11 @@ function parseExecutedTestOutcomes(
           !isOk && isNodeLoaderOrCompileError(yamlCode, yamlName, yamlStackLines);
         const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
+        if (hasTapStream && !isSkip && yamlType !== 'suite' && yamlType !== 'file') {
+          if (isOk) segNonSuitePassCount++;
+          else segNonSuiteFailCount++;
+        }
+
         outcomes.push({
           runner: 'node_tap',
           name: cleanName,
@@ -1526,6 +1908,7 @@ function parseExecutedTestOutcomes(
           isSuite,
           isHookOrCancelled,
           isLoaderOrEnvError,
+          tapSegmentIdx: sc.tapSegmentIdx,
         });
         continue;
       }
@@ -1704,7 +2087,22 @@ function parseExecutedTestOutcomes(
     }
   }
 
-  return { outcomes, goJsonPackagePasses, scanned };
+  if (hasTapStream) {
+    finalizeTapSegment(currentTapSeg);
+  }
+
+  const goJsonPackagePassLineIndices = goJsonPackagePassRecords
+    .filter((r) => !goJsonPackagesWithNoTests.has(r.pkg) || goJsonPackagesWithTestPass.has(r.pkg))
+    .map((r) => r.lineIdx);
+  const goJsonPackagePasses = goJsonPackagePassLineIndices.length;
+
+  return {
+    outcomes,
+    goJsonPackagePasses,
+    goJsonPackagePassLineIndices,
+    tapIntegrityViolation,
+    scanned,
+  };
 }
 
 /**
@@ -1743,6 +2141,110 @@ const LOADER_OR_FILE_FAILURE_PATTERN =
  * - Matches the EXACT executed test identity using runner-specific results (NEVER substring matching!).
  * - Rejects skipped/TODO cases, file-level loader failures, build/compile/collection errors, exit 126/127, and timeouts.
  */
+const NON_NODE_POSITIVE_SUMMARY_PATTERN =
+  /(?:\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/i;
+
+/**
+ * R4-02 (P0 #3 & P1 #2): Structural stream priority selector between `stdout` and `stderr`:
+ * - Scans BOTH streams first so a structured Node TAP/spec stream on `stderr`
+ *   (`--test-reporter=tap --test-reporter-destination=stderr`) ALWAYS takes priority over
+ *   unstructured logs on `stdout` (and vice versa).
+ * - Rejects truncated TAP YAML on EITHER stream, and rejects ambiguous dual TAP streams on both.
+ * - When neither stream is a Node stream, falls back to `stderr` ONLY if `stdout` produced zero
+ *   parsed outcomes, zero Go passes, and (on green) no positive compact summary like pytest's
+ *   `1 passed in 0.01s` (preserving valid stdout summaries accompanied by stderr warnings!).
+ */
+function selectAuthoritativeTestStream(
+  cleanStdout: string,
+  cleanStderr: string,
+  phase: 'red' | 'green',
+  label: string,
+):
+  | { ok: false; reason: string }
+  | {
+      ok: true;
+      activeText: string;
+      activeScanned: ScannedTestStream;
+      activeParsed: ReturnType<typeof parseExecutedTestOutcomes>;
+      stdoutScanned: ScannedTestStream;
+      stderrScanned: ScannedTestStream;
+      useStderrStream: boolean;
+    } {
+  const stdoutScanned = scanTestStream(cleanStdout);
+  const stderrScanned = scanTestStream(cleanStderr);
+  if (stdoutScanned.hadTruncatedYaml || stderrScanned.hadTruncatedYaml) {
+    return {
+      ok: false,
+      reason:
+        phase === 'red'
+          ? `指定红测 "${label}" 的 TAP YAML 诊断输出被截断，无法验证测试结果完整性`
+          : `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${label ? ` (${label})` : ''}`,
+    };
+  }
+
+  const stdoutIsNode = stdoutScanned.hasTapStream || stdoutScanned.isNodeSpecStream;
+  const stderrIsNode = stderrScanned.hasTapStream || stderrScanned.isNodeSpecStream;
+
+  if (stdoutScanned.hasTapStream && stderrScanned.hasTapStream) {
+    return {
+      ok: false,
+      reason: 'stdout 与 stderr 同时包含独立 TAP 流，无法确定权威测试输出',
+    };
+  }
+
+  let useStderrStream = false;
+  let stdoutParsed: ReturnType<typeof parseExecutedTestOutcomes> | undefined;
+
+  if (stdoutIsNode && !stderrIsNode) {
+    useStderrStream = false;
+  } else if (stderrIsNode && !stdoutIsNode) {
+    useStderrStream = true;
+  } else if (stdoutIsNode && stderrIsNode) {
+    useStderrStream = !stdoutScanned.hasTapStream && stderrScanned.hasTapStream;
+  } else {
+    stdoutParsed = parseExecutedTestOutcomes(cleanStdout, stdoutScanned);
+    if (phase === 'green') {
+      const stdoutHasGoPackagePass =
+        stdoutParsed.goJsonPackagePasses > 0 ||
+        stdoutScanned.nonDiagLines.some((l) => l.goEligible && isGoPackagePassLine(l.raw));
+      const stdoutHasNonNodePositiveSummary = NON_NODE_POSITIVE_SUMMARY_PATTERN.test(
+        stdoutScanned.nonDiagText,
+      );
+      useStderrStream =
+        stdoutParsed.outcomes.length === 0 &&
+        stdoutParsed.goJsonPackagePasses === 0 &&
+        !stdoutHasGoPackagePass &&
+        !stdoutHasNonNodePositiveSummary &&
+        cleanStderr.length > 0;
+    } else {
+      useStderrStream = stdoutParsed.outcomes.length === 0 && cleanStderr.length > 0;
+    }
+  }
+
+  const activeText = useStderrStream ? cleanStderr : cleanStdout;
+  const activeScanned = useStderrStream ? stderrScanned : stdoutScanned;
+  const activeParsed = useStderrStream
+    ? parseExecutedTestOutcomes(cleanStderr, stderrScanned)
+    : (stdoutParsed ?? parseExecutedTestOutcomes(cleanStdout, stdoutScanned));
+
+  if (activeParsed.tapIntegrityViolation) {
+    return {
+      ok: false,
+      reason: `TAP 测试编号、计划数或汇总数不一致，疑似日志污染或输出损坏${label ? ` (${label})` : ''}`,
+    };
+  }
+
+  return {
+    ok: true,
+    activeText,
+    activeScanned,
+    activeParsed,
+    stdoutScanned,
+    stderrScanned,
+    useStderrStream,
+  };
+}
+
 export function validateRedTestFailure(
   run: CommandResult,
   expectedTestName?: string,
@@ -1762,57 +2264,29 @@ export function validateRedTestFailure(
     return { ok: false, reason: '红测缺少明确的聚焦测试用例名（expectedTestName 不能为空）' };
   }
 
-  // R4-02 (P0 #4): Parse `stdout` and `stderr` SEPARATELY — NEVER concatenate `stderr` after
-  // `stdout`'s footer so `console.error("--- FAIL: checkout (0.01s)")` can NEVER manufacture red!
+  // R4-02 (P0 #3 / P0 #4): Parse `stdout` and `stderr` separately with structural stream priority!
   const cleanStdout = stripAnsi(run.stdout).trim();
   const cleanStderr = stripAnsi(run.stderr).trim();
   if (!cleanStdout && !cleanStderr) {
     return { ok: false, reason: `红测退出码 ${run.code} 但无任何测试失败输出` };
   }
 
-  const stdoutScanned = scanTestStream(cleanStdout);
-  // R4-02 (P0-1): Unconditionally reject truncated TAP YAML diagnostics
-  if (stdoutScanned.hadTruncatedYaml) {
-    return {
-      ok: false,
-      reason: `指定红测 "${target}" 的 TAP YAML 诊断输出被截断，无法验证测试结果完整性`,
-    };
+  const selected = selectAuthoritativeTestStream(cleanStdout, cleanStderr, 'red', target);
+  if (!selected.ok) {
+    return selected;
   }
-
-  const stdoutParsed = parseExecutedTestOutcomes(cleanStdout, stdoutScanned);
-  // Only fall back to parsing `stderr` as a test stream if `stdout` has NO Node TAP/spec stream
-  // and produced 0 parsed outcomes (preserving Jest/Vitest/Pytest stderr-only runners!).
-  const useStderrStream =
-    !stdoutScanned.hasTapStream &&
-    !stdoutScanned.isNodeSpecStream &&
-    stdoutParsed.outcomes.length === 0 &&
-    cleanStderr.length > 0;
-  const activeText = useStderrStream ? cleanStderr : cleanStdout;
-  const activeScanned = useStderrStream ? scanTestStream(cleanStderr) : stdoutScanned;
-  if (useStderrStream && activeScanned.hadTruncatedYaml) {
-    return {
-      ok: false,
-      reason: `指定红测 "${target}" 的 TAP YAML 诊断输出被截断，无法验证测试结果完整性`,
-    };
-  }
-  const activeParsed = useStderrStream
-    ? parseExecutedTestOutcomes(cleanStderr, activeScanned)
-    : stdoutParsed;
-
-  const { nonDiagText, hasTapStream, isNodeSpecStream } = activeScanned;
+  const { activeText, activeScanned, activeParsed, stdoutScanned, stderrScanned } = selected;
+  const { nonDiagText, hasTapStream, isNodeSpecStream, tapSegmentCount } = activeScanned;
   const { outcomes } = activeParsed;
 
-  // R4-02c: Check `BUILD_OR_COLLECTION_ERROR_PATTERNS` on `cleanStderr` (when not using TAP stderr)
-  // AND on `stdout` (using `nonDiagText` when TAP so literal `"SyntaxError: ..."` inside closed
-  // TAP YAML assertions is not falsely rejected as a compilation error!).
+  // R4-02c: Check `BUILD_OR_COLLECTION_ERROR_PATTERNS` on BOTH streams (using `nonDiagText` on any
+  // TAP stream so literal `"SyntaxError: ..."` inside closed TAP YAML assertions is preserved!).
   const buildCheckSurfaces: string[] = [];
   if (cleanStdout) {
     buildCheckSurfaces.push(stdoutScanned.hasTapStream ? stdoutScanned.nonDiagText : cleanStdout);
   }
   if (cleanStderr) {
-    buildCheckSurfaces.push(
-      useStderrStream && activeScanned.hasTapStream ? activeScanned.nonDiagText : cleanStderr,
-    );
+    buildCheckSurfaces.push(stderrScanned.hasTapStream ? stderrScanned.nonDiagText : cleanStderr);
   }
   for (const surface of buildCheckSurfaces) {
     for (const pat of BUILD_OR_COLLECTION_ERROR_PATTERNS) {
@@ -1845,17 +2319,17 @@ export function validateRedTestFailure(
     return { ok: false, reason: `指定红测 "${target}" 测试汇总显示 0 个失败用例（可能被取消或中止）` };
   }
 
-  // R4-02: ONLY executed leaf tests count — UNCONDITIONALLY exclude file-level (`type: 'file'`, file paths),
-  // suite summaries (`type: 'suite'`, parent wrapping subtests), setup/teardown hook failures or
-  // parent cancellations (`failureType: 'hookFailed'`, `'parent'`, `'cancelled'`), unstructured Node
-  // spec rows, AND structured TAP YAML module/dependency loader & module compile errors!
+  // R4-02 (P0 #1): ONLY executed leaf tests count — exclude file-level, suite summaries, hooks/
+  // cancellations, unstructured Node spec rows, loader/compile errors, AND when multiple `TAP version`
+  // segments exist, accept TAP failures ONLY from the FINAL TAP segment!
   const failedLeafOutcomes = outcomes.filter(
     (o) =>
       o.status === 'fail' &&
       !o.isFileLevel &&
       !o.isSuite &&
       !o.isHookOrCancelled &&
-      !o.isLoaderOrEnvError,
+      !o.isLoaderOrEnvError &&
+      (tapSegmentCount <= 1 || o.runner !== 'node_tap' || o.tapSegmentIdx === tapSegmentCount - 1),
   );
 
   if (failedLeafOutcomes.length === 0) {
@@ -1880,7 +2354,8 @@ export function validateRedTestFailure(
  * P0-04 / R3-02 / R4-02: Verifies on green that tests actually ran & passed!
  * - Rejects exit 0 with empty stdout/stderr or 0 executed tests (`# pass 0`, `# tests 0`, `0 passed`).
  * - Rejects unstructured Node `spec` reporter on BOTH focused and full green (requiring `--test-reporter=tap`).
- * - Parses `stdout` and `stderr` separately so pre-footer `stderr` logs can NEVER spoof Go results.
+ * - Enforces structural stream priority between `stdout` and `stderr`, TAP scope-stack integrity,
+ *   final-TAP-segment authority, and Go JSON `[no tests to run]` rejection.
  * - Focused mode (`mode !== 'full'`): REQUIRES nonempty `expectedTestName`, rejects `# SKIP`/`# TODO`/`SKIPPED`,
  *   excludes `type: 'suite'` / `type: 'file'` container summaries, and requires EXACT leaf test pass match!
  * - Full-suite mode (`mode === 'full'`): accepts structured leaf passes OR genuine Go package passes
@@ -1898,7 +2373,7 @@ export function validateGreenTestExecution(
     return { ok: false, reason: `绿测未通过（exit ${run.code}）` };
   }
 
-  // R4-02 (P0 #4): Parse `stdout` and `stderr` SEPARATELY — NEVER append `stderr` after `stdout`'s footer!
+  // R4-02 (P0 #3 / P0 #4 / P1 #2): Parse `stdout` and `stderr` separately with structural stream priority!
   const cleanStdout = stripAnsi(run.stdout).trim();
   const cleanStderr = stripAnsi(run.stderr).trim();
   if (!cleanStdout && !cleanStderr) {
@@ -1909,70 +2384,52 @@ export function validateGreenTestExecution(
   }
 
   const mode = opts.mode ?? 'focused';
-  const stdoutScanned = scanTestStream(cleanStdout);
-  if (stdoutScanned.hadTruncatedYaml) {
-    return {
-      ok: false,
-      reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
-    };
+  const selected = selectAuthoritativeTestStream(
+    cleanStdout,
+    cleanStderr,
+    'green',
+    expectedTestName ?? '',
+  );
+  if (!selected.ok) {
+    return selected;
   }
-  const stdoutParsed = parseExecutedTestOutcomes(cleanStdout, stdoutScanned);
-  const stdoutHasGoPackagePass =
-    stdoutParsed.goJsonPackagePasses > 0 ||
-    stdoutScanned.nonDiagLines.some((l) => l.goEligible && isGoPackagePassLine(l.raw));
-
-  // Only fall back to parsing `stderr` if `stdout` has NO Node TAP/spec stream, 0 parsed outcomes,
-  // 0 Go JSON package passes, and NO Go package pass!
-  const useStderrStream =
-    !stdoutScanned.hasTapStream &&
-    !stdoutScanned.isNodeSpecStream &&
-    stdoutParsed.outcomes.length === 0 &&
-    stdoutParsed.goJsonPackagePasses === 0 &&
-    !stdoutHasGoPackagePass &&
-    cleanStderr.length > 0;
-  const activeText = useStderrStream ? cleanStderr : cleanStdout;
-  const activeScanned = useStderrStream ? scanTestStream(cleanStderr) : stdoutScanned;
-  if (useStderrStream && activeScanned.hadTruncatedYaml) {
-    return {
-      ok: false,
-      reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
-    };
-  }
-  const activeParsed = useStderrStream
-    ? parseExecutedTestOutcomes(cleanStderr, activeScanned)
-    : stdoutParsed;
-
-  const { nonDiagText, hasTapStream, isNodeSpecStream } = activeScanned;
-  const { outcomes, goJsonPackagePasses } = activeParsed;
+  const { activeText, activeScanned, activeParsed } = selected;
+  const { nonDiagText, hasTapStream, isNodeSpecStream, tapSegmentCount } = activeScanned;
+  const { outcomes, goJsonPackagePasses, goJsonPackagePassLineIndices } = activeParsed;
 
   // R4-02: Exclude file-level entries, suite summaries, and unstructured-spec/invalidated/hook entries!
   const passedOutcomesForFull = outcomes.filter(
     (o) => o.status === 'pass' && !o.isFileLevel && !o.isSuite && !o.isHookOrCancelled,
   );
-  const passedOutcomesForFocused = passedOutcomesForFull.filter((o) => !o.isSuiteAmbiguous);
+  // R4-02 (P0 #1): In focused mode with multiple `TAP version` segments, ONLY outcomes from the
+  // FINAL TAP segment can satisfy the focused target (defeating pre-header logged TAP reports!).
+  const passedOutcomesForFocused = passedOutcomesForFull.filter(
+    (o) =>
+      !o.isSuiteAmbiguous &&
+      (tapSegmentCount <= 1 || o.runner !== 'node_tap' || o.tapSegmentIdx === tapSegmentCount - 1),
+  );
   const fileOrSuiteOnlyPasses = outcomes.filter(
     (o) => o.status === 'pass' && (o.isFileLevel || o.isSuite),
   );
 
-  // R4-02 (P0 #5 & P1 #2): Strict anchored Go package pass (rejecting `[no tests to run]`) over
-  // segment-wise `line.goEligible` lines (pure non-Node OR outside completed Node runs)!
+  // R4-02 (P0 #4 / P0 #5 / P1 #2): Strict anchored Go package pass (rejecting `[no tests to run]`
+  // in both text and JSON) over segment-wise `line.goEligible` lines!
   const hasGoPackagePass =
     goJsonPackagePasses > 0 ||
     activeScanned.nonDiagLines.some((l) => l.goEligible && isGoPackagePassLine(l.raw));
   const hasNonNodePositiveSummary =
     !isNodeSpecStream &&
     !hasTapStream &&
-    /(?:\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/i.test(
-      nonDiagText,
-    );
+    NON_NODE_POSITIVE_SUMMARY_PATTERN.test(nonDiagText);
 
-  // R4-02 (P0 #2): Use parsed authoritative contiguous Node summary blocks (all 8 canonical keys
-  // for full Node footers; standalone or partial logged fragments are ignored when a full footer exists!)
+  // R4-02 (P0 #1 / P0 #2): Use parsed authoritative contiguous Node summary blocks!
   const authSummaryBlocks = isNodeSpecStream
     ? activeScanned.authoritativeSpecBlocks
     : hasTapStream
       ? activeScanned.authoritativeTapBlocks
       : [];
+  const finalAuthSummary =
+    authSummaryBlocks.length > 0 ? authSummaryBlocks[authSummaryBlocks.length - 1] : undefined;
   const hasGenuinePositiveRunnerPass = authSummaryBlocks.some((b) => (b.pass ?? 0) > 0);
   const hasGenuineZeroRunnerPass =
     authSummaryBlocks.length > 0
@@ -1986,6 +2443,29 @@ export function validateGreenTestExecution(
     (!isNodeSpecStream && !hasTapStream && /\b0\s+passed\b|\b0\s+passing\b/i.test(nonDiagText));
 
   if (mode === 'full') {
+    // R4-02 (P0 #1 & P0 #2): If the FINAL authoritative Node footer reports 0 passes (e.g., a
+    // TODO-only run that logged a fake TAP report or fake spec footer + Go line beforehand!),
+    // FAIL CLOSED unless a genuine `goEligible` Go package pass appears strictly AFTER that final footer!
+    if (
+      (isNodeSpecStream || hasTapStream) &&
+      finalAuthSummary &&
+      (finalAuthSummary.pass === 0 || finalAuthSummary.tests === 0)
+    ) {
+      const hasGoPassAfterFinalFooter =
+        goJsonPackagePassLineIndices.some((idx) => idx > finalAuthSummary.endLineIdx) ||
+        activeScanned.nonDiagLines.some(
+          (l) =>
+            l.goEligible &&
+            l.index > finalAuthSummary.endLineIdx &&
+            isGoPackagePassLine(l.raw),
+        );
+      if (!hasGoPassAfterFinalFooter) {
+        return {
+          ok: false,
+          reason: `最终测试汇总显式报告 0 个通过用例：${activeText.slice(0, 160)}`,
+        };
+      }
+    }
     if (hasExplicitRunnerZeroPass && !hasGoPackagePass) {
       return {
         ok: false,

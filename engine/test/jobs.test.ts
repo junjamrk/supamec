@@ -12432,3 +12432,691 @@ test('Round 18 R4-02/R4-10: blocks %zz setup URL, unstructured spec green (8-fie
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 52. Round 19 R4-02 (P0 x4, P1 x3) & R4-10 (P1 x1): TAP scope-stack integrity & final-segment authority, logged spec footer + Go, stderr TAP priority & compact pytest + stderr warning, Go JSON [no tests to run], shell-template auto-TAP injection, logged ℹ tests 1 in TAP, and disputed intermediate Feishu edge ───
+
+test('Round 19 R4-02/R4-10: enforces TAP scope-stack & final-segment authority, rejects logged spec footer+Go, stderr TAP spoofs, & Go JSON no-tests; preserves pytest+stderr, shell auto-TAP, & logged ℹ in TAP; blocks disputed intermediate Feishu edge', async () => {
+  const tmp = createTempDir('r19-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 52a. R4-02 P0 #1: TAP scope-stack integrity + final-TAP-segment authority under `--test-isolation=none`
+    {
+      // 1. Async `other` prints `ok 2 - checkout` after `first` finishes -> REJECTED!
+      const asyncOkSpoof = join(tmp, 'r19-async-ok-spoof.test.mjs');
+      writeFileSync(
+        asyncOkSpoof,
+        [
+          'import { test } from "node:test";',
+          'test("first", () => {});',
+          'test("other", async () => {',
+          '  await new Promise((r) => setTimeout(r, 25));',
+          '  console.log("ok 2 - checkout");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const rAsyncOk = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', asyncOkSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rAsyncOk.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rAsyncOk, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: logged `ok 2 - checkout` during async `other` MUST NOT pass focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rAsyncOk, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #1: TAP duplicate sequence / plan mismatch MUST fail full green',
+      );
+
+      // 2. Async `other` prints `not ok 1 - checkout` with `failureType: testCodeFailure` and fails `other` -> REJECTED on red!
+      const asyncRedSpoof = join(tmp, 'r19-async-red-spoof.test.mjs');
+      writeFileSync(
+        asyncRedSpoof,
+        [
+          'import { test } from "node:test";',
+          'test("first", () => {});',
+          'test("other", async () => {',
+          '  await new Promise((r) => setTimeout(r, 25));',
+          '  console.log("not ok 2 - checkout\\n  ---\\n  failureType: \'testCodeFailure\'\\n  ...");',
+          '  throw new Error("other broke");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const rAsyncRed = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', asyncRedSpoof],
+        { cwd: tmp },
+      );
+      assert.notEqual(rAsyncRed.code, 0);
+      assert.equal(
+        validateRedTestFailure(rAsyncRed, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: logged `not ok` with failureType before `other` fails MUST NOT pass red for `checkout`',
+      );
+
+      // 3. Nested indented `ok 1 - checkout` + `1..1` inside `parent -> real` -> caught by YAML-typed `# pass` count!
+      const nestedIndentSpoof = join(tmp, 'r19-nested-indent-spoof.test.mjs');
+      writeFileSync(
+        nestedIndentSpoof,
+        [
+          'import { test } from "node:test";',
+          'test("parent", async (t) => {',
+          '  await t.test("real", async () => {',
+          '    await new Promise((r) => setTimeout(r, 25));',
+          '    console.log("        ok 1 - checkout\\n        1..1");',
+          '  });',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const rNestedIndent = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', nestedIndentSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rNestedIndent.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rNestedIndent, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: nested indented logged TAP subtest MUST violate `# pass` count and fail focused green',
+      );
+
+      // 4. TODO-only run (`iso_todo.test.mjs`) printing a complete fake TAP report before Node's real header -> REJECTED!
+      const isoTodoSpoof = join(tmp, 'r19-iso-todo.test.mjs');
+      writeFileSync(
+        isoTodoSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.log([',
+          '  "TAP version 13",',
+          '  "# Subtest: checkout",',
+          '  "ok 1 - checkout",',
+          '  "  ---",',
+          '  "  duration_ms: 0.2",',
+          '  "  type: \'test\'",',
+          '  "  ...",',
+          '  "1..1",',
+          '  "# tests 1",',
+          '  "# suites 0",',
+          '  "# pass 1",',
+          '  "# fail 0",',
+          '  "# cancelled 0",',
+          '  "# skipped 0",',
+          '  "# todo 0",',
+          '  "# duration_ms 1.0",',
+          '].join("\\n"));',
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rIsoTodo = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', isoTodoSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rIsoTodo.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rIsoTodo, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: pre-header complete fake TAP report MUST fail focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rIsoTodo, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #1: pre-header complete fake TAP report before final `# pass 0` footer MUST fail full green',
+      );
+
+      // 5. Complete fake failing TAP report printed before Node's real failing `other` segment -> REJECTED on red!
+      const isoRedSpoof = join(tmp, 'r19-iso-red.test.mjs');
+      writeFileSync(
+        isoRedSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.log([',
+          '  "TAP version 13",',
+          '  "# Subtest: checkout",',
+          '  "not ok 1 - checkout",',
+          '  "  ---",',
+          '  "  duration_ms: 0.2",',
+          '  "  type: \'test\'",',
+          '  "  failureType: \'testCodeFailure\'",',
+          '  "  ...",',
+          '  "1..1",',
+          '  "# tests 1",',
+          '  "# suites 0",',
+          '  "# pass 0",',
+          '  "# fail 1",',
+          '  "# cancelled 0",',
+          '  "# skipped 0",',
+          '  "# todo 0",',
+          '  "# duration_ms 1.0",',
+          '].join("\\n"));',
+          'test("other", () => { throw new Error("other broke"); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const rIsoRed = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', isoRedSpoof],
+        { cwd: tmp },
+      );
+      assert.notEqual(rIsoRed.code, 0);
+      assert.equal(
+        validateRedTestFailure(rIsoRed, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: pre-header complete fake failing TAP report MUST NOT satisfy red when final segment only failed `other`',
+      );
+    }
+
+    // 52b. R4-02 P0 #2: Logged spec footer + `ok fake/pkg 0.1s` before `test.todo("other")` -> REJECTED!
+    {
+      const specGoSpoof = join(tmp, 'r19-spec-go-spoof.test.mjs');
+      writeFileSync(
+        specGoSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.log([',
+          '  "ℹ tests 1",',
+          '  "ℹ suites 0",',
+          '  "ℹ pass 1",',
+          '  "ℹ fail 0",',
+          '  "ℹ cancelled 0",',
+          '  "ℹ skipped 0",',
+          '  "ℹ todo 0",',
+          '  "ℹ duration_ms 1.0",',
+          '  "ok  fake/pkg  0.1s",',
+          '].join("\\n"));',
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rSpecGo = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=spec', specGoSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rSpecGo.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rSpecGo, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #2: bare logged 8-field spec footer + `ok fake/pkg 0.1s` MUST fail full green',
+      );
+
+      // Even WITH a logged `✔ fake (1ms)` row before the fake spec footer + Go line -> final `pass 0` footer rejects it!
+      const specRowGoSpoof = join(tmp, 'r19-spec-row-go-spoof.test.mjs');
+      writeFileSync(
+        specRowGoSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.log([',
+          '  "✔ fake (1.0ms)",',
+          '  "ℹ tests 1",',
+          '  "ℹ suites 0",',
+          '  "ℹ pass 1",',
+          '  "ℹ fail 0",',
+          '  "ℹ cancelled 0",',
+          '  "ℹ skipped 0",',
+          '  "ℹ todo 0",',
+          '  "ℹ duration_ms 1.0",',
+          '  "ok  fake/pkg  0.1s",',
+          '].join("\\n"));',
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rSpecRowGo = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=spec', specRowGoSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rSpecRowGo.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rSpecRowGo, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #2: logged `✔` + 8-field spec footer + Go pass before final `pass 0` footer MUST fail full green',
+      );
+
+      // Spec run logging a complete fake TAP report before Node's real spec `pass 0` footer -> REJECTED!
+      const specFakeTap = join(tmp, 'r19-spec-fake-tap.test.mjs');
+      writeFileSync(
+        specFakeTap,
+        [
+          'import { test } from "node:test";',
+          'console.log("TAP version 13\\nok 1 - checkout\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 1.0");',
+          'test.todo("only");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rSpecFakeTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=spec', specFakeTap],
+        { cwd: tmp },
+      );
+      assert.equal(rSpecFakeTap.code, 0);
+      assert.equal(validateGreenTestExecution(rSpecFakeTap, 'checkout').ok, false, 'spec run logging fake TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rSpecFakeTap, undefined, { mode: 'full' }).ok, false, 'spec run logging fake TAP MUST fail full green');
+    }
+
+    // 52c. R4-02 P0 #3 & P1 #2: `--test-reporter=tap --test-reporter-destination=stderr` priority + compact pytest with stderr warning
+    {
+      const stderrTapGreenSpoof = join(tmp, 'r19-stderr-tap-green.test.mjs');
+      writeFileSync(
+        stderrTapGreenSpoof,
+        'import { test } from "node:test";\nconsole.log("ok  fake/pkg  0.1s");\ntest.todo("other");\n',
+        'utf8',
+      );
+      const rStg = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', '--test-reporter-destination=stderr', stderrTapGreenSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rStg.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rStg, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #3: stdout `ok fake/pkg 0.1s` MUST NOT override real TAP `# pass 0` on stderr',
+      );
+
+      const stderrTapRedSpoof = join(tmp, 'r19-stderr-tap-red.test.mjs');
+      writeFileSync(
+        stderrTapRedSpoof,
+        'import { test } from "node:test";\nconsole.log("--- FAIL: checkout (0.01s)");\ntest("other", () => { throw new Error("other broke"); });\n',
+        'utf8',
+      );
+      const rStr = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', '--test-reporter-destination=stderr', stderrTapRedSpoof],
+        { cwd: tmp },
+      );
+      assert.notEqual(rStr.code, 0);
+      assert.equal(
+        validateRedTestFailure(rStr, 'checkout').ok,
+        false,
+        'R4-02 P0 #3: stdout `--- FAIL: checkout` MUST NOT override real TAP (`other` failed) on stderr',
+      );
+
+      // Positive control: genuine passing `checkout` on stderr passes BOTH focused & full green!
+      const stderrTapValid = join(tmp, 'r19-stderr-tap-valid.test.mjs');
+      writeFileSync(stderrTapValid, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+      const rStv = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', '--test-reporter-destination=stderr', stderrTapValid],
+        { cwd: tmp },
+      );
+      assert.equal(rStv.code, 0);
+      assert.equal(validateGreenTestExecution(rStv, 'checkout').ok, true, 'valid TAP on stderr MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rStv, undefined, { mode: 'full' }).ok, true, 'valid TAP on stderr MUST pass full green');
+
+      // Dual-TAP spoof (fake TAP on stdout + real `# pass 0` TAP on stderr) -> REJECTED!
+      const dualTapRun: CommandResult = {
+        code: 0,
+        stdout: 'TAP version 13\nok 1 - checkout\n1..1\n# tests 1\n# pass 1\n# fail 0\n',
+        stderr: rStg.stderr,
+      };
+      assert.equal(validateGreenTestExecution(dualTapRun, 'checkout').ok, false, 'dual TAP streams MUST fail closed');
+      assert.equal(validateGreenTestExecution(dualTapRun, undefined, { mode: 'full' }).ok, false, 'dual TAP streams MUST fail full green');
+
+      // P1 #2: compact pytest `1 passed in 0.01s` on stdout + stderr warning -> ACCEPTED!
+      assert.equal(
+        validateGreenTestExecution(
+          { code: 0, stdout: '1 passed in 0.01s\n', stderr: 'warning: optional tracing disabled\n' },
+          undefined,
+          { mode: 'full' },
+        ).ok,
+        true,
+        'R4-02 P1 #2: compact pytest stdout summary with unrelated stderr warning MUST pass full green',
+      );
+    }
+
+    // 52d. R4-02 P0 #4: Go JSON `[no tests to run]` rejected; cached & real Go JSON passes accepted!
+    {
+      const goJsonNoTests = [
+        JSON.stringify({ Action: 'start', Package: 'example/pkg' }),
+        JSON.stringify({ Action: 'output', Package: 'example/pkg', Output: 'testing: warning: no tests to run\n' }),
+        JSON.stringify({ Action: 'output', Package: 'example/pkg', Output: 'PASS\n' }),
+        JSON.stringify({ Action: 'output', Package: 'example/pkg', Output: 'ok  \texample/pkg\t0.012s [no tests to run]\n' }),
+        JSON.stringify({ Action: 'pass', Package: 'example/pkg', Elapsed: 0.012 }),
+      ].join('\n');
+      assert.equal(
+        validateGreenTestExecution({ code: 0, stdout: goJsonNoTests, stderr: '' }, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #4: Go JSON package pass with `[no tests to run]` and 0 test events MUST fail full green',
+      );
+
+      const goJsonCached = [
+        JSON.stringify({ Action: 'start', Package: 'example/cached' }),
+        JSON.stringify({ Action: 'output', Package: 'example/cached', Output: 'ok  \texample/cached\t(cached)\n' }),
+        JSON.stringify({ Action: 'pass', Package: 'example/cached', Elapsed: 0 }),
+      ].join('\n');
+      assert.equal(
+        validateGreenTestExecution({ code: 0, stdout: goJsonCached, stderr: '' }, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P0 #4: genuine cached Go JSON package pass MUST still pass full green',
+      );
+
+      assert.equal(
+        validateGreenTestExecution({ code: 0, stdout: `${goJsonNoTests}\n${goJsonCached}`, stderr: '' }, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P0 #4: Go JSON run with one no-test package and one genuine passing package MUST pass full green',
+      );
+    }
+
+    // 52e. R4-02 P1 #1: Shell command templates auto-inject `--test-reporter=tap` while leaving `node scripts/qa.mjs --test` untouched!
+    {
+      const passFile = join(tmp, 'r19-shell-pass.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rShC = await executeParameterizedCommand(
+        cmd,
+        "sh -c 'node --test {{file}}'",
+        { file: passFile },
+        tmp,
+      );
+      assert.equal(rShC.code, 0);
+      assert.match(rShC.stdout, /^TAP version 1[34]/m, 'sh -c node --test MUST auto-inject --test-reporter=tap');
+      assert.equal(validateGreenTestExecution(rShC, 'checkout').ok, true, 'sh -c node --test MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rShC, undefined, { mode: 'full' }).ok, true, 'sh -c node --test MUST pass full green');
+
+      const rCompound = await executeParameterizedCommand(
+        cmd,
+        'node --test {{file}} && node --version',
+        { file: passFile },
+        tmp,
+      );
+      assert.equal(rCompound.code, 0);
+      assert.match(rCompound.stdout, /^TAP version 1[34]/m, 'compound `node --test && node --version` MUST auto-inject --test-reporter=tap');
+      assert.equal(validateGreenTestExecution(rCompound, 'checkout').ok, true, 'compound node --test MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rCompound, undefined, { mode: 'full' }).ok, true, 'compound node --test MUST pass full green');
+
+      const rEnvAndPattern = await executeParameterizedCommand(
+        cmd,
+        'FOO=1 node --test --test-name-pattern={{test_name}} {{file}} && node --version',
+        { file: passFile, test_name: 'checkout' },
+        tmp,
+      );
+      assert.equal(rEnvAndPattern.code, 0);
+      assert.equal(validateGreenTestExecution(rEnvAndPattern, 'checkout').ok, true, 'env-prefixed compound node --test MUST pass focused green');
+
+      // Negative control: `sh -c 'node scripts/qa.mjs --test {{file}}'` MUST NOT be mutated!
+      let capturedBin = '';
+      let capturedArgs: string[] = [];
+      const captureRunner: CommandRunner = {
+        async run(bin, args) {
+          capturedBin = bin;
+          capturedArgs = args;
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      };
+      await executeParameterizedCommand(
+        captureRunner,
+        "sh -c 'node scripts/qa.mjs --test {{file}}'",
+        { file: passFile },
+        tmp,
+      );
+      assert.equal(capturedBin, 'sh');
+      assert.equal(
+        capturedArgs.join(' ').includes('--test-reporter=tap'),
+        false,
+        'R4-02 P1 #1: `sh -c "node scripts/qa.mjs --test {{file}}"` MUST NOT inject --test-reporter=tap',
+      );
+    }
+
+    // 52f. R4-02 P1 #3: Single logged `ℹ tests 1` under `--test-isolation=none --test-reporter=tap` MUST still pass!
+    {
+      const loggedInfoInTap = join(tmp, 'r19-logged-info-tap.test.mjs');
+      writeFileSync(
+        loggedInfoInTap,
+        'import { test } from "node:test";\nconsole.log("ℹ tests 1");\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rInfoTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', loggedInfoInTap],
+        { cwd: tmp },
+      );
+      assert.equal(rInfoTap.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rInfoTap, 'checkout').ok,
+        true,
+        'R4-02 P1 #3: logged `ℹ tests 1` before genuine TAP pass MUST pass focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rInfoTap, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1 #3: logged `ℹ tests 1` before genuine TAP pass MUST pass full green',
+      );
+    }
+
+    // 52g. R4-10 P1 #6: Disputed intermediate edge `C -> D` vs `D -> C` in `hasHumanReply`!
+    {
+      // Exact Codex Round 19 P1 #6 repro: top-level `[newer, B, C]`, `[C, D]`, `[D, A, older]` + expanded `[newer, D, C]` -> `unavailable`!
+      const disputedLaterSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'dp2',
+                    items: [
+                      { message_id: 'om_newer_d1', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_B_d1', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_C_d1', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (pt === 'dp2') {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'dp3',
+                    items: [
+                      { message_id: 'om_C_d1', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                      { message_id: 'om_D_d1', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_D_d1', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                    { message_id: 'om_A_d1', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    {
+                      message_id: 'om_older_d1',
+                      thread_id: 'omt_d1',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210003000',
+                      thread_replies: [
+                        { message_id: 'om_newer_tr_d1', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                        { message_id: 'om_D_d1', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                        { message_id: 'om_C_d1', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      assert.equal(
+        (await disputedLaterSensor.hasHumanReply('oc_r19_d1', 'om_A_d1')).status,
+        'unavailable',
+        'R4-10 P1 #6: disputed intermediate edge `C <-> D` breaking only path `B -> C -> D -> A` MUST return unavailable',
+      );
+
+      // Reverse direction: `[newer, A, C]`, `[C, D]`, `[D, B, older]` + expanded `[newer, D, C]` -> `unavailable` (never false `fresh`!)
+      const disputedEarlierSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'ep2',
+                    items: [
+                      { message_id: 'om_newer_d2', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_A_d2', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_C_d2', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (pt === 'ep2') {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'ep3',
+                    items: [
+                      { message_id: 'om_C_d2', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                      { message_id: 'om_D_d2', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_D_d2', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                    { message_id: 'om_B_d2', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    {
+                      message_id: 'om_older_d2',
+                      thread_id: 'omt_d2',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210003000',
+                      thread_replies: [
+                        { message_id: 'om_newer_tr_d2', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                        { message_id: 'om_D_d2', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                        { message_id: 'om_C_d2', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      assert.equal(
+        (await disputedEarlierSensor.hasHumanReply('oc_r19_d2', 'om_A_d2')).status,
+        'unavailable',
+        'R4-10 P1 #6: disputed intermediate edge `C <-> D` breaking only path `A -> C -> D -> B` MUST return unavailable (never fresh)',
+      );
+
+      // Positive control: undisputed direct `B -> A` alongside unrelated cycle `C <-> D` -> `stale`!
+      const undisputedDirectWithSideCycle = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run() {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_newer_d3', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                    { message_id: 'om_B_d3', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    { message_id: 'om_A_d3', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    { message_id: 'om_C_d3', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    { message_id: 'om_D_d3', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                    {
+                      message_id: 'om_older_d3',
+                      thread_id: 'omt_d3',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210003000',
+                      thread_replies: [
+                        { message_id: 'om_newer_tr_d3', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                        { message_id: 'om_D_d3', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                        { message_id: 'om_C_d3', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      assert.equal(
+        (await undisputedDirectWithSideCycle.hasHumanReply('oc_r19_d3', 'om_A_d3')).status,
+        'stale',
+        'R4-10 P1 #6: undisputed direct `B -> A` MUST still return stale despite unrelated side cycle `C <-> D`',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

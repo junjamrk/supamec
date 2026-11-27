@@ -1212,23 +1212,21 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   conflict?: string;
 } {
   // R4-08: Unified PR/MR vs non-PR/MR discriminator handling across outer & nested PR containers
-  // (never inspecting nested user/repo objects like `author.type = "User"`)!
-  const allowedPrMrKinds = new Set([
-    'merge_request',
-    'pull_request',
-    'mergerequest',
-    'pullrequest',
-    'mr',
-    'pr',
-  ]);
+  // with separator-free normalization (`TestCase`, `test_case`, `test-case` -> `testcase`) and
+  // wrapper-envelope vs entity distinction (e.g. `data.__typename: "Query"` wrapping `merge_request`).
+  // Never inspects nested user/repo objects like `author.type = "User"`.
+  const allowedPrMrKinds = new Set(['mergerequest', 'pullrequest', 'mr', 'pr']);
   const disallowedResourceTypes = new Set([
     'issue',
-    'confidential_issue',
+    'confidentialissue',
     'incident',
     'epic',
     'task',
-    'test_case',
-    'work_item',
+    'testcase',
+    'requirement',
+    'objective',
+    'keyresult',
+    'ticket',
     'workitem',
     'bug',
     'story',
@@ -1237,12 +1235,12 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     'commit',
     'snippet',
     'milestone',
-    'wiki_page',
+    'wikipage',
     'pipeline',
     'build',
     'job',
     'push',
-    'tag_push',
+    'tagpush',
     'project',
     'repository',
     'release',
@@ -1250,52 +1248,78 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     'tag',
   ]);
   const normalizeKind = (raw: string): string =>
-    raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+
+  const hasNestedPrOrMr = (o: Record<string, unknown>): boolean =>
+    isPlainObjectRecord(o.pull_request) || isPlainObjectRecord(o.merge_request);
+  const isWrapperContainer = (c: { prefix: string; obj: Record<string, unknown> }): boolean => {
+    if (c.prefix === '') {
+      return isPlainObjectRecord(c.obj.data) || hasNestedPrOrMr(c.obj);
+    }
+    if (c.prefix === 'data.') {
+      return hasNestedPrOrMr(c.obj);
+    }
+    return false;
+  };
 
   let hasExplicitPrOrMrKind = false;
+  const containers = collectPrContainers(obj);
 
-  const issueTypeRead = readStrictScalarValues(obj, 'issue_type', { allowNestedContainers: true });
-  if (issueTypeRead.conflict) {
-    return { hasAuthoritativeNonUrlId: false, conflict: issueTypeRead.conflict };
-  }
-  if (issueTypeRead.values.length > 0) {
-    const first = issueTypeRead.values[0]!;
-    return {
-      hasAuthoritativeNonUrlId: false,
-      conflict: `payload is an issue (${first.label}=${first.value})`,
-    };
-  }
-  for (const strictKindKey of ['object_kind', '__typename', 'typename']) {
-    const kindRead = readStrictScalarValues(obj, strictKindKey, { allowNestedContainers: true });
-    if (kindRead.conflict) {
-      return { hasAuthoritativeNonUrlId: false, conflict: kindRead.conflict };
+  for (const c of containers) {
+    const isWrapper = isWrapperContainer(c);
+
+    const issueTypeRead = readStrictScalarValues(c.obj, 'issue_type', { labelPrefix: c.prefix });
+    if (issueTypeRead.conflict) {
+      return { hasAuthoritativeNonUrlId: false, conflict: issueTypeRead.conflict };
     }
-    for (const entry of kindRead.values) {
-      const norm = normalizeKind(entry.value);
-      if (!allowedPrMrKinds.has(norm)) {
-        return {
-          hasAuthoritativeNonUrlId: false,
-          conflict: `non-PR/MR ${strictKindKey} "${entry.value}" (${entry.label})`,
-        };
+    if (issueTypeRead.values.length > 0) {
+      const first = issueTypeRead.values[0]!;
+      return {
+        hasAuthoritativeNonUrlId: false,
+        conflict: `payload is an issue (${first.label}=${first.value})`,
+      };
+    }
+
+    for (const strictKindKey of ['object_kind', '__typename', 'typename']) {
+      const kindRead = readStrictScalarValues(c.obj, strictKindKey, { labelPrefix: c.prefix });
+      if (kindRead.conflict) {
+        return { hasAuthoritativeNonUrlId: false, conflict: kindRead.conflict };
       }
-      hasExplicitPrOrMrKind = true;
-    }
-  }
-  for (const typeKey of ['resource_type', 'entity_type', 'object_type', 'node_type', 'kind', 'type']) {
-    const typeRead = readStrictScalarValues(obj, typeKey, { allowNestedContainers: true });
-    if (typeRead.conflict) {
-      return { hasAuthoritativeNonUrlId: false, conflict: typeRead.conflict };
-    }
-    for (const entry of typeRead.values) {
-      const norm = normalizeKind(entry.value);
-      if (disallowedResourceTypes.has(norm)) {
-        return {
-          hasAuthoritativeNonUrlId: false,
-          conflict: `non-PR/MR resource type "${entry.value}" (${entry.label})`,
-        };
+      for (const entry of kindRead.values) {
+        const norm = normalizeKind(entry.value);
+        if (disallowedResourceTypes.has(norm)) {
+          return {
+            hasAuthoritativeNonUrlId: false,
+            conflict: `non-PR/MR ${strictKindKey} "${entry.value}" (${entry.label})`,
+          };
+        }
+        if (allowedPrMrKinds.has(norm)) {
+          hasExplicitPrOrMrKind = true;
+        } else if (!isWrapper) {
+          return {
+            hasAuthoritativeNonUrlId: false,
+            conflict: `non-PR/MR ${strictKindKey} "${entry.value}" (${entry.label})`,
+          };
+        }
       }
-      if (allowedPrMrKinds.has(norm)) {
-        hasExplicitPrOrMrKind = true;
+    }
+
+    for (const typeKey of ['resource_type', 'entity_type', 'object_type', 'node_type', 'kind', 'type']) {
+      const typeRead = readStrictScalarValues(c.obj, typeKey, { labelPrefix: c.prefix });
+      if (typeRead.conflict) {
+        return { hasAuthoritativeNonUrlId: false, conflict: typeRead.conflict };
+      }
+      for (const entry of typeRead.values) {
+        const norm = normalizeKind(entry.value);
+        if (disallowedResourceTypes.has(norm)) {
+          return {
+            hasAuthoritativeNonUrlId: false,
+            conflict: `non-PR/MR resource type "${entry.value}" (${entry.label})`,
+          };
+        }
+        if (allowedPrMrKinds.has(norm)) {
+          hasExplicitPrOrMrKind = true;
+        }
       }
     }
   }

@@ -8139,3 +8139,274 @@ describe('Round 18 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 19 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (separator-free kind normalization rejects type="TestCase" and "WorkItem" even with number=7; GraphQL Query envelope wrapping merge_request succeeds on BOTH creation and readback while wrapper __typename="Issue" and unwrapped data.__typename="Query" fail closed)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r19-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T07:35:00+08:00').getTime();
+
+    const originUrl = 'https://gitlab.example.com/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    const repoHeadBase = {
+      head: {
+        ref: 'fix/1',
+        sha: 'aabbccdd1122',
+        repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+      base: {
+        ref: 'main',
+        repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+    };
+
+    try {
+      // Probe 1 (R4-08 P1 #4): Supplied `pr_id: "7"` + readback `{ type: "TestCase", ... }` & `{ type: "WorkItem", ... }`
+      // MUST fail closed as `unknown` with 0 ready calls!
+      for (const badType of ['TestCase', 'WorkItem', 'ConfidentialIssue'] as const) {
+        readbackPayload = {
+          type: badType,
+          id: 900,
+          iid: 7,
+          number: 7,
+          ...repoHeadBase,
+        };
+        const cBadType = await cards.upsert({
+          thread_key: `meego:r19_bad_type_${badType}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`拦截无分隔符类型 ${badType}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: '7',
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const res = await executor.execute({
+          thread_key: cBadType.thread_key,
+          choice: 'pr',
+          payload_sha: cBadType.payload_sha,
+        });
+        assert.equal(res.outcome, 'unknown', `type="${badType}" MUST fail closed as unknown!`);
+      }
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 2 (R4-08 P1 #5): GraphQL Query envelope wrapping a valid nested `merge_request`
+      // MUST succeed on BOTH creation AND readback, invoking `ready --url 7`!
+      const wrappedQueryMr = {
+        data: {
+          __typename: 'Query',
+          merge_request: {
+            __typename: 'MergeRequest',
+            id: 813,
+            iid: 7,
+            ...repoHeadBase,
+          },
+        },
+      };
+      adapterCreateStdout = JSON.stringify(wrappedQueryMr);
+      readbackPayload = wrappedQueryMr;
+
+      const cWrappedCreate = await cards.upsert({
+        thread_key: 'meego:r19_graphql_query_envelope_create',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['GraphQL Query 外层封装创建放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const wrappedCreateRes = await executor.execute({
+        thread_key: cWrappedCreate.thread_key,
+        choice: 'pr',
+        payload_sha: cWrappedCreate.payload_sha,
+      });
+      assert.equal(wrappedCreateRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', '7'],
+      );
+
+      const cWrappedReadback = await cards.upsert({
+        thread_key: 'meego:r19_graphql_query_envelope_readback',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['GraphQL Query 外层封装 Readback 放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const wrappedReadbackRes = await executor.execute({
+        thread_key: cWrappedReadback.thread_key,
+        choice: 'pr',
+        payload_sha: cWrappedReadback.payload_sha,
+      });
+      assert.equal(wrappedReadbackRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', '7'],
+      );
+
+      // Probe 3 & 4 (negative controls):
+      // - `{ data: { __typename: "Issue", merge_request: { __typename: "MergeRequest", ... } } }` -> `unknown`!
+      // - `{ data: { __typename: "Query", id: 900, iid: 7, ... } }` (NO nested merge_request -> `data` is entity!) -> `unknown`!
+      const readyCountBeforeNeg = calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length;
+      for (const [label, negPayload] of [
+        [
+          'wrapper_issue_typename',
+          {
+            data: {
+              __typename: 'Issue',
+              merge_request: {
+                __typename: 'MergeRequest',
+                id: 813,
+                iid: 7,
+                ...repoHeadBase,
+              },
+            },
+          },
+        ],
+        [
+          'unwrapped_query_entity',
+          {
+            data: {
+              __typename: 'Query',
+              id: 900,
+              iid: 7,
+              ...repoHeadBase,
+            },
+          },
+        ],
+      ] as const) {
+        readbackPayload = negPayload;
+        const cNeg = await cards.upsert({
+          thread_key: `meego:r19_neg_${label}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`反例拦截 ${label}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: '7',
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const negRes = await executor.execute({
+          thread_key: cNeg.thread_key,
+          choice: 'pr',
+          payload_sha: cNeg.payload_sha,
+        });
+        assert.equal(negRes.outcome, 'unknown', `${label} MUST fail closed as unknown!`);
+      }
+      assert.equal(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length,
+        readyCountBeforeNeg,
+        'Negative controls must invoke 0 additional ready calls!',
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

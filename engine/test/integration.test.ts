@@ -565,7 +565,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
             : { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..5\n# tests 5\n# pass 5\n# fail 0\n', stderr: '' };
+          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
@@ -1316,7 +1316,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
             : { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..5\n# tests 5\n# pass 5\n# fail 0\n', stderr: '' };
+          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'OK', stderr: '' };
