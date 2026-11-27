@@ -5340,3 +5340,377 @@ describe('Round 10 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 11 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08a (multi-URL --push --all mismatch & unreadable worktree with readable parent fail before push with 0 pushCalls), R4-08b (GHE top-level REST url + html_url succeeds using browser URL; real forge.example/repos/acme/shop namespace preserved), and R4-08c (head.repo.clone_url conflict & headRefOid vs head.sha conflict rejected as unknown)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r11-core-'));
+    const parentRepoDir = join(tmpDir, 'parent-repo');
+    const worktreeDir = join(tmpDir, 'worktree-dir');
+    mkdirSync(parentRepoDir, { recursive: true });
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-27T20:00:00+08:00').getTime();
+
+    let worktreeFetchOut: string | null = 'https://github.com/acme/shop.git\n';
+    let worktreePushOut: string | null =
+      'https://github.com/acme/shop.git\nhttps://github.com/fork/shop.git\n';
+    const parentOriginOut = 'https://github.com/acme/shop.git\n';
+    let prViewPayload: Record<string, unknown> = {};
+
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args, cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          const isPush = args.includes('--push');
+          if (opts?.cwd === parentRepoDir) {
+            return { code: 0, stdout: parentOriginOut, stderr: '' };
+          }
+          const out = isPush ? worktreePushOut : worktreeFetchOut;
+          if (!out) {
+            return { code: 2, stdout: '', stderr: 'fatal: not a git repository' };
+          }
+          return { code: 0, stdout: out, stderr: '' };
+        }
+        if (cmd === 'gh' && args.includes('view')) {
+          return { code: 0, stdout: JSON.stringify(prViewPayload), stderr: '' };
+        }
+        if (cmd === 'gh' && args.includes('ready')) {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    let pushCalls = 0;
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const origPush = wt.pushRefspec!;
+    wt.pushRefspec = async (wtPath, sha, branch) => {
+      pushCalls += 1;
+      return origPush(wtPath, sha, branch);
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe 1 (R4-08a): Second configured push URL in `--push --all` points to `fork/shop` -> 0 pushes!
+      const cMultiPush = await cards.upsert({
+        thread_key: 'meego:r11_multi_push',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['多 Push URL 冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  repo_path: parentRepoDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const multiPushRes = await executor.execute({
+        thread_key: cMultiPush.thread_key,
+        choice: 'pr',
+        payload_sha: cMultiPush.payload_sha,
+      });
+      assert.equal(multiPushRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'Conflicting second push URL MUST fail BEFORE pushRefspec!');
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.cmd === 'git' &&
+            c.args.includes('get-url') &&
+            c.args.includes('--push') &&
+            c.args.includes('--all'),
+        ),
+        'Must query `git remote get-url --push --all origin`!',
+      );
+
+      // Probe 2 (R4-08a): Unreadable worktree origin with readable parent `repo_path` -> MUST fail BEFORE push (NO parent fallback)!
+      worktreeFetchOut = null;
+      worktreePushOut = null;
+      const cNoFallback = await cards.upsert({
+        thread_key: 'meego:r11_no_parent_fallback',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['禁止回退父仓库 Origin'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  repo_path: parentRepoDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const noFallbackRes = await executor.execute({
+        thread_key: cNoFallback.thread_key,
+        choice: 'pr',
+        payload_sha: cNoFallback.payload_sha,
+      });
+      assert.equal(noFallbackRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'Unreadable worktree origin MUST NOT fall back to parent repo_path!');
+
+      // Probe 3 (R4-08b): GHE top-level REST `url` (`/api/v3/repos/acme/shop/pulls/7`) + browser `html_url` SUCCEEDS and passes browser URL to `pr_ready`!
+      worktreeFetchOut = 'https://ghe.corp/acme/shop.git\n';
+      worktreePushOut = 'https://ghe.corp/acme/shop.git\n';
+      prViewPayload = {
+        number: 7,
+        url: 'https://ghe.corp/api/v3/repos/acme/shop/pulls/7',
+        html_url: 'https://ghe.corp/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: {
+            html_url: 'https://ghe.corp/acme/shop',
+            url: 'https://ghe.corp/api/v3/repos/acme/shop',
+            clone_url: 'https://ghe.corp/acme/shop.git',
+            ssh_url: 'git@ghe.corp:acme/shop.git',
+            full_name: 'acme/shop',
+          },
+        },
+        base: {
+          ref: 'main',
+          repo: {
+            html_url: 'https://ghe.corp/acme/shop',
+            url: 'https://ghe.corp/api/v3/repos/acme/shop',
+            full_name: 'acme/shop',
+          },
+        },
+      };
+      const cGheTopUrl = await cards.upsert({
+        thread_key: 'meego:r11_ghe_top_rest',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['GHE 顶层 REST URL 兼容'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const gheTopRes = await executor.execute({
+        thread_key: cGheTopUrl.thread_key,
+        choice: 'pr',
+        payload_sha: cGheTopUrl.payload_sha,
+      });
+      assert.equal(
+        gheTopRes.ok,
+        true,
+        `GHE top-level REST url + html_url MUST succeed, got: ${JSON.stringify(gheTopRes)}`,
+      );
+      const readyGheCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).pop()!;
+      assert.ok(
+        readyGheCall.args.includes('https://ghe.corp/acme/shop/pull/7'),
+        `pr_ready MUST use browser html_url instead of API url, got: ${JSON.stringify(readyGheCall.args)}`,
+      );
+
+      // Probe 4 (R4-08b): Real `repos/` namespace (`https://forge.example/repos/acme/shop`) MUST NOT be stripped!
+      worktreeFetchOut = 'https://forge.example/repos/acme/shop.git\n';
+      worktreePushOut = 'https://forge.example/repos/acme/shop.git\n';
+      prViewPayload = {
+        number: 7,
+        url: 'https://forge.example/repos/acme/shop/pull/7',
+        headRefName: 'fix',
+        headRefOid: 'aabbccdd1122',
+        baseRefName: 'main',
+        headRepository: {
+          url: 'https://forge.example/repos/acme/shop',
+          path_with_namespace: 'repos/acme/shop',
+        },
+      };
+      const cReposNs = await cards.upsert({
+        thread_key: 'meego:r11_repos_namespace',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['真实 repos 命名空间保留'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const reposNsRes = await executor.execute({
+        thread_key: cReposNs.thread_key,
+        choice: 'pr',
+        payload_sha: cReposNs.payload_sha,
+      });
+      assert.equal(
+        reposNsRes.ok,
+        true,
+        `Real repos/acme/shop namespace on forge.example MUST NOT be stripped, got: ${JSON.stringify(reposNsRes)}`,
+      );
+
+      // Probe 5 (R4-08c): `head.repo.clone_url` pointing to `fork/shop` while `html_url` points to `acme/shop` -> REJECTED!
+      worktreeFetchOut = 'https://github.com/acme/shop.git\n';
+      worktreePushOut = 'https://github.com/acme/shop.git\n';
+      prViewPayload = {
+        number: 7,
+        html_url: 'https://github.com/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: {
+            html_url: 'https://github.com/acme/shop',
+            clone_url: 'https://github.com/fork/shop.git',
+            full_name: 'acme/shop',
+          },
+        },
+        base: {
+          ref: 'main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const readyBeforeClone = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cCloneConflict = await cards.upsert({
+        thread_key: 'meego:r11_clone_url_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['clone_url 冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const cloneConflictRes = await executor.execute({
+        thread_key: cCloneConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cCloneConflict.payload_sha,
+      });
+      assert.equal(cloneConflictRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeClone);
+
+      // Probe 6 (R4-08c): Conflicting `headRefOid` vs REST `head.sha` -> REJECTED!
+      prViewPayload = {
+        number: 7,
+        html_url: 'https://github.com/acme/shop/pull/7',
+        headRefOid: 'aabbccdd1122',
+        headRefName: 'fix',
+        baseRefName: 'main',
+        head: {
+          ref: 'fix',
+          sha: 'deadbeef9999',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cShaConflict = await cards.upsert({
+        thread_key: 'meego:r11_sha_alias_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['SHA 别名冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const shaConflictRes = await executor.execute({
+        thread_key: cShaConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cShaConflict.payload_sha,
+      });
+      assert.equal(shaConflictRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeClone);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

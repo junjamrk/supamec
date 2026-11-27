@@ -833,26 +833,43 @@ const CONFIRMED_NODE_BODY_FAILURE_TYPES = new Set([
 const NODE_HOOK_STACK_PATTERN = /\b(?:TestHook\.(?:run|runInAsyncScope)|(?:Suite|Test)\.runHook)\b/;
 const NODE_CANCELLED_MSG_PATTERN = /test did not finish before its parent and was cancelled/i;
 
+function stripAnsi(text: string): string {
+  return text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
 function parseExecutedTestOutcomes(output: string): {
   outcomes: ParsedTestOutcome[];
   goJsonPackagePasses: number;
 } {
   const outcomes: ParsedTestOutcome[] = [];
   let goJsonPackagePasses = 0;
-  const lines = output.split(/\r?\n/);
+  // R4-02: Strip ANSI escape sequences FIRST so `FORCE_COLOR=1` codes before `ℹ tests`,
+  // `✖ failing tests:`, `▶`, `✔`, `✖` can NEVER defeat stream format detection!
+  const cleanOutput = stripAnsi(output);
+  const lines = cleanOutput.split(/\r?\n/);
 
-  // R4-02: Stream-level format isolation!
-  // Detect a Node spec-reporter stream at the stream level (never letting indented error text like
-  // `"  TAP version 13\nnot ok 1 - checkout"` disable detection!). When `isNodeSpecStream` is true,
-  // SKIP all non-spec parsers (Go, TAP, Pytest, Cargo, Jest) for every line in that stream so a
-  // `beforeEach` error quoting nested test output can NEVER spoof an independent failure!
-  const firstNonEmptyLine = lines.find((l) => l.trim().length > 0) ?? '';
-  const startsWithTapVersion = /^TAP version 1[34]\b/.test(firstNonEmptyLine);
+  // R4-02: Unambiguous column-0 stream-level format isolation!
+  // 1. `hasNodeSpecFooter` (`^ℹ tests \d+` or `^✖ failing tests:` at column 0) ALWAYS wins over
+  //    any fake leading `TAP version 13` banner printed before `node --test --test-reporter=spec`!
+  // 2. Column-0 ONLY (`^▶ `, `^test at `, `^[✔✖] ... (ms)`) — so indented `    ▶ checkout stage`
+  //    inside a wrapped TAP YAML `error: |-` block NEVER triggers spec detection!
+  // 3. When `isNodeSpecStream` is true -> run ONLY Node spec-reporter parsing (NEVER Go/TAP/Pytest/Cargo/Jest).
+  // 4. When `hasTapStream` is true -> run ONLY TAP parsing (NEVER Go/Spec/Pytest/Cargo/Jest).
+  const hasNodeSpecFooter =
+    /^ℹ\s+tests\s+\d+/m.test(cleanOutput) ||
+    /^✖\s+failing tests:?$/m.test(cleanOutput);
+  const hasTapStream =
+    /^TAP version 1[34]\s*$/m.test(cleanOutput) &&
+    /^(?:ok|not ok)\s+\d+/m.test(cleanOutput) &&
+    !hasNodeSpecFooter;
   const isNodeSpecStream =
-    !startsWithTapVersion &&
-    (/^✖\s+failing tests:?$/m.test(output) ||
-      /^ℹ\s+tests\s+\d+/m.test(output) ||
-      /^\s*▶\s+\S/m.test(output));
+    hasNodeSpecFooter ||
+    (!hasTapStream &&
+      (/^▶\s+\S/m.test(cleanOutput) ||
+        /^test at\s+\S/m.test(cleanOutput) ||
+        /^[✔✖]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(cleanOutput)));
 
   // TAP subtest & Node spec-reporter nesting state
   const activeTapSubtestIndents = new Set<number>();
@@ -872,7 +889,7 @@ function parseExecutedTestOutcomes(output: string): {
     if (!trimmed) continue;
     const indent = rawLine.length - rawLine.trimStart().length;
 
-    if (!isNodeSpecStream) {
+    if (!isNodeSpecStream && !hasTapStream) {
       // 1. Go `-json` event line
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
@@ -909,7 +926,9 @@ function parseExecutedTestOutcomes(output: string): {
         });
         continue;
       }
+    }
 
+    if (!isNodeSpecStream) {
       // 3a. TAP `# Subtest: <name>` header & subtest plan `1..N`
       if (/^#\s*Subtest:\s*/.test(trimmed)) {
         for (const parentIndent of activeTapSubtestIndents) {
@@ -1007,6 +1026,9 @@ function parseExecutedTestOutcomes(output: string): {
           isSuite,
           isHookOrCancelled,
         });
+        continue;
+      }
+      if (hasTapStream) {
         continue;
       }
     }
@@ -1272,7 +1294,7 @@ export function validateRedTestFailure(
     return { ok: false, reason: '红测缺少明确的聚焦测试用例名（expectedTestName 不能为空）' };
   }
 
-  const combined = `${run.stdout}\n${run.stderr}`.trim();
+  const combined = stripAnsi(`${run.stdout}\n${run.stderr}`).trim();
   if (!combined) {
     return { ok: false, reason: `红测退出码 ${run.code} 但无任何测试失败输出` };
   }
@@ -1342,7 +1364,7 @@ export function validateGreenTestExecution(
     return { ok: false, reason: `绿测未通过（exit ${run.code}）` };
   }
 
-  const combined = `${run.stdout}\n${run.stderr}`.trim();
+  const combined = stripAnsi(`${run.stdout}\n${run.stderr}`).trim();
   if (!combined) {
     return {
       ok: false,

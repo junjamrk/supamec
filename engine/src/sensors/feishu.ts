@@ -353,18 +353,52 @@ export function extractLarkPagination(payload: unknown): LarkPaginationInfo {
   }
   const obj = payload as Record<string, unknown>;
   const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
-  const rawHasMore = obj.has_more ?? obj.hasMore ?? data?.has_more ?? data?.hasMore;
-  const rawToken = obj.page_token ?? obj.pageToken ?? data?.page_token ?? data?.pageToken;
-  const token = typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null;
 
-  // R4-22: When `has_more` / `hasMore` is present (and not null/undefined), REQUIRE strict boolean!
-  // Non-boolean values (`"true"`, `1`, `0`, `{}`) are malformed pagination (NOT exhausted!).
-  if (rawHasMore !== undefined && rawHasMore !== null && typeof rawHasMore !== 'boolean') {
+  // R4-22: Check explicit own-property presence of `has_more` / `hasMore` (including explicit `null`!).
+  // Whenever the key is explicitly present, REQUIRE strict boolean — `null`, `"true"`, `1`, `0`, `{}` are
+  // malformed pagination (`invalid: true`), NEVER exhaustion!
+  const hasOwn = (rec: Record<string, unknown> | undefined, key: string): boolean =>
+    Boolean(rec && Object.prototype.hasOwnProperty.call(rec, key));
+
+  let hasMorePresent = false;
+  let rawHasMore: unknown;
+  if (hasOwn(obj, 'has_more')) {
+    hasMorePresent = true;
+    rawHasMore = obj.has_more;
+  } else if (hasOwn(obj, 'hasMore')) {
+    hasMorePresent = true;
+    rawHasMore = obj.hasMore;
+  } else if (hasOwn(data, 'has_more')) {
+    hasMorePresent = true;
+    rawHasMore = data!.has_more;
+  } else if (hasOwn(data, 'hasMore')) {
+    hasMorePresent = true;
+    rawHasMore = data!.hasMore;
+  }
+
+  let tokenPresent = false;
+  let rawToken: unknown;
+  if (hasOwn(obj, 'page_token')) {
+    tokenPresent = true;
+    rawToken = obj.page_token;
+  } else if (hasOwn(obj, 'pageToken')) {
+    tokenPresent = true;
+    rawToken = obj.pageToken;
+  } else if (hasOwn(data, 'page_token')) {
+    tokenPresent = true;
+    rawToken = data!.page_token;
+  } else if (hasOwn(data, 'pageToken')) {
+    tokenPresent = true;
+    rawToken = data!.pageToken;
+  }
+
+  if (hasMorePresent && typeof rawHasMore !== 'boolean') {
     return { hasMore: false, pageToken: null, invalid: true };
   }
-  if (rawToken !== undefined && rawToken !== null && typeof rawToken !== 'string') {
+  if (tokenPresent && rawToken !== null && rawToken !== undefined && typeof rawToken !== 'string') {
     return { hasMore: false, pageToken: null, invalid: true };
   }
+  const token = typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null;
 
   if (rawHasMore === true) {
     if (!token) {
@@ -1589,6 +1623,7 @@ export class FeishuSensor implements FreshnessProbe {
       }
       const collected: CollectedHostRecord[] = [];
       const collectedById = new Map<string, CollectedHostRecord>();
+      const observedTopLevelPages: string[][] = [];
       const seenTokens = new Set<string>();
       let pageToken: string | null = null;
       let anchorFound = !afterMsgId;
@@ -1610,9 +1645,15 @@ export class FeishuSensor implements FreshnessProbe {
           return { status: 'unavailable', reason: '飞书消息列表返回格式不可识别' };
         }
         const rows = extractLarkItems(raw);
+        const topLevelPageOrder: string[] = [];
+        const seenTopLevelInPage = new Set<string>();
         for (const r of rows) {
           const norm = normalizeLarkMessage(r, chatId);
           if (!norm) continue;
+          if (!seenTopLevelInPage.has(norm.message_id)) {
+            seenTopLevelInPage.add(norm.message_id);
+            topLevelPageOrder.push(norm.message_id);
+          }
           const rawThreadId = typeof r.thread_id === 'string' && r.thread_id.trim() ? r.thread_id.trim() : undefined;
           const threadReplies: FeishuRawMessage[] = [];
           if (Array.isArray(r.thread_replies)) {
@@ -1746,6 +1787,9 @@ export class FeishuSensor implements FreshnessProbe {
               return { status: 'stale', reason: '你已在飞书话题中手动回复' };
             }
           }
+        }
+        if (topLevelPageOrder.length > 0) {
+          observedTopLevelPages.push(topLevelPageOrder);
         }
 
         const pag = extractLarkPagination(raw);
@@ -1928,35 +1972,91 @@ export class FeishuSensor implements FreshnessProbe {
               anchorEntry.msg.create_time === 0),
         );
         if (tiedSelfReplies.length > 0) {
-          let ascTransitions = 0;
-          let descTransitions = 0;
-          let prevTs = 0;
-          for (const entry of collected) {
-            const ts = entry.msg.create_time;
-            if (ts <= 0) continue;
-            if (prevTs > 0 && ts !== prevTs) {
-              if (ts > prevTs) ascTransitions++;
-              else descTransitions++;
+          // R4-10: Evaluate same-timestamp top-level ties strictly from hydrated per-page snapshots
+          // (`observedTopLevelPages`) instead of first-seen cross-page `sourceIdx`, so overlapping
+          // pages preserve direct ordering evidence and non-co-occurring ties fail closed!
+          let globalPageAsc = 0;
+          let globalPageDesc = 0;
+          for (const pageIds of observedTopLevelPages) {
+            let pAsc = 0;
+            let pDesc = 0;
+            let prevTs = 0;
+            for (const id of pageIds) {
+              const ts = collectedById.get(id)?.msg.create_time ?? 0;
+              if (ts <= 0) continue;
+              if (prevTs > 0 && ts !== prevTs) {
+                if (ts > prevTs) pAsc++;
+                else pDesc++;
+              }
+              prevTs = ts;
             }
-            prevTs = ts;
+            if (pAsc > 0 && pDesc > 0) {
+              globalPageAsc++;
+              globalPageDesc++;
+            } else if (pAsc > 0) {
+              globalPageAsc++;
+            } else if (pDesc > 0) {
+              globalPageDesc++;
+            }
           }
+          const globalDirection: 'asc' | 'desc' | null =
+            globalPageAsc > 0 && globalPageDesc === 0
+              ? 'asc'
+              : globalPageDesc > 0 && globalPageAsc === 0
+                ? 'desc'
+                : null;
 
-          // If source direction cannot be unambiguously established (no distinct timestamps or mixed order),
-          // fail closed as `unavailable` instead of comparing opaque message_id strings!
-          if ((ascTransitions === 0 && descTransitions === 0) || (ascTransitions > 0 && descTransitions > 0)) {
-            return {
-              status: 'unavailable',
-              reason: '同毫秒基准消息与本人回复无法确定先后顺序，无法确认新鲜度',
-            };
-          }
-
-          const newestFirst = descTransitions > 0;
           for (const reply of tiedSelfReplies) {
-            const isAfterAnchor = newestFirst
-              ? reply.sourceIdx < anchorEntry.sourceIdx
-              : reply.sourceIdx > anchorEntry.sourceIdx;
-            if (isAfterAnchor) {
+            let sawLater = false;
+            let sawEarlier = false;
+            let sawAmbiguousCoOccurrence = false;
+            for (const pageIds of observedTopLevelPages) {
+              const aIdx = pageIds.indexOf(afterMsgId);
+              const rIdx = pageIds.indexOf(reply.msg.message_id);
+              if (aIdx < 0 || rIdx < 0) continue;
+
+              let pAsc = 0;
+              let pDesc = 0;
+              let prevTs = 0;
+              for (const id of pageIds) {
+                const ts = collectedById.get(id)?.msg.create_time ?? 0;
+                if (ts <= 0) continue;
+                if (prevTs > 0 && ts !== prevTs) {
+                  if (ts > prevTs) pAsc++;
+                  else pDesc++;
+                }
+                prevTs = ts;
+              }
+              let pageDir: 'asc' | 'desc' | null = null;
+              if (pAsc > 0 && pDesc === 0) pageDir = 'asc';
+              else if (pDesc > 0 && pAsc === 0) pageDir = 'desc';
+              else if (pAsc === 0 && pDesc === 0) pageDir = globalDirection;
+
+              if (!pageDir) {
+                sawAmbiguousCoOccurrence = true;
+                continue;
+              }
+              const isAfterAnchor = pageDir === 'desc' ? rIdx < aIdx : rIdx > aIdx;
+              if (isAfterAnchor) {
+                sawLater = true;
+              } else {
+                sawEarlier = true;
+              }
+            }
+            if (sawLater && sawEarlier) {
+              return {
+                status: 'unavailable',
+                reason: '重叠分页同时间戳顶层消息先后顺序冲突，无法确认新鲜度',
+              };
+            }
+            if (sawLater) {
               return { status: 'stale', reason: '你已在飞书手动回复' };
+            }
+            if (!sawEarlier || sawAmbiguousCoOccurrence) {
+              return {
+                status: 'unavailable',
+                reason: '重叠分页同时间戳顶层消息先后顺序无法确认，无法确认新鲜度',
+              };
             }
           }
         }

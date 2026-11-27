@@ -9819,3 +9819,252 @@ test('Round 10 R4-02/R4-10/R4-13/R4-22: blocks beforeEach error quoting test at 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 44. Round 11 R4-02 (P0 + P1), R4-10 (P1), R4-22 (P2): FORCE_COLOR=1 & leading TAP banner spoofing Go FAIL, wrapped TAP with indented ▶, overlapping top-level tie, explicit has_more: null ───
+
+test('Round 11 R4-02/R4-10/R4-22: blocks colored spec & leading TAP banner Go spoofs, accepts wrapped TAP with indented ▶, detects top-level overlapping tie, and preserves p21 on explicit has_more: null', async () => {
+  const tmp = createTempDir('r11-all-3');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 44a. R4-02 (P0 probe 1): `FORCE_COLOR=1 node --test --test-reporter=spec` with `beforeEach` quoting `--- FAIL: checkout (0.00s)` -> REJECTED!
+    {
+      const bodyMarker = join(tmp, 'r11-color-body.marker');
+      const goSpoofFile = join(tmp, 'r11-go-spoof.test.mjs');
+      writeFileSync(
+        goSpoofFile,
+        [
+          'import { describe, test, beforeEach } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          'describe("suite", () => {',
+          '  beforeEach(() => { throw new Error("setup failed\\n--- FAIL: checkout (0.00s)\\n"); });',
+          `  test("checkout", () => { writeFileSync(${JSON.stringify(bodyMarker)}, "ran"); });`,
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const colorRun = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=spec', goSpoofFile],
+        { cwd: tmp, env: { FORCE_COLOR: '1' } },
+      );
+      assert.notEqual(colorRun.code, 0);
+      assert.equal(existsSync(bodyMarker), false);
+      assert.equal(
+        /\x1b\[/.test(colorRun.stdout),
+        true,
+        'FORCE_COLOR=1 spec output must actually contain ANSI escape codes',
+      );
+      assert.equal(
+        validateRedTestFailure(colorRun, 'checkout').ok,
+        false,
+        'R4-02 (P0): FORCE_COLOR=1 spec beforeEach quoting --- FAIL: checkout MUST be rejected',
+      );
+
+      // 44b. R4-02 (P0 probe 2): Leading `TAP version 13` banner printed BEFORE real `node --test --test-reporter=spec` output!
+      const plainSpecRun = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=spec', goSpoofFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(plainSpecRun.code, 0);
+      assert.equal(
+        validateRedTestFailure(
+          { ...plainSpecRun, stdout: `TAP version 13\n${plainSpecRun.stdout}` },
+          'checkout',
+        ).ok,
+        false,
+        'R4-02 (P0): leading TAP version 13 banner before spec reporter MUST NOT disable spec isolation',
+      );
+
+      // Also verify TAP `beforeEach` quoting `--- FAIL: checkout (0.00s)` is REJECTED!
+      const tapSpoofRun = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', goSpoofFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(tapSpoofRun.code, 0);
+      assert.equal(
+        validateRedTestFailure(tapSpoofRun, 'checkout').ok,
+        false,
+        'R4-02: TAP beforeEach quoting --- FAIL: checkout MUST be rejected',
+      );
+    }
+
+    // 44c. R4-02 (P1 probe 3): Wrapped TAP (`> pkg@1.0.0 test\n\nTAP version 13\n...`) where an executed body
+    // throws an error containing indented `    ▶ checkout stage` (`failureType: 'testCodeFailure'`) -> ACCEPTED!
+    {
+      const wrappedTapFile = join(tmp, 'r11-wrapped-tap.test.mjs');
+      writeFileSync(
+        wrappedTapFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => { throw new Error("stage failed\\n    ▶ checkout stage\\n    ℹ tests 1\\n    ✖ failing tests:"); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const tapRun = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', wrappedTapFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(tapRun.code, 0);
+      const wrappedStdout = `\n> shop@1.0.0 test\n> node --test --test-reporter=tap\n\n${tapRun.stdout}`;
+      assert.equal(
+        validateRedTestFailure({ ...tapRun, stdout: wrappedStdout }, 'checkout').ok,
+        true,
+        'R4-02 (P1): genuine wrapped TAP failure containing indented ▶ in error MUST be accepted',
+      );
+    }
+
+    // 44d. R4-10 (P1): Codex's EXACT top-level overlap probe — Page 1 has `[anchor]`;
+    // Page 2 has `[mySameTsReply, anchor, olderMessage]` in newest-first order -> MUST return `stale`!
+    // And non-co-occurring cross-page tie MUST return `unavailable`!
+    {
+      const topOverlapSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'top_p2',
+                    items: [
+                      { message_id: 'om_anchor_top', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_self_top_tie', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    { message_id: 'om_anchor_top', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    { message_id: 'om_older_top', sender: { id: 'ou_bob' }, create_time: '1764210003000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res = await topOverlapSensor.hasHumanReply('oc_top_ov', 'om_anchor_top');
+      assert.equal(res.status, 'stale', 'R4-10: overlapping top-level page 2 ordering same-ts self-reply before anchor MUST return stale');
+
+      // Non-co-occurring cross-page top-level tie -> `unavailable`!
+      const splitTieSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'sp_p2',
+                    items: [
+                      { message_id: 'om_newer_sp', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_anchor_sp', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_self_sp', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    { message_id: 'om_older_sp', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const splitRes = await splitTieSensor.hasHumanReply('oc_top_sp', 'om_anchor_sp');
+      assert.equal(splitRes.status, 'unavailable', 'R4-10: cross-page top-level same-ts tie without co-occurrence MUST return unavailable');
+    }
+
+    // 44e. R4-22 (P2): Explicit `has_more: null` (both inside `data` and top-level) at saved cursor `p21`
+    // MUST be treated as malformed pagination (NOT exhaustion!), preserving cursor `p21`!
+    for (const payload of [
+      { code: 0, data: { flag_items: [], has_more: null } },
+      { code: 0, has_more: null, data: { flag_items: [] } },
+    ]) {
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const calls: string[] = [];
+      const sensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            calls.push(ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1');
+            return { code: 0, stdout: JSON.stringify(payload), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sensor.sweepAtMeAndFlags();
+      assert.deepEqual(calls, ['p21'], 'R4-22: explicit has_more: null MUST NOT rescan PAGE_1');
+      assert.equal(cursors.get('feishu:flags_page_token'), 'p21', 'R4-22: explicit has_more: null MUST preserve saved cursor p21');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

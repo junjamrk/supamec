@@ -610,6 +610,7 @@ function extractPrUrlDetails(rawUrl: string): {
   repo_host?: string;
   repo_slug?: string;
   repo_full?: string;
+  is_api_url?: boolean;
 } | null {
   const cleaned = rawUrl.trim().replace(/[.,);]+$/, '');
   if (!/^https?:\/\//i.test(cleaned)) return null;
@@ -619,7 +620,66 @@ function extractPrUrlDetails(rawUrl: string): {
   } catch {
     return null;
   }
+  let repoHost = normalizeGitHost(parsedUrl.host, parsedUrl.protocol) || undefined;
   const path = parsedUrl.pathname;
+
+  // R4-08: Recognize REST API PR/MR URLs (GHE /api/v3/repos/<ns>/pulls/<N>,
+  // api.github.com/repos/<ns>/pulls/<N>, GitLab /api/v4/projects/<encoded-ns>/merge_requests/<N>)
+  // WITHOUT stripping real leading `/repos/` namespaces on regular forge web URLs!
+  const ghePrMatch = path.match(/^\/api\/v3\/repos\/(.+?)\/pulls\/(\d+)\/?$/i);
+  if (ghePrMatch?.[1] && ghePrMatch[2]) {
+    if (repoHost === 'api.github.com') repoHost = 'github.com';
+    const nsParts = ghePrMatch[1].split('/').filter(Boolean);
+    const repoSlug = nsParts.length >= 2 ? nsParts.join('/').toLowerCase() : undefined;
+    const repoFull = repoHost && repoSlug ? `${repoHost}/${repoSlug}` : undefined;
+    return {
+      pr_id: ghePrMatch[2],
+      pr_url: cleaned,
+      repo_host: repoHost,
+      repo_slug: repoSlug,
+      repo_full: repoFull,
+      is_api_url: true,
+    };
+  }
+
+  if (repoHost === 'api.github.com') {
+    const ghPrMatch = path.match(/^\/repos\/(.+?)\/pulls\/(\d+)\/?$/i);
+    if (ghPrMatch?.[1] && ghPrMatch[2]) {
+      const nsParts = ghPrMatch[1].split('/').filter(Boolean);
+      const repoSlug = nsParts.length >= 2 ? nsParts.join('/').toLowerCase() : undefined;
+      const repoFull = repoSlug ? `github.com/${repoSlug}` : undefined;
+      return {
+        pr_id: ghPrMatch[2],
+        pr_url: cleaned,
+        repo_host: 'github.com',
+        repo_slug: repoSlug,
+        repo_full: repoFull,
+        is_api_url: true,
+      };
+    }
+  }
+
+  const glPrMatch = path.match(/^\/api\/v4\/projects\/([^/]+)\/merge_requests\/(\d+)\/?$/i);
+  if (glPrMatch?.[1] && glPrMatch[2]) {
+    let decoded = glPrMatch[1];
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // keep raw
+    }
+    const nsParts = decoded.split('/').filter(Boolean);
+    const repoSlug = nsParts.length >= 2 ? nsParts.join('/').toLowerCase() : undefined;
+    const repoFull = repoHost && repoSlug ? `${repoHost}/${repoSlug}` : undefined;
+    return {
+      pr_id: glPrMatch[2],
+      pr_url: cleaned,
+      repo_host: repoHost,
+      repo_slug: repoSlug,
+      repo_full: repoFull,
+      is_api_url: true,
+    };
+  }
+
   // R3-25: ONLY match documented PR / MR URL segments (STRICTLY rejects `/issues/42` and arbitrary numeric URLs!)
   const match = path.match(/^(.*?)\/(?:pull|pulls|merge_requests|pr)\/(\d+)\/?$/i);
   if (!match?.[2]) return null;
@@ -629,8 +689,7 @@ function extractPrUrlDetails(rawUrl: string): {
     prefixSegments[prefixSegments.length - 1] === '-'
       ? prefixSegments.slice(0, -1)
       : prefixSegments;
-  const repoHost = normalizeGitHost(parsedUrl.host, parsedUrl.protocol) || undefined;
-  // R4-08: Preserve FULL namespace path (`group-a/team/shop`, NEVER truncating to last 2 segments!)
+  // R4-08: Preserve FULL namespace path (`group-a/team/shop` and real `repos/acme/shop`, NEVER truncating!)
   const repoSlug =
     cleanedPrefix.length >= 2 ? cleanedPrefix.join('/').toLowerCase() : undefined;
   const repoFull = repoHost && repoSlug ? `${repoHost}/${repoSlug}` : undefined;
@@ -640,6 +699,88 @@ function extractPrUrlDetails(rawUrl: string): {
     repo_host: repoHost,
     repo_slug: repoSlug,
     repo_full: repoFull,
+    is_api_url: false,
+  };
+}
+
+/**
+ * R4-08: Inspects ALL top-level PR URL aliases (`pr_url`, `html_url`, `web_url`, `url`),
+ * requires every present URL to parse as a valid PR/MR URL and agree on `(pr_id, repo_host, repo_slug)`,
+ * and prefers the browser URL (`pr_url` / `html_url` / `web_url`) over REST API `url`.
+ */
+function extractConsistentTopLevelPrUrl(obj: Record<string, unknown>): {
+  details: ReturnType<typeof extractPrUrlDetails>;
+  conflict?: string;
+} {
+  const keys = ['pr_url', 'html_url', 'web_url', 'url'] as const;
+  const parsedList: Array<{
+    key: string;
+    details: NonNullable<ReturnType<typeof extractPrUrlDetails>>;
+  }> = [];
+
+  for (const key of keys) {
+    const raw = extractStringField(obj, [key]);
+    if (!raw) continue;
+    const d = extractPrUrlDetails(raw);
+    if (!d) {
+      return {
+        details: null,
+        conflict: `PR payload field "${key}" is not a valid PR/MR URL (${raw})`,
+      };
+    }
+    parsedList.push({ key, details: d });
+  }
+
+  if (parsedList.length === 0) {
+    return { details: null };
+  }
+
+  let agreedPrId: string | undefined;
+  let agreedHost: string | undefined;
+  let agreedSlug: string | undefined;
+  for (const item of parsedList) {
+    const d = item.details;
+    if (agreedPrId && agreedPrId !== d.pr_id) {
+      return {
+        details: null,
+        conflict: `PR URL number contradiction (${agreedPrId} vs ${item.key}=${d.pr_id})`,
+      };
+    }
+    agreedPrId = d.pr_id;
+    if (d.repo_host) {
+      if (agreedHost && agreedHost !== d.repo_host) {
+        return {
+          details: null,
+          conflict: `PR URL host contradiction (${agreedHost} vs ${item.key}=${d.repo_host})`,
+        };
+      }
+      agreedHost = d.repo_host;
+    }
+    if (d.repo_slug) {
+      if (agreedSlug && agreedSlug !== d.repo_slug) {
+        return {
+          details: null,
+          conflict: `PR URL repo contradiction (${agreedSlug} vs ${item.key}=${d.repo_slug})`,
+        };
+      }
+      agreedSlug = d.repo_slug;
+    }
+  }
+
+  const preferred =
+    parsedList.find((x) => x.key !== 'url' && !x.details.is_api_url) ??
+    parsedList.find((x) => !x.details.is_api_url) ??
+    parsedList[0]!;
+  const repoFull = agreedHost && agreedSlug ? `${agreedHost}/${agreedSlug}` : undefined;
+  return {
+    details: {
+      pr_id: agreedPrId!,
+      pr_url: preferred.details.pr_url,
+      repo_host: agreedHost,
+      repo_slug: agreedSlug,
+      repo_full: repoFull,
+      is_api_url: preferred.details.is_api_url,
+    },
   };
 }
 
@@ -722,19 +863,21 @@ function extractRepoIdentityFromApiOrWebUrl(rawUrl: string): RepoIdentity | unde
       return undefined;
     }
 
-    // GitHub / REST API: /repos/<namespace>
-    const ghRestMatch = rawPath.match(/^\/repos\/(.+)$/i);
-    if (ghRestMatch?.[1]) {
-      if (host === 'api.github.com') host = 'github.com';
-      const parts = ghRestMatch[1]
-        .replace(/\.git$/i, '')
-        .split('/')
-        .filter(Boolean);
-      if (parts.length >= 2) {
-        const slug = parts.join('/').toLowerCase();
-        return { host, slug, full: `${host}/${slug}` };
+    // GitHub.com REST API ONLY (`api.github.com/repos/<namespace>`):
+    // NEVER strip a leading `/repos/` on regular forge hosts (e.g. `https://forge.example/repos/acme/shop`!)
+    if (host === 'api.github.com') {
+      const ghRestMatch = rawPath.match(/^\/repos\/(.+)$/i);
+      if (ghRestMatch?.[1]) {
+        const parts = ghRestMatch[1]
+          .replace(/\.git$/i, '')
+          .split('/')
+          .filter(Boolean);
+        if (parts.length >= 2) {
+          const slug = parts.join('/').toLowerCase();
+          return { host: 'github.com', slug, full: `github.com/${slug}` };
+        }
+        return undefined;
       }
-      return undefined;
     }
 
     // GitLab REST API: /api/v4/projects/<url-encoded-namespace>
@@ -784,9 +927,17 @@ function extractRepoIdentityFromRepoObject(
   const suppliedOwner = externalOwner ?? embeddedOwner;
   if (!repoObj) return {};
 
-  // R4-08: Inspect EVERY supplied web/git AND REST API URL field without skipping `url`,
-  // normalizing GitHub/GHE/GitLab REST API URLs so mismatches fail closed and matching GHE URLs pass!
-  const webUrlKeys = ['html_url', 'web_url', 'http_url_to_repo', 'ssh_url_to_repo'];
+  // R4-08: Inspect EVERY supplied web/git/clone/SSH AND REST API URL field without skipping `url`,
+  // normalizing GitHub/GHE/GitLab REST API URLs so mismatches fail closed and matching URLs pass!
+  const webUrlKeys = [
+    'html_url',
+    'web_url',
+    'clone_url',
+    'ssh_url',
+    'git_url',
+    'http_url_to_repo',
+    'ssh_url_to_repo',
+  ];
   const urlIdentities: RepoIdentity[] = [];
   for (const k of webUrlKeys) {
     const raw = extractStringField(repoObj, [k]);
@@ -904,6 +1055,29 @@ function mergeConsistentRepoIdentities(
   };
 }
 
+function extractConsistentAlias(
+  candidates: Array<{ label: string; value?: string }>,
+  caseInsensitive = false,
+): { value?: string; conflict?: string } {
+  let chosen: string | undefined;
+  let chosenNorm: string | undefined;
+  let chosenLabel = '';
+  for (const c of candidates) {
+    const raw = c.value?.trim();
+    if (!raw) continue;
+    const norm = caseInsensitive ? raw.toLowerCase() : raw;
+    if (chosenNorm !== undefined && chosenNorm !== norm) {
+      return {
+        conflict: `conflicting values (${chosenLabel}=${chosen} vs ${c.label}=${raw})`,
+      };
+    }
+    chosen = chosen ?? raw;
+    chosenNorm = norm;
+    chosenLabel = chosenLabel || c.label;
+  }
+  return { value: chosen };
+}
+
 function extractPrMetaFromJson(
   jsonObj: Record<string, unknown>,
   fallbackHost?: string,
@@ -919,6 +1093,7 @@ function extractPrMetaFromJson(
   headRef?: string;
   headSha?: string;
   baseRef?: string;
+  metaConflict?: string;
 } {
   const headObj =
     jsonObj.head && typeof jsonObj.head === 'object' && !Array.isArray(jsonObj.head)
@@ -1002,15 +1177,36 @@ function extractPrMetaFromJson(
   }
   const baseMerged = mergeConsistentRepoIdentities(baseCandidates, baseOwnerObj, fallbackHost);
 
-  const headRef =
-    extractStringField(jsonObj, ['headRefName', 'head_ref', 'head_branch']) ??
-    (headObj ? extractStringField(headObj, ['ref', 'branch']) : undefined);
-  const headSha =
-    extractStringField(jsonObj, ['headRefOid', 'head_sha', 'headOid']) ??
-    (headObj ? extractStringField(headObj, ['sha', 'oid']) : undefined);
-  const baseRef =
-    extractStringField(jsonObj, ['baseRefName', 'base_ref', 'base_branch']) ??
-    (baseObj ? extractStringField(baseObj, ['ref', 'branch']) : undefined);
+  // R4-08: Collect EVERY populated alias for headRef, headSha, and baseRef and REQUIRE agreement!
+  const headRefRes = extractConsistentAlias([
+    { label: 'headRefName', value: extractStringField(jsonObj, ['headRefName']) },
+    { label: 'head_ref', value: extractStringField(jsonObj, ['head_ref']) },
+    { label: 'head_branch', value: extractStringField(jsonObj, ['head_branch']) },
+    { label: 'source_branch', value: extractStringField(jsonObj, ['source_branch']) },
+    { label: 'head.ref', value: headObj ? extractStringField(headObj, ['ref']) : undefined },
+    { label: 'head.branch', value: headObj ? extractStringField(headObj, ['branch']) : undefined },
+  ]);
+  const headShaRes = extractConsistentAlias(
+    [
+      { label: 'headRefOid', value: extractStringField(jsonObj, ['headRefOid']) },
+      { label: 'head_sha', value: extractStringField(jsonObj, ['head_sha']) },
+      { label: 'headOid', value: extractStringField(jsonObj, ['headOid']) },
+      { label: 'sha', value: extractStringField(jsonObj, ['sha']) },
+      { label: 'head.sha', value: headObj ? extractStringField(headObj, ['sha']) : undefined },
+      { label: 'head.oid', value: headObj ? extractStringField(headObj, ['oid']) : undefined },
+    ],
+    true,
+  );
+  const baseRefRes = extractConsistentAlias([
+    { label: 'baseRefName', value: extractStringField(jsonObj, ['baseRefName']) },
+    { label: 'base_ref', value: extractStringField(jsonObj, ['base_ref']) },
+    { label: 'base_branch', value: extractStringField(jsonObj, ['base_branch']) },
+    { label: 'target_branch', value: extractStringField(jsonObj, ['target_branch']) },
+    { label: 'base.ref', value: baseObj ? extractStringField(baseObj, ['ref']) : undefined },
+    { label: 'base.branch', value: baseObj ? extractStringField(baseObj, ['branch']) : undefined },
+  ]);
+
+  const metaConflict = headShaRes.conflict ?? headRefRes.conflict ?? baseRefRes.conflict;
 
   return {
     baseRepoHost: baseMerged.identity?.host,
@@ -1021,9 +1217,10 @@ function extractPrMetaFromJson(
     headRepoSlug: headMerged.identity?.slug,
     headRepoFull: headMerged.identity?.full,
     headRepoConflict: headMerged.conflict,
-    headRef,
-    headSha,
-    baseRef,
+    headRef: headRefRes.value,
+    headSha: headShaRes.value,
+    baseRef: baseRefRes.value,
+    metaConflict,
   };
 }
 
@@ -1048,9 +1245,10 @@ function parsePrCreateReceiptDetails(
       headRef?: string;
       headSha?: string;
       baseRef?: string;
+      metaConflict?: string;
     },
   ): boolean => {
-    if (meta?.baseRepoConflict || meta?.headRepoConflict) {
+    if (meta?.baseRepoConflict || meta?.headRepoConflict || meta?.metaConflict) {
       return false;
     }
     // R4-08: Consume structured `expectedRepo` / `(expectedRepoHost, expectedRepoSlug)` directly
@@ -1119,11 +1317,11 @@ function parsePrCreateReceiptDetails(
 
   const jsonObj = parseStrictJsonObject(trimmed);
   if (jsonObj) {
-    const rawUrl = extractStringField(jsonObj, ['pr_url', 'url', 'html_url']);
-    const urlDetails = rawUrl ? extractPrUrlDetails(rawUrl) : null;
-    if (rawUrl && !urlDetails) {
+    const topUrlRes = extractConsistentTopLevelPrUrl(jsonObj);
+    if (topUrlRes.conflict) {
       return null;
     }
+    const urlDetails = topUrlRes.details;
 
     // R4-09: Parse repo-scoped numeric PR numbers SEPARATELY from opaque provider IDs (`node_id` / non-numeric IDs)
     // and REQUIRE exact equality whenever multiple numeric PR numbers or URL + JSON numbers are present!
@@ -2873,43 +3071,68 @@ export class ActionExecutor {
   ): Promise<{ identity?: RepoIdentity; conflict?: string }> {
     if (!this.runner || !cwd || !existsSync(cwd)) return {};
     try {
-      const fetchRes = await this.runner.run('git', ['remote', 'get-url', 'origin'], {
+      // R4-08: Inspect ALL configured fetch URLs AND ALL configured push URLs (`--all`) because
+      // `git push origin` pushes to EVERY configured push URL!
+      const fetchRes = await this.runner.run('git', ['remote', 'get-url', '--all', 'origin'], {
         cwd,
         timeoutMs: 5_000,
       });
       if (fetchRes.code !== 0 || !fetchRes.stdout.trim()) return {};
-      const fetchRaw = fetchRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '';
-      const fetchId = extractRepoIdentityFromRemoteUrl(fetchRaw);
-      if (!fetchId) {
-        return { conflict: `Unparseable origin fetch URL "${fetchRaw}"` };
-      }
+      const fetchLines = fetchRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (fetchLines.length === 0) return {};
 
-      // R4-08: Verify effective push destination (`git remote get-url --push origin`) matches fetch origin!
-      const pushRes = await this.runner.run('git', ['remote', 'get-url', '--push', 'origin'], {
-        cwd,
-        timeoutMs: 5_000,
-      });
+      let primaryId: RepoIdentity | undefined;
+      for (const fetchRaw of fetchLines) {
+        const parsedFetch = extractRepoIdentityFromRemoteUrl(fetchRaw);
+        if (!parsedFetch) {
+          return { conflict: `Unparseable origin fetch URL "${fetchRaw}"` };
+        }
+        if (primaryId && (parsedFetch.host !== primaryId.host || parsedFetch.slug !== primaryId.slug)) {
+          return {
+            conflict: `Multiple origin fetch URLs disagree ("${primaryId.full}" vs "${parsedFetch.full}")`,
+          };
+        }
+        primaryId = primaryId ?? parsedFetch;
+      }
+      if (!primaryId) return {};
+
+      const pushRes = await this.runner.run(
+        'git',
+        ['remote', 'get-url', '--push', '--all', 'origin'],
+        {
+          cwd,
+          timeoutMs: 5_000,
+        },
+      );
       if (pushRes.code !== 0 || !pushRes.stdout.trim()) {
         return {
-          conflict: 'Unable to resolve origin push URL (`git remote get-url --push origin`)',
+          conflict: 'Unable to resolve origin push URLs (`git remote get-url --push --all origin`)',
         };
       }
       const pushLines = pushRes.stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean);
+      if (pushLines.length === 0) {
+        return {
+          conflict: 'Origin has no resolved push URLs (`git remote get-url --push --all origin`)',
+        };
+      }
       for (const pushRaw of pushLines) {
         const pushId = extractRepoIdentityFromRemoteUrl(pushRaw);
         if (!pushId) {
           return { conflict: `Unparseable origin push URL "${pushRaw}"` };
         }
-        if (pushId.host !== fetchId.host || pushId.slug !== fetchId.slug) {
+        if (pushId.host !== primaryId.host || pushId.slug !== primaryId.slug) {
           return {
-            conflict: `Origin push URL "${pushId.full}" conflicts with fetch URL "${fetchId.full}"`,
+            conflict: `Origin push URL "${pushId.full}" conflicts with fetch URL "${primaryId.full}"`,
           };
         }
       }
-      return { identity: fetchId };
+      return { identity: primaryId };
     } catch {
       return {};
     }
@@ -2917,17 +3140,14 @@ export class ActionExecutor {
 
   private async resolveExpectedRepoIdentity(
     explicitRepoSlug: unknown,
-    worktreePath?: string,
-    repoPath?: string,
+    targetCwd?: string,
   ): Promise<RepoIdentity | undefined> {
-    let originLookup = await this.resolveOriginRepoIdentity(worktreePath || undefined);
-    if (!originLookup.identity && !originLookup.conflict && repoPath && repoPath !== worktreePath) {
-      originLookup = await this.resolveOriginRepoIdentity(repoPath);
-    }
+    // R4-08: Strictly resolve origin from the exact checkout (`targetCwd`) where `pushRefspec`
+    // executes — NEVER fall back to a parent `repoPath` when `worktreePath` lookup fails!
+    const originLookup = await this.resolveOriginRepoIdentity(targetCwd || undefined);
     if (originLookup.conflict) {
       throw new UnknownOutcomeError(originLookup.conflict, {
-        worktree_path: worktreePath,
-        repo_path: repoPath,
+        worktree_path: targetCwd,
       });
     }
     const originId = originLookup.identity;
@@ -3218,14 +3438,13 @@ export class ActionExecutor {
       );
     }
 
-    const readUrl = extractStringField(metaObj, ['pr_url', 'url', 'html_url']);
-    const readUrlDetails = readUrl ? extractPrUrlDetails(readUrl) : null;
-    if (readUrl && !readUrlDetails) {
-      throw new UnknownOutcomeError('PR readback returned non-PR URL', {
+    const topUrlRes = extractConsistentTopLevelPrUrl(metaObj);
+    if (topUrlRes.conflict) {
+      throw new UnknownOutcomeError(topUrlRes.conflict, {
         pr_id: parsed.pr_id,
-        read_url: readUrl,
       });
     }
+    const readUrlDetails = topUrlRes.details;
     const readNumber = extractStringField(metaObj, ['number', 'pr_number', 'merge_request_iid', 'iid']);
     if (readNumber && readNumber !== parsed.pr_id) {
       throw new UnknownOutcomeError(
@@ -3236,18 +3455,19 @@ export class ActionExecutor {
     if (readUrlDetails && readUrlDetails.pr_id !== parsed.pr_id) {
       throw new UnknownOutcomeError(
         `PR readback URL number mismatch: created ${parsed.pr_id}, readback ${readUrlDetails.pr_id}`,
-        { pr_id: parsed.pr_id, read_url: readUrl },
+        { pr_id: parsed.pr_id, read_url: readUrlDetails.pr_url },
       );
     }
 
     const meta = extractPrMetaFromJson(metaObj, readUrlDetails?.repo_host);
-    if (meta.baseRepoConflict || meta.headRepoConflict) {
+    if (meta.baseRepoConflict || meta.headRepoConflict || meta.metaConflict) {
       throw new UnknownOutcomeError(
-        `PR readback contains conflicting repository identity fields: ${meta.headRepoConflict ?? meta.baseRepoConflict}`,
+        `PR readback contains conflicting metadata fields: ${meta.metaConflict ?? meta.headRepoConflict ?? meta.baseRepoConflict}`,
         {
           pr_id: parsed.pr_id,
           base_conflict: meta.baseRepoConflict,
           head_conflict: meta.headRepoConflict,
+          meta_conflict: meta.metaConflict,
         },
       );
     }
@@ -3564,12 +3784,11 @@ export class ActionExecutor {
           }
         }
 
-        // R4-08: Resolve & validate expected repository identity (including explicit `repo_slug`
-        // against `git remote get-url origin`) BEFORE any external `pushRefspec` occurs!
+        // R4-08: Resolve & validate expected repository identity STRICTLY from `worktreePath`
+        // (ALL fetch & push URLs via `--all`, NO parent `repoPath` fallback!) BEFORE any push!
         const expectedRepo = await this.resolveExpectedRepoIdentity(
           p.repo_slug,
           worktreePath,
-          repoPath,
         );
         if (!expectedRepo?.slug) {
           throw new UnknownOutcomeError(
@@ -3916,12 +4135,9 @@ export class ActionExecutor {
             );
           }
 
-          // R4-08: Validate expected repo identity (explicit repo_slug vs origin) BEFORE any push!
-          let expectedRepo = await this.resolveExpectedRepoIdentity(
-            p.repo_slug,
-            undefined,
-            repoPath,
-          );
+          // R4-08: Validate expected repo identity BEFORE creating/pushing; if `tempWtPath` exists
+          // after local creation, validate strictly from `tempWtPath` with NO parent fallback!
+          let expectedRepo = await this.resolveExpectedRepoIdentity(p.repo_slug, repoPath);
 
           let revertSha = '';
           if (this.worktree.createRevertBranch) {
@@ -3940,12 +4156,8 @@ export class ActionExecutor {
             revertSha = await this.worktree.headSha(tempWtPath);
           }
 
-          if (!expectedRepo) {
-            expectedRepo = await this.resolveExpectedRepoIdentity(
-              p.repo_slug,
-              tempWtPath,
-              repoPath,
-            );
+          if (existsSync(tempWtPath)) {
+            expectedRepo = await this.resolveExpectedRepoIdentity(p.repo_slug, tempWtPath);
           }
           if (!expectedRepo?.slug) {
             throw new UnknownOutcomeError(
