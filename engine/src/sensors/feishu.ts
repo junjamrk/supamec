@@ -352,65 +352,59 @@ export function extractLarkPagination(payload: unknown): LarkPaginationInfo {
     return { hasMore: false, pageToken: null, invalid: false };
   }
   const obj = payload as Record<string, unknown>;
-  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
+  const data =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : undefined;
+  const containers: Array<Record<string, unknown>> = data ? [obj, data] : [obj];
 
-  // R4-22: Check explicit own-property presence of `has_more` / `hasMore` (including explicit `null`!).
-  // Whenever the key is explicitly present, REQUIRE strict boolean — `null`, `"true"`, `1`, `0`, `{}` are
-  // malformed pagination (`invalid: true`), NEVER exhaustion!
-  const hasOwn = (rec: Record<string, unknown> | undefined, key: string): boolean =>
-    Boolean(rec && Object.prototype.hasOwnProperty.call(rec, key));
-
-  let hasMorePresent = false;
-  let rawHasMore: unknown;
-  if (hasOwn(obj, 'has_more')) {
-    hasMorePresent = true;
-    rawHasMore = obj.has_more;
-  } else if (hasOwn(obj, 'hasMore')) {
-    hasMorePresent = true;
-    rawHasMore = obj.hasMore;
-  } else if (hasOwn(data, 'has_more')) {
-    hasMorePresent = true;
-    rawHasMore = data!.has_more;
-  } else if (hasOwn(data, 'hasMore')) {
-    hasMorePresent = true;
-    rawHasMore = data!.hasMore;
+  // R4-10 / R4-22: Inspect EVERY explicitly present pagination field across BOTH outer `obj`
+  // and nested `data` without letting one container mask malformed/populated values in the other!
+  const hasMoreValues: unknown[] = [];
+  const rawTokenValues: unknown[] = [];
+  for (const c of containers) {
+    if (Object.prototype.hasOwnProperty.call(c, 'has_more')) hasMoreValues.push(c.has_more);
+    if (Object.prototype.hasOwnProperty.call(c, 'hasMore')) hasMoreValues.push(c.hasMore);
+    if (Object.prototype.hasOwnProperty.call(c, 'page_token')) rawTokenValues.push(c.page_token);
+    if (Object.prototype.hasOwnProperty.call(c, 'pageToken')) rawTokenValues.push(c.pageToken);
   }
 
-  let tokenPresent = false;
-  let rawToken: unknown;
-  if (hasOwn(obj, 'page_token')) {
-    tokenPresent = true;
-    rawToken = obj.page_token;
-  } else if (hasOwn(obj, 'pageToken')) {
-    tokenPresent = true;
-    rawToken = obj.pageToken;
-  } else if (hasOwn(data, 'page_token')) {
-    tokenPresent = true;
-    rawToken = data!.page_token;
-  } else if (hasOwn(data, 'pageToken')) {
-    tokenPresent = true;
-    rawToken = data!.pageToken;
+  let resolvedHasMore: boolean | undefined;
+  for (const v of hasMoreValues) {
+    if (typeof v !== 'boolean') {
+      return { hasMore: false, pageToken: null, invalid: true };
+    }
+    if (resolvedHasMore !== undefined && resolvedHasMore !== v) {
+      return { hasMore: false, pageToken: null, invalid: true };
+    }
+    resolvedHasMore = v;
   }
 
-  if (hasMorePresent && typeof rawHasMore !== 'boolean') {
-    return { hasMore: false, pageToken: null, invalid: true };
+  let resolvedToken: string | null = null;
+  for (const v of rawTokenValues) {
+    if (v === null || v === undefined) continue;
+    if (typeof v !== 'string') {
+      return { hasMore: false, pageToken: null, invalid: true };
+    }
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    if (resolvedToken !== null && resolvedToken !== trimmed) {
+      return { hasMore: false, pageToken: null, invalid: true };
+    }
+    resolvedToken = trimmed;
   }
-  if (tokenPresent && rawToken !== null && rawToken !== undefined && typeof rawToken !== 'string') {
-    return { hasMore: false, pageToken: null, invalid: true };
-  }
-  const token = typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null;
 
-  if (rawHasMore === true) {
-    if (!token) {
+  if (resolvedHasMore === true) {
+    if (!resolvedToken) {
       return { hasMore: true, pageToken: null, invalid: true };
     }
-    return { hasMore: true, pageToken: token, invalid: false };
+    return { hasMore: true, pageToken: resolvedToken, invalid: false };
   }
-  if (rawHasMore === false) {
+  if (resolvedHasMore === false) {
     return { hasMore: false, pageToken: null, invalid: false };
   }
-  return token
-    ? { hasMore: true, pageToken: token, invalid: false }
+  return resolvedToken
+    ? { hasMore: true, pageToken: resolvedToken, invalid: false }
     : { hasMore: false, pageToken: null, invalid: false };
 }
 
@@ -1877,6 +1871,9 @@ export class FeishuSensor implements FreshnessProbe {
       }
 
       // 1b. R4-10: Inspect causal & same-timestamp ordering inside the anchor's own host/thread!
+      // NEVER early-return `unavailable` on an unresolved tie while other tied self-replies remain
+      // unchecked — a confirmed `stale` reply anywhere always takes precedence!
+      let unresolvedTieReason: string | null = null;
       for (const host of collected) {
         const isAnchorHost =
           host.msg.message_id === afterMsgId ||
@@ -1938,20 +1935,13 @@ export class FeishuSensor implements FreshnessProbe {
                 sawEarlier = true;
               }
             }
-            if (sawLater && sawEarlier) {
-              return {
-                status: 'unavailable',
-                reason: '重叠分页同时间戳回复先后顺序冲突，无法确认新鲜度',
-              };
-            }
-            if (sawLater) {
+            if (sawLater && !sawEarlier) {
               return { status: 'stale', reason: '你已在飞书话题中手动回复' };
             }
-            if (!sawEarlier || sawAmbiguousCoOccurrence) {
-              return {
-                status: 'unavailable',
-                reason: '重叠分页同时间戳回复先后顺序无法确认，无法确认新鲜度',
-              };
+            if (sawLater && sawEarlier) {
+              unresolvedTieReason ??= '重叠分页同时间戳回复先后顺序冲突，无法确认新鲜度';
+            } else if (!sawEarlier || sawAmbiguousCoOccurrence) {
+              unresolvedTieReason ??= '重叠分页同时间戳回复先后顺序无法确认，无法确认新鲜度';
             }
           }
         }
@@ -2043,20 +2033,13 @@ export class FeishuSensor implements FreshnessProbe {
                 sawEarlier = true;
               }
             }
-            if (sawLater && sawEarlier) {
-              return {
-                status: 'unavailable',
-                reason: '重叠分页同时间戳顶层消息先后顺序冲突，无法确认新鲜度',
-              };
-            }
-            if (sawLater) {
+            if (sawLater && !sawEarlier) {
               return { status: 'stale', reason: '你已在飞书手动回复' };
             }
-            if (!sawEarlier || sawAmbiguousCoOccurrence) {
-              return {
-                status: 'unavailable',
-                reason: '重叠分页同时间戳顶层消息先后顺序无法确认，无法确认新鲜度',
-              };
+            if (sawLater && sawEarlier) {
+              unresolvedTieReason ??= '重叠分页同时间戳顶层消息先后顺序冲突，无法确认新鲜度';
+            } else if (!sawEarlier || sawAmbiguousCoOccurrence) {
+              unresolvedTieReason ??= '重叠分页同时间戳顶层消息先后顺序无法确认，无法确认新鲜度';
             }
           }
         }
@@ -2072,10 +2055,7 @@ export class FeishuSensor implements FreshnessProbe {
           );
         });
         if (hasTiedOtherThreadSelfReply) {
-          return {
-            status: 'unavailable',
-            reason: '同毫秒顶层基准消息与其他话题本人回复无法确定先后顺序，无法确认新鲜度',
-          };
+          unresolvedTieReason ??= '同毫秒顶层基准消息与其他话题本人回复无法确定先后顺序，无法确认新鲜度';
         }
       } else {
         // Anchor is nested inside `thread_replies` (`effectiveAnchorMsg`)
@@ -2099,16 +2079,16 @@ export class FeishuSensor implements FreshnessProbe {
           );
         });
         if (hasTiedTopLevelSelfReply || hasTiedOtherThreadSelfReply) {
-          return {
-            status: 'unavailable',
-            reason: '同毫秒话题基准消息与顶层本人回复无法确定先后顺序，无法确认新鲜度',
-          };
+          unresolvedTieReason ??= '同毫秒话题基准消息与顶层本人回复无法确定先后顺序，无法确认新鲜度';
         }
       }
 
-      // 3. R4-10: If any thread expansion was truncated (`thread_has_more: true`) or errored
-      // (`thread_replies_error: true`), OR pagination hit `MAX_CHAT_PAGES` with `has_more: true`,
-      // and no self-reply was confirmed, fail closed as `unavailable`!
+      // 3. R4-10: Only AFTER checking ALL tied self-replies (ensuring no confirmed `stale` reply
+      // was hidden behind an unresolved tie!), fail closed as `unavailable` if any tie remained
+      // unresolved, any thread expansion was truncated/errored, or pagination hit `MAX_CHAT_PAGES`!
+      if (unresolvedTieReason) {
+        return { status: 'unavailable', reason: unresolvedTieReason };
+      }
       if (incompleteThreadExpansion) {
         return { status: 'unavailable', reason: '话题回复展开不完整，无法确认新鲜度' };
       }

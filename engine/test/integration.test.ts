@@ -556,7 +556,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     let lastS5PrHead = '';
     let lastS5PrBase = 'main';
     const commandRunner: CommandRunner = {
-      async run(cmd, args): Promise<CommandResult> {
+      async run(cmd, args, opts): Promise<CommandResult> {
         const joined = `${cmd} ${args.join(' ')}`;
         if (joined.includes('fake-test-focused')) {
           focusedCalls += 1;
@@ -569,6 +569,9 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel' && opts?.cwd) {
+          return { code: 0, stdout: `${opts.cwd}\n`, stderr: '' };
         }
         if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
           return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
@@ -3894,11 +3897,14 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     };
 
     const commandRunner: CommandRunner = {
-      async run(cmd, args): Promise<CommandResult> {
+      async run(cmd, args, opts): Promise<CommandResult> {
         if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
           const textIdx = args.indexOf('--text');
           sentFeishuReplies.push(textIdx >= 0 ? (args[textIdx + 1] ?? '') : '');
           return { code: 0, stdout: JSON.stringify({ message_id: `om_sent_${sentFeishuReplies.length}` }), stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel' && opts?.cwd) {
+          return { code: 0, stdout: `${opts.cwd}\n`, stderr: '' };
         }
         if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
           return { code: 0, stdout: 'https://github.com/acme/shared-repo.git\n', stderr: '' };

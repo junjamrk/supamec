@@ -839,6 +839,44 @@ function stripAnsi(text: string): string {
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
+function stripTapYamlBlocks(cleanOutput: string): string {
+  const srcLines = cleanOutput.split(/\r?\n/);
+  const kept: string[] = [];
+  for (let i = 0; i < srcLines.length; i++) {
+    const raw = srcLines[i]!;
+    kept.push(raw);
+    const trimmed = raw.trim();
+    if (/^(?:not ok|ok)\s+\d+(?:\s*-\s*|\s+).+$/.test(trimmed)) {
+      const tapIndent = raw.length - raw.trimStart().length;
+      const nextLine = srcLines[i + 1];
+      if (nextLine !== undefined && /^[\t ]*---[\t ]*$/.test(nextLine)) {
+        const yamlIndent = nextLine.length - nextLine.trimStart().length;
+        if (yamlIndent > tapIndent) {
+          let j = i + 2;
+          while (j < srcLines.length) {
+            const yRaw = srcLines[j]!;
+            const yTrim = yRaw.trim();
+            const yInd = yRaw.length - yRaw.trimStart().length;
+            if (/^\.\.\.$/.test(yTrim) && yInd === yamlIndent) {
+              i = j;
+              break;
+            }
+            if (yTrim && yInd <= tapIndent) {
+              i = j - 1;
+              break;
+            }
+            j++;
+          }
+          if (j >= srcLines.length) {
+            i = srcLines.length - 1;
+          }
+        }
+      }
+    }
+  }
+  return kept.join('\n');
+}
+
 function parseExecutedTestOutcomes(output: string): {
   outcomes: ParsedTestOutcome[];
   goJsonPackagePasses: number;
@@ -850,26 +888,28 @@ function parseExecutedTestOutcomes(output: string): {
   const cleanOutput = stripAnsi(output);
   const lines = cleanOutput.split(/\r?\n/);
 
-  // R4-02: Unambiguous column-0 stream-level format isolation!
-  // 1. `hasNodeSpecFooter` (`^ℹ tests \d+` or `^✖ failing tests:` at column 0) ALWAYS wins over
-  //    any fake leading `TAP version 13` banner printed before `node --test --test-reporter=spec`!
-  // 2. Column-0 ONLY (`^▶ `, `^test at `, `^[✔✖] ... (ms)`) — so indented `    ▶ checkout stage`
-  //    inside a wrapped TAP YAML `error: |-` block NEVER triggers spec detection!
-  // 3. When `isNodeSpecStream` is true -> run ONLY Node spec-reporter parsing (NEVER Go/TAP/Pytest/Cargo/Jest).
-  // 4. When `hasTapStream` is true -> run ONLY TAP parsing (NEVER Go/Spec/Pytest/Cargo/Jest).
+  // R4-02: Indentation-tolerant & YAML-safe stream-level format isolation!
+  // 1. Strip TAP YAML diagnostic blocks (`<indent>---` ... `<indent>...` after `ok`/`not ok`)
+  //    when a TAP version banner is present so indented `▶` / `ℹ tests` / `✖ failing tests:`
+  //    quoted inside a genuine TAP `error: |-` body NEVER trigger spec detection!
+  // 2. Match Node spec footers (`^\s*ℹ tests \d+\s*$` / `^\s*✖ failing tests:?\s*$`) on
+  //    `outsideYaml` WITH leading indentation so wrapped 2-space-indented Node spec streams
+  //    are ALWAYS isolated from Go/TAP/Pytest/Cargo/Jest parsers!
+  const hasTapVersionBanner = /^[\t ]*TAP version 1[34]\s*$/m.test(cleanOutput);
+  const outsideYaml = hasTapVersionBanner ? stripTapYamlBlocks(cleanOutput) : cleanOutput;
   const hasNodeSpecFooter =
-    /^ℹ\s+tests\s+\d+/m.test(cleanOutput) ||
-    /^✖\s+failing tests:?$/m.test(cleanOutput);
+    /^\s*ℹ\s+tests\s+\d+\s*$/m.test(outsideYaml) ||
+    /^\s*✖\s+failing tests:?\s*$/m.test(outsideYaml);
   const hasTapStream =
-    /^TAP version 1[34]\s*$/m.test(cleanOutput) &&
-    /^(?:ok|not ok)\s+\d+/m.test(cleanOutput) &&
+    /^[\t ]*TAP version 1[34]\s*$/m.test(outsideYaml) &&
+    /^[\t ]*(?:ok|not ok)\s+\d+/m.test(outsideYaml) &&
     !hasNodeSpecFooter;
   const isNodeSpecStream =
     hasNodeSpecFooter ||
     (!hasTapStream &&
-      (/^▶\s+\S/m.test(cleanOutput) ||
-        /^test at\s+\S/m.test(cleanOutput) ||
-        /^[✔✖]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(cleanOutput)));
+      (/^\s*▶\s+\S/m.test(outsideYaml) ||
+        /^\s*test at\s+\S/m.test(outsideYaml) ||
+        /^\s*[✔✖]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(outsideYaml)));
 
   // TAP subtest & Node spec-reporter nesting state
   const activeTapSubtestIndents = new Set<number>();
@@ -1117,12 +1157,8 @@ function parseExecutedTestOutcomes(output: string): {
             while (k < lines.length && !lines[k]!.trim()) k++;
             if (k < lines.length) {
               const nextRaw = lines[k]!;
-              const nextTrim = nextRaw.trim();
               const nextInd = nextRaw.length - nextRaw.trimStart().length;
-              if (
-                nextInd > indent &&
-                !/^(?:test at\s+|[▶✔✖ℹ]\s)/.test(nextTrim)
-              ) {
+              if (nextInd > indent) {
                 hasDetailBlock = true;
                 lastConsumed = j;
                 j++;
@@ -1131,7 +1167,7 @@ function parseExecutedTestOutcomes(output: string): {
             }
             break;
           }
-          if (dInd <= indent || /^(?:test at\s+|[▶✔✖ℹ]\s)/.test(dTrim)) {
+          if (dInd <= indent) {
             break;
           }
           hasDetailBlock = true;

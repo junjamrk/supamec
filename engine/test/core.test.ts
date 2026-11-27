@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -101,8 +102,11 @@ function makeMockRunner(
 ): { runner: CommandRunner; calls: Array<{ cmd: string; args: string[] }> } {
   const calls: Array<{ cmd: string; args: string[] }> = [];
   const runner: CommandRunner = {
-    async run(cmd, args) {
+    async run(cmd, args, opts) {
       calls.push({ cmd, args: [...args] });
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel' && opts?.cwd) {
+        return { code: 0, stdout: `${opts.cwd}\n`, stderr: '' };
+      }
       return handler(cmd, args);
     },
   };
@@ -5364,6 +5368,15 @@ describe('Round 11 Codex Review Regression Suite (Core & Server)', () => {
     const runner: CommandRunner = {
       async run(cmd, args, opts) {
         calls.push({ cmd, args, cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          if (opts?.cwd === parentRepoDir) {
+            return { code: 0, stdout: `${parentRepoDir}\n`, stderr: '' };
+          }
+          if (!worktreeFetchOut && !worktreePushOut) {
+            return { code: 128, stdout: '', stderr: 'fatal: not a git repository' };
+          }
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
         if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
           const isPush = args.includes('--push');
           if (opts?.cwd === parentRepoDir) {
@@ -5708,6 +5721,499 @@ describe('Round 11 Codex Review Regression Suite (Core & Server)', () => {
       });
       assert.equal(shaConflictRes.outcome, 'unknown');
       assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeClone);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 12 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08a (real Git subdirectory without own .git fails closed via --show-toplevel BEFORE push), R4-08b (svn_url mismatch, unparseable 1-segment clone_url, head.label branch/owner conflict, and conflicting PR number aliases fail closed), and R4-08c (API-only readback preserves browser URL and NEVER passes REST API URL to gh pr view/ready)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r12-core-'));
+    const realParentRepo = join(tmpDir, 'real-parent-repo');
+    const ordinarySubdir = join(realParentRepo, 'sub-no-git');
+    const mockWorktreeDir = join(tmpDir, 'mock-worktree');
+    mkdirSync(ordinarySubdir, { recursive: true });
+    mkdirSync(mockWorktreeDir, { recursive: true });
+
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+    };
+    const initRes = spawnSync('git', ['init'], {
+      cwd: realParentRepo,
+      encoding: 'utf8',
+      env: gitEnv,
+    });
+    assert.equal(initRes.status, 0, `git init failed: ${initRes.stderr}`);
+    const remoteRes = spawnSync(
+      'git',
+      ['remote', 'add', 'origin', 'https://github.com/acme/shop.git'],
+      { cwd: realParentRepo, encoding: 'utf8', env: gitEnv },
+    );
+    assert.equal(remoteRes.status, 0, `git remote add failed: ${remoteRes.stderr}`);
+
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T05:00:00+08:00').getTime();
+
+    let prViewPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git') {
+          if (opts?.cwd && opts.cwd.startsWith(realParentRepo)) {
+            const realGit = spawnSync('git', args, {
+              cwd: opts.cwd,
+              encoding: 'utf8',
+              env: gitEnv,
+            });
+            return {
+              code: realGit.status ?? 1,
+              stdout: realGit.stdout ?? '',
+              stderr: realGit.stderr ?? '',
+            };
+          }
+          if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+            return { code: 0, stdout: `${opts?.cwd ?? mockWorktreeDir}\n`, stderr: '' };
+          }
+          if (args[0] === 'remote' && args[1] === 'get-url') {
+            return { code: 0, stdout: 'https://github.com/acme/shop.git\n', stderr: '' };
+          }
+        }
+        if (cmd === 'gh' && args.includes('view')) {
+          return { code: 0, stdout: JSON.stringify(prViewPayload), stderr: '' };
+        }
+        if (cmd === 'gh' && args.includes('ready')) {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    let pushCalls = 0;
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const origPush = wt.pushRefspec!;
+    wt.pushRefspec = async (wtPath, sha, branch) => {
+      pushCalls += 1;
+      return origPush(wtPath, sha, branch);
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe 1 (R4-08a): Real Git repository enclosing an ordinary subdirectory (no .git inside)
+      // MUST fail closed via `git rev-parse --show-toplevel` BEFORE pushRefspec (`pushCalls === 0`)!
+      const cSubdir = await cards.upsert({
+        thread_key: 'meego:r12_subdir_not_git_root',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非 Git 根目录子目录校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: ordinarySubdir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const subdirRes = await executor.execute({
+        thread_key: cSubdir.thread_key,
+        choice: 'pr',
+        payload_sha: cSubdir.payload_sha,
+      });
+      assert.equal(subdirRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'Ordinary subdirectory inside enclosing Git repo MUST fail BEFORE pushRefspec!');
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.cmd === 'git' &&
+            c.args[0] === 'rev-parse' &&
+            c.args[1] === '--show-toplevel' &&
+            c.cwd === ordinarySubdir,
+        ),
+        'Must check `git rev-parse --show-toplevel` in worktree_path!',
+      );
+
+      // Probe 2 (R4-08b): Contradictory `head.repo.svn_url` alongside matching `html_url` -> REJECTED!
+      prViewPayload = {
+        number: 7,
+        html_url: 'https://github.com/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: {
+            html_url: 'https://github.com/acme/shop',
+            svn_url: 'https://github.com/fork/shop',
+            full_name: 'acme/shop',
+          },
+        },
+        base: {
+          ref: 'main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const readyBeforeProbes = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cSvnConflict = await cards.upsert({
+        thread_key: 'meego:r12_svn_url_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['svn_url 冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: mockWorktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const svnRes = await executor.execute({
+        thread_key: cSvnConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cSvnConflict.payload_sha,
+      });
+      assert.equal(svnRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeProbes);
+
+      // Probe 3 (R4-08b): Unparseable 1-segment `head.repo.clone_url` -> REJECTED (never silently discarded)!
+      prViewPayload = {
+        number: 7,
+        html_url: 'https://github.com/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: {
+            html_url: 'https://github.com/acme/shop',
+            clone_url: 'https://other.host/single-segment',
+            full_name: 'acme/shop',
+          },
+        },
+        base: {
+          ref: 'main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cBadClone = await cards.upsert({
+        thread_key: 'meego:r12_unparseable_clone_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非法 clone_url 校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: mockWorktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const badCloneRes = await executor.execute({
+        thread_key: cBadClone.thread_key,
+        choice: 'pr',
+        payload_sha: cBadClone.payload_sha,
+      });
+      assert.equal(badCloneRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeProbes);
+
+      // Probe 4 (R4-08b): Contradictory `head.label` (branch mismatch `fork:other` AND owner mismatch `fork:fix`) -> REJECTED!
+      for (const [suffix, badLabel] of [
+        ['branch', 'acme:other'],
+        ['owner', 'fork:fix'],
+        ['both', 'fork:other'],
+      ] as const) {
+        prViewPayload = {
+          number: 7,
+          html_url: 'https://github.com/acme/shop/pull/7',
+          head: {
+            ref: 'fix',
+            label: badLabel,
+            sha: 'aabbccdd1122',
+            repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+          },
+          base: {
+            ref: 'main',
+            label: 'acme:main',
+            repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+          },
+        };
+        const cLabel = await cards.upsert({
+          thread_key: `meego:r12_head_label_${suffix}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`head.label 冲突 (${suffix})`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 PR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: '7',
+                    worktree_path: mockWorktreeDir,
+                    branch: 'fix',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const labelRes = await executor.execute({
+          thread_key: cLabel.thread_key,
+          choice: 'pr',
+          payload_sha: cLabel.payload_sha,
+        });
+        assert.equal(labelRes.outcome, 'unknown', `head.label=${badLabel} MUST fail closed!`);
+        assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeProbes);
+      }
+
+      // Probe 5 (R4-08b): Conflicting PR number aliases `{ number: 7, pr_number: 11 }` -> REJECTED!
+      prViewPayload = {
+        number: 7,
+        pr_number: 11,
+        html_url: 'https://github.com/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cNumConflict = await cards.upsert({
+        thread_key: 'meego:r12_pr_number_alias_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['PR 号别名冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: mockWorktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const numConflictRes = await executor.execute({
+        thread_key: cNumConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cNumConflict.payload_sha,
+      });
+      assert.equal(numConflictRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeProbes);
+
+      // Probe 6a (R4-08c): API-only readback (`url: https://api.github.com/repos/acme/shop/pulls/7`, no `html_url`)
+      // MUST preserve verified browser URL from input and pass browser URL (NEVER API URL) to `gh pr ready`!
+      prViewPayload = {
+        number: 7,
+        url: 'https://api.github.com/repos/acme/shop/pulls/7',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cPreserveBrowser = await cards.upsert({
+        thread_key: 'meego:r12_api_readback_preserves_browser_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['API Readback 保留浏览器 URL'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  pr_url: 'https://github.com/acme/shop/pull/7',
+                  worktree_path: mockWorktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const preserveRes = await executor.execute({
+        thread_key: cPreserveBrowser.thread_key,
+        choice: 'pr',
+        payload_sha: cPreserveBrowser.payload_sha,
+      });
+      assert.equal(preserveRes.outcome, 'ok');
+      const readyPreserveCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).at(-1);
+      assert.ok(readyPreserveCall, 'gh pr ready must be called');
+      assert.ok(
+        readyPreserveCall.args.includes('https://github.com/acme/shop/pull/7'),
+        `Expected preserved browser URL in gh pr ready, got: ${readyPreserveCall.args.join(' ')}`,
+      );
+      assert.ok(
+        !readyPreserveCall.args.some((a) => a.includes('api.github.com')),
+        `gh pr ready MUST NEVER receive REST API URL: ${readyPreserveCall.args.join(' ')}`,
+      );
+
+      // Probe 6b (R4-08c): Bare `pr_id: '7'` (no browser URL) + API-only readback -> `gh pr ready` receives `'7'` + `--repo github.com/acme/shop`, NEVER the API URL!
+      const cApiOnlyBare = await cards.upsert({
+        thread_key: 'meego:r12_api_readback_bare_pr_id',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['API Readback 裸 PR ID 降级 --repo'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: mockWorktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const apiOnlyBareRes = await executor.execute({
+        thread_key: cApiOnlyBare.thread_key,
+        choice: 'pr',
+        payload_sha: cApiOnlyBare.payload_sha,
+      });
+      assert.equal(apiOnlyBareRes.outcome, 'ok');
+      const readyBareCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).at(-1);
+      assert.ok(readyBareCall, 'gh pr ready must be called');
+      assert.ok(
+        readyBareCall.args.includes('7') &&
+          readyBareCall.args.includes('--repo') &&
+          readyBareCall.args.includes('github.com/acme/shop'),
+        `Expected numeric pr_id + --repo github.com/acme/shop, got: ${readyBareCall.args.join(' ')}`,
+      );
+      assert.ok(
+        !readyBareCall.args.some((a) => a.includes('api.github.com')),
+        `gh pr ready MUST NEVER receive REST API URL: ${readyBareCall.args.join(' ')}`,
+      );
+
+      // Probe 6c (R4-08c): Pre-supplied API URL -> BOTH `gh pr view` AND `gh pr ready` MUST use `'7'` + `--repo github.com/acme/shop`, NEVER the API URL!
+      const viewCallsBefore6c = calls.filter((c) => c.cmd === 'gh' && c.args.includes('view')).length;
+      const cSuppliedApiUrl = await cards.upsert({
+        thread_key: 'meego:r12_supplied_api_url_sanitized',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['入参 API URL 清洗校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  pr_url: 'https://api.github.com/repos/acme/shop/pulls/7',
+                  worktree_path: mockWorktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const suppliedApiRes = await executor.execute({
+        thread_key: cSuppliedApiUrl.thread_key,
+        choice: 'pr',
+        payload_sha: cSuppliedApiUrl.payload_sha,
+      });
+      assert.equal(suppliedApiRes.outcome, 'ok');
+      const viewCall6c = calls.filter((c) => c.cmd === 'gh' && c.args.includes('view')).slice(viewCallsBefore6c).at(-1);
+      const readyCall6c = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).at(-1);
+      assert.ok(viewCall6c && !viewCall6c.args.some((a) => a.includes('api.github.com')), 'gh pr view MUST NOT receive REST API URL!');
+      assert.ok(viewCall6c.args.includes('--repo') && viewCall6c.args.includes('github.com/acme/shop'), 'gh pr view must use --repo when only API URL is supplied');
+      assert.ok(readyCall6c && !readyCall6c.args.some((a) => a.includes('api.github.com')), 'gh pr ready MUST NOT receive REST API URL!');
+      assert.ok(readyCall6c.args.includes('--repo') && readyCall6c.args.includes('github.com/acme/shop'), 'gh pr ready must use --repo when only API URL is supplied');
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });

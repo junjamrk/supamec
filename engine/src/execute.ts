@@ -797,6 +797,7 @@ export interface PrReceiptExpectations {
 interface ParsedPrReceiptDetails {
   pr_id: string;
   pr_url: string;
+  pr_url_is_api?: boolean;
   provider_id?: string;
   repo_host?: string;
   repo_slug?: string;
@@ -927,14 +928,15 @@ function extractRepoIdentityFromRepoObject(
   const suppliedOwner = externalOwner ?? embeddedOwner;
   if (!repoObj) return {};
 
-  // R4-08: Inspect EVERY supplied web/git/clone/SSH AND REST API URL field without skipping `url`,
-  // normalizing GitHub/GHE/GitLab REST API URLs so mismatches fail closed and matching URLs pass!
+  // R4-08: Inspect EVERY supplied web/git/clone/SSH/SVN AND REST API URL field without skipping `url`,
+  // and NEVER silently discard a populated URL or full_name that fails normalization!
   const webUrlKeys = [
     'html_url',
     'web_url',
     'clone_url',
     'ssh_url',
     'git_url',
+    'svn_url',
     'http_url_to_repo',
     'ssh_url_to_repo',
   ];
@@ -943,22 +945,30 @@ function extractRepoIdentityFromRepoObject(
     const raw = extractStringField(repoObj, [k]);
     if (!raw) continue;
     const id = extractRepoIdentityFromRemoteUrl(raw);
-    if (id) urlIdentities.push(id);
+    if (!id) {
+      return { conflict: `unparseable repository URL field "${k}" (${raw})` };
+    }
+    urlIdentities.push(id);
   }
   const rawApiOrWebUrl = extractStringField(repoObj, ['url']);
   if (rawApiOrWebUrl) {
     const apiOrWebId = extractRepoIdentityFromApiOrWebUrl(rawApiOrWebUrl);
-    if (apiOrWebId) urlIdentities.push(apiOrWebId);
+    if (!apiOrWebId) {
+      return { conflict: `unparseable repository URL field "url" (${rawApiOrWebUrl})` };
+    }
+    urlIdentities.push(apiOrWebId);
   }
 
   const fullNameKeys = ['full_name', 'nameWithOwner', 'path_with_namespace'];
   const fullNameSlugs: string[] = [];
   for (const k of fullNameKeys) {
     const raw = extractStringField(repoObj, [k]);
-    if (raw && raw.includes('/')) {
-      const normalized = raw.split('/').filter(Boolean).join('/').toLowerCase();
-      if (normalized) fullNameSlugs.push(normalized);
+    if (!raw) continue;
+    const parts = raw.split('/').filter(Boolean);
+    if (parts.length < 2) {
+      return { conflict: `unparseable repository full_name field "${k}" (${raw})` };
     }
+    fullNameSlugs.push(parts.join('/').toLowerCase());
   }
 
   const repoName = extractStringField(repoObj, ['name']);
@@ -1055,6 +1065,94 @@ function mergeConsistentRepoIdentities(
   };
 }
 
+function parsePrBranchLabel(
+  rawLabel: string | undefined,
+  fieldName: string,
+): { owner?: string; branch?: string; conflict?: string } {
+  const trimmed = rawLabel?.trim();
+  if (!trimmed) return {};
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx <= 0 || colonIdx === trimmed.length - 1) {
+    return { conflict: `malformed ${fieldName} "${trimmed}" (expected "<owner>:<branch>")` };
+  }
+  const owner = trimmed.slice(0, colonIdx).trim();
+  const branch = trimmed.slice(colonIdx + 1).trim();
+  if (!owner || !branch) {
+    return { conflict: `malformed ${fieldName} "${trimmed}" (expected "<owner>:<branch>")` };
+  }
+  return { owner, branch };
+}
+
+function extractConsistentPrNumbers(obj: Record<string, unknown>): {
+  number?: string;
+  opaqueProviderId?: string;
+  hasAuthoritativeNonUrlId: boolean;
+  conflict?: string;
+} {
+  const strictNumericKeys = [
+    'number',
+    'pr_number',
+    'merge_request_iid',
+    'iid',
+    'pull_request_number',
+    'pull_number',
+  ];
+  const numericCandidates: Array<{ key: string; value: string }> = [];
+  for (const k of strictNumericKeys) {
+    const v = extractStringField(obj, [k]);
+    if (v !== undefined) {
+      if (!/^\d+$/.test(v)) {
+        return {
+          hasAuthoritativeNonUrlId: false,
+          conflict: `non-numeric PR number field "${k}" (${v})`,
+        };
+      }
+      numericCandidates.push({ key: k, value: v });
+    }
+  }
+
+  let opaqueProviderId = extractStringField(obj, ['node_id', 'provider_id']);
+  for (const k of ['pr_id', 'pull_request_id']) {
+    const v = extractStringField(obj, [k]);
+    if (v !== undefined) {
+      if (/^\d+$/.test(v)) {
+        numericCandidates.push({ key: k, value: v });
+      } else {
+        opaqueProviderId = opaqueProviderId ?? v;
+      }
+    }
+  }
+
+  let agreedNum: string | undefined;
+  let agreedKey = '';
+  for (const c of numericCandidates) {
+    if (agreedNum !== undefined && agreedNum !== c.value) {
+      return {
+        hasAuthoritativeNonUrlId: false,
+        conflict: `conflicting PR numbers (${agreedKey}=${agreedNum} vs ${c.key}=${c.value})`,
+      };
+    }
+    agreedNum = agreedNum ?? c.value;
+    agreedKey = agreedKey || c.key;
+  }
+
+  const hasAuthoritativeNonUrlId = Boolean(
+    extractStringField(obj, [
+      'pr_id',
+      'pull_request_id',
+      'pr_number',
+      'merge_request_iid',
+      'pull_request_number',
+      'pull_number',
+    ]),
+  );
+  return {
+    number: agreedNum,
+    opaqueProviderId,
+    hasAuthoritativeNonUrlId,
+  };
+}
+
 function extractConsistentAlias(
   candidates: Array<{ label: string; value?: string }>,
   caseInsensitive = false,
@@ -1128,7 +1226,11 @@ function extractPrMetaFromJson(
     const raw = extractStringField(jsonObj, [key]);
     if (!raw) continue;
     const parsed = parseRepoIdentitySpec(raw);
-    if (parsed) headCandidates.push({ identity: parsed });
+    if (!parsed) {
+      headCandidates.push({ conflict: `unparseable repository field "${key}" (${raw})` });
+    } else {
+      headCandidates.push({ identity: parsed });
+    }
   }
   if (headRepoGraphqlObj) {
     headCandidates.push(extractRepoIdentityFromRepoObject(headRepoGraphqlObj, headOwnerObj));
@@ -1167,7 +1269,11 @@ function extractPrMetaFromJson(
     const raw = extractStringField(jsonObj, [key]);
     if (!raw) continue;
     const parsed = parseRepoIdentitySpec(raw);
-    if (parsed) baseCandidates.push({ identity: parsed });
+    if (!parsed) {
+      baseCandidates.push({ conflict: `unparseable repository field "${key}" (${raw})` });
+    } else {
+      baseCandidates.push({ identity: parsed });
+    }
   }
   if (baseRepoGraphqlObj) {
     baseCandidates.push(extractRepoIdentityFromRepoObject(baseRepoGraphqlObj, baseOwnerObj));
@@ -1177,6 +1283,37 @@ function extractPrMetaFromJson(
   }
   const baseMerged = mergeConsistentRepoIdentities(baseCandidates, baseOwnerObj, fallbackHost);
 
+  // R4-08: Parse EVERY populated `head.label` / `base.label` (`<owner>:<branch>`) alias and verify BOTH owner & branch agreement!
+  const headLabelAliasRes = extractConsistentAlias([
+    { label: 'head.label', value: headObj ? extractStringField(headObj, ['label']) : undefined },
+    { label: 'head_label', value: extractStringField(jsonObj, ['head_label']) },
+    { label: 'headLabel', value: extractStringField(jsonObj, ['headLabel']) },
+  ]);
+  const parsedHeadLabel = parsePrBranchLabel(headLabelAliasRes.value, 'head.label');
+  const baseLabelAliasRes = extractConsistentAlias([
+    { label: 'base.label', value: baseObj ? extractStringField(baseObj, ['label']) : undefined },
+    { label: 'base_label', value: extractStringField(jsonObj, ['base_label']) },
+    { label: 'baseLabel', value: extractStringField(jsonObj, ['baseLabel']) },
+  ]);
+  const parsedBaseLabel = parsePrBranchLabel(baseLabelAliasRes.value, 'base.label');
+
+  let headLabelOwnerConflict: string | undefined;
+  if (
+    parsedHeadLabel.owner &&
+    headMerged.identity?.slug &&
+    !ownerMatchesRepoSlug(parsedHeadLabel.owner, headMerged.identity.slug)
+  ) {
+    headLabelOwnerConflict = `head.label owner "${parsedHeadLabel.owner}" conflicts with "${headMerged.identity.slug}"`;
+  }
+  let baseLabelOwnerConflict: string | undefined;
+  if (
+    parsedBaseLabel.owner &&
+    baseMerged.identity?.slug &&
+    !ownerMatchesRepoSlug(parsedBaseLabel.owner, baseMerged.identity.slug)
+  ) {
+    baseLabelOwnerConflict = `base.label owner "${parsedBaseLabel.owner}" conflicts with "${baseMerged.identity.slug}"`;
+  }
+
   // R4-08: Collect EVERY populated alias for headRef, headSha, and baseRef and REQUIRE agreement!
   const headRefRes = extractConsistentAlias([
     { label: 'headRefName', value: extractStringField(jsonObj, ['headRefName']) },
@@ -1185,6 +1322,7 @@ function extractPrMetaFromJson(
     { label: 'source_branch', value: extractStringField(jsonObj, ['source_branch']) },
     { label: 'head.ref', value: headObj ? extractStringField(headObj, ['ref']) : undefined },
     { label: 'head.branch', value: headObj ? extractStringField(headObj, ['branch']) : undefined },
+    { label: 'head.label', value: parsedHeadLabel.branch },
   ]);
   const headShaRes = extractConsistentAlias(
     [
@@ -1204,9 +1342,19 @@ function extractPrMetaFromJson(
     { label: 'target_branch', value: extractStringField(jsonObj, ['target_branch']) },
     { label: 'base.ref', value: baseObj ? extractStringField(baseObj, ['ref']) : undefined },
     { label: 'base.branch', value: baseObj ? extractStringField(baseObj, ['branch']) : undefined },
+    { label: 'base.label', value: parsedBaseLabel.branch },
   ]);
 
-  const metaConflict = headShaRes.conflict ?? headRefRes.conflict ?? baseRefRes.conflict;
+  const metaConflict =
+    headLabelAliasRes.conflict ??
+    baseLabelAliasRes.conflict ??
+    parsedHeadLabel.conflict ??
+    parsedBaseLabel.conflict ??
+    headLabelOwnerConflict ??
+    baseLabelOwnerConflict ??
+    headShaRes.conflict ??
+    headRefRes.conflict ??
+    baseRefRes.conflict;
 
   return {
     baseRepoHost: baseMerged.identity?.host,
@@ -1323,46 +1471,23 @@ function parsePrCreateReceiptDetails(
     }
     const urlDetails = topUrlRes.details;
 
-    // R4-09: Parse repo-scoped numeric PR numbers SEPARATELY from opaque provider IDs (`node_id` / non-numeric IDs)
-    // and REQUIRE exact equality whenever multiple numeric PR numbers or URL + JSON numbers are present!
-    const numericCandidates: string[] = [];
-    for (const k of ['number', 'pr_number', 'merge_request_iid', 'iid']) {
-      const v = extractStringField(jsonObj, [k]);
-      if (v !== undefined) {
-        if (!/^\d+$/.test(v)) return null;
-        numericCandidates.push(v);
-      }
-    }
-
-    let opaqueProviderId = extractStringField(jsonObj, ['node_id', 'provider_id']);
-    for (const k of ['pr_id', 'pull_request_id']) {
-      const v = extractStringField(jsonObj, [k]);
-      if (v !== undefined) {
-        if (/^\d+$/.test(v)) {
-          numericCandidates.push(v);
-        } else {
-          opaqueProviderId = opaqueProviderId ?? v;
-        }
-      }
-    }
-
-    // Ensure all numeric JSON PR numbers agree with each other
-    const distinctJsonNums = new Set(numericCandidates);
-    if (distinctJsonNums.size > 1) {
+    // R4-08 & R4-09: Parse ALL numeric PR number aliases separately from opaque provider IDs
+    // and REQUIRE exact equality across every populated alias AND URL PR number!
+    const numRes = extractConsistentPrNumbers(jsonObj);
+    if (numRes.conflict) {
       return null;
     }
-    const jsonPrNumber = numericCandidates[0];
+    const jsonPrNumber = numRes.number;
+    const opaqueProviderId = numRes.opaqueProviderId;
 
     // If BOTH URL PR number and JSON numeric PR number are present, REQUIRE exact agreement!
     if (urlDetails && jsonPrNumber && urlDetails.pr_id !== jsonPrNumber) {
       return null;
     }
 
-    // Require either a valid PR/MR URL or an authoritative explicit PR identifier (`pr_id`/`pull_request_id`/`pr_number`/`merge_request_iid`)
-    const hasAuthoritativeNonUrlId = Boolean(
-      extractStringField(jsonObj, ['pr_id', 'pull_request_id', 'pr_number', 'merge_request_iid']),
-    );
-    const resolvedId = urlDetails?.pr_id ?? (hasAuthoritativeNonUrlId ? (jsonPrNumber ?? opaqueProviderId) : undefined);
+    const resolvedId =
+      urlDetails?.pr_id ??
+      (numRes.hasAuthoritativeNonUrlId ? (jsonPrNumber ?? opaqueProviderId) : undefined);
     const resolvedUrl = urlDetails?.pr_url ?? '';
     if (!resolvedId) {
       return null;
@@ -1375,6 +1500,7 @@ function parsePrCreateReceiptDetails(
     return {
       pr_id: resolvedId,
       pr_url: resolvedUrl,
+      pr_url_is_api: urlDetails?.is_api_url,
       provider_id: opaqueProviderId,
       repo_host: urlDetails?.repo_host ?? meta.baseRepoHost,
       repo_slug: urlDetails?.repo_slug ?? meta.baseRepoSlug,
@@ -1399,6 +1525,7 @@ function parsePrCreateReceiptDetails(
     return {
       pr_id: details.pr_id,
       pr_url: details.pr_url,
+      pr_url_is_api: details.is_api_url,
       repo_host: details.repo_host,
       repo_slug: details.repo_slug,
       repo_full: details.repo_full,
@@ -3071,6 +3198,26 @@ export class ActionExecutor {
   ): Promise<{ identity?: RepoIdentity; conflict?: string }> {
     if (!this.runner || !cwd || !existsSync(cwd)) return {};
     try {
+      // R4-08: Verify `cwd` IS the Git checkout root itself (`git rev-parse --show-toplevel`)
+      // so Git can NEVER silently walk up from an ordinary subdirectory into an enclosing parent repo!
+      const topLevelRes = await this.runner.run('git', ['rev-parse', '--show-toplevel'], {
+        cwd,
+        timeoutMs: 5_000,
+      });
+      if (topLevelRes.code !== 0 || !topLevelRes.stdout.trim()) {
+        return {
+          conflict: `Target checkout "${cwd}" is not a Git repository root (\`git rev-parse --show-toplevel\` failed)`,
+        };
+      }
+      const rawTopLevel = topLevelRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '';
+      const canonicalTop = canonicalRepoPathForGates(rawTopLevel);
+      const canonicalCwd = canonicalRepoPathForGates(cwd);
+      if (!canonicalTop || !canonicalCwd || canonicalTop !== canonicalCwd) {
+        return {
+          conflict: `Target checkout "${cwd}" does not match Git top-level "${rawTopLevel}" (refusing to inherit enclosing repository origin)`,
+        };
+      }
+
       // R4-08: Inspect ALL configured fetch URLs AND ALL configured push URLs (`--all`) because
       // `git push origin` pushes to EVERY configured push URL!
       const fetchRes = await this.runner.run('git', ['remote', 'get-url', '--all', 'origin'], {
@@ -3406,11 +3553,15 @@ export class ActionExecutor {
           cwd,
         });
       } else if (this.isGhBinary(bin)) {
+        const parsedIsApi =
+          parsed.pr_url_is_api ??
+          (parsed.pr_url ? extractPrUrlDetails(parsed.pr_url)?.is_api_url : undefined);
+        const parsedBrowserUrl = parsed.pr_url && !parsedIsApi ? parsed.pr_url : '';
         const viewArgs = [
           'pr',
           'view',
-          parsed.pr_url || parsed.pr_id,
-          ...(!parsed.pr_url ? ['--repo', wantFull] : []),
+          parsedBrowserUrl || parsed.pr_id,
+          ...(!parsedBrowserUrl ? ['--repo', wantFull] : []),
           '--json',
           'number,url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner',
         ];
@@ -3445,11 +3596,16 @@ export class ActionExecutor {
       });
     }
     const readUrlDetails = topUrlRes.details;
-    const readNumber = extractStringField(metaObj, ['number', 'pr_number', 'merge_request_iid', 'iid']);
-    if (readNumber && readNumber !== parsed.pr_id) {
+    const readNumRes = extractConsistentPrNumbers(metaObj);
+    if (readNumRes.conflict) {
+      throw new UnknownOutcomeError(`PR readback number contradiction: ${readNumRes.conflict}`, {
+        pr_id: parsed.pr_id,
+      });
+    }
+    if (readNumRes.number && readNumRes.number !== parsed.pr_id) {
       throw new UnknownOutcomeError(
-        `PR readback number mismatch: created ${parsed.pr_id}, readback ${readNumber}`,
-        { pr_id: parsed.pr_id, read_number: readNumber },
+        `PR readback number mismatch: created ${parsed.pr_id}, readback ${readNumRes.number}`,
+        { pr_id: parsed.pr_id, read_number: readNumRes.number },
       );
     }
     if (readUrlDetails && readUrlDetails.pr_id !== parsed.pr_id) {
@@ -3548,9 +3704,28 @@ export class ActionExecutor {
       );
     }
 
+    // R4-08: Prefer a verified browser URL from readback; otherwise preserve an already-verified
+    // browser URL from creation/input — NEVER overwrite a verified browser URL with a REST API URL!
+    const parsedUrlIsApi =
+      parsed.pr_url_is_api ??
+      (parsed.pr_url ? extractPrUrlDetails(parsed.pr_url)?.is_api_url : undefined);
+    const readUrlIsApi = readUrlDetails?.is_api_url;
+    let finalPrUrl = parsed.pr_url;
+    let finalPrUrlIsApi = parsedUrlIsApi;
+    if (readUrlDetails?.pr_url) {
+      if (!readUrlIsApi) {
+        finalPrUrl = readUrlDetails.pr_url;
+        finalPrUrlIsApi = false;
+      } else if (!parsed.pr_url || parsedUrlIsApi) {
+        finalPrUrl = readUrlDetails.pr_url;
+        finalPrUrlIsApi = true;
+      }
+    }
+
     return {
       ...parsed,
-      pr_url: readUrlDetails?.pr_url ?? parsed.pr_url,
+      pr_url: finalPrUrl,
+      pr_url_is_api: finalPrUrlIsApi,
       repo_host: verifiedBaseHost,
       repo_slug: verifiedBaseSlug,
       repo_full: verifiedBaseFull,
@@ -3839,6 +4014,7 @@ export class ActionExecutor {
         const bodyFile = join(tempDir, 'pr-body.md');
         let prId = String(p.pr_id ?? '').trim();
         let prUrl = typeof p.pr_url === 'string' ? p.pr_url.trim() : '';
+        let prUrlIsApi = false;
 
         try {
           writeFileSync(bodyFile, body, 'utf8');
@@ -3873,6 +4049,7 @@ export class ActionExecutor {
             });
             prId = verifiedReceipt.pr_id;
             prUrl = verifiedReceipt.pr_url;
+            prUrlIsApi = Boolean(verifiedReceipt.pr_url_is_api);
           } else {
             // R4-08: Pre-supplied `pr_id` MUST ALSO undergo readback identity verification (host, repo, head, base, SHA)
             // BEFORE `pr_ready` or receipt acceptance!
@@ -3898,6 +4075,7 @@ export class ActionExecutor {
               parsed: {
                 pr_id: prId,
                 pr_url: urlDetails?.pr_url ?? prUrl,
+                pr_url_is_api: urlDetails?.is_api_url,
                 repo_host: urlDetails?.repo_host,
                 repo_slug: urlDetails?.repo_slug,
                 repo_full: urlDetails?.repo_full,
@@ -3910,14 +4088,17 @@ export class ActionExecutor {
             });
             prId = verifiedExisting.pr_id;
             prUrl = verifiedExisting.pr_url;
+            prUrlIsApi = Boolean(verifiedExisting.pr_url_is_api);
           }
 
           if (op.op === 'git.push_pr') {
-            // R4-08: Retain the verified host-qualified PR identity (`prUrl` or verified `prId` + `--repo <host>/<owner>/<repo>`)
-            // when invoking `pr_ready` so a template/env mismatch can never ready a PR on another host or repo!
+            // R4-08: Retain a verified browser PR URL for `gh pr ready`; if only a REST API URL
+            // (or no URL) is available, pass verified numeric `prId` + `--repo <host>/<namespace>`
+            // because `gh pr ready` does not accept REST API PR URLs!
+            const readyBrowserUrl = prUrl && !prUrlIsApi ? prUrl : '';
             const rawParts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
               pr_id: prId,
-              pr_url: prUrl,
+              pr_url: readyBrowserUrl || prId,
               repo_slug: expectedRepo?.full ?? '',
               branch,
               base_branch: baseBranch,
@@ -3938,14 +4119,18 @@ export class ActionExecutor {
                 if (arg.startsWith('--repo=') || (arg.startsWith('-R') && arg.length > 2)) {
                   continue;
                 }
-                if (!replacedTarget && prUrl && arg === prId) {
-                  sanitizedReady.push(prUrl);
+                if (!replacedTarget && readyBrowserUrl && (arg === prId || arg === prUrl)) {
+                  sanitizedReady.push(readyBrowserUrl);
                   replacedTarget = true;
+                  continue;
+                }
+                if (!readyBrowserUrl && prUrl && arg === prUrl) {
+                  sanitizedReady.push(prId);
                   continue;
                 }
                 sanitizedReady.push(arg);
               }
-              if (!prUrl && expectedRepo?.full) {
+              if (!readyBrowserUrl && expectedRepo?.full) {
                 sanitizedReady.push('--repo', expectedRepo.full);
               }
               readyArgs = sanitizedReady;

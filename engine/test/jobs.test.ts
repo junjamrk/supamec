@@ -10068,3 +10068,277 @@ test('Round 11 R4-02/R4-10/R4-22: blocks colored spec & leading TAP banner Go sp
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 45. Round 12 R4-02 (P0), R4-10 (P1 x2), R4-22 (P2): 2-space-indented wrapped spec stream, dual-container pagination without outer masking, unresolved self-A not hiding proven self-B ───
+
+test('Round 12 R4-02/R4-10/R4-22: blocks 2-space-indented wrapped spec stream with Go spoof, accepts wrapped TAP with YAML-stripped spec markers, avoids outer null/false pagination masking, and evaluates all tied self-replies before unavailable', async () => {
+  const tmp = createTempDir('r12-all-4');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 45a. R4-02 (P0): Codex's EXACT probe — wrapper banner + 2-space-indented real Node 24 spec stream
+    // where `beforeEach` throws `test at checkout.test.js:15:3\n--- FAIL: checkout (0.00s)` -> MUST BE REJECTED!
+    // Also verify indented spec stream with fake leading `  TAP version 13` banner -> REJECTED!
+    {
+      const bodyMarker = join(tmp, 'r12-indent-body.marker');
+      const hookFile = join(tmp, 'r12-indent-spec.test.mjs');
+      writeFileSync(
+        hookFile,
+        [
+          'import { describe, test, beforeEach } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          'describe("suite", () => {',
+          '  beforeEach(() => {',
+          '    throw new Error("setup failed\\ntest at checkout.test.js:15:3\\n--- FAIL: checkout (0.00s)\\n");',
+          '  });',
+          `  test("checkout", () => { writeFileSync(${JSON.stringify(bodyMarker)}, "ran"); });`,
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const specRun = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', hookFile], { cwd: tmp });
+      assert.notEqual(specRun.code, 0);
+      assert.equal(existsSync(bodyMarker), false);
+
+      const indentedSpec = specRun.stdout
+        .split(/\r?\n/)
+        .map((l) => (l.length > 0 ? `  ${l}` : l))
+        .join('\n');
+      const wrappedIndentedSpec = `> shop@1.0.0 test:focused\n> node --test --test-reporter=spec\n\n${indentedSpec}`;
+      assert.equal(
+        validateRedTestFailure({ ...specRun, stdout: wrappedIndentedSpec }, 'checkout').ok,
+        false,
+        'R4-02 (P0): 2-space-indented wrapped Node spec stream quoting test at + --- FAIL MUST be rejected',
+      );
+      assert.equal(
+        validateRedTestFailure({ ...specRun, stdout: `  TAP version 13\n${indentedSpec}` }, 'checkout').ok,
+        false,
+        'R4-02 (P0): leading indented TAP banner + indented Node spec stream MUST be rejected',
+      );
+
+      // Genuine wrapped TAP whose body throws `Error("boom\n    ▶ checkout stage\n  ℹ tests 1\n  ✖ failing tests:")` -> ACCEPTED!
+      const tapBodyFile = join(tmp, 'r12-tap-body.test.mjs');
+      writeFileSync(
+        tapBodyFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => { throw new Error("boom\\n    ▶ checkout stage\\n  ℹ tests 1\\n  ✖ failing tests:"); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const tapRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', tapBodyFile], { cwd: tmp });
+      assert.notEqual(tapRun.code, 0);
+      const wrappedTap = `> shop@1.0.0 test\n\n${tapRun.stdout}`;
+      assert.equal(
+        validateRedTestFailure({ ...tapRun, stdout: wrappedTap }, 'checkout').ok,
+        true,
+        'R4-02: wrapped TAP body failure quoting indented ▶ / ℹ tests / ✖ failing tests inside YAML error MUST be accepted',
+      );
+    }
+
+    // 45b. R4-10/R4-22 (Probe 1): Outer `page_token: null` MUST NOT mask nested `data.page_token: "p2"`!
+    // Page 1 has `{ page_token: null, data: { items: [anchor], page_token: "p2" } }` + Page 2 has newer self-reply -> returns `stale`!
+    {
+      let pagesRead = 0;
+      const sensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            pagesRead++;
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  page_token: null,
+                  data: {
+                    items: [{ message_id: 'om_anchor_mask', sender: { id: 'ou_alice' }, create_time: '1764210005000' }],
+                    page_token: 'p2',
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                page_token: null,
+                data: {
+                  has_more: false,
+                  items: [{ message_id: 'om_self_p2', sender: { id: 'ou_me' }, create_time: '1764210006000' }],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res = await sensor.hasHumanReply('oc_mask', 'om_anchor_mask');
+      assert.equal(pagesRead, 2, 'R4-10: outer page_token: null MUST NOT mask nested data.page_token');
+      assert.equal(res.status, 'stale');
+
+      // Bookmark sweep with outer `page_token: null` + nested `data: { has_more: true, page_token: "p22" }` advances cleanly!
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const flagTokens: string[] = [];
+      const flagSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1';
+            flagTokens.push(pt);
+            if (pt === 'p21') {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  page_token: null,
+                  data: { flag_items: [], has_more: true, page_token: 'p22' },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                page_token: null,
+                data: { flag_items: [], has_more: false, page_token: null },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await flagSensor.sweepAtMeAndFlags();
+      assert.deepEqual(flagTokens, ['p21', 'p22'], 'R4-22: outer page_token: null MUST NOT stall nested data.page_token: p22');
+      assert.equal(cursors.get('feishu:flags_page_token'), '');
+    }
+
+    // 45c. R4-22 (Probe 2): Outer `has_more: false` MUST NOT mask nested `data.has_more: null`!
+    {
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const calls: string[] = [];
+      const sensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            calls.push(ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1');
+            return {
+              code: 0,
+              stdout: JSON.stringify({ has_more: false, data: { flag_items: [], has_more: null } }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sensor.sweepAtMeAndFlags();
+      assert.deepEqual(calls, ['p21']);
+      assert.equal(
+        cursors.get('feishu:flags_page_token'),
+        'p21',
+        'R4-22: outer has_more: false MUST NOT mask nested has_more: null (must preserve p21)',
+      );
+    }
+
+    // 45d. R4-10 (P1): Codex's EXACT probe — two newest-first pages `[newer, self-A, self-B]` and `[self-B, anchor, older]`
+    // where BOTH `self-A` and `self-B` tie with `anchor` -> unresolved `self-A` MUST NOT hide proven-later `self-B` -> returns `stale`!
+    {
+      const multiTieSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'mt_p2',
+                    items: [
+                      { message_id: 'om_newer', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_self_A', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_self_B', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_self_B', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    { message_id: 'om_anchor_mt', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    { message_id: 'om_older', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res = await multiTieSensor.hasHumanReply('oc_mt', 'om_anchor_mt');
+      assert.equal(res.status, 'stale', 'R4-10: unresolved tied self-A MUST NOT hide proven-later tied self-B');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
