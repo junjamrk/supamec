@@ -10626,3 +10626,290 @@ test('Round 13 R4-02/R4-10/R4-22: strips YAML in banner-less TAP (rejects skippe
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 47. Round 14 R4-02 (P0 x2, P1) & R4-10 (P1 x2): Truncated TAP YAML, Node spec TODO error quoting ✔ + ℹ pass 0, TAP YAML literal SyntaxError/No tests found, unrelated overlap conflict defer, and empty-message Error ───
+
+test('Round 14 R4-02/R4-10: rejects truncated TAP YAML and spec TODO-quoted ✔ with ℹ pass 0, accepts valid TAP SyntaxError/No-tests-found diagnostics, defers unrelated overlap conflicts behind proven stale, and never returns fresh on empty-message Error', async () => {
+  const tmp = createTempDir('r14-all-5');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 47a. R4-02a (P0): Truncating a banner-less TAP TODO diagnostic BEFORE `...` after quoting
+    // `✔ checkout (1ms)` and `ℹ tests 1` MUST still be rejected by focused green (and full green)!
+    {
+      const skipTapFile = join(tmp, 'r14-trunc-tap.test.mjs');
+      writeFileSync(
+        skipTapFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", { skip: true }, () => {});',
+          'test("other", { todo: true }, () => {',
+          '  throw new Error("spoof\\n✔ checkout (1ms)\\nℹ tests 1");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const run = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', skipTapFile], { cwd: tmp });
+      assert.equal(run.code, 0);
+      const bannerless = run.stdout.replace(/^TAP version 1[34]\r?\n/m, '');
+      const markerIdx = bannerless.indexOf('ℹ tests 1');
+      assert.ok(markerIdx > 0, 'fixture TAP output must contain quoted ℹ tests 1');
+      const truncatedBeforeTerminator = bannerless.slice(0, markerIdx + 'ℹ tests 1'.length);
+      assert.equal(
+        validateGreenTestExecution({ ...run, stdout: truncatedBeforeTerminator }, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02a (P0): truncated banner-less TAP quoting ✔ checkout (1ms) + ℹ tests 1 before `...` MUST be rejected',
+      );
+      assert.equal(
+        validateGreenTestExecution({ ...run, stdout: truncatedBeforeTerminator }, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02a (P0): truncated banner-less TAP MUST be rejected in full mode',
+      );
+    }
+
+    // 47b. R4-02b (P0): Complete real Node 24 spec run with ONLY one failing TODO named `other`
+    // quoting `✔ checkout (1ms)` and reporting `ℹ pass 0` -> BOTH focused & full green MUST reject!
+    {
+      const specTodoFile = join(tmp, 'r14-spec-todo.test.mjs');
+      writeFileSync(
+        specTodoFile,
+        [
+          'import { test } from "node:test";',
+          'test("other", { todo: true }, () => {',
+          '  throw new Error("spoof\\n✔ checkout (1ms)\\n▶ fake suite\\n✔ checkout (1ms)");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const specRun = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', specTodoFile], { cwd: tmp });
+      assert.equal(specRun.code, 0);
+      assert.match(specRun.stdout, /ℹ\s+pass\s+0\b/);
+      assert.equal(
+        validateGreenTestExecution(specRun, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02b (P0): Node spec failing TODO quoting ✔ checkout (1ms) with ℹ pass 0 MUST be rejected by focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(specRun, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02b (P0): Node spec with ℹ pass 0 MUST be unconditionally rejected by full green',
+      );
+    }
+
+    // 47c. R4-02c (P1): Genuine TAP diagnostics inside closed YAML must NOT trigger false rejections!
+    // Probe 1: Genuine `testCodeFailure` assertion comparing literal `"SyntaxError: invalid token"` -> red ACCEPTED!
+    // Probe 2: Passing `checkout` alongside unrelated TODO diagnostic containing `"No tests found"` -> focused green ACCEPTED!
+    {
+      const syntaxAssertFile = join(tmp, 'r14-syntax-assert.test.mjs');
+      writeFileSync(
+        syntaxAssertFile,
+        [
+          'import { test } from "node:test";',
+          'import assert from "node:assert/strict";',
+          'test("checkout", () => {',
+          '  assert.equal("ok", "SyntaxError: invalid token");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const redRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', syntaxAssertFile], { cwd: tmp });
+      assert.notEqual(redRun.code, 0);
+      assert.equal(
+        validateRedTestFailure(redRun, 'checkout').ok,
+        true,
+        'R4-02c (P1): genuine TAP testCodeFailure comparing literal "SyntaxError: invalid token" MUST pass red gate',
+      );
+
+      const noTestsDiagFile = join(tmp, 'r14-notests-diag.test.mjs');
+      writeFileSync(
+        noTestsDiagFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => {});',
+          'test("other", { todo: true }, () => {',
+          '  throw new Error("No tests found");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const greenRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', noTestsDiagFile], { cwd: tmp });
+      assert.equal(greenRun.code, 0);
+      assert.equal(
+        validateGreenTestExecution(greenRun, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02c (P1): passing checkout MUST pass focused green even when unrelated TODO YAML mentions "No tests found"',
+      );
+    }
+
+    // 47d. R4-10a (P1): Page 1 has `[newer, self-B, anchor, older]` (descending, self-B tied with anchor);
+    // Page 2 changes ONLY `older.sender` -> independent unconflicted evidence MUST still return `stale`!
+    // Negative control: if `self-B`'s own sender conflicts across pages, MUST return `unavailable`!
+    {
+      const overlapUnrelatedSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'ov_p2',
+                    items: [
+                      { message_id: 'om_newer_ov', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_self_B_ov', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_anchor_ov', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_older_ov', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_older_ov', sender: { id: 'ou_dave_conflict' }, create_time: '1764210003000' },
+                    { message_id: 'om_oldest_ov', sender: { id: 'ou_eve' }, create_time: '1764210001000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const resUnrelated = await overlapUnrelatedSensor.hasHumanReply('oc_r14_ov', 'om_anchor_ov');
+      assert.equal(
+        resUnrelated.status,
+        'stale',
+        'R4-10a (P1): unrelated older.sender overlap conflict MUST NOT hide proven-later tied self-B',
+      );
+
+      // Negative control: conflicting `self-B` sender itself MUST NOT prove stale -> returns `unavailable`!
+      const overlapSelfConflictSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'ov_self_p2',
+                    items: [
+                      { message_id: 'om_newer_sc', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_self_sc', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_anchor_sc', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_self_sc', sender: { id: 'ou_other_conflict' }, create_time: '1764210005000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const resSelfConflict = await overlapSelfConflictSensor.hasHumanReply('oc_r14_sc', 'om_anchor_sc');
+      assert.equal(
+        resSelfConflict.status,
+        'unavailable',
+        'R4-10a: conflicted self-reply sender MUST fail closed as unavailable',
+      );
+    }
+
+    // 47e. R4-10b (P1): Valid anchor page 1 advertising `p2` + page 2 throwing `new Error()` (empty message)
+    // MUST return `unavailable` (NEVER `fresh`)!
+    {
+      const emptyErrSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'p2_empty_err',
+                    items: [
+                      { message_id: 'om_anchor_empty_err', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            throw new Error();
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const emptyErrRes = await emptyErrSensor.hasHumanReply('oc_r14_empty_err', 'om_anchor_empty_err');
+      assert.equal(
+        emptyErrRes.status,
+        'unavailable',
+        'R4-10b (P1): page 2 throwing new Error() with empty message MUST return unavailable (NEVER fresh)',
+      );
+      assert.ok(emptyErrRes.reason && emptyErrRes.reason.trim().length > 0);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

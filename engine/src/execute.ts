@@ -816,10 +816,10 @@ function extractConsistentTopLevelPrUrl(obj: Record<string, unknown>): {
     }
     for (const entry of read.values) {
       const d = extractPrUrlDetails(entry.value);
-      if (!d) {
+      if (!d || !d.repo_host || !d.repo_slug || !d.pr_id) {
         return {
           details: null,
-          conflict: `PR payload field "${entry.label}" is not a valid PR/MR URL (${entry.value})`,
+          conflict: `PR payload field "${entry.label}" is missing verified host/repo/number (${entry.value})`,
         };
       }
       parsedList.push({ key: entry.label, baseKey: key, details: d });
@@ -842,24 +842,20 @@ function extractConsistentTopLevelPrUrl(obj: Record<string, unknown>): {
       };
     }
     agreedPrId = d.pr_id;
-    if (d.repo_host) {
-      if (agreedHost && agreedHost !== d.repo_host) {
-        return {
-          details: null,
-          conflict: `PR URL host contradiction (${agreedHost} vs ${item.key}=${d.repo_host})`,
-        };
-      }
-      agreedHost = d.repo_host;
+    if (agreedHost && agreedHost !== d.repo_host) {
+      return {
+        details: null,
+        conflict: `PR URL host contradiction (${agreedHost} vs ${item.key}=${d.repo_host})`,
+      };
     }
-    if (d.repo_slug) {
-      if (agreedSlug && agreedSlug !== d.repo_slug) {
-        return {
-          details: null,
-          conflict: `PR URL repo contradiction (${agreedSlug} vs ${item.key}=${d.repo_slug})`,
-        };
-      }
-      agreedSlug = d.repo_slug;
+    agreedHost = d.repo_host;
+    if (agreedSlug && agreedSlug !== d.repo_slug) {
+      return {
+        details: null,
+        conflict: `PR URL repo contradiction (${agreedSlug} vs ${item.key}=${d.repo_slug})`,
+      };
     }
+    agreedSlug = d.repo_slug;
   }
 
   const preferred =
@@ -893,6 +889,7 @@ interface ParsedPrReceiptDetails {
   pr_id: string;
   pr_url: string;
   pr_url_is_api?: boolean;
+  opaque_pr_id?: string;
   provider_id?: string;
   repo_host?: string;
   repo_slug?: string;
@@ -1206,6 +1203,7 @@ function parsePrBranchLabel(
 
 function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   number?: string;
+  opaquePrId?: string;
   opaqueProviderId?: string;
   hasAuthoritativeNonUrlId: boolean;
   conflict?: string;
@@ -1218,11 +1216,12 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     'pull_request_number',
     'pull_number',
   ];
-  const numericCandidates: Array<{ key: string; value: string }> = [];
+  const numericCandidates: Array<{ key: string; baseKey: string; value: string }> = [];
   let hasAuthoritativeNonUrlId = false;
   const authoritativeKeys = new Set([
     'pr_id',
     'pull_request_id',
+    'merge_request_id',
     'pr_number',
     'merge_request_iid',
     'pull_request_number',
@@ -1246,14 +1245,15 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
           conflict: `non-numeric PR number field "${entry.label}" (${entry.value})`,
         };
       }
-      numericCandidates.push({ key: entry.label, value: entry.value });
+      numericCandidates.push({ key: entry.label, baseKey: k, value: entry.value });
       if (authoritativeKeys.has(k)) {
         hasAuthoritativeNonUrlId = true;
       }
     }
   }
 
-  const opaqueCandidates: Array<{ key: string; value: string }> = [];
+  const providerIdByBaseKey = new Map<string, { key: string; value: string }>();
+  let firstProviderId: string | undefined;
   for (const k of ['node_id', 'provider_id']) {
     const read = readStrictScalarValues(obj, k, {
       allowNumber: true,
@@ -1263,11 +1263,23 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
       return { hasAuthoritativeNonUrlId: false, conflict: read.conflict };
     }
     for (const entry of read.values) {
-      opaqueCandidates.push({ key: entry.label, value: entry.value });
+      const prev = providerIdByBaseKey.get(k);
+      if (prev && prev.value !== entry.value) {
+        return {
+          hasAuthoritativeNonUrlId: false,
+          conflict: `conflicting provider IDs (${prev.key}=${prev.value} vs ${entry.label}=${entry.value})`,
+        };
+      }
+      providerIdByBaseKey.set(k, { key: entry.label, value: entry.value });
+      firstProviderId = firstProviderId ?? entry.value;
     }
   }
 
-  for (const k of ['pr_id', 'pull_request_id']) {
+  // R4-08: Collect EVERY populated opaque PR ID (`pr_id`, `pull_request_id`, `merge_request_id`)
+  // across ALL outer + nested containers and REQUIRE strict agreement (including same-key numeric vs opaque)!
+  const opaquePrIdCandidates: Array<{ key: string; baseKey: string; value: string }> = [];
+  const prIdValuesByKey = new Map<string, { key: string; value: string }>();
+  for (const k of ['pr_id', 'pull_request_id', 'merge_request_id']) {
     const read = readStrictScalarValues(obj, k, {
       allowNumber: true,
       allowNestedContainers: true,
@@ -1277,10 +1289,18 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     }
     for (const entry of read.values) {
       hasAuthoritativeNonUrlId = true;
+      const prevSameKey = prIdValuesByKey.get(k);
+      if (prevSameKey && prevSameKey.value !== entry.value) {
+        return {
+          hasAuthoritativeNonUrlId: false,
+          conflict: `conflicting PR IDs (${prevSameKey.key}=${prevSameKey.value} vs ${entry.label}=${entry.value})`,
+        };
+      }
+      prIdValuesByKey.set(k, { key: entry.label, value: entry.value });
       if (/^\d+$/.test(entry.value)) {
-        numericCandidates.push({ key: entry.label, value: entry.value });
+        numericCandidates.push({ key: entry.label, baseKey: k, value: entry.value });
       } else {
-        opaqueCandidates.push({ key: entry.label, value: entry.value });
+        opaquePrIdCandidates.push({ key: entry.label, baseKey: k, value: entry.value });
       }
     }
   }
@@ -1298,9 +1318,23 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     agreedKey = agreedKey || c.key;
   }
 
+  let agreedOpaquePrId: string | undefined;
+  let agreedOpaqueKey = '';
+  for (const c of opaquePrIdCandidates) {
+    if (agreedOpaquePrId !== undefined && agreedOpaquePrId !== c.value) {
+      return {
+        hasAuthoritativeNonUrlId: false,
+        conflict: `conflicting opaque PR IDs (${agreedOpaqueKey}=${agreedOpaquePrId} vs ${c.key}=${c.value})`,
+      };
+    }
+    agreedOpaquePrId = agreedOpaquePrId ?? c.value;
+    agreedOpaqueKey = agreedOpaqueKey || c.key;
+  }
+
   return {
     number: agreedNum,
-    opaqueProviderId: opaqueCandidates[0]?.value,
+    opaquePrId: agreedOpaquePrId,
+    opaqueProviderId: agreedOpaquePrId ?? firstProviderId,
     hasAuthoritativeNonUrlId,
   };
 }
@@ -1336,10 +1370,12 @@ function extractPrMetaFromJson(
   baseRepoSlug?: string;
   baseRepoFull?: string;
   baseRepoConflict?: string;
+  baseRepoOwner?: string;
   headRepoHost?: string;
   headRepoSlug?: string;
   headRepoFull?: string;
   headRepoConflict?: string;
+  headRepoOwner?: string;
   headLabelOwner?: string;
   baseLabelOwner?: string;
   headRef?: string;
@@ -1518,6 +1554,23 @@ function extractPrMetaFromJson(
     : extractConsistentAlias(baseLabelFields.items);
   const parsedBaseLabel = parsePrBranchLabel(baseLabelAliasRes.value, 'base.label');
 
+  let headOwnerRepoConflict: string | undefined;
+  if (
+    headOwnerAlias.value &&
+    headMerged.identity?.slug &&
+    !ownerMatchesRepoSlug(headOwnerAlias.value, headMerged.identity.slug)
+  ) {
+    headOwnerRepoConflict = `headRepositoryOwner "${headOwnerAlias.value}" conflicts with "${headMerged.identity.slug}"`;
+  }
+  let baseOwnerRepoConflict: string | undefined;
+  if (
+    baseOwnerAlias.value &&
+    baseMerged.identity?.slug &&
+    !ownerMatchesRepoSlug(baseOwnerAlias.value, baseMerged.identity.slug)
+  ) {
+    baseOwnerRepoConflict = `baseRepositoryOwner "${baseOwnerAlias.value}" conflicts with "${baseMerged.identity.slug}"`;
+  }
+
   let headLabelOwnerConflict: string | undefined;
   if (
     parsedHeadLabel.owner &&
@@ -1525,6 +1578,12 @@ function extractPrMetaFromJson(
     !ownerMatchesRepoSlug(parsedHeadLabel.owner, headMerged.identity.slug)
   ) {
     headLabelOwnerConflict = `head.label owner "${parsedHeadLabel.owner}" conflicts with "${headMerged.identity.slug}"`;
+  } else if (
+    parsedHeadLabel.owner &&
+    headOwnerAlias.value &&
+    parsedHeadLabel.owner.toLowerCase() !== headOwnerAlias.value.toLowerCase()
+  ) {
+    headLabelOwnerConflict = `head.label owner "${parsedHeadLabel.owner}" conflicts with headRepositoryOwner "${headOwnerAlias.value}"`;
   }
   let baseLabelOwnerConflict: string | undefined;
   if (
@@ -1533,6 +1592,12 @@ function extractPrMetaFromJson(
     !ownerMatchesRepoSlug(parsedBaseLabel.owner, baseMerged.identity.slug)
   ) {
     baseLabelOwnerConflict = `base.label owner "${parsedBaseLabel.owner}" conflicts with "${baseMerged.identity.slug}"`;
+  } else if (
+    parsedBaseLabel.owner &&
+    baseOwnerAlias.value &&
+    parsedBaseLabel.owner.toLowerCase() !== baseOwnerAlias.value.toLowerCase()
+  ) {
+    baseLabelOwnerConflict = `base.label owner "${parsedBaseLabel.owner}" conflicts with baseRepositoryOwner "${baseOwnerAlias.value}"`;
   }
 
   // R4-08: Collect EVERY populated alias for headRef, headSha, and baseRef and REQUIRE agreement!
@@ -1571,6 +1636,8 @@ function extractPrMetaFromJson(
 
   const metaConflict =
     earlyConflict ??
+    headOwnerRepoConflict ??
+    baseOwnerRepoConflict ??
     headLabelAliasRes.conflict ??
     baseLabelAliasRes.conflict ??
     parsedHeadLabel.conflict ??
@@ -1586,10 +1653,12 @@ function extractPrMetaFromJson(
     baseRepoSlug: baseMerged.identity?.slug,
     baseRepoFull: baseMerged.identity?.full,
     baseRepoConflict: baseMerged.conflict,
+    baseRepoOwner: baseOwnerAlias.value,
     headRepoHost: headMerged.identity?.host,
     headRepoSlug: headMerged.identity?.slug,
     headRepoFull: headMerged.identity?.full,
     headRepoConflict: headMerged.conflict,
+    headRepoOwner: headOwnerAlias.value,
     headLabelOwner: parsedHeadLabel.owner,
     baseLabelOwner: parsedBaseLabel.owner,
     headRef: headRefRes.value,
@@ -1613,10 +1682,12 @@ function parsePrCreateReceiptDetails(
       baseRepoSlug?: string;
       baseRepoFull?: string;
       baseRepoConflict?: string;
+      baseRepoOwner?: string;
       headRepoHost?: string;
       headRepoSlug?: string;
       headRepoFull?: string;
       headRepoConflict?: string;
+      headRepoOwner?: string;
       headLabelOwner?: string;
       baseLabelOwner?: string;
       headRef?: string;
@@ -1661,11 +1732,25 @@ function parsePrCreateReceiptDetails(
     ) {
       return false;
     }
+    if (
+      meta?.baseRepoOwner &&
+      effectiveBaseSlug &&
+      !ownerMatchesRepoSlug(meta.baseRepoOwner, effectiveBaseSlug)
+    ) {
+      return false;
+    }
     const effectiveHeadSlug = meta?.headRepoSlug ?? wantSlug;
     if (
       meta?.headLabelOwner &&
       effectiveHeadSlug &&
       !ownerMatchesRepoSlug(meta.headLabelOwner, effectiveHeadSlug)
+    ) {
+      return false;
+    }
+    if (
+      meta?.headRepoOwner &&
+      effectiveHeadSlug &&
+      !ownerMatchesRepoSlug(meta.headRepoOwner, effectiveHeadSlug)
     ) {
       return false;
     }
@@ -1732,7 +1817,9 @@ function parsePrCreateReceiptDetails(
 
     const resolvedId =
       urlDetails?.pr_id ??
-      (numRes.hasAuthoritativeNonUrlId ? (jsonPrNumber ?? opaqueProviderId) : undefined);
+      (numRes.hasAuthoritativeNonUrlId
+        ? (jsonPrNumber ?? numRes.opaquePrId ?? opaqueProviderId)
+        : undefined);
     const resolvedUrl = urlDetails?.pr_url ?? '';
     if (!resolvedId) {
       return null;
@@ -1746,6 +1833,7 @@ function parsePrCreateReceiptDetails(
       pr_id: resolvedId,
       pr_url: resolvedUrl,
       pr_url_is_api: urlDetails?.is_api_url,
+      opaque_pr_id: numRes.opaquePrId,
       provider_id: opaqueProviderId,
       repo_host: urlDetails?.repo_host ?? meta.baseRepoHost,
       repo_slug: urlDetails?.repo_slug ?? meta.baseRepoSlug,
@@ -1763,7 +1851,7 @@ function parsePrCreateReceiptDetails(
   const urls = trimmed.match(/https?:\/\/[^\s"'<>]+/gi) ?? [];
   for (const candidate of urls) {
     const details = extractPrUrlDetails(candidate);
-    if (!details) continue;
+    if (!details || !details.repo_host || !details.repo_slug) continue;
     if (!verifyRepoAndRefs(details, undefined)) {
       return null;
     }
@@ -3877,16 +3965,48 @@ export class ActionExecutor {
         pr_id: parsed.pr_id,
       });
     }
-    if (readNumRes.number && readNumRes.number !== parsed.pr_id) {
-      throw new UnknownOutcomeError(
-        `PR readback number mismatch: created ${parsed.pr_id}, readback ${readNumRes.number}`,
-        { pr_id: parsed.pr_id, read_number: readNumRes.number },
-      );
+    const parsedIsNumericId = /^\d+$/.test(parsed.pr_id);
+    if (parsedIsNumericId) {
+      if (!readNumRes.number && !readUrlDetails?.pr_id) {
+        throw new UnknownOutcomeError(
+          `PR readback missing verified PR number for ${parsed.pr_id}`,
+          { pr_id: parsed.pr_id },
+        );
+      }
+      if (readNumRes.number && readNumRes.number !== parsed.pr_id) {
+        throw new UnknownOutcomeError(
+          `PR readback number mismatch: created ${parsed.pr_id}, readback ${readNumRes.number}`,
+          { pr_id: parsed.pr_id, read_number: readNumRes.number },
+        );
+      }
+      if (readUrlDetails && readUrlDetails.pr_id !== parsed.pr_id) {
+        throw new UnknownOutcomeError(
+          `PR readback URL number mismatch: created ${parsed.pr_id}, readback ${readUrlDetails.pr_id}`,
+          { pr_id: parsed.pr_id, read_url: readUrlDetails.pr_url },
+        );
+      }
+    } else {
+      // R4-08: Opaque (non-numeric) PR IDs MUST match readback's opaque PR ID strictly!
+      const readOpaqueId = readNumRes.opaquePrId ?? readNumRes.opaqueProviderId;
+      if (!readOpaqueId || readOpaqueId !== parsed.pr_id) {
+        throw new UnknownOutcomeError(
+          `PR readback opaque PR ID mismatch: expected ${parsed.pr_id}, got ${readOpaqueId ?? '(missing)'}`,
+          { pr_id: parsed.pr_id, read_opaque_id: readOpaqueId },
+        );
+      }
     }
-    if (readUrlDetails && readUrlDetails.pr_id !== parsed.pr_id) {
+    if (
+      parsed.opaque_pr_id &&
+      readNumRes.opaquePrId &&
+      parsed.opaque_pr_id !== readNumRes.opaquePrId
+    ) {
       throw new UnknownOutcomeError(
-        `PR readback URL number mismatch: created ${parsed.pr_id}, readback ${readUrlDetails.pr_id}`,
-        { pr_id: parsed.pr_id, read_url: readUrlDetails.pr_url },
+        `PR readback opaque PR ID mismatch: created ${parsed.opaque_pr_id}, readback ${readNumRes.opaquePrId}`,
+        {
+          pr_id: parsed.pr_id,
+          expected_opaque_id: parsed.opaque_pr_id,
+          read_opaque_id: readNumRes.opaquePrId,
+        },
       );
     }
 
@@ -3942,8 +4062,8 @@ export class ActionExecutor {
       );
     }
 
-    // R4-08: Always verify `base.label` / `head.label` owner against the resolved base/head/expected
-    // repository even when `base.repo` / `head.repo` objects are omitted from the readback payload!
+    // R4-08: Always verify `base.label` AND `baseRepositoryOwner` against the resolved base/expected
+    // repository even when `base.repo` / `baseRepository` objects are omitted from the readback payload!
     if (
       meta.baseLabelOwner &&
       ((verifiedBaseSlug && !ownerMatchesRepoSlug(meta.baseLabelOwner, verifiedBaseSlug)) ||
@@ -3954,6 +4074,21 @@ export class ActionExecutor {
         {
           pr_id: parsed.pr_id,
           base_label_owner: meta.baseLabelOwner,
+          expected_repo: wantFull,
+          got_base_repo: verifiedBaseFull,
+        },
+      );
+    }
+    if (
+      meta.baseRepoOwner &&
+      ((verifiedBaseSlug && !ownerMatchesRepoSlug(meta.baseRepoOwner, verifiedBaseSlug)) ||
+        !ownerMatchesRepoSlug(meta.baseRepoOwner, wantSlug))
+    ) {
+      throw new UnknownOutcomeError(
+        `PR readback baseRepositoryOwner "${meta.baseRepoOwner}" conflicts with base repository "${verifiedBaseSlug ?? wantSlug}"`,
+        {
+          pr_id: parsed.pr_id,
+          base_repo_owner: meta.baseRepoOwner,
           expected_repo: wantFull,
           got_base_repo: verifiedBaseFull,
         },
@@ -3984,6 +4119,21 @@ export class ActionExecutor {
         {
           pr_id: parsed.pr_id,
           head_label_owner: meta.headLabelOwner,
+          expected_repo: wantFull,
+          got_head_repo: verifiedHeadFull,
+        },
+      );
+    }
+    if (
+      meta.headRepoOwner &&
+      ((verifiedHeadSlug && !ownerMatchesRepoSlug(meta.headRepoOwner, verifiedHeadSlug)) ||
+        !ownerMatchesRepoSlug(meta.headRepoOwner, wantSlug))
+    ) {
+      throw new UnknownOutcomeError(
+        `PR readback headRepositoryOwner "${meta.headRepoOwner}" conflicts with head repository "${verifiedHeadSlug ?? wantSlug}"`,
+        {
+          pr_id: parsed.pr_id,
+          head_repo_owner: meta.headRepoOwner,
           expected_repo: wantFull,
           got_head_repo: verifiedHeadFull,
         },
@@ -4481,14 +4631,22 @@ export class ActionExecutor {
           }
 
           if (op.op === 'git.push_pr') {
-            // R4-08: Interpolate `{{pr_url}}` with the full verified URL FIRST so custom (non-`gh`)
-            // `pr_ready` templates ALWAYS receive the verified URL (including API-only URLs).
+            // R4-08: Interpolate `{{pr_url}}` with `verifiedPrUrl || prId` FIRST so custom (non-`gh`)
+            // `pr_ready` templates receive the full verified URL (including API-only URLs) when present,
+            // fall back to verified `prId` on number-only receipts, and NEVER send an empty selector!
             // ONLY when invoking `gh pr ready`, convert REST API / absent browser URLs to numeric
             // `prId` + `--repo <host>/<namespace>` because `gh pr ready` rejects REST API URLs!
             const readyBrowserUrl = prUrl && !prUrlIsApi ? prUrl : '';
+            const customPrUrlSelector = prUrl || prId;
+            if (!prId && !prUrl) {
+              throw new UnknownOutcomeError(
+                'Cannot invoke pr_ready without verified PR URL or PR ID',
+                { branch, base_branch: baseBranch, expected_repo: expectedRepo.full },
+              );
+            }
             const rawParts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
               pr_id: prId,
-              pr_url: prUrl,
+              pr_url: customPrUrlSelector,
               repo_slug: expectedRepo?.full ?? '',
               branch,
               base_branch: baseBranch,
@@ -4497,7 +4655,9 @@ export class ActionExecutor {
             if (!bin) throw new Error('Invalid repos.defaults.pr_ready template');
             let readyArgs = rawParts.slice(1);
             const readyPrIdx = readyArgs.indexOf('pr');
-            if (this.isGhBinary(bin) && readyPrIdx >= 0 && readyArgs[readyPrIdx + 1] === 'ready') {
+            const isGhPrReady =
+              this.isGhBinary(bin) && readyPrIdx >= 0 && readyArgs[readyPrIdx + 1] === 'ready';
+            if (isGhPrReady) {
               const ghRawParts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
                 pr_id: prId,
                 pr_url: readyBrowserUrl || prId,
@@ -4532,6 +4692,14 @@ export class ActionExecutor {
                 sanitizedReady.push('--repo', expectedRepo.full);
               }
               readyArgs = sanitizedReady;
+            } else if (
+              (this.repos.defaults.pr_ready.includes('{{pr_url}}') && !customPrUrlSelector) ||
+              (this.repos.defaults.pr_ready.includes('{{pr_id}}') && !prId)
+            ) {
+              throw new UnknownOutcomeError(
+                `Cannot invoke custom pr_ready (${bin}) with empty PR selector`,
+                { pr_id: prId, pr_url: prUrl, template: this.repos.defaults.pr_ready },
+              );
             }
             await this.runCommandStrict(bin, readyArgs, {
               cwd: worktreePath || undefined,

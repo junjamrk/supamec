@@ -6634,3 +6634,365 @@ describe('Round 13 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 14 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08a (1-segment browser html_url + valid API url rejected; baseRepositoryOwner.login="fork" without base.repo rejected), R4-08b (conflicting outer pr_id="PR-A" vs data.pr_id="PR-B" rejected; supplied "PR-A" vs readback pr_id="PR-B" rejected), and R4-08c (number-only PR 7 with custom pr-adapter ready --url {{pr_url}} passes ["ready","--url","7"] instead of empty string)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r14-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T05:45:00+08:00').getTime();
+
+    let prViewPayload: Record<string, unknown> = {};
+    let adapterCreateStdout = '';
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: 'https://github.com/acme/shop.git\n', stderr: '' };
+        }
+        if (cmd === 'gh' && args.includes('view')) {
+          return { code: 0, stdout: JSON.stringify(prViewPayload), stderr: '' };
+        }
+        if (cmd === 'gh' && args.includes('ready')) {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe 1 (R4-08a): 1-segment browser `html_url: "https://github.com/shop/pull/7"` alongside
+      // valid API `url: "https://api.github.com/repos/acme/shop/pulls/7"` MUST fail closed (0 ready calls)!
+      prViewPayload = {
+        number: 7,
+        url: 'https://api.github.com/repos/acme/shop/pulls/7',
+        html_url: 'https://github.com/shop/pull/7',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cOneSegBrowser = await cards.upsert({
+        thread_key: 'meego:r14_one_segment_browser_url',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['拒绝单段路径浏览器 PR URL'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const oneSegRes = await executor.execute({
+        thread_key: cOneSegBrowser.thread_key,
+        choice: 'pr',
+        payload_sha: cOneSegBrowser.payload_sha,
+      });
+      assert.equal(oneSegRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, 0);
+
+      // Probe 2 (R4-08a): `acme/shop` PR URL + `baseRepositoryOwner.login: "fork"` with NO `base.repo` object -> REJECTED!
+      prViewPayload = {
+        number: 7,
+        url: 'https://github.com/acme/shop/pull/7',
+        baseRepositoryOwner: { login: 'fork' },
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+        },
+      };
+      const cBaseOwnerNoRepo = await cards.upsert({
+        thread_key: 'meego:r14_base_repo_owner_without_base_repo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['无 base.repo 时校验 baseRepositoryOwner'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const baseOwnerRes = await executor.execute({
+        thread_key: cBaseOwnerNoRepo.thread_key,
+        choice: 'pr',
+        payload_sha: cBaseOwnerNoRepo.payload_sha,
+      });
+      assert.equal(baseOwnerRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, 0);
+
+      // Probe 3 (R4-08b): Creation receipt with outer `pr_id: "PR-A"` and `data: { pr_id: "PR-B" }` -> REJECTED (0 adapter ready calls)!
+      const customIdRepos = makeSampleRepos();
+      customIdRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+      customIdRepos.defaults.pr_ready = 'pr-adapter ready --id {{pr_id}}';
+      let customReadbackPayload: Record<string, unknown> = {
+        pr_id: 'PR-A',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const customIdExecutor = new ActionExecutor({
+        db,
+        cards,
+        bus,
+        triggers,
+        repos: customIdRepos,
+        runner,
+        worktree: wt,
+        now: () => fixedNow,
+        verifyCreatedPr: async () => customReadbackPayload,
+      });
+      adapterCreateStdout = JSON.stringify({
+        pr_id: 'PR-A',
+        data: { pr_id: 'PR-B' },
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      });
+      const cOpaqueCreateConflict = await cards.upsert({
+        thread_key: 'meego:r14_opaque_pr_id_nested_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['嵌套 opaque pr_id 冲突拒绝'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const opaqueCreateRes = await customIdExecutor.execute({
+        thread_key: cOpaqueCreateConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cOpaqueCreateConflict.payload_sha,
+      });
+      assert.equal(opaqueCreateRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 4 (R4-08b): Supplied opaque `pr_id: "PR-A"` vs readback `pr_id: "PR-B"` -> REJECTED (0 adapter ready calls)!
+      customReadbackPayload = {
+        pr_id: 'PR-B',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cOpaqueReadbackConflict = await cards.upsert({
+        thread_key: 'meego:r14_opaque_pr_id_readback_mismatch',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Readback opaque pr_id 不一致拒绝'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const opaqueReadbackRes = await customIdExecutor.execute({
+        thread_key: cOpaqueReadbackConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cOpaqueReadbackConflict.payload_sha,
+      });
+      assert.equal(opaqueReadbackRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 5 (R4-08c): Number-only verified PR `7` (NO URL) with custom `pr-adapter ready --url {{pr_url}}`
+      // MUST pass `["ready", "--url", "7"]` instead of `["ready", "--url", ""]`!
+      const customUrlRepos = makeSampleRepos();
+      customUrlRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+      customUrlRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+      const customUrlExecutor = new ActionExecutor({
+        db,
+        cards,
+        bus,
+        triggers,
+        repos: customUrlRepos,
+        runner,
+        worktree: wt,
+        now: () => fixedNow,
+        verifyCreatedPr: async () => ({
+          number: 7,
+          head: {
+            ref: 'fix',
+            label: 'acme:fix',
+            sha: 'aabbccdd1122',
+            repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+          },
+          base: {
+            ref: 'main',
+            label: 'acme:main',
+            repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+          },
+        }),
+      });
+      adapterCreateStdout = JSON.stringify({
+        pr_number: 7,
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      });
+      const cNumberOnlyCustomReady = await cards.upsert({
+        thread_key: 'meego:r14_custom_ready_number_only_fallback',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['无 URL 纯编号自定义 pr_ready 回退 prId'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const numOnlyRes = await customUrlExecutor.execute({
+        thread_key: cNumberOnlyCustomReady.thread_key,
+        choice: 'pr',
+        payload_sha: cNumberOnlyCustomReady.payload_sha,
+      });
+      assert.equal(numOnlyRes.outcome, 'ok');
+      const readyCall = calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1);
+      assert.ok(readyCall, 'pr-adapter ready must be called');
+      assert.deepEqual(
+        readyCall.args,
+        ['ready', '--url', '7'],
+        `Number-only receipt with custom {{pr_url}} template MUST fall back to "7", got: ${JSON.stringify(readyCall.args)}`,
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

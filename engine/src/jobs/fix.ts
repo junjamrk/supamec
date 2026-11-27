@@ -839,9 +839,13 @@ function stripAnsi(text: string): string {
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
-function stripTapYamlBlocks(cleanOutput: string): string {
+function stripTapYamlBlocks(cleanOutput: string): {
+  outsideYaml: string;
+  hadTruncatedYaml: boolean;
+} {
   const srcLines = cleanOutput.split(/\r?\n/);
   const kept: string[] = [];
+  let hadTruncatedYaml = false;
   for (let i = 0; i < srcLines.length; i++) {
     const raw = srcLines[i]!;
     kept.push(raw);
@@ -852,31 +856,90 @@ function stripTapYamlBlocks(cleanOutput: string): string {
       if (nextLine !== undefined && /^[\t ]*---[\t ]*$/.test(nextLine)) {
         const yamlIndent = nextLine.length - nextLine.trimStart().length;
         if (yamlIndent > tapIndent) {
-          // Strip ONLY genuine closed TAP YAML diagnostic blocks (`<yamlIndent>---` ... `<yamlIndent>...`)
-          // so an unclosed fake `---` inside error output can never swallow a subsequent spec footer!
+          // R4-02a: Strip TAP YAML diagnostic lines (`yInd >= yamlIndent`, plus blank lines preceding
+          // deeper lines) EVEN IF truncated before the closing `<yamlIndent>...` line, so truncated
+          // diagnostic text quoting `✔ target (1ms)` / `ℹ tests 1` can NEVER trigger spec detection!
+          // Stop before any non-blank line dedented shallower than `yamlIndent` so genuine outer
+          // lines (like a spec footer at root indent) remain visible in `outsideYaml`.
           let j = i + 2;
-          let closedAt = -1;
+          let closed = false;
+          let lastStripped = i + 1;
           while (j < srcLines.length) {
             const yRaw = srcLines[j]!;
             const yTrim = yRaw.trim();
             const yInd = yRaw.length - yRaw.trimStart().length;
             if (/^\.\.\.$/.test(yTrim) && yInd === yamlIndent) {
-              closedAt = j;
+              closed = true;
+              lastStripped = j;
               break;
             }
-            if (yTrim && yInd <= tapIndent) {
+            if (!yTrim) {
+              // Keep scanning past blank lines if followed by a line still inside YAML (`>= yamlIndent`) or EOF
+              let k = j + 1;
+              while (k < srcLines.length && !srcLines[k]!.trim()) k++;
+              if (k >= srcLines.length) {
+                lastStripped = srcLines.length - 1;
+                j = srcLines.length;
+                break;
+              }
+              const nextInd = srcLines[k]!.length - srcLines[k]!.trimStart().length;
+              if (nextInd < yamlIndent) {
+                break;
+              }
+              lastStripped = j;
+              j++;
+              continue;
+            }
+            if (yInd < yamlIndent) {
               break;
             }
+            lastStripped = j;
             j++;
           }
-          if (closedAt >= 0) {
-            i = closedAt;
+          if (!closed) {
+            hadTruncatedYaml = true;
           }
+          i = lastStripped;
         }
       }
     }
   }
-  return kept.join('\n');
+  return { outsideYaml: kept.join('\n'), hadTruncatedYaml };
+}
+
+function classifyTestStream(cleanOutput: string): {
+  outsideYaml: string;
+  hadTruncatedYaml: boolean;
+  hasNodeSpecFooter: boolean;
+  hasTapStream: boolean;
+  isNodeSpecStream: boolean;
+} {
+  // R4-02: Indentation-tolerant & YAML-safe stream-level format isolation (bannered, banner-less, & truncated TAP)!
+  const hasTapVersionBanner = /^[\t ]*TAP version 1[34]\s*$/m.test(cleanOutput);
+  const hasTapLikeLine = /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(cleanOutput);
+  const stripped =
+    hasTapVersionBanner || hasTapLikeLine
+      ? stripTapYamlBlocks(cleanOutput)
+      : { outsideYaml: cleanOutput, hadTruncatedYaml: false };
+  const { outsideYaml, hadTruncatedYaml } = stripped;
+  const hasNodeSpecFooter =
+    /^\s*ℹ\s+tests\s+\d+\s*$/m.test(outsideYaml) ||
+    /^\s*✖\s+failing tests:?\s*$/m.test(outsideYaml);
+  const hasTapStream =
+    !hasNodeSpecFooter &&
+    ((/^[\t ]*TAP version 1[34]\s*$/m.test(outsideYaml) &&
+      /^[\t ]*(?:ok|not ok)\s+\d+/m.test(outsideYaml)) ||
+      (/^[\t ]*(?:ok|not ok)\s+\d+(?:\s*-\s*|\s+).+$/m.test(outsideYaml) &&
+        (/^[\t ]*1\.\.\d+\s*$/m.test(outsideYaml) ||
+          /^[\t ]*#\s*(?:tests|pass|fail|skipped|todo)\s+\d+\b/m.test(outsideYaml) ||
+          hadTruncatedYaml)));
+  const isNodeSpecStream =
+    hasNodeSpecFooter ||
+    (!hasTapStream &&
+      (/^\s*▶\s+\S/m.test(outsideYaml) ||
+        /^\s*test at\s+\S/m.test(outsideYaml) ||
+        /^\s*[✔✖]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(outsideYaml)));
+  return { outsideYaml, hadTruncatedYaml, hasNodeSpecFooter, hasTapStream, isNodeSpecStream };
 }
 
 function parseExecutedTestOutcomes(output: string): {
@@ -889,35 +952,7 @@ function parseExecutedTestOutcomes(output: string): {
   // `✖ failing tests:`, `▶`, `✔`, `✖` can NEVER defeat stream format detection!
   const cleanOutput = stripAnsi(output);
   const lines = cleanOutput.split(/\r?\n/);
-
-  // R4-02: Indentation-tolerant & YAML-safe stream-level format isolation (bannered AND banner-less TAP)!
-  // 1. Strip closed TAP YAML diagnostic blocks (`<indent>---` ... `<indent>...` immediately after
-  //    `ok`/`not ok N`) whenever a TAP banner OR TAP result line is present — so banner-less TAP
-  //    wrappers cannot let YAML `error: |-` bodies quoting `✔ target (1ms)` / `ℹ tests 1` trigger
-  //    Node spec classification!
-  // 2. Match Node spec footers (`^\s*ℹ tests \d+\s*$` / `^\s*✖ failing tests:?\s*$`) on
-  //    `outsideYaml` WITH leading indentation so wrapped 2-space-indented Node spec streams
-  //    are ALWAYS isolated from Go/TAP/Pytest/Cargo/Jest parsers!
-  const hasTapVersionBanner = /^[\t ]*TAP version 1[34]\s*$/m.test(cleanOutput);
-  const hasTapLikeLine = /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(cleanOutput);
-  const outsideYaml =
-    hasTapVersionBanner || hasTapLikeLine ? stripTapYamlBlocks(cleanOutput) : cleanOutput;
-  const hasNodeSpecFooter =
-    /^\s*ℹ\s+tests\s+\d+\s*$/m.test(outsideYaml) ||
-    /^\s*✖\s+failing tests:?\s*$/m.test(outsideYaml);
-  const hasTapStream =
-    !hasNodeSpecFooter &&
-    ((/^[\t ]*TAP version 1[34]\s*$/m.test(outsideYaml) &&
-      /^[\t ]*(?:ok|not ok)\s+\d+/m.test(outsideYaml)) ||
-      (/^[\t ]*(?:ok|not ok)\s+\d+(?:\s*-\s*|\s+).+$/m.test(outsideYaml) &&
-        (/^[\t ]*1\.\.\d+\s*$/m.test(outsideYaml) ||
-          /^[\t ]*#\s*(?:tests|pass|fail|skipped|todo)\s+\d+\b/m.test(outsideYaml))));
-  const isNodeSpecStream =
-    hasNodeSpecFooter ||
-    (!hasTapStream &&
-      (/^\s*▶\s+\S/m.test(outsideYaml) ||
-        /^\s*test at\s+\S/m.test(outsideYaml) ||
-        /^\s*[✔✖]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(outsideYaml)));
+  const { hasTapStream, isNodeSpecStream } = classifyTestStream(cleanOutput);
 
   // TAP subtest & Node spec-reporter nesting state
   const activeTapSubtestIndents = new Set<number>();
@@ -1089,25 +1124,51 @@ function parseExecutedTestOutcomes(output: string): {
     const specHeaderMatch = trimmed.match(/^▶\s+(.+)$/);
     if (specHeaderMatch) {
       hasNodeSpecMarkers = true;
-      inSpecFailingSection = false;
-      for (const parentIndent of activeSpecSuiteIndents) {
-        if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
+      // R4-02b: Once `✖ failing tests:` starts, NEVER let a quoted `▶` inside failure diagnostics
+      // clear `inSpecFailingSection`!
+      if (!inSpecFailingSection) {
+        for (const parentIndent of activeSpecSuiteIndents) {
+          if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
+        }
+        const suiteName = stripTrailingTiming(specHeaderMatch[1]!.trim());
+        specSuiteHeaders.add(`${indent}:${suiteName}`);
+        specKnownSuiteNames.add(suiteName);
+        activeSpecSuiteIndents.add(indent);
+        specIndentsWithChildren.delete(indent);
       }
-      const suiteName = stripTrailingTiming(specHeaderMatch[1]!.trim());
-      specSuiteHeaders.add(`${indent}:${suiteName}`);
-      specKnownSuiteNames.add(suiteName);
-      activeSpecSuiteIndents.add(indent);
-      specIndentsWithChildren.delete(indent);
       continue;
     }
 
-    // 4b. `node --test` spec reporter skipped line: `﹣ name` / `− name`
+    // 4b. `node --test` spec reporter skipped/todo line: `﹣ name # SKIP|TODO` / `− name # SKIP|TODO`
     const specSkipMatch = trimmed.match(/^[﹣−-]\s+(.+?)\s+#\s*(?:SKIP|TODO)\b/i);
     if (specSkipMatch) {
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
       }
       const cleanName = stripTrailingTiming(specSkipMatch[1]!.trim());
+      // R4-02b: Consume any deeper-indented error detail block beneath a failing/TODO spec line
+      // so quoted `✔ target (1ms)` lines inside its diagnostic body are NEVER parsed as passes!
+      let lastConsumed = i;
+      let j = i + 1;
+      while (j < lines.length) {
+        const dRaw = lines[j]!;
+        const dTrim = dRaw.trim();
+        const dInd = dRaw.length - dRaw.trimStart().length;
+        if (!dTrim) {
+          let k = j + 1;
+          while (k < lines.length && !lines[k]!.trim()) k++;
+          if (k < lines.length && lines[k]!.length - lines[k]!.trimStart().length > indent) {
+            lastConsumed = j;
+            j++;
+            continue;
+          }
+          break;
+        }
+        if (dInd <= indent) break;
+        lastConsumed = j;
+        j++;
+      }
+      i = lastConsumed;
       outcomes.push({
         runner: 'node_tap',
         name: cleanName,
@@ -1128,10 +1189,14 @@ function parseExecutedTestOutcomes(output: string): {
     // 4d. `node --test` spec reporter: `✔ name (1.2ms)`, `✖ name (1.2ms)`
     const nodeSpecMatch = trimmed.match(/^([✔✖])\s+(.+)$/);
     if (nodeSpecMatch) {
+      const isPass = nodeSpecMatch[1] === '✔';
+      // R4-02b: Inside `✖ failing tests:`, EVERY `✔` line is quoted error diagnostic text — NEVER a passed test!
+      if (isPass && inSpecFailingSection) {
+        continue;
+      }
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
       }
-      const isPass = nodeSpecMatch[1] === '✔';
       const rest = nodeSpecMatch[2]!.trim();
       const isSkipDirective = /#\s*(?:SKIP|TODO)\b/i.test(rest);
       const hasTiming = /\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/i.test(rest);
@@ -1147,12 +1212,13 @@ function parseExecutedTestOutcomes(output: string): {
       activeSpecSuiteIndents.delete(indent);
 
       // R4-02: Node's spec reporter emits free-form error text (so a multiline `beforeEach` error
-      // containing `"failureType: testCodeFailure"` can spoof regex scanning!). NEVER parse
-      // `failureType:` from unstructured spec-reporter text; consume the indented detail block and
-      // classify EVERY Node spec-reporter `✖` failure unconditionally as unverified (`isHookOrCancelled = true`)!
+      // containing `"failureType: testCodeFailure"` or a failing `# TODO` error quoting `✔ target (1ms)`
+      // can spoof regex scanning!). ALWAYS consume deeper-indented detail blocks beneath ANY `✖` line
+      // (including `# TODO`/`# SKIP`), and classify EVERY Node spec-reporter `✖` failure unconditionally
+      // as unverified (`isHookOrCancelled = true`)!
       let detailHookOrCancelled = false;
       let hasDetailBlock = false;
-      if (!isPass && !isSkipDirective) {
+      if (!isPass) {
         let lastConsumed = i;
         let j = i + 1;
         while (j < lines.length) {
@@ -1184,7 +1250,7 @@ function parseExecutedTestOutcomes(output: string): {
         }
         i = lastConsumed;
 
-        if (hasDetailBlock || inSpecFailingSection || hasNodeSpecMarkers || hasTiming) {
+        if (!isSkipDirective && (hasDetailBlock || inSpecFailingSection || hasNodeSpecMarkers || hasTiming)) {
           detailHookOrCancelled = true;
         }
       }
@@ -1343,19 +1409,28 @@ export function validateRedTestFailure(
     return { ok: false, reason: `红测退出码 ${run.code} 但无任何测试失败输出` };
   }
 
+  const { outsideYaml, hadTruncatedYaml, hasTapStream, isNodeSpecStream } =
+    classifyTestStream(combined);
+
+  if (hadTruncatedYaml && !isNodeSpecStream) {
+    return {
+      ok: false,
+      reason: `指定红测 "${target}" 的 TAP YAML 诊断输出被截断，无法验证测试结果完整性`,
+    };
+  }
+
+  // R4-02c: On TAP streams, run compilation/collection checks on `outsideYaml` (outside closed TAP
+  // YAML blocks) so a genuine `testCodeFailure` assertion comparing literal `"SyntaxError: ..."`
+  // inside TAP YAML is NOT falsely rejected as a compilation error!
+  const buildCheckSurface = hasTapStream ? outsideYaml : combined;
   for (const pat of BUILD_OR_COLLECTION_ERROR_PATTERNS) {
-    if (pat.test(combined)) {
+    if (pat.test(buildCheckSurface)) {
       return {
         ok: false,
         reason: `红测遭遇编译/收集/环境错误而非测试执行失败（命中 ${pat.source}）：${combined.slice(0, 180)}`,
       };
     }
   }
-
-  const hasTapLikeOutput =
-    /^[\t ]*TAP version 1[34]\s*$/m.test(combined) ||
-    /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(combined);
-  const outsideYaml = hasTapLikeOutput ? stripTapYamlBlocks(combined) : combined;
 
   if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(outsideYaml)) {
     return { ok: false, reason: `指定红测 "${target}" 未实际执行任何测试用例` };
@@ -1422,10 +1497,13 @@ export function validateGreenTestExecution(
   }
 
   const mode = opts.mode ?? 'focused';
-  const hasTapLikeOutput =
-    /^[\t ]*TAP version 1[34]\s*$/m.test(combined) ||
-    /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(combined);
-  const outsideYaml = hasTapLikeOutput ? stripTapYamlBlocks(combined) : combined;
+  const { outsideYaml, hadTruncatedYaml, isNodeSpecStream } = classifyTestStream(combined);
+  if (hadTruncatedYaml && !isNodeSpecStream) {
+    return {
+      ok: false,
+      reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
+    };
+  }
   const { outcomes, goJsonPackagePasses } = parseExecutedTestOutcomes(combined);
   // R4-02: Exclude file-level entries, suite summaries, and hook/cancelled entries!
   const passedOutcomes = outcomes.filter(
@@ -1435,13 +1513,23 @@ export function validateGreenTestExecution(
     goJsonPackagePasses > 0 ||
     /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(outsideYaml);
   const hasPositiveSummary =
-    /(?:^\s*#\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
+    /(?:^\s*(?:#|ℹ)\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
       outsideYaml,
     );
+  // R4-02b: Explicit Node TAP (`# tests 0` / `# pass 0`) or Node spec (`ℹ tests 0` / `ℹ pass 0`)
+  // zero-pass runner summary UNCONDITIONALLY rejects BOTH focused and full-suite green!
+  const hasExplicitRunnerZeroPass =
+    /^\s*(?:#|ℹ)\s*(?:tests|pass)\s+0\b/m.test(outsideYaml);
   const hasZeroPassSummary =
-    /(?:^\s*#\s*tests\s+0\b|^\s*#\s*pass\s+0\b|\b0\s+passed\b|\b0\s+passing\b)/im.test(outsideYaml);
+    hasExplicitRunnerZeroPass || /\b0\s+passed\b|\b0\s+passing\b/i.test(outsideYaml);
 
   if (mode === 'full') {
+    if (hasExplicitRunnerZeroPass) {
+      return {
+        ok: false,
+        reason: `全量测试汇总显式报告 0 个通过用例：${combined.slice(0, 160)}`,
+      };
+    }
     const hasAnyPackageOrTestPass = passedOutcomes.length > 0 || hasGoPackagePass || hasPositiveSummary;
     if (!hasAnyPackageOrTestPass || (hasZeroPassSummary && !hasGoPackagePass && passedOutcomes.length === 0)) {
       return {
@@ -1458,12 +1546,14 @@ export function validateGreenTestExecution(
     return { ok: false, reason: '聚焦绿测缺少明确的目标测试用例名（expectedTestName 不能为空）' };
   }
 
+  // R4-02c: Run zero-test/no-tests-found checks on `outsideYaml` so diagnostic text inside an
+  // unrelated TODO test's closed TAP YAML block cannot falsely reject a passing target test!
   if (
     hasZeroPassSummary ||
     /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|collected 0 items|No tests found|matched 0 tests|testing:\s*warning:\s*no tests to run)\b/i.test(
-      combined,
+      outsideYaml,
     ) ||
-    /\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(combined)
+    /\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(outsideYaml)
   ) {
     return {
       ok: false,
