@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "planId", "version", "title", "summary", "groupId", "tasks"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "planId": {"type": "string", "minLength": 1},
+    "version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "title": {"type": "string", "minLength": 1},
+    "summary": {"type": "string", "minLength": 1},
+    "groupId": {"type": "string", "minLength": 1},
+    "revisionOf": {"$ref": "./plan-result.schema.json#/properties/candidate", "description": "后续安排必填的原已确认业务计划引用，作为本轮差异与确认的基准；不代表新候选获批。保持原文件及摘要，不指向待审候选。"},
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["taskKey", "title", "goal", "schedule", "dependsOn", "inputs"],
+        "properties": {
+          "title": {"$ref": "./task-definition.schema.json#/properties/title"},
+          "goal": {"$ref": "./task-definition.schema.json#/properties/goal"},
+          "assignees": {"$ref": "./task-definition.schema.json#/properties/assignees"},
+          "preset": {"$ref": "./task-definition.schema.json#/properties/preset"},
+          "project": {"$ref": "./task-definition.schema.json#/properties/project"},
+          "inputs": {"$ref": "./task-definition.schema.json#/properties/inputs"},
+          "taskKey": {"type": "string", "minLength": 1},
+          "schedule": {"enum": ["now", "later", "skip"]},
+          "dependsOn": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+          "reason": {"type": "string", "minLength": 1},
+          "execution": {"type": "object", "additionalProperties": false, "required": ["llmModel"], "properties": {"llmModel": {"type": "string", "minLength": 1}}}
+        },
+        "allOf": [
+          {"if": {"properties": {"schedule": {"const": "now"}}}, "then": {"required": ["assignees", "preset"]}},
+          {"if": {"properties": {"schedule": {"enum": ["later", "skip"]}}}, "then": {"required": ["reason"]}}
+        ]
+      },
+      "description": "供人批准的业务任务；原任务保持稳定 taskKey，不再执行用 skip 保留历史。依赖代表业务成果可用。纯取消修订可无 now，但须由 helper 对照 revisionOf 核验实际取消，不接受空候选。"
+    }
+  },
+  "anyOf": [{"properties": {"tasks": {"contains": {"type": "object", "required": ["schedule"], "properties": {"schedule": {"const": "now"}}}}}}, {"required": ["revisionOf"], "properties": {"version": {"minimum": 2}, "tasks": {"contains": {"type": "object", "required": ["schedule"], "properties": {"schedule": {"const": "skip"}}}}}}],
+  "allOf": [{"if": {"required": ["revisionOf"]}, "then": {"properties": {"version": {"minimum": 2}}}}],
+  "description": "独立 E2E 执行计划，不是 Harness Plan，不含节点、claim、Review 或派发动作。schemaVersion 表示协议，version 表示同一 planId 的业务修订。"
+}

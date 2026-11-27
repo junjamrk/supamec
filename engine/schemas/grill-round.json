@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "GrillRoundResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["done", "summary", "questions"],
+  "properties": {
+    "done": { "type": "boolean" },
+    "summary": { "type": "string" },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "q", "recommended", "why"],
+        "properties": {
+          "id": { "type": "string" },
+          "q": { "type": "string" },
+          "recommended": { "type": "string" },
+          "why": { "type": "string" }
+        }
+      }
+    }
+  }
+}

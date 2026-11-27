@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "L1BatchedTriage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ext_id", "intent", "urgency", "reason", "needs_reply"],
+        "properties": {
+          "ext_id": { "type": "string" },
+          "intent": { "type": "string", "enum": ["chatter", "fyi", "question", "decision"] },
+          "urgency": { "type": "integer", "enum": [1, 2] },
+          "reason": { "type": "string" },
+          "needs_reply": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

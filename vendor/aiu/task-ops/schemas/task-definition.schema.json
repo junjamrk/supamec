@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "required": ["title", "goal"],
+  "description": "计划生产、渲染和任务派发共用的业务字段定义；消费者关闭各自对象并补充本轮必填项，操作参数不进入该定义。",
+  "properties": {
+    "title": {"type": "string", "minLength": 1},
+    "goal": {"type": "string", "minLength": 1, "description": "简短说明做什么，不展开执行手册、交付或验收清单。"},
+    "assignees": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "preset": {"type": "string", "minLength": 1, "description": "本域执行预设对应的业务能力，不是 Harness Capability 或运行节点。"},
+    "project": {"type": "string", "minLength": 1, "description": "确有需要时提供的业务项目配置键。"},
+    "inputs": {"$ref": "./business-inputs.schema.json", "description": "所选执行预设的输入检查清单与本次实际值分开：此字段仅保存已提供、实际消费的任务参数，不包含检查清单、检查结果或协调/规划元信息。缺失资料不造值，按真实依赖记录缺口；开放结构不是要求每个任务补充任意字段。"}
+  }
+}

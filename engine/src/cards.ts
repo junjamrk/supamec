@@ -1,0 +1,481 @@
+import { createHash } from 'node:crypto';
+import type { EventBus } from './bus.js';
+import type { SpyDb } from './db.js';
+import {
+  ALLOWED_GRANT_KINDS,
+  type Card,
+  type CardButton,
+  type CardChannel,
+  type CardDetail,
+  type CardState,
+  type CardType,
+  type GrantKind,
+  type LedgerOutcome,
+  type NotifierPort,
+  type TriggersConfig,
+} from './types.js';
+
+export interface CardUpsertInput {
+  thread_key: string;
+  job_id?: string | null;
+  type: CardType;
+  channel: CardChannel;
+  lines: string[];
+  buttons: CardButton[];
+  links?: Record<string, string>;
+  codex_thread?: string | null;
+  state?: CardState;
+  feishu_msg_id?: string | null;
+  grant_offer?: boolean;
+  detail?: CardDetail;
+  updated_at?: number;
+}
+
+export interface CardStoreOptions {
+  notifier?: NotifierPort;
+  triggers?: TriggersConfig;
+  now?: () => number;
+}
+
+export function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const entries = keys
+    .filter((k) => obj[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`);
+  return `{${entries.join(',')}}`;
+}
+
+export function normalizeCardLines(lines: string[]): string[] {
+  const cleaned = lines.map((l) => l.trim()).filter((l) => l.length > 0);
+  if (cleaned.length <= 5) return cleaned;
+  // Preserve the first 4 lines plus the final "因为：..." provenance line if present.
+  const last = cleaned[cleaned.length - 1] ?? '';
+  if (last.startsWith('因为：') || last.startsWith('因为:')) {
+    return [...cleaned.slice(0, 4), last];
+  }
+  return cleaned.slice(0, 5);
+}
+
+export function normalizeCardButtons(buttons: CardButton[]): CardButton[] {
+  return buttons.slice(0, 3);
+}
+
+export function computeCardPayloadSha(input: {
+  thread_key: string;
+  type: CardType;
+  lines: string[];
+  buttons: CardButton[];
+  detail: CardDetail;
+}): string {
+  const canonical = stableStringify({
+    thread_key: input.thread_key,
+    type: input.type,
+    lines: input.lines,
+    buttons: input.buttons.map((b) => ({
+      id: b.id,
+      label: b.label,
+      primary: Boolean(b.primary),
+      ops: b.ops ?? [],
+      action: b.action ?? 'execute',
+    })),
+    draft: input.detail.draft ?? null,
+    branch: input.detail.branch ?? null,
+    diff_stat: input.detail.diff_stat ?? null,
+    choice_ops: input.detail.choice_ops ?? null,
+  });
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+}
+
+/**
+ * Renders a remote Interrupt Feishu interactive card (Schema 2.0):
+ * strictly <= 3 lines and <= 2 action buttons carrying `card.action.trigger` value payloads.
+ */
+export function renderFeishuInteractiveCard(card: Card): Record<string, unknown> {
+  const displayLines = card.lines.slice(0, 3);
+  const title = displayLines[0] ?? card.thread_key;
+  const bodyLines = displayLines.slice(1);
+
+  const templateByState: Record<CardState, string> = {
+    open: card.channel === 'interrupt' ? 'red' : 'blue',
+    done: 'green',
+    collapsed: 'grey',
+  };
+
+  const stateTag =
+    card.state === 'done'
+      ? ' · 已完成 ✓'
+      : card.state === 'collapsed'
+        ? ` · ${card.detail.collapse_reason ?? '已折叠'}`
+        : '';
+
+  const elements: Array<Record<string, unknown>> = [];
+
+  if (bodyLines.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: bodyLines.join('\n'),
+    });
+  }
+
+  if (card.detail.last_outcome === 'unknown') {
+    elements.push({
+      tag: 'markdown',
+      content: '⚠️ **结果不确定，请人工核对（未自动重试）**',
+    });
+  }
+
+  if (card.state === 'open') {
+    const remoteButtons = card.buttons.slice(0, 2);
+    if (remoteButtons.length > 0) {
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        columns: remoteButtons.map((btn) => ({
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: btn.label },
+              type: btn.primary || btn.style === 'primary' ? 'primary' : btn.style === 'danger' ? 'danger' : 'default',
+              value: {
+                thread_key: card.thread_key,
+                choice: btn.id,
+                payload_sha: card.payload_sha,
+              },
+            },
+          ],
+        })),
+      });
+    }
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content:
+        card.state === 'done'
+          ? '状态：已完成 ✓'
+          : `状态：已折叠（${card.detail.collapse_reason ?? '已处理'}）`,
+    });
+  }
+
+  return {
+    schema: '2.0',
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+    },
+    header: {
+      title: {
+        tag: 'plain_text',
+        content: `${title}${stateTag}`.slice(0, 100),
+      },
+      template: templateByState[card.state],
+    },
+    body: {
+      elements,
+    },
+  };
+}
+
+export class CardStore {
+  private earAlert = false;
+  private readonly notifier?: NotifierPort;
+  private readonly triggers?: TriggersConfig;
+  private readonly now: () => number;
+
+  constructor(
+    private readonly db: SpyDb,
+    private readonly bus: EventBus,
+    opts?: CardStoreOptions,
+  ) {
+    this.notifier = opts?.notifier;
+    this.triggers = opts?.triggers;
+    this.now = opts?.now ?? (() => Date.now());
+  }
+
+  private resolveGrantCandidate(
+    buttons: CardButton[],
+    detail: CardDetail,
+  ): { kind: GrantKind; target: string } | null {
+    if (detail.grant_candidate && ALLOWED_GRANT_KINDS.has(detail.grant_candidate.kind)) {
+      return { kind: detail.grant_candidate.kind, target: detail.grant_candidate.target };
+    }
+    const primary = buttons.find((b) => b.primary) ?? buttons[0];
+    if (!primary?.ops || primary.ops.length === 0) return null;
+    for (const op of primary.ops) {
+      if (op.grant_kind && ALLOWED_GRANT_KINDS.has(op.grant_kind)) {
+        const target = op.target ?? detail.chat_id ?? detail.service_id ?? detail.sender_id;
+        if (target) {
+          return { kind: op.grant_kind, target };
+        }
+      }
+    }
+    return null;
+  }
+
+  private shouldOfferGrant(buttons: CardButton[], detail: CardDetail, now: number): boolean {
+    const candidate = this.resolveGrantCandidate(buttons, detail);
+    if (!candidate) return false;
+    const allowedList = this.triggers?.grants.allowed;
+    if (allowedList && !allowedList.includes(candidate.kind)) {
+      return false;
+    }
+    // Already granted & active -> no need to offer again.
+    if (this.db.getActiveGrant(candidate.kind, candidate.target, now)) {
+      return false;
+    }
+    const threshold = this.triggers?.grants.offer_after_unedited ?? 5;
+    const streak = this.db.getUneditedApprovalStreak(candidate.kind, candidate.target);
+    return streak >= threshold;
+  }
+
+  private upsertInternal(input: CardUpsertInput): Card {
+    const now = input.updated_at ?? this.now();
+    const existing = this.db.getCard(input.thread_key);
+
+    const lines = normalizeCardLines(input.lines);
+    const buttons = normalizeCardButtons(input.buttons);
+    const detail: CardDetail = {
+      ...(existing?.detail ?? {}),
+      ...(input.detail ?? {}),
+    };
+
+    if (detail.draft && detail.original_draft === undefined) {
+      detail.original_draft = detail.draft;
+    }
+
+    const candidate = this.resolveGrantCandidate(buttons, detail);
+    if (candidate && !detail.grant_candidate) {
+      detail.grant_candidate = candidate;
+    }
+
+    const grantOffer =
+      input.grant_offer === true ||
+      (input.grant_offer !== false && this.shouldOfferGrant(buttons, detail, now));
+
+    const payloadSha = computeCardPayloadSha({
+      thread_key: input.thread_key,
+      type: input.type,
+      lines,
+      buttons,
+      detail,
+    });
+
+    // Preserve existing feishu_msg_id on in-place update (e.g., S2 P0 RCA -> Ready upgrade!).
+    const feishuMsgId =
+      input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
+
+    const card: Card = {
+      thread_key: input.thread_key,
+      job_id: input.job_id !== undefined ? input.job_id : (existing?.job_id ?? null),
+      type: input.type,
+      channel: input.channel,
+      lines,
+      buttons,
+      links: input.links ?? existing?.links ?? {},
+      codex_thread:
+        input.codex_thread !== undefined ? input.codex_thread : (existing?.codex_thread ?? null),
+      payload_sha: payloadSha,
+      state: input.state ?? 'open',
+      feishu_msg_id: feishuMsgId,
+      grant_offer: grantOffer,
+      detail,
+      updated_at: now,
+    };
+
+    const saved = this.db.upsertCard(card);
+    this.bus.emit({ type: 'card.upsert', card: saved });
+    this.emitBadge();
+    return saved;
+  }
+
+  upsertSync(input: CardUpsertInput): Card {
+    const saved = this.upsertInternal(input);
+    if (saved.feishu_msg_id && this.notifier) {
+      void this.notifier.patchCard(saved.feishu_msg_id, saved).catch(() => {});
+    }
+    return saved;
+  }
+
+  async upsert(input: CardUpsertInput): Promise<Card> {
+    const saved = this.upsertInternal(input);
+    if (saved.feishu_msg_id && this.notifier) {
+      try {
+        await this.notifier.patchCard(saved.feishu_msg_id, saved);
+      } catch {
+        // Never fail local CardStore persistence when Feishu patch encounters transient network failure.
+      }
+    }
+    return saved;
+  }
+
+  get(threadKey: string): Card | null {
+    return this.db.getCard(threadKey);
+  }
+
+  list(filter?: {
+    channel?: CardChannel | CardChannel[];
+    state?: CardState | CardState[];
+    limit?: number;
+  }): Card[] {
+    return this.db.listCards(filter);
+  }
+
+  attachFeishuMessage(threadKey: string, feishuMsgId: string): Card | null {
+    this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
+    const updated = this.db.getCard(threadKey);
+    if (updated) {
+      this.bus.emit({ type: 'card.upsert', card: updated });
+    }
+    return updated;
+  }
+
+  clearGrantOffer(threadKey: string): Card | null {
+    const existing = this.db.getCard(threadKey);
+    if (!existing) return null;
+    const saved = this.db.upsertCard({
+      ...existing,
+      grant_offer: false,
+      updated_at: this.now(),
+    });
+    this.bus.emit({ type: 'card.upsert', card: saved });
+    return saved;
+  }
+
+  async collapse(
+    threadKey: string,
+    reason: string,
+    opts?: { countAsAutoCollapse?: boolean; outcome?: LedgerOutcome; ledgerId?: string },
+  ): Promise<Card | null> {
+    const existing = this.db.getCard(threadKey);
+    if (!existing) return null;
+    const now = this.now();
+    const updated = this.db.updateCardState(
+      threadKey,
+      'collapsed',
+      {
+        collapse_reason: reason,
+        ...(opts?.outcome ? { last_outcome: opts.outcome } : {}),
+        ...(opts?.ledgerId ? { last_ledger_id: opts.ledgerId } : {}),
+      },
+      now,
+    );
+    if (!updated) return null;
+
+    if (opts?.countAsAutoCollapse !== false) {
+      this.db.incrementAttention('auto_collapsed', 1);
+    }
+
+    this.bus.emit({
+      type: 'card.state',
+      thread_key: threadKey,
+      state: 'collapsed',
+      reason,
+      outcome: opts?.outcome,
+    });
+    this.bus.emit({ type: 'card.upsert', card: updated });
+    this.emitBadge();
+
+    if (updated.feishu_msg_id && this.notifier) {
+      try {
+        await this.notifier.patchCard(updated.feishu_msg_id, updated);
+      } catch {
+        // Ignore transient patch failure.
+      }
+    }
+
+    return updated;
+  }
+
+  async markDone(
+    threadKey: string,
+    opts: {
+      outcome: LedgerOutcome;
+      ledgerId: string;
+      summaryLine?: string;
+    },
+  ): Promise<Card | null> {
+    const existing = this.db.getCard(threadKey);
+    if (!existing) return null;
+    const now = this.now();
+
+    let nextState: CardState = 'done';
+    let collapseReason = existing.detail.collapse_reason;
+    let nextLines = existing.lines;
+
+    if (opts.outcome === 'unknown') {
+      // Never hide unknown outcome; keep card visible with explicit manual verification warning.
+      nextState = 'open';
+      const warning = opts.summaryLine ?? '⚠️ 结果不确定，请核对（未自动重试）';
+      const withoutPrevWarn = existing.lines.filter((l) => !l.startsWith('⚠️'));
+      nextLines = normalizeCardLines([
+        withoutPrevWarn[0] ?? threadKey,
+        warning,
+        ...withoutPrevWarn.slice(1),
+      ]);
+    } else if (opts.outcome === 'undone') {
+      nextState = 'collapsed';
+      collapseReason = opts.summaryLine ?? '已撤销';
+    } else if (opts.outcome === 'failed') {
+      nextState = 'open';
+    }
+
+    const updated = this.db.updateCardState(
+      threadKey,
+      nextState,
+      {
+        last_outcome: opts.outcome,
+        last_ledger_id: opts.ledgerId,
+        ...(collapseReason ? { collapse_reason: collapseReason } : {}),
+      },
+      now,
+      nextLines,
+    );
+    if (!updated) return null;
+
+    this.bus.emit({
+      type: 'card.state',
+      thread_key: threadKey,
+      state: nextState,
+      reason: collapseReason,
+      outcome: opts.outcome,
+    });
+    this.bus.emit({ type: 'card.upsert', card: updated });
+    this.emitBadge();
+
+    if (updated.feishu_msg_id && this.notifier) {
+      try {
+        await this.notifier.patchCard(updated.feishu_msg_id, updated);
+      } catch {
+        // Ignore transient patch failure.
+      }
+    }
+
+    return updated;
+  }
+
+  setEarAlert(alert: boolean): void {
+    this.earAlert = alert;
+    this.emitBadge();
+  }
+
+  getBadgeCounts(): {
+    needs_you: number;
+    fyi: number;
+    interrupt: number;
+    ear_alert: boolean;
+  } {
+    return this.db.getBadgeCounts(this.earAlert);
+  }
+
+  emitBadge(): void {
+    this.bus.emit({ type: 'badge', counts: this.getBadgeCounts() });
+  }
+}

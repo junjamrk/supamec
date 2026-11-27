@@ -1,0 +1,594 @@
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import type {
+  CodexExecOptions,
+  CodexExecResult,
+  CodexResumeOptions,
+  CodexRunnerPort,
+  CommandResult,
+  CommandRunner,
+} from '../types.js';
+
+const DEFAULT_STALL_TIMEOUT_MS = 300_000; // 5 minutes
+const DEFAULT_SKILLS_DIR = '~/.gemini/config/plugins/mattpocock-skills/skills';
+const KILL_GRACE_MS = 5_000;
+
+export function expandHomePath(p: string): string {
+  if (p === '~') return homedir();
+  if (p.startsWith('~/')) return join(homedir(), p.slice(2));
+  return p;
+}
+
+export function createDefaultCommandRunner(): CommandRunner {
+  return {
+    run(cmd, args, opts = {}): Promise<CommandResult> {
+      return new Promise((resolve) => {
+        let spawnEnv: NodeJS.ProcessEnv = process.env;
+        if (opts.env) {
+          spawnEnv = { ...process.env };
+          for (const [k, v] of Object.entries(opts.env)) {
+            if (v === undefined) {
+              delete spawnEnv[k];
+            } else {
+              spawnEnv[k] = v;
+            }
+          }
+        }
+        const child = spawn(cmd, args, {
+          cwd: opts.cwd,
+          env: spawnEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        let killTimer: NodeJS.Timeout | undefined;
+
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          if (killTimer) clearTimeout(killTimer);
+        };
+
+        const finish = (code: number) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ code, stdout, stderr, timedOut });
+        };
+
+        if (opts.timeoutMs && opts.timeoutMs > 0) {
+          timer = setTimeout(() => {
+            timedOut = true;
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
+            killTimer = setTimeout(() => {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }, KILL_GRACE_MS);
+            killTimer.unref?.();
+          }, opts.timeoutMs);
+          timer.unref?.();
+        }
+
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          stdout += chunk.toString();
+        });
+
+        child.stderr?.on('data', (chunk: Buffer | string) => {
+          stderr += chunk.toString();
+        });
+
+        child.on('error', (err) => {
+          stderr += (stderr ? '\n' : '') + err.message;
+          finish(127);
+        });
+
+        child.on('close', (code) => {
+          finish(code ?? (timedOut ? 124 : 1));
+        });
+
+        if (opts.input !== undefined) {
+          child.stdin?.write(opts.input);
+        }
+        child.stdin?.end();
+      });
+    },
+  };
+}
+
+export function parseCodexJsonlLine(line: string): Record<string, unknown> | null {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore non-JSON log lines
+  }
+  return null;
+}
+
+export function extractThreadId(ev: Record<string, unknown>): string | null {
+  const candidates: unknown[] = [
+    ev.thread_id,
+    ev.session_id,
+    (ev.thread as Record<string, unknown> | undefined)?.id,
+    (ev.session as Record<string, unknown> | undefined)?.id,
+    (ev.data as Record<string, unknown> | undefined)?.thread_id,
+    (ev.data as Record<string, unknown> | undefined)?.session_id,
+    (ev.payload as Record<string, unknown> | undefined)?.thread_id,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+export function extractAgentText(ev: Record<string, unknown>): { text: string; isDelta: boolean } | null {
+  const type = typeof ev.type === 'string' ? ev.type : '';
+
+  // Delta shapes
+  if (
+    type === 'response.output_text.delta' ||
+    type === 'item.agentMessage.delta' ||
+    type === 'agent_message.delta' ||
+    type === 'text.delta'
+  ) {
+    const delta = ev.delta ?? ev.text;
+    if (typeof delta === 'string' && delta.length > 0) {
+      return { text: delta, isDelta: true };
+    }
+  }
+
+  // Completed item shapes (codex exec --json)
+  const item = ev.item as Record<string, unknown> | undefined;
+  if (item && typeof item === 'object') {
+    const itemType = typeof item.type === 'string' ? item.type : '';
+    if (
+      itemType === 'agent_message' ||
+      itemType === 'assistant_message' ||
+      itemType === 'message' ||
+      type === 'item.completed'
+    ) {
+      if (typeof item.text === 'string' && item.text.length > 0) {
+        return { text: item.text, isDelta: false };
+      }
+      if (Array.isArray(item.content)) {
+        const joined = item.content
+          .map((part) => {
+            if (typeof part === 'string') return part;
+            if (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string') {
+              return (part as Record<string, unknown>).text as string;
+            }
+            return '';
+          })
+          .filter(Boolean)
+          .join('\n');
+        if (joined) return { text: joined, isDelta: false };
+      }
+    }
+  }
+
+  // Message / turn completed shapes
+  const msg = ev.message as Record<string, unknown> | undefined;
+  if (msg && typeof msg === 'object' && typeof msg.content === 'string' && msg.content.length > 0) {
+    return { text: msg.content, isDelta: false };
+  }
+
+  if (type === 'agent_message' || type === 'message.completed' || type === 'final') {
+    const txt = ev.text ?? ev.content ?? ev.output_text;
+    if (typeof txt === 'string' && txt.length > 0) {
+      return { text: txt, isDelta: false };
+    }
+  }
+
+  return null;
+}
+
+export function tryParseStructuredJson<T>(raw: string): T | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    // Strip optional ```json ... ``` fences
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced && fenced[1]) {
+      try {
+        return JSON.parse(fenced[1].trim()) as T;
+      } catch {
+        // continue
+      }
+    }
+    // Try outermost JSON object slice
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export type SpawnFn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
+
+export interface CodexRunnerOptions {
+  codexBin?: string;
+  skillsDir?: string;
+  defaultModel?: string;
+  defaultStallTimeoutMs?: number;
+  spawnFn?: SpawnFn;
+}
+
+export class CodexRunner implements CodexRunnerPort {
+  private readonly codexBin: string;
+  private readonly skillsDir: string;
+  private readonly defaultModel?: string;
+  private readonly defaultStallTimeoutMs: number;
+  private readonly spawnFn: SpawnFn;
+
+  constructor(opts: CodexRunnerOptions = {}) {
+    this.codexBin = opts.codexBin ?? process.env.CODEX_BIN ?? 'codex';
+    this.skillsDir = expandHomePath(opts.skillsDir ?? DEFAULT_SKILLS_DIR);
+    this.defaultModel = opts.defaultModel;
+    this.defaultStallTimeoutMs = opts.defaultStallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+    this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options));
+  }
+
+  /**
+   * Reads each `<skills_dir>/<skill>/SKILL.md` verbatim and wraps it in the prompt
+   * so skills with `disable-model-invocation: true` execute deterministically headless.
+   */
+  inlineSkills(prompt: string, skills?: string[]): string {
+    if (!skills || skills.length === 0) return prompt;
+
+    const blocks: string[] = [];
+    for (const rawName of skills) {
+      const skill = rawName.trim();
+      if (!skill) continue;
+      const skillPath = join(this.skillsDir, skill, 'SKILL.md');
+      if (!existsSync(skillPath)) continue;
+      try {
+        const content = readFileSync(skillPath, 'utf8');
+        blocks.push(`<inlined_skill name="${skill}">\n${content.trim()}\n</inlined_skill>`);
+      } catch {
+        // skip unreadable skill file
+      }
+    }
+
+    if (blocks.length === 0) return prompt;
+    return [
+      'Follow the inlined skill instructions below verbatim for this headless run.',
+      '',
+      ...blocks,
+      '',
+      '---',
+      '',
+      prompt,
+    ].join('\n');
+  }
+
+  async exec<T = unknown>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+    const args: string[] = ['exec', '--json', '-C', opts.cwd, '-s', opts.sandbox];
+    if (opts.outputSchemaPath) {
+      args.push('--output-schema', opts.outputSchemaPath);
+    }
+    if (opts.outputFilePath) {
+      mkdirSync(dirname(opts.outputFilePath), { recursive: true });
+      args.push('-o', opts.outputFilePath);
+    }
+    const model = opts.model ?? this.defaultModel;
+    if (model) {
+      args.push('-m', model);
+    }
+    if (opts.ephemeral) {
+      args.push('--ephemeral');
+    }
+    args.push('-');
+
+    const fullPrompt = this.inlineSkills(opts.prompt, opts.skills);
+    const maxRetries = opts.maxRetries ?? 1;
+    const stallTimeoutMs = opts.stallTimeoutMs ?? this.defaultStallTimeoutMs;
+
+    let lastResult: CodexExecResult<T> | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const result = await this.runOnce<T>({
+        args,
+        cwd: opts.cwd,
+        prompt: fullPrompt,
+        outputFilePath: opts.outputFilePath,
+        stallTimeoutMs,
+      });
+      lastResult = result;
+      if (result.ok || !result.timedOut) {
+        return result;
+      }
+    }
+
+    return (
+      lastResult ?? {
+        ok: false,
+        threadId: null,
+        output: null,
+        rawText: '',
+        timedOut: true,
+        error: 'codex exec stalled after retry',
+      }
+    );
+  }
+
+  async resume<T = unknown>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
+    const args: string[] = ['exec', 'resume', opts.threadId, '--json'];
+    if (opts.outputSchemaPath) {
+      args.push('--output-schema', opts.outputSchemaPath);
+    }
+    if (opts.outputFilePath) {
+      mkdirSync(dirname(opts.outputFilePath), { recursive: true });
+      args.push('-o', opts.outputFilePath);
+    }
+    const model = opts.model ?? this.defaultModel;
+    if (model) {
+      args.push('-m', model);
+    }
+    args.push('-');
+
+    const fullPrompt = this.inlineSkills(opts.prompt, opts.skills);
+    const stallTimeoutMs = opts.stallTimeoutMs ?? this.defaultStallTimeoutMs;
+
+    let result = await this.runOnce<T>({
+      args,
+      cwd: opts.cwd,
+      prompt: fullPrompt,
+      outputFilePath: opts.outputFilePath,
+      stallTimeoutMs,
+      initialThreadId: opts.threadId,
+      onEvent: opts.onEvent,
+    });
+
+    if (!result.ok && result.timedOut) {
+      result = await this.runOnce<T>({
+        args,
+        cwd: opts.cwd,
+        prompt: fullPrompt,
+        outputFilePath: opts.outputFilePath,
+        stallTimeoutMs,
+        initialThreadId: opts.threadId,
+        onEvent: opts.onEvent,
+      });
+    }
+
+    return result;
+  }
+
+  private runOnce<T>(params: {
+    args: string[];
+    cwd: string;
+    prompt: string;
+    outputFilePath?: string;
+    stallTimeoutMs: number;
+    initialThreadId?: string;
+    onEvent?: (ev: Record<string, unknown>) => void;
+  }): Promise<CodexExecResult<T>> {
+    return new Promise((resolve) => {
+      let child: ChildProcess;
+      try {
+        child = this.spawnFn(this.codexBin, params.args, {
+          cwd: params.cwd,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        resolve({
+          ok: false,
+          threadId: params.initialThreadId ?? null,
+          output: null,
+          rawText: '',
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+
+      let threadId: string | null = params.initialThreadId ?? null;
+      let stdoutBuf = '';
+      let stderrText = '';
+      let deltaAccum = '';
+      let lastCompletedMessage = '';
+      let stalled = false;
+      let settled = false;
+      let stallTimer: NodeJS.Timeout | undefined;
+      let killTimer: NodeJS.Timeout | undefined;
+
+      const clearTimers = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        if (killTimer) clearTimeout(killTimer);
+      };
+
+      const resetStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        if (params.stallTimeoutMs <= 0) return;
+        stallTimer = setTimeout(() => {
+          stalled = true;
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+          killTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }, KILL_GRACE_MS);
+          killTimer.unref?.();
+        }, params.stallTimeoutMs);
+        stallTimer.unref?.();
+      };
+
+      const processLine = (line: string) => {
+        const ev = parseCodexJsonlLine(line);
+        if (!ev) return;
+
+        const tid = extractThreadId(ev);
+        if (tid) threadId = tid;
+
+        const extracted = extractAgentText(ev);
+        if (extracted) {
+          if (extracted.isDelta) {
+            deltaAccum += extracted.text;
+          } else {
+            lastCompletedMessage = extracted.text;
+          }
+        }
+
+        params.onEvent?.(ev);
+      };
+
+      resetStallTimer();
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        resetStallTimer();
+        stdoutBuf += chunk.toString();
+        let idx: number;
+        while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, idx);
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          processLine(line);
+        }
+      });
+
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        resetStallTimer();
+        stderrText += chunk.toString();
+      });
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        resolve({
+          ok: false,
+          threadId,
+          output: null,
+          rawText: lastCompletedMessage || deltaAccum,
+          timedOut: stalled,
+          error: err.message,
+        });
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+
+        if (stdoutBuf.trim()) {
+          processLine(stdoutBuf);
+        }
+
+        const rawText = lastCompletedMessage || deltaAccum;
+
+        if (stalled) {
+          resolve({
+            ok: false,
+            threadId,
+            output: null,
+            rawText,
+            timedOut: true,
+            error: `codex stalled without output for ${params.stallTimeoutMs}ms`,
+          });
+          return;
+        }
+
+        let output: T | null = null;
+        if (params.outputFilePath && existsSync(params.outputFilePath)) {
+          try {
+            const fileRaw = readFileSync(params.outputFilePath, 'utf8');
+            output = tryParseStructuredJson<T>(fileRaw);
+          } catch {
+            // fallback to stdout rawText
+          }
+        }
+        if (output === null && rawText) {
+          output = tryParseStructuredJson<T>(rawText);
+        }
+
+        const ok = code === 0;
+        resolve({
+          ok,
+          threadId,
+          output,
+          rawText,
+          timedOut: false,
+          error: ok ? undefined : stderrText.trim() || `codex exited with code ${code ?? 'null'}`,
+        });
+      });
+
+      child.stdin?.write(params.prompt);
+      child.stdin?.end();
+    });
+  }
+}
+
+export async function streamCodexResume(
+  threadId: string,
+  text: string,
+  cwd: string,
+  onChunk: (chunk: string) => void,
+  opts: {
+    codexBin?: string;
+    model?: string;
+    stallTimeoutMs?: number;
+    runner?: CodexRunnerPort;
+  } = {},
+): Promise<CodexExecResult<unknown>> {
+  const runner =
+    opts.runner ??
+    new CodexRunner({
+      codexBin: opts.codexBin,
+      defaultModel: opts.model,
+      defaultStallTimeoutMs: opts.stallTimeoutMs,
+    });
+
+  let emittedAnyDelta = false;
+  const result = await runner.resume({
+    threadId,
+    cwd,
+    prompt: text,
+    model: opts.model,
+    stallTimeoutMs: opts.stallTimeoutMs,
+    onEvent: (ev) => {
+      const extracted = extractAgentText(ev);
+      if (!extracted) return;
+      if (extracted.isDelta) {
+        emittedAnyDelta = true;
+        onChunk(extracted.text);
+      } else if (!emittedAnyDelta) {
+        onChunk(extracted.text);
+      }
+    },
+  });
+
+  if (!emittedAnyDelta && result.rawText) {
+    onChunk(result.rawText);
+  }
+  return result;
+}

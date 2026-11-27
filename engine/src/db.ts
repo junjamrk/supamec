@@ -1,0 +1,1584 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import type {
+  Card,
+  CardButton,
+  CardChannel,
+  CardDetail,
+  CardState,
+  CardType,
+  DecisionVia,
+  EventRecord,
+  ExecutionOp,
+  FingerprintRecord,
+  GrantKind,
+  GrantRecord,
+  JobRecord,
+  JobScenario,
+  JobState,
+  LedgerOutcome,
+  LedgerRecord,
+  MeetingRecord,
+  PolicyRecord,
+  TranscriptEntry,
+  UndoDescriptor,
+  UserStateSnapshot,
+  WaitRecord,
+  WhisperEntry,
+} from './types.js';
+
+export function formatDay(ts: number = Date.now()): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export interface CalibrationStats {
+  startedAt: number;
+  elapsedDays: number;
+  totalSamples: number;
+  positiveSamples: number;
+  positiveRate: number;
+}
+
+export interface StyleDiffEntry {
+  id: number;
+  thread_key: string;
+  sender_id?: string;
+  original_draft: string;
+  edited_draft: string;
+  created_at: number;
+}
+
+export interface MeetingDetails {
+  meeting: MeetingRecord | null;
+  whispers: WhisperEntry[];
+  transcripts: TranscriptEntry[];
+  bookmarks: WhisperEntry[];
+}
+
+type SqlRow = Record<string, unknown>;
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || raw.length === 0) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export class SpyDb {
+  private readonly db: DatabaseSync;
+  private readonly dbPath: string;
+  private txDepth = 0;
+
+  constructor(dbPath: string = ':memory:') {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    if (dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS cursors (
+        source TEXT PRIMARY KEY,
+        cursor TEXT,
+        updated_at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT,
+        ext_id TEXT UNIQUE,
+        chat_id TEXT,
+        sender_id TEXT,
+        kind TEXT,
+        fp TEXT,
+        score REAL,
+        channel TEXT,
+        payload TEXT,
+        received_at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS fingerprints (
+        fp TEXT PRIMARY KEY,
+        scenario TEXT,
+        group_until INT,
+        inflight_job TEXT,
+        cooldown_until INT,
+        hits INT DEFAULT 0,
+        first_seen INT,
+        last_seen INT
+      );
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        scenario TEXT,
+        fp TEXT,
+        thread_key TEXT,
+        service TEXT,
+        worktree TEXT,
+        state TEXT,
+        round INT DEFAULT 0,
+        codex_thread TEXT,
+        heartbeat_at INT,
+        result TEXT,
+        created_at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS cards (
+        thread_key TEXT PRIMARY KEY,
+        job_id TEXT,
+        type TEXT,
+        channel TEXT,
+        lines TEXT,
+        buttons TEXT,
+        links TEXT,
+        codex_thread TEXT,
+        payload_sha TEXT,
+        state TEXT,
+        feishu_msg_id TEXT,
+        grant_offer INT DEFAULT 0,
+        detail TEXT,
+        updated_at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS ledger (
+        id TEXT PRIMARY KEY,
+        thread_key TEXT,
+        choice TEXT,
+        ops TEXT,
+        payload_sha TEXT,
+        idem_key TEXT UNIQUE,
+        via TEXT,
+        decided_at INT,
+        executed_at INT,
+        outcome TEXT,
+        receipt TEXT,
+        undo TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS grants (
+        kind TEXT,
+        target TEXT,
+        granted_at INT,
+        expires_at INT,
+        daily_cap INT,
+        used_today INT DEFAULT 0,
+        used_day TEXT DEFAULT '',
+        PRIMARY KEY(kind, target)
+      );
+
+      CREATE TABLE IF NOT EXISTS waits (
+        job_id TEXT PRIMARY KEY,
+        chat_id TEXT,
+        after_msg_id TEXT,
+        deadline INT,
+        nudged INT DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS policies (
+        key TEXT PRIMARY KEY,
+        demote INT,
+        created_at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS attention (
+        day TEXT,
+        kind TEXT,
+        n INT,
+        PRIMARY KEY(day, kind)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_state (
+        k TEXT PRIMARY KEY,
+        v TEXT,
+        at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS metrics (
+        thread_key TEXT,
+        k TEXT,
+        v REAL,
+        at INT
+      );
+
+      CREATE TABLE IF NOT EXISTS meetings (
+        id TEXT PRIMARY KEY,
+        cal_event TEXT,
+        started_at INT,
+        ended_at INT,
+        dir TEXT,
+        whispers INT DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS meeting_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        meeting_id TEXT NOT NULL,
+        entry_type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        bookmarked INT DEFAULT 0,
+        created_at INT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cards_state_channel ON cards(state, channel, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_jobs_state_scenario ON jobs(state, scenario);
+      CREATE INDEX IF NOT EXISTS idx_ledger_thread ON ledger(thread_key, decided_at);
+      CREATE INDEX IF NOT EXISTS idx_metrics_k ON metrics(k, at);
+      CREATE INDEX IF NOT EXISTS idx_meeting_entries_meeting ON meeting_entries(meeting_id, entry_type, id);
+    `);
+
+    this.ensureColumn('cards', 'grant_offer', 'INT DEFAULT 0');
+    this.ensureColumn('cards', 'detail', 'TEXT');
+    this.ensureColumn('grants', 'used_day', "TEXT DEFAULT ''");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as SqlRow[];
+    const exists = cols.some((c) => c.name === column);
+    if (!exists) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  raw(): DatabaseSync {
+    return this.db;
+  }
+
+  path(): string {
+    return this.dbPath;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  listTables(): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as SqlRow[];
+    return rows.map((r) => String(r.name));
+  }
+
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const sp = `sp_${this.txDepth}`;
+      this.txDepth += 1;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // Ignore rollback failure when transaction is already aborted.
+        }
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
+    this.txDepth = 1;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure when transaction is already aborted.
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
+
+  // ==================== cursors ====================
+
+  getCursor(source: string): string | null {
+    const row = this.db.prepare('SELECT cursor FROM cursors WHERE source = ?').get(source) as
+      | SqlRow
+      | undefined;
+    if (!row || row.cursor === null || row.cursor === undefined) return null;
+    return String(row.cursor);
+  }
+
+  setCursor(source: string, cursor: string, updatedAt: number = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO cursors (source, cursor, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+      )
+      .run(source, cursor, updatedAt);
+  }
+
+  // ==================== events ====================
+
+  insertEvent(ev: Omit<EventRecord, 'id'>): { inserted: boolean; id?: number } {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO events
+         (source, ext_id, chat_id, sender_id, kind, fp, score, channel, payload, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ev.source,
+        ev.ext_id,
+        ev.chat_id,
+        ev.sender_id,
+        ev.kind,
+        ev.fp,
+        ev.score,
+        ev.channel,
+        JSON.stringify(ev.payload ?? {}),
+        ev.received_at,
+      );
+    const changes = Number(res.changes);
+    if (changes === 0) return { inserted: false };
+    return { inserted: true, id: Number(res.lastInsertRowid) };
+  }
+
+  getEventByExtId(extId: string): EventRecord | null {
+    const row = this.db.prepare('SELECT * FROM events WHERE ext_id = ?').get(extId) as
+      | SqlRow
+      | undefined;
+    return row ? this.mapEvent(row) : null;
+  }
+
+  listEvents(opts?: { source?: string; fp?: string; since?: number; limit?: number }): EventRecord[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (opts?.source) {
+      clauses.push('source = ?');
+      params.push(opts.source);
+    }
+    if (opts?.fp) {
+      clauses.push('fp = ?');
+      params.push(opts.fp);
+    }
+    if (opts?.since !== undefined) {
+      clauses.push('received_at >= ?');
+      params.push(opts.since);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = opts?.limit ?? 100;
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM events ${where} ORDER BY received_at DESC, id DESC LIMIT ?`)
+      .all(...params) as SqlRow[];
+    return rows.map((r) => this.mapEvent(r));
+  }
+
+  private mapEvent(row: SqlRow): EventRecord {
+    return {
+      id: Number(row.id),
+      source: String(row.source),
+      ext_id: String(row.ext_id),
+      chat_id: String(row.chat_id ?? ''),
+      sender_id: String(row.sender_id ?? ''),
+      kind: String(row.kind ?? ''),
+      fp: row.fp === null || row.fp === undefined ? null : String(row.fp),
+      score: Number(row.score ?? 0),
+      channel: String(row.channel ?? 'silent') as CardChannel,
+      payload: safeJsonParse<Record<string, unknown>>(row.payload, {}),
+      received_at: Number(row.received_at ?? 0),
+    };
+  }
+
+  // ==================== fingerprints & Single-Flight ====================
+
+  ensureFingerprint(
+    fp: string,
+    scenario: string,
+    groupUntil: number | null,
+    now: number = Date.now(),
+  ): FingerprintRecord {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO fingerprints
+         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen)
+         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?)`,
+      )
+      .run(fp, scenario, groupUntil, now, now);
+    return this.getFingerprint(fp)!;
+  }
+
+  getFingerprint(fp: string): FingerprintRecord | null {
+    const row = this.db.prepare('SELECT * FROM fingerprints WHERE fp = ?').get(fp) as
+      | SqlRow
+      | undefined;
+    return row ? this.mapFingerprint(row) : null;
+  }
+
+  incrementFingerprintHits(fp: string, now: number = Date.now()): FingerprintRecord | null {
+    this.db
+      .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
+      .run(now, fp);
+    return this.getFingerprint(fp);
+  }
+
+  /**
+   * Exact atomic Single-Flight SQL lock (§5.3):
+   * UPDATE fingerprints SET inflight_job = ? WHERE fp = ? AND inflight_job IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)
+   * When 0 rows changed, increments `hits`.
+   */
+  claimFingerprint(
+    fp: string,
+    jobId: string,
+    now: number = Date.now(),
+    scenario: string = 's2_soc',
+  ): { claimed: boolean; record: FingerprintRecord } {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO fingerprints
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen)
+           VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?)`,
+        )
+        .run(fp, scenario, now, now);
+
+      const res = this.db
+        .prepare(
+          `UPDATE fingerprints SET inflight_job = ? WHERE fp = ? AND inflight_job IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)`,
+        )
+        .run(jobId, fp, now);
+
+      const claimed = Number(res.changes) === 1;
+      if (!claimed) {
+        this.db
+          .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
+          .run(now, fp);
+      } else {
+        this.db
+          .prepare('UPDATE fingerprints SET last_seen = ?, group_until = NULL WHERE fp = ?')
+          .run(now, fp);
+      }
+      const record = this.getFingerprint(fp)!;
+      return { claimed, record };
+    });
+  }
+
+  releaseFingerprint(fp: string, cooldownMs: number, now: number = Date.now()): void {
+    const cooldownUntil = cooldownMs > 0 ? now + cooldownMs : null;
+    this.db
+      .prepare(
+        `UPDATE fingerprints
+         SET inflight_job = NULL, cooldown_until = ?, last_seen = ?
+         WHERE fp = ?`,
+      )
+      .run(cooldownUntil, now, fp);
+  }
+
+  clearFingerprintInflight(fp: string, now: number = Date.now()): void {
+    this.db
+      .prepare('UPDATE fingerprints SET inflight_job = NULL, last_seen = ? WHERE fp = ?')
+      .run(now, fp);
+  }
+
+  listDueFingerprints(now: number = Date.now()): FingerprintRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM fingerprints
+         WHERE inflight_job IS NULL
+           AND group_until IS NOT NULL
+           AND group_until <= ?
+           AND (cooldown_until IS NULL OR cooldown_until < ?)
+         ORDER BY group_until ASC`,
+      )
+      .all(now, now) as SqlRow[];
+    return rows.map((r) => this.mapFingerprint(r));
+  }
+
+  listFingerprints(): FingerprintRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM fingerprints ORDER BY last_seen DESC')
+      .all() as SqlRow[];
+    return rows.map((r) => this.mapFingerprint(r));
+  }
+
+  private mapFingerprint(row: SqlRow): FingerprintRecord {
+    return {
+      fp: String(row.fp),
+      scenario: String(row.scenario ?? ''),
+      group_until: row.group_until === null || row.group_until === undefined ? null : Number(row.group_until),
+      inflight_job:
+        row.inflight_job === null || row.inflight_job === undefined ? null : String(row.inflight_job),
+      cooldown_until:
+        row.cooldown_until === null || row.cooldown_until === undefined
+          ? null
+          : Number(row.cooldown_until),
+      hits: Number(row.hits ?? 0),
+      first_seen: Number(row.first_seen ?? 0),
+      last_seen: Number(row.last_seen ?? 0),
+    };
+  }
+
+  // ==================== jobs ====================
+
+  createJob(
+    input: Omit<JobRecord, 'round' | 'result' | 'heartbeat_at' | 'created_at'> &
+      Partial<Pick<JobRecord, 'round' | 'result' | 'heartbeat_at' | 'created_at'>>,
+  ): JobRecord {
+    const now = input.created_at ?? Date.now();
+    const record: JobRecord = {
+      id: input.id,
+      scenario: input.scenario,
+      fp: input.fp,
+      thread_key: input.thread_key,
+      service: input.service,
+      worktree: input.worktree,
+      state: input.state,
+      round: input.round ?? 0,
+      codex_thread: input.codex_thread,
+      heartbeat_at: input.heartbeat_at ?? now,
+      result: input.result ?? null,
+      created_at: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO jobs
+         (id, scenario, fp, thread_key, service, worktree, state, round, codex_thread, heartbeat_at, result, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.scenario,
+        record.fp,
+        record.thread_key,
+        record.service,
+        record.worktree,
+        record.state,
+        record.round,
+        record.codex_thread,
+        record.heartbeat_at,
+        record.result === null ? null : JSON.stringify(record.result),
+        record.created_at,
+      );
+    return record;
+  }
+
+  getJob(id: string): JobRecord | null {
+    const row = this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as SqlRow | undefined;
+    return row ? this.mapJob(row) : null;
+  }
+
+  getJobByThreadKey(threadKey: string): JobRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM jobs WHERE thread_key = ? ORDER BY created_at DESC LIMIT 1')
+      .get(threadKey) as SqlRow | undefined;
+    return row ? this.mapJob(row) : null;
+  }
+
+  updateJob(
+    id: string,
+    patch: Partial<
+      Pick<JobRecord, 'state' | 'round' | 'codex_thread' | 'heartbeat_at' | 'result' | 'service' | 'worktree'>
+    >,
+  ): JobRecord | null {
+    const existing = this.getJob(id);
+    if (!existing) return null;
+    const updated: JobRecord = {
+      ...existing,
+      ...patch,
+      heartbeat_at: patch.heartbeat_at ?? Date.now(),
+    };
+    this.db
+      .prepare(
+        `UPDATE jobs
+         SET state = ?, round = ?, codex_thread = ?, heartbeat_at = ?, result = ?, service = ?, worktree = ?
+         WHERE id = ?`,
+      )
+      .run(
+        updated.state,
+        updated.round,
+        updated.codex_thread,
+        updated.heartbeat_at,
+        updated.result === null ? null : JSON.stringify(updated.result),
+        updated.service,
+        updated.worktree,
+        id,
+      );
+    return updated;
+  }
+
+  listJobs(filter?: {
+    state?: JobState | JobState[];
+    scenario?: JobScenario | JobScenario[];
+    limit?: number;
+  }): JobRecord[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter?.state) {
+      const states = Array.isArray(filter.state) ? filter.state : [filter.state];
+      if (states.length > 0) {
+        clauses.push(`state IN (${states.map(() => '?').join(', ')})`);
+        params.push(...states);
+      }
+    }
+    if (filter?.scenario) {
+      const scenarios = Array.isArray(filter.scenario) ? filter.scenario : [filter.scenario];
+      if (scenarios.length > 0) {
+        clauses.push(`scenario IN (${scenarios.map(() => '?').join(', ')})`);
+        params.push(...scenarios);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 100;
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM jobs ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as SqlRow[];
+    return rows.map((r) => this.mapJob(r));
+  }
+
+  countRunningJobsByScenario(scenarios: JobScenario[]): number {
+    if (scenarios.length === 0) return 0;
+    const placeholders = scenarios.map(() => '?').join(', ');
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM jobs WHERE state IN ('queued', 'running') AND scenario IN (${placeholders})`,
+      )
+      .get(...scenarios) as SqlRow | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  private mapJob(row: SqlRow): JobRecord {
+    return {
+      id: String(row.id),
+      scenario: String(row.scenario) as JobScenario,
+      fp: row.fp === null || row.fp === undefined ? null : String(row.fp),
+      thread_key: String(row.thread_key),
+      service: row.service === null || row.service === undefined ? null : String(row.service),
+      worktree: row.worktree === null || row.worktree === undefined ? null : String(row.worktree),
+      state: String(row.state) as JobState,
+      round: Number(row.round ?? 0),
+      codex_thread:
+        row.codex_thread === null || row.codex_thread === undefined ? null : String(row.codex_thread),
+      heartbeat_at: Number(row.heartbeat_at ?? 0),
+      result:
+        row.result === null || row.result === undefined
+          ? null
+          : safeJsonParse<Record<string, unknown> | null>(row.result, null),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  // ==================== cards ====================
+
+  upsertCard(card: Card): Card {
+    this.db
+      .prepare(
+        `INSERT INTO cards
+         (thread_key, job_id, type, channel, lines, buttons, links, codex_thread, payload_sha, state, feishu_msg_id, grant_offer, detail, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(thread_key) DO UPDATE SET
+           job_id = excluded.job_id,
+           type = excluded.type,
+           channel = excluded.channel,
+           lines = excluded.lines,
+           buttons = excluded.buttons,
+           links = excluded.links,
+           codex_thread = COALESCE(excluded.codex_thread, cards.codex_thread),
+           payload_sha = excluded.payload_sha,
+           state = excluded.state,
+           feishu_msg_id = COALESCE(excluded.feishu_msg_id, cards.feishu_msg_id),
+           grant_offer = excluded.grant_offer,
+           detail = excluded.detail,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        card.thread_key,
+        card.job_id,
+        card.type,
+        card.channel,
+        JSON.stringify(card.lines),
+        JSON.stringify(card.buttons),
+        JSON.stringify(card.links),
+        card.codex_thread,
+        card.payload_sha,
+        card.state,
+        card.feishu_msg_id,
+        card.grant_offer ? 1 : 0,
+        JSON.stringify(card.detail ?? {}),
+        card.updated_at,
+      );
+    return this.getCard(card.thread_key)!;
+  }
+
+  getCard(threadKey: string): Card | null {
+    const row = this.db.prepare('SELECT * FROM cards WHERE thread_key = ?').get(threadKey) as
+      | SqlRow
+      | undefined;
+    return row ? this.mapCard(row) : null;
+  }
+
+  listCards(filter?: {
+    channel?: CardChannel | CardChannel[];
+    state?: CardState | CardState[];
+    limit?: number;
+  }): Card[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter?.channel) {
+      const channels = Array.isArray(filter.channel) ? filter.channel : [filter.channel];
+      if (channels.length > 0) {
+        clauses.push(`channel IN (${channels.map(() => '?').join(', ')})`);
+        params.push(...channels);
+      }
+    }
+    if (filter?.state) {
+      const states = Array.isArray(filter.state) ? filter.state : [filter.state];
+      if (states.length > 0) {
+        clauses.push(`state IN (${states.map(() => '?').join(', ')})`);
+        params.push(...states);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 200;
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM cards ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params) as SqlRow[];
+    return rows.map((r) => this.mapCard(r));
+  }
+
+  updateCardState(
+    threadKey: string,
+    state: CardState,
+    detailPatch?: Partial<CardDetail>,
+    updatedAt: number = Date.now(),
+    linesOverride?: string[],
+  ): Card | null {
+    const existing = this.getCard(threadKey);
+    if (!existing) return null;
+    const mergedDetail: CardDetail = {
+      ...existing.detail,
+      ...(detailPatch ?? {}),
+    };
+    const nextLines = linesOverride ? linesOverride.slice(0, 5) : existing.lines;
+    this.db
+      .prepare(
+        `UPDATE cards SET state = ?, detail = ?, lines = ?, updated_at = ? WHERE thread_key = ?`,
+      )
+      .run(state, JSON.stringify(mergedDetail), JSON.stringify(nextLines), updatedAt, threadKey);
+    return this.getCard(threadKey);
+  }
+
+  setCardFeishuMsgId(threadKey: string, feishuMsgId: string | null): void {
+    this.db
+      .prepare('UPDATE cards SET feishu_msg_id = ? WHERE thread_key = ?')
+      .run(feishuMsgId, threadKey);
+  }
+
+  findOpenCardsByChatId(chatId: string): Card[] {
+    return this.listCards({ state: 'open' }).filter(
+      (c) => c.detail.chat_id === chatId || c.detail.freshness?.chat_id === chatId,
+    );
+  }
+
+  findOpenCardsByAlertFp(fp: string): Card[] {
+    return this.listCards({ state: 'open' }).filter(
+      (c) => c.detail.alert_fp === fp || c.detail.freshness?.alert_fp === fp,
+    );
+  }
+
+  findOpenCardsByMeegoUrl(meegoUrl: string): Card[] {
+    return this.listCards({ state: 'open' }).filter(
+      (c) => c.detail.meego_url === meegoUrl || c.detail.freshness?.meego_url === meegoUrl,
+    );
+  }
+
+  getBadgeCounts(earAlert: boolean = false): {
+    needs_you: number;
+    fyi: number;
+    interrupt: number;
+    ear_alert: boolean;
+  } {
+    const rows = this.db
+      .prepare("SELECT channel, COUNT(*) AS cnt FROM cards WHERE state = 'open' GROUP BY channel")
+      .all() as SqlRow[];
+    let interrupt = 0;
+    let decide = 0;
+    let digest = 0;
+    for (const r of rows) {
+      const ch = String(r.channel);
+      const cnt = Number(r.cnt ?? 0);
+      if (ch === 'interrupt') interrupt += cnt;
+      else if (ch === 'decide') decide += cnt;
+      else if (ch === 'digest') digest += cnt;
+    }
+    return {
+      needs_you: interrupt + decide,
+      fyi: digest,
+      interrupt,
+      ear_alert: earAlert,
+    };
+  }
+
+  private mapCard(row: SqlRow): Card {
+    return {
+      thread_key: String(row.thread_key),
+      job_id: row.job_id === null || row.job_id === undefined ? null : String(row.job_id),
+      type: String(row.type) as CardType,
+      channel: String(row.channel) as CardChannel,
+      lines: safeJsonParse<string[]>(row.lines, []),
+      buttons: safeJsonParse<CardButton[]>(row.buttons, []),
+      links: safeJsonParse<Record<string, string>>(row.links, {}),
+      codex_thread:
+        row.codex_thread === null || row.codex_thread === undefined ? null : String(row.codex_thread),
+      payload_sha: String(row.payload_sha ?? ''),
+      state: String(row.state ?? 'open') as CardState,
+      feishu_msg_id:
+        row.feishu_msg_id === null || row.feishu_msg_id === undefined
+          ? null
+          : String(row.feishu_msg_id),
+      grant_offer: Number(row.grant_offer ?? 0) !== 0,
+      detail: safeJsonParse<CardDetail>(row.detail, {}),
+      updated_at: Number(row.updated_at ?? 0),
+    };
+  }
+
+  // ==================== ledger ====================
+
+  insertLedgerIdempotent(record: LedgerRecord): { inserted: boolean; record: LedgerRecord } {
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO ledger
+           (id, thread_key, choice, ops, payload_sha, idem_key, via, decided_at, executed_at, outcome, receipt, undo)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.id,
+          record.thread_key,
+          record.choice,
+          JSON.stringify(record.ops),
+          record.payload_sha,
+          record.idem_key,
+          record.via,
+          record.decided_at,
+          record.executed_at,
+          record.outcome,
+          JSON.stringify(record.receipt ?? {}),
+          record.undo === null ? null : JSON.stringify(record.undo),
+        );
+      if (Number(res.changes) === 0) {
+        const existing = this.getLedgerByIdemKey(record.idem_key)!;
+        return { inserted: false, record: existing };
+      }
+      return { inserted: true, record };
+    });
+  }
+
+  updateLedgerResult(
+    id: string,
+    patch: {
+      executed_at?: number | null;
+      outcome: LedgerOutcome;
+      receipt?: Record<string, unknown>;
+      undo?: UndoDescriptor[] | null;
+    },
+  ): LedgerRecord | null {
+    const existing = this.getLedger(id);
+    if (!existing) return null;
+    const executedAt = patch.executed_at !== undefined ? patch.executed_at : existing.executed_at;
+    const receipt = patch.receipt !== undefined ? patch.receipt : existing.receipt;
+    const undo = patch.undo !== undefined ? patch.undo : existing.undo;
+    this.db
+      .prepare(
+        `UPDATE ledger SET executed_at = ?, outcome = ?, receipt = ?, undo = ? WHERE id = ?`,
+      )
+      .run(
+        executedAt,
+        patch.outcome,
+        JSON.stringify(receipt ?? {}),
+        undo === null ? null : JSON.stringify(undo),
+        id,
+      );
+    return this.getLedger(id);
+  }
+
+  getLedger(id: string): LedgerRecord | null {
+    const row = this.db.prepare('SELECT * FROM ledger WHERE id = ?').get(id) as SqlRow | undefined;
+    return row ? this.mapLedger(row) : null;
+  }
+
+  getLedgerByIdemKey(idemKey: string): LedgerRecord | null {
+    const row = this.db.prepare('SELECT * FROM ledger WHERE idem_key = ?').get(idemKey) as
+      | SqlRow
+      | undefined;
+    return row ? this.mapLedger(row) : null;
+  }
+
+  listLedger(limit: number = 100): LedgerRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ledger ORDER BY decided_at DESC, rowid DESC LIMIT ?')
+      .all(limit) as SqlRow[];
+    return rows.map((r) => this.mapLedger(r));
+  }
+
+  private mapLedger(row: SqlRow): LedgerRecord {
+    return {
+      id: String(row.id),
+      thread_key: String(row.thread_key),
+      choice: String(row.choice),
+      ops: safeJsonParse<ExecutionOp[]>(row.ops, []),
+      payload_sha: String(row.payload_sha ?? ''),
+      idem_key: String(row.idem_key),
+      via: String(row.via) as DecisionVia,
+      decided_at: Number(row.decided_at ?? 0),
+      executed_at:
+        row.executed_at === null || row.executed_at === undefined ? null : Number(row.executed_at),
+      outcome: String(row.outcome) as LedgerOutcome,
+      receipt: safeJsonParse<Record<string, unknown>>(row.receipt, {}),
+      undo:
+        row.undo === null || row.undo === undefined
+          ? null
+          : safeJsonParse<UndoDescriptor[] | null>(row.undo, null),
+    };
+  }
+
+  // ==================== unedited-approval streak ====================
+
+  recordGrantApprovalEvent(
+    threadKey: string,
+    kind: GrantKind,
+    target: string,
+    uneditedOk: boolean,
+    at: number = Date.now(),
+  ): void {
+    const key = `grant_streak:${kind}:${target}`;
+    this.recordMetric(threadKey, key, uneditedOk ? 1 : 0, at);
+  }
+
+  breakGrantStreak(
+    threadKey: string,
+    kind: GrantKind,
+    target: string,
+    at: number = Date.now(),
+  ): void {
+    this.recordGrantApprovalEvent(threadKey, kind, target, false, at);
+  }
+
+  getUneditedApprovalStreak(kind: GrantKind, target: string): number {
+    const key = `grant_streak:${kind}:${target}`;
+    const rows = this.db
+      .prepare('SELECT v FROM metrics WHERE k = ? ORDER BY rowid DESC LIMIT 100')
+      .all(key) as SqlRow[];
+    let streak = 0;
+    for (const row of rows) {
+      if (Number(row.v) === 1) {
+        streak += 1;
+      } else {
+        break;
+      }
+    }
+    return streak;
+  }
+
+  // ==================== grants ====================
+
+  upsertGrant(grant: GrantRecord, now: number = Date.now()): GrantRecord {
+    const day = formatDay(now);
+    this.db
+      .prepare(
+        `INSERT INTO grants (kind, target, granted_at, expires_at, daily_cap, used_today, used_day)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(kind, target) DO UPDATE SET
+           granted_at = excluded.granted_at,
+           expires_at = excluded.expires_at,
+           daily_cap = excluded.daily_cap,
+           used_today = excluded.used_today,
+           used_day = excluded.used_day`,
+      )
+      .run(
+        grant.kind,
+        grant.target,
+        grant.granted_at,
+        grant.expires_at,
+        grant.daily_cap,
+        grant.used_today,
+        day,
+      );
+    return this.getGrant(grant.kind, grant.target, now)!;
+  }
+
+  getGrant(kind: GrantKind, target: string, now: number = Date.now()): GrantRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM grants WHERE kind = ? AND target = ?')
+      .get(kind, target) as SqlRow | undefined;
+    if (!row) return null;
+    const today = formatDay(now);
+    const usedDay = String(row.used_day ?? '');
+    const usedToday = usedDay === today ? Number(row.used_today ?? 0) : 0;
+    return {
+      kind: String(row.kind) as GrantKind,
+      target: String(row.target),
+      granted_at: Number(row.granted_at ?? 0),
+      expires_at: Number(row.expires_at ?? 0),
+      daily_cap: Number(row.daily_cap ?? 0),
+      used_today: usedToday,
+    };
+  }
+
+  getActiveGrant(kind: GrantKind, target: string, now: number = Date.now()): GrantRecord | null {
+    const g = this.getGrant(kind, target, now);
+    if (!g) return null;
+    if (g.expires_at <= now) return null;
+    return g;
+  }
+
+  consumeGrantQuota(kind: GrantKind, target: string, now: number = Date.now()): boolean {
+    return this.transaction(() => {
+      const today = formatDay(now);
+      const row = this.db
+        .prepare('SELECT * FROM grants WHERE kind = ? AND target = ?')
+        .get(kind, target) as SqlRow | undefined;
+      if (!row) return false;
+      const expiresAt = Number(row.expires_at ?? 0);
+      if (expiresAt <= now) return false;
+      const dailyCap = Number(row.daily_cap ?? 0);
+      const usedDay = String(row.used_day ?? '');
+      const currentUsed = usedDay === today ? Number(row.used_today ?? 0) : 0;
+      if (currentUsed >= dailyCap) return false;
+      this.db
+        .prepare('UPDATE grants SET used_today = ?, used_day = ? WHERE kind = ? AND target = ?')
+        .run(currentUsed + 1, today, kind, target);
+      return true;
+    });
+  }
+
+  deleteGrant(kind: GrantKind, target: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM grants WHERE kind = ? AND target = ?')
+      .run(kind, target);
+    return Number(res.changes) > 0;
+  }
+
+  listGrants(opts?: { activeOnly?: boolean; now?: number }): GrantRecord[] {
+    const now = opts?.now ?? Date.now();
+    const today = formatDay(now);
+    const sql = opts?.activeOnly
+      ? 'SELECT * FROM grants WHERE expires_at > ? ORDER BY granted_at DESC'
+      : 'SELECT * FROM grants ORDER BY granted_at DESC';
+    const rows = (opts?.activeOnly ? this.db.prepare(sql).all(now) : this.db.prepare(sql).all()) as SqlRow[];
+    return rows.map((row) => ({
+      kind: String(row.kind) as GrantKind,
+      target: String(row.target),
+      granted_at: Number(row.granted_at ?? 0),
+      expires_at: Number(row.expires_at ?? 0),
+      daily_cap: Number(row.daily_cap ?? 0),
+      used_today: String(row.used_day ?? '') === today ? Number(row.used_today ?? 0) : 0,
+    }));
+  }
+
+  // ==================== waits ====================
+
+  upsertWait(wait: WaitRecord): WaitRecord {
+    this.db
+      .prepare(
+        `INSERT INTO waits (job_id, chat_id, after_msg_id, deadline, nudged)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(job_id) DO UPDATE SET
+           chat_id = excluded.chat_id,
+           after_msg_id = excluded.after_msg_id,
+           deadline = excluded.deadline,
+           nudged = excluded.nudged`,
+      )
+      .run(wait.job_id, wait.chat_id, wait.after_msg_id, wait.deadline, wait.nudged);
+    return this.getWait(wait.job_id)!;
+  }
+
+  getWait(jobId: string): WaitRecord | null {
+    const row = this.db.prepare('SELECT * FROM waits WHERE job_id = ?').get(jobId) as
+      | SqlRow
+      | undefined;
+    return row ? this.mapWait(row) : null;
+  }
+
+  listWaits(): WaitRecord[] {
+    const rows = this.db.prepare('SELECT * FROM waits ORDER BY deadline ASC').all() as SqlRow[];
+    return rows.map((r) => this.mapWait(r));
+  }
+
+  listWaitsByChat(chatId: string): WaitRecord[] {
+    const rows = this.db.prepare('SELECT * FROM waits WHERE chat_id = ?').all(chatId) as SqlRow[];
+    return rows.map((r) => this.mapWait(r));
+  }
+
+  listExpiredWaits(now: number = Date.now()): WaitRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM waits WHERE deadline <= ? ORDER BY deadline ASC')
+      .all(now) as SqlRow[];
+    return rows.map((r) => this.mapWait(r));
+  }
+
+  markWaitNudged(jobId: string, newDeadline: number): void {
+    this.db
+      .prepare('UPDATE waits SET nudged = nudged + 1, deadline = ? WHERE job_id = ?')
+      .run(newDeadline, jobId);
+  }
+
+  deleteWait(jobId: string): boolean {
+    const res = this.db.prepare('DELETE FROM waits WHERE job_id = ?').run(jobId);
+    return Number(res.changes) > 0;
+  }
+
+  private mapWait(row: SqlRow): WaitRecord {
+    return {
+      job_id: String(row.job_id),
+      chat_id: String(row.chat_id),
+      after_msg_id: String(row.after_msg_id),
+      deadline: Number(row.deadline ?? 0),
+      nudged: Number(row.nudged ?? 0),
+    };
+  }
+
+  // ==================== policies ====================
+
+  demotePolicy(key: string, step: number = 1, now: number = Date.now()): PolicyRecord {
+    this.db
+      .prepare(
+        `INSERT INTO policies (key, demote, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET demote = policies.demote + excluded.demote`,
+      )
+      .run(key, step, now);
+    return this.getPolicy(key)!;
+  }
+
+  setPolicy(key: string, demote: number, now: number = Date.now()): PolicyRecord {
+    this.db
+      .prepare(
+        `INSERT INTO policies (key, demote, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET demote = excluded.demote`,
+      )
+      .run(key, demote, now);
+    return this.getPolicy(key)!;
+  }
+
+  deletePolicy(key: string): boolean {
+    const res = this.db.prepare('DELETE FROM policies WHERE key = ?').run(key);
+    return Number(res.changes) > 0;
+  }
+
+  getPolicy(key: string): PolicyRecord | null {
+    const row = this.db.prepare('SELECT * FROM policies WHERE key = ?').get(key) as
+      | SqlRow
+      | undefined;
+    if (!row) return null;
+    return {
+      key: String(row.key),
+      demote: Number(row.demote ?? 0),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  listPolicies(): PolicyRecord[] {
+    const rows = this.db.prepare('SELECT * FROM policies ORDER BY created_at DESC').all() as SqlRow[];
+    return rows.map((row) => ({
+      key: String(row.key),
+      demote: Number(row.demote ?? 0),
+      created_at: Number(row.created_at ?? 0),
+    }));
+  }
+
+  // ==================== attention & calibration ====================
+
+  incrementAttention(kind: string, delta: number = 1, day: string = formatDay()): number {
+    this.db
+      .prepare(
+        `INSERT INTO attention (day, kind, n) VALUES (?, ?, ?)
+         ON CONFLICT(day, kind) DO UPDATE SET n = attention.n + excluded.n`,
+      )
+      .run(day, kind, delta);
+    return this.getAttentionCount(kind, day);
+  }
+
+  getAttentionCount(kind: string, day: string = formatDay()): number {
+    const row = this.db
+      .prepare('SELECT n FROM attention WHERE day = ? AND kind = ?')
+      .get(day, kind) as SqlRow | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  getAttentionDaySummary(day: string = formatDay()): Record<string, number> {
+    const rows = this.db
+      .prepare('SELECT kind, n FROM attention WHERE day = ?')
+      .all(day) as SqlRow[];
+    const out: Record<string, number> = {};
+    for (const row of rows) {
+      out[String(row.kind)] = Number(row.n ?? 0);
+    }
+    return out;
+  }
+
+  ensureCalibrationStart(now: number = Date.now()): number {
+    const existing = this.getCursor('calibration:started_at');
+    if (existing !== null) {
+      const parsed = Number(existing);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    this.setCursor('calibration:started_at', String(now), now);
+    return now;
+  }
+
+  recordCalibrationVote(threadKey: string, up: boolean, now: number = Date.now()): CalibrationStats {
+    this.ensureCalibrationStart(now);
+    this.recordMetric(threadKey, 'calibration_vote', up ? 1 : 0, now);
+    this.incrementAttention(up ? 'calibration_up' : 'calibration_down', 1, formatDay(now));
+    return this.getCalibrationStats(now);
+  }
+
+  getCalibrationStats(now: number = Date.now()): CalibrationStats {
+    const startedAt = this.ensureCalibrationStart(now);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN v >= 1 THEN 1 ELSE 0 END), 0) AS pos
+         FROM metrics WHERE k = 'calibration_vote'`,
+      )
+      .get() as SqlRow | undefined;
+    const totalSamples = Number(row?.total ?? 0);
+    const positiveSamples = Number(row?.pos ?? 0);
+    const positiveRate = totalSamples > 0 ? positiveSamples / totalSamples : 0;
+    const elapsedDays = Math.max(0, (now - startedAt) / 86_400_000);
+    return {
+      startedAt,
+      elapsedDays,
+      totalSamples,
+      positiveSamples,
+      positiveRate,
+    };
+  }
+
+  // ==================== user_state ====================
+
+  setUserState(
+    patch: Partial<Omit<UserStateSnapshot, 'updated_at'>>,
+    at: number = Date.now(),
+  ): UserStateSnapshot {
+    const stmt = this.db.prepare(
+      `INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v, at = excluded.at`,
+    );
+    this.transaction(() => {
+      if (patch.idle !== undefined) stmt.run('idle', String(patch.idle), at);
+      if (patch.front_app !== undefined) stmt.run('front_app', String(patch.front_app), at);
+      if (patch.mic_busy !== undefined) stmt.run('mic_busy', patch.mic_busy ? '1' : '0', at);
+      if (patch.locked !== undefined) stmt.run('locked', patch.locked ? '1' : '0', at);
+      if (patch.focus !== undefined) stmt.run('focus', String(patch.focus), at);
+      if (patch.in_meeting !== undefined) stmt.run('in_meeting', patch.in_meeting ? '1' : '0', at);
+      stmt.run('_updated_at', String(at), at);
+    });
+    return this.getUserState();
+  }
+
+  getUserState(): UserStateSnapshot {
+    const rows = this.db.prepare('SELECT k, v, at FROM user_state').all() as SqlRow[];
+    const map = new Map<string, { v: string; at: number }>();
+    let maxAt = 0;
+    for (const row of rows) {
+      const at = Number(row.at ?? 0);
+      if (at > maxAt) maxAt = at;
+      map.set(String(row.k), { v: String(row.v ?? ''), at });
+    }
+    const parseBool = (k: string): boolean => {
+      const val = map.get(k)?.v;
+      return val === '1' || val === 'true';
+    };
+    return {
+      idle: Number(map.get('idle')?.v ?? 0),
+      front_app: map.get('front_app')?.v ?? '',
+      mic_busy: parseBool('mic_busy'),
+      locked: parseBool('locked'),
+      focus: map.get('focus')?.v ?? '',
+      in_meeting: parseBool('in_meeting'),
+      updated_at: maxAt,
+    };
+  }
+
+  // ==================== metrics & style diffs ====================
+
+  recordMetric(threadKey: string, k: string, v: number, at: number = Date.now()): void {
+    this.db
+      .prepare('INSERT INTO metrics (thread_key, k, v, at) VALUES (?, ?, ?, ?)')
+      .run(threadKey, k, v, at);
+  }
+
+  listMetrics(filter?: {
+    threadKey?: string;
+    k?: string;
+    since?: number;
+    limit?: number;
+  }): Array<{ thread_key: string; k: string; v: number; at: number }> {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter?.threadKey) {
+      clauses.push('thread_key = ?');
+      params.push(filter.threadKey);
+    }
+    if (filter?.k) {
+      clauses.push('k = ?');
+      params.push(filter.k);
+    }
+    if (filter?.since !== undefined) {
+      clauses.push('at >= ?');
+      params.push(filter.since);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = filter?.limit ?? 200;
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT thread_key, k, v, at FROM metrics ${where} ORDER BY at DESC, rowid DESC LIMIT ?`)
+      .all(...params) as SqlRow[];
+    return rows.map((r) => ({
+      thread_key: String(r.thread_key),
+      k: String(r.k),
+      v: Number(r.v ?? 0),
+      at: Number(r.at ?? 0),
+    }));
+  }
+
+  countCodexRunsToday(now: number = Date.now()): number {
+    return this.getAttentionCount('codex_run', formatDay(now));
+  }
+
+  recordCodexRun(threadKey: string = 'system', now: number = Date.now()): number {
+    this.recordMetric(threadKey, 'codex_run', 1, now);
+    return this.incrementAttention('codex_run', 1, formatDay(now));
+  }
+
+  recordStyleDiff(
+    threadKey: string,
+    originalDraft: string,
+    editedDraft: string,
+    senderId?: string,
+    now: number = Date.now(),
+  ): void {
+    const extId = `style_diff:${threadKey}:${now}:${Math.random().toString(36).slice(2, 8)}`;
+    this.insertEvent({
+      source: 'style_diff',
+      ext_id: extId,
+      chat_id: threadKey,
+      sender_id: senderId ?? '',
+      kind: 'style_diff',
+      fp: null,
+      score: 0,
+      channel: 'silent',
+      payload: {
+        thread_key: threadKey,
+        sender_id: senderId,
+        original_draft: originalDraft,
+        edited_draft: editedDraft,
+      },
+      received_at: now,
+    });
+    const delta = Math.abs(editedDraft.length - originalDraft.length);
+    this.recordMetric(threadKey, 'draft_edit_delta', delta, now);
+  }
+
+  listStyleDiffs(since: number = 0, limit: number = 50): StyleDiffEntry[] {
+    return this.listEvents({ source: 'style_diff', since, limit }).map((ev) => ({
+      id: ev.id ?? 0,
+      thread_key: String(ev.payload.thread_key ?? ev.chat_id),
+      sender_id: ev.payload.sender_id ? String(ev.payload.sender_id) : undefined,
+      original_draft: String(ev.payload.original_draft ?? ''),
+      edited_draft: String(ev.payload.edited_draft ?? ''),
+      created_at: ev.received_at,
+    }));
+  }
+
+  // ==================== meetings & meeting_entries ====================
+
+  upsertMeeting(meeting: MeetingRecord): MeetingRecord {
+    this.db
+      .prepare(
+        `INSERT INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           cal_event = COALESCE(excluded.cal_event, meetings.cal_event),
+           started_at = CASE WHEN meetings.started_at > 0 THEN meetings.started_at ELSE excluded.started_at END,
+           ended_at = COALESCE(excluded.ended_at, meetings.ended_at),
+           dir = CASE WHEN excluded.dir != '' THEN excluded.dir ELSE meetings.dir END,
+           whispers = MAX(meetings.whispers, excluded.whispers)`,
+      )
+      .run(
+        meeting.id,
+        meeting.cal_event,
+        meeting.started_at,
+        meeting.ended_at,
+        meeting.dir,
+        meeting.whispers,
+      );
+    return this.getMeeting(meeting.id)!;
+  }
+
+  getMeeting(id: string): MeetingRecord | null {
+    const row = this.db.prepare('SELECT * FROM meetings WHERE id = ?').get(id) as SqlRow | undefined;
+    return row ? this.mapMeeting(row) : null;
+  }
+
+  listMeetings(limit: number = 50): MeetingRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM meetings ORDER BY started_at DESC LIMIT ?')
+      .all(limit) as SqlRow[];
+    return rows.map((r) => this.mapMeeting(r));
+  }
+
+  endMeeting(id: string, endedAt: number = Date.now()): MeetingRecord | null {
+    this.db.prepare('UPDATE meetings SET ended_at = ? WHERE id = ?').run(endedAt, id);
+    return this.getMeeting(id);
+  }
+
+  addWhisper(entry: Omit<WhisperEntry, 'id'>): WhisperEntry {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
+           VALUES (?, NULL, ?, NULL, '', 0)`,
+        )
+        .run(entry.meeting_id, entry.created_at);
+
+      const res = this.db
+        .prepare(
+          `INSERT INTO meeting_entries (meeting_id, entry_type, payload, bookmarked, created_at)
+           VALUES (?, 'whisper', ?, ?, ?)`,
+        )
+        .run(
+          entry.meeting_id,
+          JSON.stringify(entry),
+          entry.bookmarked ? 1 : 0,
+          entry.created_at,
+        );
+      this.db
+        .prepare('UPDATE meetings SET whispers = whispers + 1 WHERE id = ?')
+        .run(entry.meeting_id);
+      return {
+        ...entry,
+        id: Number(res.lastInsertRowid),
+        bookmarked: Boolean(entry.bookmarked),
+      };
+    });
+  }
+
+  addTranscript(entry: Omit<TranscriptEntry, 'id'>): TranscriptEntry {
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
+           VALUES (?, NULL, ?, NULL, '', 0)`,
+        )
+        .run(entry.meeting_id, entry.started_at);
+
+      const res = this.db
+        .prepare(
+          `INSERT INTO meeting_entries (meeting_id, entry_type, payload, bookmarked, created_at)
+           VALUES (?, 'transcript', ?, 0, ?)`,
+        )
+        .run(entry.meeting_id, JSON.stringify(entry), entry.ended_at);
+      return {
+        ...entry,
+        id: Number(res.lastInsertRowid),
+      };
+    });
+  }
+
+  bookmarkWhisper(meetingId: string, whisperId?: number): WhisperEntry | null {
+    return this.transaction(() => {
+      const row = (
+        whisperId !== undefined
+          ? this.db
+              .prepare(
+                `SELECT * FROM meeting_entries
+                 WHERE id = ? AND meeting_id = ? AND entry_type = 'whisper'`,
+              )
+              .get(whisperId, meetingId)
+          : this.db
+              .prepare(
+                `SELECT * FROM meeting_entries
+                 WHERE meeting_id = ? AND entry_type = 'whisper'
+                 ORDER BY id DESC LIMIT 1`,
+              )
+              .get(meetingId)
+      ) as SqlRow | undefined;
+      if (!row) return null;
+      const id = Number(row.id);
+      const parsed = safeJsonParse<WhisperEntry>(row.payload, {
+        meeting_id: meetingId,
+        kind: 'gap',
+        icon: '❓',
+        text: '',
+        topic: '',
+        confidence: 1,
+        latency_ms: 0,
+        created_at: Number(row.created_at ?? 0),
+      });
+      const updated: WhisperEntry = { ...parsed, id, bookmarked: true };
+      this.db
+        .prepare('UPDATE meeting_entries SET bookmarked = 1, payload = ? WHERE id = ?')
+        .run(JSON.stringify(updated), id);
+      return updated;
+    });
+  }
+
+  getMeetingDetails(meetingId: string): MeetingDetails {
+    const meeting = this.getMeeting(meetingId);
+    const rows = this.db
+      .prepare('SELECT * FROM meeting_entries WHERE meeting_id = ? ORDER BY id ASC')
+      .all(meetingId) as SqlRow[];
+    const whispers: WhisperEntry[] = [];
+    const transcripts: TranscriptEntry[] = [];
+    const bookmarks: WhisperEntry[] = [];
+    for (const row of rows) {
+      const id = Number(row.id);
+      const entryType = String(row.entry_type);
+      if (entryType === 'whisper') {
+        const parsed = safeJsonParse<WhisperEntry | null>(row.payload, null);
+        if (parsed) {
+          const item: WhisperEntry = {
+            ...parsed,
+            id,
+            bookmarked: Number(row.bookmarked ?? 0) !== 0 || Boolean(parsed.bookmarked),
+          };
+          whispers.push(item);
+          if (item.bookmarked) bookmarks.push(item);
+        }
+      } else if (entryType === 'transcript') {
+        const parsed = safeJsonParse<TranscriptEntry | null>(row.payload, null);
+        if (parsed) {
+          transcripts.push({ ...parsed, id });
+        }
+      }
+    }
+    return { meeting, whispers, transcripts, bookmarks };
+  }
+
+  private mapMeeting(row: SqlRow): MeetingRecord {
+    return {
+      id: String(row.id),
+      cal_event: row.cal_event === null || row.cal_event === undefined ? null : String(row.cal_event),
+      started_at: Number(row.started_at ?? 0),
+      ended_at: row.ended_at === null || row.ended_at === undefined ? null : Number(row.ended_at),
+      dir: String(row.dir ?? ''),
+      whispers: Number(row.whispers ?? 0),
+    };
+  }
+}

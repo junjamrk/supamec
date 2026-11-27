@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RedTestResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["test_files", "focused_test_vars", "expected_failure_reason"],
+  "properties": {
+    "test_files": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1
+    },
+    "focused_test_vars": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pkg", "file", "test_name"],
+      "properties": {
+        "pkg": { "type": "string" },
+        "file": { "type": "string" },
+        "test_name": { "type": "string" }
+      }
+    },
+    "expected_failure_reason": { "type": "string" }
+  }
+}

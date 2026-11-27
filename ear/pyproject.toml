@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spy-ear"
+version = "0.1.0"
+description = "AIU-SPY local dual-track meeting audio capture, ASR, and NO_OP-default Grill pipeline"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26.0",
+  "onnxruntime>=1.18.0",
+  "sherpa-onnx>=1.10.0",
+  "sounddevice>=0.4.7",
+]
+
+[project.optional-dependencies]
+whisper = [
+  "mlx-whisper>=0.4.0",
+]
+prefilter = [
+  "mlx-lm>=0.20.0",
+]
+all = [
+  "mlx-whisper>=0.4.0",
+  "mlx-lm>=0.20.0",
+]
+
+[project.scripts]
+spy-ear = "ear:main"
+
+[tool.setuptools]
+py-modules = ["ear", "grill"]

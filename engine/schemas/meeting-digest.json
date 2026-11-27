@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MeetingDigest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "summary", "decisions", "action_items", "open_questions", "group_message_draft"],
+  "properties": {
+    "title": { "type": "string" },
+    "summary": { "type": "string" },
+    "decisions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "action_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task", "owner", "ddl", "missing_owner"],
+        "properties": {
+          "task": { "type": "string" },
+          "owner": { "type": "string" },
+          "ddl": { "type": "string" },
+          "missing_owner": { "type": "boolean" }
+        }
+      }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "group_message_draft": { "type": "string" }
+  }
+}

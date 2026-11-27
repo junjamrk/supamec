@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.aiu-spy.engine</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>node</string>
+    <string>/Users/bytedance/Documents/aiu-spy/engine/dist/src/main.js</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/bytedance/Documents/aiu-spy</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/bytedance/.aiu-spy/logs/engine.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/bytedance/.aiu-spy/logs/engine.stderr.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AIU_SPY_HOME</key>
+    <string>/Users/bytedance/.aiu-spy</string>
+    <key>PATH</key>
+    <string>/Users/bytedance/.nvm/versions/node/v24.15.0/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+</dict>
+</plist>

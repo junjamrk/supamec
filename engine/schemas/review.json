@@ -1,0 +1,29 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CodeReviewResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["axis", "approved", "blockers", "judgments"],
+  "properties": {
+    "axis": { "type": "string", "enum": ["standards", "spec"] },
+    "approved": { "type": "boolean" },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "issue", "fix_hint"],
+        "properties": {
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "issue": { "type": "string" },
+          "fix_hint": { "type": "string" }
+        }
+      }
+    },
+    "judgments": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

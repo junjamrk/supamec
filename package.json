@@ -1,0 +1,29 @@
+{
+  "name": "aiu-spy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AIU-SPY: Silent proactive engineering digital twin (clean-room implementation)",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "main": "engine/dist/src/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node engine/dist/src/main.js",
+    "test": "npm run build && node --test engine/dist/test/*.test.js",
+    "test:ear": "python3 -m unittest discover -s ear/tests -v",
+    "build:mac": "swift build --package-path mac",
+    "test:all": "npm run typecheck && npm test && npm run test:ear && npm run build:mac"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.59.0",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

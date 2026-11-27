@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SpecPackage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "summary", "spec_markdown", "seams", "tickets", "needs_team_dispatch", "dispatch_reason"],
+  "properties": {
+    "title": { "type": "string" },
+    "summary": { "type": "string" },
+    "spec_markdown": { "type": "string" },
+    "seams": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "tickets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "description", "seam", "service_id"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "seam": { "type": "string" },
+          "service_id": { "type": "string" }
+        }
+      }
+    },
+    "needs_team_dispatch": { "type": "boolean" },
+    "dispatch_reason": { "type": "string" }
+  }
+}

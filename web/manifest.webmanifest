@@ -1,0 +1,25 @@
+{
+  "name": "AIU-SPY",
+  "short_name": "AIU-SPY",
+  "description": "Silent proactive engineering digital twin cockpit",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b0f14",
+  "theme_color": "#0b0f14",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='42' fill='%230b0f14'/%3E%3Crect x='14' y='14' width='164' height='164' rx='32' fill='none' stroke='%2338bdf8' stroke-width='8'/%3E%3Ccircle cx='96' cy='96' r='34' fill='none' stroke='%23f8fafc' stroke-width='10'/%3E%3Ccircle cx='96' cy='96' r='12' fill='%2338bdf8'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230b0f14'/%3E%3Crect x='36' y='36' width='440' height='440' rx='84' fill='none' stroke='%2338bdf8' stroke-width='20'/%3E%3Ccircle cx='256' cy='256' r='92' fill='none' stroke='%23f8fafc' stroke-width='26'/%3E%3Ccircle cx='256' cy='256' r='32' fill='%2338bdf8'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

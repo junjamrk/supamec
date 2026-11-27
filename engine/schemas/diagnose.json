@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DiagnosisResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reproducible",
+    "summary",
+    "root_cause",
+    "hypotheses",
+    "evidence",
+    "seam",
+    "test_plan",
+    "recommended_mitigation",
+    "suspect_commit",
+    "minimal_ask",
+    "ambiguity_kind",
+    "ambiguity_question",
+    "design_options"
+  ],
+  "properties": {
+    "reproducible": { "type": "boolean" },
+    "summary": { "type": "string" },
+    "root_cause": { "type": "string" },
+    "hypotheses": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1,
+      "maxItems": 3
+    },
+    "evidence": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "seam": { "type": "string" },
+    "test_plan": { "type": "string" },
+    "recommended_mitigation": { "type": "string" },
+    "suspect_commit": { "type": "string" },
+    "minimal_ask": { "type": "string" },
+    "ambiguity_kind": { "type": "string", "enum": ["none", "ask_reporter", "choose_design"] },
+    "ambiguity_question": { "type": "string" },
+    "design_options": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "tradeoff", "recommended"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "tradeoff": { "type": "string" },
+          "recommended": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

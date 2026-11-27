@@ -1,0 +1,71 @@
+active_hours:
+  workday: "09:00-21:00"
+  p0_only_outside: true
+feishu:
+  app_profile: aiu-spy
+  poll_interval_s: 20
+  at_me_sweep_s: 120
+  vip_feed_group: "VIP"
+  boss: ["ou_xxx"]
+  star_to_handoff: true
+  ignore:
+    bots: true
+    muted: true
+    patterns: ["^收到$", "^好的?$", "^\\[.+\\]$"]
+soc:
+  chats: ["oc_alert_xxx"]
+  parser:
+    rule_id: "规则[:：]\\s*(\\S+)"
+    service: "服务[:：]\\s*(\\S+)"
+    error: "错误[:：]\\s*(.+)"
+    recovered: "已恢复|RESOLVED"
+  fingerprint: [rule_id, service, error_class, top_frame]
+  group_wait_s: 45
+  cooldown_min: 60
+  p0:
+    rule_prefix: ["RC_BLOCK_"]
+    rate_per_min_gte: 100
+meego:
+  push_sender: "Meego"
+  url_regex: "https://meego\\.feishu\\.cn/\\S+/(issue|story)/detail/(\\d+)"
+  only_assigned_to_me: true
+  skip_if_human_activity: true
+  reconcile_min: 10
+meeting:
+  preload_min: 10
+  apps: ["Lark", "Feishu", "zoom.us"]
+  my_names: ["我"]
+  grill:
+    cadence_s: 15
+    max_per_min: 1
+    max_per_hour: 8
+    topic_cooldown_min: 3
+    min_conf: 0.8
+    max_latency_s: 5
+delivery:
+  interrupt_remote: feishu
+  mac_idle_s: 60
+  interrupt_per_workday: 3
+  calibrate_days: 3
+  calibrate_min_samples: 10
+waits:
+  reply_timeout_workhours: 4
+  nudge_once: true
+grants:
+  offer_after_unedited: 5
+  ttl_days: 30
+  daily_cap: 10
+  allowed: [feishu.simple_reply, meego.comment, todo.create, git.draft_pr]
+budget:
+  codex_runs_per_day: 150
+  lanes:
+    reply: 2
+    fix: 2
+    grill: 1
+server:
+  bind: "127.0.0.1:7788"
+  tailscale_serve: true
+codex:
+  model: "gpt-6.2-astra"
+  grill_reasoning_effort: "low"
+  skills_dir: "~/.gemini/config/plugins/mattpocock-skills/skills"

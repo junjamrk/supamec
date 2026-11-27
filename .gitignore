@@ -1,0 +1,14 @@
+node_modules/
+engine/dist/
+mac/.build/
+mac/.swiftpm/
+ear/.venv/
+ear/__pycache__/
+ear/tests/__pycache__/
+**/__pycache__/
+*.pyc
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+.env

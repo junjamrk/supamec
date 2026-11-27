@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "GreenFixResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "edited_files", "fix_explanation", "addressed_blockers"],
+  "properties": {
+    "summary": { "type": "string" },
+    "edited_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "fix_explanation": { "type": "string" },
+    "addressed_blockers": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
