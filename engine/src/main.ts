@@ -990,6 +990,25 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 'star_handoff': {
+        // R6 Additional S5 restart gap: NEVER let a stale `star_handoff` pending_work wipe an already
+        // generated/approved `spec_review`, `implementing`, or `pr_ready` session with a fresh grill!
+        const existingSpecJob = db.getJob(jobId);
+        const existingSess = existingSpecJob?.result?.spec_session as
+          | { stage?: string; spec?: unknown }
+          | undefined;
+        if (
+          existingSess &&
+          (existingSess.stage === 'spec_review' ||
+            existingSess.stage === 'implementing' ||
+            existingSess.stage === 'pr_ready' ||
+            Boolean(existingSess.spec))
+        ) {
+          db.mergeJobResult(jobId, { pending_work: null }, now());
+          if (existingSess.stage !== 'implementing') {
+            db.updateJob(jobId, { state: 'awaiting_decision', heartbeat_at: now() });
+          }
+          return;
+        }
         await specRunner.start({
           job_id: jobId,
           title: work.title,
@@ -1094,15 +1113,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
 
         if (resume.scenario === 's5_spec') {
-          // R5 S5 single-owner guard: if parent spec is already implementing/done or in-flight,
-          // DO NOT launch a concurrent second implementation on the same worktree!
+          // R5/R6 S5 single-owner guard: if parent spec is already implementing/pr_ready/done, carries
+          // `implementation_owner === targetSpecJobId`, or is in-flight, DO NOT launch a concurrent run!
           const targetSpecJobId = String(resume.payload.spec_job_id ?? resume.job_id);
           const parentJob = db.getJob(targetSpecJobId);
           const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
+          const parentImplOwner =
+            typeof parentJob?.result?.implementation_owner === 'string'
+              ? parentJob.result.implementation_owner
+              : undefined;
           if (
             inFlightSpecJobIds.has(targetSpecJobId) ||
             parentStage === 'implementing' ||
             parentStage === 'pr_ready' ||
+            parentImplOwner === targetSpecJobId ||
             parentJob?.state === 'done'
           ) {
             db.mergeJobResult(
@@ -1478,10 +1502,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         const specJobId = String(resume.payload.spec_job_id ?? resume.job_id);
         const parentJob = db.getJob(specJobId);
         const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
+        const parentImplOwner =
+          typeof parentJob?.result?.implementation_owner === 'string'
+            ? parentJob.result.implementation_owner
+            : undefined;
         if (
           inFlightSpecJobIds.has(specJobId) ||
           parentStage === 'implementing' ||
           parentStage === 'pr_ready' ||
+          parentImplOwner === specJobId ||
           parentJob?.state === 'done'
         ) {
           return {
@@ -2314,6 +2343,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       getCursor: (source) => db.getCursor(source),
       setCursor: (source, cursor, updatedAt) => db.setCursor(source, cursor, updatedAt),
       listWaits: () => db.listWaits(),
+      hasQueuedWaitContinuation: (waitJobId: string, afterMsgId: string) =>
+        db.hasQueuedWaitContinuation(waitJobId, afterMsgId),
       updateWaitNudged: (jobId, nextDeadline) => db.markWaitNudged(jobId, nextDeadline),
       deleteWait: (jobId) => {
         db.deleteWait(jobId);
@@ -2418,15 +2449,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
 
-    // Interrupted S5 implementing stage: resume `onSpecApproved` with `{ resumeImplementing: true }` (R4-01 & R5)
+    // Interrupted S5 implementing stage: resume `onSpecApproved` with `{ resumeImplementing: true }` (R4-01, R5 & R6)
     const specSess = job.result?.spec_session as
-      | { stage?: string; jobId?: string; codexThread?: string | null }
+      | { stage?: string; jobId?: string; codexThread?: string | null; spec?: unknown }
       | undefined;
+    const implOwner =
+      typeof job.result?.implementation_owner === 'string'
+        ? job.result.implementation_owner
+        : undefined;
     if (
       job.scenario === 's5_spec' &&
-      job.state === 'running' &&
-      specSess?.stage === 'implementing' &&
-      specSess.jobId === job.id
+      (job.state === 'running' || job.state === 'queued') &&
+      (specSess?.stage === 'implementing' || implOwner === job.id) &&
+      (!specSess?.jobId || specSess.jobId === job.id)
     ) {
       resumedSpecJobIds.add(job.id);
       resumedQueuedJobIds.push(job.id);
@@ -2449,6 +2484,22 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
         },
       });
+      continue;
+    }
+
+    // R6 Additional S5 restart gap: If an `s5_spec` parent ALREADY progressed to `spec_review` / `pr_ready`
+    // or has a persisted `spec_session.spec`, NEVER fall through to stale `pending_work: star_handoff`
+    // (which would call `specRunner.start()` and wipe the approved session with a fresh grill)!
+    if (
+      job.scenario === 's5_spec' &&
+      (specSess?.stage === 'spec_review' || specSess?.stage === 'pr_ready' || Boolean(specSess?.spec)) &&
+      (job.result?.pending_work as { kind?: string } | undefined)?.kind !== 'repo_bound'
+    ) {
+      if (specSess?.stage === 'pr_ready') {
+        resumedSpecJobIds.add(job.id);
+      }
+      db.mergeJobResult(job.id, { pending_work: null, checkpoint: 'preserved_spec_session_on_restart' }, now());
+      db.updateJob(job.id, { state: 'awaiting_decision', heartbeat_at: now() });
       continue;
     }
 
@@ -2508,16 +2559,21 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
 
-    // R5 S5 restart single-owner check: deduplicate child `repo_bound` when parent spec is already
-    // resumed / implementing / pr_ready / done so two grill slots NEVER race on the same worktree!
+    // R5/R6 S5 restart single-owner check: deduplicate child `repo_bound` when parent spec is already
+    // resumed / implementing / pr_ready / done / carries implementation_owner so two grill slots NEVER race!
     if (work.kind === 'repo_bound' && work.resume.scenario === 's5_spec') {
       const targetSpecJobId = String(work.resume.payload.spec_job_id ?? work.resume.job_id);
       const parentJob = db.getJob(targetSpecJobId);
       const parentStage = (parentJob?.result?.spec_session as { stage?: string } | undefined)?.stage;
+      const parentImplOwner =
+        typeof parentJob?.result?.implementation_owner === 'string'
+          ? parentJob.result.implementation_owner
+          : undefined;
       if (
         resumedSpecJobIds.has(targetSpecJobId) ||
         parentStage === 'implementing' ||
         parentStage === 'pr_ready' ||
+        parentImplOwner === targetSpecJobId ||
         parentJob?.state === 'done'
       ) {
         db.mergeJobResult(
@@ -2834,9 +2890,26 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       await Promise.allSettled([...activeTickPromises]);
     }
 
-    const earStops = [...activeMeetingIds].map((mtgId) => meetingRunner.stopEar(mtgId));
+    // R4-18: Inspect EVERY stopEar outcome during runtime shutdown and persist `partial_capture = true`
+    // in SQLite BEFORE `db.close()` whenever capture required forced kill or did not confirm clean exit!
+    const activeToStop = [...activeMeetingIds];
     activeMeetingIds.clear();
-    await Promise.allSettled(earStops);
+    await Promise.allSettled(
+      activeToStop.map(async (mtgId) => {
+        try {
+          const stopRes = (await meetingRunner.stopEar(mtgId)) as
+            | boolean
+            | { stopped: boolean; partialCapture: boolean; timedOut: boolean; reason?: string };
+          const stoppedOk = typeof stopRes === 'boolean' ? stopRes : Boolean(stopRes.stopped);
+          const partialCapture = typeof stopRes === 'boolean' ? false : Boolean(stopRes.partialCapture);
+          if (partialCapture || !stoppedOk) {
+            db.setMeetingPartialCapture(mtgId, true);
+          }
+        } catch {
+          db.setMeetingPartialCapture(mtgId, true);
+        }
+      }),
+    );
 
     await larkWsSensor.flushPending();
     while (activeJobPromises.size > 0 || pendingAsync.size > 0) {

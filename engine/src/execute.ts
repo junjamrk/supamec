@@ -402,61 +402,93 @@ interface ParsedPrReceiptDetails {
   pr_url: string;
   provider_id?: string;
   repo_slug?: string;
+  head_repo_slug?: string;
   head_ref?: string;
   head_sha?: string;
   base_ref?: string;
 }
 
+function extractRepoSlugFromRepoObject(
+  repoObj: Record<string, unknown> | undefined,
+  ownerObj?: Record<string, unknown>,
+): string | undefined {
+  if (!repoObj) return undefined;
+  const fullName = extractStringField(repoObj, ['full_name', 'nameWithOwner', 'path_with_namespace']);
+  if (fullName && fullName.includes('/')) {
+    return fullName.toLowerCase();
+  }
+  const repoName = extractStringField(repoObj, ['name']);
+  const embeddedOwner =
+    repoObj.owner && typeof repoObj.owner === 'object' && !Array.isArray(repoObj.owner)
+      ? extractStringField(repoObj.owner as Record<string, unknown>, ['login', 'name', 'username'])
+      : undefined;
+  const owner =
+    (ownerObj ? extractStringField(ownerObj, ['login', 'name', 'username']) : undefined) ?? embeddedOwner;
+  if (owner && repoName) {
+    return `${owner}/${repoName}`.toLowerCase();
+  }
+  return undefined;
+}
+
 function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
-  repoSlug?: string;
+  baseRepoSlug?: string;
+  headRepoSlug?: string;
   headRef?: string;
   headSha?: string;
   baseRef?: string;
 } {
-  let repoSlug = extractStringField(jsonObj, ['repo', 'repository', 'repo_slug'])?.toLowerCase();
-  if (!repoSlug) {
-    const ownerObj =
-      (jsonObj.headRepositoryOwner && typeof jsonObj.headRepositoryOwner === 'object'
-        ? (jsonObj.headRepositoryOwner as Record<string, unknown>)
-        : undefined) ??
-      (jsonObj.baseRepositoryOwner && typeof jsonObj.baseRepositoryOwner === 'object'
-        ? (jsonObj.baseRepositoryOwner as Record<string, unknown>)
-        : undefined);
-    const repoObj =
-      (jsonObj.headRepository && typeof jsonObj.headRepository === 'object'
-        ? (jsonObj.headRepository as Record<string, unknown>)
-        : undefined) ??
-      (jsonObj.baseRepository && typeof jsonObj.baseRepository === 'object'
-        ? (jsonObj.baseRepository as Record<string, unknown>)
-        : undefined);
-    const owner = ownerObj ? extractStringField(ownerObj, ['login', 'name']) : undefined;
-    const repoName = repoObj ? extractStringField(repoObj, ['name']) : undefined;
-    const nameWithOwner = repoObj ? extractStringField(repoObj, ['nameWithOwner']) : undefined;
-    if (nameWithOwner && nameWithOwner.includes('/')) {
-      repoSlug = nameWithOwner.toLowerCase();
-    } else if (owner && repoName) {
-      repoSlug = `${owner}/${repoName}`.toLowerCase();
-    }
-  }
   const headObj =
     jsonObj.head && typeof jsonObj.head === 'object' && !Array.isArray(jsonObj.head)
       ? (jsonObj.head as Record<string, unknown>)
       : undefined;
+  const baseObj =
+    jsonObj.base && typeof jsonObj.base === 'object' && !Array.isArray(jsonObj.base)
+      ? (jsonObj.base as Record<string, unknown>)
+      : undefined;
+
+  // R4-08: Parse head/source repository and base/target repository SEPARATELY so a PR URL
+  // for `acme/shop#7` can NEVER mask a fork source repository `bob/shop:fix`!
+  const headOwnerObj =
+    jsonObj.headRepositoryOwner && typeof jsonObj.headRepositoryOwner === 'object' && !Array.isArray(jsonObj.headRepositoryOwner)
+      ? (jsonObj.headRepositoryOwner as Record<string, unknown>)
+      : undefined;
+  const headRepoObj =
+    (jsonObj.headRepository && typeof jsonObj.headRepository === 'object' && !Array.isArray(jsonObj.headRepository)
+      ? (jsonObj.headRepository as Record<string, unknown>)
+      : undefined) ??
+    (headObj?.repo && typeof headObj.repo === 'object' && !Array.isArray(headObj.repo)
+      ? (headObj.repo as Record<string, unknown>)
+      : undefined);
+  const headRepoSlug =
+    extractStringField(jsonObj, ['head_repo', 'head_repository', 'head_repo_slug'])?.toLowerCase() ??
+    extractRepoSlugFromRepoObject(headRepoObj, headOwnerObj);
+
+  const baseOwnerObj =
+    jsonObj.baseRepositoryOwner && typeof jsonObj.baseRepositoryOwner === 'object' && !Array.isArray(jsonObj.baseRepositoryOwner)
+      ? (jsonObj.baseRepositoryOwner as Record<string, unknown>)
+      : undefined;
+  const baseRepoObj =
+    (jsonObj.baseRepository && typeof jsonObj.baseRepository === 'object' && !Array.isArray(jsonObj.baseRepository)
+      ? (jsonObj.baseRepository as Record<string, unknown>)
+      : undefined) ??
+    (baseObj?.repo && typeof baseObj.repo === 'object' && !Array.isArray(baseObj.repo)
+      ? (baseObj.repo as Record<string, unknown>)
+      : undefined);
+  const baseRepoSlug =
+    extractStringField(jsonObj, ['base_repo', 'base_repository', 'base_repo_slug', 'repo', 'repository', 'repo_slug'])?.toLowerCase() ??
+    extractRepoSlugFromRepoObject(baseRepoObj, baseOwnerObj);
+
   const headRef =
     extractStringField(jsonObj, ['headRefName', 'head_ref', 'head_branch']) ??
     (headObj ? extractStringField(headObj, ['ref', 'branch']) : undefined);
   const headSha =
     extractStringField(jsonObj, ['headRefOid', 'head_sha', 'headOid']) ??
     (headObj ? extractStringField(headObj, ['sha', 'oid']) : undefined);
-  const baseObj =
-    jsonObj.base && typeof jsonObj.base === 'object' && !Array.isArray(jsonObj.base)
-      ? (jsonObj.base as Record<string, unknown>)
-      : undefined;
   const baseRef =
     extractStringField(jsonObj, ['baseRefName', 'base_ref', 'base_branch']) ??
     (baseObj ? extractStringField(baseObj, ['ref', 'branch']) : undefined);
 
-  return { repoSlug, headRef, headSha, baseRef };
+  return { baseRepoSlug, headRepoSlug, headRef, headSha, baseRef };
 }
 
 function parsePrCreateReceiptDetails(
@@ -468,12 +500,18 @@ function parsePrCreateReceiptDetails(
 
   const verifyRepoAndRefs = (
     urlDetails: { repo_slug?: string } | null,
-    meta?: { repoSlug?: string; headRef?: string; headSha?: string; baseRef?: string },
+    meta?: { baseRepoSlug?: string; headRepoSlug?: string; headRef?: string; headSha?: string; baseRef?: string },
   ): boolean => {
     if (expected?.expectedRepoSlug) {
       const wantRepo = expected.expectedRepoSlug.trim().toLowerCase();
-      const gotRepo = urlDetails?.repo_slug ?? meta?.repoSlug;
-      if (gotRepo && gotRepo !== wantRepo) {
+      const gotBaseRepo = urlDetails?.repo_slug ?? meta?.baseRepoSlug;
+      if (gotBaseRepo && gotBaseRepo !== wantRepo) {
+        return false;
+      }
+      if (meta?.baseRepoSlug && meta.baseRepoSlug !== wantRepo) {
+        return false;
+      }
+      if (meta?.headRepoSlug && meta.headRepoSlug !== wantRepo) {
         return false;
       }
     }
@@ -554,7 +592,8 @@ function parsePrCreateReceiptDetails(
       pr_id: resolvedId,
       pr_url: resolvedUrl,
       provider_id: opaqueProviderId,
-      repo_slug: urlDetails?.repo_slug ?? meta.repoSlug,
+      repo_slug: urlDetails?.repo_slug ?? meta.baseRepoSlug,
+      head_repo_slug: meta.headRepoSlug,
       head_ref: meta.headRef,
       head_sha: meta.headSha,
       base_ref: meta.baseRef,
@@ -838,9 +877,9 @@ export function normalizeTodoDue(
   }
 
   // Explicit Chinese / local clock expressions (anchored so arbitrary timestamps never match!)
-  // Supports e.g. `16 点`, `今天 18:30`, `明天下午3点半`, `今晚9点`, `后天 10:15前`
+  // Supports e.g. `16 点`, `明天16时`, `今天 18:30`, `明天下午3点半`, `今晚9点`, `后天 10:15前`
   const clockMatch = trimmed.match(
-    /^(今天|今日|今晚|明天|明日|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{2})|点(?:\s*(\d{1,2})\s*分?|(半))?)(?:前)?$/,
+    /^(今天|今日|今晚|明天|明日|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{2})|[点时](?:\s*(\d{1,2})\s*分?|(半))?)(?:前)?$/,
   );
   if (clockMatch && clockMatch[3]) {
     const dayTok = clockMatch[1] ?? '';
@@ -2393,9 +2432,10 @@ export class ActionExecutor {
   }
 
   /**
-   * R4-08: Reads back and verifies the created PR's repository, head ref/SHA, base ref, and PR number
-   * whenever `pr_create` stdout (e.g. default plain URL output) does not already contain all verified fields.
-   * Any readback error or mismatch AFTER PR creation throws `UnknownOutcomeError` (`outcome: 'unknown'`)!
+   * R4-08: Reads back and verifies BOTH base repository AND head/source repository, head ref/SHA,
+   * base ref, and PR number whenever `pr_create` stdout does not already contain all verified fields.
+   * Fails closed with `UnknownOutcomeError` if `expectedRepoSlug` is unavailable OR if either base
+   * or head repository is missing or differs from `expectedRepoSlug` (rejecting cross-fork PRs!).
    */
   private async verifyCreatedPrReceipt(params: {
     bin: string;
@@ -2416,9 +2456,16 @@ export class ActionExecutor {
       expectedHeadSha,
     } = params;
 
-    const repoOk =
-      !expectedRepoSlug ||
-      (Boolean(parsed.repo_slug) && parsed.repo_slug === expectedRepoSlug.toLowerCase());
+    const wantRepo = expectedRepoSlug?.trim().toLowerCase();
+    if (!wantRepo) {
+      throw new UnknownOutcomeError(
+        `Cannot verify PR repository identity (${parsed.pr_url || parsed.pr_id}): expected origin repo slug unavailable`,
+        { pr_id: parsed.pr_id, pr_url: parsed.pr_url },
+      );
+    }
+
+    const baseRepoOk = Boolean(parsed.repo_slug) && parsed.repo_slug === wantRepo;
+    const headRepoOk = Boolean(parsed.head_repo_slug) && parsed.head_repo_slug === wantRepo;
     const headRefOk = parsed.head_ref === expectedHeadRef;
     const baseRefOk = parsed.base_ref === expectedBaseRef;
     const headShaOk =
@@ -2426,7 +2473,7 @@ export class ActionExecutor {
       (Boolean(parsed.head_sha) &&
         parsed.head_sha!.toLowerCase() === expectedHeadSha.toLowerCase());
 
-    if (repoOk && headRefOk && baseRefOk && headShaOk) {
+    if (baseRepoOk && headRepoOk && headRefOk && baseRefOk && headShaOk) {
       return parsed;
     }
 
@@ -2440,17 +2487,15 @@ export class ActionExecutor {
           cwd,
         });
       } else if (this.isGhBinary(bin)) {
-        const res = await this.runCommandRaw(
-          bin,
-          [
-            'pr',
-            'view',
-            parsed.pr_url || parsed.pr_id,
-            '--json',
-            'number,url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner',
-          ],
-          { cwd, timeoutMs: 20_000 },
-        );
+        const viewArgs = [
+          'pr',
+          'view',
+          parsed.pr_url || parsed.pr_id,
+          ...(!parsed.pr_url ? ['--repo', wantRepo] : []),
+          '--json',
+          'number,url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner',
+        ];
+        const res = await this.runCommandRaw(bin, viewArgs, { cwd, timeoutMs: 20_000 });
         if (res.timedOut || res.code !== 0) {
           throw new UnknownOutcomeError(
             `PR created (${parsed.pr_url || parsed.pr_id}) but gh pr view readback failed (code=${res.code})`,
@@ -2497,13 +2542,32 @@ export class ActionExecutor {
     }
 
     const meta = extractPrMetaFromJson(metaObj);
-    const verifiedRepo = readUrlDetails?.repo_slug ?? meta.repoSlug ?? parsed.repo_slug;
-    if (expectedRepoSlug && verifiedRepo !== expectedRepoSlug.toLowerCase()) {
+    const verifiedBaseRepo = readUrlDetails?.repo_slug ?? meta.baseRepoSlug ?? parsed.repo_slug;
+    if (
+      readUrlDetails?.repo_slug &&
+      meta.baseRepoSlug &&
+      readUrlDetails.repo_slug !== meta.baseRepoSlug
+    ) {
       throw new UnknownOutcomeError(
-        `PR readback repo mismatch: expected ${expectedRepoSlug}, got ${verifiedRepo ?? '(missing)'}`,
-        { pr_id: parsed.pr_id, expected_repo: expectedRepoSlug, got_repo: verifiedRepo },
+        `PR readback base repo contradiction: URL=${readUrlDetails.repo_slug}, metadata=${meta.baseRepoSlug}`,
+        { pr_id: parsed.pr_id, url_repo: readUrlDetails.repo_slug, meta_base_repo: meta.baseRepoSlug },
       );
     }
+    if (!verifiedBaseRepo || verifiedBaseRepo !== wantRepo) {
+      throw new UnknownOutcomeError(
+        `PR readback base repo mismatch: expected ${wantRepo}, got ${verifiedBaseRepo ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_repo: wantRepo, got_base_repo: verifiedBaseRepo },
+      );
+    }
+
+    const verifiedHeadRepo = meta.headRepoSlug;
+    if (!verifiedHeadRepo || verifiedHeadRepo !== wantRepo) {
+      throw new UnknownOutcomeError(
+        `PR readback head/source repo mismatch: expected ${wantRepo}, got ${verifiedHeadRepo ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_repo: wantRepo, got_head_repo: verifiedHeadRepo },
+      );
+    }
+
     if (meta.headRef !== expectedHeadRef) {
       throw new UnknownOutcomeError(
         `PR readback headRef mismatch: expected ${expectedHeadRef}, got ${meta.headRef ?? '(missing)'}`,
@@ -2529,7 +2593,8 @@ export class ActionExecutor {
     return {
       ...parsed,
       pr_url: readUrlDetails?.pr_url ?? parsed.pr_url,
-      repo_slug: verifiedRepo,
+      repo_slug: verifiedBaseRepo,
+      head_repo_slug: verifiedHeadRepo,
       head_ref: meta.headRef,
       head_sha: meta.headSha,
       base_ref: meta.baseRef,
@@ -2850,14 +2915,44 @@ export class ActionExecutor {
           }
 
           if (op.op === 'git.push_pr') {
-            const parts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
+            // R4-08: Retain the verified PR identity (`prUrl` or verified `prId` + `--repo <slug>`)
+            // when invoking `pr_ready` so a template/env mismatch can never ready a different PR!
+            const rawParts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
               pr_id: prId,
+              pr_url: prUrl,
+              repo_slug: expectedRepoSlug ?? '',
               branch,
               base_branch: baseBranch,
             });
-            const bin = parts[0];
+            const bin = rawParts[0];
             if (!bin) throw new Error('Invalid repos.defaults.pr_ready template');
-            await this.runCommandStrict(bin, parts.slice(1), {
+            let readyArgs = rawParts.slice(1);
+            const readyPrIdx = readyArgs.indexOf('pr');
+            if (this.isGhBinary(bin) && readyPrIdx >= 0 && readyArgs[readyPrIdx + 1] === 'ready') {
+              const sanitizedReady: string[] = [];
+              let replacedTarget = false;
+              for (let i = 0; i < readyArgs.length; i += 1) {
+                const arg = readyArgs[i]!;
+                if (arg === '--repo' || arg === '-R') {
+                  i += 1;
+                  continue;
+                }
+                if (arg.startsWith('--repo=') || (arg.startsWith('-R') && arg.length > 2)) {
+                  continue;
+                }
+                if (!replacedTarget && prUrl && arg === prId) {
+                  sanitizedReady.push(prUrl);
+                  replacedTarget = true;
+                  continue;
+                }
+                sanitizedReady.push(arg);
+              }
+              if (!prUrl && expectedRepoSlug) {
+                sanitizedReady.push('--repo', expectedRepoSlug);
+              }
+              readyArgs = sanitizedReady;
+            }
+            await this.runCommandStrict(bin, readyArgs, {
               cwd: worktreePath || undefined,
             });
           }

@@ -340,6 +340,84 @@ class TestMeegoMutate(unittest.TestCase):
         self.assertEqual(out["status"], "uncertain")
         self.assertTrue(out["uncertain"])
 
+    def test_r4_07_check_comment_short_page_with_has_more_and_page_cap_return_uncertain(self) -> None:
+        parser = meego_mutate.build_parser()
+
+        # 1. Short page 1 (`len(items) == 1 < 200`) with `has_more: True` MUST continue to page 2!
+        class ShortPageHasMoreClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+                self.pages_requested: list[str] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_short"}}
+                self.pages_requested.append(path)
+                if "page_num=1" in path:
+                    return {
+                        "err_code": 0,
+                        "data": {"items": [{"id": "cmt_other_only_one"}], "has_more": True},
+                    }
+                return {
+                    "err_code": 0,
+                    "data": {"items": [{"id": "cmt_on_page_2"}], "has_more": False},
+                }
+
+        created_clients: list[ShortPageHasMoreClient] = []
+
+        def make_short_client(host: str):
+            c = ShortPageHasMoreClient(host)
+            created_clients.append(c)
+            return c
+
+        args_short = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "cmt_on_page_2"]
+        )
+        res_short = meego_mutate.run_mutation(args_short, env=self.ENV, client_factory=make_short_client)
+        self.assertTrue(res_short["ok"])
+        self.assertEqual(res_short["status"], "ok")
+        self.assertTrue(res_short["exists"])
+        self.assertEqual(len(created_clients[0].pages_requested), 2)
+
+        # 2. Hitting 50-page cap while `has_more` remains True MUST return `uncertain` (NEVER `exists: False`)!
+        class NeverEndingClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+                self.page_count = 0
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_cap"}}
+                self.page_count += 1
+                return {
+                    "err_code": 0,
+                    "data": {"items": [{"id": f"other_p{self.page_count}"}], "has_more": True},
+                }
+
+        cap_clients: list[NeverEndingClient] = []
+
+        def make_cap_client(host: str):
+            c = NeverEndingClient(host)
+            cap_clients.append(c)
+            return c
+
+        args_cap = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "cmt_never_found"]
+        )
+        res_cap = meego_mutate.run_mutation(args_cap, env=self.ENV, client_factory=make_cap_client)
+        self.assertEqual(cap_clients[0].page_count, 50)
+        self.assertFalse(res_cap["ok"])
+        self.assertEqual(res_cap["status"], "uncertain")
+        self.assertTrue(res_cap["uncertain"])
+        self.assertEqual(res_cap["reason"], "comment_listing_incomplete")
+        self.assertNotIn("exists", res_cap)
+
 
 if __name__ == "__main__":
     unittest.main()

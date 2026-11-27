@@ -502,8 +502,10 @@ export class GitWorktreeManager implements RepairWorktreePort {
   /**
    * R3-20 / R4-16: Recreates a missing worktree & branch pinned at an exact verified commit SHA,
    * automatically pruning a specific stale missing-path Git worktree registration first if needed.
-   * When `opts.forceBranch === false`, uses `-b` (NEVER `-B`) so an existing unrelated branch ref
-   * can never be forcefully moved!
+   * Safe by default (`forceBranch` defaults to `false`, NEVER silently running `-B`!):
+   * - If `branchName` does not exist -> `git worktree add -b <branchName> <worktreePath> <commitSha>`.
+   * - If `branchName` exists at exact `commitSha` -> `git worktree add <worktreePath> <branchName>` (no rewind).
+   * - If `branchName` exists at a different tip -> throws `branch_tip_diverged:...` unless `opts.forceBranch === true`.
    */
   async createAtCommit(
     repoPath: string,
@@ -518,10 +520,34 @@ export class GitWorktreeManager implements RepairWorktreePort {
     if (verify.code !== 0) {
       throw new Error(`Saved commit not found in repo: ${commitSha}`);
     }
-    const branchFlag = opts.forceBranch === false ? '-b' : '-B';
-    const res = await this.git(repoPath, ['worktree', 'add', branchFlag, branchName, worktreePath, verify.stdout.trim()]);
+    const resolvedSha = verify.stdout.trim();
+    const cleanBranch = branchName.trim().replace(/^refs\/heads\//, '');
+    const exists = await this.branchExists(repoPath, cleanBranch);
+
+    if (!exists) {
+      const res = await this.git(repoPath, ['worktree', 'add', '-b', cleanBranch, worktreePath, resolvedSha]);
+      if (res.code !== 0) {
+        throw new Error(`git worktree add -b ${cleanBranch} at ${resolvedSha} failed: ${res.stderr.trim()}`);
+      }
+      return;
+    }
+
+    const tip = await this.headSha(repoPath, `refs/heads/${cleanBranch}`);
+    if (tip === resolvedSha) {
+      const res = await this.git(repoPath, ['worktree', 'add', worktreePath, cleanBranch]);
+      if (res.code !== 0) {
+        throw new Error(`git worktree add ${worktreePath} ${cleanBranch} failed: ${res.stderr.trim()}`);
+      }
+      return;
+    }
+
+    if (opts.forceBranch !== true) {
+      throw new Error(`branch_tip_diverged:${cleanBranch}:tip=${tip}:expected=${resolvedSha}`);
+    }
+
+    const res = await this.git(repoPath, ['worktree', 'add', '-B', cleanBranch, worktreePath, resolvedSha]);
     if (res.code !== 0) {
-      throw new Error(`git worktree add ${branchFlag} ${branchName} at ${commitSha} failed: ${res.stderr.trim()}`);
+      throw new Error(`git worktree add -B ${cleanBranch} at ${resolvedSha} failed: ${res.stderr.trim()}`);
     }
   }
 

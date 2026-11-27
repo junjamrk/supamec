@@ -509,7 +509,10 @@ export class MeetingJobRunner {
       this.earProcesses.delete(canonicalId);
       this.intentionalStops.delete(canonicalId);
       const rec = this.ports.getMeeting?.(canonicalId);
-      if (rec && rec.ended_at === null) {
+      // R4-19: ONLY stamp `ended_at` on intentional `stopEar` shutdown! Unexpected exits (including
+      // external SIGTERM exiting `(0, null)` or spawn errors) must leave `ended_at: null` so the
+      // still-active meeting stays eligible for capture recovery!
+      if (wasIntentional && rec && rec.ended_at === null) {
         this.ports.upsertMeeting?.({
           ...rec,
           ended_at: this.now(),

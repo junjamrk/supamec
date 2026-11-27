@@ -912,23 +912,28 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
     let lastPrHead = '';
     let lastPrBase = 'main';
     const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === 'gh' && args.includes('create')) {
         if (failPrCreate) {
           return { code: 1, stdout: '', stderr: 'gh api rate limit' };
         }
         lastPrHead = args[args.indexOf('--head') + 1] ?? '';
         lastPrBase = args[args.indexOf('--base') + 1] ?? 'main';
-        return { code: 0, stdout: JSON.stringify({ pr_id: '555', url: 'https://example/pull/555' }), stderr: '' };
+        return { code: 0, stdout: JSON.stringify({ pr_id: '555', url: 'https://github.com/org/repo/pull/555' }), stderr: '' };
       }
       if (cmd === 'gh' && args.includes('view')) {
         return {
           code: 0,
           stdout: JSON.stringify({
             number: 555,
-            url: 'https://example/pull/555',
+            url: 'https://github.com/org/repo/pull/555',
             headRefName: lastPrHead,
             headRefOid: 'feedface9999',
             baseRefName: lastPrBase,
+            headRepository: { name: 'repo' },
+            headRepositoryOwner: { login: 'org' },
           }),
           stderr: '',
         };
@@ -1451,6 +1456,9 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
     let lastR2PrHead = '';
     let lastR2PrBase = 'main';
     const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
         return { code: 0, stdout: JSON.stringify({ message_id: 'om_r2_sent' }), stderr: '' };
       }
@@ -1468,6 +1476,8 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
             headRefName: lastR2PrHead,
             headRefOid: 'deadbeef1234',
             baseRefName: lastR2PrBase,
+            headRepository: { name: 'repo' },
+            headRepositoryOwner: { login: 'org' },
           }),
           stderr: '',
         };
@@ -1782,6 +1792,9 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
     let lastP1PrHead = '';
     let lastP1PrBase = 'main';
     const { runner, calls } = makeMockRunner(async (cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === 'gh' && args.includes('create')) {
         lastP1PrHead = args[args.indexOf('--head') + 1] ?? '';
         lastP1PrBase = args[args.indexOf('--base') + 1] ?? 'main';
@@ -1796,6 +1809,8 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
             headRefName: lastP1PrHead,
             headRefOid: 'aabbccdd11223344556677889900aabbccdd1122',
             baseRefName: lastP1PrBase,
+            headRepository: { name: 'repo' },
+            headRepositoryOwner: { login: 'org' },
           }),
           stderr: '',
         };
@@ -2312,6 +2327,9 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
     let lastR3Head = '';
     let lastR3Base = 'main';
     const { runner } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === 'gh' && args.includes('create')) {
         lastR3Head = args[args.indexOf('--head') + 1] ?? '';
         lastR3Base = args[args.indexOf('--base') + 1] ?? 'main';
@@ -2326,6 +2344,8 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
             headRefName: lastR3Head,
             headRefOid: 'abc123456789',
             baseRefName: lastR3Base,
+            headRepository: { name: 'repo' },
+            headRepositoryOwner: { login: 'org' },
           }),
           stderr: '',
         };
@@ -2664,6 +2684,9 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
       if (cmd === 'node' && args.some((a) => a.endsWith('dispatch.mjs'))) {
         return dispatchResult;
       }
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === 'gh' && args.includes('create')) {
         return { code: 0, stdout: 'https://github.com/org/repo/pull/310\n', stderr: '' };
       }
@@ -2676,6 +2699,8 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
             headRefName: 'spy/explicit-ref',
             headRefOid: '112233445566',
             baseRefName: 'release/v2',
+            headRepository: { name: 'repo' },
+            headRepositoryOwner: { login: 'org' },
           }),
           stderr: '',
         };
@@ -3296,6 +3321,9 @@ describe('Round 4 Codex Review Regression Suite (Core & Server)', () => {
     let throwRemoteSha = false;
 
     const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === 'gh' && args.includes('create')) {
         return { code: 0, stdout: prCreateStdout, stderr: '' };
       }
@@ -3720,6 +3748,9 @@ describe('Round 5 Codex Review Regression Suite (Core & Server)', () => {
           return { code: 0, stdout: JSON.stringify({ ok: true, deleted: true, comment_id: 'cmt_r5_1' }), stderr: '' };
         }
       }
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+      }
       if (cmd === '/usr/local/bin/gh' && args.includes('create')) {
         return { code: 0, stdout: 'https://github.com/org/repo/pull/88\n', stderr: '' };
       }
@@ -3732,6 +3763,8 @@ describe('Round 5 Codex Review Regression Suite (Core & Server)', () => {
             headRefName: prViewHeadRef,
             headRefOid: 'aabbccdd1122',
             baseRefName: 'main',
+            headRepository: { name: 'repo' },
+            headRepositoryOwner: { login: 'org' },
           }),
           stderr: '',
         };
@@ -3917,6 +3950,257 @@ describe('Round 5 Codex Review Regression Suite (Core & Server)', () => {
       const badFracRes = await executor.execute({ thread_key: badFracCard.thread_key, choice: 'go', payload_sha: badFracCard.payload_sha });
       assert.equal(badFracRes.ok, false);
       assert.equal(calls.length, callsBeforeBadFrac, 'feishu.reply MUST NOT execute when todo.create due is 2026-11-28T09:30.5Z!');
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 6 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-07 (incomplete check-comment listing keeps undo uncertain), R4-08 (rejects fork head repo bob/shop:fix on acme/shop#7, fails closed on missing origin slug, retains verified PR URL for pr_ready), R4-13 (db.hasQueuedWaitContinuation), R4-18 (db.upsertMeeting persists partial_capture monotonically), and R4-20 (明天16时 normalized in both arg orders & todo.create)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r6-core-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+
+    // R4-20: `明天16时` and `时` variants normalize cleanly in BOTH argument orders!
+    const fixedNow = new Date('2026-11-27T10:00:00+08:00').getTime();
+    assert.equal(normalizeTodoDue('明天16时', fixedNow, 'Asia/Shanghai'), '2026-11-28T16:00:00+08:00');
+    assert.equal(normalizeTodoDue('明天16时', 'Asia/Shanghai', fixedNow), '2026-11-28T16:00:00+08:00');
+    assert.equal(normalizeTodoDue('明天16时30分', fixedNow, 'Asia/Shanghai'), '2026-11-28T16:30:00+08:00');
+    assert.equal(normalizeTodoDue('明天下午4时半', fixedNow, 'Asia/Shanghai'), '2026-11-28T16:30:00+08:00');
+
+    // R4-18: `db.upsertMeeting` persists `partial_capture: true` on BOTH insert & existing-row conflict update,
+    // and never clears it back to false on subsequent upserts!
+    db.upsertMeeting({
+      id: 'mtg_r6_18_existing',
+      cal_event: null,
+      started_at: fixedNow,
+      ended_at: null,
+      dir: join(tmpDir, 'mtg1'),
+      whispers: 0,
+      partial_capture: false,
+    });
+    assert.equal(db.getMeeting('mtg_r6_18_existing')?.partial_capture, false);
+    db.upsertMeeting({
+      id: 'mtg_r6_18_existing',
+      cal_event: null,
+      started_at: fixedNow,
+      ended_at: null,
+      dir: join(tmpDir, 'mtg1'),
+      whispers: 0,
+      partial_capture: true,
+    });
+    assert.equal(db.getMeeting('mtg_r6_18_existing')?.partial_capture, true);
+    db.upsertMeeting({
+      id: 'mtg_r6_18_existing',
+      cal_event: null,
+      started_at: fixedNow,
+      ended_at: fixedNow + 60_000,
+      dir: join(tmpDir, 'mtg1'),
+      whispers: 2,
+      partial_capture: false,
+    });
+    assert.equal(db.getMeeting('mtg_r6_18_existing')?.partial_capture, true);
+
+    // R4-13: `db.hasQueuedWaitContinuation(waitJobId, afterMsgId)` matches exact anchor only!
+    db.createJob({
+      id: 'wait_r6_13_job',
+      scenario: 's3_meego',
+      fp: null,
+      thread_key: 'meego:9613',
+      service: null,
+      worktree: null,
+      state: 'queued',
+      round: 0,
+      codex_thread: null,
+      heartbeat_at: fixedNow,
+      result: {
+        pending_work: {
+          kind: 'wait_reply',
+          wait: {
+            job_id: 'job_parent_9613',
+            chat_id: 'oc_9613',
+            after_msg_id: 'om_anchor_9613',
+            deadline: fixedNow - 1_000,
+            nudged: 1,
+          },
+          replyText: '补充信息',
+          replyMsgId: 'om_rep_9613',
+        },
+        next_retry_at: fixedNow + 30_000,
+      },
+      created_at: fixedNow,
+    });
+    assert.equal(db.hasQueuedWaitContinuation('job_parent_9613', 'om_anchor_9613'), true);
+    assert.equal(db.hasQueuedWaitContinuation('job_parent_9613', 'om_other_anchor'), false);
+    db.updateJob('wait_r6_13_job', { state: 'done' });
+    assert.equal(db.hasQueuedWaitContinuation('job_parent_9613', 'om_anchor_9613'), false);
+
+    // R4-07 & R4-08 & R4-20 executor probes
+    let originRemoteUrl: string | null = 'https://github.com/acme/shop.git';
+    let prViewHeadOwner = 'bob';
+    let checkCommentOut: CommandResult = {
+      code: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        status: 'uncertain',
+        action: 'check-comment',
+        work_item_id: '7',
+        comment_id: 'cmt_r6_1',
+        uncertain: true,
+        reason: 'comment_listing_incomplete',
+      }),
+      stderr: '',
+    };
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        if (!originRemoteUrl) {
+          return { code: 2, stdout: '', stderr: 'fatal: No such remote origin' };
+        }
+        return { code: 0, stdout: `${originRemoteUrl}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: 'https://github.com/acme/shop/pull/7\n', stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 7,
+            url: 'https://github.com/acme/shop/pull/7',
+            headRefName: 'fix',
+            headRefOid: 'aabbccdd1122',
+            baseRefName: 'main',
+            headRepository: { name: 'shop' },
+            headRepositoryOwner: { login: prViewHeadOwner },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'gh' && args.includes('ready')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      if (cmd === 'python3' && args[0]?.endsWith('meego_mutate.py')) {
+        if (args[1] === 'comment') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, comment_id: 'cmt_r6_1' }), stderr: '' };
+        }
+        if (args[1] === 'delete-comment') {
+          return {
+            code: 1,
+            stdout: JSON.stringify({ ok: false, status: 'uncertain', uncertain: true, write_attempted: true, reason: 'http_error', http_status: 500 }),
+            stderr: '',
+          };
+        }
+        if (args[1] === 'check-comment') {
+          return checkCommentOut;
+        }
+      }
+      if (cmd === 'lark-cli' && args.includes('+create')) {
+        return { code: 0, stdout: JSON.stringify({ task_guid: 'tg_r6_20' }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // R4-07: Incomplete check-comment listing (`reason: 'comment_listing_incomplete'`) MUST NOT mark undone or re-delete!
+      const c07 = await cards.upsert({
+        thread_key: 'meego:r6_07_incomplete',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 不完整分页核验'],
+        buttons: [{ id: 'go', label: '评论', primary: true, ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/7', comment: 'r6 test' } }] }],
+      });
+      const ex07 = await executor.execute({ thread_key: c07.thread_key, choice: 'go', payload_sha: c07.payload_sha });
+      assert.equal(ex07.ok, true);
+      const u1 = await executor.undo(ex07.ledger_id);
+      assert.equal(u1.ok, false);
+      assert.equal(u1.error, 'undo_uncertain');
+      const delCallsBefore = calls.filter((c) => c.cmd === 'python3' && c.args[1] === 'delete-comment').length;
+      const u2 = await executor.undo(ex07.ledger_id);
+      assert.equal(u2.ok, false);
+      assert.equal(u2.error, 'undo_uncertain');
+      assert.equal(db.getLedger(ex07.ledger_id)?.outcome, 'unknown');
+      assert.equal(
+        calls.filter((c) => c.cmd === 'python3' && c.args[1] === 'delete-comment').length,
+        delCallsBefore,
+        'Incomplete listing MUST NOT complete undo or re-run delete-comment!',
+      );
+
+      // R4-08a: Fork source repo (`bob/shop:fix`) on `acme/shop#7` MUST be rejected with `outcome: 'unknown'` BEFORE `pr_ready`!
+      originRemoteUrl = 'https://github.com/acme/shop.git';
+      prViewHeadOwner = 'bob';
+      const readyCountBefore = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cFork = await cards.upsert({
+        thread_key: 'meego:r6_08_fork',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['跨 Fork PR 校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const forkRes = await executor.execute({ thread_key: cFork.thread_key, choice: 'pr', payload_sha: cFork.payload_sha });
+      assert.equal(forkRes.outcome, 'unknown', 'Fork head repo bob/shop on acme/shop#7 MUST fail verification with unknown!');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyCountBefore);
+
+      // R4-08b: Missing origin repo slug MUST fail closed (`outcome: 'unknown'`) instead of accepting a foreign PR!
+      originRemoteUrl = null;
+      prViewHeadOwner = 'acme';
+      const cNoOrigin = await cards.upsert({
+        thread_key: 'meego:r6_08_no_origin',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['无 Origin 校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const noOriginRes = await executor.execute({ thread_key: cNoOrigin.thread_key, choice: 'pr', payload_sha: cNoOrigin.payload_sha });
+      assert.equal(noOriginRes.outcome, 'unknown', 'Missing origin slug MUST fail closed with unknown!');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyCountBefore);
+
+      // R4-08c: Verified `acme/shop#7` (matching base + head repo) succeeds AND `pr_ready` retains the verified PR URL!
+      originRemoteUrl = 'https://github.com/acme/shop.git';
+      prViewHeadOwner = 'acme';
+      const cValid = await cards.upsert({
+        thread_key: 'meego:r6_08_valid',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['同仓 PR 通过'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const validRes = await executor.execute({ thread_key: cValid.thread_key, choice: 'pr', payload_sha: cValid.payload_sha });
+      assert.equal(validRes.ok, true);
+      const readyCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).pop()!;
+      assert.ok(
+        readyCall.args.includes('https://github.com/acme/shop/pull/7'),
+        `pr_ready MUST retain verified PR URL, got: ${JSON.stringify(readyCall.args)}`,
+      );
+
+      // R4-20: `todo.create` with `明天16时` passes exact normalized `--due 2026-11-28T16:00:00+08:00`!
+      const cTodo = await cards.upsert({
+        thread_key: 'feishu:r6_20_shi',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['明天16时待办'],
+        buttons: [{ id: 'go', label: '建待办', primary: true, ops: [{ op: 'todo.create', params: { title: '明天下班前确认', due: '明天16时' } }] }],
+      });
+      const todoRes = await executor.execute({ thread_key: cTodo.thread_key, choice: 'go', payload_sha: cTodo.payload_sha });
+      assert.equal(todoRes.ok, true);
+      const todoCall = calls.filter((c) => c.cmd === 'lark-cli' && c.args.includes('+create')).pop()!;
+      assert.equal(todoCall.args[todoCall.args.indexOf('--due') + 1], '2026-11-28T16:00:00+08:00');
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });

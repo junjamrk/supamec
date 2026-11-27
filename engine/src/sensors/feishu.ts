@@ -1066,11 +1066,31 @@ export class FeishuSensor implements FreshnessProbe {
     if (this.triggers.feishu.star_to_handoff) {
       // R4-22: Decode real `data.flag_items[]` (embedded `entry.message` + `data.messages[]` match,
       // ignoring `delete_flag_items[]`), persist pagination continuation (`feishu:flags_page_token`)
-      // across 20-page-capped sweeps, deduplicate strictly by durable `star:<message_id>` key, and
+      // across 20-page-capped sweeps, reset & rescan from page 1 if a saved continuation token is
+      // rejected as invalid/expired, deduplicate strictly by durable `star:<message_id>` key, and
       // NEVER suppress older newly-starred messages by message creation time!
+      const isTransientFlagError = (msg: string): boolean =>
+        /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|502|503|504|429|timeout|timed out|rate limit|temporarily unavailable|network)\b/i.test(
+          msg,
+        );
+      const isDefinitiveTokenRejection = (errMsg: string, rawPayload?: unknown): boolean => {
+        if (/(?:invalid|expired|illegal|bad|unknown|malformed).*(?:page.?token|cursor|token)|(?:page.?token|cursor).*(?:invalid|expired|illegal|bad|rejected)/i.test(errMsg)) {
+          return true;
+        }
+        if (rawPayload && typeof rawPayload === 'object') {
+          const obj = rawPayload as Record<string, unknown>;
+          const code = typeof obj.code === 'number' ? obj.code : 0;
+          const msg = String(obj.msg ?? obj.message ?? obj.error ?? '');
+          if (code !== 0 && !isTransientFlagError(msg)) {
+            return true;
+          }
+        }
+        return Boolean(errMsg && !isTransientFlagError(errMsg));
+      };
+
       try {
         const flagPageTokenCursorKey = 'feishu:flags_page_token';
-        const savedPageToken = (this.ports.getCursor(flagPageTokenCursorKey) ?? '').trim();
+        let savedPageToken = (this.ports.getCursor(flagPageTokenCursorKey) ?? '').trim();
         let allPagesSucceeded = true;
         let reachedExhaustion = false;
         let nextResumePageToken: string | null = null;
@@ -1078,14 +1098,47 @@ export class FeishuSensor implements FreshnessProbe {
         const collectedFlags: Array<{ msg: FeishuRawMessage; eventTs: number }> = [];
         let pageToken: string | null = savedPageToken || null;
         const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
+        let resetAndRetriedFromPage1 = false;
 
         for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
           const args = ['im', '+flag-list', '--json'];
           if (pageToken) {
             args.push('--page-token', pageToken);
           }
-          const flagRaw = await this.runLarkCli(args);
+          let flagRaw: unknown;
+          try {
+            flagRaw = await this.runLarkCli(args);
+          } catch (cliErr) {
+            const errMsg = cliErr instanceof Error ? cliErr.message : String(cliErr);
+            if (page === 0 && savedPageToken && !resetAndRetriedFromPage1 && isDefinitiveTokenRejection(errMsg)) {
+              // R4-22: Saved continuation token was rejected -> reset cursor and rescan from page 1!
+              this.ports.setCursor(flagPageTokenCursorKey, '', this.now());
+              savedPageToken = '';
+              pageToken = null;
+              seenTokens.clear();
+              resetAndRetriedFromPage1 = true;
+              page = -1;
+              continue;
+            }
+            allPagesSucceeded = false;
+            break;
+          }
           if (!isRecognizedLarkListEnvelope(flagRaw)) {
+            if (
+              page === 0 &&
+              savedPageToken &&
+              !resetAndRetriedFromPage1 &&
+              isDefinitiveTokenRejection('', flagRaw)
+            ) {
+              // R4-22: Saved continuation token returned non-zero/error envelope -> reset & rescan from page 1!
+              this.ports.setCursor(flagPageTokenCursorKey, '', this.now());
+              savedPageToken = '';
+              pageToken = null;
+              seenTokens.clear();
+              resetAndRetriedFromPage1 = true;
+              page = -1;
+              continue;
+            }
             allPagesSucceeded = false;
             break;
           }
@@ -1096,6 +1149,16 @@ export class FeishuSensor implements FreshnessProbe {
           }
           const pag = extractLarkPagination(flagRaw);
           if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+            if (page === 0 && savedPageToken && !resetAndRetriedFromPage1) {
+              this.ports.setCursor(flagPageTokenCursorKey, '', this.now());
+              savedPageToken = '';
+              pageToken = null;
+              seenTokens.clear();
+              collectedFlags.length = 0;
+              resetAndRetriedFromPage1 = true;
+              page = -1;
+              continue;
+            }
             allPagesSucceeded = false;
             break;
           }
@@ -1639,7 +1702,9 @@ export class FeishuSensor implements FreshnessProbe {
       }
 
       // 2. Check top-level self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
-      // Determine source page sort direction strictly from observed distinct timestamps!
+      // - If anchor is top-level (`anchorEntry`), determine source page sort direction strictly from observed distinct timestamps.
+      // - R4-10: If anchor is nested inside `thread_replies` (`!anchorEntry`), relative order against a same-timestamp
+      //   top-level self-reply (or a self-reply in another thread) CANNOT be established -> fail closed as `unavailable`!
       if (anchorEntry) {
         const tiedSelfReplies = collected.filter(
           (entry) =>
@@ -1681,6 +1746,33 @@ export class FeishuSensor implements FreshnessProbe {
               return { status: 'stale', reason: '你已在飞书手动回复' };
             }
           }
+        }
+      } else {
+        // Anchor is nested inside `thread_replies` (`effectiveAnchorMsg`)
+        const hasTiedTopLevelSelfReply = collected.some(
+          (entry) =>
+            entry.msg.message_id !== afterMsgId &&
+            entry.msg.sender_id === this.selfUserId &&
+            (entry.msg.create_time === effectiveAnchorMsg.create_time ||
+              entry.msg.create_time === 0 ||
+              effectiveAnchorMsg.create_time === 0),
+        );
+        const hasTiedOtherThreadSelfReply = collected.some((host) => {
+          if (host === anchorInThreadHost) return false;
+          return host.threadReplies.some(
+            (tr) =>
+              tr.message_id !== afterMsgId &&
+              tr.sender_id === this.selfUserId &&
+              (tr.create_time === effectiveAnchorMsg.create_time ||
+                tr.create_time === 0 ||
+                effectiveAnchorMsg.create_time === 0),
+          );
+        });
+        if (hasTiedTopLevelSelfReply || hasTiedOtherThreadSelfReply) {
+          return {
+            status: 'unavailable',
+            reason: '同毫秒话题基准消息与顶层本人回复无法确定先后顺序，无法确认新鲜度',
+          };
         }
       }
 

@@ -2261,6 +2261,24 @@ export class SpyDb {
   }
 
   /**
+   * R4-13: Returns true if any `queued` or `running` `wait_reply` continuation job is pending
+   * (including sitting in retry backoff) for the exact `(waitJobId, afterMsgId)` outbound anchor.
+   */
+  hasQueuedWaitContinuation(waitJobId: string, afterMsgId: string): boolean {
+    const active = this.listAllJobsByStates(['queued', 'running']);
+    return active.some((job) => {
+      const work = job.result?.pending_work as
+        | { kind?: string; wait?: { job_id?: string; after_msg_id?: string } }
+        | undefined;
+      return (
+        work?.kind === 'wait_reply' &&
+        work.wait?.job_id === waitJobId &&
+        work.wait?.after_msg_id === afterMsgId
+      );
+    });
+  }
+
+  /**
    * R4-13: Atomically claims an open wait for a specific continuation job + reply message,
    * conditioned on `(job_id, after_msg_id)` matching AND `claim_job_id IS NULL`!
    */
@@ -2652,11 +2670,12 @@ export class SpyDb {
     meeting: MeetingRecord & { digest_state?: MeetingDigestState },
   ): ExtendedMeetingRecord {
     const digestState: MeetingDigestState = meeting.digest_state ?? 'idle';
+    const partialCapture = meeting.partial_capture ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO meetings
-         (id, cal_event, started_at, ended_at, dir, whispers, chat_id, vc_meeting_id, minute_token, active_at, digest_state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, cal_event, started_at, ended_at, dir, whispers, chat_id, vc_meeting_id, minute_token, active_at, digest_state, partial_capture)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            cal_event = COALESCE(excluded.cal_event, meetings.cal_event),
            started_at = CASE WHEN meetings.started_at > 0 THEN meetings.started_at ELSE excluded.started_at END,
@@ -2667,7 +2686,8 @@ export class SpyDb {
            vc_meeting_id = COALESCE(excluded.vc_meeting_id, meetings.vc_meeting_id),
            minute_token = COALESCE(excluded.minute_token, meetings.minute_token),
            active_at = COALESCE(excluded.active_at, meetings.active_at),
-           digest_state = CASE WHEN excluded.digest_state != 'idle' THEN excluded.digest_state ELSE COALESCE(meetings.digest_state, 'idle') END`,
+           digest_state = CASE WHEN excluded.digest_state != 'idle' THEN excluded.digest_state ELSE COALESCE(meetings.digest_state, 'idle') END,
+           partial_capture = MAX(COALESCE(meetings.partial_capture, 0), excluded.partial_capture)`,
       )
       .run(
         meeting.id,
@@ -2681,6 +2701,7 @@ export class SpyDb {
         meeting.minute_token ?? null,
         meeting.active_at ?? null,
         digestState,
+        partialCapture,
       );
     return this.getMeeting(meeting.id)!;
   }

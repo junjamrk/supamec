@@ -250,6 +250,7 @@ def run_mutation(
         page_size = 200
         max_pages = 50
         exists = False
+        exhausted = False
         for page_num in range(1, max_pages + 1):
             path = (
                 f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}"
@@ -290,8 +291,22 @@ def run_mutation(
                         break
             if exists:
                 break
-            if has_more is False or len(items) < page_size:
+            # R4-07: Only confirmed exhaustion establishes absence!
+            # NEVER stop early when `has_more is True` even if `len(items) < page_size`.
+            if has_more is False or (has_more is None and len(items) < page_size):
+                exhausted = True
                 break
+        if not exists and not exhausted:
+            return {
+                "ok": False,
+                "status": "uncertain",
+                "action": "check-comment",
+                "work_item_id": work_item_id,
+                "comment_id": comment_id,
+                "uncertain": True,
+                "reason": "comment_listing_incomplete",
+                "attempts": client.attempts,
+            }
         return {
             "ok": True,
             "status": "ok",

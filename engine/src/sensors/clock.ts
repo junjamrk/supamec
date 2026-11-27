@@ -54,6 +54,8 @@ export interface ClockSensorPorts {
   getCursor(source: string): string | null;
   setCursor(source: string, cursor: string, updatedAt?: number): void;
   listWaits(): WaitRecord[];
+  /** R4-13: Returns true iff a queued/running continuation exists for `(waitJobId, afterMsgId)` (e.g. during retry backoff). */
+  hasQueuedWaitContinuation?(waitJobId: string, afterMsgId: string): boolean;
   updateWaitNudged(jobId: string, nextDeadline: number): void;
   deleteWait(jobId: string): void;
   getCardByJobId(jobId: string): Card | null;
@@ -486,8 +488,10 @@ export class ClockSensor {
 
     for (const wait of waits) {
       if (nowMs < wait.deadline) continue;
-      // R4-13: NEVER nudge or delete a wait while an active continuation claim owns it!
-      if (wait.claim_job_id) continue;
+      // R4-13: NEVER nudge or delete a wait while an active claim OR queued retry continuation owns it!
+      if (wait.claim_job_id || this.ports.hasQueuedWaitContinuation?.(wait.job_id, wait.after_msg_id)) {
+        continue;
+      }
 
       const card = this.ports.getCardByJobId(wait.job_id);
       const threadKey = card?.thread_key ?? `wait:${wait.job_id}`;

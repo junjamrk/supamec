@@ -721,6 +721,7 @@ interface ParsedTestOutcome {
   status: 'pass' | 'fail' | 'skip';
   isFileLevel?: boolean;
   isSuite?: boolean;
+  isHookOrCancelled?: boolean;
 }
 
 function stripTrailingTiming(raw: string): string {
@@ -833,6 +834,8 @@ function parseExecutedTestOutcomes(output: string): {
       // Parse optional TAP YAML diagnostic block directly following this TAP line
       let yamlType = '';
       let yamlFailureType = '';
+      let yamlError = '';
+      let yamlCode = '';
       let yamlSkip = false;
       let yamlTodo = false;
 
@@ -859,6 +862,10 @@ function parseExecutedTestOutcomes(output: string): {
               if (typeM?.[1]) yamlType = typeM[1].toLowerCase();
               const failTypeM = yTrim.match(/^failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
               if (failTypeM?.[1]) yamlFailureType = failTypeM[1].toLowerCase();
+              const errM = yTrim.match(/^error:\s*(.+)$/);
+              if (errM?.[1]) yamlError = errM[1].trim();
+              const codeM = yTrim.match(/^code:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
+              if (codeM?.[1]) yamlCode = codeM[1].toLowerCase();
               const skipM = yTrim.match(/^skip:\s*(.+)$/);
               if (skipM?.[1] && !/^(?:false|null|~|''|"")$/i.test(skipM[1].trim())) yamlSkip = true;
               const todoM = yTrim.match(/^todo:\s*(.+)$/);
@@ -876,6 +883,17 @@ function parseExecutedTestOutcomes(output: string): {
         yamlType === 'file' ||
         yamlFailureType === 'filefailure' ||
         isLikelyTestFileName(cleanName);
+      // R4-02: Exclude setup/teardown hook failures (`failureType: 'hookFailed'`) and parent
+      // cancellations (`parent`, `cancelled`, `cancelledByParent`) from executed-leaf evidence!
+      const isHookOrCancelled =
+        yamlFailureType === 'hookfailed' ||
+        yamlFailureType === 'parent' ||
+        yamlFailureType === 'cancelled' ||
+        yamlFailureType === 'cancelledbyparent' ||
+        yamlFailureType === 'subtestsfailed' ||
+        yamlFailureType === 'filefailure' ||
+        /(?:\b(?:before|beforeEach|after|afterEach)\b.*\bhook\b|\bhook\b.*\bfailed\b)/i.test(yamlError) ||
+        (yamlCode === 'err_test_failure' && /\b(?:before|beforeEach|after|afterEach)\b/i.test(yamlError));
       const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
       outcomes.push({
@@ -884,6 +902,7 @@ function parseExecutedTestOutcomes(output: string): {
         status: isSkip ? 'skip' : isOk ? 'pass' : 'fail',
         isFileLevel,
         isSuite,
+        isHookOrCancelled,
       });
       continue;
     }
@@ -1083,10 +1102,11 @@ export function validateRedTestFailure(
   }
 
   const { outcomes } = parseExecutedTestOutcomes(combined);
-  // R4-02: ONLY executed leaf tests count — UNCONDITIONALLY exclude file-level (`type: 'file'`, file paths)
-  // AND suite summaries (`type: 'suite'`, parent wrapping subtests) even for plain `Error: kaboom`!
+  // R4-02: ONLY executed leaf tests count — UNCONDITIONALLY exclude file-level (`type: 'file'`, file paths),
+  // suite summaries (`type: 'suite'`, parent wrapping subtests), AND setup/teardown hook failures or
+  // parent cancellations (`failureType: 'hookFailed'`, `'parent'`, `'cancelled'`)!
   const failedLeafOutcomes = outcomes.filter(
-    (o) => o.status === 'fail' && !o.isFileLevel && !o.isSuite,
+    (o) => o.status === 'fail' && !o.isFileLevel && !o.isSuite && !o.isHookOrCancelled,
   );
 
   if (failedLeafOutcomes.length === 0) {
@@ -1137,8 +1157,10 @@ export function validateGreenTestExecution(
 
   const mode = opts.mode ?? 'focused';
   const { outcomes, goJsonPackagePasses } = parseExecutedTestOutcomes(combined);
-  // R4-02: Exclude BOTH file-level entries AND suite summaries (`type: 'suite'`, parent of subtests)!
-  const passedOutcomes = outcomes.filter((o) => o.status === 'pass' && !o.isFileLevel && !o.isSuite);
+  // R4-02: Exclude file-level entries, suite summaries, and hook/cancelled entries!
+  const passedOutcomes = outcomes.filter(
+    (o) => o.status === 'pass' && !o.isFileLevel && !o.isSuite && !o.isHookOrCancelled,
+  );
   const hasGoPackagePass =
     goJsonPackagePasses > 0 ||
     /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(combined);
@@ -2264,83 +2286,115 @@ export class FixJobRunner {
         roundsUsed++;
       }
 
-      const lockAfterPackage = await this.verifyRedLocks(input.worktreePath, redLocks, packagedTreeSha);
-      if (!lockAfterPackage.ok) {
-        return {
-          ok: false,
-          codexThread: activeThread,
-          roundsUsed,
-          redTestFiles: changedInRed,
-          reviewJudgments: finalJudgments,
-          reviewBlockers: finalBlockers,
-          reviewRecords: allReviewRecords,
-          baseSha: effectiveBaseSha,
-          failureReason: `打包后${lockAfterPackage.reason}`,
-        };
-      }
+      // R4-05: Apply the EXACT same bounded exact-tree stabilization loop post-rebase/package!
+      // Snapshot before focused test, after focused test, after full test, and after lint.
+      // NEVER review or certify a tree B if post-rebase commands mutated the checkout to C!
+      const MAX_POST_GATE_PASSES = 2;
+      let verifiedPostTree: string | null = null;
+      let postGateFailure: string | null = null;
 
-      const fPost = await executeParameterizedCommand(
-        this.cmd,
-        input.service.focused_test_cmd,
-        focusedVars,
-        input.worktreePath,
-      );
-      const fCheck = validateGreenTestExecution(fPost, focusedVars.test_name, { mode: 'focused' });
-      if (!fCheck.ok) {
-        return {
-          ok: false,
-          codexThread: activeThread,
-          roundsUsed,
-          redTestFiles: changedInRed,
-          reviewJudgments: finalJudgments,
-          reviewBlockers: finalBlockers,
-          reviewRecords: allReviewRecords,
-          baseSha: effectiveBaseSha,
-          failureReason: `打包后 focused ${fCheck.reason}`,
-        };
-      }
+      for (let gatePass = 1; gatePass <= MAX_POST_GATE_PASSES; gatePass++) {
+        const preGateTree = await this.snapshotCandidateTree(input.worktreePath);
 
-      const fullPost = await executeParameterizedCommand(
-        this.cmd,
-        input.service.test_cmd,
-        {},
-        input.worktreePath,
-      );
-      const fullCheck = validateGreenTestExecution(fullPost, undefined, { mode: 'full' });
-      if (!fullCheck.ok) {
-        return {
-          ok: false,
-          codexThread: activeThread,
-          roundsUsed,
-          redTestFiles: changedInRed,
-          reviewJudgments: finalJudgments,
-          reviewBlockers: finalBlockers,
-          reviewRecords: allReviewRecords,
-          baseSha: effectiveBaseSha,
-          failureReason: `打包后全量${fullCheck.reason}`,
-        };
-      }
+        const lockAfterPackage = await this.verifyRedLocks(input.worktreePath, redLocks, preGateTree);
+        if (!lockAfterPackage.ok) {
+          postGateFailure = `打包后${lockAfterPackage.reason}`;
+          break;
+        }
 
-      if (input.service.lint_cmd) {
-        const lintPost = await executeParameterizedCommand(
+        const fPost = await executeParameterizedCommand(
           this.cmd,
-          input.service.lint_cmd,
+          input.service.focused_test_cmd,
+          focusedVars,
+          input.worktreePath,
+        );
+        const fCheck = validateGreenTestExecution(fPost, focusedVars.test_name, { mode: 'focused' });
+        if (!fCheck.ok) {
+          postGateFailure = `打包后 focused ${fCheck.reason}`;
+          break;
+        }
+        const afterFocusedTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (afterFocusedTree !== preGateTree) {
+          const postFocusedLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterFocusedTree);
+          if (!postFocusedLock.ok) {
+            postGateFailure = `打包后 focused 测试修改了红测文件：${postFocusedLock.reason}`;
+            break;
+          }
+          if (gatePass < MAX_POST_GATE_PASSES) continue;
+          postGateFailure = `打包后 focused 测试改写代码树且未收敛（${preGateTree.slice(0, 10)} -> ${afterFocusedTree.slice(0, 10)}），拒绝交付未经验证的树`;
+          break;
+        }
+
+        const fullPost = await executeParameterizedCommand(
+          this.cmd,
+          input.service.test_cmd,
           {},
           input.worktreePath,
         );
-        if (lintPost.code !== 0) {
-          return {
-            ok: false,
-            codexThread: activeThread,
-            roundsUsed,
-            redTestFiles: changedInRed,
-            reviewJudgments: finalJudgments,
-            reviewBlockers: finalBlockers,
-            reviewRecords: allReviewRecords,
-            baseSha: effectiveBaseSha,
-            failureReason: `打包后 lint 未通过（exit ${lintPost.code}）`,
-          };
+        const fullCheck = validateGreenTestExecution(fullPost, undefined, { mode: 'full' });
+        if (!fullCheck.ok) {
+          postGateFailure = `打包后全量${fullCheck.reason}`;
+          break;
         }
+        const afterFullTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (afterFullTree !== preGateTree) {
+          const postFullLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterFullTree);
+          if (!postFullLock.ok) {
+            postGateFailure = `打包后全量测试修改了红测文件：${postFullLock.reason}`;
+            break;
+          }
+          if (gatePass < MAX_POST_GATE_PASSES) continue;
+          postGateFailure = `打包后全量测试改写代码树且未收敛（${preGateTree.slice(0, 10)} -> ${afterFullTree.slice(0, 10)}），拒绝交付未经验证的树`;
+          break;
+        }
+
+        if (input.service.lint_cmd) {
+          const lintPost = await executeParameterizedCommand(
+            this.cmd,
+            input.service.lint_cmd,
+            {},
+            input.worktreePath,
+          );
+          if (lintPost.code !== 0) {
+            postGateFailure = `打包后 lint 未通过（exit ${lintPost.code}）`;
+            break;
+          }
+          const afterLintTree = await this.snapshotCandidateTree(input.worktreePath);
+          if (afterLintTree !== preGateTree) {
+            const postLintLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterLintTree);
+            if (!postLintLock.ok) {
+              postGateFailure = `打包后 lint 修改了红测文件：${postLintLock.reason}`;
+              break;
+            }
+            if (gatePass < MAX_POST_GATE_PASSES) continue;
+            postGateFailure = `打包后 lint 改写代码树且未收敛（${preGateTree.slice(0, 10)} -> ${afterLintTree.slice(0, 10)}），拒绝交付未经验证的树`;
+            break;
+          }
+        }
+
+        const finalPostTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (finalPostTree !== preGateTree) {
+          if (gatePass < MAX_POST_GATE_PASSES) continue;
+          postGateFailure = `打包后门禁结束时代码树发生变化（${preGateTree.slice(0, 10)} -> ${finalPostTree.slice(0, 10)}），拒绝交付未经验证的树`;
+          break;
+        }
+
+        verifiedPostTree = finalPostTree;
+        break;
+      }
+
+      if (!verifiedPostTree || postGateFailure) {
+        return {
+          ok: false,
+          codexThread: activeThread,
+          roundsUsed,
+          redTestFiles: changedInRed,
+          reviewJudgments: finalJudgments,
+          reviewBlockers: finalBlockers,
+          reviewRecords: allReviewRecords,
+          baseSha: effectiveBaseSha,
+          failureReason: postGateFailure ?? '打包后门禁树校验失败',
+        };
       }
 
       const reReview = await this.runDualAxisReview({
@@ -2348,7 +2402,7 @@ export class FixJobRunner {
         episode: episodeKey,
         round: roundsUsed,
         baseSha: effectiveBaseSha,
-        candidateTreeSha: packagedTreeSha,
+        candidateTreeSha: verifiedPostTree,
         stallTimeoutMs,
         allReviewRecords,
       });
@@ -2366,8 +2420,29 @@ export class FixJobRunner {
           failureReason: `打包后双轴复审未通过：${reReview.failures.map((f) => f.error).join('；')}`,
         };
       }
+
+      // If post-rebase stabilization produced a new verified tree C !== packagedTreeSha B,
+      // commit exact verified tree C and confirm HEAD^{tree} === verifiedPostTree!
+      if (verifiedPostTree !== packagedTreeSha) {
+        commitSha = await this.worktree.commitTree(input.worktreePath, verifiedPostTree, commitMsg);
+        const committedAfterPost = await this.worktree.headSha(input.worktreePath, 'HEAD^{tree}');
+        if (committedAfterPost !== verifiedPostTree) {
+          return {
+            ok: false,
+            codexThread: activeThread,
+            roundsUsed,
+            redTestFiles: changedInRed,
+            reviewJudgments: reReview.judgments,
+            reviewBlockers: finalBlockers,
+            reviewRecords: allReviewRecords,
+            baseSha: effectiveBaseSha,
+            failureReason: `打包后提交树不一致：expected ${verifiedPostTree}, got ${committedAfterPost}`,
+          };
+        }
+      }
+
       finalJudgments = reReview.judgments;
-      reviewedTreeSha = packagedTreeSha;
+      reviewedTreeSha = verifiedPostTree;
     }
 
     // R4-05: Always build final packaged diff strictly from immutable tree objects (`diffTrees`, ZERO live fallback!)
@@ -2424,6 +2499,156 @@ export class FixJobRunner {
       diffStat,
       pr,
       commitSha,
+    };
+  }
+
+  /**
+   * R4-17: Revalidates a persisted committed tree (e.g. a genuine Round 4 `608088b` S5 workspace
+   * that completed its tickets before `reviewedTreeSha` was recorded) by running full `test_cmd`,
+   * optional `lint_cmd`, asserting exact tree invariance (`afterTree === committedTreeSha`), and
+   * running parallel dual-axis `code-review` against `diffTrees(baseSha, committedTreeSha)`!
+   */
+  async revalidateCommittedTree(params: {
+    jobId: string;
+    episodeKey: string;
+    scenario: JobScenario;
+    threadKey: string;
+    service: ServiceConfig;
+    worktreePath: string;
+    branchName: string;
+    baseBranch: string;
+    baseSha: string;
+    commitSha: string;
+    specContext: string;
+    rootCause: string;
+    seam: string;
+  }): Promise<{
+    ok: boolean;
+    reviewedTreeSha?: string;
+    judgments: string[];
+    failureReason?: string;
+  }> {
+    const stallTimeoutMs = (this.repos.defaults.stall_timeout_s || 300) * 1000;
+    let committedTreeSha = '';
+    try {
+      committedTreeSha = await this.worktree.headSha(params.worktreePath, `${params.commitSha}^{tree}`);
+    } catch (err) {
+      return {
+        ok: false,
+        judgments: [],
+        failureReason: `无法解析已提交树 SHA：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const preTree = await this.snapshotCandidateTree(params.worktreePath);
+    if (preTree !== committedTreeSha) {
+      return {
+        ok: false,
+        judgments: [],
+        failureReason: `复验前工作区树不一致：working=${preTree.slice(0, 10)} !== committed=${committedTreeSha.slice(0, 10)}`,
+      };
+    }
+
+    const fullRes = await executeParameterizedCommand(
+      this.cmd,
+      params.service.test_cmd,
+      {},
+      params.worktreePath,
+    );
+    const fullCheck = validateGreenTestExecution(fullRes, undefined, { mode: 'full' });
+    if (!fullCheck.ok) {
+      return {
+        ok: false,
+        judgments: [],
+        failureReason: `升级复验全量${fullCheck.reason}`,
+      };
+    }
+    const postTestTree = await this.snapshotCandidateTree(params.worktreePath);
+    if (postTestTree !== committedTreeSha) {
+      return {
+        ok: false,
+        judgments: [],
+        failureReason: `升级复验全量测试改写工作区树（${committedTreeSha.slice(0, 10)} -> ${postTestTree.slice(0, 10)}）`,
+      };
+    }
+
+    if (params.service.lint_cmd) {
+      const lintRes = await executeParameterizedCommand(
+        this.cmd,
+        params.service.lint_cmd,
+        {},
+        params.worktreePath,
+      );
+      if (lintRes.code !== 0) {
+        return {
+          ok: false,
+          judgments: [],
+          failureReason: `升级复验 lint 未通过（exit ${lintRes.code}）`,
+        };
+      }
+      const postLintTree = await this.snapshotCandidateTree(params.worktreePath);
+      if (postLintTree !== committedTreeSha) {
+        return {
+          ok: false,
+          judgments: [],
+          failureReason: `升级复验 lint 改写工作区树（${committedTreeSha.slice(0, 10)} -> ${postLintTree.slice(0, 10)}）`,
+        };
+      }
+    }
+
+    const syntheticInput: TddBlueprintInput = {
+      jobId: params.jobId,
+      episodeKey: params.episodeKey,
+      scenario: params.scenario,
+      threadKey: params.threadKey,
+      service: params.service,
+      worktreePath: params.worktreePath,
+      branchName: params.branchName,
+      baseBranch: params.baseBranch,
+      specContext: params.specContext,
+      diagnose: {
+        reproducible: true,
+        summary: truncate(params.rootCause, 24),
+        root_cause: params.rootCause,
+        hypotheses: [params.rootCause],
+        evidence: [`Revalidated commit ${params.commitSha.slice(0, 10)}`],
+        seam: params.seam,
+        test_plan: 'Full test suite + dual-axis review revalidation',
+        recommended_mitigation: 'none',
+        suspect_commit: '',
+        minimal_ask: '',
+        ambiguity_kind: 'none',
+        ambiguity_question: '',
+        design_options: [],
+      },
+      initialCodexThread: null,
+    };
+
+    const allReviewRecords: ReviewAuditRecord[] = [];
+    const rev = await this.runDualAxisReview({
+      input: syntheticInput,
+      episode: params.episodeKey,
+      round: 1,
+      baseSha: params.baseSha,
+      candidateTreeSha: committedTreeSha,
+      stallTimeoutMs,
+      allReviewRecords,
+    });
+    if (!rev.passed) {
+      return {
+        ok: false,
+        judgments: rev.judgments,
+        failureReason:
+          rev.blockers.length > 0
+            ? `升级复验双轴 Review 发现 ${rev.blockers.length} 个硬伤`
+            : `升级复验双轴 Review 未通过：${rev.failures.map((f) => f.error).join('；')}`,
+      };
+    }
+
+    return {
+      ok: true,
+      reviewedTreeSha: committedTreeSha,
+      judgments: rev.judgments,
     };
   }
 
@@ -3183,6 +3408,10 @@ export class FixJobRunner {
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
     const savedWorktree = existingJob?.worktree ?? null;
+    const savedRepoRoot =
+      typeof existingJob?.result?.repo_root === 'string' && existingJob.result.repo_root.trim()
+        ? existingJob.result.repo_root.trim()
+        : undefined;
     const savedBranch =
       typeof existingJob?.result?.branch === 'string' && existingJob.result.branch.trim()
         ? existingJob.result.branch.trim()
@@ -3199,6 +3428,37 @@ export class FixJobRunner {
     let worktreePath = savedWorktree || join(worktreeRoot, jobId);
     let branchName = savedBranch || `spy/meego-${sanitizeId(itemId)}-${nowMs % 10000}`;
     let mainHeadSha = savedBaseSha ?? '';
+
+    // R4-14: Compare saved canonical `repo_root` BEFORE restoring/reusing OR updating `repo_root`!
+    // If `service.repo` was remapped to a different repository (e.g. a fork sharing the same commit SHA),
+    // fail closed with `saved_repo_root_mismatch` and preserve `savedRepoRoot`!
+    if (savedRepoRoot && expectedRepoRoot !== savedRepoRoot) {
+      const reason = `既有 S3 仓库根路径已变更（期望 ${savedRepoRoot}，当前 ${expectedRepoRoot}），拒绝在重映射仓库中恢复`;
+      const card = this.surfaceReportCard({
+        jobId,
+        scenario: 's3_meego',
+        threadKey,
+        subject: `Meego·${truncate(title, 14)}`,
+        reason: '仓库映射已变更，停止恢复',
+        hypotheses: ['repos.yaml 中该服务已重新指向其他仓库路径'],
+        evidence: [reason],
+        minimalAsk: '请核对 repos.yaml 仓库映射后重新发起排查',
+        worktreePath,
+        codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
+        why: '拒绝在不同仓库根目录恢复既有 S3 任务或覆写 repo_root',
+        extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+      });
+      this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+      return {
+        status: 'report',
+        error: 'saved_repo_root_mismatch',
+        job_id: jobId,
+        thread_key: threadKey,
+        card: card ?? undefined,
+        worktreePath,
+        failureReason: reason,
+      };
+    }
 
     const wtMgr = this.worktree as Partial<GitWorktreeManager>;
     try {
@@ -3295,20 +3555,47 @@ export class FixJobRunner {
 
       const isResumingPersistedCheckout = Boolean(savedWorktree || savedHeadSha || savedBranch);
       if (!reusedExisting && isResumingPersistedCheckout) {
-        // R4-14: When resuming an S3 job whose checkout directory was removed, NEVER fall through to
-        // `worktree.create(..., baseBranch, branch)` and NEVER overwrite `savedHeadSha` with current base HEAD!
-        // Restore strictly at `savedHeadSha` via `createAtCommit` and verify `headSha === savedHeadSha`!
+        // R4-14 / R4-16: When resuming an S3 job whose checkout directory was removed, NEVER fall through to
+        // `worktree.create(..., baseBranch, branch)` and NEVER rewind `savedBranch` if it advanced elsewhere!
+        // Restore strictly at `savedHeadSha` with `{ forceBranch: false }`; if `savedBranch` has diverged,
+        // allocate a fresh non-forcing branch (`-r1`, `-r2`, ...) leaving `savedBranch` untouched!
         let restoreError: string | null = null;
         if (!savedHeadSha || !savedBranch || typeof wtMgr.createAtCommit !== 'function') {
           restoreError = '缺失持久化的 S3 分支或 commit SHA，拒绝切换到最新基线';
         } else {
           try {
-            await wtMgr.createAtCommit(repoPath, worktreePath, savedBranch, savedHeadSha);
+            let targetBranch = savedBranch;
+            try {
+              await wtMgr.createAtCommit(repoPath, worktreePath, targetBranch, savedHeadSha, {
+                forceBranch: false,
+              });
+            } catch (createErr) {
+              const errMsg = createErr instanceof Error ? createErr.message : String(createErr);
+              if (!errMsg.includes('branch_tip_diverged:')) {
+                throw createErr;
+              }
+              // R4-16: `savedBranch` moved to a different commit elsewhere -> leave it untouched and pick `-rN`!
+              let attempt = 1;
+              let candBranch = `${savedBranch}-r${attempt}`;
+              while (attempt < 100) {
+                const taken =
+                  typeof wtMgr.branchExists === 'function'
+                    ? await wtMgr.branchExists(repoPath, candBranch)
+                    : false;
+                if (!taken) break;
+                attempt++;
+                candBranch = `${savedBranch}-r${attempt}`;
+              }
+              targetBranch = candBranch;
+              await wtMgr.createAtCommit(repoPath, worktreePath, targetBranch, savedHeadSha, {
+                forceBranch: false,
+              });
+            }
             const restoredHead = await this.worktree.headSha(worktreePath, 'HEAD');
             if (restoredHead !== savedHeadSha) {
               restoreError = `恢复后 HEAD 不匹配（期望 ${savedHeadSha}，实际 ${restoredHead}）`;
             } else {
-              branchName = savedBranch;
+              branchName = targetBranch;
               mainHeadSha = savedBaseSha || savedHeadSha;
               reusedExisting = true;
             }

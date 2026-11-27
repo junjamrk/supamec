@@ -570,20 +570,25 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
         }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: 'https://github.com/org/repo.git\n', stderr: '' };
+        }
         if (cmd === 'gh' && args.includes('create')) {
           lastS5PrHead = args[args.indexOf('--head') + 1] ?? '';
           lastS5PrBase = args[args.indexOf('--base') + 1] ?? 'main';
-          return { code: 0, stdout: JSON.stringify({ pr_id: '777', url: 'https://example/pull/777' }), stderr: '' };
+          return { code: 0, stdout: JSON.stringify({ pr_id: '777', url: 'https://github.com/org/repo/pull/777' }), stderr: '' };
         }
         if (cmd === 'gh' && args.includes('view')) {
           return {
             code: 0,
             stdout: JSON.stringify({
               number: 777,
-              url: 'https://example/pull/777',
+              url: 'https://github.com/org/repo/pull/777',
               headRefName: lastS5PrHead,
               headRefOid: 'cafebabe5678',
               baseRefName: lastS5PrBase,
+              headRepository: { name: 'repo' },
+              headRepositoryOwner: { login: 'org' },
             }),
             stderr: '',
           };
@@ -2703,6 +2708,338 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       assert.equal(rt2.db.getFingerprint(recFpCheck)?.inflight_job, null);
       // Confirm onSpecApproved ran at most once (single durable owner, never twice from parent + child bind!)
       assert.ok(specImplCalls <= 1);
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 6 R4-13 (expired nudged wait preserved during retry backoff & retried cleanly), R4-18 (forced stop during runtime stop() persists partial_capture across restart), and Additional S5 restart gap (crash between bind & implementing with stale star_handoff NEVER restarts fresh grill or duplicates implementation)', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r6-rt-'));
+    const dbPath = join(stateDir, 'spy.db');
+    let nowMs = new Date(2026, 3, 15, 11, 0, 0).getTime();
+    const { notifier } = makeTrackingNotifier();
+
+    let waitRetryDiagnoseCalls = 0;
+    let freshGrillStarts = 0;
+    let specImplRuns = 0;
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('grill-round.json')) {
+          freshGrillStarts += 1;
+          return {
+            ok: true,
+            threadId: 'th_unexpected_fresh_grill',
+            rawText: '{}',
+            output: {
+              done: false,
+              summary: '不应触发的新 Grill',
+              questions: [{ id: 'q1', q: 'q', recommended: 'a', why: 'w' }],
+            } as T,
+          };
+        }
+        if ((opts.outputSchemaPath ?? '').endsWith('diagnose.json')) {
+          waitRetryDiagnoseCalls += 1;
+          return {
+            ok: true,
+            threadId: 'th_r6_wait_retry',
+            rawText: '{}',
+            output: {
+              reproducible: true,
+              summary: '重试诊断成功',
+              root_cause: '校验缺失',
+              hypotheses: ['h1'],
+              evidence: ['e1'],
+              seam: 's1',
+              test_plan: 't1',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '',
+              ambiguity_kind: 'choose_design',
+              ambiguity_question: '选哪个方案？',
+              design_options: [
+                { id: 'opt_a', label: 'A', recommended: true, tradeoff: '稳妥' },
+                { id: 'opt_b', label: 'B', recommended: false, tradeoff: '激进' },
+              ],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_r6_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'python3' && args.some((a) => a.endsWith('fetch_meego_context.py'))) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, status: 'fixing', closed: false, assignee: 'ou_me', module: '风控' }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'risk-gateway',
+          repo: stateDir,
+          match: { meego_modules: ['风控'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.meego.only_assigned_to_me = false;
+    triggers.budget.lanes.grill = 2;
+
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      waitRetryBackoffMs: 30_000,
+      // Handle WITHOUT waitForExit -> stopEar returns `{ stopped: false, partialCapture: true }` immediately!
+      spawnEar: () => ({ pid: 77777, kill: () => {} }),
+    });
+
+    try {
+      // 1. R4-13: Seed an EXPIRED, ALREADY-NUDGED wait (`nudged = 1`, `deadline < nowMs`) AND a queued failed
+      //    continuation sitting in 30s retry backoff (`next_retry_at = nowMs + 30_000`).
+      rt1.db.createJob({
+        id: 'job_s3_r6_exp',
+        scenario: 's3_meego',
+        fp: 'meego:9613',
+        thread_key: 'meego:9613',
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'waiting_reply',
+        codex_thread: 'th_orig_9613',
+      });
+      await rt1.cards.upsert({
+        thread_key: 'meego:9613',
+        job_id: 'job_s3_r6_exp',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['等待回复 R6'],
+        buttons: [{ id: 'ok', label: 'OK' }],
+        detail: {
+          scenario: 's3_meego',
+          meego_url: 'https://meego.feishu.cn/p/issue/detail/9613',
+          meego_id: '9613',
+          chat_id: 'oc_wait_r6',
+        },
+      });
+      const expiredWait = rt1.db.upsertWait({
+        job_id: 'job_s3_r6_exp',
+        chat_id: 'oc_wait_r6',
+        after_msg_id: 'om_r6_anchor',
+        deadline: nowMs - 5_000,
+        nudged: 1,
+        target_user: 'ou_rep_r6',
+      });
+      rt1.db.createJob({
+        id: 'wait_job_s3_r6_exp_om_r6_rep',
+        scenario: 's3_meego',
+        fp: null,
+        thread_key: 'meego:9613',
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'queued',
+        round: 0,
+        codex_thread: null,
+        heartbeat_at: nowMs,
+        result: {
+          lane: 'fix',
+          checkpoint: 'retry_queued',
+          retry_count: 1,
+          next_retry_at: nowMs + 30_000,
+          pending_work: {
+            kind: 'wait_reply',
+            wait: expiredWait,
+            replyText: '这里是复现入参',
+            replyMsgId: 'om_r6_rep',
+          },
+        },
+        created_at: nowMs,
+      });
+
+      // Run clock sweep while continuation is in retry backoff -> wait MUST NOT be deleted or escalated!
+      await rt1.clockSensor.tick();
+      assert.ok(
+        rt1.db.getWait('job_s3_r6_exp') !== null,
+        'Expired already-nudged wait MUST NOT be deleted while retryable continuation is queued in backoff!',
+      );
+      assert.equal(waitRetryDiagnoseCalls, 0);
+
+      // Advance clock past 30s backoff -> tick() re-claims under original anchor, retries, succeeds, and deletes wait!
+      nowMs += 31_000;
+      await rt1.tick();
+      await rt1.flushPending();
+      assert.equal(waitRetryDiagnoseCalls, 1);
+      assert.equal(rt1.db.getJob('wait_job_s3_r6_exp_om_r6_rep')?.state, 'done');
+      assert.equal(rt1.db.getWait('job_s3_r6_exp'), null);
+
+      // 2. R4-18: Start ear capture for an active meeting -> runtime `stop()` forces stopEar -> MUST persist `partial_capture: true` before DB closes!
+      rt1.db.upsertMeeting({
+        id: 'mtg_r6_shutdown_partial',
+        cal_event: null,
+        started_at: nowMs,
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_r6_shutdown_partial'),
+        whispers: 0,
+      });
+      await invokeInProcess(rt1.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+
+      // 3. Additional S5 restart gap: Seed a starred spec parent crashed right between bind & implementing
+      //    (`state = 'running'`, `spec_session.stage = 'spec_review'` + `spec`, AND stale `pending_work: star_handoff`),
+      //    plus a second spec carrying `implementation_owner === job.id` alongside a child `repo_bound` job!
+      const starSpecId = 's5_star_r6_crash';
+      rt1.db.createJob({
+        id: starSpecId,
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: `spec:${starSpecId}`,
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'running',
+        round: 1,
+        codex_thread: 'th_star_spec_approved',
+        heartbeat_at: nowMs,
+        result: {
+          lane: 'grill',
+          pending_work: {
+            kind: 'star_handoff',
+            title: '星标需求不应被重置',
+            description: 'orig desc',
+            rawMessageId: 'om_star_r6',
+          },
+          spec_session: {
+            jobId: starSpecId,
+            threadKey: `spec:${starSpecId}`,
+            stage: 'spec_review',
+            codexThread: 'th_star_spec_approved',
+            spec: { title: '已批准 Spec', spec_markdown: '# Approved', seams: ['a'], tickets: [{ id: 't1', title: 'T1', description: 'D', seam: 'a', service_id: 'risk-gateway' }] },
+          },
+        },
+        created_at: nowMs,
+      });
+
+      const ownedSpecId = 'spec_r6_impl_owner';
+      rt1.db.createJob({
+        id: ownedSpecId,
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: `spec:${ownedSpecId}`,
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'running',
+        round: 1,
+        codex_thread: 'th_owner_r6',
+        heartbeat_at: nowMs,
+        result: {
+          implementation_owner: ownedSpecId,
+          spec_session: {
+            jobId: ownedSpecId,
+            threadKey: `spec:${ownedSpecId}`,
+            stage: 'implementing',
+            codexThread: 'th_owner_r6',
+          },
+        },
+        created_at: nowMs,
+      });
+      rt1.db.createJob({
+        id: `${ownedSpecId}_bind_r6`,
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: `spec:${ownedSpecId}`,
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'queued',
+        round: 0,
+        codex_thread: null,
+        heartbeat_at: nowMs,
+        result: {
+          lane: 'grill',
+          pending_work: {
+            kind: 'repo_bound',
+            serviceId: 'risk-gateway',
+            resume: {
+              job_id: ownedSpecId,
+              scenario: 's5_spec',
+              payload: { spec_job_id: ownedSpecId, unresolved_ticket_id: 't1', spec_markdown: '# Approved' },
+            },
+          },
+        },
+        created_at: nowMs,
+      });
+    } finally {
+      await rt1.stop();
+    }
+
+    // Restart rt2 on SAME DB -> verify R4-18 partial_capture persisted across shutdown AND S5 restart safety!
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+    });
+    const origApprove2 = rt2.specRunner.onSpecApproved.bind(rt2.specRunner);
+    rt2.specRunner.onSpecApproved = (async (...args: Parameters<typeof origApprove2>) => {
+      specImplRuns += 1;
+      return origApprove2(...args);
+    }) as typeof rt2.specRunner.onSpecApproved;
+
+    try {
+      // R4-18: Shutdown stopEar partialCapture persisted into SQLite across restart!
+      assert.equal(
+        rt2.db.getMeeting('mtg_r6_shutdown_partial')?.partial_capture,
+        true,
+        'Runtime stop() MUST persist partial_capture=true before closing SQLite!',
+      );
+
+      // Additional S5 restart gap: Starred spec parent with spec_review MUST NOT fall through to star_handoff grill!
+      assert.equal(rt2.resumedQueuedJobIds.includes('s5_star_r6_crash'), false);
+      assert.equal(rt2.db.getJob('s5_star_r6_crash')?.state, 'awaiting_decision');
+      assert.equal(rt2.db.getJob('s5_star_r6_crash')?.result?.pending_work, null);
+
+      // Child bind job for owned spec MUST be deduplicated cleanly!
+      assert.equal(rt2.resumedQueuedJobIds.includes('spec_r6_impl_owner'), true);
+      assert.equal(rt2.resumedQueuedJobIds.includes('spec_r6_impl_owner_bind_r6'), false);
+      assert.equal(rt2.db.getJob('spec_r6_impl_owner_bind_r6')?.state, 'done');
+
+      await rt2.flushPending();
+      assert.equal(freshGrillStarts, 0, 'Stale star_handoff MUST NEVER start a fresh grill over an existing spec!');
+      assert.ok(specImplRuns <= 1);
     } finally {
       await rt2.stop();
       rmSync(stateDir, { recursive: true, force: true });

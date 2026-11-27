@@ -847,7 +847,11 @@ export class SpecJobRunner {
     session.pinnedTickets = pinnedTicketPlan;
 
     const specCard = this.runInTx(() => {
-      this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedTicketPlan });
+      // Additional S5 restart gap: clear stale `pending_work` when leaving initial grill into `spec_review`!
+      this.persistSession(session, 'awaiting_decision', {
+        pinned_tickets: pinnedTicketPlan,
+        pending_work: null,
+      });
       return this.upsertSpecReviewCard(session, spec, pinnedTicketPlan);
     });
 
@@ -1133,16 +1137,53 @@ export class SpecJobRunner {
         return { ok: false, relocated: false };
       }
       try {
-        await mgr.createAtCommit(ws.repoPath, ws.worktreePath, ws.branch, ws.headSha);
-        const createdHead = await this.worktree.headSha(ws.worktreePath, 'HEAD');
-        if (createdHead !== ws.headSha) {
-          return { ok: false, relocated: false };
+        try {
+          // R4-16: Always use `{ forceBranch: false }` so missing-directory restore NEVER rewinds `ws.branch`!
+          await mgr.createAtCommit(ws.repoPath, ws.worktreePath, ws.branch, ws.headSha, { forceBranch: false });
+          const createdHead = await this.worktree.headSha(ws.worktreePath, 'HEAD');
+          if (createdHead !== ws.headSha) {
+            return { ok: false, relocated: false };
+          }
+          if (ws.reviewedTreeSha) {
+            const treeSha = await this.worktree.headSha(ws.worktreePath, `${ws.headSha}^{tree}`);
+            if (treeSha !== ws.reviewedTreeSha) return { ok: false, relocated: false };
+          }
+          return { ok: true, relocated: false };
+        } catch (createErr) {
+          const errMsg = createErr instanceof Error ? createErr.message : String(createErr);
+          if (!errMsg.includes('branch_tip_diverged:')) {
+            return { ok: false, relocated: false };
+          }
+          // R4-16: `ws.branch` has advanced elsewhere! Leave `ws.branch` untouched and relocate to `-rN`!
+          const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
+          const repoTag = sanitizeId(ws.serviceId);
+          let attempt = 1;
+          let freshPath = join(worktreeRoot, `${session.jobId}-${repoTag}-restored-${attempt}`);
+          let freshBranch = `${ws.branch}-r${attempt}`;
+          while (attempt < 100) {
+            const pathTaken = existsSync(freshPath);
+            const branchTaken =
+              typeof mgr.branchExists === 'function'
+                ? await mgr.branchExists(ws.repoPath, freshBranch)
+                : false;
+            if (!pathTaken && !branchTaken) break;
+            attempt++;
+            freshPath = join(worktreeRoot, `${session.jobId}-${repoTag}-restored-${attempt}`);
+            freshBranch = `${ws.branch}-r${attempt}`;
+          }
+          await mgr.createAtCommit(ws.repoPath, freshPath, freshBranch, ws.headSha, { forceBranch: false });
+          const restoredHead = await this.worktree.headSha(freshPath, 'HEAD');
+          if (restoredHead !== ws.headSha) {
+            return { ok: false, relocated: false };
+          }
+          if (ws.reviewedTreeSha) {
+            const treeSha = await this.worktree.headSha(freshPath, `${ws.headSha}^{tree}`);
+            if (treeSha !== ws.reviewedTreeSha) return { ok: false, relocated: false };
+          }
+          ws.worktreePath = freshPath;
+          ws.branch = freshBranch;
+          return { ok: true, relocated: true };
         }
-        if (ws.reviewedTreeSha) {
-          const treeSha = await this.worktree.headSha(ws.worktreePath, `${ws.headSha}^{tree}`);
-          if (treeSha !== ws.reviewedTreeSha) return { ok: false, relocated: false };
-        }
-        return { ok: true, relocated: false };
       } catch {
         return { ok: false, relocated: false };
       }
@@ -1257,28 +1298,40 @@ export class SpecJobRunner {
     const services = this.ports.listServices();
     const boundService = services.find((s) => s.id === serviceId) ?? null;
 
-    // 1. Recover the exact approved pinned plan from bind payload (preferred) or verified session pin
+    // 1. R4-01: Recover the exact approved pinned plan STRICTLY from `resume.payload.pinned_tickets`!
+    // NEVER fall back to mutable `session.pinnedTickets` (a legacy bind omitting `pinned_tickets`
+    // cannot prove which version/membership of tickets was approved even if ID `A` exists in session!).
     let recoveredPlan: PinnedSpecTicket[] | null = null;
     const rawPayloadPins = resume.payload.pinned_tickets;
+    const expectedPlanSha =
+      typeof resume.payload.approved_plan_sha === 'string' && resume.payload.approved_plan_sha.trim()
+        ? resume.payload.approved_plan_sha.trim()
+        : undefined;
     if (
       Array.isArray(rawPayloadPins) &&
       rawPayloadPins.length > 0 &&
       rawPayloadPins.every(isValidCompletePinnedTicket) &&
       (!unresolvedTicketId || rawPayloadPins.some((p) => p.id === unresolvedTicketId))
     ) {
-      recoveredPlan = rawPayloadPins.map((p) => structuredClone(p));
-    } else if (
-      Array.isArray(session.pinnedTickets) &&
-      session.pinnedTickets.length > 0 &&
-      session.pinnedTickets.every(isValidCompletePinnedTicket) &&
-      (!unresolvedTicketId || session.pinnedTickets.some((p) => p.id === unresolvedTicketId))
-    ) {
-      recoveredPlan = session.pinnedTickets.map((p) => structuredClone(p));
+      let shaValid = true;
+      if (expectedPlanSha) {
+        const computedSha = createHash('sha256')
+          .update(
+            JSON.stringify({
+              spec_markdown: specOverride ?? session.spec.spec_markdown,
+              pinned_tickets: rawPayloadPins,
+            }),
+          )
+          .digest('hex');
+        shaValid = computedSha === expectedPlanSha;
+      }
+      if (shaValid) {
+        recoveredPlan = rawPayloadPins.map((p) => structuredClone(p));
+      }
     }
 
-    // 2. R4-01: If the exact approved plan containing `unresolvedTicketId` CANNOT be recovered
-    // (e.g., legacy bind omitting `pinned_tickets` paired with legacy session containing only ticket B
-    // and no pins), NEVER silently mutate ticket B or reconstruct and approve! Surface a fresh approval card!
+    // 2. R4-01: If the exact immutable approved plan CANNOT be recovered from bind payload,
+    // NEVER trust mutable session state or silently approve! Surface a fresh Spec approval card!
     if (!recoveredPlan) {
       const effectiveMd = specOverride ?? session.spec.spec_markdown;
       session.spec.spec_markdown = effectiveMd;
@@ -1297,12 +1350,13 @@ export class SpecJobRunner {
       const refreshedPlan = this.buildPinnedTicketPlan(session.spec.tickets, session);
       session.stage = 'spec_review';
       session.pinnedTickets = refreshedPlan;
-      const notice = `旧版绑定无法恢复已批准的 ticket 计划${unresolvedTicketId ? `（期望 ${unresolvedTicketId}）` : ''}，已刷新目标清单，请重新批准`;
+      const notice = `旧版绑定缺少不可变审批计划${unresolvedTicketId ? `（期望 ${unresolvedTicketId}）` : ''}，已刷新目标清单，请重新批准`;
 
       const reapprovalCard = this.runInTx(() => {
         this.persistSession(session, 'awaiting_decision', {
           pinned_tickets: refreshedPlan,
           repair_reason: 'bind_plan_unrecoverable',
+          pending_work: null,
         });
         return this.upsertSpecReviewCard(session, session.spec!, refreshedPlan, notice);
       });
@@ -1337,17 +1391,9 @@ export class SpecJobRunner {
       }
     }
 
-    // Sync session spec & pinnedTickets strictly from the recovered approved plan
-    session.spec.tickets = recoveredPlan.map((p) => ({
-      id: p.id,
-      title: p.title,
-      description: p.description,
-      seam: p.seam,
-      service_id: p.service_id,
-    }));
-    session.pinnedTickets = recoveredPlan;
-
-    this.persistSession(session, 'running', { pinned_tickets: recoveredPlan });
+    // Additional S5 restart gap: DO NOT persist `state = 'running'` while `stage === 'spec_review'`!
+    // Delegate directly to `onSpecApproved`, which atomically commits `stage = 'implementing'`,
+    // `implementation_owner`, `pinned_tickets`, and `pending_work: null` in ONE transaction!
     return this.onSpecApproved(jobId, {
       specMarkdownOverride: specOverride,
       approvedSpecMarkdown: specOverride ?? session.spec.spec_markdown,
@@ -1460,6 +1506,7 @@ export class SpecJobRunner {
           this.persistSession(session, 'awaiting_decision', {
             pinned_tickets: repairedPlan,
             repair_reason: 'incomplete_legacy_pin',
+            pending_work: null,
           });
           return this.upsertSpecReviewCard(session, spec, repairedPlan, notice);
         });
@@ -1563,6 +1610,7 @@ export class SpecJobRunner {
             this.persistSession(session, 'awaiting_decision', {
               pinned_tickets: refreshedPlan,
               drift_reason: driftMsg,
+              pending_work: null,
             });
             return this.upsertSpecReviewCard(session, spec, refreshedPlan, driftMsg);
           });
@@ -1621,7 +1669,7 @@ export class SpecJobRunner {
       buttons.push({ id: 'close', label: '关闭', action: 'dismiss' });
 
       const chooseCard = this.runInTx(() => {
-        this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedList });
+        this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedList, pending_work: null });
         return this.ports.upsertCard({
           thread_key: session.threadKey,
           job_id: jobId,
@@ -1651,11 +1699,19 @@ export class SpecJobRunner {
       };
     }
 
-    session.stage = 'implementing';
     session.completedTicketIds = session.completedTicketIds ?? [];
     session.completedTicketKeys = session.completedTicketKeys ?? [];
     session.repoProgress = session.repoProgress ?? {};
-    this.persistSession(session, 'running', { pinned_tickets: pinnedList });
+    // Additional S5 restart gap: atomically commit `stage = 'implementing'`, `pinned_tickets`,
+    // `implementation_owner = jobId`, and `pending_work: null` in ONE transaction BEFORE starting implementation!
+    this.runInTx(() => {
+      session.stage = 'implementing';
+      this.persistSession(session, 'running', {
+        pinned_tickets: pinnedList,
+        implementation_owner: jobId,
+        pending_work: null,
+      });
+    });
 
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
@@ -1905,8 +1961,43 @@ export class SpecJobRunner {
         committedTreeSha = '';
       }
 
+      // R4-17: Genuine Round 4 (`608088b`) workspace has persisted `headSha` & `completedTicketIds`
+      // without `reviewedTreeSha`. Revalidate the saved commit (full test_cmd + optional lint_cmd +
+      // exact tree equality + dual-axis parallel review) BEFORE packaging so upgraded workspaces finish cleanly!
+      let revalidationFailure: string | undefined;
+      if (!ws.reviewedTreeSha && committedTreeSha) {
+        const repoService = resolvedTickets.find((r) => r.repoKey === rk)?.service;
+        if (repoService) {
+          const reval = await this.fixRunner.revalidateCommittedTree({
+            jobId,
+            episodeKey: `${session.threadKey}:revalidate:${ws.serviceId}`,
+            scenario: 's5_spec',
+            threadKey: session.threadKey,
+            service: repoService,
+            worktreePath: ws.worktreePath,
+            branchName: ws.branch,
+            baseBranch: ws.baseBranch,
+            baseSha: ws.repoBaseSha,
+            commitSha: ws.headSha,
+            specContext: `# Approved Spec\n${effectiveMarkdown}\n\n## Revalidated Legacy Workspace (${ws.serviceId})`,
+            rootCause: spec.summary || spec.title,
+            seam: spec.seams[0] ?? 'spec seam',
+          });
+          if (reval.ok && reval.reviewedTreeSha === committedTreeSha) {
+            ws.reviewedTreeSha = committedTreeSha;
+            ws.judgments.push(...reval.judgments);
+            session.repoProgress[rk] = ws;
+            this.persistSession(session, 'running', { pinned_tickets: pinnedList });
+          } else {
+            revalidationFailure = reval.failureReason ?? '升级复验未通过';
+          }
+        }
+      }
+
       if (!ws.reviewedTreeSha || committedTreeSha !== ws.reviewedTreeSha) {
-        const errMsg = `交付物树校验失败 (${ws.serviceId}): committed tree ${committedTreeSha || 'missing'} !== reviewed tree ${ws.reviewedTreeSha ?? 'missing'}`;
+        const errMsg =
+          revalidationFailure ??
+          `交付物树校验失败 (${ws.serviceId}): committed tree ${committedTreeSha || 'missing'} !== reviewed tree ${ws.reviewedTreeSha ?? 'missing'}`;
         session.codexThread = lastThread;
         const failCard = this.runInTx(() => {
           this.persistSession(session, 'reported', { error: errMsg });
