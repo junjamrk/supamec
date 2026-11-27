@@ -562,10 +562,10 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
           focusedCalls += 1;
           return focusedCalls === 1
             ? { code: 1, stdout: '✖ gray flag\nFAIL test/feature.test.ts', stderr: 'AssertionError: expected gray flag to work' }
-            : { code: 0, stdout: '✔ gray flag (1.1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n', stderr: '' };
+            : { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: '✔ gray flag (1.1ms)\nℹ tests 5\nℹ pass 5\nℹ fail 0\n', stderr: '' };
+          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..5\n# tests 5\n# pass 5\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
@@ -1313,10 +1313,10 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
           focusedCalls += 1;
           return focusedCalls === 1
             ? { code: 1, stdout: '✖ gray flag\nFAIL test/feature.test.ts', stderr: 'AssertionError: expected x' }
-            : { code: 0, stdout: '✔ gray flag (1.0ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n', stderr: '' };
+            : { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: '✔ gray flag (1.0ms)\nℹ tests 5\nℹ pass 5\nℹ fail 0\n', stderr: '' };
+          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..5\n# tests 5\n# pass 5\n# fail 0\n', stderr: '' };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'OK', stderr: '' };

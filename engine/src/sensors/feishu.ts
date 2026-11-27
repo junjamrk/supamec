@@ -2005,56 +2005,78 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      // 1b & 2. R4-10 (P1-4): Unified same-timestamp tie voting across BOTH expanded `thread_replies`
-      // AND `observedTopLevelPages` BEFORE deciding `stale` vs `unavailable`!
-      // If top-level rows place `A` before `B` while `thread_replies` places `B` before `A`,
-      // both votes accumulate into `tieVotes.get(B)` (`sawLater && sawEarlier`) -> `unavailable`!
+      // 1b & 2. R4-10 (P1 #5): Directed same-ms precedence graph (`newerEdges`) + BFS reachability
+      // across EVERY ordered page in EVERY host's `observedReplyPages` AND `observedTopLevelPages`!
+      // Edge `u -> v` means an ordered view observed same-ms message `u` to be newer (later in time)
+      // than `v`. Transitive contradictions across overlapping pages (`A -> C`, `C -> B` top-level
+      // vs `B -> A` in `thread_replies`) yield BOTH `canReach(B, A)` AND `canReach(A, B)` -> `unavailable`!
       let unresolvedTieReason: string | null = null;
       if (!anchorTimeConflicted) {
-        const allTiedSelfIds = new Set<string>();
-        const isTiedSelfCandidate = (id: string): boolean => {
-          if (id === afterMsgId) return false;
-          if (!isSelfUnconflicted(id)) return false;
+        const isSameMsNode = (id: string): boolean => {
           const obs = observedById.get(id);
           if (!obs || obs.timeConflict) return false;
           return obs.firstTime === anchorFirstTs || obs.firstTime === 0 || anchorFirstTs === 0;
         };
+        const allTiedSelfIds = new Set<string>();
+        const fromThreadIds = new Set<string>();
         for (const host of collected) {
-          if (isTiedSelfCandidate(host.msg.message_id)) {
+          if (
+            host.msg.message_id !== afterMsgId &&
+            isSelfUnconflicted(host.msg.message_id) &&
+            isSameMsNode(host.msg.message_id)
+          ) {
             allTiedSelfIds.add(host.msg.message_id);
           }
           for (const reply of host.threadReplies) {
-            if (isTiedSelfCandidate(reply.message_id)) {
+            if (
+              reply.message_id !== afterMsgId &&
+              isSelfUnconflicted(reply.message_id) &&
+              isSameMsNode(reply.message_id)
+            ) {
               allTiedSelfIds.add(reply.message_id);
+              fromThreadIds.add(reply.message_id);
             }
           }
         }
 
         if (allTiedSelfIds.size > 0) {
-          interface TieVote {
-            sawLater: boolean;
-            sawEarlier: boolean;
-            sawAmbiguous: boolean;
-            fromThread: boolean;
-          }
-          const tieVotes = new Map<string, TieVote>();
-          const getVote = (id: string, fromThread: boolean): TieVote => {
-            let v = tieVotes.get(id);
-            if (!v) {
-              v = { sawLater: false, sawEarlier: false, sawAmbiguous: false, fromThread };
-              tieVotes.set(id, v);
-            } else if (fromThread) {
-              v.fromThread = true;
+          const newerEdges = new Map<string, Set<string>>();
+          const addNewerEdge = (newerId: string, olderId: string): void => {
+            if (newerId === olderId) return;
+            let adj = newerEdges.get(newerId);
+            if (!adj) {
+              adj = new Set<string>();
+              newerEdges.set(newerId, adj);
             }
-            return v;
+            adj.add(olderId);
           };
+          const canReach = (start: string, target: string): boolean => {
+            if (start === target) return false;
+            const visited = new Set<string>([start]);
+            const queue: string[] = [start];
+            let head = 0;
+            while (head < queue.length) {
+              const cur = queue[head++]!;
+              const nexts = newerEdges.get(cur);
+              if (!nexts) continue;
+              for (const nxt of nexts) {
+                if (nxt === target) return true;
+                if (!visited.has(nxt)) {
+                  visited.add(nxt);
+                  queue.push(nxt);
+                }
+              }
+            }
+            return false;
+          };
+          const ambiguousCoOccurrenceIds = new Set<string>();
 
-          // Pass A: Accumulate tie votes from EVERY host's `observedReplyPages` where BOTH
-          // `afterMsgId` and a tied self-reply co-occur!
+          // Pass A: Add same-ms edges from EVERY host's `observedReplyPages` (with per-host
+          // direction fallback mirroring Pass B's `globalDirection` for all-same-ms middle pages!)
           for (const host of collected) {
+            let hostReplyAsc = 0;
+            let hostReplyDesc = 0;
             for (const pageIds of host.observedReplyPages) {
-              const aIdx = pageIds.indexOf(afterMsgId);
-              if (aIdx < 0) continue;
               let tAsc = 0;
               let tDesc = 0;
               let prevT = 0;
@@ -2067,25 +2089,58 @@ export class FeishuSensor implements FreshnessProbe {
                 }
                 prevT = idObs.firstTime;
               }
-              const pageDir: 'asc' | 'desc' | null =
-                tAsc > 0 && tDesc === 0 ? 'asc' : tDesc > 0 && tAsc === 0 ? 'desc' : null;
-              for (let rIdxPage = 0; rIdxPage < pageIds.length; rIdxPage++) {
-                const id = pageIds[rIdxPage]!;
-                if (!allTiedSelfIds.has(id)) continue;
-                const vote = getVote(id, true);
-                if (!pageDir) {
-                  vote.sawAmbiguous = true;
-                  continue;
+              if (tAsc > 0 && tDesc > 0) {
+                hostReplyAsc++;
+                hostReplyDesc++;
+              } else if (tAsc > 0) {
+                hostReplyAsc++;
+              } else if (tDesc > 0) {
+                hostReplyDesc++;
+              }
+            }
+            const hostReplyDirection: 'asc' | 'desc' | null =
+              hostReplyAsc > 0 && hostReplyDesc === 0
+                ? 'asc'
+                : hostReplyDesc > 0 && hostReplyAsc === 0
+                  ? 'desc'
+                  : null;
+
+            for (const pageIds of host.observedReplyPages) {
+              let tAsc = 0;
+              let tDesc = 0;
+              let prevT = 0;
+              for (const id of pageIds) {
+                const idObs = observedById.get(id);
+                if (!idObs || idObs.timeConflict || idObs.firstTime <= 0) continue;
+                if (prevT > 0 && idObs.firstTime !== prevT) {
+                  if (idObs.firstTime > prevT) tAsc++;
+                  else tDesc++;
                 }
-                const isLater = pageDir === 'desc' ? rIdxPage < aIdx : rIdxPage > aIdx;
-                if (isLater) vote.sawLater = true;
-                else vote.sawEarlier = true;
+                prevT = idObs.firstTime;
+              }
+              let pageDir: 'asc' | 'desc' | null = null;
+              if (tAsc > 0 && tDesc === 0) pageDir = 'asc';
+              else if (tDesc > 0 && tAsc === 0) pageDir = 'desc';
+              else if (tAsc === 0 && tDesc === 0) pageDir = hostReplyDirection;
+              if (!pageDir) {
+                if (pageIds.includes(afterMsgId)) {
+                  for (const id of pageIds) {
+                    if (allTiedSelfIds.has(id)) ambiguousCoOccurrenceIds.add(id);
+                  }
+                }
+                continue;
+              }
+              const sameMsOnPage = pageIds.filter(isSameMsNode);
+              for (let k = 0; k + 1 < sameMsOnPage.length; k++) {
+                const left = sameMsOnPage[k]!;
+                const right = sameMsOnPage[k + 1]!;
+                if (pageDir === 'desc') addNewerEdge(left, right);
+                else addNewerEdge(right, left);
               }
             }
           }
 
-          // Pass B: Accumulate tie votes from EVERY page in `observedTopLevelPages` where BOTH
-          // `afterMsgId` and a tied self-reply co-occur!
+          // Pass B: Add same-ms edges from EVERY page in `observedTopLevelPages`
           let globalPageAsc = 0;
           let globalPageDesc = 0;
           for (const pageIds of observedTopLevelPages) {
@@ -2119,8 +2174,6 @@ export class FeishuSensor implements FreshnessProbe {
                 : null;
 
           for (const pageIds of observedTopLevelPages) {
-            const aIdx = pageIds.indexOf(afterMsgId);
-            if (aIdx < 0) continue;
             let pAsc = 0;
             let pDesc = 0;
             let prevTs = 0;
@@ -2139,36 +2192,36 @@ export class FeishuSensor implements FreshnessProbe {
             else if (pDesc > 0 && pAsc === 0) pageDir = 'desc';
             else if (pAsc === 0 && pDesc === 0) pageDir = globalDirection;
 
-            for (let rIdx = 0; rIdx < pageIds.length; rIdx++) {
-              const id = pageIds[rIdx]!;
-              if (!allTiedSelfIds.has(id)) continue;
-              const vote = getVote(id, false);
-              if (!pageDir) {
-                vote.sawAmbiguous = true;
-                continue;
+            if (!pageDir) {
+              if (pageIds.includes(afterMsgId)) {
+                for (const id of pageIds) {
+                  if (allTiedSelfIds.has(id)) ambiguousCoOccurrenceIds.add(id);
+                }
               }
-              const isAfterAnchor = pageDir === 'desc' ? rIdx < aIdx : rIdx > aIdx;
-              if (isAfterAnchor) vote.sawLater = true;
-              else vote.sawEarlier = true;
+              continue;
+            }
+            const sameMsOnPage = pageIds.filter(isSameMsNode);
+            for (let k = 0; k + 1 < sameMsOnPage.length; k++) {
+              const left = sameMsOnPage[k]!;
+              const right = sameMsOnPage[k + 1]!;
+              if (pageDir === 'desc') addNewerEdge(left, right);
+              else addNewerEdge(right, left);
             }
           }
 
-          // Final unified tie verdict across ALL tied self-replies after accumulating ALL views!
+          // Final unified transitive reachability verdict across ALL tied self-replies!
           for (const id of allTiedSelfIds) {
-            const vote = tieVotes.get(id);
-            if (!vote) {
-              unresolvedTieReason ??= '同时间戳消息先后顺序无法确认，无法确认新鲜度';
-              continue;
-            }
-            if (vote.sawLater && !vote.sawEarlier) {
+            const sawLater = canReach(id, afterMsgId);
+            const sawEarlier = canReach(afterMsgId, id);
+            if (sawLater && !sawEarlier) {
               return {
                 status: 'stale',
-                reason: vote.fromThread ? '你已在飞书话题中手动回复' : '你已在飞书手动回复',
+                reason: fromThreadIds.has(id) ? '你已在飞书话题中手动回复' : '你已在飞书手动回复',
               };
             }
-            if (vote.sawLater && vote.sawEarlier) {
+            if (sawLater && sawEarlier) {
               unresolvedTieReason ??= '跨视图/重叠分页同时间戳消息先后顺序冲突，无法确认新鲜度';
-            } else if (!vote.sawEarlier || vote.sawAmbiguous) {
+            } else if (!sawEarlier || ambiguousCoOccurrenceIds.has(id)) {
               unresolvedTieReason ??= '同时间戳消息先后顺序无法确认，无法确认新鲜度';
             }
           }

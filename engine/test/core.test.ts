@@ -7910,3 +7910,232 @@ describe('Round 17 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 18 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (__typename="Issue" fails closed on BOTH creation and readback even alongside number=7; object_kind="merge_request" and __typename="MergeRequest" with id=813, iid=7 succeed on BOTH creation and readback with ready --url 7)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r18-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T07:05:00+08:00').getTime();
+
+    const originUrl = 'https://gitlab.example.com/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    const repoHeadBase = {
+      head: {
+        ref: 'fix/1',
+        sha: 'aabbccdd1122',
+        repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+      base: {
+        ref: 'main',
+        repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+    };
+
+    try {
+      // Probe 1 (R4-08 P1 #3): Supplied `pr_id: "7"` + readback `{ __typename: "Issue", id: 900, iid: 7, number: 7, ... }`
+      // MUST fail closed as `unknown` with 0 ready calls!
+      const issueTypenamePayload = {
+        __typename: 'Issue',
+        id: 900,
+        iid: 7,
+        number: 7,
+        ...repoHeadBase,
+      };
+      readbackPayload = issueTypenamePayload;
+      const cIssueReadback = await cards.upsert({
+        thread_key: 'meego:r18_typename_issue_readback',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Readback __typename=Issue 拒绝'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const r1 = await executor.execute({
+        thread_key: cIssueReadback.thread_key,
+        choice: 'pr',
+        payload_sha: cIssueReadback.payload_sha,
+      });
+      assert.equal(r1.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 2 (R4-08 P1 #3): Creation `{ __typename: "Issue", id: 900, iid: 7, number: 7, ... }` -> `unknown`, 0 ready calls!
+      adapterCreateStdout = JSON.stringify(issueTypenamePayload);
+      const cIssueCreate = await cards.upsert({
+        thread_key: 'meego:r18_typename_issue_create',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['创建回执 __typename=Issue 拒绝'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const r2 = await executor.execute({
+        thread_key: cIssueCreate.thread_key,
+        choice: 'pr',
+        payload_sha: cIssueCreate.payload_sha,
+      });
+      assert.equal(r2.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 3 & 4 (R4-08 P1 #4): Explicit MR discriminators (`object_kind: "merge_request"` AND `__typename: "MergeRequest"`)
+      // with `{ id: 813, iid: 7, ... }` MUST succeed on BOTH creation AND readback, invoking `ready --url 7`!
+      for (const [label, mrPayload] of [
+        ['object_kind_mr', { object_kind: 'merge_request', id: 813, iid: 7, ...repoHeadBase }],
+        ['typename_mr', { __typename: 'MergeRequest', id: 813, iid: 7, ...repoHeadBase }],
+      ] as const) {
+        // 3a/4a: creation path
+        adapterCreateStdout = JSON.stringify(mrPayload);
+        readbackPayload = mrPayload;
+        const cCreate = await cards.upsert({
+          thread_key: `meego:r18_${label}_create`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`创建回执 ${label} 放行`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const createRes = await executor.execute({
+          thread_key: cCreate.thread_key,
+          choice: 'pr',
+          payload_sha: cCreate.payload_sha,
+        });
+        assert.equal(createRes.outcome, 'ok', `${label} creation MUST succeed!`);
+        assert.deepEqual(
+          calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+          ['ready', '--url', '7'],
+        );
+
+        // 3b/4b: readback path (supplied pr_id: "7")
+        const cReadback = await cards.upsert({
+          thread_key: `meego:r18_${label}_readback`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`Readback ${label} 放行`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: '7',
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const readbackRes = await executor.execute({
+          thread_key: cReadback.thread_key,
+          choice: 'pr',
+          payload_sha: cReadback.payload_sha,
+        });
+        assert.equal(readbackRes.outcome, 'ok', `${label} readback MUST succeed!`);
+        assert.deepEqual(
+          calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+          ['ready', '--url', '7'],
+        );
+      }
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

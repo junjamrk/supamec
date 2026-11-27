@@ -1211,9 +1211,16 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   onlyUnqualifiedIid?: boolean;
   conflict?: string;
 } {
-  // R4-08: Reject explicit non-PR/MR resource discriminators across outer & nested PR containers
+  // R4-08: Unified PR/MR vs non-PR/MR discriminator handling across outer & nested PR containers
   // (never inspecting nested user/repo objects like `author.type = "User"`)!
-  const allowedObjectKinds = new Set(['merge_request', 'pull_request', 'mr', 'pr']);
+  const allowedPrMrKinds = new Set([
+    'merge_request',
+    'pull_request',
+    'mergerequest',
+    'pullrequest',
+    'mr',
+    'pr',
+  ]);
   const disallowedResourceTypes = new Set([
     'issue',
     'confidential_issue',
@@ -1221,6 +1228,11 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     'epic',
     'task',
     'test_case',
+    'work_item',
+    'workitem',
+    'bug',
+    'story',
+    'discussion',
     'note',
     'commit',
     'snippet',
@@ -1231,7 +1243,17 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     'job',
     'push',
     'tag_push',
+    'project',
+    'repository',
+    'release',
+    'branch',
+    'tag',
   ]);
+  const normalizeKind = (raw: string): string =>
+    raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+
+  let hasExplicitPrOrMrKind = false;
+
   const issueTypeRead = readStrictScalarValues(obj, 'issue_type', { allowNestedContainers: true });
   if (issueTypeRead.conflict) {
     return { hasAuthoritativeNonUrlId: false, conflict: issueTypeRead.conflict };
@@ -1243,29 +1265,37 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
       conflict: `payload is an issue (${first.label}=${first.value})`,
     };
   }
-  const objectKindRead = readStrictScalarValues(obj, 'object_kind', { allowNestedContainers: true });
-  if (objectKindRead.conflict) {
-    return { hasAuthoritativeNonUrlId: false, conflict: objectKindRead.conflict };
-  }
-  for (const entry of objectKindRead.values) {
-    if (!allowedObjectKinds.has(entry.value.toLowerCase())) {
-      return {
-        hasAuthoritativeNonUrlId: false,
-        conflict: `non-PR/MR object_kind "${entry.value}" (${entry.label})`,
-      };
+  for (const strictKindKey of ['object_kind', '__typename', 'typename']) {
+    const kindRead = readStrictScalarValues(obj, strictKindKey, { allowNestedContainers: true });
+    if (kindRead.conflict) {
+      return { hasAuthoritativeNonUrlId: false, conflict: kindRead.conflict };
+    }
+    for (const entry of kindRead.values) {
+      const norm = normalizeKind(entry.value);
+      if (!allowedPrMrKinds.has(norm)) {
+        return {
+          hasAuthoritativeNonUrlId: false,
+          conflict: `non-PR/MR ${strictKindKey} "${entry.value}" (${entry.label})`,
+        };
+      }
+      hasExplicitPrOrMrKind = true;
     }
   }
-  for (const typeKey of ['resource_type', 'entity_type', 'kind', 'type']) {
+  for (const typeKey of ['resource_type', 'entity_type', 'object_type', 'node_type', 'kind', 'type']) {
     const typeRead = readStrictScalarValues(obj, typeKey, { allowNestedContainers: true });
     if (typeRead.conflict) {
       return { hasAuthoritativeNonUrlId: false, conflict: typeRead.conflict };
     }
     for (const entry of typeRead.values) {
-      if (disallowedResourceTypes.has(entry.value.toLowerCase())) {
+      const norm = normalizeKind(entry.value);
+      if (disallowedResourceTypes.has(norm)) {
         return {
           hasAuthoritativeNonUrlId: false,
           conflict: `non-PR/MR resource type "${entry.value}" (${entry.label})`,
         };
+      }
+      if (allowedPrMrKinds.has(norm)) {
+        hasExplicitPrOrMrKind = true;
       }
     }
   }
@@ -1422,11 +1452,11 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     agreedOpaqueKey = agreedOpaqueKey || c.key;
   }
 
-  // R4-08: When `merge_request_id` unambiguously identifies a GitLab MR (or BOTH GitLab MR branch
-  // fields `source_branch` AND `target_branch` accompany `iid`), treat a verified project-local
-  // `agreedNum` (`iid`/`number`) as authoritative WITHOUT ever using global `merge_request_id`
-  // alone as a PR selector!
-  if (agreedMergeRequestId !== undefined && agreedNum !== undefined) {
+  // R4-08: When `merge_request_id` or an explicit PR/MR discriminator (`object_kind`, `__typename`,
+  // etc.) unambiguously identifies a PR/MR (or BOTH GitLab MR branch fields `source_branch` AND
+  // `target_branch` accompany `iid`), treat a verified project-local `agreedNum` (`iid`/`number`)
+  // as authoritative WITHOUT ever using global `merge_request_id`/`id` alone as a PR selector!
+  if ((agreedMergeRequestId !== undefined || hasExplicitPrOrMrKind) && agreedNum !== undefined) {
     hasAuthoritativeNonUrlId = true;
   }
   if (!hasAuthoritativeNonUrlId && hasIidField && agreedNum !== undefined) {

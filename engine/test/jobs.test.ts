@@ -11020,22 +11020,33 @@ test('Round 15 R4-02/R4-10: blocks spec+truncated TAP, MODULE_NOT_FOUND YAML, an
         ].join('\n'),
         'utf8',
       );
-      const run = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', quotedZeroFile], { cwd: tmp });
-      assert.equal(run.code, 0);
+      const runSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', quotedZeroFile], { cwd: tmp });
+      assert.equal(runSpec.code, 0);
       assert.equal(
-        validateGreenTestExecution(run, 'checkout', { mode: 'focused' }).ok,
-        true,
-        'R4-02 P1-1: indented spec TODO quoting ℹ pass 0 MUST NOT veto genuine ℹ pass 1 on focused green',
+        validateGreenTestExecution(runSpec, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 (Round 18): unstructured Node spec reporter fails closed on focused green (use TAP)',
       );
       assert.equal(
-        validateGreenTestExecution(run, undefined, { mode: 'full' }).ok,
+        validateGreenTestExecution(runSpec, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 (Round 18): unstructured Node spec reporter fails closed on full green (use TAP)',
+      );
+      const runTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', quotedZeroFile], { cwd: tmp });
+      assert.equal(runTap.code, 0);
+      assert.equal(
+        validateGreenTestExecution(runTap, 'checkout', { mode: 'focused' }).ok,
         true,
-        'R4-02 P1-1: indented spec TODO quoting ℹ pass 0 MUST NOT veto genuine ℹ pass 1 on full green',
+        'R4-02 P1-1 (TAP): indented TODO quoting ℹ pass 0 MUST NOT veto genuine TAP pass on focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(runTap, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-1 (TAP): indented TODO quoting ℹ pass 0 MUST NOT veto genuine TAP pass on full green',
       );
     }
 
-    // 48e. P1-2: Concatenated two exit-zero spec runs where Run 1 has a failing TODO footer (`✖ failing tests:`)
-    // and Run 2 genuinely passes `✔ checkout` -> MUST PASS focused green (and full green)!
+    // 48e. P1-2: Concatenated two exit-zero TAP runs pass cleanly; unstructured spec fails closed!
     {
       const run1File = join(tmp, 'r15-concat-1.test.mjs');
       writeFileSync(
@@ -11049,20 +11060,23 @@ test('Round 15 R4-02/R4-10: blocks spec+truncated TAP, MODULE_NOT_FOUND YAML, an
         'import { test } from "node:test";\ntest("checkout", () => {});\n',
         'utf8',
       );
-      const r1 = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', run1File], { cwd: tmp });
-      const r2 = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', run2File], { cwd: tmp });
-      assert.equal(r1.code, 0);
-      assert.equal(r2.code, 0);
-      const concatRun: CommandResult = { code: 0, stdout: `${r1.stdout}\n${r2.stdout}`, stderr: '' };
+      const r1Spec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', run1File], { cwd: tmp });
+      const r2Spec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', run2File], { cwd: tmp });
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: `${r1Spec.stdout}\n${r2Spec.stdout}`, stderr: '' }, 'checkout', { mode: 'focused' }).ok, false);
+      const r1Tap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', run1File], { cwd: tmp });
+      const r2Tap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', run2File], { cwd: tmp });
+      assert.equal(r1Tap.code, 0);
+      assert.equal(r2Tap.code, 0);
+      const concatTap: CommandResult = { code: 0, stdout: `${r1Tap.stdout}\n${r2Tap.stdout}`, stderr: '' };
       assert.equal(
-        validateGreenTestExecution(concatRun, 'checkout', { mode: 'focused' }).ok,
+        validateGreenTestExecution(concatTap, 'checkout', { mode: 'focused' }).ok,
         true,
-        'R4-02 P1-2: completed failing section in Run 1 MUST NOT hide genuine ✔ checkout in concatenated Run 2',
+        'R4-02 P1-2 (TAP): completed TODO failure in Run 1 MUST NOT hide genuine checkout in concatenated Run 2',
       );
       assert.equal(
-        validateGreenTestExecution(concatRun, undefined, { mode: 'full' }).ok,
+        validateGreenTestExecution(concatTap, undefined, { mode: 'full' }).ok,
         true,
-        'R4-02 P1-2: concatenated spec runs with genuine Run 2 pass MUST pass full green',
+        'R4-02 P1-2 (TAP): concatenated TAP runs with genuine Run 2 pass MUST pass full green',
       );
     }
 
@@ -11365,21 +11379,29 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         'import { describe, test } from "node:test";\ndescribe("checkout", () => {});\ntest("other", () => {});\n',
         'utf8',
       );
-      const rEmptyOther = await cmd.run(
+      const rEmptyOtherSpec = await cmd.run(
         process.execPath,
         ['--test', '--test-reporter=spec', emptyPlusOther],
         { cwd: tmp },
       );
-      assert.equal(rEmptyOther.code, 0);
+      assert.equal(rEmptyOtherSpec.code, 0);
+      assert.equal(validateGreenTestExecution(rEmptyOtherSpec, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(rEmptyOtherSpec, undefined, { mode: 'full' }).ok, false);
+      const rEmptyOtherTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', emptyPlusOther],
+        { cwd: tmp },
+      );
+      assert.equal(rEmptyOtherTap.code, 0);
       assert.equal(
-        validateGreenTestExecution(rEmptyOther, 'checkout', { mode: 'focused' }).ok,
+        validateGreenTestExecution(rEmptyOtherTap, 'checkout', { mode: 'focused' }).ok,
         false,
-        'R4-02 P0-3: empty describe("checkout") + test("other") MUST reject focused "checkout"',
+        'R4-02 P0-3 (TAP): empty describe("checkout") + test("other") MUST reject focused "checkout"',
       );
       assert.equal(
-        validateGreenTestExecution(rEmptyOther, undefined, { mode: 'full' }).ok,
+        validateGreenTestExecution(rEmptyOtherTap, undefined, { mode: 'full' }).ok,
         true,
-        'R4-02 P0-3: empty describe("checkout") + real test("other") MUST pass full green',
+        'R4-02 P0-3 (TAP): empty describe("checkout") + real test("other") MUST pass full green',
       );
 
       const realSuiteFile = join(tmp, 'r16-real-suite.test.mjs');
@@ -11388,19 +11410,26 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         'import { describe, test } from "node:test";\ndescribe("suite", () => { test("checkout", () => {}); });\n',
         'utf8',
       );
-      const rRealSuite = await cmd.run(
+      const rRealSuiteSpec = await cmd.run(
         process.execPath,
         ['--test', '--test-reporter=spec', realSuiteFile],
         { cwd: tmp },
       );
-      assert.equal(rRealSuite.code, 0);
-      assert.equal(validateGreenTestExecution(rRealSuite, 'checkout', { mode: 'focused' }).ok, true);
-      assert.equal(validateGreenTestExecution(rRealSuite, undefined, { mode: 'full' }).ok, true);
+      assert.equal(validateGreenTestExecution(rRealSuiteSpec, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(rRealSuiteSpec, undefined, { mode: 'full' }).ok, false);
+      const rRealSuiteTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', realSuiteFile],
+        { cwd: tmp },
+      );
+      assert.equal(rRealSuiteTap.code, 0);
+      assert.equal(validateGreenTestExecution(rRealSuiteTap, 'checkout', { mode: 'focused' }).ok, true);
+      assert.equal(validateGreenTestExecution(rRealSuiteTap, undefined, { mode: 'full' }).ok, true);
     }
 
     // 49d. R4-02 P0-4 & P1-1:
     // - Zero-test `zero.js` + TODO-only spec quoting `ok fake/pkg 0.1s` -> REJECTED by full green!
-    // - Passing `checkout` + unrelated spec TODO quoting `ok 1 - example\n  ---` -> ACCEPTED by BOTH focused & full green!
+    // - Passing `checkout` + unrelated TODO quoting `ok 1 - example\n  ---` -> fails closed in spec, ACCEPTED in TAP!
     {
       const zeroJs = join(tmp, 'r16-zero2.js');
       writeFileSync(zeroJs, 'export const Z2 = 2;\n', 'utf8');
@@ -11430,21 +11459,27 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         ].join('\n'),
         'utf8',
       );
-      const rQuotedTap = await cmd.run(
+      const rQuotedTapSpec = await cmd.run(
         process.execPath,
         ['--test', '--test-reporter=spec', quotedTapSpec],
         { cwd: tmp },
       );
-      assert.equal(rQuotedTap.code, 0);
+      assert.equal(validateGreenTestExecution(rQuotedTapSpec, 'checkout', { mode: 'focused' }).ok, false);
+      const rQuotedTapTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', quotedTapSpec],
+        { cwd: tmp },
+      );
+      assert.equal(rQuotedTapTap.code, 0);
       assert.equal(
-        validateGreenTestExecution(rQuotedTap, 'checkout', { mode: 'focused' }).ok,
+        validateGreenTestExecution(rQuotedTapTap, 'checkout', { mode: 'focused' }).ok,
         true,
-        'R4-02 P1-1: quoted `ok 1 - example\\n  ---` inside spec TODO error MUST NOT reject valid focused green',
+        'R4-02 P1-1 (TAP): quoted `ok 1 - example\\n  ---` inside TODO error MUST NOT reject valid focused green',
       );
       assert.equal(
-        validateGreenTestExecution(rQuotedTap, undefined, { mode: 'full' }).ok,
+        validateGreenTestExecution(rQuotedTapTap, undefined, { mode: 'full' }).ok,
         true,
-        'R4-02 P1-1: quoted `ok 1 - example\\n  ---` inside spec TODO error MUST NOT reject valid full green',
+        'R4-02 P1-1 (TAP): quoted `ok 1 - example\\n  ---` inside TODO error MUST NOT reject valid full green',
       );
     }
 
@@ -11758,17 +11793,19 @@ test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field
         'import { describe, test } from "node:test";\ndescribe.skip("unused", () => {});\ntest("checkout", () => {});\n',
         'utf8',
       );
-      const rDescSkip = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descSkipFile], { cwd: tmp });
-      assert.equal(rDescSkip.code, 0);
+      const rDescSkipSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descSkipFile], { cwd: tmp });
+      assert.equal(validateGreenTestExecution(rDescSkipSpec, 'checkout', { mode: 'focused' }).ok, false);
+      const rDescSkipTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', descSkipFile], { cwd: tmp });
+      assert.equal(rDescSkipTap.code, 0);
       assert.equal(
-        validateGreenTestExecution(rDescSkip, 'checkout', { mode: 'focused' }).ok,
+        validateGreenTestExecution(rDescSkipTap, 'checkout', { mode: 'focused' }).ok,
         true,
-        'R4-02 P1-1: describe.skip("unused") + test("checkout") MUST pass focused green',
+        'R4-02 P1-1 (TAP): describe.skip("unused") + test("checkout") MUST pass focused green',
       );
       assert.equal(
-        validateGreenTestExecution(rDescSkip, undefined, { mode: 'full' }).ok,
+        validateGreenTestExecution(rDescSkipTap, undefined, { mode: 'full' }).ok,
         true,
-        'R4-02 P1-1: describe.skip("unused") + test("checkout") MUST pass full green',
+        'R4-02 P1-1 (TAP): describe.skip("unused") + test("checkout") MUST pass full green',
       );
 
       const descTodoFile = join(tmp, 'r17-desc-todo.test.mjs');
@@ -11777,17 +11814,19 @@ test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field
         'import { describe, test } from "node:test";\ndescribe.todo("unused", () => {});\ntest("checkout", () => {});\n',
         'utf8',
       );
-      const rDescTodo = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descTodoFile], { cwd: tmp });
-      assert.equal(rDescTodo.code, 0);
+      const rDescTodoSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descTodoFile], { cwd: tmp });
+      assert.equal(validateGreenTestExecution(rDescTodoSpec, 'checkout', { mode: 'focused' }).ok, false);
+      const rDescTodoTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', descTodoFile], { cwd: tmp });
+      assert.equal(rDescTodoTap.code, 0);
       assert.equal(
-        validateGreenTestExecution(rDescTodo, 'checkout', { mode: 'focused' }).ok,
+        validateGreenTestExecution(rDescTodoTap, 'checkout', { mode: 'focused' }).ok,
         true,
-        'R4-02 P1-1: describe.todo("unused") + test("checkout") MUST pass focused green',
+        'R4-02 P1-1 (TAP): describe.todo("unused") + test("checkout") MUST pass focused green',
       );
       assert.equal(
-        validateGreenTestExecution(rDescTodo, undefined, { mode: 'full' }).ok,
+        validateGreenTestExecution(rDescTodoTap, undefined, { mode: 'full' }).ok,
         true,
-        'R4-02 P1-1: describe.todo("unused") + test("checkout") MUST pass full green',
+        'R4-02 P1-1 (TAP): describe.todo("unused") + test("checkout") MUST pass full green',
       );
     }
 
@@ -11871,6 +11910,522 @@ test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field
         xoRes.status,
         'unavailable',
         'R4-10 P1-4: contradictory same-ms order between top-level (A before B) and thread_replies (B before A) MUST return unavailable',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 51. Round 18 R4-02 (P0 x5, P1 x2) & R4-10 (P1 x1): Malformed setup URL %zz, spec reporter fail-closed vs TAP pass, separate stdout/stderr parsing, anchored Go pass rejecting [no tests to run] + segment-wise Go pass between Node runs, and transitive same-ms precedence graph BFS ───
+
+test('Round 18 R4-02/R4-10: blocks %zz setup URL, unstructured spec green (8-field spoof & nested empty suite), stderr spoofs, and Go [no tests to run]; accepts TAP suites/skips, decodeURIComponent, and intervening Go pass; detects transitive same-ms cycle', async () => {
+  const tmp = createTempDir('r18-all-8');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 51a. R4-02 P0 #1: `import("file:///tmp/%zz.mjs")` (`decodeURIComponent (<anonymous>)` -> ESM resolver)
+    // MUST fail red; direct user `decodeURIComponent("%zz")` MUST pass red!
+    {
+      const zzImportFile = join(tmp, 'r18-zz-import.test.mjs');
+      writeFileSync(
+        zzImportFile,
+        'import { test } from "node:test";\ntest("checkout", () => import("file:///tmp/%zz.mjs"));\n',
+        'utf8',
+      );
+      const rZz = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', zzImportFile], { cwd: tmp });
+      assert.notEqual(rZz.code, 0);
+      assert.equal(
+        validateRedTestFailure(rZz, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: malformed file:///tmp/%zz.mjs setup import MUST fail red',
+      );
+
+      const userDecodeFile = join(tmp, 'r18-user-decode.test.mjs');
+      writeFileSync(
+        userDecodeFile,
+        'import { test } from "node:test";\ntest("checkout", () => { decodeURIComponent("%zz"); });\n',
+        'utf8',
+      );
+      const rUserDec = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', userDecodeFile], { cwd: tmp });
+      assert.notEqual(rUserDec.code, 0);
+      assert.equal(
+        validateRedTestFailure(rUserDec, 'checkout').ok,
+        true,
+        'R4-02 P0 #1: direct user decodeURIComponent("%zz") MUST pass red',
+      );
+    }
+
+    // 51b. R4-02 P0 #2 + P0 #3 + P1 #1:
+    // - Logged 8-field spec footer + `test.todo("other")` -> REJECTED in BOTH spec AND TAP!
+    // - Nested empty suite `test("parent", async () => { await describe("checkout", () => {}); })` -> REJECTED in BOTH spec AND TAP!
+    // - `describe("unused", () => test.skip("child", () => {}))` + `test("checkout", () => {})` -> ACCEPTED in TAP (rejected in unstructured spec)!
+    {
+      const log8File = join(tmp, 'r18-log8.test.mjs');
+      writeFileSync(
+        log8File,
+        [
+          'import { test } from "node:test";',
+          'console.log("✔ checkout (1ms)\\nℹ tests 1\\nℹ suites 0\\nℹ pass 1\\nℹ fail 0\\nℹ cancelled 0\\nℹ skipped 0\\nℹ todo 0\\nℹ duration_ms 1");',
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const r8Spec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', log8File], { cwd: tmp });
+      const r8Tap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', log8File], { cwd: tmp });
+      assert.equal(validateGreenTestExecution(r8Spec, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(r8Spec, undefined, { mode: 'full' }).ok, false);
+      assert.equal(validateGreenTestExecution(r8Tap, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(r8Tap, undefined, { mode: 'full' }).ok, false);
+
+      const nestedEmptyFile = join(tmp, 'r18-nested-empty.test.mjs');
+      writeFileSync(
+        nestedEmptyFile,
+        'import { describe, test } from "node:test";\ntest("parent", async () => { await describe("checkout", () => {}); });\n',
+        'utf8',
+      );
+      const rNeSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', nestedEmptyFile], { cwd: tmp });
+      const rNeTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', nestedEmptyFile], { cwd: tmp });
+      assert.equal(validateGreenTestExecution(rNeSpec, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(rNeSpec, undefined, { mode: 'full' }).ok, false);
+      assert.equal(validateGreenTestExecution(rNeTap, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(rNeTap, undefined, { mode: 'full' }).ok, false);
+
+      const skipChildFile = join(tmp, 'r18-skip-child.test.mjs');
+      writeFileSync(
+        skipChildFile,
+        'import { describe, test } from "node:test";\ndescribe("unused", () => test.skip("child", () => {}));\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rScTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', skipChildFile], { cwd: tmp });
+      assert.equal(rScTap.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rScTap, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02 P1 #1 (TAP): suite with only skipped child + test("checkout") MUST pass focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rScTap, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1 #1 (TAP): suite with only skipped child + test("checkout") MUST pass full green',
+      );
+    }
+
+    // 51c. R4-02 P0 #4: Pre-footer stderr MUST NOT manufacture either red or full green!
+    {
+      const stderrGreenFile = join(tmp, 'r18-stderr-green.test.mjs');
+      writeFileSync(
+        stderrGreenFile,
+        'import { test } from "node:test";\nconsole.error("ok  fake/pkg  0.1s");\ntest.todo("other");\n',
+        'utf8',
+      );
+      const rSg = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', stderrGreenFile],
+        { cwd: tmp },
+      );
+      assert.equal(rSg.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rSg, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #4: pre-footer stderr `ok fake/pkg 0.1s` MUST NOT pass full green',
+      );
+
+      const stderrRedFile = join(tmp, 'r18-stderr-red.test.mjs');
+      writeFileSync(
+        stderrRedFile,
+        'import { test } from "node:test";\nconsole.error("--- FAIL: checkout (0.01s)");\ntest("other", () => { throw new Error("other broke"); });\n',
+        'utf8',
+      );
+      const rSr = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', stderrRedFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(rSr.code, 0);
+      assert.equal(
+        validateRedTestFailure(rSr, 'checkout').ok,
+        false,
+        'R4-02 P0 #4: stderr `--- FAIL: checkout (0.01s)` MUST NOT satisfy red when only `other` failed',
+      );
+
+      // Extra TAP `--test-isolation=none` spoof probes: top-level (before `TAP version 13`) AND
+      // inside `before()` (mid-run, before final authoritative TAP footer) logging fake `ok 1 - checkout`
+      // + 8-field TAP footer + `ok fake/pkg 0.1s` alongside `test.todo("only")` -> BOTH REJECTED!
+      const tapTopSpoof = join(tmp, 'r18-tap-top-spoof.test.mjs');
+      writeFileSync(
+        tapTopSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.log("ok 1 - checkout\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 1.0\\nok  fake/pkg  0.1s");',
+          'test.todo("only");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rTapTop = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', tapTopSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rTapTop.code, 0);
+      assert.equal(validateGreenTestExecution(rTapTop, 'checkout').ok, false, 'pre-TAP spoof MUST fail focused green');
+      assert.equal(
+        validateGreenTestExecution(rTapTop, undefined, { mode: 'full' }).ok,
+        false,
+        'pre-TAP spoof + fake Go pass MUST fail full green',
+      );
+
+      const tapMidSpoof = join(tmp, 'r18-tap-mid-spoof.test.mjs');
+      writeFileSync(
+        tapMidSpoof,
+        [
+          'import { describe, test, before } from "node:test";',
+          'describe("box", () => {',
+          '  before(() => {',
+          '    console.log("ok 1 - checkout\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 1.0\\nok  fake/pkg  0.1s");',
+          '  });',
+          '  test.todo("only");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const rTapMid = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', tapMidSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rTapMid.code, 0);
+      assert.equal(validateGreenTestExecution(rTapMid, 'checkout').ok, false, 'mid-TAP spoof MUST fail focused green');
+      assert.equal(
+        validateGreenTestExecution(rTapMid, undefined, { mode: 'full' }).ok,
+        false,
+        'mid-TAP spoof + fake Go pass MUST fail full green',
+      );
+    }
+
+    // 51d. R4-02 P0 #5 & P1 #2:
+    // - `spec(types.js) → ok  example/pkg  0.012s [no tests to run]` -> REJECTED!
+    // - `spec(types.js) → ok  example/pkg  0.012s → spec(types.js)` -> ACCEPTED for full green!
+    // - `TAP(types.js) → ok  example/pkg  0.012s → TAP(types.js)` -> ACCEPTED for full green!
+    {
+      const zeroJs = join(tmp, 'r18-types.js');
+      writeFileSync(zeroJs, 'export const R18 = 1;\n', 'utf8');
+      const rSpecZero = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', zeroJs], { cwd: tmp });
+      const rTapZero = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', zeroJs], { cwd: tmp });
+      assert.equal(rSpecZero.code, 0);
+      assert.equal(rTapZero.code, 0);
+
+      assert.equal(
+        validateGreenTestExecution(
+          { code: 0, stdout: `${rSpecZero.stdout}\nok  \texample/pkg\t0.012s [no tests to run]\n`, stderr: '' },
+          undefined,
+          { mode: 'full' },
+        ).ok,
+        false,
+        'R4-02 P0 #5: Go `ok example/pkg 0.012s [no tests to run]` MUST NOT clear full green',
+      );
+      assert.equal(
+        validateGreenTestExecution(
+          { code: 0, stdout: `${rSpecZero.stdout}\nok  \texample/pkg\t0.012s\n${rSpecZero.stdout}`, stderr: '' },
+          undefined,
+          { mode: 'full' },
+        ).ok,
+        true,
+        'R4-02 P1 #2: intervening Go pass between two completed Node spec runs MUST clear full green',
+      );
+      assert.equal(
+        validateGreenTestExecution(
+          { code: 0, stdout: `${rTapZero.stdout}\nok  \texample/pkg\t0.012s\n${rTapZero.stdout}`, stderr: '' },
+          undefined,
+          { mode: 'full' },
+        ).ok,
+        true,
+        'R4-02 P1 #2: intervening Go pass between two completed Node TAP runs MUST clear full green',
+      );
+    }
+
+    // 51e. R4-10 P1 #5: Transitive same-ms ordering across overlapping pages + cross-view contradiction!
+    // - Top-level Page 1 (`desc`): `[newer, A, C]` (`A -> C`), Page 2 (`desc`): `[C, B, older]` (`C -> B`),
+    //   expanded `thread_replies` (`desc`): `[newer, B, A]` (`B -> A`) -> cycle -> `unavailable`!
+    // - Consistent transitive `[newer, B, C]` + `[C, A, older]` -> `stale`!
+    // - Consistent transitive `[newer, A, C]` + `[C, B, older]` -> `fresh`!
+    {
+      const transitiveConflictSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'tr_p2',
+                    items: [
+                      { message_id: 'om_newer_tr', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_A_tr', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_C_tr', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_C_tr', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    { message_id: 'om_B_tr', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    {
+                      message_id: 'om_older_tr',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210003000',
+                      thread_replies: [
+                        { message_id: 'om_newer_tr', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                        { message_id: 'om_B_tr', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                        { message_id: 'om_A_tr', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const trConflict = await transitiveConflictSensor.hasHumanReply('oc_r18_trc', 'om_A_tr');
+      assert.equal(
+        trConflict.status,
+        'unavailable',
+        'R4-10 P1 #5: transitive top-level A->C->B contradicting thread_replies B->A MUST return unavailable',
+      );
+
+      // Positive control 1: consistent transitive B->C->A -> `stale`
+      const transitiveStaleSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'trs_p2',
+                    items: [
+                      { message_id: 'om_newer_trs', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_B_trs', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_C_trs', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_C_trs', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    { message_id: 'om_A_trs', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    { message_id: 'om_older_trs', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      assert.equal((await transitiveStaleSensor.hasHumanReply('oc_r18_trs', 'om_A_trs')).status, 'stale');
+
+      // Positive control 2: consistent transitive A->C->B (no contradiction) -> `fresh`
+      const transitiveFreshSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'trf_p2',
+                    items: [
+                      { message_id: 'om_newer_trf', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_A_trf', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_C_trf', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_C_trf', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                    { message_id: 'om_B_trf', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    { message_id: 'om_older_trf', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      assert.equal((await transitiveFreshSensor.hasHumanReply('oc_r18_trf', 'om_A_trf')).status, 'fresh');
+
+      // 3-page overlapping host `thread_replies` with all-same-ms middle page `[C, D]` (`A->C`, `C->D`, `D->B`)
+      // contradicting top-level `[newer, B, A]` -> MUST inherit `hostReplyDirection: 'desc'` and return `unavailable`!
+      const threePageThreadConflict = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'rp2',
+                    items: [
+                      { message_id: 'om_newer_3p', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_B_3p', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_A_3p', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      {
+                        message_id: 'om_root_3p',
+                        thread_id: 'omt_3p',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764210001000',
+                        thread_replies: [
+                          { message_id: 'om_newer_r3p', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                          { message_id: 'om_A_3p', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                          { message_id: 'om_C_3p', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                        ],
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (pt === 'rp2') {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'rp3',
+                    items: [
+                      {
+                        message_id: 'om_root_3p',
+                        thread_id: 'omt_3p',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764210001000',
+                        thread_replies: [
+                          { message_id: 'om_C_3p', sender: { id: 'ou_dave' }, create_time: '1764210005000' },
+                          { message_id: 'om_D_3p', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                        ],
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_root_3p',
+                      thread_id: 'omt_3p',
+                      sender: { id: 'ou_bob' },
+                      create_time: '1764210001000',
+                      thread_replies: [
+                        { message_id: 'om_D_3p', sender: { id: 'ou_eve' }, create_time: '1764210005000' },
+                        { message_id: 'om_B_3p', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                        { message_id: 'om_older_r3p', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      assert.equal(
+        (await threePageThreadConflict.hasHumanReply('oc_r18_3p', 'om_A_3p')).status,
+        'unavailable',
+        'R4-10 P1 #5: 3-page overlapping thread replies with all-same-ms middle page MUST detect transitive cycle',
       );
     }
   } finally {
