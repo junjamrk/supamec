@@ -21,10 +21,13 @@ import {
   type ExecuteRequest,
   type ExecuteResponse,
   type ExecutionOp,
+  type FreshnessCheckResult,
   type FreshnessProbe,
   type GrantKind,
   type GrantRecord,
   type JobContinuationHandler,
+  type JobScenario,
+  type LedgerOutcome,
   type LedgerRecord,
   type NotifierPort,
   type OpType,
@@ -71,6 +74,11 @@ const SKIP_FRESHNESS_OPS: ReadonlySet<OpType> = new Set<OpType>([
   'memory.apply_style',
 ]);
 
+const LARK_ASSIGNEE_ID_RE = /^(ou_|cli_)[A-Za-z0-9_-]+$/;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const DIRECT_DUE_RE =
+  /^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})|date:\d{4}-\d{2}-\d{2}|relative:\+\d+[dhm]|\d{13})$/;
+
 export interface ActionExecutorDeps {
   db: SpyDb;
   cards: CardStore;
@@ -92,7 +100,8 @@ export interface ActionExecutorDeps {
 export interface UndoResult {
   ok: boolean;
   ledger?: LedgerRecord;
-  results: Array<{ op: OpType; ok: boolean; detail?: unknown; error?: string }>;
+  results: Array<{ id?: string; op: OpType; ok: boolean; skipped?: boolean; detail?: unknown; error?: string }>;
+  remaining_reversible?: number;
   error?: string;
 }
 
@@ -105,21 +114,52 @@ class UnknownOutcomeError extends Error {
   }
 }
 
+/**
+ * Strips `undefined` keys recursively and collapses empty `{}` / `undefined` to `null` (P0-01)
+ * so equivalent edit representations yield the exact same `idem_key`.
+ */
+export function canonicalizeEdits(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (Array.isArray(value)) {
+    return value.map((v) => (v === undefined ? null : canonicalizeEdits(v)));
+  }
+  if (typeof value === 'object') {
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(src).sort()) {
+      const v = src[k];
+      if (v === undefined) continue;
+      if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+        const nested = canonicalizeEdits(v);
+        if (nested !== null) out[k] = nested;
+      } else {
+        out[k] = v;
+      }
+    }
+    return Object.keys(out).length === 0 ? null : out;
+  }
+  return value;
+}
+
 export function computeIdemKey(
   threadKey: string,
   choice: string,
   payloadSha: string,
   edits: unknown = null,
 ): string {
-  const normalizedEdits = edits === undefined ? null : edits;
+  const normalizedEdits = canonicalizeEdits(edits);
   const raw = `${threadKey}|${choice}|${payloadSha}|${stableStringify(normalizedEdits)}`;
   return createHash('sha256').update(raw).digest('hex');
 }
 
-function interpolateTemplate(template: string, vars: Record<string, string>): string {
-  return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key: string) => {
-    return vars[key] ?? '';
-  });
+/**
+ * P0-09: Derives a deterministic 36-char RFC 4122-shaped UUID per operation from the full 64-char
+ * internal `idem_key` + `opIndex` so Feishu `--idempotency-key` always satisfies the <= 50-char API limit
+ * and two sends in the same approved batch remain distinct.
+ */
+export function deriveFeishuIdempotencyKey(idemKey: string, opIndex: number): string {
+  const hex = createHash('sha256').update(`${idemKey}:${opIndex}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 function splitShellArgs(commandLine: string): string[] {
@@ -151,6 +191,20 @@ function splitShellArgs(commandLine: string): string[] {
   return args;
 }
 
+/**
+ * P1-02: Splits a command template into argv tokens FIRST, then substitutes `{{var}}` inside each
+ * individual token so multiword titles/paths NEVER split into extra arguments or get shell-parsed!
+ */
+export function interpolateTemplateToArgv(
+  template: string,
+  vars: Record<string, string>,
+): string[] {
+  const tokens = splitShellArgs(template);
+  return tokens.map((tok) =>
+    tok.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key: string) => vars[key] ?? ''),
+  );
+}
+
 function parseJsonOrText(stdout: string): Record<string, unknown> {
   const trimmed = stdout.trim();
   if (!trimmed) return {};
@@ -175,6 +229,91 @@ function extractStringField(obj: Record<string, unknown>, keys: string[]): strin
   if (data && typeof data === 'object' && !Array.isArray(data)) {
     return extractStringField(data as Record<string, unknown>, keys);
   }
+  return undefined;
+}
+
+function getYmdInTimezone(tsMs: number, timeZone: string): { year: number; month: number; day: number; dow: number } {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+    }).formatToParts(new Date(tsMs));
+    const map = new Map(parts.map((p) => [p.type, p.value]));
+    const dowMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    return {
+      year: Number(map.get('year') ?? 1970),
+      month: Number(map.get('month') ?? 1),
+      day: Number(map.get('day') ?? 1),
+      dow: dowMap[map.get('weekday') ?? 'Mon'] ?? 1,
+    };
+  } catch {
+    const d = new Date(tsMs);
+    return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), dow: d.getDay() };
+  }
+}
+
+function formatYmd(year: number, month: number, day: number): string {
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function addDaysYmd(tsMs: number, days: number, timeZone: string): string {
+  const { year, month, day } = getYmdInTimezone(tsMs + days * 86_400_000, timeZone);
+  return formatYmd(year, month, day);
+}
+
+/**
+ * P1-16: Normalizes due-date inputs to valid `lark-cli task +create --due` formats
+ * (`ISO 8601`, `date:YYYY-MM-DD`, `relative:+Nd`, or 13-digit ms timestamp).
+ * Returns `undefined` for unrecognized values so optional `--due` is omitted rather than failing mid-batch.
+ */
+export function normalizeTodoDue(
+  rawDue: unknown,
+  nowMs: number = Date.now(),
+  timeZone: string = 'Asia/Shanghai',
+): string | undefined {
+  if (typeof rawDue === 'number' && Number.isFinite(rawDue) && rawDue > 1e12) {
+    return String(Math.round(rawDue));
+  }
+  if (typeof rawDue !== 'string') return undefined;
+  const trimmed = rawDue.trim();
+  if (!trimmed) return undefined;
+
+  if (DIRECT_DUE_RE.test(trimmed)) return trimmed;
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `date:${trimmed}`;
+  }
+
+  if (/^(?:今天|今日)(?:下班|晚[上间]|前)?$/.test(trimmed)) {
+    const { year, month, day } = getYmdInTimezone(nowMs, timeZone);
+    const offset = timeZone === 'Asia/Shanghai' ? '+08:00' : 'Z';
+    return `${formatYmd(year, month, day)}T18:00:00${offset}`;
+  }
+  if (/^(?:明天|明日)/.test(trimmed)) {
+    return `date:${addDaysYmd(nowMs, 1, timeZone)}`;
+  }
+  if (/^后天/.test(trimmed)) {
+    return `date:${addDaysYmd(nowMs, 2, timeZone)}`;
+  }
+
+  const weekdayMatch = trimmed.match(/^(下)?周([一二三四五六日天])$/);
+  if (weekdayMatch && weekdayMatch[2]) {
+    const cnMap: Record<string, number> = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+    const targetDow = cnMap[weekdayMatch[2]] ?? 1;
+    const isNextWeek = Boolean(weekdayMatch[1]);
+    const { dow } = getYmdInTimezone(nowMs, timeZone);
+    let delta = (targetDow - dow + 7) % 7;
+    if (isNextWeek) {
+      delta = delta === 0 ? 7 : delta + 7;
+    } else if (delta === 0) {
+      delta = 7;
+    }
+    return `date:${addDaysYmd(nowMs, delta, timeZone)}`;
+  }
+
   return undefined;
 }
 
@@ -278,7 +417,6 @@ export class ActionExecutor {
       return detailOps;
     }
 
-    // Standard built-in actions
     if (button?.action === 'dismiss' || choice === 'drop' || choice === 'dismiss' || choice === 'ignore') {
       return [{ op: 'card.dismiss', params: { reason: '已忽略' } }];
     }
@@ -315,6 +453,114 @@ export class ActionExecutor {
       ];
     }
     throw new Error(`No executable ops configured for choice "${choice}" on card "${card.thread_key}"`);
+  }
+
+  /**
+   * P1-16: Pre-validates ALL operations in a batch BEFORE executing the first outbound effect.
+   */
+  private preValidateOps(ops: ExecutionOp[], card: Card, req: ExecuteRequest): void {
+    for (const op of ops) {
+      if (!OP_WHITELIST.has(op.op)) {
+        throw new Error(`Disallowed op: ${String(op.op)}`);
+      }
+      const p = op.params ?? {};
+      switch (op.op) {
+        case 'feishu.reply': {
+          const messageId = String(p.message_id ?? card.detail.message_id ?? '').trim();
+          const text = String(req.edits?.draft ?? p.text ?? card.detail.draft ?? '').trim();
+          if (!messageId || !text) {
+            throw new Error('feishu.reply requires non-empty message_id and text');
+          }
+          break;
+        }
+        case 'feishu.send': {
+          const chatId = String(p.chat_id ?? card.detail.chat_id ?? '').trim();
+          const receiveId = p.receive_id ? String(p.receive_id).trim() : '';
+          const text = String(req.edits?.draft ?? p.text ?? card.detail.draft ?? '').trim();
+          if ((!chatId && !receiveId) || !text) {
+            throw new Error('feishu.send requires non-empty chat_id (or receive_id) and text');
+          }
+          break;
+        }
+        case 'git.draft_pr':
+        case 'git.push_pr': {
+          const branch = String(p.branch ?? card.detail.branch ?? '').trim();
+          const headSha = String(
+            p.head_sha ?? card.detail.candidate_sha ?? card.detail.freshness?.candidate_sha ?? '',
+          ).trim();
+          if (!branch) {
+            throw new Error(`${op.op} requires branch`);
+          }
+          if (!headSha) {
+            throw new Error(`${op.op} requires reviewed candidate head_sha`);
+          }
+          break;
+        }
+        case 'meego.comment': {
+          const url = String(p.url ?? card.detail.meego_url ?? '').trim();
+          const comment =
+            typeof p.comment === 'string'
+              ? p.comment.trim()
+              : typeof p.text === 'string'
+                ? p.text.trim()
+                : '';
+          if (!url || !comment) {
+            throw new Error('meego.comment requires url and explicit comment text');
+          }
+          break;
+        }
+        case 'meego.transition': {
+          const url = String(p.url ?? card.detail.meego_url ?? '').trim();
+          const serviceId = String(p.service_id ?? card.detail.service_id ?? '');
+          const svc = this.repos.services.find((s) => s.id === serviceId);
+          const targetState = String(p.state ?? p.to ?? svc?.meego?.on_pr?.transition ?? '').trim();
+          if (!url || !targetState) {
+            throw new Error('meego.transition requires url and target state');
+          }
+          break;
+        }
+        case 'mitigation.revert_pr': {
+          const commit = String(p.commit ?? '').trim();
+          if (!commit || /^HEAD(?:[~^]\d*)?$/i.test(commit) || !COMMIT_SHA_RE.test(commit)) {
+            throw new Error(
+              `mitigation.revert_pr requires a resolved commit SHA (got "${commit || '(empty)'}")`,
+            );
+          }
+          break;
+        }
+        case 'aiu.dispatch': {
+          const planFile = String(p.plan_file ?? card.detail.dispatch_plan_file ?? '').trim();
+          const planSha = String(p.plan_sha ?? card.detail.dispatch_plan_sha ?? '').trim();
+          if (!planFile || !planSha) {
+            throw new Error('aiu.dispatch requires plan_file and plan_sha');
+          }
+          if (!existsSync(planFile)) {
+            throw new Error(`aiu.dispatch plan_file not found: ${planFile}`);
+          }
+          const actualSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
+          if (actualSha !== planSha) {
+            throw new Error(`aiu.dispatch plan_sha mismatch: expected ${planSha}, got ${actualSha}`);
+          }
+          break;
+        }
+        case 'memory.apply_style': {
+          const rule = String(p.rule ?? req.edits?.draft ?? '').trim();
+          if (!rule) {
+            throw new Error('memory.apply_style requires non-empty rule');
+          }
+          break;
+        }
+        case 'job.choose':
+        case 'job.resume': {
+          if (!this.continuation?.onChoice) {
+            throw new Error(`No continuation handler registered for ${op.op}`);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
   }
 
   private async runCommandStrict(
@@ -364,69 +610,272 @@ export class ActionExecutor {
     return res;
   }
 
+  /**
+   * P1-05 & P1-01: Returns structured `'fresh' | 'stale' | 'unavailable'` freshness CAS result.
+   * When `'unavailable'`, outbound execution is aborted without collapsing the card.
+   */
   private async checkFreshnessCas(
     card: Card,
     ops: ExecutionOp[],
-  ): Promise<{ fresh: boolean; reason?: string }> {
+  ): Promise<FreshnessCheckResult> {
     const allSkip = ops.every((o) => SKIP_FRESHNESS_OPS.has(o.op));
-    if (allSkip) return { fresh: true };
+    if (allSkip) return { status: 'fresh' };
 
     const f = card.detail.freshness ?? {};
 
     // 1. Alert recovered check
     if (card.detail.alert_recovered === true) {
-      return { fresh: false, reason: '告警已自动恢复' };
+      return { status: 'stale', reason: '告警已自动恢复' };
     }
 
     // 2. Self-reply check (human already replied in Feishu)
     const chatId = f.chat_id ?? card.detail.chat_id;
     const afterMsgId = f.after_msg_id ?? card.detail.message_id;
     if (this.freshness?.hasHumanReply && chatId && afterMsgId) {
-      const replied = await this.freshness.hasHumanReply(chatId, afterMsgId);
-      if (replied) {
-        return { fresh: false, reason: '你已在飞书手动回复' };
+      let replied: boolean | FreshnessCheckResult;
+      try {
+        replied = await this.freshness.hasHumanReply(chatId, afterMsgId);
+      } catch (err) {
+        return {
+          status: 'unavailable',
+          reason: `无法核验飞书回复状态：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      if (typeof replied === 'boolean') {
+        if (replied) {
+          return { status: 'stale', reason: '你已在飞书手动回复' };
+        }
+      } else if (replied.status === 'stale') {
+        return replied;
+      } else if (replied.status === 'unavailable') {
+        return replied;
       }
     }
 
-    // 3. Meego status changed / closed / reassigned check
+    // 3. Meego status / assignee check (P1-05 & P1-07)
     const meegoUrl = f.meego_url ?? card.detail.meego_url;
     if (this.freshness?.getMeegoStatus && meegoUrl) {
-      const statusInfo = await this.freshness.getMeegoStatus(meegoUrl);
+      let statusInfo: Awaited<ReturnType<NonNullable<FreshnessProbe['getMeegoStatus']>>>;
+      try {
+        statusInfo = await this.freshness.getMeegoStatus(meegoUrl, f.expected_assignee);
+      } catch (err) {
+        return {
+          status: 'unavailable',
+          reason: `无法核验 Meego 状态：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      if (statusInfo?.unavailable) {
+        return {
+          status: 'unavailable',
+          reason: statusInfo.reason || 'Meego 新鲜度查询暂不可用',
+        };
+      }
       if (statusInfo) {
         if (statusInfo.closed) {
-          return { fresh: false, reason: `Meego 工单已关闭（${statusInfo.status}）` };
+          return { status: 'stale', reason: `Meego 工单已关闭（${statusInfo.status}）` };
         }
         if (statusInfo.assigneeChanged) {
-          return { fresh: false, reason: 'Meego 工单已转给他人' };
+          return { status: 'stale', reason: 'Meego 工单已转给他人' };
         }
         const expected = f.expected_meego_status ?? card.detail.meego_status;
         if (expected && statusInfo.status !== expected) {
           return {
-            fresh: false,
+            status: 'stale',
             reason: `Meego 状态已变化（${expected} → ${statusInfo.status}）`,
           };
         }
       }
     }
 
-    // 4. Git rebaseDryRun conflict check
-    const worktreePath = f.worktree_path ?? card.detail.worktree_path;
-    const baseBranch = f.base_branch ?? card.detail.base_branch ?? this.repos.defaults.base_branch;
-    const hasGitWrite = ops.some((o) => o.op === 'git.draft_pr' || o.op === 'git.push_pr');
-    if (this.worktree && worktreePath && (hasGitWrite || f.worktree_path)) {
-      const dry = await this.worktree.rebaseDryRun(worktreePath, baseBranch);
-      if (!dry.ok) {
-        const conflictList = dry.conflicts.length > 0 ? `：${dry.conflicts.slice(0, 3).join(', ')}` : '';
-        return { fresh: false, reason: `主干已更新，分支 rebase 冲突${conflictList}` };
+    // 4. Git fetch + candidate SHA + rebaseDryRun check (P1-01)
+    const gitOps = ops.filter((o) => o.op === 'git.draft_pr' || o.op === 'git.push_pr');
+    if (this.worktree && (gitOps.length > 0 || f.worktree_path)) {
+      const targets =
+        gitOps.length > 0
+          ? gitOps.map((o) => ({
+              repoPath: String(
+                o.params.repo_path ?? f.repo_path ?? card.detail.repo_path ?? o.params.worktree_path ?? card.detail.worktree_path ?? '',
+              ),
+              worktreePath: String(o.params.worktree_path ?? f.worktree_path ?? card.detail.worktree_path ?? ''),
+              baseBranch: String(
+                o.params.base_branch ?? f.base_branch ?? card.detail.base_branch ?? this.repos.defaults.base_branch,
+              ),
+              expectedHeadSha: String(
+                o.params.head_sha ?? f.candidate_sha ?? card.detail.candidate_sha ?? '',
+              ),
+            }))
+          : [
+              {
+                repoPath: f.repo_path ?? card.detail.repo_path ?? f.worktree_path ?? '',
+                worktreePath: f.worktree_path ?? '',
+                baseBranch: f.base_branch ?? card.detail.base_branch ?? this.repos.defaults.base_branch,
+                expectedHeadSha: f.candidate_sha ?? card.detail.candidate_sha ?? '',
+              },
+            ];
+
+      for (const target of targets) {
+        if (!target.worktreePath) continue;
+        try {
+          await this.worktree.fetch(target.repoPath || target.worktreePath);
+        } catch (err) {
+          return {
+            status: 'unavailable',
+            reason: `git fetch 失败，无法验证主干最新状态：${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+        if (target.expectedHeadSha) {
+          const actualSha = await this.worktree.headSha(target.worktreePath);
+          if (actualSha !== target.expectedHeadSha) {
+            return {
+              status: 'stale',
+              reason: `候选分支提交已变更（期望 ${target.expectedHeadSha.slice(0, 8)}，当前 ${actualSha.slice(0, 8)}）`,
+            };
+          }
+        }
+        const dry = await this.worktree.rebaseDryRun(target.worktreePath, target.baseBranch);
+        if (!dry.ok) {
+          const conflictList =
+            dry.conflicts.length > 0 ? `：${dry.conflicts.slice(0, 3).join(', ')}` : '';
+          return { status: 'stale', reason: `主干已更新，分支 rebase 冲突${conflictList}` };
+        }
       }
     }
 
-    return { fresh: true };
+    return { status: 'fresh' };
   }
 
+  /**
+   * P0-01: Binds execution strictly to the displayed revision (`req.payload_sha`) in ONE SQLite
+   * transaction:
+   * - Replays exact receipt (`deduped: true`) on identical `idem_key`
+   * - Rejects closed cards or mismatched `payload_sha` (`superseded: true`)
+   * - Claims ONE decision per `(thread_key, payload_sha)` so concurrent different choices never both run.
+   */
   async execute(req: ExecuteRequest): Promise<ExecuteResponse> {
-    const card = this.db.getCard(req.thread_key);
-    if (!card) {
+    const via: DecisionVia = req.via ?? 'web';
+    const expectedPayloadSha = typeof req.payload_sha === 'string' ? req.payload_sha.trim() : '';
+
+    if ((via === 'mac' || via === 'web' || via === 'feishu') && !expectedPayloadSha) {
+      const current = this.db.getCard(req.thread_key) ?? undefined;
+      return {
+        ok: false,
+        superseded: true,
+        ledger_id: '',
+        outcome: 'failed',
+        receipt: {},
+        card: current,
+        error: 'missing_payload_sha: displayed card revision payload_sha is required',
+      };
+    }
+
+    const canonicalEdits = canonicalizeEdits(req.edits);
+    const effectiveShaForIdem = expectedPayloadSha || this.db.getCard(req.thread_key)?.payload_sha || '';
+    const idemKey = computeIdemKey(req.thread_key, req.choice, effectiveShaForIdem, canonicalEdits);
+
+    // Coalesce concurrent identical clicks on the same idem_key before hitting outbound tools.
+    const inflight = this.inflightByIdemKey.get(idemKey);
+    if (inflight) {
+      const firstResult = await inflight;
+      return { ...firstResult, deduped: true };
+    }
+
+    const now = this.now();
+    const ledgerId = `led_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+
+    type ClaimTxResult =
+      | { status: 'deduped'; existing: LedgerRecord; card?: Card }
+      | { status: 'not_found' }
+      | { status: 'superseded'; card: Card; error: string }
+      | { status: 'invalid'; card: Card; error: string }
+      | { status: 'claimed'; card: Card; ops: ExecutionOp[]; ledgerId: string; idemKey: string };
+
+    const claim = this.db.transaction((): ClaimTxResult => {
+      // 1. Exact idempotent replay FIRST (even if card is now done/collapsed!)
+      const existingByIdem = this.db.getLedgerByIdemKey(idemKey);
+      if (existingByIdem) {
+        return {
+          status: 'deduped',
+          existing: existingByIdem,
+          card: this.db.getCard(req.thread_key) ?? undefined,
+        };
+      }
+
+      const card = this.db.getCard(req.thread_key);
+      if (!card) {
+        return { status: 'not_found' };
+      }
+
+      // 2. Verify card is open AND matches the displayed revision
+      if (card.state !== 'open' || card.payload_sha !== expectedPayloadSha) {
+        return {
+          status: 'superseded',
+          card,
+          error: 'stale_or_closed_card',
+        };
+      }
+
+      // 3. Enforce ONE claimed decision per `(thread_key, payload_sha)` revision
+      const existingForRevision = this.db.getLedgerForRevision(card.thread_key, card.payload_sha);
+      if (existingForRevision) {
+        return {
+          status: 'superseded',
+          card,
+          error: 'revision_already_claimed',
+        };
+      }
+
+      // 4. Resolve & pre-validate ALL ops against the pinned revision
+      let ops: ExecutionOp[];
+      try {
+        ops = this.resolveOpsForChoice(card, req.choice, req.edits);
+        this.preValidateOps(ops, card, req);
+      } catch (err) {
+        return {
+          status: 'invalid',
+          card,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      // 5. Claim ledger entry atomically inside the same transaction
+      const insertedRes = this.db.insertLedgerIdempotent({
+        id: ledgerId,
+        thread_key: card.thread_key,
+        choice: req.choice,
+        ops,
+        payload_sha: card.payload_sha,
+        idem_key: idemKey,
+        via,
+        decided_at: now,
+        executed_at: null,
+        outcome: 'unknown',
+        receipt: { claiming: true },
+        undo: null,
+      });
+
+      if (!insertedRes.inserted) {
+        return {
+          status: 'deduped',
+          existing: insertedRes.record,
+          card,
+        };
+      }
+
+      return { status: 'claimed', card, ops, ledgerId, idemKey };
+    });
+
+    if (claim.status === 'deduped') {
+      return {
+        ok: claim.existing.outcome === 'ok',
+        deduped: true,
+        ledger_id: claim.existing.id,
+        outcome: claim.existing.outcome,
+        receipt: claim.existing.receipt,
+        card: claim.card,
+      };
+    }
+
+    if (claim.status === 'not_found') {
       return {
         ok: false,
         ledger_id: '',
@@ -436,124 +885,103 @@ export class ActionExecutor {
       };
     }
 
-    let ops: ExecutionOp[];
-    try {
-      ops = this.resolveOpsForChoice(card, req.choice, req.edits);
-    } catch (err) {
+    if (claim.status === 'superseded') {
+      return {
+        ok: false,
+        superseded: true,
+        ledger_id: '',
+        outcome: 'failed',
+        receipt: {},
+        card: claim.card,
+        error: claim.error,
+      };
+    }
+
+    if (claim.status === 'invalid') {
       return {
         ok: false,
         ledger_id: '',
         outcome: 'failed',
         receipt: {},
-        card,
-        error: err instanceof Error ? err.message : String(err),
+        card: claim.card,
+        error: claim.error,
       };
     }
 
-    for (const op of ops) {
-      if (!OP_WHITELIST.has(op.op)) {
-        return {
-          ok: false,
-          ledger_id: '',
-          outcome: 'failed',
-          receipt: {},
-          card,
-          error: `Disallowed op: ${String(op.op)}`,
-        };
-      }
-    }
-
-    const idemKey = computeIdemKey(card.thread_key, req.choice, card.payload_sha, req.edits ?? null);
-
-    // Coalesce concurrent duplicate clicks on the same idem_key before hitting outbound tools.
-    const inflight = this.inflightByIdemKey.get(idemKey);
-    if (inflight) {
-      const firstResult = await inflight;
-      return { ...firstResult, deduped: true };
-    }
-
-    const now = this.now();
-    const via: DecisionVia = req.via ?? 'web';
-    const ledgerId = `led_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-
-    // 1. Idempotent ledger insert FIRST (UNIQUE idem_key)
-    const insertedRes = this.db.insertLedgerIdempotent({
-      id: ledgerId,
-      thread_key: card.thread_key,
-      choice: req.choice,
-      ops,
-      payload_sha: card.payload_sha,
-      idem_key: idemKey,
+    const execPromise = this.runExecutionPipeline(
+      claim.card,
+      req,
+      claim.ops,
+      claim.ledgerId,
+      claim.idemKey,
       via,
-      decided_at: now,
-      executed_at: null,
-      outcome: 'unknown',
-      receipt: {},
-      undo: null,
-    });
-
-    if (!insertedRes.inserted) {
-      const existing = insertedRes.record;
-      const latestCard = this.db.getCard(card.thread_key) ?? card;
-      return {
-        ok: existing.outcome === 'ok',
-        deduped: true,
-        ledger_id: existing.id,
-        outcome: existing.outcome,
-        receipt: existing.receipt,
-        card: latestCard,
-      };
-    }
-
-    const execPromise = this.runExecutionPipeline(card, req, ops, ledgerId, idemKey, via, now);
-    this.inflightByIdemKey.set(idemKey, execPromise);
+      now,
+      false,
+    );
+    this.inflightByIdemKey.set(claim.idemKey, execPromise);
     try {
       return await execPromise;
     } finally {
-      this.inflightByIdemKey.delete(idemKey);
+      this.inflightByIdemKey.delete(claim.idemKey);
     }
   }
 
   private async runExecutionPipeline(
-    card: Card,
+    pinnedCard: Card,
     req: ExecuteRequest,
-    ops: ExecutionOp[],
+    pinnedOps: ExecutionOp[],
     ledgerId: string,
     idemKey: string,
     via: DecisionVia,
     startedAt: number,
+    skipFreshnessAlreadyChecked: boolean,
   ): Promise<ExecuteResponse> {
-    // 2. Freshness CAS before any write
-    const cas = await this.checkFreshnessCas(card, ops);
-    if (!cas.fresh) {
-      const reason = cas.reason ?? '上下文已过期';
-      const failedLedger = this.db.updateLedgerResult(ledgerId, {
-        executed_at: this.now(),
-        outcome: 'failed',
-        receipt: { collapsed: true, reason },
-        undo: null,
-      });
-      const collapsedCard = await this.cards.collapse(card.thread_key, reason, {
-        countAsAutoCollapse: true,
-        outcome: 'failed',
-        ledgerId,
-      });
-      if (failedLedger) {
-        this.bus.emit({ type: 'ledger.update', ledger: failedLedger });
+    // 2. Freshness CAS before any write (unless already verified atomically in tryAutoExecuteWithGrant)
+    if (!skipFreshnessAlreadyChecked) {
+      const cas = await this.checkFreshnessCas(pinnedCard, pinnedOps);
+      if (cas.status === 'unavailable') {
+        // P1-05: Release unstarted claim so user can retry when connectivity returns; do NOT collapse card!
+        this.db.deleteLedger(ledgerId);
+        return {
+          ok: false,
+          ledger_id: '',
+          outcome: 'failed',
+          receipt: { freshness_unavailable: true, reason: cas.reason },
+          card: this.db.getCard(pinnedCard.thread_key) ?? pinnedCard,
+          error: `freshness_unavailable: ${cas.reason}`,
+        };
       }
-      return {
-        ok: false,
-        collapsed: true,
-        collapse_reason: reason,
-        ledger_id: ledgerId,
-        outcome: 'failed',
-        receipt: { collapsed: true, reason },
-        card: collapsedCard ?? card,
-      };
+      if (cas.status === 'stale') {
+        const reason = cas.reason;
+        const failedLedger = this.db.updateLedgerResult(ledgerId, {
+          executed_at: this.now(),
+          outcome: 'failed',
+          receipt: { collapsed: true, reason },
+          undo: null,
+        });
+        const collapsedCard = await this.cards.collapse(pinnedCard.thread_key, reason, {
+          countAsAutoCollapse: true,
+          outcome: 'failed',
+          ledgerId,
+          expectedPayloadSha: pinnedCard.payload_sha,
+        });
+        if (failedLedger) {
+          this.bus.emit({ type: 'ledger.update', ledger: failedLedger });
+        }
+        return {
+          ok: false,
+          collapsed: true,
+          collapse_reason: reason,
+          ledger_id: ledgerId,
+          outcome: 'failed',
+          receipt: { collapsed: true, reason },
+          card: collapsedCard ?? pinnedCard,
+        };
+      }
     }
 
     // 3. Detect draft edit & capture style diff
-    const originalDraft = card.detail.original_draft ?? card.detail.draft;
+    const originalDraft = pinnedCard.detail.original_draft ?? pinnedCard.detail.draft;
     const editedDraft = typeof req.edits?.draft === 'string' ? req.edits.draft : undefined;
     const draftEdited =
       editedDraft !== undefined &&
@@ -562,25 +990,48 @@ export class ActionExecutor {
 
     if (draftEdited && originalDraft !== undefined && editedDraft !== undefined) {
       this.db.recordStyleDiff(
-        card.thread_key,
+        pinnedCard.thread_key,
         originalDraft,
         editedDraft,
-        card.detail.sender_id,
+        pinnedCard.detail.sender_id,
         startedAt,
       );
     }
 
-    // 4. Execute ops deterministically in sequence
+    // 4. Execute pinned ops deterministically in sequence
     const receipt: Record<string, unknown> = { ops: [] as Record<string, unknown>[] };
     const opReceipts = receipt.ops as Record<string, unknown>[];
     const undoDescriptors: UndoDescriptor[] = [];
+    const batchCtx: {
+      lastOutboundMessage: { message_id: string; sent_at: number; chat_id?: string; thread_id?: string } | null;
+      ledgerId: string;
+      receipt: Record<string, unknown>;
+      undoDescriptors: UndoDescriptor[];
+    } = {
+      lastOutboundMessage: null,
+      ledgerId,
+      receipt,
+      undoDescriptors,
+    };
 
     try {
-      for (const op of ops) {
-        const res = await this.executeSingleOp(op, card, req, idemKey);
+      for (let opIndex = 0; opIndex < pinnedOps.length; opIndex += 1) {
+        const op = pinnedOps[opIndex]!;
+        const res = await this.executeSingleOp(op, opIndex, pinnedCard, req, idemKey, batchCtx);
         opReceipts.push({ op: op.op, ...res.receipt });
         if (res.undo) {
-          undoDescriptors.push(res.undo);
+          undoDescriptors.push({
+            ...res.undo,
+            id: res.undo.id ?? `undo_${opIndex}_${op.op}`,
+            undone: false,
+            irreversible: Boolean(res.undo.irreversible),
+          });
+          // Persist accumulated reversible undo descriptors immediately (P1-12)
+          this.db.updateLedgerResult(ledgerId, {
+            outcome: 'unknown',
+            receipt,
+            undo: undoDescriptors,
+          });
         }
       }
     } catch (err) {
@@ -597,10 +1048,11 @@ export class ActionExecutor {
           receipt: warnReceipt,
           undo: undoDescriptors.length > 0 ? undoDescriptors : null,
         });
-        const updatedCard = await this.cards.markDone(card.thread_key, {
+        const updatedCard = await this.cards.markDone(pinnedCard.thread_key, {
           outcome: 'unknown',
           ledgerId,
           summaryLine: '⚠️ 结果不确定，请核对（未自动重试）',
+          expectedPayloadSha: pinnedCard.payload_sha,
         });
         if (unknownLedger) {
           this.bus.emit({ type: 'ledger.update', ledger: unknownLedger });
@@ -610,7 +1062,7 @@ export class ActionExecutor {
           ledger_id: ledgerId,
           outcome: 'unknown',
           receipt: warnReceipt,
-          card: updatedCard ?? card,
+          card: updatedCard ?? pinnedCard,
           error: err.message,
         };
       }
@@ -621,11 +1073,13 @@ export class ActionExecutor {
         executed_at: this.now(),
         outcome: 'failed',
         receipt: failReceipt,
+        // P1-12: retain reversible undo descriptors for ops that ALREADY succeeded prior to failure!
         undo: undoDescriptors.length > 0 ? undoDescriptors : null,
       });
-      const updatedCard = await this.cards.markDone(card.thread_key, {
+      const updatedCard = await this.cards.markDone(pinnedCard.thread_key, {
         outcome: 'failed',
         ledgerId,
+        expectedPayloadSha: pinnedCard.payload_sha,
       });
       if (failedLedger) {
         this.bus.emit({ type: 'ledger.update', ledger: failedLedger });
@@ -635,7 +1089,7 @@ export class ActionExecutor {
         ledger_id: ledgerId,
         outcome: 'failed',
         receipt: failReceipt,
-        card: updatedCard ?? card,
+        card: updatedCard ?? pinnedCard,
         error: errMsg,
       };
     }
@@ -651,10 +1105,10 @@ export class ActionExecutor {
 
     // 6. Attention accounting & Earned Grant streak tracking
     const day = formatDay(finishedAt);
-    const isDismissOnly = ops.every(
+    const isDismissOnly = pinnedOps.every(
       (o) => o.op === 'card.dismiss' || o.op === 'policy.demote' || o.op === 'calibration.vote',
     );
-    const isCalibrationOnly = ops.every((o) => o.op === 'calibration.vote');
+    const isCalibrationOnly = pinnedOps.every((o) => o.op === 'calibration.vote');
 
     if (!isCalibrationOnly) {
       this.db.incrementAttention('decide_handled', 1, day);
@@ -669,51 +1123,57 @@ export class ActionExecutor {
     }
 
     if (via !== 'grant') {
-      this.recordGrantStreakFromOps(card, ops, draftEdited, finishedAt);
+      this.recordGrantStreakFromOps(pinnedCard, pinnedOps, draftEdited, finishedAt);
     }
 
-    // 7. Update card state & emit SSE
-    const isContinuationOp = ops.some((o) => o.op === 'job.choose' || o.op === 'job.resume');
-    const latestAfterOps = isContinuationOp ? this.db.getCard(card.thread_key) : null;
+    // 7. Update card state & emit SSE (pinned to revision so in-place stage upgrades survive!)
+    const isContinuationOp = pinnedOps.some(
+      (o) => o.op === 'job.choose' || o.op === 'job.resume' || o.op === 'config.bind_repo',
+    );
+    const latestAfterOps = isContinuationOp ? this.db.getCard(pinnedCard.thread_key) : null;
     const upgradedInPlace =
       isContinuationOp &&
       latestAfterOps !== null &&
-      latestAfterOps.payload_sha !== card.payload_sha &&
+      latestAfterOps.payload_sha !== pinnedCard.payload_sha &&
       latestAfterOps.state === 'open';
 
     let updatedCard: Card | null = null;
     if (upgradedInPlace) {
-      // Continuation handler (e.g. S5 Grill -> Spec -> PR) already replaced the card with the next stage!
       updatedCard = latestAfterOps;
     } else if (via === 'grant') {
-      updatedCard = await this.cards.collapse(card.thread_key, '已自动执行 · [撤销]', {
+      updatedCard = await this.cards.collapse(pinnedCard.thread_key, '已自动执行 · [撤销]', {
         countAsAutoCollapse: false,
         outcome: 'ok',
         ledgerId,
+        expectedPayloadSha: pinnedCard.payload_sha,
       });
     } else if (isDismissOnly && !isCalibrationOnly) {
-      const dismissOp = ops.find((o) => o.op === 'card.dismiss');
+      const dismissOp = pinnedOps.find((o) => o.op === 'card.dismiss');
       const reason =
         typeof dismissOp?.params.reason === 'string' ? dismissOp.params.reason : '已忽略';
-      updatedCard = await this.cards.collapse(card.thread_key, reason, {
+      updatedCard = await this.cards.collapse(pinnedCard.thread_key, reason, {
         countAsAutoCollapse: false,
         outcome: 'ok',
         ledgerId,
+        expectedPayloadSha: pinnedCard.payload_sha,
       });
     } else if (isCalibrationOnly) {
       updatedCard = this.db.updateCardState(
-        card.thread_key,
-        card.state,
+        pinnedCard.thread_key,
+        pinnedCard.state,
         { calibration_pending: false },
         finishedAt,
+        undefined,
+        pinnedCard.payload_sha,
       );
       if (updatedCard) {
         this.bus.emit({ type: 'card.upsert', card: updatedCard });
       }
     } else {
-      updatedCard = await this.cards.markDone(card.thread_key, {
+      updatedCard = await this.cards.markDone(pinnedCard.thread_key, {
         outcome: 'ok',
         ledgerId,
+        expectedPayloadSha: pinnedCard.payload_sha,
       });
     }
 
@@ -726,7 +1186,7 @@ export class ActionExecutor {
       ledger_id: ledgerId,
       outcome: 'ok',
       receipt,
-      card: updatedCard ?? card,
+      card: updatedCard ?? pinnedCard,
     };
   }
 
@@ -757,11 +1217,19 @@ export class ActionExecutor {
 
   private async executeSingleOp(
     op: ExecutionOp,
+    opIndex: number,
     card: Card,
     req: ExecuteRequest,
     idemKey: string,
+    batchCtx: {
+      lastOutboundMessage: { message_id: string; sent_at: number; chat_id?: string; thread_id?: string } | null;
+      ledgerId: string;
+      receipt: Record<string, unknown>;
+      undoDescriptors: UndoDescriptor[];
+    },
   ): Promise<{ receipt: Record<string, unknown>; undo?: UndoDescriptor }> {
     const p = op.params ?? {};
+    const feishuUuid = deriveFeishuIdempotencyKey(idemKey, opIndex);
 
     switch (op.op) {
       case 'feishu.reply': {
@@ -780,7 +1248,7 @@ export class ActionExecutor {
           '--as',
           'user',
           '--idempotency-key',
-          idemKey,
+          feishuUuid,
         ];
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
@@ -790,8 +1258,23 @@ export class ActionExecutor {
         });
         const parsed = parseJsonOrText(res.stdout);
         const sentMsgId = extractStringField(parsed, ['message_id', 'msg_id', 'id']) ?? '';
+        const threadId = extractStringField(parsed, ['thread_id', 'root_id']);
+        if (sentMsgId) {
+          batchCtx.lastOutboundMessage = {
+            message_id: sentMsgId,
+            sent_at: this.now(),
+            chat_id: String(p.chat_id ?? card.detail.chat_id ?? ''),
+            thread_id: threadId,
+          };
+        }
         return {
-          receipt: { message_id: sentMsgId, reply_to: messageId, text, raw: parsed },
+          receipt: {
+            message_id: sentMsgId,
+            reply_to: messageId,
+            idempotency_key: feishuUuid,
+            text,
+            raw: parsed,
+          },
           undo: sentMsgId
             ? { op: 'feishu.reply', params: { message_id: sentMsgId }, receipt: { message_id: sentMsgId } }
             : undefined,
@@ -814,7 +1297,7 @@ export class ActionExecutor {
           '--as',
           'user',
           '--idempotency-key',
-          idemKey,
+          feishuUuid,
         ];
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
@@ -824,8 +1307,23 @@ export class ActionExecutor {
         });
         const parsed = parseJsonOrText(res.stdout);
         const sentMsgId = extractStringField(parsed, ['message_id', 'msg_id', 'id']) ?? '';
+        const threadId = extractStringField(parsed, ['thread_id', 'root_id']);
+        if (sentMsgId) {
+          batchCtx.lastOutboundMessage = {
+            message_id: sentMsgId,
+            sent_at: this.now(),
+            chat_id: chatId || receiveId,
+            thread_id: threadId,
+          };
+        }
         return {
-          receipt: { message_id: sentMsgId, chat_id: chatId || receiveId, text, raw: parsed },
+          receipt: {
+            message_id: sentMsgId,
+            chat_id: chatId || receiveId,
+            idempotency_key: feishuUuid,
+            text,
+            raw: parsed,
+          },
           undo: sentMsgId
             ? { op: 'feishu.send', params: { message_id: sentMsgId }, receipt: { message_id: sentMsgId } }
             : undefined,
@@ -835,12 +1333,48 @@ export class ActionExecutor {
       case 'git.draft_pr':
       case 'git.push_pr': {
         const worktreePath = String(p.worktree_path ?? card.detail.worktree_path ?? '');
+        const repoPath = String(p.repo_path ?? card.detail.repo_path ?? worktreePath);
         const branch = String(p.branch ?? card.detail.branch ?? '');
+        const baseBranch = String(
+          p.base_branch ?? card.detail.base_branch ?? this.repos.defaults.base_branch,
+        );
+        const expectedHeadSha = String(
+          p.head_sha ?? card.detail.candidate_sha ?? card.detail.freshness?.candidate_sha ?? '',
+        );
         const title = String(p.title ?? card.lines[0] ?? `AIU-SPY: ${card.thread_key}`);
-        const body = String(req.edits?.draft ?? p.body ?? card.detail.spec_markdown ?? card.lines.join('\n'));
+        const body = String(
+          req.edits?.draft ?? p.body ?? card.detail.spec_markdown ?? card.lines.join('\n'),
+        );
 
-        if (this.worktree && worktreePath && branch) {
+        if (!branch || !expectedHeadSha) {
+          throw new Error(`${op.op} requires branch and head_sha`);
+        }
+
+        // P1-01: Verify candidate SHA & rebase right before push, then persist push receipt BEFORE pr_create!
+        if (this.worktree && worktreePath) {
+          await this.worktree.fetch(repoPath || worktreePath);
+          const actualSha = await this.worktree.headSha(worktreePath);
+          if (actualSha !== expectedHeadSha) {
+            throw new Error(
+              `Candidate head_sha changed before push: expected ${expectedHeadSha}, got ${actualSha}`,
+            );
+          }
+          const dry = await this.worktree.rebaseDryRun(worktreePath, baseBranch);
+          if (!dry.ok) {
+            throw new Error(`Rebase conflict before push: ${dry.conflicts.join(', ')}`);
+          }
           await this.worktree.push(worktreePath, branch);
+          // P1-02: Persist push receipt into ledger BEFORE invoking pr_create!
+          const pushedList = Array.isArray(batchCtx.receipt.pushed_branches)
+            ? (batchCtx.receipt.pushed_branches as Record<string, unknown>[])
+            : [];
+          pushedList.push({ branch, head_sha: expectedHeadSha, worktree_path: worktreePath });
+          batchCtx.receipt.pushed_branches = pushedList;
+          this.db.updateLedgerResult(batchCtx.ledgerId, {
+            outcome: 'unknown',
+            receipt: batchCtx.receipt,
+            undo: batchCtx.undoDescriptors.length > 0 ? batchCtx.undoDescriptors : null,
+          });
         }
 
         const tempDir = mkdtempSync(join(tmpdir(), 'aiu-spy-pr-'));
@@ -851,12 +1385,12 @@ export class ActionExecutor {
         try {
           writeFileSync(bodyFile, body, 'utf8');
           if (!prId) {
-            const createCmd = interpolateTemplate(this.repos.defaults.pr_create, {
+            // P1-02: Tokenize template FIRST, then substitute values inside individual argv elements!
+            const parts = interpolateTemplateToArgv(this.repos.defaults.pr_create, {
               title,
               body_file: bodyFile,
               branch,
             });
-            const parts = splitShellArgs(createCmd);
             const bin = parts[0];
             if (!bin) throw new Error('Invalid repos.defaults.pr_create template');
             const res = await this.runCommandStrict(bin, parts.slice(1), {
@@ -874,11 +1408,10 @@ export class ActionExecutor {
           }
 
           if (op.op === 'git.push_pr') {
-            const readyCmd = interpolateTemplate(this.repos.defaults.pr_ready, {
+            const parts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
               pr_id: prId,
               branch,
             });
-            const parts = splitShellArgs(readyCmd);
             const bin = parts[0];
             if (!bin) throw new Error('Invalid repos.defaults.pr_ready template');
             await this.runCommandStrict(bin, parts.slice(1), {
@@ -890,7 +1423,13 @@ export class ActionExecutor {
         }
 
         return {
-          receipt: { pr_id: prId, pr_url: prUrl, branch, draft: op.op === 'git.draft_pr' },
+          receipt: {
+            pr_id: prId,
+            pr_url: prUrl,
+            branch,
+            head_sha: expectedHeadSha,
+            draft: op.op === 'git.draft_pr',
+          },
           undo:
             op.op === 'git.draft_pr' && prId
               ? {
@@ -903,32 +1442,43 @@ export class ActionExecutor {
       }
 
       case 'meego.comment': {
-        const url = String(p.url ?? card.detail.meego_url ?? '');
-        const text = String(p.text ?? req.edits?.draft ?? card.lines[0] ?? '');
-        if (!url || !text) {
-          throw new Error('meego.comment requires url and text');
+        // P1-08: Use canonical `params.comment` (reject if missing/empty; NEVER fall back to card.lines[0]!).
+        const url = String(p.url ?? card.detail.meego_url ?? '').trim();
+        const comment =
+          typeof p.comment === 'string'
+            ? p.comment.trim()
+            : typeof p.text === 'string'
+              ? p.text.trim()
+              : '';
+        if (!url || !comment) {
+          throw new Error('meego.comment requires url and explicit comment');
         }
         const script = join(this.vendorDir, 'meego', 'meego_openapi.py');
         const res = await this.runCommandStrict(
           'python3',
-          [script, 'comment', '--url', url, '--text', text],
-          { requireReceiptKeys: ['comment_id', 'id', 'stdout'] },
+          [script, 'comment', '--url', url, '--text', comment],
+          { requireReceiptKeys: ['comment_id', 'id'] },
         );
         const parsed = parseJsonOrText(res.stdout);
-        const commentId = extractStringField(parsed, ['comment_id', 'id']) ?? '';
+        const commentId = extractStringField(parsed, ['comment_id', 'id']);
+        if (!commentId) {
+          throw new UnknownOutcomeError('meego.comment missing comment_id in adapter receipt', {
+            url,
+            raw: parsed,
+          });
+        }
         return {
-          receipt: { url, comment_id: commentId, text, raw: parsed },
-          undo: commentId
-            ? {
-                op: 'meego.comment',
-                params: { url, comment_id: commentId },
-                receipt: { comment_id: commentId },
-              }
-            : undefined,
+          receipt: { url, comment_id: commentId, comment, raw: parsed },
+          undo: {
+            op: 'meego.comment',
+            params: { url, comment_id: commentId },
+            receipt: { comment_id: commentId },
+          },
         };
       }
 
       case 'meego.transition': {
+        // P1-08: Require `transition_enabled` true AND verified target state from adapter receipt!
         const serviceId = String(p.service_id ?? card.detail.service_id ?? '');
         const svc = this.repos.services.find((s) => s.id === serviceId);
         const enabled =
@@ -938,37 +1488,131 @@ export class ActionExecutor {
             receipt: { skipped: true, reason: 'meego.transition is disabled for this service' },
           };
         }
-        const url = String(p.url ?? card.detail.meego_url ?? '');
-        const targetState = String(p.to ?? svc?.meego?.on_pr?.transition ?? '');
+        const url = String(p.url ?? card.detail.meego_url ?? '').trim();
+        const targetState = String(p.state ?? p.to ?? svc?.meego?.on_pr?.transition ?? '').trim();
         if (!url || !targetState) {
           throw new Error('meego.transition requires url and target state');
         }
         const script = join(this.vendorDir, 'meego', 'meego_openapi.py');
-        const res = await this.runCommandStrict('python3', [
-          script,
-          'transition',
-          '--url',
-          url,
-          '--to',
-          targetState,
-        ]);
+        const res = await this.runCommandStrict(
+          'python3',
+          [script, 'transition', '--url', url, '--to', targetState],
+          { requireReceiptKeys: ['state', 'status', 'to', 'current_state'] },
+        );
+        const parsed = parseJsonOrText(res.stdout);
+        const confirmedState = extractStringField(parsed, ['state', 'status', 'to', 'current_state']);
+        if (!confirmedState || confirmedState.toLowerCase() !== targetState.toLowerCase()) {
+          throw new UnknownOutcomeError(
+            `meego.transition could not verify target state "${targetState}" (got "${confirmedState ?? ''}")`,
+            { url, expected: targetState, raw: parsed },
+          );
+        }
         return {
-          receipt: { url, to: targetState, raw: parseJsonOrText(res.stdout) },
+          receipt: { url, to: targetState, confirmed_state: confirmedState, raw: parsed },
         };
       }
 
       case 'mitigation.revert_pr': {
-        const commit = String(p.commit ?? '');
-        const worktreePath = String(p.worktree_path ?? card.detail.worktree_path ?? card.detail.repo_path ?? '');
-        if (!commit) {
-          throw new Error('mitigation.revert_pr requires commit');
+        // P1-03: Require resolved commit SHA, create revert in a SEPARATE branch & temp worktree,
+        // push it, invoke pr_create, and require a real PR ID/URL!
+        const commit = String(p.commit ?? '').trim();
+        if (!commit || /^HEAD(?:[~^]\d*)?$/i.test(commit) || !COMMIT_SHA_RE.test(commit)) {
+          throw new Error(`mitigation.revert_pr requires a resolved commit SHA (got "${commit}")`);
         }
-        const res = await this.runCommandStrict('git', ['revert', '--no-edit', commit], {
-          cwd: worktreePath || undefined,
-        });
-        return {
-          receipt: { commit, reverted: true, raw: parseJsonOrText(res.stdout) },
-        };
+        const serviceId = String(p.service_id ?? card.detail.service_id ?? '');
+        const svc = this.repos.services.find((s) => s.id === serviceId);
+        const repoPath = expandHome(
+          String(p.repo_path ?? card.detail.repo_path ?? svc?.repo ?? ''),
+        );
+        if (!repoPath) {
+          throw new Error('mitigation.revert_pr requires repo_path');
+        }
+        const baseBranch = String(
+          p.base_branch ?? card.detail.base_branch ?? this.repos.defaults.base_branch,
+        );
+        const revertBranch = `spy/revert-${commit.slice(0, 8)}-${this.now() % 100000}`;
+        const tempRoot = mkdtempSync(join(tmpdir(), 'aiu-spy-revert-'));
+        const tempWtPath = join(tempRoot, 'wt');
+        const bodyFile = join(tempRoot, 'revert-pr-body.md');
+
+        try {
+          let revertSha = '';
+          if (this.worktree?.createRevertBranch) {
+            const created = await this.worktree.createRevertBranch(
+              repoPath,
+              tempWtPath,
+              baseBranch,
+              revertBranch,
+              commit,
+            );
+            revertSha = created.revertSha;
+          } else if (this.worktree) {
+            await this.worktree.fetch(repoPath);
+            await this.worktree.create(repoPath, tempWtPath, baseBranch, revertBranch);
+            await this.runCommandStrict('git', ['revert', '--no-edit', commit], { cwd: tempWtPath });
+            revertSha = await this.worktree.headSha(tempWtPath);
+          } else {
+            throw new Error('mitigation.revert_pr requires WorktreePort for isolated revert branch');
+          }
+
+          await this.worktree.push(tempWtPath, revertBranch);
+
+          // Persist push receipt BEFORE invoking pr_create
+          batchCtx.receipt.revert_push = { branch: revertBranch, commit, revert_sha: revertSha };
+          this.db.updateLedgerResult(batchCtx.ledgerId, {
+            outcome: 'unknown',
+            receipt: batchCtx.receipt,
+            undo: batchCtx.undoDescriptors.length > 0 ? batchCtx.undoDescriptors : null,
+          });
+
+          const prTitle = `revert: rollback ${commit.slice(0, 10)} (${card.thread_key})`;
+          writeFileSync(
+            bodyFile,
+            `Emergency revert PR for commit \`${commit}\` triggered by ${card.thread_key}.\n`,
+            'utf8',
+          );
+          const parts = interpolateTemplateToArgv(this.repos.defaults.pr_create, {
+            title: prTitle,
+            body_file: bodyFile,
+            branch: revertBranch,
+          });
+          const bin = parts[0];
+          if (!bin) throw new Error('Invalid repos.defaults.pr_create template');
+          const res = await this.runCommandStrict(bin, parts.slice(1), {
+            cwd: tempWtPath,
+            requireReceiptKeys: ['pr_id', 'number', 'url', 'html_url', 'id'],
+          });
+          const parsed = parseJsonOrText(res.stdout);
+          const prId =
+            extractStringField(parsed, ['pr_id', 'number', 'id']) ??
+            res.stdout.trim().match(/\/pull\/(\d+)/)?.[1] ??
+            '';
+          const prUrl =
+            extractStringField(parsed, ['url', 'pr_url', 'html_url']) ??
+            (res.stdout.trim().startsWith('http') ? res.stdout.trim() : '');
+          if (!prId && !prUrl) {
+            throw new UnknownOutcomeError('mitigation.revert_pr missing PR ID/URL in receipt', {
+              branch: revertBranch,
+              raw: parsed,
+            });
+          }
+
+          return {
+            receipt: {
+              commit,
+              revert_sha: revertSha,
+              branch: revertBranch,
+              pr_id: prId,
+              pr_url: prUrl,
+              reverted: true,
+            },
+          };
+        } finally {
+          if (this.worktree) {
+            await this.worktree.remove(repoPath, tempWtPath).catch(() => {});
+          }
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
       }
 
       case 'mitigation.cmd': {
@@ -988,45 +1632,73 @@ export class ActionExecutor {
             vars[k] = String(v);
           }
         }
-        const interpolated = interpolateTemplate(template, vars);
-        const parts = splitShellArgs(interpolated);
+        const parts = interpolateTemplateToArgv(template, vars);
         const bin = parts[0];
         if (!bin) throw new Error('Empty mitigation command');
         const res = await this.runCommandStrict(bin, parts.slice(1), {
           cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
         });
         return {
-          receipt: { cmd: interpolated, raw: parseJsonOrText(res.stdout) },
+          receipt: { argv: parts, raw: parseJsonOrText(res.stdout) },
         };
       }
 
       case 'todo.create': {
         const title = String(p.title ?? card.lines[0] ?? 'AIU-SPY Follow-up');
-        const due = p.due ? String(p.due) : '';
-        const owner = p.owner ? String(p.owner) : '';
-        const args = ['task', '+create', '--summary', title];
-        if (due) args.push('--due', due);
-        if (owner) args.push('--assignee', owner);
+        const tz = this.triggers.active_hours.timezone ?? 'Asia/Shanghai';
+        const normalizedDue = normalizeTodoDue(p.due, this.now(), tz);
+        const rawOwner = typeof p.owner === 'string' ? p.owner.trim() : '';
+        const validAssignee = LARK_ASSIGNEE_ID_RE.test(rawOwner) ? rawOwner : '';
+
+        const args = ['task', '+create', '--summary', title, '--idempotency-key', feishuUuid];
+        if (normalizedDue) args.push('--due', normalizedDue);
+        if (validAssignee) args.push('--assignee', validAssignee);
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
         }
         const res = await this.runCommandStrict('lark-cli', args, {
-          requireReceiptKeys: ['task_id', 'guid', 'id', 'stdout'],
+          requireReceiptKeys: ['task_id', 'task_guid', 'guid', 'id', 'stdout'],
         });
         const parsed = parseJsonOrText(res.stdout);
-        const taskId = extractStringField(parsed, ['task_id', 'guid', 'id']) ?? '';
+        const taskId = extractStringField(parsed, ['task_guid', 'task_id', 'guid', 'id']) ?? '';
         return {
-          receipt: { task_id: taskId, title, due, owner, raw: parsed },
+          receipt: {
+            task_id: taskId,
+            title,
+            due: normalizedDue ?? null,
+            assignee: validAssignee || null,
+            idempotency_key: feishuUuid,
+            raw: parsed,
+          },
           undo: taskId
-            ? { op: 'todo.create', params: { task_id: taskId }, receipt: { task_id: taskId } }
+            ? { op: 'todo.create', params: { task_guid: taskId }, receipt: { task_guid: taskId } }
             : undefined,
         };
       }
 
       case 'wait.start': {
+        // P1-06: Anchor wait to ACTUAL outbound message_id & sent_at when preceded by feishu.reply/send!
         const jobId = String(p.job_id ?? card.job_id ?? card.thread_key);
-        const chatId = String(p.chat_id ?? card.detail.chat_id ?? '');
-        const afterMsgId = String(p.after_msg_id ?? card.detail.message_id ?? '');
+        const chatId = String(
+          batchCtx.lastOutboundMessage?.chat_id || p.chat_id || card.detail.chat_id || '',
+        );
+        const hadSendInBatch = batchCtx.lastOutboundMessage !== null;
+        const explicitAfter = typeof p.after_msg_id === 'string' ? p.after_msg_id.trim() : '';
+        const afterMsgId = hadSendInBatch
+          ? batchCtx.lastOutboundMessage!.message_id
+          : explicitAfter;
+        if (!afterMsgId) {
+          throw new Error('wait.start requires an outbound message_id anchor');
+        }
+        const sentAt = batchCtx.lastOutboundMessage?.sent_at ?? this.now();
+        const targetUser =
+          typeof p.target_user === 'string' && p.target_user.trim()
+            ? p.target_user.trim()
+            : card.detail.sender_id ?? null;
+        const threadId =
+          typeof p.thread_id === 'string' && p.thread_id.trim()
+            ? p.thread_id.trim()
+            : batchCtx.lastOutboundMessage?.thread_id ?? null;
         const timeoutHours =
           typeof p.timeout_workhours === 'number'
             ? p.timeout_workhours
@@ -1041,6 +1713,9 @@ export class ActionExecutor {
           after_msg_id: afterMsgId,
           deadline,
           nudged: 0,
+          target_user: targetUser,
+          thread_id: threadId,
+          sent_at: sentAt,
         });
         if (card.job_id) {
           this.db.updateJob(card.job_id, { state: 'waiting_reply' });
@@ -1055,8 +1730,18 @@ export class ActionExecutor {
         const updated = bindServiceMatch(this.repos, serviceId, field, value, this.reposConfigPath);
         this.repos = updated;
         this.onReposUpdated?.(updated);
+
+        // P1-09: Resume the triggering S2/S3 job once repository binding is written!
+        const resume = (p.resume_after_bind ?? card.detail.resume_after_bind) as
+          | { job_id: string; scenario: JobScenario; payload: Record<string, unknown> }
+          | undefined;
+        let resumed = false;
+        if (resume && this.continuation?.onRepoBound) {
+          await this.continuation.onRepoBound(resume, serviceId);
+          resumed = true;
+        }
         return {
-          receipt: { service_id: serviceId, field, value },
+          receipt: { service_id: serviceId, field, value, resumed },
           undo: {
             op: 'config.bind_repo',
             params: { service_id: serviceId, field, value },
@@ -1088,7 +1773,9 @@ export class ActionExecutor {
         const userMdPath = join(this.stateDir, 'memory', 'USER.md');
         mkdirSync(dirname(userMdPath), { recursive: true });
         const line = `- ${rule}`;
-        const existing = existsSync(userMdPath) ? readFileSync(userMdPath, 'utf8') : '# Reply Style Preferences\n';
+        const existing = existsSync(userMdPath)
+          ? readFileSync(userMdPath, 'utf8')
+          : '# Reply Style Preferences\n';
         const prefix = existing.endsWith('\n') || existing.length === 0 ? existing : `${existing}\n`;
         writeFileSync(userMdPath, `${prefix}${line}\n`, 'utf8');
         return {
@@ -1102,8 +1789,10 @@ export class ActionExecutor {
       }
 
       case 'grant.offer': {
-        const kind = String(p.kind ?? card.detail.grant_candidate?.kind ?? '');
-        const target = String(p.target ?? card.detail.grant_candidate?.target ?? '');
+        // P0-02: Derive grant scope strictly from engine card candidate / op definitions
+        const candidate = card.detail.grant_candidate;
+        const kind = candidate?.kind ?? (typeof p.kind === 'string' ? p.kind : '');
+        const target = candidate?.target ?? (typeof p.target === 'string' ? p.target : '');
         const created = this.grant(kind, target, {
           ttlDays: typeof p.ttl_days === 'number' ? p.ttl_days : undefined,
           dailyCap: typeof p.daily_cap === 'number' ? p.daily_cap : undefined,
@@ -1120,6 +1809,20 @@ export class ActionExecutor {
       }
 
       case 'aiu.dispatch': {
+        // P1-10: Verify exact plan_file SHA-256, invoke `--input <plan_file> --apply`,
+        // and reject when structured JSON outcome is `blocked` or `uncertain`!
+        const planFile = String(p.plan_file ?? card.detail.dispatch_plan_file ?? '').trim();
+        const planSha = String(p.plan_sha ?? card.detail.dispatch_plan_sha ?? '').trim();
+        if (!planFile || !planSha) {
+          throw new Error('aiu.dispatch requires plan_file and plan_sha');
+        }
+        if (!existsSync(planFile)) {
+          throw new Error(`aiu.dispatch plan_file not found: ${planFile}`);
+        }
+        const actualSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
+        if (actualSha !== planSha) {
+          throw new Error(`aiu.dispatch plan_sha mismatch: expected ${planSha}, got ${actualSha}`);
+        }
         const script = join(
           this.vendorDir,
           'task-ops',
@@ -1128,28 +1831,38 @@ export class ActionExecutor {
           'scripts',
           'dispatch.mjs',
         );
-        const args = [script, '--apply'];
-        if (typeof p.file === 'string') args.push('--file', p.file);
-        if (Array.isArray(p.extra_args)) {
-          for (const a of p.extra_args) args.push(String(a));
-        }
+        const args = [script, '--input', planFile, '--apply'];
         const res = await this.runCommandStrict('node', args, {
           cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
         });
-        return { receipt: { raw: parseJsonOrText(res.stdout) } };
+        const parsed = parseJsonOrText(res.stdout);
+        const outcome = String(parsed.outcome ?? '').toLowerCase();
+        if (outcome === 'blocked' || outcome === 'uncertain') {
+          throw new Error(`aiu.dispatch rejected with outcome=${outcome}`);
+        }
+        return {
+          receipt: { plan_file: planFile, plan_sha: planSha, outcome: outcome || 'ok', raw: parsed },
+        };
       }
 
       case 'job.choose': {
+        // P1-11: Never silently mark ok if no continuation handler is registered!
+        if (!this.continuation?.onChoice) {
+          throw new Error('No continuation handler registered for job.choose');
+        }
         const jobId = String(p.job_id ?? card.job_id ?? card.thread_key);
-        const option = String(p.option ?? req.choice);
-        await this.continuation?.onChoice?.(jobId, option, req.edits as Record<string, unknown> | undefined);
+        const option = String(p.option ?? p.choice ?? req.choice);
+        await this.continuation.onChoice(jobId, option, req.edits as Record<string, unknown> | undefined);
         return { receipt: { job_id: jobId, option } };
       }
 
       case 'job.resume': {
+        if (!this.continuation?.onChoice) {
+          throw new Error('No continuation handler registered for job.resume');
+        }
         const jobId = String(p.job_id ?? card.job_id ?? card.thread_key);
         const choice = String(p.choice ?? req.choice);
-        await this.continuation?.onChoice?.(jobId, choice, req.edits as Record<string, unknown> | undefined);
+        await this.continuation.onChoice(jobId, choice, req.edits as Record<string, unknown> | undefined);
         return { receipt: { job_id: jobId, choice } };
       }
 
@@ -1165,6 +1878,10 @@ export class ActionExecutor {
     }
   }
 
+  /**
+   * P0-02: Enforces >= 5 consecutive unedited approvals inside ONE SQLite transaction,
+   * enforces ALLOWED_GRANT_KINDS, and preserves same-day `used_today`/`used_day` on reissue.
+   */
   grant(
     kind: string,
     target: string,
@@ -1175,26 +1892,39 @@ export class ActionExecutor {
       throw new Error('Grant target cannot be empty');
     }
     if (!ALLOWED_GRANT_KINDS.has(kind)) {
-      throw new Error(`Grant kind "${kind}" is forbidden (mitigations and production PRs can never be granted)`);
+      throw new Error(
+        `Grant kind "${kind}" is forbidden (mitigations and production PRs can never be granted)`,
+      );
     }
     const grantKind = kind as GrantKind;
     if (!this.triggers.grants.allowed.includes(grantKind)) {
       throw new Error(`Grant kind "${kind}" is not enabled in triggers.yaml`);
     }
+
     const now = this.now();
+    const minStreak = Math.max(5, this.triggers.grants.offer_after_unedited);
     const ttlDays = opts?.ttlDays ?? this.triggers.grants.ttl_days;
     const dailyCap = opts?.dailyCap ?? this.triggers.grants.daily_cap ?? 10;
-    return this.db.upsertGrant(
-      {
-        kind: grantKind,
-        target: trimmedTarget,
-        granted_at: now,
-        expires_at: now + ttlDays * 86_400_000,
-        daily_cap: dailyCap,
-        used_today: 0,
-      },
-      now,
-    );
+
+    return this.db.transaction(() => {
+      const streak = this.db.getUneditedApprovalStreak(grantKind, trimmedTarget);
+      if (streak < minStreak) {
+        throw new Error(
+          `Grant requires at least ${minStreak} consecutive unedited approvals for ${grantKind} (${trimmedTarget}); current streak is ${streak}`,
+        );
+      }
+      return this.db.upsertGrant(
+        {
+          kind: grantKind,
+          target: trimmedTarget,
+          granted_at: now,
+          expires_at: now + ttlDays * 86_400_000,
+          daily_cap: dailyCap,
+          used_today: 0,
+        },
+        now,
+      );
+    });
   }
 
   revokeGrant(kind: GrantKind, target: string): boolean {
@@ -1202,17 +1932,18 @@ export class ActionExecutor {
   }
 
   /**
-   * Automatically executes a Ready card ONLY when ALL ops on its primary action are covered
-   * by active, unexpired, within-cap Grants in ALLOWED_GRANT_KINDS (never mitigation.* or git.push_pr).
+   * P0-02: Automatically executes a Ready card ONLY when:
+   * 1. ALL ops on primary action are allowed in ALLOWED_GRANT_KINDS (never mitigation.* / git.push_pr)
+   * 2. Freshness CAS succeeds (`status === 'fresh'`)
+   * 3. In ONE atomic SQLite transaction: card is STILL open at the SAME `payload_sha`,
+   *    ALL required grants are active & within daily_cap and consumed atomically, AND ledger claim is written!
    */
   async tryAutoExecuteWithGrant(card: Card): Promise<ExecuteResponse | null> {
     if (card.state !== 'open' || card.type !== 'ready') return null;
     const primary = card.buttons.find((b) => b.primary) ?? card.buttons[0];
     if (!primary?.ops || primary.ops.length === 0) return null;
 
-    const now = this.now();
     const requiredGrants: Array<{ kind: GrantKind; target: string }> = [];
-
     for (const op of primary.ops) {
       if (NEVER_GRANTABLE_OPS.has(op.op)) return null;
       const kind = op.grant_kind;
@@ -1225,58 +1956,148 @@ export class ActionExecutor {
         card.detail.service_id ??
         card.detail.sender_id;
       if (!target) return null;
-
-      const active = this.db.getActiveGrant(kind, target, now);
-      if (!active || active.used_today >= active.daily_cap) {
-        return null;
-      }
       requiredGrants.push({ kind, target });
     }
 
-    // Check Freshness CAS BEFORE consuming grant quota so stale cards don't waste daily_cap.
+    // Pre-validate ops before running freshness or touching quota
+    const req: ExecuteRequest = {
+      thread_key: card.thread_key,
+      choice: primary.id,
+      payload_sha: card.payload_sha,
+      via: 'grant',
+    };
+    try {
+      this.preValidateOps(primary.ops, card, req);
+    } catch {
+      return null;
+    }
+
+    // Freshness check BEFORE consuming any grant quota
     const cas = await this.checkFreshnessCas(card, primary.ops);
-    if (!cas.fresh) {
-      await this.cards.collapse(card.thread_key, cas.reason ?? '上下文已过期', {
+    if (cas.status === 'unavailable') {
+      return null;
+    }
+    if (cas.status === 'stale') {
+      await this.cards.collapse(card.thread_key, cas.reason, {
         countAsAutoCollapse: true,
+        expectedPayloadSha: card.payload_sha,
       });
       return null;
     }
 
-    // Consume quota for each unique (kind, target)
-    const uniqueGrants = new Map<string, { kind: GrantKind; target: string }>();
-    for (const rg of requiredGrants) {
-      uniqueGrants.set(`${rg.kind}:${rg.target}`, rg);
-    }
-    for (const rg of uniqueGrants.values()) {
-      const ok = this.db.consumeGrantQuota(rg.kind, rg.target, now);
-      if (!ok) return null;
+    const now = this.now();
+    const idemKey = computeIdemKey(card.thread_key, primary.id, card.payload_sha, null);
+    const ledgerId = `led_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+
+    // Atomic transaction: verify pinned card revision + consume ALL grant quotas + claim ledger!
+    const claimed = this.db.transaction(() => {
+      const latest = this.db.getCard(card.thread_key);
+      if (!latest || latest.state !== 'open' || latest.payload_sha !== card.payload_sha) {
+        return false;
+      }
+      if (this.db.getLedgerByIdemKey(idemKey) || this.db.getLedgerForRevision(card.thread_key, card.payload_sha)) {
+        return false;
+      }
+      const consumed = this.db.consumeAllGrantQuotas(requiredGrants, now);
+      if (!consumed) {
+        return false;
+      }
+      const inserted = this.db.insertLedgerIdempotent({
+        id: ledgerId,
+        thread_key: card.thread_key,
+        choice: primary.id,
+        ops: primary.ops!,
+        payload_sha: card.payload_sha,
+        idem_key: idemKey,
+        via: 'grant',
+        decided_at: now,
+        executed_at: null,
+        outcome: 'unknown',
+        receipt: { claiming: true },
+        undo: null,
+      });
+      return inserted.inserted;
+    });
+
+    if (!claimed) {
+      return null;
     }
 
-    return this.execute({
-      thread_key: card.thread_key,
-      choice: primary.id,
-      via: 'grant',
-    });
+    const execPromise = this.runExecutionPipeline(
+      card,
+      req,
+      primary.ops,
+      ledgerId,
+      idemKey,
+      'grant',
+      now,
+      true,
+    );
+    this.inflightByIdemKey.set(idemKey, execPromise);
+    try {
+      return await execPromise;
+    } finally {
+      this.inflightByIdemKey.delete(idemKey);
+    }
   }
 
+  /**
+   * P1-12: Per-effect idempotent undo:
+   * - Rejects empty or all-irreversible undo lists (`no_reversible_effects`) — NEVER marks `undone`!
+   * - Skips already-`undone` effects on retry so successful reversals are NEVER repeated.
+   * - Persists `undone: true` immediately after each individual reversal.
+   * - Marks `partial_undone` when some effects succeed and others fail, returning remaining count.
+   */
   async undo(ledgerId: string): Promise<UndoResult> {
     const ledger = this.db.getLedger(ledgerId);
     if (!ledger) {
       return { ok: false, results: [], error: `Ledger record not found: ${ledgerId}` };
     }
-    if (ledger.outcome === 'undone') {
-      return { ok: true, ledger, results: [] };
+
+    const descriptors: UndoDescriptor[] = (ledger.undo ?? []).map((d, idx) => ({
+      ...d,
+      id: d.id ?? `undo_${idx}_${d.op}`,
+    }));
+    const reversible = descriptors.filter((d) => !d.irreversible);
+
+    if (reversible.length === 0) {
+      return {
+        ok: false,
+        ledger,
+        results: [],
+        remaining_reversible: 0,
+        error: 'no_reversible_effects',
+      };
     }
 
-    const descriptors = [...(ledger.undo ?? [])].reverse();
+    if (ledger.outcome === 'undone' && reversible.every((d) => d.undone === true)) {
+      return { ok: true, ledger, results: [], remaining_reversible: 0 };
+    }
+
     const results: UndoResult['results'] = [];
 
-    for (const item of descriptors) {
+    // Process in reverse execution order; skip already-undone entries!
+    for (let i = descriptors.length - 1; i >= 0; i -= 1) {
+      const item = descriptors[i]!;
+      if (item.irreversible) continue;
+      if (item.undone) {
+        results.push({ id: item.id, op: item.op, ok: true, skipped: true });
+        continue;
+      }
+
       try {
         const detail = await this.undoSingleDescriptor(item);
-        results.push({ op: item.op, ok: true, detail });
+        item.undone = true;
+        item.undone_at = this.now();
+        results.push({ id: item.id, op: item.op, ok: true, detail });
+        // Persist per-entry reversal immediately so crash/partial failure never repeats this reversal!
+        this.db.updateLedgerResult(ledgerId, {
+          outcome: ledger.outcome,
+          undo: descriptors,
+        });
       } catch (err) {
         results.push({
+          id: item.id,
           op: item.op,
           ok: false,
           error: err instanceof Error ? err.message : String(err),
@@ -1284,19 +2105,26 @@ export class ActionExecutor {
       }
     }
 
-    const allOk = results.every((r) => r.ok);
+    const remaining = descriptors.filter((d) => !d.irreversible && !d.undone);
+    const anyUndone = descriptors.some((d) => !d.irreversible && d.undone);
+    const nextOutcome: LedgerOutcome =
+      remaining.length === 0 ? 'undone' : anyUndone ? 'partial_undone' : ledger.outcome;
+    const allOk = remaining.length === 0;
+
     const updatedLedger = this.db.updateLedgerResult(ledgerId, {
-      outcome: allOk ? 'undone' : ledger.outcome,
+      outcome: nextOutcome,
       receipt: {
         ...ledger.receipt,
         undo_results: results,
+        remaining_reversible: remaining.length,
       },
+      undo: descriptors,
     });
 
-    if (allOk) {
+    if (allOk || nextOutcome === 'partial_undone') {
       const now = this.now();
-      // Breaking unedited-approval streak on undo!
       const card = this.db.getCard(ledger.thread_key);
+      // Break unedited-approval streak whenever any effect is undone!
       for (const op of ledger.ops) {
         if (op.grant_kind && ALLOWED_GRANT_KINDS.has(op.grant_kind)) {
           const target =
@@ -1311,9 +2139,10 @@ export class ActionExecutor {
         }
       }
       await this.cards.markDone(ledger.thread_key, {
-        outcome: 'undone',
+        outcome: nextOutcome,
         ledgerId,
-        summaryLine: '已撤销',
+        summaryLine: allOk ? '已撤销' : `部分撤销（剩余 ${remaining.length} 项可重试）`,
+        expectedPayloadSha: ledger.payload_sha,
       });
     }
 
@@ -1325,7 +2154,10 @@ export class ActionExecutor {
       ok: allOk,
       ledger: updatedLedger ?? ledger,
       results,
-      ...(allOk ? {} : { error: 'One or more undo operations failed' }),
+      remaining_reversible: remaining.length,
+      ...(allOk
+        ? {}
+        : { error: nextOutcome === 'partial_undone' ? 'partial_undone' : 'undo_failed' }),
     };
   }
 
@@ -1336,8 +2168,19 @@ export class ActionExecutor {
       case 'feishu.reply':
       case 'feishu.send': {
         const messageId = String(p.message_id ?? '');
-        if (!messageId) return { skipped: true };
-        const args = ['im', 'messages', 'delete', '--message-id', messageId, '--as', 'user'];
+        if (!messageId) throw new Error('Missing message_id for Feishu message undo');
+        // P1-12: Verified lark-cli delete argv
+        const args = [
+          'im',
+          'messages',
+          'delete',
+          '--as',
+          'user',
+          '--params',
+          JSON.stringify({ message_id: messageId }),
+          '--yes',
+          '--json',
+        ];
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
         }
@@ -1347,10 +2190,9 @@ export class ActionExecutor {
 
       case 'git.draft_pr': {
         const prId = String(p.pr_id ?? '');
-        if (!prId) return { skipped: true };
+        if (!prId) throw new Error('Missing pr_id for Draft PR undo');
         const closeTpl = this.repos.defaults.pr_close ?? 'gh pr close {{pr_id}}';
-        const closeCmd = interpolateTemplate(closeTpl, { pr_id: prId });
-        const parts = splitShellArgs(closeCmd);
+        const parts = interpolateTemplateToArgv(closeTpl, { pr_id: prId });
         const bin = parts[0];
         if (!bin) throw new Error('Invalid pr_close template');
         const res = await this.runCommandStrict(bin, parts.slice(1), {
@@ -1362,7 +2204,7 @@ export class ActionExecutor {
       case 'meego.comment': {
         const url = String(p.url ?? '');
         const commentId = String(p.comment_id ?? '');
-        if (!url || !commentId) return { skipped: true };
+        if (!url || !commentId) throw new Error('Missing url or comment_id for Meego comment undo');
         const script = join(this.vendorDir, 'meego', 'meego_openapi.py');
         const res = await this.runCommandStrict('python3', [
           script,
@@ -1376,14 +2218,25 @@ export class ActionExecutor {
       }
 
       case 'todo.create': {
-        const taskId = String(p.task_id ?? '');
-        if (!taskId) return { skipped: true };
-        const args = ['task', 'delete', '--task-id', taskId];
+        const taskGuid = String(p.task_guid ?? p.task_id ?? '');
+        if (!taskGuid) throw new Error('Missing task_guid for task undo');
+        // P1-12: Verified lark-cli task delete argv
+        const args = [
+          'task',
+          'tasks',
+          'delete',
+          '--as',
+          'user',
+          '--params',
+          JSON.stringify({ task_guid: taskGuid }),
+          '--yes',
+          '--json',
+        ];
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
         }
         const res = await this.runCommandStrict('lark-cli', args);
-        return { deleted_task_id: taskId, raw: parseJsonOrText(res.stdout) };
+        return { deleted_task_guid: taskGuid, raw: parseJsonOrText(res.stdout) };
       }
 
       case 'config.bind_repo': {
@@ -1429,7 +2282,7 @@ export class ActionExecutor {
       }
 
       default:
-        return { skipped: true };
+        throw new Error(`Unsupported undo operation: ${desc.op}`);
     }
   }
 }

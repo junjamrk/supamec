@@ -2,29 +2,63 @@ import Foundation
 import UserNotifications
 
 /// Actionable UNUserNotificationCenter banners for local Interrupt cards.
-/// Safely no-ops when executed as an unbundled CLI binary (where UNUserNotificationCenter would abort).
+/// Safely guards bundle check when executed as an unbundled CLI binary and exposes `canNotify`
+/// so `StateProbe` reports accurate local notification capability to `spy-engine` (P1-19).
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
-    private let onExecute: @MainActor (String, String) -> Void
-    private let isAvailable: Bool
+    private let onExecute: @MainActor (String, String, String?) -> Void
+    private let isBundled: Bool
+    private var isAuthorized: Bool = false
     private var registeredCategories: Set<UNNotificationCategory> = []
 
-    init(onExecute: @escaping @MainActor (String, String) -> Void) {
+    var onAuthorizationChanged: (@MainActor (Bool) -> Void)?
+
+    /// True ONLY when running inside a valid `.app` bundle with `bundleIdentifier != nil`
+    /// AND macOS notification authorization has been granted.
+    var canNotify: Bool {
+        isBundled && isAuthorized
+    }
+
+    init(onExecute: @escaping @MainActor (String, String, String?) -> Void) {
         self.onExecute = onExecute
-        self.isAvailable =
+        self.isBundled =
             Bundle.main.bundleURL.pathExtension == "app"
             && Bundle.main.bundleIdentifier != nil
         super.init()
 
-        if isAvailable {
+        if isBundled {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
-            center.requestAuthorization(options: [.alert, .badge]) { _, _ in }
+            refreshAuthorizationStatus()
+            center.requestAuthorization(options: [.alert, .badge]) { [weak self] granted, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.updateAuthorized(granted)
+                    self.refreshAuthorizationStatus()
+                }
+            }
         }
     }
 
+    func refreshAuthorizationStatus() {
+        guard isBundled else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let allowed = settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+            Task { @MainActor [weak self] in
+                self?.updateAuthorized(allowed)
+            }
+        }
+    }
+
+    private func updateAuthorized(_ granted: Bool) {
+        guard isAuthorized != granted else { return }
+        isAuthorized = granted
+        onAuthorizationChanged?(canNotify)
+    }
+
     func notifyInterrupt(card: Card) {
-        guard isAvailable else { return }
+        guard canNotify else { return }
         let center = UNUserNotificationCenter.current()
 
         let primaryButton = card.buttons.first(where: { $0.isPrimary }) ?? card.buttons.first
@@ -64,9 +98,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content.body = card.lines.dropFirst().prefix(2).joined(separator: "\n")
         }
         content.categoryIdentifier = categoryId
+        // P0-01: Pin displayed payload_sha in notification userInfo
         content.userInfo = [
             "thread_key": card.threadKey,
-            "primary_choice": primaryButton?.id ?? ""
+            "primary_choice": primaryButton?.id ?? "",
+            "payload_sha": card.payloadSha ?? ""
         ]
 
         let request = UNNotificationRequest(
@@ -78,7 +114,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func removeNotification(threadKey: String) {
-        guard isAvailable else { return }
+        guard isBundled else { return }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [threadKey])
     }
 
@@ -97,6 +133,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     ) {
         let userInfo = response.notification.request.content.userInfo
         let threadKey = userInfo["thread_key"] as? String ?? response.notification.request.identifier
+        let rawSha = userInfo["payload_sha"] as? String
+        let payloadSha = (rawSha?.isEmpty == false) ? rawSha : nil
         let actionId = response.actionIdentifier
 
         let choice: String?
@@ -110,7 +148,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
         if let choice, !choice.isEmpty {
             Task { @MainActor [weak self] in
-                self?.onExecute(threadKey, choice)
+                self?.onExecute(threadKey, choice, payloadSha)
             }
         }
         completionHandler()

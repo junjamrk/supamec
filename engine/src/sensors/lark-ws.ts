@@ -55,6 +55,14 @@ export interface LarkWsSensorOptions {
   onError?: (err: unknown) => void;
 }
 
+export interface NormalizedMeetingEventIds {
+  meetingId: string;
+  vcMeetingId?: string;
+  calEventId?: string;
+  minuteToken?: string;
+  chatId?: string;
+}
+
 function parseActionValue(
   raw: CardActionCallbackPayload['action'],
 ): { thread_key: string; choice: string; payload_sha?: string } | null {
@@ -81,39 +89,70 @@ function parseActionValue(
   return {
     thread_key,
     choice,
-    payload_sha: typeof obj.payload_sha === 'string' ? obj.payload_sha : undefined,
+    payload_sha:
+      typeof obj.payload_sha === 'string' && obj.payload_sha.trim()
+        ? obj.payload_sha.trim()
+        : undefined,
   };
 }
 
-function extractMeetingId(payload: Record<string, unknown>): string {
+function firstNonEmptyString(values: unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+/**
+ * P1-13: Explicitly separates calendar event ID, VC meeting ID, minute token, and Feishu chat ID
+ * instead of conflating them into a single undifferentiated string.
+ */
+export function extractMeetingEventIds(payload: Record<string, unknown>): NormalizedMeetingEventIds {
   const event = (payload.event as Record<string, unknown> | undefined) ?? payload;
   const meeting = (event.meeting as Record<string, unknown> | undefined) ?? {};
-  const candidates: unknown[] = [
+  const minute = (event.minute as Record<string, unknown> | undefined) ?? {};
+
+  const vcMeetingId = firstNonEmptyString([
+    event.vc_meeting_id,
     event.meeting_id,
     meeting.id,
     meeting.meeting_id,
-    event.minute_token,
-    event.object_id,
-    event.topic,
-  ];
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim()) return c.trim();
-  }
-  return `meeting_${Date.now()}`;
-}
-
-function extractMinutesToken(payload: Record<string, unknown>): string {
-  const event = (payload.event as Record<string, unknown> | undefined) ?? payload;
-  const candidates: unknown[] = [
+    minute.meeting_id,
+  ]);
+  const calEventId = firstNonEmptyString([
+    event.cal_event_id,
+    event.calendar_event_id,
+    meeting.calendar_event_id,
+    event.event_id,
+  ]);
+  const minuteToken = firstNonEmptyString([
     event.minute_token,
     event.minutes_token,
-    (event.minute as Record<string, unknown> | undefined)?.token,
+    minute.token,
     event.token,
-  ];
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim()) return c.trim();
-  }
-  return '';
+  ]);
+  const rawChatId = firstNonEmptyString([
+    event.chat_id,
+    event.open_chat_id,
+    meeting.chat_id,
+    meeting.group_id,
+  ]);
+  const chatId = rawChatId && /^oc_/.test(rawChatId) ? rawChatId : undefined;
+
+  const meetingId =
+    vcMeetingId ??
+    calEventId ??
+    minuteToken ??
+    firstNonEmptyString([event.object_id, event.topic]) ??
+    `meeting_${Date.now()}`;
+
+  return {
+    meetingId,
+    vcMeetingId,
+    calEventId,
+    minuteToken,
+    chatId,
+  };
 }
 
 /**
@@ -144,12 +183,6 @@ export class LarkWsSensor {
     this.onError = opts.onError ?? (() => {});
   }
 
-  /**
-   * Starts the single long-connection WSClient registering:
-   * - `card.action.trigger`
-   * - `vc.meeting.participant_meeting_ended_v1`
-   * - `minutes.minute.generated_v1`
-   */
   async start(): Promise<boolean> {
     if (!this.appId || !this.appSecret) {
       return false;
@@ -195,8 +228,9 @@ export class LarkWsSensor {
 
   /**
    * Handles Feishu `card.action.trigger` callback:
-   * IMMEDIATELY returns toast `<3s` SLA, dispatches `execute()` asynchronously,
-   * and patches the Feishu card with the resulting state.
+   * - IMMEDIATELY returns toast `<3s` SLA.
+   * - P0-01: Forwards the displayed `payload_sha` into `execute()` so stale cards are rejected.
+   * - P1-20: Patches the Feishu card with the actual `res.outcome` (including failed/unknown/superseded).
    */
   handleCardAction(event: CardActionCallbackPayload): CardActionToastResponse {
     const parsed = parseActionValue(event.action);
@@ -213,12 +247,23 @@ export class LarkWsSensor {
         const res = await this.executor.execute({
           thread_key: parsed.thread_key,
           choice: parsed.choice,
+          payload_sha: parsed.payload_sha,
           via: 'feishu',
         });
-        const updatedCard = res.card ?? this.cards?.get(parsed.thread_key) ?? null;
-        const targetMsgId = messageId ?? updatedCard?.feishu_msg_id ?? null;
-        if (updatedCard && targetMsgId) {
-          await this.notifier.patchCard(targetMsgId, updatedCard);
+        const baseCard = res.card ?? this.cards?.get(parsed.thread_key) ?? null;
+        const targetMsgId = messageId ?? baseCard?.feishu_msg_id ?? null;
+        if (baseCard && targetMsgId) {
+          const cardForPatch: Card =
+            res.outcome && baseCard.detail.last_outcome !== res.outcome
+              ? {
+                  ...baseCard,
+                  detail: {
+                    ...baseCard.detail,
+                    last_outcome: res.outcome,
+                  },
+                }
+              : baseCard;
+          await this.notifier.patchCard(targetMsgId, cardForPatch);
         }
       } catch (err) {
         this.onError(err);
@@ -242,18 +287,18 @@ export class LarkWsSensor {
     type: 'vc.meeting.participant_meeting_ended_v1' | 'minutes.minute.generated_v1',
     payload: Record<string, unknown>,
   ): Promise<void> {
-    const meetingId = extractMeetingId(payload);
+    const ids = extractMeetingEventIds(payload);
+    const enrichedPayload: Record<string, unknown> = {
+      ...payload,
+      _normalized: ids,
+    };
     if (type === 'vc.meeting.participant_meeting_ended_v1') {
-      await this.onMeetingEnded?.(meetingId, payload);
+      await this.onMeetingEnded?.(ids.meetingId, enrichedPayload);
       return;
     }
-    const minutesToken = extractMinutesToken(payload);
-    await this.onMinutesGenerated?.(meetingId, minutesToken, payload);
+    await this.onMinutesGenerated?.(ids.meetingId, ids.minuteToken ?? '', enrichedPayload);
   }
 
-  /**
-   * Awaits all in-flight async card-action dispatches (helpful in tests and graceful shutdown).
-   */
   async flushPending(): Promise<void> {
     while (this.pending.size > 0) {
       await Promise.allSettled([...this.pending]);

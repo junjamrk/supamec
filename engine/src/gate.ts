@@ -151,13 +151,15 @@ export class Gate {
   }
 
   /**
-   * Handles alert ingestion with group_wait, atomic Single-Flight locking, and cooldown.
+   * Handles alert ingestion with persisted episode payload, fresh group_wait per episode,
+   * atomic Single-Flight locking, recovery suppression, and cooldown (P0-06).
    */
   ingestAlert(opts: {
     fp: string;
     jobId: string;
     scenario?: string;
     immediate?: boolean;
+    payload?: Record<string, unknown> | null;
     now?: number;
   }): GateAlertDecision {
     const now = opts.now ?? this.now();
@@ -167,33 +169,13 @@ export class Gate {
     return this.db.transaction(() => {
       const existing = this.db.getFingerprint(opts.fp);
 
-      if (!existing) {
-        if (groupWaitMs > 0 && !opts.immediate) {
-          const groupUntil = now + groupWaitMs;
-          const created = this.db.ensureFingerprint(opts.fp, scenario, groupUntil, now);
-          return { action: 'wait', fp: opts.fp, groupUntil, hits: created.hits };
-        }
-        this.db.ensureFingerprint(opts.fp, scenario, null, now);
-        const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario);
-        if (claim.claimed) {
-          return { action: 'claim', fp: opts.fp, jobId: opts.jobId, hits: claim.record.hits };
-        }
-        return {
-          action: 'merge',
-          fp: opts.fp,
-          reason: claim.record.inflight_job ? 'inflight' : 'cooldown',
-          hits: claim.record.hits,
-          inflightJob: claim.record.inflight_job,
-          cooldownUntil: claim.record.cooldown_until,
-        };
-      }
-
-      // Already inflight or inside cooldown -> run exact Single-Flight SQL which fails & increments hits.
+      // Already inflight or inside active cooldown -> atomic Single-Flight fails & increments hits.
       if (
-        existing.inflight_job !== null ||
-        (existing.cooldown_until !== null && existing.cooldown_until >= now)
+        existing &&
+        (existing.inflight_job !== null ||
+          (existing.cooldown_until !== null && existing.cooldown_until >= now))
       ) {
-        const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario);
+        const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario, opts.payload);
         return {
           action: 'merge',
           fp: opts.fp,
@@ -204,9 +186,15 @@ export class Gate {
         };
       }
 
-      // Still inside group_wait window -> accumulate hit and keep waiting.
-      if (!opts.immediate && existing.group_until !== null && now < existing.group_until) {
-        const updated = this.db.incrementFingerprintHits(opts.fp, now)!;
+      // Active pending group_wait window for the current episode -> accumulate hit and keep waiting.
+      if (
+        existing &&
+        existing.recovered_at === null &&
+        existing.group_until !== null &&
+        !opts.immediate &&
+        now < existing.group_until
+      ) {
+        const updated = this.db.incrementFingerprintHits(opts.fp, now, opts.payload)!;
         return {
           action: 'wait',
           fp: opts.fp,
@@ -215,8 +203,30 @@ export class Gate {
         };
       }
 
-      // Cooldown expired or group_wait elapsed -> attempt Single-Flight lock.
-      const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario);
+      // Brand-new episode (never seen, recovered, or cooldown expired without an active group_until).
+      const isNewEpisode =
+        !existing ||
+        existing.recovered_at !== null ||
+        existing.group_until === null ||
+        (existing.cooldown_until !== null && existing.cooldown_until < now);
+
+      if (isNewEpisode) {
+        if (groupWaitMs > 0 && !opts.immediate) {
+          const groupUntil = now + groupWaitMs;
+          const started = this.db.startFingerprintEpisode(
+            opts.fp,
+            scenario,
+            groupUntil,
+            now,
+            opts.payload,
+          );
+          return { action: 'wait', fp: opts.fp, groupUntil, hits: started.hits };
+        }
+        this.db.startFingerprintEpisode(opts.fp, scenario, null, now, opts.payload);
+      }
+
+      // Group wait elapsed or immediate -> attempt atomic Single-Flight lock.
+      const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario, opts.payload);
       if (claim.claimed) {
         return { action: 'claim', fp: opts.fp, jobId: opts.jobId, hits: claim.record.hits };
       }
@@ -236,16 +246,29 @@ export class Gate {
     jobId: string,
     scenario: string = 's2_soc',
     now: number = this.now(),
+    payload?: Record<string, unknown> | null,
   ): { claimed: boolean; record: FingerprintRecord } {
-    return this.db.claimFingerprint(fp, jobId, now, scenario);
+    return this.db.claimFingerprint(fp, jobId, now, scenario, payload);
   }
 
   flushDueGroupWaits(
     makeJobId: (fp: FingerprintRecord) => string,
     now: number = this.now(),
-  ): Array<{ fp: string; jobId: string; hits: number; scenario: string }> {
+  ): Array<{
+    fp: string;
+    jobId: string;
+    hits: number;
+    scenario: string;
+    payload: Record<string, unknown> | null;
+  }> {
     const due = this.db.listDueFingerprints(now);
-    const claimed: Array<{ fp: string; jobId: string; hits: number; scenario: string }> = [];
+    const claimed: Array<{
+      fp: string;
+      jobId: string;
+      hits: number;
+      scenario: string;
+      payload: Record<string, unknown> | null;
+    }> = [];
     for (const item of due) {
       const jobId = makeJobId(item);
       const res = this.db.claimFingerprint(item.fp, jobId, now, item.scenario);
@@ -255,19 +278,49 @@ export class Gate {
           jobId,
           hits: res.record.hits,
           scenario: item.scenario,
+          payload: res.record.payload ?? null,
         });
       }
     }
     return claimed;
   }
 
-  completeFingerprint(fp: string, now: number = this.now()): void {
+  /**
+   * Completes a fingerprint episode and enters cooldown.
+   * Supports both `completeFingerprint(fp, jobId, now)` (owner-checked P0-06) and legacy `completeFingerprint(fp, now)`.
+   */
+  completeFingerprint(fp: string, jobIdOrNow?: string | number, nowArg?: number): boolean {
     const cooldownMs = this.triggers.soc.cooldown_min * 60_000;
-    this.db.releaseFingerprint(fp, cooldownMs, now);
+    if (typeof jobIdOrNow === 'string') {
+      return this.db.releaseFingerprint(fp, cooldownMs, nowArg ?? this.now(), jobIdOrNow);
+    }
+    return this.db.releaseFingerprint(fp, cooldownMs, jobIdOrNow ?? this.now());
   }
 
-  cancelFingerprint(fp: string, now: number = this.now()): void {
-    this.db.clearFingerprintInflight(fp, now);
+  /**
+   * Owner-checked Single-Flight release (P0-06): only releases if `inflight_job = jobId`.
+   */
+  releaseSingleFlight(
+    fp: string,
+    jobId: string,
+    cooldownMs: number = 0,
+    now: number = this.now(),
+  ): boolean {
+    return this.db.releaseFingerprint(fp, cooldownMs, now, jobId);
+  }
+
+  /**
+   * P0-06: Cancels inflight work and pending `group_until` on alert recovery.
+   */
+  cancelFingerprint(fp: string, now: number = this.now(), expectedJobId?: string): boolean {
+    return this.db.markFingerprintRecovered(fp, now, expectedJobId);
+  }
+
+  recoverOrphanedClaims(
+    activeJobIds: ReadonlySet<string> = new Set(),
+    now: number = this.now(),
+  ): string[] {
+    return this.db.recoverOrphanedFingerprints(activeJobIds, now);
   }
 
   checkBudget(lane: BudgetLane, now: number = this.now()): BudgetCheckResult {

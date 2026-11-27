@@ -1,6 +1,13 @@
 import AppKit
 import Foundation
 
+private enum BookmarkVisualState {
+    case idle
+    case saving
+    case saved
+    case failed
+}
+
 /// Floating private meeting HUD panel.
 /// CRITICAL: `panel.sharingType = .none` hides this window completely from screen sharing and recordings.
 @MainActor
@@ -8,13 +15,14 @@ final class HUDController {
     private let panel: NSPanel
     private let contentView: HUDContentView
     private var currentWhisper: WhisperEntry?
+    private var bookmarkState: BookmarkVisualState = .idle
     private var fadeTask: Task<Void, Never>?
     private var isHovered: Bool = false
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
-    private let onBookmark: @MainActor (WhisperEntry) -> Void
+    private let onBookmark: @MainActor (WhisperEntry) async -> Bool
 
-    init(onBookmark: @escaping @MainActor (WhisperEntry) -> Void) {
+    init(onBookmark: @escaping @MainActor (WhisperEntry) async -> Bool) {
         self.onBookmark = onBookmark
         let initialRect = NSRect(x: 0, y: 0, width: 460, height: 74)
         let panel = NSPanel(
@@ -53,7 +61,8 @@ final class HUDController {
 
     func show(whisper: WhisperEntry) {
         currentWhisper = whisper
-        contentView.configure(whisper: whisper, expanded: isHovered, bookmarked: whisper.bookmarked ?? false)
+        bookmarkState = (whisper.bookmarked ?? false) ? .saved : .idle
+        contentView.configure(whisper: whisper, expanded: isHovered, bookmarkState: bookmarkState)
         layoutPanel(expanded: isHovered)
 
         panel.alphaValue = 0.0
@@ -78,23 +87,50 @@ final class HUDController {
         })
     }
 
+    /// P2-04: Awaits server-confirmed bookmark response BEFORE showing `"已记下 ✓"`.
+    /// On failure, displays an error hint and keeps the whisper selectable for retry.
     func bookmarkCurrentWhisper() {
-        guard var whisper = currentWhisper else { return }
-        whisper.bookmarked = true
-        currentWhisper = whisper
-        contentView.configure(whisper: whisper, expanded: isHovered, bookmarked: true)
-        onBookmark(whisper)
+        guard bookmarkState != .saving, let target = currentWhisper else { return }
+        bookmarkState = .saving
+        fadeTask?.cancel()
+        panel.alphaValue = 1.0
+        contentView.configure(whisper: target, expanded: isHovered, bookmarkState: .saving)
+
+        let targetId = target.id
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let confirmed = await self.onBookmark(target)
+            guard var active = self.currentWhisper, active.id == targetId else { return }
+
+            if confirmed {
+                active.bookmarked = true
+                self.currentWhisper = active
+                self.bookmarkState = .saved
+            } else {
+                active.bookmarked = false
+                self.currentWhisper = active
+                self.bookmarkState = .failed
+            }
+            self.contentView.configure(
+                whisper: active,
+                expanded: self.isHovered,
+                bookmarkState: self.bookmarkState
+            )
+            if !self.isHovered {
+                self.scheduleAutoFade()
+            }
+        }
     }
 
     private func handleHoverChanged(_ hovered: Bool) {
         isHovered = hovered
         guard let whisper = currentWhisper else { return }
-        contentView.configure(whisper: whisper, expanded: hovered, bookmarked: whisper.bookmarked ?? false)
+        contentView.configure(whisper: whisper, expanded: hovered, bookmarkState: bookmarkState)
         layoutPanel(expanded: hovered)
         if hovered {
             fadeTask?.cancel()
             panel.alphaValue = 1.0
-        } else {
+        } else if bookmarkState != .saving {
             scheduleAutoFade()
         }
     }
@@ -220,11 +256,24 @@ private final class HUDContentView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(whisper: WhisperEntry, expanded: Bool, bookmarked: Bool) {
+    func configure(whisper: WhisperEntry, expanded: Bool, bookmarkState: BookmarkVisualState) {
         let prefix = whisper.icon.isEmpty ? "" : "\(whisper.icon) "
         titleLabel.stringValue = "\(prefix)\(whisper.text)"
-        hintButton.title = bookmarked ? "★ 已记下" : "⌥⌘J 记下"
-        hintButton.contentTintColor = bookmarked ? .systemYellow : .secondaryLabelColor
+        switch bookmarkState {
+        case .idle:
+            hintButton.title = "⌥⌘J 记下"
+            hintButton.contentTintColor = .secondaryLabelColor
+        case .saving:
+            hintButton.title = "保存中…"
+            hintButton.contentTintColor = .secondaryLabelColor
+        case .saved:
+            hintButton.title = "★ 已记下 ✓"
+            hintButton.contentTintColor = .systemYellow
+        case .failed:
+            hintButton.title = "⚠ 失败·重试"
+            hintButton.contentTintColor = .systemOrange
+        }
+
         if let quote = whisper.sourceQuote, !quote.isEmpty, expanded {
             quoteLabel.stringValue = "出处：「\(quote)」"
             quoteLabel.isHidden = false

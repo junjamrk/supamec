@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Protocol
+from typing import Any, Callable, Iterator, Optional, Protocol, Sequence
 
 # Allow running both as `python3 ear/ear.py` and imported via `ear/tests`
 _EAR_DIR = str(Path(__file__).resolve().parent)
@@ -29,6 +29,7 @@ if _EAR_DIR not in sys.path:
 
 from grill import (  # noqa: E402
     CodexAppServerClient,
+    DEFAULT_GRILL_INSTRUCTIONS,
     GrillConfig,
     GrillEngine,
     TranscriptTurn,
@@ -39,8 +40,10 @@ SAMPLE_WIDTH_BYTES = 2
 ZERO_RMS_THRESHOLD = 1e-4
 ZERO_RMS_WINDOW_S = 10.0
 ZERO_RMS_ALERT_MESSAGE = "系统音频无输入，请检查屏幕与系统音频录制权限"
+THEM_NO_FRAME_ALERT_MESSAGE = "系统音频采集无帧输入（audiotee 未运行或已中断），请检查权限与会议进程"
 MEETING_SILENCE_END_S = 120.0
 MIN_ASR_CONFIDENCE = 0.5
+DEFAULT_MEETING_APPS: tuple[str, ...] = ("Lark", "Feishu", "zoom.us")
 
 
 def compute_pcm16_rms(pcm16: bytes) -> float:
@@ -58,6 +61,99 @@ def pcm16_duration_s(pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> float:
     if sample_rate <= 0:
         return 0.0
     return (len(pcm16) // SAMPLE_WIDTH_BYTES) / float(sample_rate)
+
+
+def _normalize_epoch_seconds(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    val = float(value)
+    return val / 1000.0 if val > 1e12 else val
+
+
+@dataclass(frozen=True)
+class EarRuntimeConfig:
+    """Resolved runtime config loaded from `--config-json` + CLI arguments (P1-15)."""
+
+    apps: tuple[str, ...] = DEFAULT_MEETING_APPS
+    grill_config: GrillConfig = field(default_factory=GrillConfig)
+
+
+def load_ear_config(
+    config_json: Optional[str] = None,
+    cli_app: Optional[str] = None,
+    cli_my_names: Optional[str] = None,
+) -> EarRuntimeConfig:
+    """Load meeting `apps`, `my_names`, and `grill` settings from a JSON file path or raw JSON string."""
+    raw_obj: dict[str, Any] = {}
+    if config_json:
+        trimmed = config_json.strip()
+        if trimmed.startswith("{"):
+            parsed = json.loads(trimmed)
+            if isinstance(parsed, dict):
+                raw_obj = parsed
+        elif os.path.exists(trimmed):
+            parsed = json.loads(Path(trimmed).read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw_obj = parsed
+
+    meeting_sec = raw_obj.get("meeting") if isinstance(raw_obj.get("meeting"), dict) else raw_obj
+    grill_sec = meeting_sec.get("grill") if isinstance(meeting_sec.get("grill"), dict) else {}
+    codex_sec = raw_obj.get("codex") if isinstance(raw_obj.get("codex"), dict) else {}
+
+    # Resolve meeting apps
+    apps_raw = meeting_sec.get("apps")
+    if isinstance(apps_raw, list):
+        apps = tuple(str(a).strip() for a in apps_raw if str(a).strip())
+    elif cli_app:
+        apps = tuple(a.strip() for a in cli_app.split(",") if a.strip())
+    else:
+        apps = DEFAULT_MEETING_APPS
+    # Explicit CLI --app overrides if config_json did not specify apps
+    if cli_app and not isinstance(apps_raw, list):
+        apps = tuple(a.strip() for a in cli_app.split(",") if a.strip())
+
+    # Resolve my_names
+    names_raw = meeting_sec.get("my_names")
+    if isinstance(names_raw, list) and names_raw:
+        my_names = tuple(str(n).strip() for n in names_raw if str(n).strip())
+    elif cli_my_names:
+        my_names = tuple(n.strip() for n in cli_my_names.split(",") if n.strip())
+    else:
+        my_names = ("我",)
+
+    defaults = GrillConfig()
+    reasoning_effort = str(
+        grill_sec.get("reasoning_effort")
+        or raw_obj.get("reasoning_effort")
+        or codex_sec.get("grill_reasoning_effort")
+        or defaults.reasoning_effort
+    )
+
+    grill_cfg = GrillConfig(
+        cadence_s=float(grill_sec.get("cadence_s", defaults.cadence_s)),
+        max_per_min=int(grill_sec.get("max_per_min", defaults.max_per_min)),
+        max_per_hour=int(grill_sec.get("max_per_hour", defaults.max_per_hour)),
+        topic_cooldown_min=float(grill_sec.get("topic_cooldown_min", defaults.topic_cooldown_min)),
+        min_conf=float(grill_sec.get("min_conf", defaults.min_conf)),
+        max_latency_s=float(grill_sec.get("max_latency_s", defaults.max_latency_s)),
+        my_names=my_names or ("我",),
+        reasoning_effort=reasoning_effort,
+    )
+    return EarRuntimeConfig(apps=apps, grill_config=grill_cfg)
+
+
+def load_grill_prompt(prompt_file: Optional[str] = None) -> str:
+    """Load the Grill system prompt from `--prompt-file`, defaulting to `engine/prompts/grill-meeting.md`."""
+    if prompt_file and os.path.exists(prompt_file):
+        text = Path(prompt_file).read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    default_path = Path(__file__).resolve().parent.parent / "engine" / "prompts" / "grill-meeting.md"
+    if default_path.exists():
+        text = default_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return DEFAULT_GRILL_INSTRUCTIONS
 
 
 @dataclass
@@ -97,25 +193,50 @@ class ZeroRMSMonitor:
 
 @dataclass
 class MeetingSilenceMonitor:
-    """Detects >=120s contiguous silence on the meeting process (`Them`) to signal meeting end."""
+    """Detects >=120s contiguous silence on `Them` ONLY AFTER the meeting is active (P1-14).
+
+    Arming rules:
+    - If `wait_for_audio=True`, stays unarmed until the first non-silent audio frame (`rms >= threshold`).
+    - If `meeting_started_at_s` is set (e.g. T-10 preload before meeting start), stays unarmed while
+      `timestamp_s < meeting_started_at_s` unless non-silent speech arrives early; once armed,
+      silence duration is counted strictly from the arming point forward.
+    - If neither `meeting_started_at_s` nor `wait_for_audio` is set, armed immediately.
+    """
 
     threshold: float = 1e-3
     duration_s: float = MEETING_SILENCE_END_S
+    meeting_started_at_s: Optional[float] = None
+    wait_for_audio: bool = False
 
+    _armed: bool = field(default=False, init=False)
+    _saw_audio: bool = field(default=False, init=False)
     _silence_started_at: Optional[float] = field(default=None, init=False)
     _ended_emitted: bool = field(default=False, init=False)
 
+    @property
+    def is_armed(self) -> bool:
+        return self._armed
+
     def observe(self, rms: float, timestamp_s: float) -> bool:
-        if rms < self.threshold:
-            if self._silence_started_at is None:
-                self._silence_started_at = timestamp_s
-            elif not self._ended_emitted and (timestamp_s - self._silence_started_at) >= self.duration_s:
-                self._ended_emitted = True
-                return True
+        if rms >= self.threshold:
+            self._saw_audio = True
+            self._armed = True
+            self._silence_started_at = None
+            self._ended_emitted = False
             return False
 
-        self._silence_started_at = None
-        self._ended_emitted = False
+        if not self._armed:
+            if self.wait_for_audio:
+                return False
+            if self.meeting_started_at_s is not None and timestamp_s < self.meeting_started_at_s:
+                return False
+            self._armed = True
+
+        if self._silence_started_at is None:
+            self._silence_started_at = timestamp_s
+        elif not self._ended_emitted and (timestamp_s - self._silence_started_at) >= self.duration_s:
+            self._ended_emitted = True
+            return True
         return False
 
 
@@ -336,49 +457,174 @@ class SmartTurnAdapter:
             return self._fallback.is_turn_complete(pcm16, silence_s, transcript)
 
 
-# MARK: - Audio Capture Sources
+# MARK: - Audio Capture Sources (P0-11: upstream makeusabrew/audiotee PID invocation)
+
+
+def resolve_process_pids(
+    apps: Sequence[str],
+    run_cmd: Optional[Callable[[list[str]], tuple[int, str]]] = None,
+) -> list[int]:
+    """Resolve meeting app names (e.g. `Lark`, `Feishu`, `zoom.us`) to live macOS PIDs."""
+    targets = [a.strip().lower() for a in apps if a and a.strip()]
+    if not targets:
+        return []
+
+    def _default_run(cmd: list[str]) -> tuple[int, str]:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+            return res.returncode, res.stdout
+        except Exception:
+            return 1, ""
+
+    runner = run_cmd or _default_run
+    pids: set[int] = set()
+
+    # Primary: `ps -axo pid=,comm=` reliably lists full app paths (e.g. .../Lark.app/Contents/MacOS/Lark)
+    rc, out = runner(["ps", "-axo", "pid=,comm="])
+    if rc == 0 and out:
+        for line in out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            comm = parts[1].strip().lower()
+            base = os.path.basename(comm)
+            if any(t == base or t in comm for t in targets):
+                pids.add(pid)
+
+    # Secondary fallback via pgrep if ps returned nothing
+    if not pids:
+        for app in apps:
+            cleaned = app.strip()
+            if not cleaned:
+                continue
+            code, pout = runner(["pgrep", "-i", "-f", cleaned])
+            if code == 0 and pout:
+                for token in pout.splitlines():
+                    tok = token.strip()
+                    if tok.isdigit():
+                        pids.add(int(tok))
+
+    return sorted(pids)
+
+
+def build_audiotee_command(
+    pids: Sequence[int],
+    audiotee_bin: str = "audiotee",
+    sample_rate: int = SAMPLE_RATE,
+) -> list[str]:
+    """Build valid upstream `makeusabrew/audiotee` CLI invocation (never unsupported flags)."""
+    cmd = [audiotee_bin, "--sample-rate", str(sample_rate)]
+    clean_pids = [int(p) for p in pids if int(p) > 0]
+    if clean_pids:
+        cmd.append("--include-processes")
+        cmd.extend(str(p) for p in clean_pids)
+    return cmd
 
 
 class AudioTeeCapture:
-    """Spawns `audiotee` targeting the meeting process to capture `Them` at 16kHz mono PCM16."""
+    """Spawns upstream `audiotee` targeting resolved meeting PIDs at 16kHz mono PCM16 (P0-11)."""
 
     def __init__(
         self,
-        process_name: str = "Lark",
+        apps: Optional[Sequence[str]] = None,
+        process_name: Optional[str] = None,
+        pids: Optional[Sequence[int]] = None,
         audiotee_bin: str = "audiotee",
         sample_rate: int = SAMPLE_RATE,
         chunk_ms: int = 200,
+        pid_resolver: Callable[[Sequence[str]], list[int]] = resolve_process_pids,
+        popen_fn: Callable[..., Any] = subprocess.Popen,
+        on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
-        self.process_name = process_name
+        if apps is not None:
+            self.apps = tuple(str(a).strip() for a in apps if str(a).strip())
+        elif process_name is not None:
+            self.apps = (process_name.strip(),) if process_name.strip() else ()
+        else:
+            self.apps = ()
+        self._explicit_pids = [int(p) for p in pids] if pids is not None else None
         self.audiotee_bin = audiotee_bin
         self.sample_rate = sample_rate
         self.chunk_bytes = int(sample_rate * SAMPLE_WIDTH_BYTES * (chunk_ms / 1000.0))
-        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._pid_resolver = pid_resolver
+        self._popen_fn = popen_fn
+        self._on_error = on_error
+        self._proc: Optional[Any] = None
+        self._stopped = False
+        self.last_command: list[str] = []
+
+    def resolve_command(self) -> list[str]:
+        if self._explicit_pids is not None:
+            pids = list(self._explicit_pids)
+        elif self.apps:
+            pids = self._pid_resolver(self.apps)
+            if not pids:
+                raise RuntimeError(f"未找到运行中的会议进程（{', '.join(self.apps)}），无法采集系统音频")
+        else:
+            pids = []
+        self.last_command = build_audiotee_command(
+            pids=pids,
+            audiotee_bin=self.audiotee_bin,
+            sample_rate=self.sample_rate,
+        )
+        return self.last_command
 
     def frames(self) -> Iterator[bytes]:
-        cmd = [
-            self.audiotee_bin,
-            "--process",
-            self.process_name,
-            "--sample-rate",
-            str(self.sample_rate),
-            "--channels",
-            "1",
-            "--format",
-            "pcm16",
-        ]
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert self._proc.stdout is not None
+        self._stopped = False
         try:
-            while True:
-                chunk = self._proc.stdout.read(self.chunk_bytes)
+            cmd = self.resolve_command()
+            self._proc = self._popen_fn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except Exception as exc:
+            msg = f"系统音频采集启动失败（audiotee）：{exc}"
+            if self._on_error is not None:
+                self._on_error(msg)
+            return
+
+        stdout = getattr(self._proc, "stdout", None)
+        if stdout is None:
+            if self._on_error is not None:
+                self._on_error("系统音频采集异常：audiotee stdout 不可用")
+            self.stop()
+            return
+
+        emitted_any = False
+        try:
+            while not self._stopped:
+                chunk = stdout.read(self.chunk_bytes)
                 if not chunk:
                     break
+                emitted_any = True
                 yield chunk
+        except Exception as exc:
+            if not self._stopped and self._on_error is not None:
+                self._on_error(f"系统音频读取失败：{exc}")
         finally:
+            rc: Optional[int] = None
+            if self._proc is not None:
+                rc = self._proc.poll()
+                if rc is None and not self._stopped:
+                    try:
+                        rc = self._proc.wait(timeout=0.5)
+                    except Exception:
+                        rc = self._proc.poll()
+            was_stopped = self._stopped
             self.stop()
+            if not was_stopped:
+                if rc is not None and rc != 0:
+                    msg = f"audiotee 异常退出（code={rc}），系统音频采集中断，请检查屏幕与系统音频录制权限"
+                elif not emitted_any:
+                    msg = "audiotee 静默退出且未输出任何音频帧，请检查屏幕与系统音频录制权限"
+                else:
+                    msg = "audiotee 音频流意外结束（EOF），系统音频采集已中断"
+                if self._on_error is not None:
+                    self._on_error(msg)
 
     def stop(self) -> None:
+        self._stopped = True
         if self._proc is not None:
             try:
                 self._proc.terminate()
@@ -389,6 +635,10 @@ class AudioTeeCapture:
                 except Exception:
                     pass
             self._proc = None
+
+
+# Alias for clarity with spec & review naming
+AudioTeeSource = AudioTeeCapture
 
 
 class MicrophoneCapture:
@@ -476,7 +726,7 @@ class _TrackBuffer:
 
 
 class DualTrackPipeline:
-    """Coordinates Them/Me audio tracks, 10s zero-RMS self-check, VAD/EOU/ASR, JSONL persistence, and Grill."""
+    """Coordinates Them/Me audio tracks, zero-RMS + frame-gap health checks, VAD/EOU/ASR, JSONL, and Grill."""
 
     def __init__(
         self,
@@ -494,6 +744,9 @@ class DualTrackPipeline:
         min_asr_confidence: float = MIN_ASR_CONFIDENCE,
         zero_rms_window_s: float = ZERO_RMS_WINDOW_S,
         silence_end_s: float = MEETING_SILENCE_END_S,
+        meeting_started_at_s: Optional[float] = None,
+        wait_for_audio: bool = False,
+        started_monitoring_at_s: Optional[float] = None,
     ) -> None:
         self.meeting_id = meeting_id
         self.meeting_dir = Path(meeting_dir)
@@ -509,40 +762,78 @@ class DualTrackPipeline:
         self.on_transcript = on_transcript
         self.on_meeting_ended = on_meeting_ended
         self.min_asr_confidence = min_asr_confidence
+        self.zero_rms_window_s = zero_rms_window_s
 
         self.zero_rms_monitor = ZeroRMSMonitor(duration_s=zero_rms_window_s)
-        self.silence_monitor = MeetingSilenceMonitor(duration_s=silence_end_s)
+        self.silence_monitor = MeetingSilenceMonitor(
+            duration_s=silence_end_s,
+            meeting_started_at_s=_normalize_epoch_seconds(meeting_started_at_s),
+            wait_for_audio=wait_for_audio,
+        )
         self._buffers: dict[str, _TrackBuffer] = {"them": _TrackBuffer(), "me": _TrackBuffer()}
         self._lock = threading.Lock()
+        self._them_started_at_s: Optional[float] = started_monitoring_at_s
+        self._last_them_frame_at_s: Optional[float] = None
+        self._them_health_alerted = False
+
+    def _emit_ear_status(self, ok: bool, alert: Optional[str] = None, ended: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
+        if alert is not None:
+            payload["alert"] = alert
+        if ended:
+            payload["ended"] = True
+        if self.engine_client is not None:
+            self.engine_client.post_ear_status(self.meeting_id, ok=ok, alert=alert, ended=ended)
+        if self.on_ear_status is not None:
+            self.on_ear_status(payload)
+        return payload
+
+    def report_them_failure(self, alert: str) -> Optional[dict[str, Any]]:
+        """Immediately report `Them` capture startup failure / unexpected exit while keeping `Me` alive (P0-11)."""
+        with self._lock:
+            if self._them_health_alerted:
+                return None
+            self._them_health_alerted = True
+        return self._emit_ear_status(ok=False, alert=alert)
+
+    def check_them_health(self, now_s: float) -> Optional[dict[str, Any]]:
+        """Independent frame-gap watchdog: alerts if no `Them` PCM frame arrived for >= 10s (P0-11)."""
+        should_alert = False
+        with self._lock:
+            if self._them_started_at_s is None:
+                self._them_started_at_s = now_s
+                return None
+            anchor = self._last_them_frame_at_s if self._last_them_frame_at_s is not None else self._them_started_at_s
+            if not self._them_health_alerted and (now_s - anchor) >= self.zero_rms_window_s:
+                self._them_health_alerted = True
+                should_alert = True
+        if should_alert:
+            return self._emit_ear_status(ok=False, alert=THEM_NO_FRAME_ALERT_MESSAGE)
+        return None
 
     def process_frame(self, track: str, pcm16: bytes, timestamp_s: float) -> Optional[TranscriptTurn]:
         """Ingest one PCM16 audio chunk for `them` or `me` track."""
         if track not in ("them", "me"):
             raise ValueError(f"Unsupported track: {track}")
 
+        status_to_emit: Optional[dict[str, Any]] = None
+        recovered_them_health = False
+        silence_ended = False
+        commit_args: Optional[tuple[bytes, float, float]] = None
+
         with self._lock:
             rms = compute_pcm16_rms(pcm16)
             if track == "them":
-                status_event = self.zero_rms_monitor.observe(rms, timestamp_s)
-                if status_event is not None:
-                    status_payload = {"meeting_id": self.meeting_id, **status_event}
-                    if self.engine_client is not None:
-                        self.engine_client.post_ear_status(
-                            self.meeting_id,
-                            ok=bool(status_event["ok"]),
-                            alert=status_event.get("alert"),
-                        )
-                    if self.on_ear_status is not None:
-                        self.on_ear_status(status_payload)
+                if self._them_started_at_s is None:
+                    self._them_started_at_s = timestamp_s
+                self._last_them_frame_at_s = timestamp_s
+                if self._them_health_alerted and rms >= ZERO_RMS_THRESHOLD:
+                    self._them_health_alerted = False
+                    recovered_them_health = True
 
+                status_to_emit = self.zero_rms_monitor.observe(rms, timestamp_s)
                 if self.silence_monitor.observe(rms, timestamp_s):
-                    ended_payload = {"meeting_id": self.meeting_id, "ok": True, "ended": True}
-                    if self.engine_client is not None:
-                        self.engine_client.post_ear_status(self.meeting_id, ok=True, ended=True)
-                    if self.on_ear_status is not None:
-                        self.on_ear_status(ended_payload)
-                    if self.on_meeting_ended is not None:
-                        self.on_meeting_ended(self.meeting_id)
+                    silence_ended = True
 
             buf = self._buffers[track]
             is_speech = self.vad.is_speech(pcm16, SAMPLE_RATE)
@@ -552,22 +843,35 @@ class DualTrackPipeline:
                     buf.started_at_s = timestamp_s
                 buf.pcm.extend(pcm16)
                 buf.last_speech_at_s = timestamp_s
-                return None
+            elif buf.started_at_s is not None and buf.last_speech_at_s is not None:
+                silence_s = max(0.0, timestamp_s - buf.last_speech_at_s)
+                if self.eou.is_turn_complete(bytes(buf.pcm), silence_s):
+                    commit_args = (bytes(buf.pcm), buf.started_at_s, buf.last_speech_at_s)
+                    self._buffers[track] = _TrackBuffer()
+                else:
+                    buf.pcm.extend(pcm16)
 
-            if buf.started_at_s is None or buf.last_speech_at_s is None:
-                return None
+        if recovered_them_health and (status_to_emit is None or status_to_emit.get("ok")):
+            self._emit_ear_status(ok=True)
+        if status_to_emit is not None:
+            self._emit_ear_status(
+                ok=bool(status_to_emit["ok"]),
+                alert=status_to_emit.get("alert"),
+            )
 
-            silence_s = max(0.0, timestamp_s - buf.last_speech_at_s)
-            if not self.eou.is_turn_complete(bytes(buf.pcm), silence_s):
-                buf.pcm.extend(pcm16)
-                return None
+        committed: Optional[TranscriptTurn] = None
+        if commit_args is not None:
+            committed = self._transcribe_and_commit(track, *commit_args)
 
-            audio_bytes = bytes(buf.pcm)
-            started_s = buf.started_at_s
-            ended_s = buf.last_speech_at_s
-            self._buffers[track] = _TrackBuffer()
+        if silence_ended:
+            # P1-14: Flush ALL uncommitted buffered speech BEFORE posting `ended: true`
+            self.flush("them", timestamp_s)
+            self.flush("me", timestamp_s)
+            self._emit_ear_status(ok=True, ended=True)
+            if self.on_meeting_ended is not None:
+                self.on_meeting_ended(self.meeting_id)
 
-        return self._transcribe_and_commit(track, audio_bytes, started_s, ended_s)
+        return committed
 
     def flush(self, track: str, timestamp_s: float) -> Optional[TranscriptTurn]:
         """Force-flush any buffered utterance for `track`."""
@@ -623,7 +927,7 @@ class DualTrackPipeline:
         return turn
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AIU-SPY local dual-track meeting audio & Grill pipeline")
     parser.add_argument("--meeting-id", required=True, help="Meeting identifier")
     parser.add_argument("--meeting-dir", required=True, help="Directory for transcript.jsonl & artifacts")
@@ -635,15 +939,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Path to preloaded context.md (<=3k tokens)",
     )
-    parser.add_argument("--app", default="Lark", help="Target meeting process name for audiotee")
-    parser.add_argument("--my-names", default="", help="Comma-separated names for 🎯 mentioned detection")
+    parser.add_argument("--config-json", default=None, help="Path to JSON config file or inline JSON string")
+    parser.add_argument("--prompt-file", default=None, help="Path to Grill system prompt file")
+    parser.add_argument("--started-at", type=float, default=None, help="Meeting start epoch ms/s for arming silence end")
+    parser.add_argument("--wait-for-audio", action="store_true", help="Arm silence termination only after first non-silent audio")
+    parser.add_argument("--app", default=None, help="Comma-separated meeting process names for audiotee PID lookup")
+    parser.add_argument("--my-names", default=None, help="Comma-separated names for 🎯 mentioned detection")
     parser.add_argument("--no-grill", action="store_true", help="Transcribe only (unscheduled meeting mode)")
     parser.add_argument("--asr", choices=("sensevoice", "mlx-whisper"), default="sensevoice")
     parser.add_argument("--sensevoice-model", default=os.environ.get("SPY_SENSEVOICE_MODEL", ""))
     parser.add_argument("--sensevoice-tokens", default=os.environ.get("SPY_SENSEVOICE_TOKENS", ""))
     parser.add_argument("--silero-vad-model", default=os.environ.get("SPY_SILERO_VAD_MODEL", ""))
     parser.add_argument("--smart-turn-model", default=os.environ.get("SPY_SMART_TURN_MODEL", ""))
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    runtime_cfg = load_ear_config(
+        config_json=args.config_json,
+        cli_app=args.app,
+        cli_my_names=args.my_names,
+    )
+    grill_prompt = load_grill_prompt(args.prompt_file)
 
     engine = EngineHttpClient(base_url=args.engine_url)
     context_md = ""
@@ -662,12 +982,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     grill_engine: Optional[GrillEngine] = None
     app_server: Optional[CodexAppServerClient] = None
     if not args.no_grill:
-        names = tuple(n.strip() for n in args.my_names.split(",") if n.strip()) or ("我",)
-        app_server = CodexAppServerClient()
+        app_server = CodexAppServerClient(
+            reasoning_effort=runtime_cfg.grill_config.reasoning_effort,
+            system_instructions=grill_prompt,
+            read_timeout_s=max(0.5, runtime_cfg.grill_config.max_latency_s - 0.3),
+        )
         grill_engine = GrillEngine(
             meeting_id=args.meeting_id,
             backend=app_server,
-            config=GrillConfig(my_names=names),
+            config=runtime_cfg.grill_config,
             context_md=context_md,
             on_whisper=lambda w: engine.post_whisper(args.meeting_id, w),
         )
@@ -683,9 +1006,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         grill_enabled=not args.no_grill,
         engine_client=engine,
         on_meeting_ended=lambda _mid: stop_event.set(),
+        meeting_started_at_s=args.started_at,
+        wait_for_audio=args.wait_for_audio,
+        started_monitoring_at_s=time.time(),
     )
 
-    them_capture = AudioTeeCapture(process_name=args.app)
+    them_capture = AudioTeeCapture(
+        apps=runtime_cfg.apps,
+        on_error=pipeline.report_them_failure,
+    )
     me_capture = MicrophoneCapture()
 
     def _pump(track: str, source: Any) -> None:
@@ -694,8 +1023,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if stop_event.is_set():
                     break
                 pipeline.process_frame(track, chunk, time.time())
-        except Exception:
-            pass
+        except Exception as exc:
+            if track == "them":
+                pipeline.report_them_failure(f"系统音频采集线程异常：{exc}")
 
     t_them = threading.Thread(target=_pump, args=("them", them_capture), daemon=True)
     t_me = threading.Thread(target=_pump, args=("me", me_capture), daemon=True)
@@ -704,6 +1034,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         while not stop_event.is_set() and (t_them.is_alive() or t_me.is_alive()):
+            pipeline.check_them_health(time.time())
             stop_event.wait(timeout=0.5)
     except KeyboardInterrupt:
         pass

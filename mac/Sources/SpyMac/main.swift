@@ -12,28 +12,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var streamTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let probe = StateProbe(client: client)
-        self.stateProbe = probe
-
-        let notifier = Notifier { [weak self] threadKey, choice in
-            self?.performExecute(threadKey: threadKey, choice: choice)
+        let notifier = Notifier { [weak self] threadKey, choice, payloadSha in
+            self?.performExecute(threadKey: threadKey, choice: choice, payloadSha: payloadSha)
         }
         self.notifier = notifier
 
-        let hud = HUDController { [weak self] whisper in
-            guard let self else { return }
-            let client = self.client
-            Task.detached {
-                try? await client.bookmarkWhisper(meetingId: whisper.meetingId, whisper: whisper)
+        // P1-19: Include real `can_notify` capability in every StateProbe heartbeat
+        let probe = StateProbe(
+            client: client,
+            canNotifyProvider: { [weak notifier] in
+                notifier?.canNotify ?? false
             }
+        )
+        self.stateProbe = probe
+        notifier.onAuthorizationChanged = { [weak probe] _ in
+            probe?.reportNow()
+        }
+
+        // P2-04: Return confirmed server bookmark status to HUD before showing success
+        let hud = HUDController { [weak self] whisper in
+            guard let self else { return false }
+            return await self.client.bookmarkWhisper(meetingId: whisper.meetingId, whisper: whisper)
         }
         self.hud = hud
 
         let popover = MenuPopoverController(
             store: store,
             engineURL: client.baseURL,
-            onExecute: { [weak self] key, choice in
-                self?.performExecute(threadKey: key, choice: choice)
+            onExecute: { [weak self] key, choice, payloadSha in
+                self?.performExecute(threadKey: key, choice: choice, payloadSha: payloadSha)
             },
             onUndo: { [weak self] ledgerId in
                 self?.performUndo(ledgerId: ledgerId)
@@ -72,6 +79,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshAll() {
         let client = self.client
         Task { [weak self] in
+            if let health = await client.fetchHealth() {
+                await MainActor.run {
+                    guard let self else { return }
+                    if let badge = health.badge {
+                        self.store.badge = badge
+                    }
+                    let alertActive = (health.earAlert ?? health.badge?.earAlert) == true
+                    if alertActive {
+                        self.store.earAlert = health.earAlertMessage
+                            ?? self.store.earAlert
+                            ?? "系统音频无输入，请检查屏幕与系统音频录制权限"
+                    } else if health.earAlert == false {
+                        self.store.earAlert = nil
+                    }
+                    self.menuPopover?.updateStatusBarAppearance()
+                }
+            }
             if let cards = try? await client.fetchCards() {
                 await MainActor.run {
                     guard let self else { return }
@@ -94,7 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuPopover?.updateStatusBarAppearance()
             if card.channel == "interrupt" && card.state == "open" {
                 let snap = stateProbe?.latestSnapshot
-                let isLocalMacEligible = snap.map { !$0.locked && $0.idle < 60 && !$0.inMeeting } ?? true
+                let isLocalMacEligible = snap.map {
+                    $0.canNotify && !$0.locked && $0.idle < 60 && !$0.inMeeting
+                } ?? (notifier?.canNotify ?? false)
                 if isLocalMacEligible {
                     notifier?.notifyInterrupt(card: card)
                 }
@@ -111,7 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hud?.show(whisper: whisper)
         case .badge(let counts):
             store.badge = counts
-            if !counts.earAlert {
+            if counts.earAlert {
+                if store.earAlert == nil {
+                    store.earAlert = "系统音频无输入，请检查屏幕与系统音频录制权限"
+                }
+            } else {
                 store.earAlert = nil
             }
             menuPopover?.updateStatusBarAppearance()
@@ -123,17 +153,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func performExecute(threadKey: String, choice: String) {
+    private func performExecute(threadKey: String, choice: String, payloadSha: String?) {
         let client = self.client
+        let effectiveSha = payloadSha ?? store.cardsByKey[threadKey]?.payloadSha
         Task { [weak self] in
             do {
-                let res = try await client.execute(threadKey: threadKey, choice: choice)
+                let res = try await client.execute(
+                    threadKey: threadKey,
+                    choice: choice,
+                    payloadSha: effectiveSha
+                )
                 await MainActor.run {
                     guard let self else { return }
                     if let card = res.card {
                         self.store.upsertCard(card)
                     }
-                    self.store.statusToast = res.ok ? "已完成 ✓" : (res.collapseReason ?? res.error ?? "未执行")
+                    if res.superseded == true {
+                        self.store.statusToast = "卡片已更新，请查看最新版后再操作"
+                    } else if res.ok {
+                        self.store.statusToast = "已完成 ✓"
+                    } else {
+                        self.store.statusToast = res.collapseReason ?? res.error ?? "未执行"
+                    }
                     self.menuPopover?.updateStatusBarAppearance()
                     self.refreshAll()
                 }
@@ -149,10 +190,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let client = self.client
         Task { [weak self] in
             do {
-                try await client.undo(ledgerId: ledgerId)
+                let res = try await client.undo(ledgerId: ledgerId)
                 await MainActor.run {
-                    self?.store.statusToast = "已撤销 ✓"
-                    self?.refreshAll()
+                    guard let self else { return }
+                    if let updated = res.ledger {
+                        self.store.upsertLedger(updated)
+                    }
+                    if res.ledger?.outcome == "partial_undone" {
+                        self.store.statusToast = "部分撤销成功，仍有可撤销项"
+                    } else if res.ok {
+                        self.store.statusToast = "已撤销 ✓"
+                    } else {
+                        self.store.statusToast = "撤销失败：\(res.error ?? "服务端拒绝")"
+                    }
+                    self.refreshAll()
                 }
             } catch {
                 await MainActor.run {

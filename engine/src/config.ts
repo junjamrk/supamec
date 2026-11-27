@@ -65,7 +65,8 @@ export const ReposConfigSchema = z.object({
     .object({
       base_branch: z.string().default('main'),
       worktree_root: z.string().default('~/.aiu-spy/worktrees'),
-      max_fix_rounds: z.number().int().min(1).max(5).default(2),
+      // P0-05: hard maximum of 2 repair rounds per master plan reliability invariant
+      max_fix_rounds: z.number().int().min(1).max(2).default(2),
       stall_timeout_s: z.number().int().positive().default(300),
       pr_create: z
         .string()
@@ -89,11 +90,13 @@ export const TriggersConfigSchema = z.object({
     .object({
       workday: z.string().default('09:00-21:00'),
       p0_only_outside: z.boolean().default(true),
+      timezone: z.string().default('Asia/Shanghai').optional(),
     })
     .default({}),
   feishu: z
     .object({
       app_profile: z.string().default('aiu-spy'),
+      self_user_id: z.string().optional(),
       poll_interval_s: z.number().positive().default(20),
       at_me_sweep_s: z.number().positive().default(120),
       vip_feed_group: z.string().default('VIP'),
@@ -139,6 +142,9 @@ export const TriggersConfigSchema = z.object({
       only_assigned_to_me: z.boolean().default(true),
       skip_if_human_activity: z.boolean().default(true),
       reconcile_min: z.number().positive().default(10),
+      user_key: z.string().optional(),
+      requester_email: z.string().optional(),
+      allow_local_caller: z.boolean().optional(),
     })
     .default({}),
   meeting: z
@@ -162,6 +168,8 @@ export const TriggersConfigSchema = z.object({
     .object({
       interrupt_remote: z.enum(['feishu', 'webpush']).default('feishu'),
       mac_idle_s: z.number().positive().default(60),
+      // P1-19: expire stale Mac heartbeats so Interrupt falls back to remote
+      mac_heartbeat_stale_s: z.number().positive().default(20).optional(),
       interrupt_per_workday: z.number().int().min(0).default(3),
       calibrate_days: z.number().int().min(0).default(3),
       calibrate_min_samples: z.number().int().min(0).default(10),
@@ -175,7 +183,8 @@ export const TriggersConfigSchema = z.object({
     .default({}),
   grants: z
     .object({
-      offer_after_unedited: z.number().int().positive().default(5),
+      // P0-02: Earned Grant requires at least 5 consecutive unedited approvals
+      offer_after_unedited: z.number().int().min(5).default(5),
       ttl_days: z.number().int().positive().default(30),
       daily_cap: z.number().int().positive().default(10).optional(),
       allowed: z
@@ -199,6 +208,7 @@ export const TriggersConfigSchema = z.object({
     .object({
       bind: z.string().default('127.0.0.1:7788'),
       tailscale_serve: z.boolean().default(true),
+      public_base_url: z.string().optional(),
     })
     .default({}),
   codex: z

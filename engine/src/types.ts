@@ -13,7 +13,7 @@ export type JobState =
   | 'cancelled';
 
 export type DecisionVia = 'mac' | 'web' | 'feishu' | 'grant';
-export type LedgerOutcome = 'ok' | 'failed' | 'unknown' | 'undone';
+export type LedgerOutcome = 'ok' | 'failed' | 'unknown' | 'undone' | 'partial_undone';
 
 export type GrantKind =
   | 'feishu.simple_reply'
@@ -63,6 +63,21 @@ export interface CardButton {
   style?: 'primary' | 'default' | 'danger';
   ops?: ExecutionOp[];
   action?: 'execute' | 'open_detail' | 'handoff_terminal' | 'dismiss' | 'less_like_this' | 'grant_offer';
+  url?: string;
+}
+
+export interface DeliverableSpec {
+  service_id: string;
+  repo_path: string;
+  worktree_path: string;
+  branch: string;
+  base_branch: string;
+  head_sha: string;
+  base_sha: string;
+  diff_stat: { files: number; insertions: number; deletions: number };
+  diff: string;
+  pr_title: string;
+  pr_body: string;
 }
 
 export interface GrillQuestion {
@@ -91,6 +106,8 @@ export interface CardDetail {
   worktree_path?: string;
   branch?: string;
   base_branch?: string;
+  candidate_sha?: string;
+  base_sha?: string;
   service_id?: string;
   meego_url?: string;
   meego_id?: string;
@@ -104,7 +121,22 @@ export interface CardDetail {
   questions?: GrillQuestion[];
   grill_round?: number;
   spec_markdown?: string;
+  spec_stage?: 'grill' | 'spec_review' | 'implementing' | 'pr_ready';
+  deliverables?: DeliverableSpec[];
+  dispatch_plan_file?: string;
+  dispatch_plan_sha?: string;
+  resume_after_bind?: {
+    job_id: string;
+    scenario: JobScenario;
+    payload: Record<string, unknown>;
+  };
   meeting_id?: string;
+  meeting_chat_id?: string;
+  meeting_vc_id?: string;
+  meeting_cal_event_id?: string;
+  meeting_minute_token?: string;
+  reconciled_from_minutes?: boolean;
+  open_url?: string;
   collapse_reason?: string;
   last_outcome?: LedgerOutcome;
   last_ledger_id?: string;
@@ -116,10 +148,14 @@ export interface CardDetail {
     after_msg_id?: string;
     meego_url?: string;
     expected_meego_status?: string;
+    expected_assignee?: string;
     alert_fp?: string;
     worktree_path?: string;
+    repo_path?: string;
+    branch?: string;
     base_branch?: string;
     main_head_sha?: string;
+    candidate_sha?: string;
   };
 }
 
@@ -163,6 +199,8 @@ export interface FingerprintRecord {
   hits: number;
   first_seen: number;
   last_seen: number;
+  payload?: Record<string, unknown> | null;
+  recovered_at?: number | null;
 }
 
 export interface JobRecord {
@@ -181,9 +219,13 @@ export interface JobRecord {
 }
 
 export interface UndoDescriptor {
+  id?: string;
   op: OpType;
   params: Record<string, unknown>;
   receipt: Record<string, unknown>;
+  undone?: boolean;
+  undone_at?: number;
+  irreversible?: boolean;
 }
 
 export interface LedgerRecord {
@@ -216,6 +258,9 @@ export interface WaitRecord {
   after_msg_id: string;
   deadline: number;
   nudged: number;
+  target_user?: string | null;
+  thread_id?: string | null;
+  sent_at?: number | null;
 }
 
 export interface PolicyRecord {
@@ -231,6 +276,7 @@ export interface UserStateSnapshot {
   locked: boolean;
   focus: string;
   in_meeting: boolean;
+  can_notify?: boolean;
   updated_at: number;
 }
 
@@ -241,6 +287,10 @@ export interface MeetingRecord {
   ended_at: number | null;
   dir: string;
   whispers: number;
+  chat_id?: string | null;
+  vc_meeting_id?: string | null;
+  minute_token?: string | null;
+  active_at?: number | null;
 }
 
 export type WhisperKind = 'conflict' | 'gap' | 'owner' | 'mentioned';
@@ -273,8 +323,10 @@ export interface TranscriptEntry {
 export interface ExecuteRequest {
   thread_key: string;
   choice: string;
+  payload_sha?: string;
   edits?: {
     draft?: string;
+    spec_markdown?: string;
     answers?: Record<string, string>;
     [key: string]: unknown;
   };
@@ -284,6 +336,7 @@ export interface ExecuteRequest {
 export interface ExecuteResponse {
   ok: boolean;
   deduped?: boolean;
+  superseded?: boolean;
   collapsed?: boolean;
   collapse_reason?: string;
   ledger_id: string;
@@ -353,9 +406,11 @@ export interface TriggersConfig {
   active_hours: {
     workday: string;
     p0_only_outside: boolean;
+    timezone?: string;
   };
   feishu: {
     app_profile: string;
+    self_user_id?: string;
     poll_interval_s: number;
     at_me_sweep_s: number;
     vip_feed_group: string;
@@ -389,6 +444,9 @@ export interface TriggersConfig {
     only_assigned_to_me: boolean;
     skip_if_human_activity: boolean;
     reconcile_min: number;
+    user_key?: string;
+    requester_email?: string;
+    allow_local_caller?: boolean;
   };
   meeting: {
     preload_min: number;
@@ -406,6 +464,7 @@ export interface TriggersConfig {
   delivery: {
     interrupt_remote: 'feishu' | 'webpush';
     mac_idle_s: number;
+    mac_heartbeat_stale_s?: number;
     interrupt_per_workday: number;
     calibrate_days: number;
     calibrate_min_samples: number;
@@ -431,6 +490,7 @@ export interface TriggersConfig {
   server: {
     bind: string;
     tailscale_serve: boolean;
+    public_base_url?: string;
   };
   codex?: {
     model?: string;
@@ -468,8 +528,10 @@ export interface CodexExecOptions {
   outputFilePath?: string;
   model?: string;
   ephemeral?: boolean;
+  skipGitRepoCheck?: boolean;
   stallTimeoutMs?: number;
   maxRetries?: number;
+  disableRetry?: boolean;
 }
 
 export interface CodexResumeOptions {
@@ -480,7 +542,9 @@ export interface CodexResumeOptions {
   outputSchemaPath?: string;
   outputFilePath?: string;
   model?: string;
+  skipGitRepoCheck?: boolean;
   stallTimeoutMs?: number;
+  disableRetry?: boolean;
   onEvent?: (ev: Record<string, unknown>) => void;
 }
 
@@ -508,11 +572,23 @@ export interface WorktreePort {
     worktreePath: string,
     baseRef?: string,
   ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }>;
+  diffStatSince?(
+    worktreePath: string,
+    baseSha: string,
+  ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }>;
   changedFiles(worktreePath: string): Promise<string[]>;
+  changedFilesSince?(worktreePath: string, baseSha: string): Promise<string[]>;
   fileSha(filePath: string): Promise<string>;
   headSha(repoOrWorktreePath: string, ref?: string): Promise<string>;
   commitAll(worktreePath: string, message: string): Promise<string>;
   push(worktreePath: string, branch: string): Promise<void>;
+  createRevertBranch?(
+    repoPath: string,
+    worktreePath: string,
+    baseBranch: string,
+    branchName: string,
+    targetCommit: string,
+  ): Promise<{ revertSha: string }>;
 }
 
 export interface NotifierPort {
@@ -522,13 +598,22 @@ export interface NotifierPort {
   sendDigestMessage(lines: string[]): Promise<boolean>;
 }
 
+export type FreshnessCheckResult =
+  | { status: 'fresh' }
+  | { status: 'stale'; reason: string }
+  | { status: 'unavailable'; reason: string };
+
 export interface FreshnessProbe {
-  hasHumanReply?(chatId: string, afterMsgId: string): Promise<boolean>;
-  getMeegoStatus?(url: string): Promise<{ status: string; closed?: boolean; assigneeChanged?: boolean } | null>;
+  hasHumanReply?(chatId: string, afterMsgId: string): Promise<boolean | FreshnessCheckResult>;
+  getMeegoStatus?(
+    url: string,
+    expectedAssignee?: string,
+  ): Promise<{ status: string; closed?: boolean; assigneeChanged?: boolean; unavailable?: boolean; reason?: string } | null>;
 }
 
 export interface JobContinuationHandler {
   onChoice?(jobId: string, choice: string, edits?: Record<string, unknown>): Promise<void>;
   onWaitReply?(wait: WaitRecord, replyText: string, replyMsgId: string): Promise<void>;
   onStartSpec?(payload: { title: string; source_url?: string; description?: string; service_id?: string }): Promise<Card>;
+  onRepoBound?(resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> }, serviceId: string): Promise<void>;
 }

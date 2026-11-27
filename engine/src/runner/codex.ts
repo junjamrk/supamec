@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { mkdirSync, readFileSync, existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { StringDecoder } from 'node:string_decoder';
 import type {
   CodexExecOptions,
   CodexExecResult,
@@ -21,10 +22,28 @@ export function expandHomePath(p: string): string {
   return p;
 }
 
+/**
+ * Walks upward from `dir` looking for a `.git` entry (directory or worktree file).
+ * Returns false for non-Git directories such as `~/.aiu-spy/ctx` or `os.tmpdir()`.
+ */
+export function isInsideGitRepo(dir: string): boolean {
+  let current = resolve(dir);
+  for (;;) {
+    if (existsSync(join(current, '.git'))) {
+      return true;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return false;
+    }
+    current = parent;
+  }
+}
+
 export function createDefaultCommandRunner(): CommandRunner {
   return {
     run(cmd, args, opts = {}): Promise<CommandResult> {
-      return new Promise((resolve) => {
+      return new Promise((resolvePromise) => {
         let spawnEnv: NodeJS.ProcessEnv = process.env;
         if (opts.env) {
           spawnEnv = { ...process.env };
@@ -42,6 +61,8 @@ export function createDefaultCommandRunner(): CommandRunner {
           stdio: ['pipe', 'pipe', 'pipe'],
         });
 
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
         let stdout = '';
         let stderr = '';
         let timedOut = false;
@@ -58,7 +79,9 @@ export function createDefaultCommandRunner(): CommandRunner {
           if (settled) return;
           settled = true;
           cleanup();
-          resolve({ code, stdout, stderr, timedOut });
+          stdout += stdoutDecoder.end();
+          stderr += stderrDecoder.end();
+          resolvePromise({ code, stdout, stderr, timedOut });
         };
 
         if (opts.timeoutMs && opts.timeoutMs > 0) {
@@ -82,11 +105,11 @@ export function createDefaultCommandRunner(): CommandRunner {
         }
 
         child.stdout?.on('data', (chunk: Buffer | string) => {
-          stdout += chunk.toString();
+          stdout += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
         });
 
         child.stderr?.on('data', (chunk: Buffer | string) => {
-          stderr += chunk.toString();
+          stderr += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
         });
 
         child.on('error', (err) => {
@@ -207,7 +230,6 @@ export function tryParseStructuredJson<T>(raw: string): T | null {
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    // Strip optional ```json ... ``` fences
     const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenced && fenced[1]) {
       try {
@@ -216,7 +238,6 @@ export function tryParseStructuredJson<T>(raw: string): T | null {
         // continue
       }
     }
-    // Try outermost JSON object slice
     const firstBrace = trimmed.indexOf('{');
     const lastBrace = trimmed.lastIndexOf('}');
     if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -290,6 +311,9 @@ export class CodexRunner implements CodexRunnerPort {
 
   async exec<T = unknown>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
     const args: string[] = ['exec', '--json', '-C', opts.cwd, '-s', opts.sandbox];
+    if (opts.skipGitRepoCheck || !isInsideGitRepo(opts.cwd)) {
+      args.push('--skip-git-repo-check');
+    }
     if (opts.outputSchemaPath) {
       args.push('--output-schema', opts.outputSchemaPath);
     }
@@ -307,7 +331,8 @@ export class CodexRunner implements CodexRunnerPort {
     args.push('-');
 
     const fullPrompt = this.inlineSkills(opts.prompt, opts.skills);
-    const maxRetries = opts.maxRetries ?? 1;
+    // P0-05: disableRetry MUST prevent silent uncounted retries on workspace-write mutations
+    const maxRetries = opts.disableRetry ? 0 : (opts.maxRetries ?? 1);
     const stallTimeoutMs = opts.stallTimeoutMs ?? this.defaultStallTimeoutMs;
 
     let lastResult: CodexExecResult<T> | null = null;
@@ -339,6 +364,9 @@ export class CodexRunner implements CodexRunnerPort {
 
   async resume<T = unknown>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
     const args: string[] = ['exec', 'resume', opts.threadId, '--json'];
+    if (opts.skipGitRepoCheck || !isInsideGitRepo(opts.cwd)) {
+      args.push('--skip-git-repo-check');
+    }
     if (opts.outputSchemaPath) {
       args.push('--output-schema', opts.outputSchemaPath);
     }
@@ -365,7 +393,8 @@ export class CodexRunner implements CodexRunnerPort {
       onEvent: opts.onEvent,
     });
 
-    if (!result.ok && result.timedOut) {
+    // P0-05: honor disableRetry on workspace-write green resume calls
+    if (!result.ok && result.timedOut && !opts.disableRetry) {
       result = await this.runOnce<T>({
         args,
         cwd: opts.cwd,
@@ -389,7 +418,7 @@ export class CodexRunner implements CodexRunnerPort {
     initialThreadId?: string;
     onEvent?: (ev: Record<string, unknown>) => void;
   }): Promise<CodexExecResult<T>> {
-    return new Promise((resolve) => {
+    return new Promise((resolvePromise) => {
       let child: ChildProcess;
       try {
         child = this.spawnFn(this.codexBin, params.args, {
@@ -397,7 +426,7 @@ export class CodexRunner implements CodexRunnerPort {
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
-        resolve({
+        resolvePromise({
           ok: false,
           threadId: params.initialThreadId ?? null,
           output: null,
@@ -407,6 +436,8 @@ export class CodexRunner implements CodexRunnerPort {
         return;
       }
 
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
       let threadId: string | null = params.initialThreadId ?? null;
       let stdoutBuf = '';
       let stderrText = '';
@@ -467,7 +498,7 @@ export class CodexRunner implements CodexRunnerPort {
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
         resetStallTimer();
-        stdoutBuf += chunk.toString();
+        stdoutBuf += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
         let idx: number;
         while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
           const line = stdoutBuf.slice(0, idx);
@@ -478,14 +509,16 @@ export class CodexRunner implements CodexRunnerPort {
 
       child.stderr?.on('data', (chunk: Buffer | string) => {
         resetStallTimer();
-        stderrText += chunk.toString();
+        stderrText += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
       });
 
       child.on('error', (err) => {
         if (settled) return;
         settled = true;
         clearTimers();
-        resolve({
+        stdoutBuf += stdoutDecoder.end();
+        stderrText += stderrDecoder.end();
+        resolvePromise({
           ok: false,
           threadId,
           output: null,
@@ -500,6 +533,8 @@ export class CodexRunner implements CodexRunnerPort {
         settled = true;
         clearTimers();
 
+        stdoutBuf += stdoutDecoder.end();
+        stderrText += stderrDecoder.end();
         if (stdoutBuf.trim()) {
           processLine(stdoutBuf);
         }
@@ -507,7 +542,7 @@ export class CodexRunner implements CodexRunnerPort {
         const rawText = lastCompletedMessage || deltaAccum;
 
         if (stalled) {
-          resolve({
+          resolvePromise({
             ok: false,
             threadId,
             output: null,
@@ -532,7 +567,7 @@ export class CodexRunner implements CodexRunnerPort {
         }
 
         const ok = code === 0;
-        resolve({
+        resolvePromise({
           ok,
           threadId,
           output,
@@ -557,6 +592,7 @@ export async function streamCodexResume(
     codexBin?: string;
     model?: string;
     stallTimeoutMs?: number;
+    skipGitRepoCheck?: boolean;
     runner?: CodexRunnerPort;
   } = {},
 ): Promise<CodexExecResult<unknown>> {
@@ -569,25 +605,30 @@ export async function streamCodexResume(
     });
 
   let emittedAnyDelta = false;
+  let emittedAnyText = false;
   const result = await runner.resume({
     threadId,
     cwd,
     prompt: text,
     model: opts.model,
+    skipGitRepoCheck: opts.skipGitRepoCheck ?? !isInsideGitRepo(cwd),
     stallTimeoutMs: opts.stallTimeoutMs,
     onEvent: (ev) => {
       const extracted = extractAgentText(ev);
       if (!extracted) return;
       if (extracted.isDelta) {
         emittedAnyDelta = true;
+        emittedAnyText = true;
         onChunk(extracted.text);
       } else if (!emittedAnyDelta) {
+        emittedAnyText = true;
         onChunk(extracted.text);
       }
     },
   });
 
-  if (!emittedAnyDelta && result.rawText) {
+  // P2-02: Never emit rawText a second time if any assistant text (delta OR completed item) was already streamed!
+  if (!emittedAnyText && result.rawText) {
     onChunk(result.rawText);
   }
   return result;

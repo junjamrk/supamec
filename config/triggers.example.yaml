@@ -1,6 +1,7 @@
 active_hours:
   workday: "09:00-21:00"
   p0_only_outside: true
+  timezone: "Asia/Shanghai"
 feishu:
   app_profile: aiu-spy
   poll_interval_s: 20
@@ -31,6 +32,9 @@ meego:
   only_assigned_to_me: true
   skip_if_human_activity: true
   reconcile_min: 10
+  # user_key: "your_meego_user_key"
+  # requester_email: "you@company.com"
+  allow_local_caller: false
 meeting:
   preload_min: 10
   apps: ["Lark", "Feishu", "zoom.us"]
@@ -45,6 +49,7 @@ meeting:
 delivery:
   interrupt_remote: feishu
   mac_idle_s: 60
+  mac_heartbeat_stale_s: 20
   interrupt_per_workday: 3
   calibrate_days: 3
   calibrate_min_samples: 10
@@ -65,6 +70,7 @@ budget:
 server:
   bind: "127.0.0.1:7788"
   tailscale_serve: true
+  # public_base_url: "https://your-mac.tailnet.ts.net"
 codex:
   model: "gpt-6.2-astra"
   grill_reasoning_effort: "low"

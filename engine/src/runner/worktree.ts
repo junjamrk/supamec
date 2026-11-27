@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { CommandRunner, WorktreePort } from '../types.js';
 import { createDefaultCommandRunner } from './codex.js';
 
@@ -45,7 +45,6 @@ export class GitWorktreeManager implements WorktreePort {
     mkdirSync(dirname(worktreePath), { recursive: true });
     const startPoint = await this.resolveBaseRef(repoPath, baseBranch);
 
-    // Try standard worktree add with new branch; if branch already exists from a prior crashed run, reset with -B
     let res = await this.git(repoPath, ['worktree', 'add', '-b', branchName, worktreePath, startPoint]);
     if (res.code !== 0 && res.stderr.includes('already exists')) {
       res = await this.git(repoPath, ['worktree', 'add', '-B', branchName, worktreePath, startPoint]);
@@ -73,7 +72,6 @@ export class GitWorktreeManager implements WorktreePort {
       return { ok: true, conflicts: [] };
     }
 
-    // Modern git merge-tree exits 1 on conflict and lists CONFLICT lines
     if (mergeTree.code === 1) {
       const combined = `${mergeTree.stdout}\n${mergeTree.stderr}`;
       const conflicts = combined
@@ -90,7 +88,6 @@ export class GitWorktreeManager implements WorktreePort {
       };
     }
 
-    // Legacy fallback if --write-tree is unsupported
     const baseRes = await this.git(worktreePath, ['merge-base', targetRef, 'HEAD']);
     if (baseRes.code !== 0) {
       return { ok: false, conflicts: [mergeTree.stderr.trim() || 'unable to compute merge-base'] };
@@ -116,31 +113,68 @@ export class GitWorktreeManager implements WorktreePort {
     };
   }
 
-  async diffStat(
+  private async listUntrackedFiles(worktreePath: string): Promise<string[]> {
+    const res = await this.git(worktreePath, ['ls-files', '--others', '--exclude-standard']);
+    if (res.code !== 0) return [];
+    return res.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+  }
+
+  /**
+   * P0-04: Returns EVERY file changed relative to `baseSha`:
+   * committed changes since `baseSha`, staged/unstaged modifications,
+   * BOTH old and new paths of renames/copies, AND untracked files.
+   */
+  async changedFilesSince(worktreePath: string, baseSha: string): Promise<string[]> {
+    const files = new Set<string>();
+
+    const diffRes = await this.git(worktreePath, ['diff', '--name-status', '-M', baseSha]);
+    if (diffRes.code !== 0) {
+      throw new Error(`git diff --name-status ${baseSha} failed: ${diffRes.stderr.trim()}`);
+    }
+
+    for (const rawLine of diffRes.stdout.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split('\t');
+      const status = parts[0] ?? '';
+      if ((status.startsWith('R') || status.startsWith('C')) && parts.length >= 3) {
+        if (parts[1]) files.add(parts[1].trim());
+        if (parts[2]) files.add(parts[2].trim());
+      } else if (parts[1]) {
+        files.add(parts[1].trim());
+      }
+    }
+
+    const untracked = await this.listUntrackedFiles(worktreePath);
+    for (const f of untracked) {
+      files.add(f);
+    }
+
+    return [...files].sort();
+  }
+
+  /**
+   * P0-04: Returns full diff stat + unified diff for the ENTIRE candidate tree against `baseSha`,
+   * including committed changes since `baseSha`, staged/unstaged changes, renames, AND full
+   * contents of untracked non-ignored files that Step 5 `commitAll` will stage.
+   */
+  async diffStatSince(
     worktreePath: string,
-    baseRef?: string,
+    baseSha: string,
   ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }> {
-    let ref = baseRef;
-    if (ref && !(await this.hasRef(worktreePath, ref))) {
-      ref = await this.resolveBaseRef(worktreePath, ref);
-    }
-
-    const diffArgs = ref ? ['diff', '--numstat', `${ref}...HEAD`] : ['diff', '--numstat', 'HEAD'];
-    const rawArgs = ref ? ['diff', `${ref}...HEAD`] : ['diff', 'HEAD'];
-
-    let numstatRes = await this.git(worktreePath, diffArgs);
-    let diffRes = await this.git(worktreePath, rawArgs);
-
-    // If diff against ref...HEAD is empty, check working tree against ref or HEAD
-    if (!numstatRes.stdout.trim()) {
-      const wtRef = ref ?? 'HEAD';
-      numstatRes = await this.git(worktreePath, ['diff', '--numstat', wtRef]);
-      diffRes = await this.git(worktreePath, ['diff', wtRef]);
-    }
+    const [numstatRes, diffRes, allChanged, untracked] = await Promise.all([
+      this.git(worktreePath, ['diff', '--numstat', '-M', baseSha]),
+      this.git(worktreePath, ['diff', '-M', baseSha]),
+      this.changedFilesSince(worktreePath, baseSha),
+      this.listUntrackedFiles(worktreePath),
+    ]);
 
     let insertions = 0;
     let deletions = 0;
-    const changedSet = new Set<string>();
+    const trackedSet = new Set<string>();
 
     for (const line of numstatRes.stdout.split('\n')) {
       const trimmed = line.trim();
@@ -152,22 +186,56 @@ export class GitWorktreeManager implements WorktreePort {
       const file = parts.slice(2).join('\t');
       if (!Number.isNaN(ins)) insertions += ins;
       if (!Number.isNaN(del)) deletions += del;
-      if (file) changedSet.add(file);
+      if (file) trackedSet.add(file);
     }
 
-    const wtFiles = await this.changedFiles(worktreePath);
-    for (const f of wtFiles) {
-      changedSet.add(f);
+    const untrackedDiffParts: string[] = [];
+    for (const relPath of untracked) {
+      if (trackedSet.has(relPath)) continue;
+      const fullPath = join(worktreePath, relPath);
+      if (!existsSync(fullPath)) continue;
+      try {
+        const content = readFileSync(fullPath, 'utf8');
+        const lines = content === '' ? [] : content.replace(/\n$/, '').split('\n');
+        insertions += lines.length;
+        const body = lines.map((l) => `+${l}`).join('\n');
+        untrackedDiffParts.push(
+          [
+            `diff --git a/${relPath} b/${relPath}`,
+            'new file mode 100644',
+            '--- /dev/null',
+            `+++ b/${relPath}`,
+            `@@ -0,0 +1,${lines.length} @@`,
+            body,
+          ].join('\n'),
+        );
+      } catch {
+        // binary or unreadable file; still counted in allChanged
+      }
     }
 
-    const changedFiles = [...changedSet].sort();
+    const fullDiff = [diffRes.stdout.trimEnd(), ...untrackedDiffParts]
+      .filter((s) => s.length > 0)
+      .join('\n');
+
     return {
-      files: changedFiles.length,
+      files: allChanged.length,
       insertions,
       deletions,
-      changedFiles,
-      diff: diffRes.stdout,
+      changedFiles: allChanged,
+      diff: fullDiff,
     };
+  }
+
+  async diffStat(
+    worktreePath: string,
+    baseRef?: string,
+  ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }> {
+    let ref = baseRef;
+    if (ref && !(await this.hasRef(worktreePath, ref))) {
+      ref = await this.resolveBaseRef(worktreePath, ref);
+    }
+    return this.diffStatSince(worktreePath, ref ?? 'HEAD');
   }
 
   async changedFiles(worktreePath: string): Promise<string[]> {
@@ -178,14 +246,16 @@ export class GitWorktreeManager implements WorktreePort {
     const files = new Set<string>();
     for (const line of res.stdout.split('\n')) {
       if (line.length < 4) continue;
-      let pathPart = line.slice(3).trim();
+      const pathPart = line.slice(3).trim();
       if (pathPart.includes(' -> ')) {
-        pathPart = pathPart.split(' -> ').pop()!.trim();
+        for (const seg of pathPart.split(' -> ')) {
+          const cleaned = seg.trim().replace(/^"|"$/g, '');
+          if (cleaned) files.add(cleaned);
+        }
+      } else {
+        const cleaned = pathPart.replace(/^"|"$/g, '');
+        if (cleaned) files.add(cleaned);
       }
-      if (pathPart.startsWith('"') && pathPart.endsWith('"')) {
-        pathPart = pathPart.slice(1, -1);
-      }
-      if (pathPart) files.add(pathPart);
     }
     return [...files].sort();
   }
@@ -209,7 +279,6 @@ export class GitWorktreeManager implements WorktreePort {
       throw new Error(`git add failed: ${addRes.stderr.trim()}`);
     }
 
-    // Check if there is anything staged to commit
     const statusRes = await this.git(worktreePath, ['diff', '--cached', '--quiet']);
     if (statusRes.code === 0) {
       return this.headSha(worktreePath, 'HEAD');
@@ -238,5 +307,48 @@ export class GitWorktreeManager implements WorktreePort {
     if (res.code !== 0) {
       throw new Error(`git push failed: ${res.stderr.trim() || res.stdout.trim()}`);
     }
+  }
+
+  /**
+   * P1-03: Creates an isolated revert branch & worktree (separate from any ongoing repair worktree),
+   * verifies `targetCommit` exists, runs `git revert --no-edit`, and returns the new revert SHA.
+   */
+  async createRevertBranch(
+    repoPath: string,
+    worktreePath: string,
+    baseBranch: string,
+    branchName: string,
+    targetCommit: string,
+  ): Promise<{ revertSha: string }> {
+    const verify = await this.git(repoPath, ['rev-parse', '--verify', '--quiet', `${targetCommit}^{commit}`]);
+    if (verify.code !== 0) {
+      throw new Error(`Cannot revert unknown commit: ${targetCommit}`);
+    }
+    const resolvedCommit = verify.stdout.trim();
+
+    await this.create(repoPath, worktreePath, baseBranch, branchName);
+
+    let revertRes = await this.git(worktreePath, ['revert', '--no-edit', resolvedCommit]);
+    if (revertRes.code !== 0 && /user\.name|user\.email|Author identity/i.test(revertRes.stderr)) {
+      await this.git(worktreePath, ['revert', '--abort']);
+      revertRes = await this.git(worktreePath, [
+        '-c',
+        'user.name=aiu-spy',
+        '-c',
+        'user.email=aiu-spy@local',
+        'revert',
+        '--no-edit',
+        resolvedCommit,
+      ]);
+    }
+    if (revertRes.code !== 0) {
+      await this.git(worktreePath, ['revert', '--abort']);
+      throw new Error(
+        `git revert ${resolvedCommit} failed: ${revertRes.stderr.trim() || revertRes.stdout.trim()}`,
+      );
+    }
+
+    const revertSha = await this.headSha(worktreePath, 'HEAD');
+    return { revertSha };
   }
 }

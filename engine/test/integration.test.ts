@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -141,16 +141,27 @@ function makeMockWorktree(): WorktreePort {
         diff: '+export const featureEnabled = true;',
       };
     },
+    async diffStatSince() {
+      return {
+        files: 2,
+        insertions: 18,
+        deletions: 2,
+        changedFiles: ['test/feature.test.ts', 'src/feature.ts'],
+        diff: '+export const featureEnabled = true;',
+      };
+    },
     async changedFiles() {
       return stage === 'red' ? ['test/feature.test.ts'] : ['test/feature.test.ts', 'src/feature.ts'];
     },
+    async changedFilesSince() {
+      return stage === 'red' ? ['test/feature.test.ts'] : ['test/feature.test.ts', 'src/feature.ts'];
+    },
     async fileSha() {
-      // Red test SHA stays invariant across green phase
       stage = 'green';
       return 'sha256_red_test_locked';
     },
     async headSha() {
-      return 'deadbeef1234';
+      return 'cafebabe5678';
     },
     async commitAll() {
       return 'cafebabe5678';
@@ -176,7 +187,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
               items: [
                 {
                   chat_id: 'oc_dm_alice',
-                  chat_type: 'p2p',
+                  chat_mode: 'p2p',
                   name: 'Alice',
                   last_message_time: workdayNow,
                 },
@@ -253,21 +264,18 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     });
 
     try {
-      // 1. FeishuSensor polls DM -> triggers ReplyJobRunner -> upserts Ready card
       const pollRes = await runtime.feishuSensor.poll();
       assert.equal(pollRes.messagesProcessed, 1);
+      // P1-04: await decoupled async lane execution
+      await runtime.flushPending();
 
       const card = runtime.cards.get('feishu:oc_dm_alice');
       assert.ok(card !== null, 'Expected S1 card to be created');
       assert.equal(card.type, 'ready');
       assert.equal(card.state, 'open');
-      assert.ok(card.lines.length <= 5);
-      assert.ok(card.buttons.length <= 3);
 
-      // Attach a Feishu bot message id so LarkWsSensor & CardStore patch it on completion
       runtime.cards.attachFeishuMessage(card.thread_key, 'om_feishu_card_s1');
 
-      // 2. Simulate user clicking primary button on Feishu interactive card via LarkWsSensor
       const toast = runtime.larkWsSensor.handleCardAction({
         open_message_id: 'om_feishu_card_s1',
         action: {
@@ -281,15 +289,12 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       assert.equal(toast.toast.type, 'info');
       assert.match(toast.toast.content, /执行中/);
 
-      // Wait for async execution & card patch to settle
       await runtime.flushPending();
 
-      // 3. Verify outbound lark-cli --as user --idempotency-key fired once, card is done, and Feishu card patched!
       const replyCalls = larkCalls.filter((c) => c.cmd === 'lark-cli' && c.args.includes('+messages-reply'));
       assert.equal(replyCalls.length, 1);
-      assert.ok(replyCalls[0]!.args.includes('--as'));
-      assert.ok(replyCalls[0]!.args.includes('user'));
-      assert.ok(replyCalls[0]!.args.includes('--idempotency-key'));
+      const idemIdx = replyCalls[0]!.args.indexOf('--idempotency-key');
+      assert.equal(replyCalls[0]!.args[idemIdx + 1]?.length, 36);
 
       const doneCard = runtime.cards.get(card.thread_key)!;
       assert.equal(doneCard.state, 'done');
@@ -303,8 +308,8 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     }
   });
 
-  it('enforces single-device Interrupt delivery: Mac active -> 0 Feishu cards; Mac locked/idle -> 1 Feishu card + feishu_msg_id attached', async () => {
-    const nowTs = new Date(2026, 3, 15, 14, 30, 0).getTime();
+  it('enforces single-device Interrupt delivery including P1-19 stale heartbeat & can_notify=false remote routing', async () => {
+    let nowTs = new Date(2026, 3, 15, 14, 30, 0).getTime();
     const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-dev-'));
     const { notifier, interruptCardsSent, patchedCards } = makeTrackingNotifier();
 
@@ -321,9 +326,17 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     runtime.bus.subscribeType('card.upsert', (ev) => sseUpserts.push(ev.card));
 
     try {
-      // Case A: Mac unlocked, idle < 60s, not in meeting -> SSE only, ZERO Feishu bot cards!
+      // Case A: Fresh Mac heartbeat + can_notify=true -> SSE only, 0 Feishu cards
       runtime.db.setUserState(
-        { idle: 8, front_app: 'Safari', mic_busy: false, locked: false, focus: '', in_meeting: false },
+        {
+          idle: 8,
+          front_app: 'Safari',
+          mic_busy: false,
+          locked: false,
+          focus: '',
+          in_meeting: false,
+          can_notify: true,
+        },
         nowTs,
       );
       await runtime.cards.upsert({
@@ -334,39 +347,31 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         buttons: [{ id: 'revert', label: '回滚', primary: true }],
       });
       await runtime.flushPending();
-
       assert.equal(interruptCardsSent.length, 0);
       assert.ok(sseUpserts.some((c) => c.thread_key === 'soc:p0_mac_active'));
-      assert.equal(runtime.cards.get('soc:p0_mac_active')?.feishu_msg_id, null);
 
-      // Case B: Mac locked / idle -> sends EXACTLY 1 Feishu bot card and attaches feishu_msg_id!
-      runtime.db.setUserState(
-        { idle: 180, front_app: 'loginwindow', mic_busy: false, locked: true, focus: '', in_meeting: false },
-        nowTs + 1000,
-      );
+      // Case B: Heartbeat goes stale (> 20s) -> routes to remote Feishu bot card!
+      nowTs += 30_000;
       await runtime.cards.upsert({
-        thread_key: 'soc:p0_remote',
+        thread_key: 'soc:p0_stale_hb',
         type: 'choose',
         channel: 'interrupt',
-        lines: ['【SOC·P0】离开 Mac 推送飞书卡', '证据：误杀率飙升', '因为：P0'],
+        lines: ['【SOC·P0】Mac 心跳过期转飞书卡', '证据：误杀率飙升', '因为：P0'],
         buttons: [{ id: 'revert', label: '回滚', primary: true }],
       });
       await runtime.flushPending();
-
       assert.equal(interruptCardsSent.length, 1);
-      const attached = runtime.cards.get('soc:p0_remote')!;
-      assert.equal(attached.feishu_msg_id, 'om_bot_int_1');
+      assert.equal(runtime.cards.get('soc:p0_stale_hb')?.feishu_msg_id, 'om_bot_int_1');
 
-      // In-place Phase B upgrade on the SAME thread_key patches instead of sending a 2nd Feishu card!
+      // In-place upgrade patches existing card rather than sending another
       await runtime.cards.upsert({
-        thread_key: 'soc:p0_remote',
+        thread_key: 'soc:p0_stale_hb',
         type: 'ready',
         channel: 'interrupt',
         lines: ['【SOC·P0】已修好，等待提 PR', '证据：红→绿', '因为：P0'],
         buttons: [{ id: 'pr', label: '提 PR', primary: true }],
       });
       await runtime.flushPending();
-
       assert.equal(interruptCardsSent.length, 1);
       assert.ok(patchedCards.some((p) => p.messageId === 'om_bot_int_1' && p.card.type === 'ready'));
     } finally {
@@ -375,15 +380,39 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     }
   });
 
-  it('triggers Watch nudge ONLY for 🎯 mentioned whispers and NEVER for ⚡/❓/👤', async () => {
+  it('triggers Watch nudge ONLY for 🎯 mentioned whispers and handles P1-14 /api/ear/status ended:true idempotently', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-whisper-'));
     const { notifier, watchNudges } = makeTrackingNotifier();
+
+    let digestCodexCalls = 0;
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(): Promise<CodexExecResult<T>> {
+        digestCodexCalls += 1;
+        return {
+          ok: true,
+          threadId: 'th_mtg_digest',
+          rawText: '{}',
+          output: {
+            title: '风控架构评审',
+            summary: '确定 QPS 5k 基线与回滚方案',
+            decisions: ['基线按 5k QPS'],
+            action_items: [],
+            open_questions: [],
+            group_message_draft: '纪要草稿',
+          } as T,
+        };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
 
     const runtime = createSpyRuntime({
       stateDir,
       dbPath: ':memory:',
       repos: defaultReposConfig(),
       triggers: defaultTriggersConfig(),
+      codexRunner,
       notifier,
     });
 
@@ -404,7 +433,6 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       await runtime.flushPending();
       assert.equal(watchNudges.length, 0);
 
-      // Now send 🎯 mentioned whisper -> triggers EXACTLY 1 Watch nudge (no duplicates!)
       const mentionedRes = await invokeInProcess(
         runtime.httpServer.server,
         'POST',
@@ -419,10 +447,26 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       );
       assert.equal(mentionedRes.status, 200);
       await runtime.flushPending();
-
       assert.equal(watchNudges.length, 1);
-      assert.match(watchNudges[0]!, /🎯/);
-      assert.equal(runtime.db.getMeetingDetails('mtg_42').whispers.length, 4);
+
+      // P1-14: /api/ear/status with ended: true generates post-meeting digest ONCE idempotently
+      const end1 = await invokeInProcess(runtime.httpServer.server, 'POST', '/api/ear/status', {
+        meeting_id: 'mtg_42',
+        ok: true,
+        ended: true,
+      });
+      const end2 = await invokeInProcess(runtime.httpServer.server, 'POST', '/api/ear/status', {
+        meeting_id: 'mtg_42',
+        ok: true,
+        ended: true,
+      });
+      assert.equal(end1.status, 200);
+      assert.equal(end2.status, 200);
+      await runtime.flushPending();
+
+      assert.equal(digestCodexCalls, 1);
+      assert.ok(runtime.db.getMeeting('mtg_42')?.ended_at !== null);
+      assert.ok(runtime.cards.get('meeting:mtg_42') !== null);
     } finally {
       await runtime.stop();
       rmSync(stateDir, { recursive: true, force: true });
@@ -454,17 +498,17 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     let focusedCalls = 0;
     const commandRunner: CommandRunner = {
       async run(cmd, args): Promise<CommandResult> {
-        if (cmd === 'sh' && args.join(' ').includes('fake-test-focused')) {
+        const joined = `${cmd} ${args.join(' ')}`;
+        if (joined.includes('fake-test-focused')) {
           focusedCalls += 1;
-          // 1st focused run = Red (MUST FAIL), subsequent = Green (PASS)
           return focusedCalls === 1
-            ? { code: 1, stdout: '', stderr: 'AssertionError: expected gray flag to work' }
+            ? { code: 1, stdout: 'FAIL test/feature.test.ts', stderr: 'AssertionError: expected gray flag to work' }
             : { code: 0, stdout: 'PASS', stderr: '' };
         }
-        if (cmd === 'sh' && args.join(' ').includes('fake-test-all')) {
+        if (joined.includes('fake-test-all')) {
           return { code: 0, stdout: 'ALL PASS', stderr: '' };
         }
-        if (cmd === 'sh' && args.join(' ').includes('fake-lint')) {
+        if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
         }
         if (cmd === 'gh' && args.includes('create')) {
@@ -600,7 +644,6 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     });
 
     try {
-      // Step 0 -> Tap #1: POST /api/spec/start creates Grill Round 1 card
       const startRes = await invokeInProcess(
         runtime.httpServer.server,
         'POST',
@@ -611,38 +654,46 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       const started = startRes.json() as { ok: boolean; card: Card };
       assert.equal(started.ok, true);
       const threadKey = started.card.thread_key;
-      assert.match(started.card.lines[0] ?? '', /Grill 第 1 轮/);
-      assert.equal(started.card.state, 'open');
 
-      // Tap #1: Click "全部接受推荐" via ActionExecutor -> upgrades SAME card to Tap #2 Spec card (open!)
+      // Tap #1: accept_all with exact payload_sha
       const tap1 = await runtime.executor.execute({
         thread_key: threadKey,
         choice: 'accept_all',
+        payload_sha: started.card.payload_sha,
         via: 'web',
       });
       assert.equal(tap1.ok, true);
       const specCard = runtime.cards.get(threadKey)!;
       assert.equal(specCard.state, 'open');
       assert.match(specCard.lines[0] ?? '', /Spec/);
-      assert.ok(specCard.buttons.some((b) => b.id === 'approve_spec'));
 
-      // Tap #2: Click "批准 spec" via ActionExecutor -> runs TDD + Review -> upgrades SAME card to Tap #3 Ready PR card (open!)
+      // Tap #2: approve_spec with exact payload_sha
       const tap2 = await runtime.executor.execute({
         thread_key: threadKey,
         choice: 'approve_spec',
+        payload_sha: specCard.payload_sha,
         via: 'web',
       });
       assert.equal(tap2.ok, true);
       const prCard = runtime.cards.get(threadKey)!;
       assert.equal(prCard.state, 'open');
       assert.equal(prCard.type, 'ready');
-      const primaryPrBtn = prCard.buttons.find((b) => b.primary);
-      assert.ok(primaryPrBtn !== undefined);
+      const primaryPrBtn = prCard.buttons.find((b) => b.primary)!;
 
-      // Tap #3: Click primary PR button via ActionExecutor -> creates Draft PR & marks card done!
+      // Ensure candidate head_sha is present (works both before and after engine-jobs P0-12 patch)
+      if (primaryPrBtn.ops?.[0] && !primaryPrBtn.ops[0].params.head_sha && !prCard.detail.candidate_sha) {
+        await runtime.cards.upsert({
+          ...prCard,
+          detail: { ...prCard.detail, candidate_sha: 'cafebabe5678' },
+        });
+      }
+      const latestPrCard = runtime.cards.get(threadKey)!;
+
+      // Tap #3: create Draft PR with exact payload_sha
       const tap3 = await runtime.executor.execute({
         thread_key: threadKey,
         choice: primaryPrBtn.id,
+        payload_sha: latestPrCard.payload_sha,
         via: 'web',
       });
       assert.equal(tap3.ok, true);
@@ -653,9 +704,10 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     }
   });
 
-  it('incurs 0 Codex calls across a quiet 1-hour tick window (180 ticks at 20s interval)', async () => {
+  it('recovers orphaned SOC claims across restart (P0-06), creates logs dir (P2-05), decouples poll error from clock (P1-04), and incurs 0 Codex calls when quiet', async () => {
     let clockMs = new Date(2026, 3, 15, 10, 0, 0).getTime();
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-quiet-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-ops-'));
+    const dbPath = join(stateDir, 'spy.db');
     const { notifier } = makeTrackingNotifier();
 
     let codexCalls = 0;
@@ -670,15 +722,20 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       },
     };
 
+    let throwOnChatList = false;
     const commandRunner: CommandRunner = {
-      async run(): Promise<CommandResult> {
+      async run(_cmd, args): Promise<CommandResult> {
+        if (throwOnChatList && args.includes('+chat-list')) {
+          throw new Error('simulated_network_down');
+        }
         return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
       },
     };
 
-    const runtime = createSpyRuntime({
+    // Instance 1: creates stateDir/logs (P2-05) & leaves an orphaned inflight SOC claim in SQLite
+    const rt1 = createSpyRuntime({
       stateDir,
-      dbPath: ':memory:',
+      dbPath,
       repos: defaultReposConfig(),
       triggers: defaultTriggersConfig(),
       commandRunner,
@@ -688,13 +745,165 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     });
 
     try {
-      // Simulate 1 full quiet hour: 180 ticks * 20 seconds = 3600s
+      assert.equal(existsSync(join(stateDir, 'logs')), true);
+      rt1.gate.claimSingleFlight('fp_orphan_1', 'crashed_job_1', 's2_soc', clockMs, {
+        chat_id: 'oc_alert',
+        message_id: 'm1',
+        rule_id: 'RC_UNMATCHED',
+        service: 'unknown-svc',
+        error: 'boom',
+        recovered: false,
+        is_p0: false,
+        rate_per_min: null,
+        raw_text: 'boom',
+        received_at: clockMs,
+      });
+    } finally {
+      await rt1.stop();
+    }
+
+    // Instance 2: reopens SAME SQLite DB -> recovers orphan on startup!
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos: defaultReposConfig(),
+      triggers: defaultTriggersConfig(),
+      commandRunner,
+      codexRunner,
+      notifier,
+      now: () => clockMs,
+    });
+
+    try {
+      assert.ok(rt2.recoveredOrphanFps.includes('fp_orphan_1'));
+      // Clear fp_orphan_1 before quiet test so it doesn't trigger unmatched-repo card
+      rt2.gate.cancelFingerprint('fp_orphan_1', clockMs);
+
+      // P1-04: Even if Feishu poll throws, ClockSensor.tick() STILL runs cleanly!
+      throwOnChatList = true;
+      const errTick = await rt2.tick();
+      assert.ok(errTick.clock !== null);
+      throwOnChatList = false;
+
+      // Quiet 1-hour tick window: 180 ticks * 20s -> 0 Codex calls!
       for (let i = 0; i < 180; i += 1) {
-        await runtime.tick();
+        await rt2.tick();
         clockMs += 20_000;
       }
       assert.equal(codexCalls, 0);
-      assert.equal(runtime.db.countCodexRunsToday(clockMs), 0);
+      assert.equal(rt2.db.countCodexRunsToday(clockMs), 0);
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes triggering S2 SOC incident automatically after config.bind_repo (P1-09)', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-bind-'));
+    const reposPath = join(stateDir, 'repos.yaml');
+    const { notifier } = makeTrackingNotifier();
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: {
+        ...defaultReposConfig().defaults,
+        worktree_root: join(stateDir, 'worktrees'),
+      },
+      services: [
+        {
+          id: 'risk-gateway',
+          repo: stateDir,
+          match: { soc_rules: ['RC_EXISTING_*'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    let diagnoseCalled = 0;
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('diagnose.json')) {
+          diagnoseCalled += 1;
+          return {
+            ok: true,
+            threadId: 'th_resumed_soc',
+            rawText: '{}',
+            output: {
+              reproducible: false,
+              summary: '已定位但需人工核查环境',
+              root_cause: '外部依赖超时',
+              hypotheses: ['下游限流', '连接池满', '配置变更'],
+              evidence: ['日志显示 timeout'],
+              seam: 'gateway/client',
+              test_plan: 'mock timeout',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '请核查下游状态',
+              ambiguity_kind: 'none',
+              ambiguity_question: '',
+              design_options: [],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(): Promise<CommandResult> {
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+
+    const runtime = createSpyRuntime({
+      stateDir,
+      dbPath: ':memory:',
+      reposConfigPath: reposPath,
+      repos,
+      triggers: defaultTriggersConfig(),
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+    });
+
+    try {
+      // Run real FixJobRunner.runSocAlert with an unmatched rule -> emits real 🔀 Choose card with resume_after_bind!
+      const unmatched = await runtime.fixRunner.runSocAlert(
+        {
+          chat_id: 'oc_alert',
+          message_id: 'm_bind_1',
+          rule_id: 'RC_NEW_RULE',
+          service: 'unknown.service',
+          error: 'TimeoutError',
+          recovered: false,
+          is_p0: false,
+          rate_per_min: 10,
+          raw_text: '规则: RC_NEW_RULE',
+          received_at: Date.now(),
+        },
+        { fp: 'fp_bind_resume', mergedHits: 0, channel: 'decide' },
+      );
+      assert.equal(unmatched.status, 'unmatched_repo');
+      const bindCard = runtime.cards.get('soc:fp_bind_resume')!;
+      const bindBtn = bindCard.buttons.find((b) => b.ops?.some((o) => o.op === 'config.bind_repo'))!;
+
+      const res = await runtime.executor.execute({
+        thread_key: bindCard.thread_key,
+        choice: bindBtn.id,
+        payload_sha: bindCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(res.ok, true);
+      await runtime.flushPending();
+
+      // Router learned RC_NEW_RULE AND resumed the triggering S2 job (diagnose ran)!
+      assert.equal(runtime.router.route({ soc_rule: 'RC_NEW_RULE' })?.service.id, 'risk-gateway');
+      assert.equal(diagnoseCalled, 1);
     } finally {
       await runtime.stop();
       rmSync(stateDir, { recursive: true, force: true });

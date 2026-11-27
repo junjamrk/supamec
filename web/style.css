@@ -1001,3 +1001,32 @@ html, body {
   overflow-y: auto;
   margin: 0;
 }
+
+.spec-editor {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  min-height: 180px;
+}
+
+.drawer-stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--interrupt-bg);
+  color: var(--interrupt);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.4);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.meeting-select {
+  background: var(--bg-subtle);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  font-family: inherit;
+  font-size: 12px;
+}

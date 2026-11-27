@@ -67,6 +67,11 @@ export function normalizeCardButtons(buttons: CardButton[]): CardButton[] {
   return buttons.slice(0, 3);
 }
 
+/**
+ * Computes the complete displayed revision digest (P0-01):
+ * includes lines, buttons (with ops/urls), draft, spec_markdown, deliverables,
+ * candidate_sha, base_sha, questions, branch, diff_stat, dispatch artifacts, and choice_ops.
+ */
 export function computeCardPayloadSha(input: {
   thread_key: string;
   type: CardType;
@@ -82,35 +87,75 @@ export function computeCardPayloadSha(input: {
       id: b.id,
       label: b.label,
       primary: Boolean(b.primary),
+      style: b.style ?? null,
       ops: b.ops ?? [],
       action: b.action ?? 'execute',
+      url: b.url ?? null,
     })),
     draft: input.detail.draft ?? null,
+    spec_markdown: input.detail.spec_markdown ?? null,
+    spec_stage: input.detail.spec_stage ?? null,
+    deliverables: input.detail.deliverables ?? null,
+    candidate_sha: input.detail.candidate_sha ?? null,
+    base_sha: input.detail.base_sha ?? null,
+    questions: input.detail.questions ?? null,
     branch: input.detail.branch ?? null,
     diff_stat: input.detail.diff_stat ?? null,
     choice_ops: input.detail.choice_ops ?? null,
+    dispatch_plan_file: input.detail.dispatch_plan_file ?? null,
+    dispatch_plan_sha: input.detail.dispatch_plan_sha ?? null,
+    resume_after_bind: input.detail.resume_after_bind ?? null,
   });
   return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+}
+
+function outcomeStatusText(state: CardState, outcome?: LedgerOutcome, collapseReason?: string): string {
+  if (state === 'collapsed') {
+    if (outcome === 'undone') return '状态：已撤销';
+    return `状态：已折叠（${collapseReason ?? '已处理'}）`;
+  }
+  switch (outcome) {
+    case 'failed':
+      return '状态：执行失败 ✗';
+    case 'unknown':
+      return '状态：结果不确定 ⚠️';
+    case 'undone':
+      return '状态：已撤销';
+    case 'partial_undone':
+      return '状态：部分撤销 ⚠️';
+    case 'ok':
+    default:
+      return '状态：已完成 ✓';
+  }
 }
 
 /**
  * Renders a remote Interrupt Feishu interactive card (Schema 2.0):
  * strictly <= 3 lines and <= 2 action buttons carrying `card.action.trigger` value payloads.
  */
-export function renderFeishuInteractiveCard(card: Card): Record<string, unknown> {
+export function renderFeishuInteractiveCard(
+  card: Card,
+  publicBaseUrl?: string,
+): Record<string, unknown> {
   const displayLines = card.lines.slice(0, 3);
   const title = displayLines[0] ?? card.thread_key;
   const bodyLines = displayLines.slice(1);
 
   const templateByState: Record<CardState, string> = {
     open: card.channel === 'interrupt' ? 'red' : 'blue',
-    done: 'green',
+    done: card.detail.last_outcome === 'failed' || card.detail.last_outcome === 'unknown' ? 'orange' : 'green',
     collapsed: 'grey',
   };
 
   const stateTag =
     card.state === 'done'
-      ? ' · 已完成 ✓'
+      ? card.detail.last_outcome === 'failed'
+        ? ' · 执行失败 ✗'
+        : card.detail.last_outcome === 'unknown'
+          ? ' · 结果不确定 ⚠️'
+          : card.detail.last_outcome === 'partial_undone'
+            ? ' · 部分撤销'
+            : ' · 已完成 ✓'
       : card.state === 'collapsed'
         ? ` · ${card.detail.collapse_reason ?? '已折叠'}`
         : '';
@@ -137,31 +182,59 @@ export function renderFeishuInteractiveCard(card: Card): Record<string, unknown>
       elements.push({
         tag: 'column_set',
         flex_mode: 'none',
-        columns: remoteButtons.map((btn) => ({
-          tag: 'column',
-          width: 'auto',
-          elements: [
-            {
-              tag: 'button',
-              text: { tag: 'plain_text', content: btn.label },
-              type: btn.primary || btn.style === 'primary' ? 'primary' : btn.style === 'danger' ? 'danger' : 'default',
-              value: {
-                thread_key: card.thread_key,
-                choice: btn.id,
-                payload_sha: card.payload_sha,
+        columns: remoteButtons.map((btn) => {
+          const isNavAction = btn.action === 'open_detail' || btn.action === 'handoff_terminal';
+          const resolvedUrl =
+            btn.url ??
+            card.detail.open_url ??
+            (publicBaseUrl
+              ? `${publicBaseUrl.replace(/\/+$/, '')}/#card=${encodeURIComponent(card.thread_key)}`
+              : undefined);
+
+          if (isNavAction && resolvedUrl) {
+            return {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                {
+                  tag: 'button',
+                  text: { tag: 'plain_text', content: btn.label },
+                  type: btn.primary || btn.style === 'primary' ? 'primary' : 'default',
+                  url: resolvedUrl,
+                  behaviors: [{ type: 'open_url', default_url: resolvedUrl }],
+                },
+              ],
+            };
+          }
+
+          return {
+            tag: 'column',
+            width: 'auto',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: btn.label },
+                type:
+                  btn.primary || btn.style === 'primary'
+                    ? 'primary'
+                    : btn.style === 'danger'
+                      ? 'danger'
+                      : 'default',
+                value: {
+                  thread_key: card.thread_key,
+                  choice: btn.id,
+                  payload_sha: card.payload_sha,
+                },
               },
-            },
-          ],
-        })),
+            ],
+          };
+        }),
       });
     }
   } else {
     elements.push({
       tag: 'markdown',
-      content:
-        card.state === 'done'
-          ? '状态：已完成 ✓'
-          : `状态：已折叠（${card.detail.collapse_reason ?? '已处理'}）`,
+      content: outcomeStatusText(card.state, card.detail.last_outcome, card.detail.collapse_reason),
     });
   }
 
@@ -231,9 +304,55 @@ export class CardStore {
     if (this.db.getActiveGrant(candidate.kind, candidate.target, now)) {
       return false;
     }
-    const threshold = this.triggers?.grants.offer_after_unedited ?? 5;
+    // P0-02: enforce minimum 5 consecutive unedited approvals.
+    const threshold = Math.max(5, this.triggers?.grants.offer_after_unedited ?? 5);
     const streak = this.db.getUneditedApprovalStreak(candidate.kind, candidate.target);
     return streak >= threshold;
+  }
+
+  /**
+   * P1-11: Do NOT blindly shallow-merge stale stage/episode fields (`questions`, `original_draft`,
+   * `draft`, `alert_recovered`, `collapse_reason`, `deliverables`, `spec_markdown`, `spec_stage`)
+   * from an older revision onto a new stage. Preserve ONLY explicit durable episode identifiers.
+   */
+  private buildNextDetail(existing: Card | null, incoming: CardDetail | undefined): CardDetail {
+    const next: CardDetail = { ...(incoming ?? {}) };
+
+    if (existing) {
+      const prev = existing.detail;
+      // Preserve merged alert count only within the same non-recovered alert episode.
+      if (
+        next.merged_hits === undefined &&
+        prev.merged_hits !== undefined &&
+        prev.alert_fp &&
+        prev.alert_fp === next.alert_fp &&
+        next.alert_recovered !== true
+      ) {
+        next.merged_hits = prev.merged_hits;
+      }
+
+      // Preserve durable meeting channel/identity links within the same meeting episode.
+      if (prev.meeting_id && prev.meeting_id === next.meeting_id) {
+        if (next.meeting_chat_id === undefined && prev.meeting_chat_id !== undefined) {
+          next.meeting_chat_id = prev.meeting_chat_id;
+        }
+        if (next.meeting_vc_id === undefined && prev.meeting_vc_id !== undefined) {
+          next.meeting_vc_id = prev.meeting_vc_id;
+        }
+        if (next.meeting_cal_event_id === undefined && prev.meeting_cal_event_id !== undefined) {
+          next.meeting_cal_event_id = prev.meeting_cal_event_id;
+        }
+        if (next.meeting_minute_token === undefined && prev.meeting_minute_token !== undefined) {
+          next.meeting_minute_token = prev.meeting_minute_token;
+        }
+      }
+    }
+
+    if (next.draft && next.original_draft === undefined) {
+      next.original_draft = next.draft;
+    }
+
+    return next;
   }
 
   private upsertInternal(input: CardUpsertInput): Card {
@@ -242,14 +361,7 @@ export class CardStore {
 
     const lines = normalizeCardLines(input.lines);
     const buttons = normalizeCardButtons(input.buttons);
-    const detail: CardDetail = {
-      ...(existing?.detail ?? {}),
-      ...(input.detail ?? {}),
-    };
-
-    if (detail.draft && detail.original_draft === undefined) {
-      detail.original_draft = detail.draft;
-    }
+    const detail = this.buildNextDetail(existing, input.detail);
 
     const candidate = this.resolveGrantCandidate(buttons, detail);
     if (candidate && !detail.grant_candidate) {
@@ -352,10 +464,18 @@ export class CardStore {
   async collapse(
     threadKey: string,
     reason: string,
-    opts?: { countAsAutoCollapse?: boolean; outcome?: LedgerOutcome; ledgerId?: string },
+    opts?: {
+      countAsAutoCollapse?: boolean;
+      outcome?: LedgerOutcome;
+      ledgerId?: string;
+      expectedPayloadSha?: string;
+    },
   ): Promise<Card | null> {
     const existing = this.db.getCard(threadKey);
     if (!existing) return null;
+    if (opts?.expectedPayloadSha && existing.payload_sha !== opts.expectedPayloadSha) {
+      return existing;
+    }
     const now = this.now();
     const updated = this.db.updateCardState(
       threadKey,
@@ -366,6 +486,8 @@ export class CardStore {
         ...(opts?.ledgerId ? { last_ledger_id: opts.ledgerId } : {}),
       },
       now,
+      undefined,
+      opts?.expectedPayloadSha,
     );
     if (!updated) return null;
 
@@ -400,10 +522,14 @@ export class CardStore {
       outcome: LedgerOutcome;
       ledgerId: string;
       summaryLine?: string;
+      expectedPayloadSha?: string;
     },
   ): Promise<Card | null> {
     const existing = this.db.getCard(threadKey);
     if (!existing) return null;
+    if (opts.expectedPayloadSha && existing.payload_sha !== opts.expectedPayloadSha) {
+      return existing;
+    }
     const now = this.now();
 
     let nextState: CardState = 'done';
@@ -423,6 +549,9 @@ export class CardStore {
     } else if (opts.outcome === 'undone') {
       nextState = 'collapsed';
       collapseReason = opts.summaryLine ?? '已撤销';
+    } else if (opts.outcome === 'partial_undone') {
+      nextState = 'done';
+      collapseReason = opts.summaryLine ?? '部分撤销，请重试剩余项';
     } else if (opts.outcome === 'failed') {
       nextState = 'open';
     }
@@ -437,6 +566,7 @@ export class CardStore {
       },
       now,
       nextLines,
+      opts.expectedPayloadSha,
     );
     if (!updated) return null;
 

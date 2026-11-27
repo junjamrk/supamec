@@ -10,6 +10,7 @@ import type {
   CodexRunnerPort,
   CommandRunner,
   ExecuteResponse,
+  FreshnessCheckResult,
   FreshnessProbe,
   JobRecord,
   ServiceConfig,
@@ -18,7 +19,11 @@ import type {
 } from '../types.js';
 import { expandHomePath } from '../runner/codex.js';
 import { addWorkHours } from '../sensors/clock.js';
-import type { IncomingReplyEvent } from '../sensors/feishu.js';
+import {
+  extractLarkItems,
+  normalizeLarkMessage,
+  type IncomingReplyEvent,
+} from '../sensors/feishu.js';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 function resolveEngineRoot(dir: string): string {
@@ -92,6 +97,160 @@ function truncate(text: string, maxLen: number): string {
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`;
 }
 
+function getTzParts(ms: number, timeZone: string): {
+  year: number;
+  month: number;
+  day: number;
+  weekday: number;
+  offsetStr: string;
+} {
+  try {
+    const dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      timeZoneName: 'shortOffset',
+    });
+    const parts = dtf.formatToParts(new Date(ms));
+    const map = new Map(parts.map((p) => [p.type, p.value]));
+    const year = Number(map.get('year'));
+    const month = Number(map.get('month'));
+    const day = Number(map.get('day'));
+    const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const weekday = wdMap[map.get('weekday') ?? 'Mon'] ?? 1;
+    const rawOffset = map.get('timeZoneName') ?? 'GMT+8';
+    const om = rawOffset.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
+    const offsetStr = om
+      ? `${om[1]}${String(om[2]).padStart(2, '0')}:${String(om[3] ?? '00').padStart(2, '0')}`
+      : '+08:00';
+    return { year, month, day, weekday, offsetStr };
+  } catch {
+    const d = new Date(ms);
+    return {
+      year: d.getFullYear(),
+      month: d.getMonth() + 1,
+      day: d.getDate(),
+      weekday: d.getDay(),
+      offsetStr: '+08:00',
+    };
+  }
+}
+
+function addDaysToYmd(year: number, month: number, day: number, addDays: number): string {
+  const dt = new Date(Date.UTC(year, month - 1, day + addDays));
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * P1-16: Converts free-form human due expressions (e.g., "今天下班", "16 点", "周三", "2026-12-01")
+ * into a strictly valid `lark-cli task +create --due` value (`ISO 8601`, `date:YYYY-MM-DD`, or `relative:+Nd`).
+ * Returns `undefined` for unparseable text (NEVER emits raw strings like "今天下班" or "待定").
+ */
+export function resolveLarkDueDate(
+  rawDue: string | undefined | null,
+  nowMs: number,
+  timeZone = 'Asia/Shanghai',
+): string | undefined {
+  if (!rawDue) return undefined;
+  const s = rawDue.trim();
+  if (!s) return undefined;
+
+  // Already valid `lark-cli task +create --due` formats
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(s)) {
+    return s;
+  }
+  if (/^date:\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return s;
+  }
+  if (/^relative:\+\d+d$/i.test(s)) {
+    return s.toLowerCase();
+  }
+
+  // Plain YYYY-MM-DD
+  const ymd = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (ymd) {
+    return `date:${ymd[1]}-${String(ymd[2]).padStart(2, '0')}-${String(ymd[3]).padStart(2, '0')}`;
+  }
+
+  const { year, month, day, weekday, offsetStr } = getTzParts(nowMs, timeZone);
+
+  // Relative N days: "3天后" / "+3d"
+  const relDays = s.match(/^(\d+)\s*天后$|^\+(\d+)d$/i);
+  if (relDays) {
+    const n = Number(relDays[1] ?? relDays[2]);
+    if (Number.isFinite(n) && n > 0) return `relative:+${n}d`;
+  }
+
+  // Explicit hour today or tomorrow: "今天 16 点", "16点", "16:30", "明天 10 点"
+  const hourMatch = s.match(/(明天|后天|今天|今晚|下午|上午)?\s*(\d{1,2})\s*(?:[:：](\d{2})|[点时](半|(\d{1,2})分?)?)/);
+  if (hourMatch) {
+    const dayPrefix = hourMatch[1] ?? '';
+    let hour = Number(hourMatch[2]);
+    let minute = 0;
+    if (hourMatch[3]) minute = Number(hourMatch[3]);
+    else if (hourMatch[4] === '半') minute = 30;
+    else if (hourMatch[5]) minute = Number(hourMatch[5]);
+
+    if (dayPrefix === '下午' && hour < 12) hour += 12;
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      const addD = dayPrefix === '明天' ? 1 : dayPrefix === '后天' ? 2 : 0;
+      const dateStr = addDaysToYmd(year, month, day, addD);
+      return `${dateStr}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00${offsetStr}`;
+    }
+  }
+
+  // Named day keywords
+  if (/今天下班|今日下班|今天内|今天|今日|今晚|EOD/i.test(s)) {
+    const dateStr = addDaysToYmd(year, month, day, 0);
+    return `${dateStr}T19:00:00${offsetStr}`;
+  }
+  if (/明天|明日|tomorrow/i.test(s)) {
+    return `date:${addDaysToYmd(year, month, day, 1)}`;
+  }
+  if (/后天/.test(s)) {
+    return `date:${addDaysToYmd(year, month, day, 2)}`;
+  }
+
+  // Chinese weekday: "周三", "本周五", "下周一"
+  const wdMatch = s.match(/(下)?(?:本)?(?:周|星期)([一二三四五六日天])/);
+  if (wdMatch) {
+    const isNextWeek = Boolean(wdMatch[1]);
+    const chMap: Record<string, number> = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0 };
+    const targetWd = chMap[wdMatch[2]!] ?? 1;
+    let delta = (targetWd - weekday + 7) % 7;
+    if (isNextWeek) delta += 7;
+    else if (delta === 0) delta = 0;
+    return `date:${addDaysToYmd(year, month, day, delta)}`;
+  }
+
+  return undefined;
+}
+
+/**
+ * P1-16: Only passes `--assignee` when it is a valid Lark open_id (`ou_...`) or app/user ID (`cli_...`).
+ * Display names or placeholders ("张三", "待指定") are omitted cleanly.
+ */
+export function resolveLarkAssignee(rawOwner: string | undefined | null): string | undefined {
+  if (!rawOwner) return undefined;
+  const trimmed = rawOwner.trim();
+  if (/^(?:ou_|cli_)[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function normalizeFreshnessResult(res: boolean | FreshnessCheckResult): FreshnessCheckResult {
+  if (typeof res === 'boolean') {
+    return res ? { status: 'stale', reason: '你已在飞书手动回复' } : { status: 'fresh' };
+  }
+  return res;
+}
+
 export class ReplyJobRunner {
   private readonly triggers: TriggersConfig;
   private readonly codex: CodexRunnerPort;
@@ -124,6 +283,9 @@ export class ReplyJobRunner {
     }
   }
 
+  /**
+   * P1-05: Uses shared `extractLarkItems` & `normalizeLarkMessage` handling `data.items`, `items`, `data.messages`, and bare arrays.
+   */
   private async fetchChatHistory(chatId: string): Promise<Array<{ sender: string; text: string }>> {
     if (this.ports.getRecentMessages) {
       return this.ports.getRecentMessages(chatId, 50);
@@ -136,12 +298,21 @@ export class ReplyJobRunner {
         { timeoutMs: 15_000 },
       );
       if (res.code !== 0 || !res.stdout.trim()) return [];
-      const parsed = JSON.parse(res.stdout) as { items?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
-      const items = Array.isArray(parsed) ? parsed : (parsed.items ?? []);
-      return items.slice(-50).map((m) => ({
-        sender: String(m.sender_name ?? m.sender_id ?? 'unknown'),
-        text: String(m.text ?? m.content ?? ''),
-      }));
+      const parsed: unknown = JSON.parse(res.stdout);
+      const items = extractLarkItems(parsed);
+      return items
+        .slice(-50)
+        .map((raw) => {
+          const norm = normalizeLarkMessage(raw, chatId);
+          if (norm) {
+            return { sender: norm.sender_name || norm.sender_id || 'unknown', text: norm.text };
+          }
+          return {
+            sender: String(raw.sender_name ?? raw.sender_id ?? 'unknown'),
+            text: String(raw.text ?? raw.content ?? ''),
+          };
+        })
+        .filter((x) => x.text.length > 0);
     } catch {
       return [];
     }
@@ -226,18 +397,29 @@ export class ReplyJobRunner {
       cwd: existsSync(this.ctxDir) ? this.ctxDir : process.cwd(),
       sandbox: 'read-only',
       prompt,
+      skipGitRepoCheck: true,
       outputSchemaPath: existsSync(schemaPath) ? schemaPath : undefined,
       model: this.triggers.codex?.model,
       stallTimeoutMs: 90_000,
     });
 
-    // Freshness check BEFORE surfacing: if user already replied manually in Feishu, auto-collapse!
+    // P1-05: Structured Freshness check BEFORE surfacing (`stale` -> collapse, `unavailable` -> block auto-grant!)
+    let freshnessUnavailable = false;
     if (this.ports.freshness?.hasHumanReply) {
-      const replied = await this.ports.freshness.hasHumanReply(event.chat_id, event.message_id);
-      if (replied) {
-        this.ports.collapseCard(threadKey, '你已在飞书手动回复');
+      const rawFreshness = await this.ports.freshness.hasHumanReply(event.chat_id, event.message_id);
+      const check = normalizeFreshnessResult(rawFreshness);
+      if (check.status === 'stale') {
+        this.ports.collapseCard(threadKey, check.reason || '你已在飞书手动回复');
         this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
-        return { status: 'collapsed', job_id: jobId, thread_key: threadKey, reason: '你已在飞书手动回复' };
+        return {
+          status: 'collapsed',
+          job_id: jobId,
+          thread_key: threadKey,
+          reason: check.reason || '你已在飞书手动回复',
+        };
+      }
+      if (check.status === 'unavailable') {
+        freshnessUnavailable = true;
       }
     }
 
@@ -263,7 +445,7 @@ export class ReplyJobRunner {
       event,
       out,
       channel: routing.channel,
-      why: routing.why,
+      why: freshnessUnavailable ? `${routing.why}（新鲜度校验暂不可用，请人工确认）` : routing.why,
       codexThread: codexRes.threadId,
     });
 
@@ -274,8 +456,8 @@ export class ReplyJobRunner {
       result: out as unknown as Record<string, unknown>,
     });
 
-    // Check Earned Grant auto-execution ONLY for `ready` replies (never `ask`)
-    if (out.kind === 'ready' && this.ports.tryAutoExecuteWithGrant) {
+    // Check Earned Grant auto-execution ONLY for `ready` replies AND ONLY when freshness was verified!
+    if (out.kind === 'ready' && !freshnessUnavailable && this.ports.tryAutoExecuteWithGrant) {
       const autoRes = await this.ports.tryAutoExecuteWithGrant(card);
       if (autoRes && autoRes.ok) {
         this.ports.updateJob?.(jobId, { state: 'done', heartbeat_at: this.now() });
@@ -319,6 +501,7 @@ export class ReplyJobRunner {
           threadId: existingCard.codex_thread,
           cwd: existsSync(this.ctxDir) ? this.ctxDir : process.cwd(),
           prompt,
+          skipGitRepoCheck: true,
           outputSchemaPath: existsSync(schemaPath) ? schemaPath : undefined,
           model: this.triggers.codex?.model,
         })
@@ -326,6 +509,7 @@ export class ReplyJobRunner {
           cwd: existsSync(this.ctxDir) ? this.ctxDir : process.cwd(),
           sandbox: 'read-only',
           prompt,
+          skipGitRepoCheck: true,
           outputSchemaPath: existsSync(schemaPath) ? schemaPath : undefined,
           model: this.triggers.codex?.model,
         });
@@ -425,6 +609,7 @@ export class ReplyJobRunner {
                 job_id: jobId,
                 chat_id: event.chat_id,
                 after_msg_id: event.message_id,
+                target_user: event.sender_id,
                 deadline,
               },
             },
@@ -440,6 +625,24 @@ export class ReplyJobRunner {
         draft = `我看一下，${eta}前回你`;
       }
       const todoTitle = out.follow_up_title.trim() || `跟进 ${event.sender_name}：${truncate(event.text, 30)}`;
+      // P1-16: Resolve due date to valid lark-cli format using configured timezone; omit if unresolvable
+      const resolvedDue = resolveLarkDueDate(
+        eta,
+        this.now(),
+        this.triggers.active_hours.timezone ?? 'Asia/Shanghai',
+      );
+      const todoParams: Record<string, unknown> = {
+        title: todoTitle,
+        chat_id: event.chat_id,
+      };
+      if (resolvedDue) {
+        todoParams.due = resolvedDue;
+      }
+      const selfAssignee = resolveLarkAssignee(this.triggers.feishu.self_user_id);
+      if (selfAssignee) {
+        todoParams.assignee = selfAssignee;
+      }
+
       doneLine = `已做：拟好暂缓回复并准备跟进待办（${eta}）`;
       buttons = [
         {
@@ -461,11 +664,7 @@ export class ReplyJobRunner {
               op: 'todo.create',
               grant_kind: 'todo.create',
               target: event.chat_id,
-              params: {
-                title: todoTitle,
-                due: eta,
-                chat_id: event.chat_id,
-              },
+              params: todoParams,
             },
           ],
         },

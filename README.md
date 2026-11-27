@@ -6,9 +6,9 @@ Clean-room, standalone repository built around a single state store, single HTTP
 
 ## Architecture
 
-- **`engine/` (`spy-engine`)**: Single-process Node 24 TypeScript runtime using built-in `node:sqlite` (14 tables), L0–L3 zero-token wake funnel, alert-storm fingerprinting (`group_wait`, atomic Single-Flight lock, cooldown), deterministic attention scoring with single-device delivery, Codex runner with Matt Skills inlining, TDD Repair Blueprint (failing test first, locked red-test SHA, max 2 rounds, parallel dual-axis code review), S1–S5 job pipelines, idempotent `execute()` with freshness CAS, Earned Standing Grants, and one-click Undo.
-- **`web/` (`spy-web`)**: Zero-build mobile-first PWA served directly by `spy-engine` (accessible on iPhone via `tailscale serve`) with 4 tabs (`Needs you` / `FYI` / `已发出` / `会议`), SSE live sync, inline draft & grill editing, Hand-to-AI streaming chat, Grant management, and Badging API.
-- **`mac/` (`spy-mac`)**: Lightweight Swift menu bar popover (`LSUIElement`), actionable `UNUserNotification` banners, screen-share-hidden meeting HUD (`NSWindow.sharingType = .none`, `⌥⌘J` bookmark), user state probe, and Terminal `codex resume` handoff.
+- **`engine/` (`spy-engine`)**: Single-process Node 24 TypeScript runtime using built-in `node:sqlite` (14 tables), L0–L3 zero-token wake funnel, alert-storm fingerprinting (`group_wait`, atomic Single-Flight lock, cooldown), deterministic attention scoring with single-device delivery, Codex runner with Matt Skills inlining, TDD Repair Blueprint (failing test first, locked red-test SHA, max 2 rounds, parallel dual-axis code review), S1–S5 job pipelines, idempotent revision-bound `execute()` with freshness CAS, Earned Standing Grants (min 5 consecutive unedited approvals), and per-effect one-click Undo.
+- **`web/` (`spy-web`)**: Zero-build mobile-first PWA served directly by `spy-engine` (accessible on iPhone via `tailscale serve`) with 4 tabs (`Needs you` / `FYI` / `已发出` / `会议`), SSE live sync, inline draft & grill/spec editing, Hand-to-AI streaming chat, Grant management, and Badging API.
+- **`mac/` (`spy-mac`)**: Lightweight Swift menu bar popover (`LSUIElement`), actionable `UNUserNotification` banners (packable as `SpyMac.app` via `mac/build-app.sh`), screen-share-hidden meeting HUD (`NSWindow.sharingType = .none`, `⌥⌘J` bookmark), user state probe, and Terminal `codex resume` handoff.
 - **`ear/` (`spy-ear`)**: Bot-free macOS dual-track audio pipeline (`audiotee` `Them` + Mic `Me`), 10s zero-RMS permission check, Silero VAD + SenseVoiceSmall / `mlx-whisper` (`condition_on_previous_text=False`) + `smart-turn` EOU, and `NO_OP`-default `codex app-server` Grill with strict throttling (`<=1/min`, `<=8/hr`, 3-min topic cooldown, `Me`-track dedup, `>5s` latency drop).
 - **`vendor/aiu/`**: Pinned unmodified copy of standalone Meego & AIU task scripts invoked as child processes.
 
@@ -19,16 +19,21 @@ Clean-room, standalone repository built around a single state store, single HTTP
 npm install
 npm run build
 
-# 2. Copy and edit personal configuration
-mkdir -p ~/.aiu-spy
+# 2. Initialize runtime state & log directories, and copy configuration
+mkdir -p ~/.aiu-spy/logs
 cp config/repos.example.yaml ~/.aiu-spy/repos.yaml
 cp config/triggers.example.yaml ~/.aiu-spy/triggers.yaml
 
-# 3. Start spy-engine (listens on 127.0.0.1:7788)
+# 3. Start spy-engine interactively (listens on 127.0.0.1:7788)
 npm start
 
-# 4. Build macOS menu bar & HUD helper
+# 3b. Or register as a persistent macOS LaunchAgent (ensure ~/.aiu-spy/logs exists first!)
+mkdir -p ~/.aiu-spy/logs
+launchctl bootstrap gui/$(id -u) launchd/com.aiu-spy.engine.plist
+
+# 4. Build macOS menu bar & HUD helper (or bundle SpyMac.app for desktop notifications)
 npm run build:mac
+./mac/build-app.sh
 
 # 5. Run full test suite (TypeScript engine + Python ear + Swift mac build)
 npm run test:all

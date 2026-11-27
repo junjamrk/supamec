@@ -8,6 +8,7 @@ struct CardButton: Codable, Sendable, Identifiable {
     let primary: Bool?
     let style: String?
     let action: String?
+    let url: String?
 
     var isPrimary: Bool {
         (primary ?? false) || style == "primary"
@@ -144,7 +145,10 @@ struct BadgeCounts: Codable, Sendable, Equatable {
 }
 
 struct UndoDescriptorStub: Codable, Sendable {
+    let id: String?
     let op: String?
+    let undone: Bool?
+    let irreversible: Bool?
 }
 
 struct LedgerRecord: Codable, Sendable, Identifiable {
@@ -158,7 +162,10 @@ struct LedgerRecord: Codable, Sendable, Identifiable {
     let undo: [UndoDescriptorStub]?
 
     var canUndo: Bool {
-        outcome == "ok" && !(undo?.isEmpty ?? true)
+        guard outcome == "ok" || outcome == "partial_undone" || outcome == "failed" else {
+            return false
+        }
+        return undo?.contains(where: { !($0.undone ?? false) && !($0.irreversible ?? false) }) ?? false
     }
 
     enum CodingKeys: String, CodingKey {
@@ -180,6 +187,7 @@ struct UserStateSnapshot: Codable, Sendable, Equatable {
     let locked: Bool
     let focus: String
     let inMeeting: Bool
+    let canNotify: Bool
     let updatedAt: Int64
 
     enum CodingKeys: String, CodingKey {
@@ -189,6 +197,7 @@ struct UserStateSnapshot: Codable, Sendable, Equatable {
         case locked
         case focus
         case inMeeting = "in_meeting"
+        case canNotify = "can_notify"
         case updatedAt = "updated_at"
     }
 }
@@ -196,11 +205,13 @@ struct UserStateSnapshot: Codable, Sendable, Equatable {
 struct ExecuteRequest: Codable, Sendable {
     let threadKey: String
     let choice: String
+    let payloadSha: String?
     let via: String
 
     enum CodingKeys: String, CodingKey {
         case threadKey = "thread_key"
         case choice
+        case payloadSha = "payload_sha"
         case via
     }
 }
@@ -208,6 +219,7 @@ struct ExecuteRequest: Codable, Sendable {
 struct ExecuteResponse: Codable, Sendable {
     let ok: Bool
     let deduped: Bool?
+    let superseded: Bool?
     let collapsed: Bool?
     let collapseReason: String?
     let ledgerId: String?
@@ -218,12 +230,33 @@ struct ExecuteResponse: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case ok
         case deduped
+        case superseded
         case collapsed
         case collapseReason = "collapse_reason"
         case ledgerId = "ledger_id"
         case outcome
         case card
         case error
+    }
+}
+
+struct UndoResponse: Codable, Sendable {
+    let ok: Bool
+    let ledger: LedgerRecord?
+    let error: String?
+}
+
+struct HealthSnapshot: Codable, Sendable {
+    let ok: Bool?
+    let earAlert: Bool?
+    let earAlertMessage: String?
+    let badge: BadgeCounts?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case earAlert = "ear_alert"
+        case earAlertMessage = "ear_alert_message"
+        case badge
     }
 }
 
@@ -275,6 +308,10 @@ private struct LedgerWrapper: Decodable {
     let entries: [LedgerRecord]?
 }
 
+private struct BookmarkAck: Decodable {
+    let ok: Bool?
+}
+
 // MARK: - Engine HTTP + SSE Client
 
 final class EngineClient: Sendable {
@@ -290,6 +327,16 @@ final class EngineClient: Sendable {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 0
         self.session = URLSession(configuration: config)
+    }
+
+    func fetchHealth() async -> HealthSnapshot? {
+        let url = baseURL.appendingPathComponent("api/health")
+        guard let (data, response) = try? await session.data(from: url),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(HealthSnapshot.self, from: data)
     }
 
     func fetchCards() async throws -> [Card] {
@@ -313,26 +360,89 @@ final class EngineClient: Sendable {
         return wrapped.ledger ?? wrapped.entries ?? []
     }
 
+    /// P0-01: Includes displayed `payload_sha` and cleanly handles HTTP 409 / superseded responses.
     @discardableResult
-    func execute(threadKey: String, choice: String) async throws -> ExecuteResponse {
+    func execute(threadKey: String, choice: String, payloadSha: String?) async throws -> ExecuteResponse {
         let url = baseURL.appendingPathComponent("api/execute")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload = ExecuteRequest(threadKey: threadKey, choice: choice, via: "mac")
+        let payload = ExecuteRequest(
+            threadKey: threadKey,
+            choice: choice,
+            payloadSha: payloadSha,
+            via: "mac"
+        )
         req.httpBody = try JSONEncoder().encode(payload)
-        let (data, _) = try await session.data(for: req)
-        return try JSONDecoder().decode(ExecuteResponse.self, from: data)
+        let (data, response) = try await session.data(for: req)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+        if let decoded = try? JSONDecoder().decode(ExecuteResponse.self, from: data) {
+            if statusCode == 409 && decoded.superseded != true {
+                return ExecuteResponse(
+                    ok: false,
+                    deduped: decoded.deduped,
+                    superseded: true,
+                    collapsed: decoded.collapsed,
+                    collapseReason: decoded.collapseReason,
+                    ledgerId: decoded.ledgerId,
+                    outcome: decoded.outcome,
+                    card: decoded.card,
+                    error: decoded.error ?? "stale_or_closed_card"
+                )
+            }
+            if !(200...299).contains(statusCode) && statusCode != 409 && decoded.ok {
+                return ExecuteResponse(
+                    ok: false,
+                    deduped: decoded.deduped,
+                    superseded: decoded.superseded,
+                    collapsed: decoded.collapsed,
+                    collapseReason: decoded.collapseReason,
+                    ledgerId: decoded.ledgerId,
+                    outcome: decoded.outcome,
+                    card: decoded.card,
+                    error: decoded.error ?? "HTTP \(statusCode)"
+                )
+            }
+            return decoded
+        }
+
+        return ExecuteResponse(
+            ok: false,
+            deduped: nil,
+            superseded: statusCode == 409 ? true : nil,
+            collapsed: nil,
+            collapseReason: nil,
+            ledgerId: nil,
+            outcome: nil,
+            card: nil,
+            error: "HTTP \(statusCode)"
+        )
     }
 
-    func undo(ledgerId: String) async throws {
+    /// P1-12: Inspects HTTP 2xx AND JSON `ok == true` before returning confirmed UndoResponse.
+    func undo(ledgerId: String) async throws -> UndoResponse {
         let escaped = ledgerId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ledgerId
         let url = baseURL.appendingPathComponent("api/undo/\(escaped)")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data("{}".utf8)
-        _ = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let decoded = try? JSONDecoder().decode(UndoResponse.self, from: data)
+
+        guard (200...299).contains(statusCode) else {
+            return UndoResponse(
+                ok: false,
+                ledger: decoded?.ledger,
+                error: decoded?.error ?? "HTTP \(statusCode)"
+            )
+        }
+        guard let decoded else {
+            return UndoResponse(ok: false, ledger: nil, error: "Invalid undo response")
+        }
+        return decoded
     }
 
     func reportState(_ snapshot: UserStateSnapshot) async throws {
@@ -344,7 +454,8 @@ final class EngineClient: Sendable {
         _ = try await session.data(for: req)
     }
 
-    func bookmarkWhisper(meetingId: String, whisper: WhisperEntry) async throws {
+    /// P2-04: Returns `true` ONLY on HTTP 2xx AND JSON `{ "ok": true }`.
+    func bookmarkWhisper(meetingId: String, whisper: WhisperEntry) async -> Bool {
         let escaped = meetingId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? meetingId
         let url = baseURL.appendingPathComponent("api/meeting/\(escaped)/bookmark")
         var req = URLRequest(url: url)
@@ -364,8 +475,42 @@ final class EngineClient: Sendable {
             kind: whisper.kind,
             source_quote: whisper.sourceQuote
         )
-        req.httpBody = try JSONEncoder().encode(body)
-        _ = try await session.data(for: req)
+        guard let encoded = try? JSONEncoder().encode(body) else { return false }
+        req.httpBody = encoded
+
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let ack = try? JSONDecoder().decode(BookmarkAck.self, from: data),
+              ack.ok == true else {
+            return false
+        }
+        return true
+    }
+
+    /// Convenience overload matching `(meetingId:whisperId:)` returning true ONLY on HTTP 2xx with `ok == true`.
+    func bookmarkWhisper(meetingId: String, whisperId: Int?) async -> Bool {
+        let escaped = meetingId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? meetingId
+        let url = baseURL.appendingPathComponent("api/meeting/\(escaped)/bookmark")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct IdOnlyPayload: Encodable {
+            let whisper_id: Int?
+        }
+        guard let encoded = try? JSONEncoder().encode(IdOnlyPayload(whisper_id: whisperId)) else {
+            return false
+        }
+        req.httpBody = encoded
+
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let ack = try? JSONDecoder().decode(BookmarkAck.self, from: data),
+              ack.ok == true else {
+            return false
+        }
+        return true
     }
 
     func streamEvents(

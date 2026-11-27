@@ -85,7 +85,7 @@ final class MenuPopoverController: NSObject {
     init(
         store: SpyStore,
         engineURL: URL,
-        onExecute: @escaping @MainActor (String, String) -> Void,
+        onExecute: @escaping @MainActor (String, String, String?) -> Void,
         onUndo: @escaping @MainActor (String) -> Void,
         onRefresh: @escaping @MainActor () -> Void
     ) {
@@ -158,7 +158,7 @@ final class MenuPopoverController: NSObject {
 private struct MenuPopoverView: View {
     @ObservedObject var store: SpyStore
     let engineURL: URL
-    let onExecute: @MainActor (String, String) -> Void
+    let onExecute: @MainActor (String, String, String?) -> Void
     let onUndo: @MainActor (String) -> Void
     let onRefresh: @MainActor () -> Void
 
@@ -227,6 +227,8 @@ private struct MenuPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                    .lineLimit(2)
             }
 
             Divider()
@@ -372,7 +374,7 @@ private struct MenuPopoverView: View {
                 Spacer()
                 if card.state == "open" {
                     Button("少来这种") {
-                        onExecute(card.threadKey, "less_like_this")
+                        onExecute(card.threadKey, "less_like_this", card.payloadSha)
                     }
                     .buttonStyle(.borderless)
                     .font(.caption2)
@@ -400,14 +402,27 @@ private struct MenuPopoverView: View {
             return
         }
         if button.action == "open_detail" {
-            NSWorkspace.shared.open(engineURL)
+            let encoded = card.threadKey.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? card.threadKey
+            if let deepUrl = URL(string: "\(engineURL.absoluteString)/#card=\(encoded)") {
+                NSWorkspace.shared.open(deepUrl)
+            } else {
+                NSWorkspace.shared.open(engineURL)
+            }
             return
         }
-        onExecute(card.threadKey, button.id)
+        onExecute(card.threadKey, button.id, card.payloadSha)
     }
 
     private func ledgerRow(_ entry: LedgerRecord) -> some View {
-        HStack {
+        let undoTitle: String = {
+            switch entry.outcome {
+            case "partial_undone": return "继续撤销"
+            case "failed": return "撤销已执行项"
+            default: return "撤销"
+            }
+        }()
+
+        return HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(entry.threadKey) · \(entry.choice)")
                     .font(.caption.weight(.semibold))
@@ -418,7 +433,7 @@ private struct MenuPopoverView: View {
             }
             Spacer()
             if entry.canUndo {
-                Button("撤销") {
+                Button(undoTitle) {
                     onUndo(entry.id)
                 }
                 .buttonStyle(.bordered)

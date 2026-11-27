@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -21,6 +21,7 @@ import type {
 import { expandHomePath } from '../runner/codex.js';
 import { isWatchNudgeWhisper } from '../notify.js';
 import type { CalendarMeetingEvent } from '../sensors/clock.js';
+import { resolveLarkAssignee, resolveLarkDueDate } from './reply.js';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 function resolveEngineRoot(dir: string): string {
@@ -52,6 +53,25 @@ export interface MeetingDigestOutput {
   group_message_draft: string;
 }
 
+export interface EarLaunchConfig {
+  apps: string[];
+  my_names: string[];
+  grill: TriggersConfig['meeting']['grill'];
+}
+
+export interface EarSpawnArgs {
+  meetingId: string;
+  meetingDir: string;
+  contextPath: string;
+  engineUrl: string;
+  startedAt: number;
+  configPath: string;
+  promptPath: string;
+  config: EarLaunchConfig;
+  cliArgs: string[];
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+}
+
 export interface EarProcessHandle {
   pid?: number;
   kill(signal?: NodeJS.Signals): void;
@@ -81,12 +101,8 @@ export interface MeetingJobPorts {
   fetchRelatedDocs?(docUrls: string[]): Promise<string[]>;
   fetchRelatedMeego?(meetingTitle: string): Promise<string[]>;
   fetchOfficialMinutes?(minutesToken: string): Promise<string | null>;
-  spawnEar?(args: {
-    meetingId: string;
-    meetingDir: string;
-    contextPath: string;
-    engineUrl: string;
-  }): EarProcessHandle | null;
+  spawnEar?(args: EarSpawnArgs): EarProcessHandle | null;
+  onEarExited?(meetingId: string, code: number | null, signal: NodeJS.Signals | null): void;
 }
 
 export interface MeetingJobOptions {
@@ -139,7 +155,6 @@ export function truncateToTokenBudget(text: string, maxTokens = CONTEXT_MAX_TOKE
       kept.push(line);
       running = candidate;
     } else {
-      // Binary-search prefix of this line if nothing kept yet or room remains
       const remainingTokens = maxTokens - 12 - estimateTokens(running);
       if (remainingTokens > 10) {
         let lo = 0;
@@ -166,6 +181,12 @@ function truncate(text: string, maxLen: number): string {
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`;
 }
 
+function validFeishuChatId(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const t = raw.trim();
+  return /^oc_[A-Za-z0-9_-]+$/.test(t) ? t : undefined;
+}
+
 export class MeetingJobRunner {
   private readonly triggers: TriggersConfig;
   private readonly codex: CodexRunnerPort;
@@ -181,6 +202,13 @@ export class MeetingJobRunner {
 
   private readonly earProcesses = new Map<string, EarProcessHandle>();
   private readonly meetingMeta = new Map<string, CalendarMeetingEvent>();
+  // P1-13: External ID cross-index (vc_meeting_id / cal_event_id / minute_token -> canonical meetingId)
+  private readonly externalIdMap = new Map<string, string>();
+  // P1-14: Idempotent digest cache (canonical meetingId -> { card, digest, reconciled })
+  private readonly finalizedDigests = new Map<
+    string,
+    { card: Card; digest: MeetingDigestOutput; reconciled: boolean }
+  >();
 
   constructor(opts: MeetingJobOptions) {
     this.triggers = opts.triggers;
@@ -197,12 +225,61 @@ export class MeetingJobRunner {
   }
 
   /**
-   * T-10 Pre-meeting preload (§9):
-   * 1. Generates `<= 3k` token `context.md`
-   * 2. Pushes ignorable pre-meeting card (`<= 4` lines)
-   * 3. Spawns & tracks `spy-ear` child process
+   * P1-13: Registers external IDs (`cal_event_id`, `vc_meeting_id`, `minute_token`, `chat_id`)
+   * against a canonical meeting ID and persists them into `meetings`.
    */
-  async preloadMeeting(meeting: CalendarMeetingEvent): Promise<{
+  linkMeetingIds(
+    meetingId: string,
+    links: {
+      calEventId?: string;
+      vcMeetingId?: string;
+      minuteToken?: string;
+      chatId?: string;
+    },
+  ): string {
+    const canonical =
+      this.externalIdMap.get(meetingId) ??
+      (links.vcMeetingId ? this.externalIdMap.get(links.vcMeetingId) : undefined) ??
+      (links.calEventId ? this.externalIdMap.get(links.calEventId) : undefined) ??
+      (links.minuteToken ? this.externalIdMap.get(links.minuteToken) : undefined) ??
+      meetingId;
+
+    this.externalIdMap.set(canonical, canonical);
+    if (meetingId !== canonical) this.externalIdMap.set(meetingId, canonical);
+    if (links.calEventId) this.externalIdMap.set(links.calEventId, canonical);
+    if (links.vcMeetingId) this.externalIdMap.set(links.vcMeetingId, canonical);
+    if (links.minuteToken) this.externalIdMap.set(links.minuteToken, canonical);
+
+    const existing = this.ports.getMeeting?.(canonical);
+    const resolvedChat = validFeishuChatId(links.chatId) ?? validFeishuChatId(existing?.chat_id);
+    if (existing) {
+      this.ports.upsertMeeting?.({
+        ...existing,
+        cal_event: existing.cal_event ?? links.calEventId ?? null,
+        vc_meeting_id: links.vcMeetingId ?? existing.vc_meeting_id ?? null,
+        minute_token: links.minuteToken ?? existing.minute_token ?? null,
+        chat_id: resolvedChat ?? null,
+      });
+    }
+    return canonical;
+  }
+
+  resolveCanonicalMeetingId(externalOrCanonicalId: string): string {
+    return this.externalIdMap.get(externalOrCanonicalId) ?? externalOrCanonicalId;
+  }
+
+  /**
+   * P1-14: T-10 Pre-meeting context preload ONLY (separated from `startEarCapture`!).
+   * 1. Generates `<= 3k` token `context.md`
+   * 2. Persists meeting record with `cal_event`, `vc_meeting_id`, and validated `chat_id`
+   * 3. Pushes ignorable pre-meeting card (`<= 4` lines)
+   * Does NOT start `spy-ear` early at T-10 (unless caller explicitly passes `{ startEarNow: true }`)
+   * so 2 minutes of pre-meeting silence never terminates capture before the meeting starts!
+   */
+  async preloadMeeting(
+    meeting: CalendarMeetingEvent,
+    opts: { startEarNow?: boolean } = {},
+  ): Promise<{
     meetingDir: string;
     contextPath: string;
     contextTokens: number;
@@ -210,6 +287,10 @@ export class MeetingJobRunner {
     earStarted: boolean;
   }> {
     this.meetingMeta.set(meeting.id, meeting);
+    const validChat = validFeishuChatId(meeting.chat_id);
+    this.externalIdMap.set(meeting.id, meeting.id);
+    if (meeting.cal_event_id) this.externalIdMap.set(meeting.cal_event_id, meeting.id);
+    if (meeting.vc_meeting_id) this.externalIdMap.set(meeting.vc_meeting_id, meeting.id);
 
     const meetingDir = join(this.meetingsDir, meeting.id.replace(/[^a-zA-Z0-9_-]/g, '_'));
     mkdirSync(meetingDir, { recursive: true });
@@ -265,11 +346,21 @@ export class MeetingJobRunner {
       ended_at: null,
       dir: meetingDir,
       whispers: 0,
+      chat_id: validChat ?? null,
+      vc_meeting_id: meeting.vc_meeting_id ?? null,
+      minute_token: null,
+      active_at: null,
     });
 
-    const earStarted = this.startEar(meeting.id, meetingDir, contextPath);
+    let earStarted = false;
+    if (opts.startEarNow) {
+      earStarted = this.startEarCapture(meeting.id, {
+        startedAt: meeting.start_time,
+        meetingDir,
+        contextPath,
+      }).started;
+    }
 
-    // Ignorable pre-meeting card (strictly <= 4 lines!)
     const card = this.ports.upsertCard({
       thread_key: `meeting:${meeting.id}:preload`,
       type: 'report',
@@ -277,60 +368,135 @@ export class MeetingJobRunner {
       lines: [
         `【会前预载·${truncate(meeting.title, 16)}】上下文包已就绪（${contextTokens} tokens）`,
         `已做：汇总日程、文档(${docs.length})、Meego(${meegoItems.length})、上次待办(${priorItems.length})`,
-        earStarted ? '监听：spy-ear 双轨私密听会已就绪（HUD 对共享屏幕不可见）' : '监听：等待手动启动 spy-ear',
+        earStarted
+          ? '监听：spy-ear 双轨私密听会已启动（HUD 对共享屏幕不可见）'
+          : '监听：已就绪，开会进入会议 App 后自动启动 spy-ear 采集',
         '因为：会前 10 分钟预载（可直接忽略）',
       ],
       buttons: [{ id: 'dismiss', label: '知道了', primary: true, action: 'dismiss' }],
       detail: {
         scenario: 's4_meeting',
         meeting_id: meeting.id,
-        chat_id: meeting.chat_id,
+        meeting_cal_event_id: meeting.cal_event_id ?? meeting.id,
+        meeting_vc_id: meeting.vc_meeting_id,
+        meeting_chat_id: validChat,
+        chat_id: validChat,
       },
     });
 
     return { meetingDir, contextPath, contextTokens, card, earStarted };
   }
 
-  private startEar(meetingId: string, meetingDir: string, contextPath: string): boolean {
-    if (this.earProcesses.has(meetingId)) return true;
+  /**
+   * P1-14 & P1-15: Starts `spy-ear` when the meeting actually becomes active,
+   * passing `--started-at`, `--config-json` (resolved `apps`, `my_names`, `grill`),
+   * and `--prompt-file` (`engine/prompts/grill-meeting.md`), and reconciling child exit cleanly.
+   */
+  startEarCapture(
+    meetingId: string,
+    opts: { startedAt?: number; meetingDir?: string; contextPath?: string } = {},
+  ): { started: boolean; configPath: string; promptPath: string; cliArgs: string[] } {
+    const canonicalId = this.resolveCanonicalMeetingId(meetingId);
+    const existingRec = this.ports.getMeeting?.(canonicalId) ?? null;
+    const meetingDir =
+      opts.meetingDir ??
+      existingRec?.dir ??
+      join(this.meetingsDir, canonicalId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    mkdirSync(meetingDir, { recursive: true });
+
+    const contextPath = opts.contextPath ?? join(meetingDir, 'context.md');
+    const startedAt = opts.startedAt ?? this.now();
+    const config: EarLaunchConfig = {
+      apps: [...this.triggers.meeting.apps],
+      my_names: [...(this.triggers.meeting.my_names ?? [])],
+      grill: { ...this.triggers.meeting.grill },
+    };
+
+    const configPath = join(meetingDir, 'ear-config.json');
+    writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+
+    const promptPath = join(this.promptsDir, 'grill-meeting.md');
+    const cliArgs = [
+      this.earScriptPath,
+      '--meeting-id',
+      canonicalId,
+      '--meeting-dir',
+      meetingDir,
+      '--context',
+      contextPath,
+      '--engine-url',
+      this.engineUrl,
+      '--started-at',
+      String(startedAt),
+      '--config-json',
+      configPath,
+      '--prompt-file',
+      promptPath,
+    ];
+
+    if (this.earProcesses.has(canonicalId)) {
+      return { started: true, configPath, promptPath, cliArgs };
+    }
+
+    const handleChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      this.earProcesses.delete(canonicalId);
+      const rec = this.ports.getMeeting?.(canonicalId);
+      if (rec && rec.ended_at === null) {
+        this.ports.upsertMeeting?.({
+          ...rec,
+          ended_at: this.now(),
+        });
+      }
+      this.ports.onEarExited?.(canonicalId, code, signal);
+    };
+
+    if (existingRec) {
+      this.ports.upsertMeeting?.({
+        ...existingRec,
+        active_at: existingRec.active_at ?? startedAt,
+      });
+    } else {
+      this.ports.upsertMeeting?.({
+        id: canonicalId,
+        cal_event: this.meetingMeta.get(canonicalId)?.title ?? null,
+        started_at: startedAt,
+        ended_at: null,
+        dir: meetingDir,
+        whispers: 0,
+        active_at: startedAt,
+      });
+    }
 
     if (this.ports.spawnEar) {
       const handle = this.ports.spawnEar({
-        meetingId,
+        meetingId: canonicalId,
         meetingDir,
         contextPath,
         engineUrl: this.engineUrl,
+        startedAt,
+        configPath,
+        promptPath,
+        config,
+        cliArgs,
+        onExit: handleChildExit,
       });
       if (handle) {
-        this.earProcesses.set(meetingId, handle);
-        return true;
+        this.earProcesses.set(canonicalId, handle);
+        return { started: true, configPath, promptPath, cliArgs };
       }
-      return false;
+      return { started: false, configPath, promptPath, cliArgs };
     }
 
-    if (!existsSync(this.earScriptPath)) return false;
+    if (!existsSync(this.earScriptPath)) {
+      return { started: false, configPath, promptPath, cliArgs };
+    }
 
-    const child: ChildProcess = spawn(
-      'python3',
-      [
-        this.earScriptPath,
-        '--meeting-id',
-        meetingId,
-        '--meeting-dir',
-        meetingDir,
-        '--context',
-        contextPath,
-        '--engine-url',
-        this.engineUrl,
-      ],
-      { stdio: 'ignore' },
-    );
-
-    child.on('exit', () => {
-      this.earProcesses.delete(meetingId);
+    const child: ChildProcess = spawn('python3', cliArgs, { stdio: 'ignore' });
+    child.on('exit', (code, signal) => {
+      handleChildExit(code, signal);
     });
 
-    this.earProcesses.set(meetingId, {
+    this.earProcesses.set(canonicalId, {
       pid: child.pid,
       kill: (sig = 'SIGTERM') => {
         try {
@@ -340,23 +506,25 @@ export class MeetingJobRunner {
         }
       },
     });
-    return true;
+    return { started: true, configPath, promptPath, cliArgs };
   }
 
   stopEar(meetingId: string): boolean {
-    const handle = this.earProcesses.get(meetingId);
+    const canonicalId = this.resolveCanonicalMeetingId(meetingId);
+    const handle = this.earProcesses.get(canonicalId);
     if (!handle) return false;
     try {
       handle.kill('SIGTERM');
     } catch {
       // ignore
     }
-    this.earProcesses.delete(meetingId);
+    this.earProcesses.delete(canonicalId);
     return true;
   }
 
   isEarRunning(meetingId: string): boolean {
-    return this.earProcesses.has(meetingId);
+    const canonicalId = this.resolveCanonicalMeetingId(meetingId);
+    return this.earProcesses.has(canonicalId);
   }
 
   /**
@@ -376,32 +544,52 @@ export class MeetingJobRunner {
 
   /**
    * Post-meeting digest (`<= 60s` target) and Minutes reconciliation (in-place upgrade on `meeting:<id>`).
+   * - P1-14: Idempotent for repeated meeting-end triggers (e.g. VC event + ear silence).
+   * - P1-13: ONLY offers `"发会议群纪要（草稿）"` when a validated Feishu group `chat_id` (`/^oc_/`) exists!
+   * - P1-16: Resolves task due dates and assignees into valid `lark-cli task +create` parameters!
    */
   async generatePostMeetingDigest(
     meetingId: string,
     opts: {
       title?: string;
       chatId?: string;
+      vcMeetingId?: string;
       minutesText?: string;
       minutesToken?: string;
       reconciledFromMinutes?: boolean;
+      forceRegenerate?: boolean;
     } = {},
-  ): Promise<{ card: Card; digest: MeetingDigestOutput }> {
-    // Cleanly stop spy-ear when meeting ends
-    this.stopEar(meetingId);
+  ): Promise<{ card: Card; digest: MeetingDigestOutput; skipped?: boolean }> {
+    const canonicalId = this.linkMeetingIds(meetingId, {
+      vcMeetingId: opts.vcMeetingId,
+      minuteToken: opts.minutesToken,
+      chatId: opts.chatId,
+    });
 
-    const meetingRec = this.ports.getMeeting?.(meetingId) ?? null;
-    const meta = this.meetingMeta.get(meetingId);
+    this.stopEar(canonicalId);
+
+    // P1-14: Idempotent guard — don't regenerate if digest already finalized unless reconciling with real minutes!
+    const existingDigest = this.finalizedDigests.get(canonicalId);
+    if (existingDigest && !opts.reconciledFromMinutes && !opts.forceRegenerate) {
+      return { ...existingDigest, skipped: true };
+    }
+
+    const meetingRec = this.ports.getMeeting?.(canonicalId) ?? null;
+    const meta = this.meetingMeta.get(canonicalId);
     const meetingDir =
-      meetingRec?.dir ?? join(this.meetingsDir, meetingId.replace(/[^a-zA-Z0-9_-]/g, '_'));
-    const title = opts.title ?? meta?.title ?? meetingRec?.cal_event ?? `会议 ${meetingId}`;
-    const chatId = opts.chatId ?? meta?.chat_id ?? '';
+      meetingRec?.dir ?? join(this.meetingsDir, canonicalId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    const title = opts.title ?? meta?.title ?? meetingRec?.cal_event ?? `会议 ${canonicalId}`;
+
+    // P1-13: Strictly validate Feishu chat_id (`/^oc_/`); NEVER pass meetingId as chat_id!
+    const resolvedChatId =
+      validFeishuChatId(opts.chatId) ??
+      validFeishuChatId(meta?.chat_id) ??
+      validFeishuChatId(meetingRec?.chat_id);
 
     const contextPath = join(meetingDir, 'context.md');
     const contextText = existsSync(contextPath) ? readFileSync(contextPath, 'utf8') : '';
 
-    // Load transcripts from ports or transcript.jsonl
-    let transcripts: TranscriptEntry[] = this.ports.getTranscripts?.(meetingId) ?? [];
+    let transcripts: TranscriptEntry[] = this.ports.getTranscripts?.(canonicalId) ?? [];
     if (transcripts.length === 0) {
       const jsonlPath = join(meetingDir, 'transcript.jsonl');
       if (existsSync(jsonlPath)) {
@@ -420,7 +608,7 @@ export class MeetingJobRunner {
       }
     }
 
-    const bookmarkedWhispers = this.ports.getBookmarkedWhispers?.(meetingId) ?? [];
+    const bookmarkedWhispers = this.ports.getBookmarkedWhispers?.(canonicalId) ?? [];
 
     const promptPath = join(this.promptsDir, 'meeting-digest.md');
     const schemaPath = join(this.schemasDir, 'meeting-digest.json');
@@ -431,7 +619,7 @@ export class MeetingJobRunner {
     const prompt = [
       template,
       '',
-      `## Meeting: ${title} (${meetingId})`,
+      `## Meeting: ${title} (${canonicalId})`,
       contextText ? `\n## Pre-Meeting Context\n${contextText.slice(0, 6000)}` : '',
       '',
       '## Dual-Track Transcript',
@@ -453,6 +641,7 @@ export class MeetingJobRunner {
     const res = await this.codex.exec<MeetingDigestOutput>({
       cwd: existsSync(meetingDir) ? meetingDir : process.cwd(),
       sandbox: 'read-only',
+      skipGitRepoCheck: true,
       prompt,
       outputSchemaPath: existsSync(schemaPath) ? schemaPath : undefined,
       model: this.triggers.codex?.model,
@@ -472,21 +661,29 @@ export class MeetingJobRunner {
     const missingOwnerTag =
       missingOwners.length > 0 ? `（⚠️ ${missingOwners.length} 项缺 Owner）` : '';
 
-    const todoOps: ExecutionOp[] = digest.action_items.map((item) => ({
-      op: 'todo.create',
-      grant_kind: 'todo.create',
-      target: meetingId,
-      params: {
+    // P1-16: Resolve valid `--due` and `--assignee` (NEVER emit raw "待指定" or unvalidated due strings!)
+    const timeZone = this.triggers.active_hours.timezone ?? 'Asia/Shanghai';
+    const nowMs = this.now();
+    const todoOps: ExecutionOp[] = digest.action_items.map((item) => {
+      const resolvedDue = resolveLarkDueDate(item.ddl, nowMs, timeZone);
+      const resolvedAssignee = resolveLarkAssignee(item.owner);
+      const params: Record<string, unknown> = {
         title: item.task,
-        owner: item.owner || '待指定',
-        due: item.ddl || '',
         missing_owner: item.missing_owner || !item.owner.trim(),
-        meeting_id: meetingId,
-      },
-    }));
+        meeting_id: canonicalId,
+      };
+      if (resolvedDue) params.due = resolvedDue;
+      if (resolvedAssignee) params.assignee = resolvedAssignee;
+      return {
+        op: 'todo.create',
+        grant_kind: 'todo.create',
+        target: canonicalId,
+        params,
+      };
+    });
 
     const reconciledTag = opts.reconciledFromMinutes ? '（已用飞书妙记校正）' : '';
-    const threadKey = `meeting:${meetingId}`;
+    const threadKey = `meeting:${canonicalId}`;
 
     const evidenceItems = [
       `决定 ${digest.decisions.length} 项`,
@@ -494,6 +691,44 @@ export class MeetingJobRunner {
       `未决 ${digest.open_questions.length} 项`,
       ...(opts.reconciledFromMinutes ? ['已用飞书妙记校正'] : []),
     ];
+
+    // P1-13: ONLY offer `"发会议群纪要（草稿）"` when a validated `oc_...` chat_id is resolved!
+    const buttons: CardButton[] = [];
+    if (resolvedChatId) {
+      buttons.push({
+        id: 'send_minutes',
+        label: '发会议群纪要（草稿）',
+        primary: true,
+        ops: [
+          {
+            op: 'feishu.send',
+            target: resolvedChatId,
+            params: {
+              chat_id: resolvedChatId,
+              text: digest.group_message_draft,
+            },
+          },
+        ],
+      });
+    }
+
+    buttons.push({
+      id: 'create_todos',
+      label: '建待办',
+      primary: !resolvedChatId,
+      ops:
+        todoOps.length > 0
+          ? todoOps
+          : [
+              {
+                op: 'todo.create',
+                grant_kind: 'todo.create',
+                target: canonicalId,
+                params: { title: `${digest.title} 后续跟进`, meeting_id: canonicalId },
+              },
+            ],
+    });
+    buttons.push({ id: 'archive', label: '仅存档', action: 'dismiss' });
 
     const card = this.ports.upsertCard({
       thread_key: threadKey,
@@ -508,45 +743,17 @@ export class MeetingJobRunner {
         `草稿：${truncate(digest.group_message_draft, 64)}`,
         `因为：${opts.reconciledFromMinutes ? '飞书妙记已生成，原地校正纪要卡' : '散会 60 秒内自动汇总纪要'}`,
       ],
-      buttons: [
-        {
-          id: 'send_minutes',
-          label: '发会议群纪要（草稿）',
-          primary: true,
-          ops: [
-            {
-              op: 'feishu.send',
-              target: chatId || meetingId,
-              params: {
-                chat_id: chatId || meetingId,
-                text: digest.group_message_draft,
-              },
-            },
-          ],
-        },
-        {
-          id: 'create_todos',
-          label: '建待办',
-          ops:
-            todoOps.length > 0
-              ? todoOps
-              : [
-                  {
-                    op: 'todo.create',
-                    grant_kind: 'todo.create',
-                    target: meetingId,
-                    params: { title: `${digest.title} 后续跟进`, meeting_id: meetingId },
-                  },
-                ],
-        },
-        { id: 'archive', label: '仅存档', action: 'dismiss' },
-      ],
+      buttons,
       links: { detail: `/cards/${encodeURIComponent(threadKey)}` },
       codex_thread: res.threadId,
       detail: {
         scenario: 's4_meeting',
-        meeting_id: meetingId,
-        chat_id: chatId || undefined,
+        meeting_id: canonicalId,
+        meeting_chat_id: resolvedChatId,
+        meeting_vc_id: opts.vcMeetingId ?? meetingRec?.vc_meeting_id ?? undefined,
+        meeting_minute_token: opts.minutesToken ?? meetingRec?.minute_token ?? undefined,
+        reconciled_from_minutes: Boolean(opts.reconciledFromMinutes),
+        chat_id: resolvedChatId,
         draft: digest.group_message_draft,
         original_draft: digest.group_message_draft,
         evidence: [
@@ -562,39 +769,144 @@ export class MeetingJobRunner {
     if (meetingRec) {
       this.ports.upsertMeeting?.({
         ...meetingRec,
-        ended_at: meetingRec.ended_at ?? this.now(),
+        ended_at: meetingRec.ended_at ?? nowMs,
+        chat_id: resolvedChatId ?? meetingRec.chat_id ?? null,
+        vc_meeting_id: opts.vcMeetingId ?? meetingRec.vc_meeting_id ?? null,
+        minute_token: opts.minutesToken ?? meetingRec.minute_token ?? null,
       });
     }
 
-    return { card, digest };
+    const result = { card, digest };
+    this.finalizedDigests.set(canonicalId, {
+      ...result,
+      reconciled: Boolean(opts.reconciledFromMinutes),
+    });
+    return result;
   }
 
   /**
-   * Reconciles and upgrades the EXISTING `meeting:<id>` card in-place when
-   * `minutes.minute.generated_v1` arrives.
+   * P1-13: Fetches real minutes content via `lark-cli vc +notes --as user --minute-tokens <token> --output-dir <dir> --overwrite --json`
+   * (with `minutes minutes get` fallback).
+   * ONLY upgrades the existing `meeting:<id>` card and sets `reconciled_from_minutes: true` when actual transcript/minutes text is fetched!
    */
   async reconcileWithMinutes(
     meetingId: string,
     minutesToken: string,
     providedMinutesText?: string,
-  ): Promise<{ card: Card; digest: MeetingDigestOutput }> {
-    let minutesText = providedMinutesText ?? '';
+  ): Promise<{ upgraded: boolean; card?: Card; digest?: MeetingDigestOutput; reason?: string }> {
+    const canonicalId = this.linkMeetingIds(meetingId, { minuteToken: minutesToken });
+    const meetingRec = this.ports.getMeeting?.(canonicalId) ?? null;
+    const meetingDir =
+      meetingRec?.dir ?? join(this.meetingsDir, canonicalId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+
+    let minutesText = providedMinutesText?.trim() ?? '';
+
     if (!minutesText && this.ports.fetchOfficialMinutes) {
-      minutesText = (await this.ports.fetchOfficialMinutes(minutesToken)) ?? '';
+      minutesText = (await this.ports.fetchOfficialMinutes(minutesToken))?.trim() ?? '';
     }
-    if (!minutesText && this.cmd && minutesToken) {
-      const res = await this.cmd
-        .run('lark-cli', ['minutes', '+get', '--minute-token', minutesToken, '--json'], { timeoutMs: 20_000 })
-        .catch(() => null);
-      if (res && res.code === 0) {
-        minutesText = res.stdout;
+
+    if (!minutesText && this.cmd && minutesToken.trim()) {
+      const notesDir = join(meetingDir, 'vc-notes');
+      mkdirSync(notesDir, { recursive: true });
+      const notesArgs = [
+        'vc',
+        '+notes',
+        '--as',
+        'user',
+        '--minute-tokens',
+        minutesToken.trim(),
+        '--output-dir',
+        notesDir,
+        '--overwrite',
+        '--json',
+      ];
+      if (this.triggers.feishu.app_profile) {
+        notesArgs.push('--profile', this.triggers.feishu.app_profile);
+      }
+      const notesRes = await this.cmd.run('lark-cli', notesArgs, { timeoutMs: 25_000 }).catch(() => null);
+      if (notesRes && notesRes.code === 0) {
+        minutesText = this.extractNotesOutput(notesDir, notesRes.stdout);
+      }
+
+      // Fallback: `lark-cli minutes minutes get`
+      if (!minutesText) {
+        const getArgs = ['minutes', 'minutes', 'get', '--minute-token', minutesToken.trim(), '--json'];
+        if (this.triggers.feishu.app_profile) {
+          getArgs.push('--profile', this.triggers.feishu.app_profile);
+        }
+        const getRes = await this.cmd.run('lark-cli', getArgs, { timeoutMs: 20_000 }).catch(() => null);
+        if (getRes && getRes.code === 0 && getRes.stdout.trim()) {
+          minutesText = this.extractMinutesJsonText(getRes.stdout);
+        }
       }
     }
 
-    return this.generatePostMeetingDigest(meetingId, {
-      minutesText: minutesText || `(minutes_token=${minutesToken})`,
+    // P1-13: NEVER falsely mark `reconciled_from_minutes: true` without real minutes content!
+    if (!minutesText) {
+      return {
+        upgraded: false,
+        reason: '未获取到有效飞书妙记正文内容，保留原纪要卡',
+      };
+    }
+
+    const updated = await this.generatePostMeetingDigest(canonicalId, {
+      minutesText,
       minutesToken,
       reconciledFromMinutes: true,
+      forceRegenerate: true,
     });
+
+    return {
+      upgraded: true,
+      card: updated.card,
+      digest: updated.digest,
+    };
+  }
+
+  private extractNotesOutput(notesDir: string, stdout: string): string {
+    // Check files written to --output-dir first
+    try {
+      const files = readdirSync(notesDir)
+        .filter((f) => /\.(?:md|txt|json)$/i.test(f))
+        .sort();
+      const contents: string[] = [];
+      for (const f of files) {
+        const raw = readFileSync(join(notesDir, f), 'utf8').trim();
+        if (raw) contents.push(raw);
+      }
+      if (contents.length > 0) {
+        return contents.join('\n\n');
+      }
+    } catch {
+      // fall through to stdout
+    }
+    return this.extractMinutesJsonText(stdout);
+  }
+
+  private extractMinutesJsonText(rawStdout: string): string {
+    const trimmed = rawStdout.trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const data = (parsed.data as Record<string, unknown> | undefined) ?? parsed;
+      const minute = (data.minute as Record<string, unknown> | undefined) ?? {};
+      const candidates = [
+        data.transcript,
+        data.content,
+        data.notes,
+        data.summary,
+        minute.transcript,
+        minute.content,
+        minute.title,
+      ];
+      for (const c of candidates) {
+        if (typeof c === 'string' && c.trim().length > 0) {
+          return c.trim();
+        }
+      }
+      return '';
+    } catch {
+      return trimmed;
+    }
   }
 }

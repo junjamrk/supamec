@@ -28,6 +28,14 @@ export type HandoffStreamer = (
   onChunk: (chunk: string) => void,
 ) => Promise<{ ok: boolean; output?: string; error?: string }>;
 
+export interface EarMeetingStatus {
+  meeting_id?: string;
+  ok: boolean;
+  alert?: string;
+  ended?: boolean;
+  updated_at: number;
+}
+
 export interface SpyServerDeps {
   db: SpyDb;
   bus: EventBus;
@@ -38,6 +46,7 @@ export interface SpyServerDeps {
   notifier?: NotifierPort;
   continuation?: JobContinuationHandler;
   handoffStreamer?: HandoffStreamer;
+  onMeetingEnded?: (meetingId: string) => Promise<void> | void;
   heartbeatMs?: number;
   now?: () => number;
 }
@@ -79,7 +88,12 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-function sendText(res: ServerResponse, status: number, text: string, contentType = 'text/plain; charset=utf-8'): void {
+function sendText(
+  res: ServerResponse,
+  status: number,
+  text: string,
+  contentType = 'text/plain; charset=utf-8',
+): void {
   res.writeHead(status, {
     'Content-Type': contentType,
     'Cache-Control': 'no-store',
@@ -141,6 +155,11 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
   const resolvedWebDir = deps.webDir ? resolve(deps.webDir) : null;
   const sseClients = new Set<{ res: ServerResponse; cleanup: () => void }>();
 
+  // P1-14 / P1-18: Track per-meeting and global ear warning state so reconnecting clients restore active warnings.
+  const earStatusByMeeting = new Map<string, EarMeetingStatus>();
+  let latestEarStatus: EarMeetingStatus | null = null;
+  const endedMeetingIds = new Set<string>();
+
   const serveStatic = (pathname: string, res: ServerResponse): boolean => {
     if (!resolvedWebDir) return false;
     let relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -151,7 +170,6 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
       return true;
     }
 
-    // Strict path traversal guard
     const targetPath = resolve(resolvedWebDir, relPath);
     if (targetPath !== resolvedWebDir && !targetPath.startsWith(resolvedWebDir + sep)) {
       sendText(res, 403, 'Forbidden');
@@ -179,7 +197,6 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const pathname = url.pathname;
 
-      // CORS preflight for local clients
       if (method === 'OPTIONS') {
         res.writeHead(204, {
           'Access-Control-Allow-Origin': '*',
@@ -190,14 +207,18 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 1. GET /api/health
+      // 1. GET /api/health (exposes ear_alert & per-meeting ear status for reconnecting clients)
       if (method === 'GET' && pathname === '/api/health') {
+        const badge = deps.cards.getBadgeCounts();
         sendJson(res, 200, {
           ok: true,
           uptime_s: Math.floor((Date.now() - startedAt) / 1000),
           db_tables: deps.db.listTables().length,
           sse_clients: sseClients.size,
-          badge: deps.cards.getBadgeCounts(),
+          badge,
+          ear_alert: badge.ear_alert,
+          ear_status: latestEarStatus,
+          ear_status_by_meeting: Object.fromEntries(earStatusByMeeting.entries()),
         });
         return;
       }
@@ -218,6 +239,14 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
 
         res.write(': connected\n\n');
         writeEvent('badge', { type: 'badge', counts: deps.cards.getBadgeCounts() });
+        if (latestEarStatus && !latestEarStatus.ok) {
+          writeEvent('ear.status', {
+            type: 'ear.status',
+            meeting_id: latestEarStatus.meeting_id,
+            ok: false,
+            alert: latestEarStatus.alert,
+          });
+        }
 
         const unsubscribe = deps.bus.subscribe((event) => {
           writeEvent(event.type, event);
@@ -285,7 +314,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 6. POST /api/execute
+      // 6. POST /api/execute (P0-01: forwards payload_sha and returns HTTP 409 when superseded!)
       if (method === 'POST' && pathname === '/api/execute') {
         const body = await readJsonBody(req);
         const threadKey = typeof body.thread_key === 'string' ? body.thread_key : '';
@@ -297,6 +326,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         const execReq: ExecuteRequest = {
           thread_key: threadKey,
           choice,
+          payload_sha: typeof body.payload_sha === 'string' ? body.payload_sha : undefined,
           edits:
             body.edits && typeof body.edits === 'object' && !Array.isArray(body.edits)
               ? (body.edits as ExecuteRequest['edits'])
@@ -307,7 +337,8 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
               : 'web',
         };
         const result = await deps.executor.execute(execReq);
-        sendJson(res, 200, result);
+        const status = result.superseded ? 409 : 200;
+        sendJson(res, status, result);
         return;
       }
 
@@ -361,22 +392,47 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 8. POST /api/grant
+      // 8. POST /api/grant (P0-02: derive provenance strictly from engine card when thread_key is given,
+      //    and always enforce >= 5 unedited approval streak inside executor.grant())
       if (method === 'POST' && pathname === '/api/grant') {
         const body = await readJsonBody(req);
-        const kind = typeof body.kind === 'string' ? body.kind : '';
-        const target = typeof body.target === 'string' ? body.target : '';
+        const threadKey = typeof body.thread_key === 'string' ? body.thread_key.trim() : '';
+        let kind = typeof body.kind === 'string' ? body.kind : '';
+        let target = typeof body.target === 'string' ? body.target : '';
+
+        if (threadKey) {
+          const card = deps.cards.get(threadKey);
+          if (!card || !card.detail.grant_candidate) {
+            sendJson(res, 400, {
+              ok: false,
+              error: `Card "${threadKey}" has no engine-derived grant_candidate`,
+            });
+            return;
+          }
+          const cand = card.detail.grant_candidate;
+          if ((kind && kind !== cand.kind) || (target && target !== cand.target)) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Grant scope mismatch with engine card grant_candidate',
+            });
+            return;
+          }
+          kind = cand.kind;
+          target = cand.target;
+        }
+
         if (!kind || !target) {
-          sendJson(res, 400, { ok: false, error: 'kind and target are required' });
+          sendJson(res, 400, { ok: false, error: 'kind and target (or thread_key) are required' });
           return;
         }
+
         try {
           const grant = deps.executor.grant(kind, target, {
             ttlDays: typeof body.ttl_days === 'number' ? body.ttl_days : undefined,
             dailyCap: typeof body.daily_cap === 'number' ? body.daily_cap : undefined,
           });
-          if (typeof body.thread_key === 'string' && body.thread_key) {
-            deps.cards.clearGrantOffer(body.thread_key);
+          if (threadKey) {
+            deps.cards.clearGrantOffer(threadKey);
           }
           sendJson(res, 200, { ok: true, grant });
         } catch (err) {
@@ -391,7 +447,8 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
       // 9. DELETE /api/grant
       if (method === 'DELETE' && pathname === '/api/grant') {
         const body = await readJsonBody(req);
-        const kind = (url.searchParams.get('kind') ?? (typeof body.kind === 'string' ? body.kind : '')) as GrantKind;
+        const kind = (url.searchParams.get('kind') ??
+          (typeof body.kind === 'string' ? body.kind : '')) as GrantKind;
         const target =
           url.searchParams.get('target') ?? (typeof body.target === 'string' ? body.target : '');
         if (!kind || !target) {
@@ -411,12 +468,17 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 11. POST /api/undo/:ledger_id
+      // 11. POST /api/undo/:ledger_id (P1-12: distinguishes ok, partial_undone, and no_reversible_effects)
       const undoMatch = pathname.match(/^\/api\/undo\/([^/]+)$/);
       if (method === 'POST' && undoMatch?.[1]) {
         const ledgerId = decodeURIComponent(undoMatch[1]);
         const result = await deps.executor.undo(ledgerId);
-        sendJson(res, result.ok ? 200 : 400, result);
+        const status = result.ok
+          ? 200
+          : result.ledger?.outcome === 'partial_undone'
+            ? 409
+            : 400;
+        sendJson(res, status, result);
         return;
       }
 
@@ -429,7 +491,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 13. POST /api/state
+      // 13. POST /api/state (P1-19: stores can_notify alongside idle/front_app/mic_busy/locked/focus/in_meeting)
       if (method === 'POST' && pathname === '/api/state') {
         const body = await readJsonBody(req);
         const patch: Partial<Omit<UserStateSnapshot, 'updated_at'>> = {};
@@ -439,11 +501,13 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         if (typeof body.locked === 'boolean') patch.locked = body.locked;
         if (typeof body.focus === 'string') patch.focus = body.focus;
         if (typeof body.in_meeting === 'boolean') patch.in_meeting = body.in_meeting;
-        const state = deps.db.setUserState(patch, now());
+        if (typeof body.can_notify === 'boolean') patch.can_notify = body.can_notify;
+        const ts = now();
+        const state = deps.db.setUserState(patch, ts);
         sendJson(res, 200, {
           ok: true,
           state,
-          delivery: deps.attention.selectDeliveryTarget(state),
+          delivery: deps.attention.selectDeliveryTarget(state, ts),
         });
         return;
       }
@@ -453,16 +517,17 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         const state = deps.db.getUserState();
         sendJson(res, 200, {
           state,
-          delivery: deps.attention.selectDeliveryTarget(),
+          delivery: deps.attention.selectDeliveryTarget(state, now()),
         });
         return;
       }
 
       // 15. GET /api/attention
       if (method === 'GET' && pathname === '/api/attention') {
-        const day = url.searchParams.get('day') ?? formatDay(now());
+        const ts = now();
+        const day = url.searchParams.get('day') ?? formatDay(ts);
         const evening = deps.attention.formatEveningLedger(day);
-        const calibration = deps.attention.getCalibrationStatus(now());
+        const calibration = deps.attention.getCalibrationStatus(ts);
         sendJson(res, 200, {
           day,
           summary: deps.db.getAttentionDaySummary(day),
@@ -470,7 +535,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
           evening_ledger: evening.text,
           stats: evening.stats,
           calibration,
-          delivery: deps.attention.selectDeliveryTarget(),
+          delivery: deps.attention.selectDeliveryTarget(undefined, ts),
         });
         return;
       }
@@ -512,7 +577,6 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
           const saved = deps.db.addWhisper(whisperInput);
           deps.bus.emit({ type: 'whisper', meeting_id: meetingId, whisper: saved });
 
-          // Only 🎯 mentioned whispers trigger Watch nudge (§9).
           if (saved.kind === 'mentioned' && deps.notifier) {
             try {
               await deps.notifier.sendWatchNudge(`${saved.icon} ${saved.text}`);
@@ -554,7 +618,6 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
               ? body.whisper_id
               : undefined;
           let bookmarked = deps.db.bookmarkWhisper(meetingId, whisperId);
-          // If client sent raw whisper text when no stored whisper matched, persist it as a bookmarked whisper.
           if (!bookmarked && typeof body.text === 'string' && body.text.trim().length > 0) {
             const kindRaw = typeof body.kind === 'string' ? body.kind : 'gap';
             const kind: WhisperKind =
@@ -587,19 +650,57 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
       if (method === 'GET' && meetingGetMatch?.[1]) {
         const meetingId = decodeURIComponent(meetingGetMatch[1]);
         const details = deps.db.getMeetingDetails(meetingId);
-        sendJson(res, 200, details);
+        sendJson(res, 200, {
+          ...details,
+          ear_status: earStatusByMeeting.get(meetingId) ?? null,
+        });
         return;
       }
 
-      // 17. POST /api/ear/status
+      // 17. POST /api/ear/status (P1-14: handles `ended: true` idempotently + stores per-meeting ear status)
       if (method === 'POST' && pathname === '/api/ear/status') {
         const body = await readJsonBody(req);
-        const ok = Boolean(body.ok);
-        const meetingId = typeof body.meeting_id === 'string' ? body.meeting_id : undefined;
+        const ok = body.ok === undefined ? true : Boolean(body.ok);
+        const meetingId = typeof body.meeting_id === 'string' && body.meeting_id.trim()
+          ? body.meeting_id.trim()
+          : undefined;
         const alert = typeof body.alert === 'string' ? body.alert : undefined;
+        const ended = body.ended === true;
+        const ts = now();
+
+        const statusEntry: EarMeetingStatus = {
+          meeting_id: meetingId,
+          ok,
+          alert,
+          ended,
+          updated_at: ts,
+        };
+        latestEarStatus = statusEntry;
+        if (meetingId) {
+          earStatusByMeeting.set(meetingId, statusEntry);
+        }
+
         deps.cards.setEarAlert(!ok);
         deps.bus.emit({ type: 'ear.status', meeting_id: meetingId, ok, alert });
-        sendJson(res, 200, { ok: true, ear_alert: !ok });
+
+        let digestTriggered = false;
+        if (ended && meetingId) {
+          deps.db.endMeeting(meetingId, ts);
+          if (!endedMeetingIds.has(meetingId)) {
+            endedMeetingIds.add(meetingId);
+            digestTriggered = true;
+            if (deps.onMeetingEnded) {
+              await deps.onMeetingEnded(meetingId);
+            }
+          }
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          ear_alert: !ok,
+          ended,
+          digest_triggered: digestTriggered,
+        });
         return;
       }
 
@@ -633,9 +734,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
               payload.description ? payload.description.slice(0, 60) : '待启动无头 grill-with-docs',
               '因为：用户主动发起 S5 需求流水线',
             ],
-            buttons: [
-              { id: 'dismiss', label: '取消', action: 'dismiss' },
-            ],
+            buttons: [{ id: 'dismiss', label: '取消', action: 'dismiss' }],
             detail: {
               scenario: 's5_spec',
               service_id: payload.service_id,
@@ -653,7 +752,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // 20. Static PWA files under webDir
+      // 20. Static PWA files under webDir (strict traversal guard on raw + decoded paths)
       const rawPathOnly = (req.url ?? '/').split('?')[0] ?? '/';
       if (/(?:^|\/)(?:\.\.|%2e%2e)(?:\/|$)/i.test(rawPathOnly)) {
         sendText(res, 403, 'Forbidden');

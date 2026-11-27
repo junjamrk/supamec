@@ -8,9 +8,12 @@ import type {
   TriggersConfig,
   WaitRecord,
 } from '../types.js';
+import { extractLarkItems, toTimestampMs } from './feishu.js';
 
 export interface CalendarMeetingEvent {
   id: string;
+  cal_event_id?: string;
+  vc_meeting_id?: string;
   title: string;
   start_time: number;
   end_time?: number;
@@ -37,6 +40,15 @@ export interface ClockCardUpsertInput {
   detail?: Card['detail'];
 }
 
+export interface MeegoStatusResult {
+  status: string;
+  closed?: boolean;
+  assigneeChanged?: boolean;
+  assignee?: string;
+  unavailable?: boolean;
+  reason?: string;
+}
+
 export interface ClockSensorPorts {
   getCursor(source: string): string | null;
   setCursor(source: string, cursor: string, updatedAt?: number): void;
@@ -53,7 +65,7 @@ export interface ClockSensorPorts {
   onMeetingPreload?(meeting: CalendarMeetingEvent): Promise<void> | void;
   onDigestSlot?(slot: '09:30' | '13:30' | '18:00', dayKey: string): Promise<void> | void;
   fetchUpcomingMeetings?(nowMs: number, windowMin: number): Promise<CalendarMeetingEvent[]>;
-  fetchMeegoStatus?(url: string): Promise<{ status: string; closed?: boolean; assigneeChanged?: boolean } | null>;
+  fetchMeegoStatus?(url: string, expectedAssignee?: string): Promise<MeegoStatusResult | null>;
 }
 
 export interface ClockSensorOptions {
@@ -151,6 +163,47 @@ export function formatDayKey(ms: number): string {
   return `${y}-${m}-${day}`;
 }
 
+/**
+ * Extracts normalized assignee identifiers from a `fetch_meego_context.py` JSON output.
+ */
+function extractMeegoAssignees(context: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  const addIdentity = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) {
+      out.add(val.trim().toLowerCase());
+    } else if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      for (const k of ['user_key', 'userKey', 'email', 'username', 'open_id', 'openId', 'name']) {
+        if (typeof obj[k] === 'string' && (obj[k] as string).trim()) {
+          out.add((obj[k] as string).trim().toLowerCase());
+        }
+      }
+    }
+  };
+
+  addIdentity(context.assignee);
+  if (Array.isArray(context.assignees)) {
+    for (const a of context.assignees) addIdentity(a);
+  }
+  const owners = context.owners as Record<string, unknown> | undefined;
+  if (owners && typeof owners === 'object') {
+    for (const v of Object.values(owners)) {
+      if (Array.isArray(v)) v.forEach(addIdentity);
+      else addIdentity(v);
+    }
+  }
+  const devNodes = context.developmentNodes as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(devNodes)) {
+    for (const node of devNodes) {
+      addIdentity(node.assignee);
+      if (Array.isArray(node.assignees)) {
+        for (const a of node.assignees) addIdentity(a);
+      }
+    }
+  }
+  return [...out];
+}
+
 const DIGEST_SLOTS: Array<{ label: '09:30' | '13:30' | '18:00'; minuteOfDay: number }> = [
   { label: '09:30', minuteOfDay: 9 * 60 + 30 },
   { label: '13:30', minuteOfDay: 13 * 60 + 30 },
@@ -211,6 +264,10 @@ export class ClockSensor {
     }
   }
 
+  /**
+   * P1-13: Uses verified `lark-cli calendar +agenda --as user --start <ISO8601> --end <ISO8601> --json`
+   * (NOT unavailable `calendar +event-list`).
+   */
   private async getUpcomingMeetings(
     nowMs: number,
     windowMin: number,
@@ -221,47 +278,77 @@ export class ClockSensor {
     if (!this.cmd) return [];
 
     try {
-      const startSec = Math.floor(nowMs / 1000);
-      const endSec = Math.floor((nowMs + (windowMin + 5) * 60_000) / 1000);
-      const res = await this.cmd.run(
-        this.larkCliBin,
-        [
-          'calendar',
-          '+event-list',
-          '--start-time',
-          String(startSec),
-          '--end-time',
-          String(endSec),
-          '--json',
-        ],
-        { timeoutMs: 20_000 },
-      );
+      const startIso = new Date(nowMs - 2 * 60_000).toISOString();
+      const endIso = new Date(nowMs + (windowMin + 5) * 60_000).toISOString();
+      const args = [
+        'calendar',
+        '+agenda',
+        '--as',
+        'user',
+        '--start',
+        startIso,
+        '--end',
+        endIso,
+        '--json',
+      ];
+      if (this.triggers.feishu.app_profile) {
+        args.push('--profile', this.triggers.feishu.app_profile);
+      }
+      const res = await this.cmd.run(this.larkCliBin, args, { timeoutMs: 20_000 });
       if (res.code !== 0 || !res.stdout.trim()) return [];
       const parsed: unknown = JSON.parse(res.stdout);
-      const rawList = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray((parsed as Record<string, unknown>)?.items)
-          ? ((parsed as Record<string, unknown>).items as unknown[])
-          : Array.isArray(((parsed as Record<string, unknown>)?.data as Record<string, unknown> | undefined)?.items)
-            ? (((parsed as Record<string, unknown>).data as Record<string, unknown>).items as unknown[])
-            : [];
+      const rawList = extractLarkItems(parsed);
 
       const out: CalendarMeetingEvent[] = [];
-      for (const item of rawList) {
-        if (!item || typeof item !== 'object') continue;
-        const r = item as Record<string, unknown>;
-        const id = String(r.event_id ?? r.id ?? '').trim();
+      for (const r of rawList) {
+        const calEventId = String(r.event_id ?? r.id ?? '').trim();
         const title = String(r.summary ?? r.title ?? '会议').trim();
-        const rawStart =
-          (r.start_time as Record<string, unknown> | undefined)?.timestamp ?? r.start_time;
-        const startNum = Number(rawStart);
-        if (!id || !Number.isFinite(startNum)) continue;
-        const startMs = startNum < 1e12 ? startNum * 1000 : startNum;
+        const startObj = r.start_time as Record<string, unknown> | undefined;
+        const endObj = r.end_time as Record<string, unknown> | undefined;
+        const rawStart = startObj?.timestamp ?? startObj?.date ?? r.start_time ?? r.start;
+        const rawEnd = endObj?.timestamp ?? endObj?.date ?? r.end_time ?? r.end;
+        const startMs = toTimestampMs(rawStart);
+        const endMs = rawEnd ? toTimestampMs(rawEnd) : undefined;
+        if (!calEventId || !startMs) continue;
+
+        const vchat = r.vchat as Record<string, unknown> | undefined;
+        const vcMeetingId =
+          typeof r.vc_meeting_id === 'string'
+            ? r.vc_meeting_id
+            : typeof vchat?.meeting_id === 'string'
+              ? vchat.meeting_id
+              : undefined;
+
+        const rawChat =
+          typeof r.chat_id === 'string'
+            ? r.chat_id
+            : typeof r.meeting_chat_id === 'string'
+              ? r.meeting_chat_id
+              : undefined;
+        const chatId = rawChat && /^oc_/.test(rawChat) ? rawChat : undefined;
+
+        const attendees = Array.isArray(r.attendees)
+          ? r.attendees
+              .map((a) =>
+                typeof a === 'string'
+                  ? a
+                  : a && typeof a === 'object'
+                    ? String((a as Record<string, unknown>).display_name ?? (a as Record<string, unknown>).name ?? '')
+                    : '',
+              )
+              .filter(Boolean)
+          : undefined;
+
         out.push({
-          id,
+          id: calEventId,
+          cal_event_id: calEventId,
+          vc_meeting_id: vcMeetingId,
           title,
           start_time: startMs,
+          end_time: endMs && endMs > 0 ? endMs : undefined,
           description: typeof r.description === 'string' ? r.description : undefined,
+          chat_id: chatId,
+          attendees,
         });
       }
       return out;
@@ -276,7 +363,6 @@ export class ClockSensor {
     const curMin = d.getHours() * 60 + d.getMinutes();
 
     for (const slot of DIGEST_SLOTS) {
-      // Fire once inside the 60-minute window after slot time (deduped via cursors)
       if (curMin < slot.minuteOfDay || curMin >= slot.minuteOfDay + 60) continue;
 
       const cursorKey = `clock:digest:${dayKey}:${slot.label}`;
@@ -345,6 +431,9 @@ export class ClockSensor {
     }
   }
 
+  /**
+   * P1-07: Reconciles open Meego cards checking BOTH closed/resolved status AND assignee change.
+   */
   private async reconcileInflightMeego(nowMs: number, summary: ClockTickSummary): Promise<void> {
     if (!this.ports.listOpenMeegoCards) return;
 
@@ -359,13 +448,17 @@ export class ClockSensor {
     for (const card of openCards) {
       const url = card.detail.meego_url;
       if (!url) continue;
-      const status = await this.queryMeegoStatus(url);
-      if (!status) continue;
+      const expectedAssignee =
+        card.detail.freshness?.expected_assignee ??
+        this.triggers.meego.user_key ??
+        this.triggers.meego.requester_email;
+      const status = await this.queryMeegoStatus(url, expectedAssignee);
+      if (!status || status.unavailable) continue;
 
       if (status.closed || status.assigneeChanged) {
         const reason = status.closed
           ? `Meego 工单已关闭（${status.status}）`
-          : 'Meego 工单已转派给他人';
+          : `Meego 工单已转派给他人${status.assignee ? `（${status.assignee}）` : ''}`;
         this.ports.collapseCard(card.thread_key, reason);
         if (card.job_id) {
           this.ports.markJobState?.(card.job_id, 'cancelled');
@@ -377,28 +470,63 @@ export class ClockSensor {
 
   private async queryMeegoStatus(
     url: string,
-  ): Promise<{ status: string; closed?: boolean; assigneeChanged?: boolean } | null> {
+    expectedAssignee?: string,
+  ): Promise<MeegoStatusResult | null> {
     if (this.ports.fetchMeegoStatus) {
-      return this.ports.fetchMeegoStatus(url);
+      return this.ports.fetchMeegoStatus(url, expectedAssignee);
     }
     if (!this.cmd) return null;
 
     const script = join(this.vendorDir, 'meego', 'fetch_meego_context.py');
-    const res = await this.cmd.run('python3', [script, '--url', url], { timeoutMs: 30_000 });
-    if (res.code !== 0 || !res.stdout.trim()) return null;
+    const args = [script, '--url', url];
+    if (this.triggers.meego.user_key) {
+      args.push('--user-key', this.triggers.meego.user_key);
+    }
+    if (this.triggers.meego.requester_email) {
+      args.push('--requester-email', this.triggers.meego.requester_email);
+    }
+    if (
+      this.triggers.meego.allow_local_caller ||
+      (!this.triggers.meego.user_key && !this.triggers.meego.requester_email)
+    ) {
+      args.push('--allow-local-caller');
+    }
+
+    const res = await this.cmd.run('python3', args, { timeoutMs: 30_000 });
+    if (res.code !== 0 || !res.stdout.trim()) {
+      return { status: '', unavailable: true, reason: res.stderr.trim() || 'meego_fetch_failed' };
+    }
 
     try {
       const data = JSON.parse(res.stdout) as {
         ok?: boolean;
-        context?: { status?: string; state?: string; is_closed?: boolean };
+        reason?: string;
+        context?: Record<string, unknown>;
       };
-      if (!data.ok || !data.context) return null;
-      const status = String(data.context.status ?? data.context.state ?? '');
+      if (!data.ok || !data.context) {
+        return { status: '', unavailable: true, reason: data.reason ?? 'meego_context_invalid' };
+      }
+      const ctx = data.context;
+      const status = String(ctx.status ?? ctx.state ?? '');
       const closed =
-        Boolean(data.context.is_closed) || /已关闭|已完成|已解决|closed|resolved|done/i.test(status);
-      return { status, closed, assigneeChanged: false };
+        Boolean(ctx.is_closed) || /已关闭|已完成|已解决|closed|resolved|done/i.test(status);
+
+      const assignees = extractMeegoAssignees(ctx);
+      let assigneeChanged = false;
+      if (expectedAssignee && assignees.length > 0) {
+        const expNorm = expectedAssignee.trim().toLowerCase();
+        const expPrefix = expNorm.includes('@') ? expNorm.split('@')[0]! : expNorm;
+        assigneeChanged = !assignees.some((a) => a === expNorm || a === expPrefix);
+      }
+
+      return {
+        status,
+        closed,
+        assigneeChanged,
+        assignee: assignees[0],
+      };
     } catch {
-      return null;
+      return { status: '', unavailable: true, reason: 'meego_json_parse_error' };
     }
   }
 
@@ -420,10 +548,9 @@ export class ClockSensor {
       const originalHeadline = card?.lines[0] ?? `【等待回复·${wait.job_id}】对方暂未回复`;
 
       if (wait.nudged === 0 && this.triggers.waits.nudge_once) {
-        const nudgeDraft =
-          card?.detail.draft
-            ? `麻烦确认一下刚才的问题哈～（${card.detail.draft.slice(0, 40)}）`
-            : '麻烦有空帮忙确认一下上面的问题哈～';
+        const nudgeDraft = card?.detail.draft
+          ? `麻烦确认一下刚才的问题哈～（${card.detail.draft.slice(0, 40)}）`
+          : '麻烦有空帮忙确认一下上面的问题哈～';
 
         const nextDeadline = addWorkHours(nowMs, timeoutWorkHours, workdayWindow);
         this.ports.updateWaitNudged(wait.job_id, nextDeadline);

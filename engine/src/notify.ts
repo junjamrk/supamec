@@ -1,5 +1,5 @@
 import * as lark from '@larksuiteoapi/node-sdk';
-import type { Card, NotifierPort, WhisperEntry } from './types.js';
+import type { Card, LedgerOutcome, NotifierPort, WhisperEntry } from './types.js';
 
 export interface FeishuMessageApi {
   create(payload: {
@@ -25,10 +25,35 @@ export interface FeishuNotifierOptions {
   appId?: string;
   appSecret?: string;
   userOpenId?: string;
+  publicBaseUrl?: string;
+}
+
+const DEFAULT_PUBLIC_BASE_URL = 'http://127.0.0.1:7788';
+
+export function formatLedgerOutcomeLabel(outcome?: LedgerOutcome): string {
+  switch (outcome) {
+    case 'failed':
+      return '执行失败 ✗';
+    case 'unknown':
+      return '结果不确定 ⚠️';
+    case 'undone':
+      return '已撤销';
+    case 'partial_undone':
+      return '部分撤销';
+    case 'ok':
+    default:
+      return '已完成 ✓';
+  }
 }
 
 function headerTemplateFor(card: Card): string {
-  if (card.state === 'done') return 'green';
+  if (card.state === 'done') {
+    const outcome = card.detail.last_outcome;
+    if (outcome === 'failed') return 'red';
+    if (outcome === 'unknown' || outcome === 'partial_undone') return 'orange';
+    if (outcome === 'undone') return 'grey';
+    return 'green';
+  }
   if (card.state === 'collapsed') return 'grey';
   if (card.channel === 'interrupt') return 'red';
   switch (card.type) {
@@ -42,11 +67,26 @@ function headerTemplateFor(card: Card): string {
   }
 }
 
+function resolveCardDeepLink(card: Card, explicitUrl?: string, publicBaseUrl?: string): string {
+  if (explicitUrl && /^https?:\/\//i.test(explicitUrl)) {
+    return explicitUrl;
+  }
+  const base = (publicBaseUrl ?? card.detail.open_url ?? DEFAULT_PUBLIC_BASE_URL).replace(/\/+$/, '');
+  return `${base}/#card=${encodeURIComponent(card.thread_key)}`;
+}
+
 /**
  * Renders a remote Feishu Bot Schema 2.0 interactive card:
- * strictly <= 3 content lines and <= 2 action buttons for mobile/Watch readability.
+ * - Strictly <= 3 content lines and <= 2 action buttons for mobile/Watch readability.
+ * - P1-20: Navigation buttons (`open_detail`, `handoff_terminal`, or explicit `btn.url`) render as
+ *   Feishu URL deep links (`open_url`) rather than broken `card.action.trigger` execution callbacks.
+ * - P1-20: Finished cards render the actual `card.detail.last_outcome` (`已完成 ✓`, `执行失败 ✗`,
+ *   `结果不确定 ⚠️`, `已撤销`, `部分撤销`).
  */
-export function renderFeishuCardJson(card: Card): Record<string, unknown> {
+export function renderFeishuCardJson(
+  card: Card,
+  publicBaseUrl?: string,
+): Record<string, unknown> {
   const cappedLines = card.lines.slice(0, 3);
   const title = cappedLines[0] ?? card.thread_key;
   const bodyLines = cappedLines.slice(1);
@@ -61,8 +101,7 @@ export function renderFeishuCardJson(card: Card): Record<string, unknown> {
   }
 
   if (card.state === 'done') {
-    const outcomeNote =
-      card.detail.last_outcome === 'unknown' ? '⚠️ 结果不确定，请核对' : '✅ 已完成 ✓';
+    const outcomeNote = formatLedgerOutcomeLabel(card.detail.last_outcome);
     elements.push({
       tag: 'markdown',
       content: `**${outcomeNote}**`,
@@ -74,6 +113,14 @@ export function renderFeishuCardJson(card: Card): Record<string, unknown> {
       content: `*已自动折叠${reason}*`,
     });
   } else {
+    // Also surface last failure/unknown notice if card stayed open after a failed attempt
+    if (card.detail.last_outcome && card.detail.last_outcome !== 'ok') {
+      elements.push({
+        tag: 'markdown',
+        content: `**${formatLedgerOutcomeLabel(card.detail.last_outcome)}**`,
+      });
+    }
+
     const cappedButtons = card.buttons.slice(0, 2);
     if (cappedButtons.length > 0) {
       elements.push({
@@ -81,17 +128,48 @@ export function renderFeishuCardJson(card: Card): Record<string, unknown> {
         flex_mode: 'none',
         background_style: 'default',
         columns: cappedButtons.map((btn) => {
-          const payload = {
-            thread_key: card.thread_key,
-            choice: btn.id,
-            payload_sha: card.payload_sha,
-          };
           const btnType =
             btn.style === 'danger'
               ? 'danger'
               : btn.primary || btn.style === 'primary'
                 ? 'primary'
                 : 'default';
+
+          const isNavigationButton =
+            btn.action === 'open_detail' ||
+            btn.action === 'handoff_terminal' ||
+            Boolean(btn.url);
+
+          if (isNavigationButton) {
+            const targetUrl = resolveCardDeepLink(card, btn.url, publicBaseUrl);
+            return {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                {
+                  tag: 'button',
+                  text: { tag: 'plain_text', content: btn.label },
+                  type: btnType,
+                  url: targetUrl,
+                  behaviors: [
+                    {
+                      type: 'open_url',
+                      default_url: targetUrl,
+                      pc_url: targetUrl,
+                      ios_url: targetUrl,
+                      android_url: targetUrl,
+                    },
+                  ],
+                },
+              ],
+            };
+          }
+
+          const payload = {
+            thread_key: card.thread_key,
+            choice: btn.id,
+            payload_sha: card.payload_sha,
+          };
           return {
             tag: 'column',
             width: 'auto',
@@ -139,9 +217,11 @@ export function isWatchNudgeWhisper(whisper: Pick<WhisperEntry, 'kind' | 'icon'>
 export class FeishuNotifier implements NotifierPort {
   private readonly client: FeishuClientLike | null;
   private readonly userOpenId: string | null;
+  private readonly publicBaseUrl?: string;
 
   constructor(opts: FeishuNotifierOptions = {}) {
     this.userOpenId = opts.userOpenId ?? process.env.FEISHU_USER_OPEN_ID ?? null;
+    this.publicBaseUrl = opts.publicBaseUrl ?? process.env.AIU_SPY_PUBLIC_URL;
     if (opts.client) {
       this.client = opts.client;
     } else {
@@ -161,7 +241,7 @@ export class FeishuNotifier implements NotifierPort {
 
   async sendInterruptCard(card: Card): Promise<{ messageId: string } | null> {
     if (!this.client || !this.userOpenId) return null;
-    const cardJson = renderFeishuCardJson(card);
+    const cardJson = renderFeishuCardJson(card, this.publicBaseUrl);
     const res = await this.client.im.v1.message.create({
       params: { receive_id_type: 'open_id' },
       data: {
@@ -177,7 +257,7 @@ export class FeishuNotifier implements NotifierPort {
 
   async patchCard(messageId: string, card: Card): Promise<boolean> {
     if (!this.client || !messageId) return false;
-    const cardJson = renderFeishuCardJson(card);
+    const cardJson = renderFeishuCardJson(card, this.publicBaseUrl);
     const res = await this.client.im.v1.message.patch({
       path: { message_id: messageId },
       data: {

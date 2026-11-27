@@ -100,7 +100,9 @@ export class AttentionEngine {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
-  computeSenderWeight(input: Pick<AttentionInput, 'senderId' | 'isBoss' | 'isVip' | 'isBot'>): 0 | 1 | 2 | 3 {
+  computeSenderWeight(
+    input: Pick<AttentionInput, 'senderId' | 'isBoss' | 'isVip' | 'isBot'>,
+  ): 0 | 1 | 2 | 3 {
     if (input.isBot) return 0;
     if (
       input.isBoss ||
@@ -168,10 +170,29 @@ export class AttentionEngine {
     return this.getCalibrationStatus(now).unlocked;
   }
 
-  selectDeliveryTarget(explicitUserState?: UserStateSnapshot): 'mac' | 'remote' {
+  /**
+   * Single-device Interrupt delivery selector (P1-19):
+   * Routes to `'mac'` ONLY IF:
+   * - `updated_at > 0`
+   * - heartbeat is fresh: `(nowMs - updated_at) <= (mac_heartbeat_stale_s ?? 20) * 1000`
+   * - `can_notify !== false` (Mac app actually holds desktop notification capability)
+   * - `!locked && !in_meeting && idle < mac_idle_s`
+   * Otherwise falls back to `'remote'` (Feishu bot card).
+   */
+  selectDeliveryTarget(
+    explicitUserState?: UserStateSnapshot,
+    nowMs: number = this.now(),
+  ): 'mac' | 'remote' {
     const state = explicitUserState ?? this.db.getUserState();
-    // If reading persisted DB state and spy-mac has never reported yet, fall back to remote.
-    if (!explicitUserState && state.updated_at === 0) {
+    if (!state || state.updated_at <= 0) {
+      return 'remote';
+    }
+    const staleThresholdMs = (this.triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
+    const ageMs = nowMs - state.updated_at;
+    if (ageMs > staleThresholdMs) {
+      return 'remote';
+    }
+    if (state.can_notify === false) {
       return 'remote';
     }
     const macActive =
@@ -226,8 +247,11 @@ export class AttentionEngine {
 
     // 3. User state modifiers (in_meeting, deep coding IDE, focus mode)
     const state = input.userState ?? this.db.getUserState();
-    const hasState = Boolean(input.userState) || state.updated_at > 0;
-    if (hasState && !isP0) {
+    const staleThresholdMs = (this.triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
+    const hasFreshState =
+      Boolean(input.userState) ||
+      (state.updated_at > 0 && now - state.updated_at <= staleThresholdMs);
+    if (hasFreshState && !isP0) {
       if (state.in_meeting) {
         if (channel === 'interrupt') {
           wouldInterrupt = true;
@@ -283,7 +307,7 @@ export class AttentionEngine {
       }
     }
 
-    const delivery = this.selectDeliveryTarget(input.userState);
+    const delivery = this.selectDeliveryTarget(input.userState, now);
 
     return {
       senderWeight,

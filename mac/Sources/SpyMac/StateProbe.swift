@@ -7,6 +7,7 @@ import Foundation
 final class StateProbe {
     private let client: EngineClient
     private let meetingApps: [String]
+    private let canNotifyProvider: @MainActor () -> Bool
     private var isLocked: Bool = false
     private var lastSnapshot: UserStateSnapshot?
     private var lastReportDate: Date = .distantPast
@@ -18,9 +19,14 @@ final class StateProbe {
         lastSnapshot ?? collectSnapshot()
     }
 
-    init(client: EngineClient, meetingApps: [String] = ["Lark", "Feishu", "zoom.us", "Zoom"]) {
+    init(
+        client: EngineClient,
+        meetingApps: [String] = ["Lark", "Feishu", "zoom.us", "Zoom"],
+        canNotifyProvider: @escaping @MainActor () -> Bool = { false }
+    ) {
         self.client = client
         self.meetingApps = meetingApps
+        self.canNotifyProvider = canNotifyProvider
         registerLockObservers()
     }
 
@@ -34,12 +40,7 @@ final class StateProbe {
                 let changed = self.hasMeaningfulChange(from: self.lastSnapshot, to: snap)
                 let heartbeatDue = now.timeIntervalSince(self.lastReportDate) >= 5.0
                 if changed || heartbeatDue {
-                    self.lastSnapshot = snap
-                    self.lastReportDate = now
-                    let client = self.client
-                    Task.detached {
-                        try? await client.reportState(snap)
-                    }
+                    self.sendSnapshot(snap, at: now)
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -51,6 +52,21 @@ final class StateProbe {
         loopTask = nil
     }
 
+    /// Immediately pushes current state (e.g. once notification authorization updates).
+    func reportNow() {
+        let snap = collectSnapshot()
+        sendSnapshot(snap, at: Date())
+    }
+
+    private func sendSnapshot(_ snap: UserStateSnapshot, at date: Date) {
+        lastSnapshot = snap
+        lastReportDate = date
+        let client = self.client
+        Task.detached {
+            try? await client.reportState(snap)
+        }
+    }
+
     func collectSnapshot() -> UserStateSnapshot {
         let idle = Self.queryIdleSeconds()
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
@@ -59,6 +75,7 @@ final class StateProbe {
         let inMeeting = micBusy && meetingApps.contains { app in
             frontApp.localizedCaseInsensitiveContains(app)
         }
+        let canNotify = canNotifyProvider()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         return UserStateSnapshot(
             idle: (idle * 10).rounded() / 10,
@@ -67,6 +84,7 @@ final class StateProbe {
             locked: isLocked,
             focus: focus,
             inMeeting: inMeeting,
+            canNotify: canNotify,
             updatedAt: nowMs
         )
     }
@@ -78,7 +96,7 @@ final class StateProbe {
         if prev.locked != next.locked { return true }
         if prev.focus != next.focus { return true }
         if prev.inMeeting != next.inMeeting { return true }
-        // Crossed active/idle 60s threshold
+        if prev.canNotify != next.canNotify { return true }
         if (prev.idle < 60) != (next.idle < 60) { return true }
         return false
     }

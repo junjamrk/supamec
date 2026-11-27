@@ -5,9 +5,12 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -19,15 +22,22 @@ if EAR_DIR not in sys.path:
 
 from ear import (  # noqa: E402
     ASRResult,
+    AudioTeeCapture,
     DualTrackPipeline,
     EnergyVAD,
     MeetingSilenceMonitor,
     MlxWhisperAdapter,
     PauseEOU,
     SAMPLE_RATE,
+    THEM_NO_FRAME_ALERT_MESSAGE,
     ZERO_RMS_ALERT_MESSAGE,
     ZeroRMSMonitor,
+    build_arg_parser,
+    build_audiotee_command,
     compute_pcm16_rms,
+    load_ear_config,
+    load_grill_prompt,
+    resolve_process_pids,
 )
 from grill import (  # noqa: E402
     CodexAppServerClient,
@@ -85,6 +95,26 @@ class StubGrillBackend:
         return self._decision_fn(prompt)
 
 
+class _FakeProcess:
+    def __init__(self, chunks: list[bytes], returncode: int = 0) -> None:
+        self.stdout = io.BytesIO(b"".join(chunks))
+        self.stderr = io.BytesIO(b"")
+        self._returncode = returncode
+        self._terminated = False
+
+    def poll(self) -> int:
+        return self._returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._returncode
+
+    def terminate(self) -> None:
+        self._terminated = True
+
+    def kill(self) -> None:
+        self._terminated = True
+
+
 class TestZeroRMSAndAudioPipeline(unittest.TestCase):
     def test_zero_rms_10s_self_check_alerts_once_and_recovers(self) -> None:
         monitor = ZeroRMSMonitor(threshold=1e-4, duration_s=10.0)
@@ -93,13 +123,11 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
         self.assertEqual(compute_pcm16_rms(silent), 0.0)
         self.assertGreater(compute_pcm16_rms(loud), 0.1)
 
-        # Feed zero RMS for 0..9s -> no alert yet
         for sec in range(0, 10):
             ev = monitor.observe(compute_pcm16_rms(silent), float(sec))
             self.assertIsNone(ev)
         self.assertFalse(monitor.is_alerted)
 
-        # At t=10.0s -> triggers alert once with exact permission text
         ev = monitor.observe(0.0, 10.0)
         self.assertIsNotNone(ev)
         assert ev is not None
@@ -115,7 +143,6 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
         rec = monitor.observe(compute_pcm16_rms(loud), 16.0)
         self.assertEqual(rec, {"ok": True})
         self.assertFalse(monitor.is_alerted)
-        # Further non-zero frames stay quiet
         self.assertIsNone(monitor.observe(compute_pcm16_rms(loud), 17.0))
 
     def test_meeting_120s_silence_signals_end(self) -> None:
@@ -123,8 +150,260 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
         self.assertFalse(silence_mon.observe(0.0, 0.0))
         self.assertFalse(silence_mon.observe(0.0, 119.5))
         self.assertTrue(silence_mon.observe(0.0, 120.0))
-        # Does not re-trigger repeatedly
         self.assertFalse(silence_mon.observe(0.0, 130.0))
+
+    def test_p1_14_pre_meeting_silence_does_not_terminate_and_active_silence_flushes_first(self) -> None:
+        # 1) Pre-meeting silence at T-10 (started_at = 1000.0) must NEVER terminate early
+        mon = MeetingSilenceMonitor(duration_s=120.0, meeting_started_at_s=1000.0)
+        self.assertFalse(mon.observe(0.0, 400.0))
+        self.assertFalse(mon.observe(0.0, 700.0))  # 5 min of pre-meeting silence -> still not armed
+        self.assertFalse(mon.observe(0.0, 999.0))
+        self.assertFalse(mon.is_armed)
+
+        # At t=1000.0 meeting starts -> arms now; silence counts from 1000.0, not 400.0
+        self.assertFalse(mon.observe(0.0, 1000.0))
+        self.assertTrue(mon.is_armed)
+        self.assertFalse(mon.observe(0.0, 1119.0))
+        self.assertTrue(mon.observe(0.0, 1120.0))
+
+        # 2) wait_for_audio=True stays unarmed until first non-silent frame
+        mon_wait = MeetingSilenceMonitor(duration_s=120.0, wait_for_audio=True)
+        self.assertFalse(mon_wait.observe(0.0, 0.0))
+        self.assertFalse(mon_wait.observe(0.0, 500.0))
+        self.assertFalse(mon_wait.is_armed)
+        self.assertFalse(mon_wait.observe(0.2, 505.0))
+        self.assertTrue(mon_wait.is_armed)
+        self.assertFalse(mon_wait.observe(0.0, 506.0))
+        self.assertTrue(mon_wait.observe(0.0, 626.0))
+
+        # 3) Active silence flushes uncommitted buffered speech BEFORE posting ended=True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            event_order: list[str] = []
+            asr = StubASR([ASRResult(text="会议最后一项待办我周四前完成", confidence=0.95)])
+
+            class NeverCompleteEOU:
+                def is_turn_complete(self, pcm16: bytes, silence_s: float, transcript: str = "") -> bool:
+                    return False
+
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-flush",
+                meeting_dir=Path(tmpdir),
+                asr=asr,
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=NeverCompleteEOU(),
+                on_transcript=lambda entry: event_order.append(f"transcript:{entry['text']}"),
+                on_ear_status=lambda ev: event_order.append(f"status:ended={ev.get('ended')}"),
+                on_meeting_ended=lambda mid: event_order.append(f"ended_cb:{mid}"),
+                meeting_started_at_s=100.0,
+                silence_end_s=120.0,
+            )
+
+            speech = make_pcm16(8000, 0.2)
+            # Low ambient noise floor (> 1e-4 zero-RMS threshold, < 1e-3 silence-end threshold)
+            quiet_silence = make_pcm16(15, 0.2)
+
+            # Speech buffered on Them & Me tracks (uncommitted because EOU never fires)
+            pipeline.process_frame("them", speech, 100.0)  # arms silence monitor
+            pipeline.process_frame("me", speech, 101.0)
+            # Silence starts on Them track
+            pipeline.process_frame("them", quiet_silence, 102.0)
+            self.assertEqual(event_order, [])
+            # Silence reaches 120s -> MUST flush buffered turns BEFORE posting ended=True
+            pipeline.process_frame("them", quiet_silence, 222.0)
+
+            self.assertIn("status:ended=True", event_order)
+            transcript_indices = [i for i, ev in enumerate(event_order) if ev.startswith("transcript:")]
+            self.assertEqual(len(transcript_indices), 2)
+            ended_idx = event_order.index("status:ended=True")
+            for t_idx in transcript_indices:
+                self.assertLess(t_idx, ended_idx)
+            lines = (Path(tmpdir) / "transcript.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 2)
+
+    def test_p0_11_audiotee_pid_resolution_command_startup_failure_and_silent_eof(self) -> None:
+        # 1) PID resolution from ps output (injectable)
+        ps_output = "\n".join(
+            [
+                "  101 /sbin/launchd",
+                " 2401 /Applications/Lark.app/Contents/MacOS/Lark",
+                " 2499 /Applications/Lark.app/Contents/Frameworks/Lark Helper.app/Contents/MacOS/Lark Helper",
+                " 5510 /Applications/zoom.us.app/Contents/MacOS/zoom.us",
+            ]
+        )
+        pids = resolve_process_pids(
+            ["Lark", "zoom.us"],
+            run_cmd=lambda cmd: (0, ps_output) if cmd[0] == "ps" else (1, ""),
+        )
+        self.assertEqual(pids, [2401, 2499, 5510])
+
+        # 2) Upstream audiotee invocation uses ONLY --sample-rate & --include-processes (no --process/--channels/--format)
+        cmd = build_audiotee_command(pids, audiotee_bin="audiotee", sample_rate=16000)
+        self.assertEqual(cmd, ["audiotee", "--sample-rate", "16000", "--include-processes", "2401", "2499", "5510"])
+        for forbidden in ("--process", "--channels", "--format"):
+            self.assertNotIn(forbidden, cmd)
+
+        # No PIDs -> clean system-wide invocation
+        self.assertEqual(build_audiotee_command([], sample_rate=16000), ["audiotee", "--sample-rate", "16000"])
+
+        # 3) Startup failure (missing binary / OSError) immediately calls on_error
+        errors_start: list[str] = []
+
+        def failing_popen(*_a: Any, **_kw: Any) -> Any:
+            raise FileNotFoundError("audiotee not found")
+
+        cap_fail = AudioTeeCapture(
+            apps=["Lark"],
+            pid_resolver=lambda _apps: [2401],
+            popen_fn=failing_popen,
+            on_error=errors_start.append,
+        )
+        self.assertEqual(list(cap_fail.frames()), [])
+        self.assertEqual(len(errors_start), 1)
+        self.assertIn("启动失败", errors_start[0])
+
+        # 4) Unexpected non-zero exit & silent EOF immediately report alert
+        errors_exit: list[str] = []
+        cap_exit = AudioTeeCapture(
+            apps=["Lark"],
+            pid_resolver=lambda _apps: [2401],
+            popen_fn=lambda *_a, **_kw: _FakeProcess(chunks=[], returncode=2),
+            on_error=errors_exit.append,
+        )
+        self.assertEqual(list(cap_exit.frames()), [])
+        self.assertEqual(len(errors_exit), 1)
+        self.assertIn("code=2", errors_exit[0])
+
+        errors_eof: list[str] = []
+        cap_eof = AudioTeeCapture(
+            apps=["Lark"],
+            pid_resolver=lambda _apps: [2401],
+            popen_fn=lambda *_a, **_kw: _FakeProcess(chunks=[], returncode=0),
+            on_error=errors_eof.append,
+        )
+        self.assertEqual(list(cap_eof.frames()), [])
+        self.assertEqual(len(errors_eof), 1)
+        self.assertIn("静默退出", errors_eof[0])
+
+        # 5) Independent 10s no-frame watchdog reports ear.status ok=False while Me track still works!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            statuses: list[dict[str, Any]] = []
+            posted: list[dict[str, Any]] = []
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-watchdog",
+                meeting_dir=Path(tmpdir),
+                asr=StubASR([ASRResult(text="麦克风轨道仍然正常", confidence=0.95)]),
+                on_ear_status=statuses.append,
+                on_transcript=posted.append,
+                started_monitoring_at_s=100.0,
+                zero_rms_window_s=10.0,
+            )
+            self.assertIsNone(pipeline.check_them_health(105.0))
+            alert_ev = pipeline.check_them_health(110.5)
+            self.assertIsNotNone(alert_ev)
+            assert alert_ev is not None
+            self.assertFalse(alert_ev["ok"])
+            self.assertEqual(alert_ev["alert"], THEM_NO_FRAME_ALERT_MESSAGE)
+            # Does not spam on subsequent ticks
+            self.assertIsNone(pipeline.check_them_health(115.0))
+
+            # Me track continues working unaffected while Them track is down
+            pipeline.process_frame("me", make_pcm16(8000, 0.2), 116.0)
+            turn = pipeline.process_frame("me", make_pcm16(0, 0.2), 117.0)
+            self.assertIsNotNone(turn)
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(posted[0]["track"], "me")
+
+    def test_p1_15_ear_config_json_and_prompt_file_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "ear-config.json"
+            prompt_path = Path(tmpdir) / "custom-grill.md"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "apps": ["zoom.us", "CustomMeet"],
+                        "my_names": ["Bob", "老王"],
+                        "grill": {
+                            "cadence_s": 22,
+                            "max_per_min": 2,
+                            "max_per_hour": 6,
+                            "topic_cooldown_min": 4,
+                            "min_conf": 0.85,
+                            "max_latency_s": 4.0,
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            prompt_path.write_text("# Custom Grill System Prompt\nAlways default to NO_OP.", encoding="utf-8")
+
+            # Verify CLI parser accepts --config-json, --prompt-file, --started-at, --wait-for-audio
+            parser = build_arg_parser()
+            ns = parser.parse_args(
+                [
+                    "--meeting-id",
+                    "mtg-cfg",
+                    "--meeting-dir",
+                    tmpdir,
+                    "--config-json",
+                    str(cfg_path),
+                    "--prompt-file",
+                    str(prompt_path),
+                    "--started-at",
+                    "1700000000000",
+                    "--wait-for-audio",
+                ]
+            )
+            self.assertEqual(ns.started_at, 1700000000000.0)
+            self.assertTrue(ns.wait_for_audio)
+
+            loaded = load_ear_config(config_json=ns.config_json, cli_app=ns.app, cli_my_names=ns.my_names)
+            self.assertEqual(loaded.apps, ("zoom.us", "CustomMeet"))
+            self.assertEqual(loaded.grill_config.my_names, ("Bob", "老王"))
+            self.assertEqual(loaded.grill_config.cadence_s, 22.0)
+            self.assertEqual(loaded.grill_config.max_per_min, 2)
+            self.assertEqual(loaded.grill_config.max_per_hour, 6)
+            self.assertEqual(loaded.grill_config.topic_cooldown_min, 4.0)
+            self.assertEqual(loaded.grill_config.min_conf, 0.85)
+            self.assertEqual(loaded.grill_config.max_latency_s, 4.0)
+
+            prompt_text = load_grill_prompt(ns.prompt_file)
+            self.assertIn("Custom Grill System Prompt", prompt_text)
+
+            # Default prompt loads engine/prompts/grill-meeting.md
+            default_prompt = load_grill_prompt(None)
+            self.assertIn("NO_OP", default_prompt)
+            self.assertIn("conflict", default_prompt)
+
+            # Non-default my_names and cadence_s actually drive GrillEngine gating
+            clock = FakeClock()
+            backend = StubGrillBackend(lambda _p: GrillDecision(action="NO_OP"))
+            engine = GrillEngine(meeting_id="mtg-cfg", backend=backend, config=loaded.grill_config, clock=clock)
+            # 18s chatter (< 22s custom cadence) -> NOT evaluated
+            engine.on_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-cfg",
+                    track="them",
+                    text="嗯嗯这个方案背景大家都清楚",
+                    confidence=0.95,
+                    started_at=int((clock.now - 18.0) * 1000),
+                    ended_at=int(clock.now * 1000),
+                )
+            )
+            self.assertEqual(len(backend.prompts), 0)
+            # Custom name "老王" triggers immediately
+            clock.advance(2.0)
+            engine.on_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-cfg",
+                    track="them",
+                    text="老王怎么看这个改动",
+                    confidence=0.95,
+                    started_at=int((clock.now - 2.0) * 1000),
+                    ended_at=int(clock.now * 1000),
+                )
+            )
+            self.assertEqual(len(backend.prompts), 1)
 
     def test_mlx_whisper_enforces_condition_on_previous_text_false(self) -> None:
         captured: dict[str, Any] = {}
@@ -134,7 +413,6 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
             captured["kwargs"] = kwargs
             return {"text": "测试转写结果", "segments": [{"no_speech_prob": 0.05}], "language": "zh"}
 
-        # Even if caller attempts to pass condition_on_previous_text=True, adapter MUST force False
         adapter = MlxWhisperAdapter(
             transcribe_fn=fake_mlx_transcribe,
             extra_kwargs={"condition_on_previous_text": True, "language": "zh"},
@@ -151,8 +429,8 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
             posted_turns: list[dict[str, Any]] = []
             asr = StubASR(
                 [
-                    ASRResult(text="模糊杂音", confidence=0.35),  # should drop silently
-                    ASRResult(text="QPS 目前峰值是 2000", confidence=0.92),  # should commit
+                    ASRResult(text="模糊杂音", confidence=0.35),
+                    ASRResult(text="QPS 目前峰值是 2000", confidence=0.92),
                 ]
             )
             pipeline = DualTrackPipeline(
@@ -168,14 +446,12 @@ class TestZeroRMSAndAudioPipeline(unittest.TestCase):
             speech = make_pcm16(8000, 0.2)
             silence = make_pcm16(0, 0.2)
 
-            # Turn 1: low confidence -> dropped silently
             pipeline.process_frame("them", speech, 1.0)
             pipeline.process_frame("them", speech, 1.2)
             out1 = pipeline.process_frame("them", silence, 2.0)
             self.assertIsNone(out1)
             self.assertEqual(len(posted_turns), 0)
 
-            # Turn 2: high confidence -> persisted to transcript.jsonl and posted
             pipeline.process_frame("them", speech, 3.0)
             pipeline.process_frame("them", speech, 3.2)
             out2 = pipeline.process_frame("them", silence, 4.0)
@@ -221,39 +497,31 @@ class TestGrillEngine(unittest.TestCase):
             clock=clock,
         )
 
-        # Short casual chatter (<15s, no keywords) -> skipped
         engine.on_turn(self._make_turn(clock, "嗯嗯 明白 挺好的", duration_s=4.0))
         clock.advance(5.0)
         engine.on_turn(self._make_turn(clock, "对对 这个背景大家都清楚", duration_s=5.0))
         self.assertEqual(len(backend.prompts), 0)
 
-        # Third chatter pushes accumulated Them speech to 4 + 5 + 6 = 15s -> triggers evaluation
         clock.advance(6.0)
         engine.on_turn(self._make_turn(clock, "我们继续往下看下一个议题", duration_s=6.0))
         self.assertEqual(len(backend.prompts), 1)
 
-        # Keyword triggers immediately even on 2s turns:
-        # 1) Metric / number
         clock.advance(3.0)
         engine.on_turn(self._make_turn(clock, "目前峰值 QPS 是 2000", duration_s=2.0))
         self.assertEqual(len(backend.prompts), 2)
 
-        # 2) Commitment / vague follow-up
         clock.advance(3.0)
         engine.on_turn(self._make_turn(clock, "这块我们后续看情况再对一下", duration_s=2.0))
         self.assertEqual(len(backend.prompts), 3)
 
-        # 3) Schedule / date
         clock.advance(3.0)
         engine.on_turn(self._make_turn(clock, "争取周四之前完成上线", duration_s=2.0))
         self.assertEqual(len(backend.prompts), 4)
 
-        # 4) User name / "你那边"
         clock.advance(3.0)
         engine.on_turn(self._make_turn(clock, "Alice 你那边排期怎么看？", duration_s=2.0))
         self.assertEqual(len(backend.prompts), 5)
 
-        # Me track NEVER triggers evaluation directly
         clock.advance(3.0)
         engine.on_turn(self._make_turn(clock, "周四上线 QPS 5000", track="me", duration_s=20.0))
         self.assertEqual(len(backend.prompts), 5)
@@ -262,7 +530,6 @@ class TestGrillEngine(unittest.TestCase):
         clock = FakeClock()
         emitted: list[dict[str, Any]] = []
 
-        # 1) NO_OP default drops
         engine = GrillEngine(
             meeting_id="mtg-1",
             backend=StubGrillBackend(lambda _p: GrillDecision(action="NO_OP")),
@@ -272,7 +539,6 @@ class TestGrillEngine(unittest.TestCase):
         self.assertIsNone(engine.on_turn(self._make_turn(clock, "QPS 2000")))
         self.assertEqual(len(emitted), 0)
 
-        # 2) Confidence < 0.8 drops
         engine_low_conf = GrillEngine(
             meeting_id="mtg-1",
             backend=StubGrillBackend(
@@ -286,7 +552,6 @@ class TestGrillEngine(unittest.TestCase):
         self.assertIsNone(engine_low_conf.on_turn(self._make_turn(clock, "QPS 2000")))
         self.assertEqual(len(emitted), 0)
 
-        # 3) Latency > 5.0s drops
         def slow_eval(_p: str) -> GrillDecision:
             clock.advance(5.2)
             return GrillDecision(
@@ -325,28 +590,18 @@ class TestGrillEngine(unittest.TestCase):
             clock=clock,
         )
 
-        # 1st whisper passes
-        w1 = engine.on_turn(self._make_turn(clock, "周四直接全量上线"))
-        self.assertIsNotNone(w1)
-
-        # 2nd whisper within 60s -> blocked by <=1/min
+        self.assertIsNotNone(engine.on_turn(self._make_turn(clock, "周四直接全量上线")))
         clock.advance(30.0)
-        w2 = engine.on_turn(self._make_turn(clock, "周五接着推全量"))
-        self.assertIsNone(w2)
+        self.assertIsNone(engine.on_turn(self._make_turn(clock, "周五接着推全量")))
 
-        # Advance 70s each time until 8/hr cap reached (7 more whispers -> total 8)
         for i in range(7):
             clock.advance(70.0)
-            w = engine.on_turn(self._make_turn(clock, f"第 {i + 2} 个排期周四上线"))
-            self.assertIsNotNone(w)
+            self.assertIsNotNone(engine.on_turn(self._make_turn(clock, f"第 {i + 2} 个排期周四上线")))
         self.assertEqual(len(emitted), 8)
 
-        # 9th whisper within same hour -> blocked by <=8/hr
         clock.advance(70.0)
-        w9 = engine.on_turn(self._make_turn(clock, "第 9 个排期周五上线"))
-        self.assertIsNone(w9)
+        self.assertIsNone(engine.on_turn(self._make_turn(clock, "第 9 个排期周五上线")))
 
-        # Topic cooldown (3 min) test on fresh engine
         clock2 = FakeClock()
         emitted2: list[dict[str, Any]] = []
         engine2 = GrillEngine(
@@ -364,15 +619,12 @@ class TestGrillEngine(unittest.TestCase):
             clock=clock2,
         )
         self.assertIsNotNone(engine2.on_turn(self._make_turn(clock2, "这块后续跟进一下")))
-        # 2 minutes later (<3 min cooldown) -> suppressed even though >1 min
         clock2.advance(120.0)
         self.assertIsNone(engine2.on_turn(self._make_turn(clock2, "还是后续再对一下")))
-        # 3.1 minutes after first (>=180s) -> allowed again
         clock2.advance(70.0)
         self.assertIsNotNone(engine2.on_turn(self._make_turn(clock2, "尽量后续跟进")))
         self.assertEqual(len(emitted2), 2)
 
-        # Me-track deduplication (within 60s)
         clock3 = FakeClock()
         engine3 = GrillEngine(
             meeting_id="mtg-3",
@@ -387,15 +639,11 @@ class TestGrillEngine(unittest.TestCase):
             ),
             clock=clock3,
         )
-        # User (`Me`) already asked about rollback 15s ago
         engine3.on_turn(self._make_turn(clock3, "如果上线异常，我们的回滚方案具体是什么？", track="me"))
         clock3.advance(15.0)
         self.assertIsNone(engine3.on_turn(self._make_turn(clock3, "周四上线收益预计提升 20%")))
-
-        # After >60s window expires, whisper is no longer suppressed by old Me turn
         clock3.advance(65.0)
-        w_after = engine3.on_turn(self._make_turn(clock3, "周五全量上线收益提升 30%"))
-        self.assertIsNotNone(w_after)
+        self.assertIsNotNone(engine3.on_turn(self._make_turn(clock3, "周五全量上线收益提升 30%")))
 
     def test_all_four_whisper_kinds_icons_and_length_guards(self) -> None:
         cases = [
@@ -425,7 +673,7 @@ class TestGrillEngine(unittest.TestCase):
 
     def test_context_window_truncates_context_md_to_3k_tokens(self) -> None:
         clock = FakeClock()
-        huge_context = "风控网关服务接口规范说明。" * 800  # > 9000 CJK chars / tokens
+        huge_context = "风控网关服务接口规范说明。" * 800
         backend = StubGrillBackend(lambda _p: GrillDecision(action="NO_OP"))
         engine = GrillEngine(
             meeting_id="mtg-ctx",
@@ -438,36 +686,82 @@ class TestGrillEngine(unittest.TestCase):
         self.assertEqual(len(backend.prompts), 1)
         self.assertLessEqual(estimate_tokens(engine._truncated_context), 3000)
 
-    def test_codex_app_server_jsonrpc_framing(self) -> None:
+    def test_p0_10_codex_app_server_ack_first_interleaved_and_no_double_count(self) -> None:
         sent_buf = io.StringIO()
+        whisper_json = json.dumps(
+            {
+                "action": "WHISPER",
+                "kind": "conflict",
+                "text": "他说 QPS 2k，PRD 写 5k：按哪个？",
+                "confidence": 0.91,
+                "topic": "qps_baseline",
+                "source_quote": "目前峰值 QPS 是 2000",
+            },
+            ensure_ascii=False,
+        )
+        half = len(whisper_json) // 2
+
+        # Real app-server ordering: initialize ack -> thread/start ack -> turn/start ack FIRST ->
+        # interleaved other-turn notifications -> matching item/agentMessage/delta chunks ->
+        # item/completed (same full text, must NOT double-count!) -> turn/completed!
         responses = [
             json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "codex-mock"}}}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"thread": {"id": "th_grill_01"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"turn": {"id": "turn_100", "status": "inProgress"}}}),
+            # Interleaved notification from a DIFFERENT turn -> must be ignored!
             json.dumps(
                 {
                     "jsonrpc": "2.0",
-                    "method": "turn/delta",
+                    "method": "item/agentMessage/delta",
+                    "params": {"turnId": "turn_other", "delta": '{"action":"WHISPER","kind":"gap","text":"WRONG"}'},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {"turnId": "turn_other", "status": "completed"},
+                }
+            ),
+            # Matching turn deltas
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/agentMessage/delta",
+                    "params": {"turnId": "turn_100", "delta": whisper_json[:half]},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/agentMessage/delta",
+                    "params": {"turnId": "turn_100", "delta": whisper_json[half:]},
+                }
+            ),
+            # Matching item/completed repeating full message -> must NOT corrupt/duplicate JSON
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
                     "params": {
-                        "delta": json.dumps(
-                            {
-                                "action": "WHISPER",
-                                "kind": "conflict",
-                                "text": "他说 QPS 2k，PRD 写 5k：按哪个？",
-                                "confidence": 0.91,
-                                "topic": "qps_baseline",
-                                "source_quote": "目前峰值 QPS 是 2000",
-                            },
-                            ensure_ascii=False,
-                        )
+                        "turnId": "turn_100",
+                        "item": {"type": "agentMessage", "text": whisper_json},
                     },
                 }
             ),
-            json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"status": "completed"}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {"turnId": "turn_100", "status": "completed"},
+                }
+            ),
         ]
         recv_buf = io.StringIO("\n".join(responses) + "\n")
 
         client = CodexAppServerClient(
             reasoning_effort="low",
+            system_instructions="CUSTOM_PROMPT_INSTRUCTIONS",
             stdin_stream=sent_buf,
             stdout_stream=recv_buf,
         )
@@ -479,10 +773,110 @@ class TestGrillEngine(unittest.TestCase):
         self.assertAlmostEqual(decision.confidence, 0.91)
 
         sent_frames = [json.loads(line) for line in sent_buf.getvalue().strip().splitlines()]
-        self.assertEqual([f["method"] for f in sent_frames], ["initialize", "thread/start", "turn/start"])
-        self.assertEqual(sent_frames[1]["params"]["reasoningEffort"], "low")
-        self.assertEqual(sent_frames[2]["params"]["threadId"], "th_grill_01")
+        self.assertEqual(
+            [f["method"] for f in sent_frames],
+            ["initialize", "initialized", "thread/start", "turn/start"],
+        )
+        # `initialized` is a JSON-RPC notification (no id)
+        self.assertNotIn("id", sent_frames[1])
         self.assertEqual(sent_frames[2]["params"]["reasoningEffort"], "low")
+        self.assertEqual(sent_frames[2]["params"]["instructions"], "CUSTOM_PROMPT_INSTRUCTIONS")
+        self.assertEqual(sent_frames[2]["params"]["developerInstructions"], "CUSTOM_PROMPT_INSTRUCTIONS")
+        self.assertEqual(sent_frames[3]["params"]["threadId"], "th_grill_01")
+
+    def test_p0_10_codex_app_server_failed_turn_returns_noop(self) -> None:
+        sent_buf = io.StringIO()
+        responses = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "codex-mock"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"threadId": "th_fail"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"turnId": "turn_fail"}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/agentMessage/delta",
+                    "params": {
+                        "turnId": "turn_fail",
+                        "delta": '{"action":"WHISPER","kind":"gap","text":"不该发出","confidence":0.95,"topic":"x"}',
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {"turnId": "turn_fail", "status": "failed", "error": "context cancelled"},
+                }
+            ),
+        ]
+        client = CodexAppServerClient(
+            stdin_stream=sent_buf,
+            stdout_stream=io.StringIO("\n".join(responses) + "\n"),
+        )
+        decision = client.evaluate("test failed turn")
+        self.assertEqual(decision.action, "NO_OP")
+
+    def test_p0_10_codex_app_server_read_deadline_timeout_does_not_block(self) -> None:
+        # Use real OS pipes so `selectors.DefaultSelector` exercises non-blocking read deadline!
+        r_in, w_in = os.pipe()
+        r_out, w_out = os.pipe()
+        try:
+            stdin_f = os.fdopen(w_in, "w", encoding="utf-8", buffering=1)
+            stdout_f = os.fdopen(r_out, "rb", buffering=0)
+            server_in = os.fdopen(r_in, "r", encoding="utf-8", buffering=1)
+            server_out = os.fdopen(w_out, "wb", buffering=0)
+
+            def stalled_server() -> None:
+                try:
+                    # Respond to initialize
+                    server_in.readline()
+                    server_out.write(b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+                    server_out.flush()
+                    # Consume initialized notification
+                    server_in.readline()
+                    # Respond to thread/start
+                    server_in.readline()
+                    server_out.write(b'{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"th_stall"}}}\n')
+                    server_out.flush()
+                    # Ack turn/start, then STALL forever (never send turn/completed)
+                    server_in.readline()
+                    server_out.write(b'{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_stall"}}}\n')
+                    server_out.flush()
+                    time.sleep(0.5)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        server_in.close()
+                        server_out.close()
+                    except Exception:
+                        pass
+
+            t = threading.Thread(target=stalled_server, daemon=True)
+            t.start()
+
+            client = CodexAppServerClient(
+                stdin_stream=stdin_f,
+                stdout_stream=stdout_f,  # type: ignore[arg-type]
+                read_timeout_s=0.15,
+            )
+            t0 = time.monotonic()
+            decision = client.evaluate("QPS 2000")
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(decision.action, "NO_OP")
+            self.assertLess(elapsed, 0.45)
+            self.assertGreaterEqual(client.recovery_count, 1)
+            self.assertIsNotNone(client.last_error)
+
+            stdin_f.close()
+            stdout_f.close()
+            t.join(timeout=1.0)
+        finally:
+            for fd in (r_in, w_in, r_out, w_out):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

@@ -20,7 +20,10 @@ const OUTCOME_LABELS = {
   failed: '失败',
   unknown: '结果不确定',
   undone: '已撤销',
+  partial_undone: '部分撤销',
 };
+
+const DEFAULT_EAR_ALERT = '系统音频无输入，请检查屏幕与系统音频录制权限';
 
 const state = {
   tab: 'needs_you',
@@ -29,13 +32,25 @@ const state = {
   ledger: [],
   grants: [],
   attention: null,
+
+  // P1-18: Per-meeting state isolation keyed by meeting_id
   activeMeetingId: null,
-  whispers: [],
-  transcripts: [],
+  meetingPinnedByUser: false,
+  whispersByMeeting: new Map(),
+  transcriptsByMeeting: new Map(),
+  earStatusByMeeting: new Map(),
+  globalEarAlert: null,
   teleprompter: false,
-  earAlert: null,
+
   badge: { needs_you: 0, fyi: 0, interrupt: 0, ear_alert: false },
+
+  // P1-17: Drawer pinned revision + unsent form state keyed by `${thread_key}::${payload_sha}`
   openDrawerKey: null,
+  drawerDisplayedSha: null,
+  drawerSnapshot: null,
+  drawerStalePending: false,
+  unsentForms: new Map(),
+
   handoffLogs: new Map(),
   handoffBusy: new Set(),
   busyButtons: new Set(),
@@ -85,10 +100,10 @@ function toast(message, variant = 'info') {
     el.style.opacity = '0';
     el.style.transition = 'opacity 0.25s ease';
     setTimeout(() => el.remove(), 260);
-  }, 3200);
+  }, 3400);
 }
 
-async function apiJson(path, options = {}) {
+async function apiRequest(path, options = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
@@ -99,12 +114,180 @@ async function apiJson(path, options = {}) {
   } catch {
     body = null;
   }
-  if (!res.ok) {
-    const msg = body?.error || body?.message || `HTTP ${res.status}`;
-    throw new Error(msg);
+  return { status: res.status, ok: res.ok, body };
+}
+
+async function apiJson(path, options = {}) {
+  const { status, ok, body } = await apiRequest(path, options);
+  if (!ok) {
+    const msg = body?.error || body?.message || `HTTP ${status}`;
+    const err = new Error(msg);
+    err.status = status;
+    err.body = body;
+    throw err;
   }
   return body;
 }
+
+// MARK: - Per-meeting helpers (P1-18)
+
+function whisperStableId(w) {
+  if (w && w.id != null) return `id:${w.id}`;
+  return `k:${w?.created_at || 0}|${w?.topic || ''}|${w?.text || ''}`;
+}
+
+function transcriptStableId(t) {
+  if (t && t.id != null) return `id:${t.id}`;
+  return `k:${t?.track || 'them'}|${t?.started_at || 0}|${t?.ended_at || 0}|${t?.text || ''}`;
+}
+
+function ensureMeetingEntry(meetingId) {
+  if (!meetingId) return;
+  if (!state.whispersByMeeting.has(meetingId)) state.whispersByMeeting.set(meetingId, []);
+  if (!state.transcriptsByMeeting.has(meetingId)) state.transcriptsByMeeting.set(meetingId, []);
+}
+
+function mergeWhispers(meetingId, incomingList) {
+  if (!meetingId || !Array.isArray(incomingList)) return;
+  ensureMeetingEntry(meetingId);
+  const existing = state.whispersByMeeting.get(meetingId);
+  const byId = new Map();
+  for (const w of existing) {
+    byId.set(whisperStableId(w), w);
+  }
+  for (const w of incomingList) {
+    if (!w) continue;
+    const normalized = { ...w, meeting_id: w.meeting_id || meetingId };
+    const key = whisperStableId(normalized);
+    const prev = byId.get(key);
+    byId.set(key, prev ? { ...prev, ...normalized } : normalized);
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => {
+    const diff = (b.created_at || 0) - (a.created_at || 0);
+    if (diff !== 0) return diff;
+    return (b.id || 0) - (a.id || 0);
+  });
+  if (merged.length > 200) merged.length = 200;
+  state.whispersByMeeting.set(meetingId, merged);
+}
+
+function mergeTranscripts(meetingId, incomingList) {
+  if (!meetingId || !Array.isArray(incomingList)) return;
+  ensureMeetingEntry(meetingId);
+  const existing = state.transcriptsByMeeting.get(meetingId);
+  const byId = new Map();
+  for (const t of existing) {
+    byId.set(transcriptStableId(t), t);
+  }
+  for (const t of incomingList) {
+    if (!t) continue;
+    const normalized = { ...t, meeting_id: t.meeting_id || meetingId };
+    const key = transcriptStableId(normalized);
+    const prev = byId.get(key);
+    byId.set(key, prev ? { ...prev, ...normalized } : normalized);
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => {
+    const diff = (a.started_at || 0) - (b.started_at || 0);
+    if (diff !== 0) return diff;
+    const endDiff = (a.ended_at || 0) - (b.ended_at || 0);
+    if (endDiff !== 0) return endDiff;
+    return (a.id || 0) - (b.id || 0);
+  });
+  if (merged.length > 500) merged.splice(0, merged.length - 500);
+  state.transcriptsByMeeting.set(meetingId, merged);
+}
+
+function getKnownMeetingIds() {
+  const ids = new Set();
+  if (state.activeMeetingId) ids.add(state.activeMeetingId);
+  for (const id of state.whispersByMeeting.keys()) ids.add(id);
+  for (const id of state.transcriptsByMeeting.keys()) ids.add(id);
+  for (const id of state.earStatusByMeeting.keys()) ids.add(id);
+  return Array.from(ids);
+}
+
+function getActiveWhispers() {
+  if (!state.activeMeetingId) return [];
+  return state.whispersByMeeting.get(state.activeMeetingId) || [];
+}
+
+function getActiveTranscripts() {
+  if (!state.activeMeetingId) return [];
+  return state.transcriptsByMeeting.get(state.activeMeetingId) || [];
+}
+
+function getActiveEarAlertText() {
+  if (state.activeMeetingId) {
+    const cur = state.earStatusByMeeting.get(state.activeMeetingId);
+    if (cur && !cur.ok) return cur.alert || DEFAULT_EAR_ALERT;
+  }
+  for (const status of state.earStatusByMeeting.values()) {
+    if (status && !status.ok) return status.alert || DEFAULT_EAR_ALERT;
+  }
+  if (state.globalEarAlert) return state.globalEarAlert;
+  if (state.badge?.ear_alert) return DEFAULT_EAR_ALERT;
+  return null;
+}
+
+function noteIncomingMeetingId(meetingId) {
+  if (!meetingId) return;
+  ensureMeetingEntry(meetingId);
+  if (!state.activeMeetingId || !state.meetingPinnedByUser) {
+    state.activeMeetingId = meetingId;
+  }
+}
+
+// MARK: - Unsent drawer form helpers (P1-17)
+
+function getFormKey(threadKey, payloadSha) {
+  return `${threadKey}::${payloadSha || ''}`;
+}
+
+function getSavedForm(threadKey, payloadSha) {
+  return state.unsentForms.get(getFormKey(threadKey, payloadSha)) || null;
+}
+
+function ensureSavedForm(threadKey, payloadSha) {
+  const key = getFormKey(threadKey, payloadSha);
+  let form = state.unsentForms.get(key);
+  if (!form) {
+    form = {};
+    state.unsentForms.set(key, form);
+  }
+  return form;
+}
+
+function hasUnsentEdits(card, payloadSha) {
+  if (!card) return false;
+  const form = getSavedForm(card.thread_key, payloadSha);
+  if (!form) return false;
+  const detail = card.detail || {};
+  if (typeof form.draft === 'string' && form.draft !== (detail.draft ?? '')) return true;
+  if (typeof form.spec_markdown === 'string' && form.spec_markdown !== (detail.spec_markdown ?? '')) return true;
+  if (form.answers && Array.isArray(detail.questions)) {
+    for (const q of detail.questions) {
+      const baseline = q.answer ?? q.recommended ?? '';
+      if (typeof form.answers[q.id] === 'string' && form.answers[q.id] !== baseline) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function clearSavedForm(threadKey, payloadSha) {
+  state.unsentForms.delete(getFormKey(threadKey, payloadSha));
+}
+
+// MARK: - Undo helpers (P1-12)
+
+function hasRemainingReversibleUndo(item) {
+  if (!item) return false;
+  if (!['ok', 'partial_undone', 'failed'].includes(item.outcome)) return false;
+  return Array.isArray(item.undo) && item.undo.some((u) => u && !u.undone && !u.irreversible);
+}
+
+// MARK: - Badges & Rendering
 
 function updateAppBadge(count) {
   const n = Math.max(0, Number(count) || 0);
@@ -136,7 +319,7 @@ function computeLocalBadgeCounts() {
       fyi += 1;
     }
   }
-  return { needs_you: needsYou, fyi, interrupt, ear_alert: Boolean(state.earAlert) };
+  return { needs_you: needsYou, fyi, interrupt, ear_alert: Boolean(getActiveEarAlertText()) };
 }
 
 function renderBadges() {
@@ -158,9 +341,10 @@ function renderBadges() {
   bSent.textContent = String(state.ledger.length);
   bSent.classList.toggle('hidden', state.ledger.length <= 0);
 
+  const activeWhispers = getActiveWhispers();
   const bMeeting = $('#badge-meeting');
-  bMeeting.textContent = String(state.whispers.length);
-  bMeeting.classList.toggle('hidden', state.whispers.length <= 0);
+  bMeeting.textContent = String(activeWhispers.length);
+  bMeeting.classList.toggle('hidden', activeWhispers.length <= 0);
 
   updateAppBadge(needs);
 }
@@ -168,8 +352,9 @@ function renderBadges() {
 function renderEarAlert() {
   const banner = $('#ear-alert-banner');
   const txt = $('#ear-alert-text');
-  if (state.earAlert) {
-    txt.textContent = state.earAlert;
+  const alertText = getActiveEarAlertText();
+  if (alertText) {
+    txt.textContent = alertText;
     banner.classList.remove('hidden');
   } else {
     banner.classList.add('hidden');
@@ -205,12 +390,28 @@ function renderCardHtml(card) {
     badges.push(`<span class="pill">+${detail.merged_hits} 已合并</span>`);
   }
   if (card.state === 'done') {
-    badges.push(`<span class="pill pill-done">已完成 ✓</span>`);
+    const doneLabel =
+      detail.last_outcome === 'failed'
+        ? '执行失败 ✗'
+        : detail.last_outcome === 'unknown'
+          ? '结果不确定'
+          : detail.last_outcome === 'partial_undone'
+            ? '部分撤销'
+            : detail.last_outcome === 'undone'
+              ? '已撤销'
+              : '已完成 ✓';
+    const doneCls =
+      detail.last_outcome === 'failed' || detail.last_outcome === 'unknown'
+        ? 'pill-unknown'
+        : detail.last_outcome === 'partial_undone'
+          ? 'pill-interrupt'
+          : 'pill-done';
+    badges.push(`<span class="pill ${doneCls}">${doneLabel}</span>`);
   } else if (card.state === 'collapsed') {
     const reason = detail.collapse_reason ? ` · ${escapeHtml(detail.collapse_reason)}` : '';
     badges.push(`<span class="pill">已折叠${reason}</span>`);
   }
-  if (detail.last_outcome === 'unknown') {
+  if (detail.last_outcome === 'unknown' && card.state !== 'done') {
     badges.push(`<span class="pill pill-unknown">结果不确定</span>`);
   }
 
@@ -230,7 +431,7 @@ function renderCardHtml(card) {
             const cls = isPrimary ? 'btn btn-primary' : isDanger ? 'btn btn-danger' : 'btn';
             const busyKey = `${card.thread_key}::${btn.id}`;
             const disabled = state.busyButtons.has(busyKey) ? 'disabled' : '';
-            return `<button type="button" class="${cls}" data-card-action="${escapeHtml(btn.action || 'execute')}" data-key="${escapeHtml(card.thread_key)}" data-choice="${escapeHtml(btn.id)}" ${disabled}>${escapeHtml(btn.label)}</button>`;
+            return `<button type="button" class="${cls}" data-card-action="${escapeHtml(btn.action || 'execute')}" data-key="${escapeHtml(card.thread_key)}" data-sha="${escapeHtml(card.payload_sha || '')}" data-choice="${escapeHtml(btn.id)}" ${disabled}>${escapeHtml(btn.label)}</button>`;
           })
           .join('')}</div>`
       : '';
@@ -246,24 +447,30 @@ function renderCardHtml(card) {
   );
   if (card.state === 'open') {
     metaActions.push(
-      `<button type="button" class="btn btn-ghost btn-xs" data-less-like-this="${escapeHtml(card.thread_key)}">少来这种</button>`,
+      `<button type="button" class="btn btn-ghost btn-xs" data-less-like-this="${escapeHtml(card.thread_key)}" data-sha="${escapeHtml(card.payload_sha || '')}">少来这种</button>`,
     );
   }
   if (detail.calibration_pending && card.state === 'open') {
     metaActions.push(
-      `<button type="button" class="btn btn-ghost btn-xs" data-calibrate="${escapeHtml(card.thread_key)}" data-vote="up" title="值得打断">👍 值得打断</button>`,
-      `<button type="button" class="btn btn-ghost btn-xs" data-calibrate="${escapeHtml(card.thread_key)}" data-vote="down" title="不必打断">👎 不必</button>`,
+      `<button type="button" class="btn btn-ghost btn-xs" data-calibrate="${escapeHtml(card.thread_key)}" data-sha="${escapeHtml(card.payload_sha || '')}" data-vote="up" title="值得打断">👍 值得打断</button>`,
+      `<button type="button" class="btn btn-ghost btn-xs" data-calibrate="${escapeHtml(card.thread_key)}" data-sha="${escapeHtml(card.payload_sha || '')}" data-vote="down" title="不必打断">👎 不必</button>`,
     );
   }
   if (card.grant_offer) {
     metaActions.push(
-      `<button type="button" class="btn btn-primary btn-xs" data-grant-offer="${escapeHtml(card.thread_key)}">以后这类自动做</button>`,
+      `<button type="button" class="btn btn-primary btn-xs" data-grant-offer="${escapeHtml(card.thread_key)}" data-sha="${escapeHtml(card.payload_sha || '')}">以后这类自动做</button>`,
     );
   }
-  if (card.state === 'collapsed' && detail.last_ledger_id && detail.last_outcome === 'ok') {
-    metaActions.push(
-      `<button type="button" class="btn btn-danger btn-xs" data-undo-ledger="${escapeHtml(detail.last_ledger_id)}">撤销</button>`,
-    );
+  if (detail.last_ledger_id) {
+    const ledgerHit = state.ledger.find((l) => l.id === detail.last_ledger_id);
+    const showCardUndo = ledgerHit
+      ? hasRemainingReversibleUndo(ledgerHit)
+      : card.state === 'collapsed' && (detail.last_outcome === 'ok' || detail.last_outcome === 'partial_undone');
+    if (showCardUndo) {
+      metaActions.push(
+        `<button type="button" class="btn btn-danger btn-xs" data-undo-ledger="${escapeHtml(detail.last_ledger_id)}">${detail.last_outcome === 'partial_undone' ? '继续撤销' : '撤销'}</button>`,
+      );
+    }
   }
 
   return `
@@ -367,11 +574,22 @@ function renderSentAndGrants() {
         const outcomeCls =
           item.outcome === 'ok'
             ? 'pill-done'
-            : item.outcome === 'unknown' || item.outcome === 'failed'
-              ? 'pill-unknown'
-              : '';
-        const canUndo = item.outcome === 'ok' && Array.isArray(item.undo) && item.undo.length > 0;
+            : item.outcome === 'partial_undone'
+              ? 'pill-interrupt'
+              : item.outcome === 'unknown' || item.outcome === 'failed'
+                ? 'pill-unknown'
+                : '';
+        const canUndo = hasRemainingReversibleUndo(item);
+        const remainingUndoCount = Array.isArray(item.undo)
+          ? item.undo.filter((u) => u && !u.undone && !u.irreversible).length
+          : 0;
         const opsText = Array.isArray(item.ops) ? item.ops.map((o) => o.op).join(', ') : '';
+        const undoLabel =
+          item.outcome === 'partial_undone'
+            ? `继续撤销 (${remainingUndoCount})`
+            : item.outcome === 'failed'
+              ? `撤销已执行项 (${remainingUndoCount})`
+              : '1 键撤销';
         return `
           <div class="ledger-item">
             <div class="ledger-main">
@@ -388,7 +606,7 @@ function renderSentAndGrants() {
             <div>
               ${
                 canUndo
-                  ? `<button type="button" class="btn btn-danger btn-sm" data-undo-ledger="${escapeHtml(item.id)}">1 键撤销</button>`
+                  ? `<button type="button" class="btn btn-danger btn-sm" data-undo-ledger="${escapeHtml(item.id)}">${escapeHtml(undoLabel)}</button>`
                   : ''
               }
             </div>
@@ -430,10 +648,24 @@ function renderSentAndGrants() {
 
 function renderMeeting() {
   const idLabel = $('#meeting-id-label');
-  idLabel.textContent = state.activeMeetingId ? `会议 ID：${state.activeMeetingId}` : '等待会议启动';
+  const knownIds = getKnownMeetingIds();
+  if (knownIds.length > 1) {
+    const options = knownIds
+      .map(
+        (id) =>
+          `<option value="${escapeHtml(id)}" ${id === state.activeMeetingId ? 'selected' : ''}>${escapeHtml(id)}</option>`,
+      )
+      .join('');
+    idLabel.innerHTML = `<select id="meeting-selector" class="meeting-select" aria-label="切换会议">${options}</select>`;
+  } else {
+    idLabel.textContent = state.activeMeetingId ? `会议 ID：${state.activeMeetingId}` : '等待会议启动';
+  }
+
+  const whispers = getActiveWhispers();
+  const transcripts = getActiveTranscripts();
 
   const stage = $('#whisper-stage');
-  const latest = state.whispers[0];
+  const latest = whispers[0];
   if (!latest) {
     stage.innerHTML = `
       <div class="empty-state">
@@ -466,12 +698,12 @@ function renderMeeting() {
     `;
   }
 
-  $('#whisper-count-label').textContent = `${state.whispers.length} 条`;
+  $('#whisper-count-label').textContent = `${whispers.length} 条`;
   const histEl = $('#whisper-history');
-  if (state.whispers.length <= 1) {
+  if (whispers.length <= 1) {
     histEl.innerHTML = `<div class="panel-hint">暂无更早提示</div>`;
   } else {
-    histEl.innerHTML = state.whispers
+    histEl.innerHTML = whispers
       .slice(1)
       .map((w, i) => {
         const idx = i + 1;
@@ -491,13 +723,13 @@ function renderMeeting() {
       .join('');
   }
 
-  $('#transcript-count-label').textContent = `${state.transcripts.length} 段`;
+  $('#transcript-count-label').textContent = `${transcripts.length} 段`;
   const txEl = $('#transcript-list');
-  if (!state.transcripts.length) {
+  if (!transcripts.length) {
     txEl.innerHTML = `<div class="panel-hint">等待双轨转写流…</div>`;
   } else {
-    txEl.innerHTML = state.transcripts
-      .slice(-80)
+    txEl.innerHTML = transcripts
+      .slice(-100)
       .map((t) => {
         const isMe = t.track === 'me';
         const speaker = t.speaker || (isMe ? 'Me' : 'Them');
@@ -532,24 +764,50 @@ function renderDiffHtml(diffText) {
     .join('');
 }
 
+function setDrawerStaleBanner(show) {
+  state.drawerStalePending = show;
+  const drawer = $('#card-drawer');
+  let banner = $('#drawer-stale-banner');
+  if (!show) {
+    if (banner) banner.remove();
+    return;
+  }
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'drawer-stale-banner';
+    banner.className = 'drawer-stale-banner';
+    banner.innerHTML = `
+      <span>卡片已更新（当前显示为旧版本）</span>
+      <button type="button" class="btn btn-primary btn-xs" id="btn-drawer-load-latest">查看最新版</button>
+    `;
+    const body = $('#drawer-body');
+    drawer.insertBefore(banner, body);
+  }
+}
+
 function renderDrawer() {
   const drawer = $('#card-drawer');
   const backdrop = $('#drawer-backdrop');
   if (!state.openDrawerKey) {
     drawer.classList.add('hidden');
     backdrop.classList.add('hidden');
+    setDrawerStaleBanner(false);
     return;
   }
-  const card = state.cards.get(state.openDrawerKey);
+  const card = state.drawerSnapshot || state.cards.get(state.openDrawerKey);
   if (!card) {
     closeDrawer();
     return;
   }
+  state.drawerSnapshot = card;
+  state.drawerDisplayedSha = card.payload_sha || '';
+
   drawer.classList.remove('hidden');
   backdrop.classList.remove('hidden');
 
   const meta = TYPE_META[card.type] || TYPE_META.ready;
   const detail = card.detail || {};
+  const savedForm = getSavedForm(card.thread_key, state.drawerDisplayedSha);
 
   const typeBadge = $('#drawer-type-badge');
   typeBadge.className = `type-badge ${meta.cls}`;
@@ -613,18 +871,43 @@ function renderDrawer() {
     `);
   }
 
-  // Spec Markdown preview
-  if (detail.spec_markdown) {
-    sections.push(`
-      <div class="drawer-section">
-        <h3>规格文档（Spec）</h3>
-        <pre class="spec-preview">${escapeHtml(detail.spec_markdown)}</pre>
-      </div>
-    `);
+  // Spec Markdown editor (P1-17: editable textarea bound to edits.spec_markdown when card is open)
+  if (typeof detail.spec_markdown === 'string') {
+    const specValue = savedForm?.spec_markdown ?? detail.spec_markdown;
+    if (card.state === 'open') {
+      sections.push(`
+        <div class="drawer-section">
+          <h3>规格文档编辑（提交时作为 edits.spec_markdown 发送）</h3>
+          <textarea id="drawer-spec-input" class="textarea spec-editor" rows="10">${escapeHtml(specValue)}</textarea>
+        </div>
+      `);
+    } else {
+      sections.push(`
+        <div class="drawer-section">
+          <h3>规格文档（Spec）</h3>
+          <pre class="spec-preview">${escapeHtml(detail.spec_markdown)}</pre>
+        </div>
+      `);
+    }
   }
 
-  // Diff viewer
-  if (detail.diff) {
+  // Multi-repo deliverables (S5 P0-12) or single diff viewer
+  if (Array.isArray(detail.deliverables) && detail.deliverables.length > 0) {
+    const delivHtml = detail.deliverables
+      .map((d) => {
+        const stat = d.diff_stat
+          ? `（${d.diff_stat.files} 文件 +${d.diff_stat.insertions}/-${d.diff_stat.deletions}）`
+          : '';
+        return `
+          <div class="drawer-section">
+            <h3>仓库交付物：${escapeHtml(d.service_id)} · <code>${escapeHtml(d.branch)}</code> ${escapeHtml(stat)}</h3>
+            ${d.diff ? `<pre class="diff-viewer">${renderDiffHtml(d.diff)}</pre>` : ''}
+          </div>
+        `;
+      })
+      .join('');
+    sections.push(delivHtml);
+  } else if (detail.diff) {
     const stat = detail.diff_stat
       ? `（${detail.diff_stat.files} 文件 +${detail.diff_stat.insertions}/-${detail.diff_stat.deletions}）`
       : '';
@@ -638,20 +921,21 @@ function renderDrawer() {
 
   // Editable draft
   if (typeof detail.draft === 'string') {
+    const draftValue = savedForm?.draft ?? detail.draft;
     sections.push(`
       <div class="drawer-section">
         <h3>草稿编辑（提交时作为 edits.draft 发送）</h3>
-        <textarea id="drawer-draft-input" class="textarea" rows="5">${escapeHtml(detail.draft)}</textarea>
+        <textarea id="drawer-draft-input" class="textarea" rows="5">${escapeHtml(draftValue)}</textarea>
       </div>
     `);
   }
 
-  // S5 Grill per-question editor (pre-filled with recommended answers!)
+  // S5 Grill per-question editor (pre-filled with saved or recommended answers)
   if (Array.isArray(detail.questions) && detail.questions.length > 0) {
     const roundLabel = detail.grill_round ? `第 ${detail.grill_round} 轮 · ` : '';
     const qHtml = detail.questions
       .map((q, idx) => {
-        const val = q.answer ?? q.recommended ?? '';
+        const val = savedForm?.answers?.[q.id] ?? q.answer ?? q.recommended ?? '';
         return `
           <div class="grill-q-card">
             <div class="grill-q-title">${idx + 1}. ${escapeHtml(q.q)}</div>
@@ -702,22 +986,79 @@ function renderDrawer() {
     <div class="drawer-section">
       <h3>继续对话（Hand to AI · Codex Resume）</h3>
       <div class="handoff-box">
-        ${
-          streamText
-            ? `<div id="handoff-stream-output" class="handoff-stream">${escapeHtml(streamText)}</div>`
-            : `<div class="panel-hint">输入补充指令，后台将调用 <code>codex exec resume</code> 并实时流式回显结果；如有新产物，卡片会原地更新。</div>`
-        }
+        <div id="handoff-stream-output" class="handoff-stream ${streamText ? '' : 'hidden'}">${escapeHtml(streamText)}</div>
+        <div id="handoff-stream-hint" class="panel-hint ${streamText ? 'hidden' : ''}">输入补充指令，后台将调用 <code>codex exec resume</code> 并实时流式回显结果；如有新产物，卡片会原地更新。</div>
         <form id="handoff-form" class="handoff-form">
           <input type="text" id="handoff-input" class="input" placeholder="补充要求、追问原因或指定修改方向…" ${isStreaming ? 'disabled' : ''} />
-          <button type="submit" class="btn btn-primary" ${isStreaming ? 'disabled' : ''}>${isStreaming ? '执行中…' : '发送'}</button>
+          <button type="submit" id="handoff-submit" class="btn btn-primary" ${isStreaming ? 'disabled' : ''}>${isStreaming ? '执行中…' : '发送'}</button>
         </form>
       </div>
     </div>
   `);
 
   $('#drawer-body').innerHTML = sections.join('');
+  setDrawerStaleBanner(state.drawerStalePending);
   const streamEl = $('#handoff-stream-output');
-  if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+  if (streamEl && !streamEl.classList.contains('hidden')) {
+    streamEl.scrollTop = streamEl.scrollHeight;
+  }
+}
+
+function updateDrawerHandoffInPlace(threadKey) {
+  if (state.openDrawerKey !== threadKey) return;
+  const streamEl = $('#handoff-stream-output');
+  const hintEl = $('#handoff-stream-hint');
+  const inputEl = $('#handoff-input');
+  const submitEl = $('#handoff-submit');
+  const streamText = state.handoffLogs.get(threadKey) || '';
+  const isStreaming = state.handoffBusy.has(threadKey);
+
+  if (streamEl) {
+    streamEl.textContent = streamText;
+    streamEl.classList.toggle('hidden', !streamText);
+    streamEl.scrollTop = streamEl.scrollHeight;
+  }
+  if (hintEl) {
+    hintEl.classList.toggle('hidden', Boolean(streamText));
+  }
+  if (inputEl) inputEl.disabled = isStreaming;
+  if (submitEl) {
+    submitEl.disabled = isStreaming;
+    submitEl.textContent = isStreaming ? '执行中…' : '发送';
+  }
+}
+
+function syncOpenDrawerOnCardUpdate(updatedCard) {
+  if (!state.openDrawerKey || !updatedCard || updatedCard.thread_key !== state.openDrawerKey) {
+    return;
+  }
+  const incomingSha = updatedCard.payload_sha || '';
+  if (incomingSha === state.drawerDisplayedSha) {
+    // Same revision: update header pills without touching live form inputs
+    state.drawerSnapshot = updatedCard;
+    const statePill = $('#drawer-state-pill');
+    if (statePill) {
+      statePill.className = `pill ${updatedCard.state === 'done' ? 'pill-done' : ''}`;
+      statePill.textContent = updatedCard.state;
+    }
+    const chanPill = $('#drawer-channel-pill');
+    if (chanPill) {
+      chanPill.className = `pill ${updatedCard.channel === 'interrupt' ? 'pill-interrupt' : ''}`;
+      chanPill.textContent = CHANNEL_LABELS[updatedCard.channel] || updatedCard.channel;
+    }
+    return;
+  }
+
+  // Different revision arrived for the open card!
+  if (hasUnsentEdits(state.drawerSnapshot, state.drawerDisplayedSha)) {
+    // Preserve user's unsent form edits and surface an inline notice
+    setDrawerStaleBanner(true);
+  } else {
+    state.drawerSnapshot = updatedCard;
+    state.drawerDisplayedSha = incomingSha;
+    state.drawerStalePending = false;
+    renderDrawer();
+  }
 }
 
 function renderAll() {
@@ -727,7 +1068,7 @@ function renderAll() {
   renderFyi();
   renderSentAndGrants();
   renderMeeting();
-  if (state.openDrawerKey) renderDrawer();
+  // P1-17: NEVER rebuild the open detail drawer during general list/SSE re-renders!
 }
 
 function switchTab(tab) {
@@ -743,22 +1084,40 @@ function switchTab(tab) {
 }
 
 async function openDrawer(threadKey) {
+  const existing = state.cards.get(threadKey) || null;
   state.openDrawerKey = threadKey;
-  renderDrawer();
+  state.drawerSnapshot = existing;
+  state.drawerDisplayedSha = existing?.payload_sha || '';
+  state.drawerStalePending = false;
+  if (existing) renderDrawer();
+
   try {
     const fresh = await apiJson(`/api/cards/${encodeURIComponent(threadKey)}`);
     const card = fresh?.card || fresh;
     if (card?.thread_key) {
       state.cards.set(card.thread_key, card);
-      renderDrawer();
+      if (state.openDrawerKey === threadKey) {
+        if (!existing || !hasUnsentEdits(state.drawerSnapshot, state.drawerDisplayedSha)) {
+          state.drawerSnapshot = card;
+          state.drawerDisplayedSha = card.payload_sha || '';
+          state.drawerStalePending = false;
+          renderDrawer();
+        } else if ((card.payload_sha || '') !== state.drawerDisplayedSha) {
+          setDrawerStaleBanner(true);
+        }
+      }
     }
   } catch {
-    // Use already-loaded card state if detail fetch fails
+    // Keep already-loaded snapshot if detail fetch fails
   }
 }
 
 function closeDrawer() {
   state.openDrawerKey = null;
+  state.drawerDisplayedSha = null;
+  state.drawerSnapshot = null;
+  state.drawerStalePending = false;
+  setDrawerStaleBanner(false);
   $('#card-drawer').classList.add('hidden');
   $('#drawer-backdrop').classList.add('hidden');
 }
@@ -768,6 +1127,10 @@ function collectDrawerEdits(card) {
   const draftInput = $('#drawer-draft-input');
   if (draftInput && typeof card.detail?.draft === 'string') {
     edits.draft = draftInput.value;
+  }
+  const specInput = $('#drawer-spec-input');
+  if (specInput && typeof card.detail?.spec_markdown === 'string') {
+    edits.spec_markdown = specInput.value;
   }
   const qInputs = $$('.grill-answer-input');
   if (qInputs.length > 0) {
@@ -780,31 +1143,66 @@ function collectDrawerEdits(card) {
   return Object.keys(edits).length > 0 ? edits : undefined;
 }
 
-async function executeCardChoice(threadKey, choice, edits) {
+async function executeCardChoice(threadKey, choice, edits, explicitPayloadSha) {
   const busyKey = `${threadKey}::${choice}`;
   if (state.busyButtons.has(busyKey)) return;
   state.busyButtons.add(busyKey);
   renderAll();
+
+  const displayedSha =
+    explicitPayloadSha ||
+    (state.openDrawerKey === threadKey ? state.drawerDisplayedSha : null) ||
+    state.cards.get(threadKey)?.payload_sha ||
+    undefined;
+
   try {
     const payload = { thread_key: threadKey, choice, via: 'web' };
+    if (displayedSha) payload.payload_sha = displayedSha;
     if (edits) payload.edits = edits;
-    const res = await apiJson('/api/execute', {
+
+    const { status, ok, body: res } = await apiRequest('/api/execute', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-    if (res.card) {
+
+    if (res?.card?.thread_key) {
       state.cards.set(res.card.thread_key, res.card);
     }
-    if (res.collapsed) {
+
+    // P0-01: Explicitly handle HTTP 409 / superseded revision rejection
+    if (status === 409 || res?.superseded) {
+      toast('卡片已更新，请查看最新版后再操作', 'info');
+      await refreshCards();
+      const latest = state.cards.get(threadKey);
+      if (latest && state.openDrawerKey === threadKey) {
+        syncOpenDrawerOnCardUpdate(latest);
+      }
+      return;
+    }
+
+    if (!ok && !res) {
+      throw new Error(`HTTP ${status}`);
+    }
+
+    if (res?.collapsed) {
+      clearSavedForm(threadKey, displayedSha);
       toast(`已自动折叠：${res.collapse_reason || '上下文已变化'}`, 'info');
-    } else if (res.deduped) {
+    } else if (res?.deduped) {
+      clearSavedForm(threadKey, displayedSha);
       toast('该操作已执行（幂等去重）', 'info');
-    } else if (res.outcome === 'unknown') {
+    } else if (res?.outcome === 'unknown') {
       toast('执行超时或无回执，结果不确定，请人工核对', 'error');
-    } else if (res.ok) {
+    } else if (ok && res?.ok) {
+      clearSavedForm(threadKey, displayedSha);
       toast('已完成 ✓', 'success');
+      if (res.card && state.openDrawerKey === threadKey) {
+        state.drawerSnapshot = res.card;
+        state.drawerDisplayedSha = res.card.payload_sha || '';
+        state.drawerStalePending = false;
+        renderDrawer();
+      }
     } else {
-      toast(res.error || '执行未完成', 'error');
+      toast(res?.error || `执行未完成 (HTTP ${status})`, 'error');
     }
     await refreshLedgerAndGrants();
   } catch (err) {
@@ -816,7 +1214,7 @@ async function executeCardChoice(threadKey, choice, edits) {
 }
 
 async function submitGrillAnswers(acceptRecommendedOnly) {
-  const card = state.cards.get(state.openDrawerKey);
+  const card = state.drawerSnapshot || state.cards.get(state.openDrawerKey);
   if (!card || !Array.isArray(card.detail?.questions)) return;
   const answers = {};
   if (acceptRecommendedOnly) {
@@ -830,10 +1228,10 @@ async function submitGrillAnswers(acceptRecommendedOnly) {
   }
   const acceptBtn = (card.buttons || []).find((b) => b.primary || b.id === 'accept_all' || b.id === 'accept');
   const choice = acceptRecommendedOnly ? acceptBtn?.id || 'accept_all' : 'submit_answers';
-  await executeCardChoice(card.thread_key, choice, { answers });
+  await executeCardChoice(card.thread_key, choice, { answers }, state.drawerDisplayedSha);
 }
 
-async function grantOfferForCard(threadKey) {
+async function grantOfferForCard(threadKey, explicitSha) {
   const card = state.cards.get(threadKey);
   const cand = card?.detail?.grant_candidate;
   try {
@@ -850,17 +1248,37 @@ async function grantOfferForCard(threadKey) {
       await refreshLedgerAndGrants();
       renderAll();
     } else {
-      await executeCardChoice(threadKey, 'grant_offer');
+      await executeCardChoice(threadKey, 'grant_offer', undefined, explicitSha);
     }
   } catch (err) {
     toast(`授权失败：${err.message}`, 'error');
   }
 }
 
+// P1-12: Inspect exact server-confirmed undo outcome (`undone` vs `partial_undone` vs error)
 async function undoLedger(ledgerId) {
   try {
-    await apiJson(`/api/undo/${encodeURIComponent(ledgerId)}`, { method: 'POST', body: '{}' });
-    toast('已撤销 ✓', 'success');
+    const { status, ok, body: res } = await apiRequest(`/api/undo/${encodeURIComponent(ledgerId)}`, {
+      method: 'POST',
+      body: '{}',
+    });
+
+    if (res?.ledger) {
+      const idx = state.ledger.findIndex((l) => l.id === res.ledger.id);
+      if (idx >= 0) state.ledger[idx] = res.ledger;
+      else state.ledger.unshift(res.ledger);
+      renderSentAndGrants();
+    }
+
+    const outcome = res?.ledger?.outcome;
+    if (outcome === 'partial_undone') {
+      toast(`部分撤销成功，仍有未撤销项可继续撤销${res?.error ? `（${res.error}）` : ''}`, 'error');
+    } else if (ok && res?.ok === true) {
+      toast('已撤销 ✓', 'success');
+    } else {
+      toast(`撤销失败：${res?.error || `HTTP ${status}`}`, 'error');
+    }
+
     await Promise.all([refreshCards(), refreshLedgerAndGrants()]);
   } catch (err) {
     toast(`撤销失败：${err.message}`, 'error');
@@ -888,7 +1306,7 @@ async function sendHandoff(threadKey, text) {
   const prev = state.handoffLogs.get(threadKey) || '';
   const baseLog = `${prev}${prev ? '\n\n' : ''}> ${trimmed}\n`;
   state.handoffLogs.set(threadKey, baseLog);
-  renderDrawer();
+  updateDrawerHandoffInPlace(threadKey);
   try {
     const res = await apiJson('/api/handoff', {
       method: 'POST',
@@ -901,12 +1319,13 @@ async function sendHandoff(threadKey, text) {
     toast(`继续对话失败：${err.message}`, 'error');
   } finally {
     state.handoffBusy.delete(threadKey);
-    if (state.openDrawerKey === threadKey) renderDrawer();
+    updateDrawerHandoffInPlace(threadKey);
   }
 }
 
 async function bookmarkWhisper(index) {
-  const whisper = state.whispers[index];
+  const whispers = getActiveWhispers();
+  const whisper = whispers[index];
   if (!whisper) {
     toast('当前没有可记下的会议提示', 'info');
     return;
@@ -914,7 +1333,7 @@ async function bookmarkWhisper(index) {
   const meetingId = whisper.meeting_id || state.activeMeetingId;
   if (!meetingId) return;
   try {
-    await apiJson(`/api/meeting/${encodeURIComponent(meetingId)}/bookmark`, {
+    const res = await apiJson(`/api/meeting/${encodeURIComponent(meetingId)}/bookmark`, {
       method: 'POST',
       body: JSON.stringify({
         whisper_id: whisper.id,
@@ -924,7 +1343,11 @@ async function bookmarkWhisper(index) {
         source_quote: whisper.source_quote,
       }),
     });
-    whisper.bookmarked = true;
+    if (res?.ok === false) {
+      throw new Error(res.error || 'bookmark rejected');
+    }
+    const updated = res?.whisper ? { ...whisper, ...res.whisper, bookmarked: true } : { ...whisper, bookmarked: true };
+    mergeWhispers(meetingId, [updated]);
     renderMeeting();
     toast('已记下，会后将加入待追问列表 ✓', 'success');
   } catch (err) {
@@ -932,15 +1355,62 @@ async function bookmarkWhisper(index) {
   }
 }
 
+async function refreshHealth() {
+  try {
+    const data = await apiJson('/api/health');
+    if (data?.badge) {
+      state.badge = { ...state.badge, ...data.badge };
+    }
+    const earAlertFlag = Boolean(data?.ear_alert ?? data?.badge?.ear_alert);
+    const earStatuses = data?.ear_status || data?.ear_statuses || data?.meetings_ear_status;
+    if (earStatuses && typeof earStatuses === 'object') {
+      if (typeof earStatuses.ok === 'boolean') {
+        const mid = earStatuses.meeting_id;
+        if (mid) state.earStatusByMeeting.set(mid, { ok: earStatuses.ok, alert: earStatuses.alert });
+        state.globalEarAlert = earStatuses.ok ? null : earStatuses.alert || DEFAULT_EAR_ALERT;
+      } else {
+        for (const [mid, st] of Object.entries(earStatuses)) {
+          if (st && typeof st === 'object') {
+            state.earStatusByMeeting.set(mid, { ok: Boolean(st.ok), alert: st.alert });
+          }
+        }
+      }
+    }
+    if (earAlertFlag) {
+      const explicitMsg = data?.ear_alert_message || data?.alert || data?.ear_status?.alert;
+      state.globalEarAlert = explicitMsg || state.globalEarAlert || DEFAULT_EAR_ALERT;
+    } else if (data?.ear_alert === false || data?.badge?.ear_alert === false) {
+      state.globalEarAlert = null;
+      for (const [mid, st] of state.earStatusByMeeting.entries()) {
+        if (st && !st.ok) state.earStatusByMeeting.set(mid, { ok: true });
+      }
+    }
+    renderEarAlert();
+    renderBadges();
+  } catch {
+    // Health endpoint optional
+  }
+}
+
 async function refreshCards() {
   const data = await apiJson('/api/cards');
   const list = Array.isArray(data) ? data : data?.cards || [];
+  if (data?.badge) {
+    state.badge = { ...state.badge, ...data.badge };
+    if (data.badge.ear_alert && !getActiveEarAlertText()) {
+      state.globalEarAlert = DEFAULT_EAR_ALERT;
+    }
+  }
   state.cards.clear();
   for (const c of list) {
     state.cards.set(c.thread_key, c);
     if (!state.activeMeetingId && c.detail?.meeting_id && c.state === 'open') {
-      state.activeMeetingId = c.detail.meeting_id;
+      noteIncomingMeetingId(c.detail.meeting_id);
     }
+  }
+  if (state.openDrawerKey) {
+    const latest = state.cards.get(state.openDrawerKey);
+    if (latest) syncOpenDrawerOnCardUpdate(latest);
   }
   renderAll();
 }
@@ -969,13 +1439,25 @@ async function refreshMeeting(meetingId) {
   if (!meetingId) return;
   try {
     const data = await apiJson(`/api/meeting/${encodeURIComponent(meetingId)}`);
-    state.activeMeetingId = meetingId;
+    ensureMeetingEntry(meetingId);
     if (Array.isArray(data?.whispers)) {
-      state.whispers = [...data.whispers].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+      mergeWhispers(meetingId, data.whispers);
     }
     if (Array.isArray(data?.transcripts)) {
-      state.transcripts = data.transcripts;
+      mergeTranscripts(meetingId, data.transcripts);
     }
+    if (data?.ear_status && typeof data.ear_status === 'object') {
+      state.earStatusByMeeting.set(meetingId, {
+        ok: Boolean(data.ear_status.ok),
+        alert: data.ear_status.alert,
+      });
+    } else if (typeof data?.ear_alert === 'boolean') {
+      state.earStatusByMeeting.set(meetingId, {
+        ok: !data.ear_alert,
+        alert: data.ear_alert_message || data.alert || (data.ear_alert ? DEFAULT_EAR_ALERT : undefined),
+      });
+    }
+    renderEarAlert();
     renderMeeting();
     renderBadges();
   } catch {
@@ -984,10 +1466,11 @@ async function refreshMeeting(meetingId) {
 }
 
 async function hydrateAll() {
-  await Promise.allSettled([refreshCards(), refreshLedgerAndGrants()]);
+  await Promise.allSettled([refreshHealth(), refreshCards(), refreshLedgerAndGrants()]);
   if (state.activeMeetingId) {
     await refreshMeeting(state.activeMeetingId);
   }
+  openCardFromHashIfPresent();
 }
 
 function handleBusEvent(ev) {
@@ -996,45 +1479,68 @@ function handleBusEvent(ev) {
     case 'card.upsert':
       if (ev.card?.thread_key) {
         state.cards.set(ev.card.thread_key, ev.card);
-        if (ev.card.detail?.meeting_id) state.activeMeetingId = ev.card.detail.meeting_id;
+        if (ev.card.detail?.meeting_id) noteIncomingMeetingId(ev.card.detail.meeting_id);
         renderAll();
+        syncOpenDrawerOnCardUpdate(ev.card);
       }
       break;
     case 'card.state': {
       const card = state.cards.get(ev.thread_key);
       if (card) {
-        card.state = ev.state;
-        card.detail = card.detail || {};
-        if (ev.reason) card.detail.collapse_reason = ev.reason;
-        if (ev.outcome) card.detail.last_outcome = ev.outcome;
-        state.cards.set(card.thread_key, card);
+        const updated = {
+          ...card,
+          state: ev.state,
+          detail: {
+            ...(card.detail || {}),
+            ...(ev.reason ? { collapse_reason: ev.reason } : {}),
+            ...(ev.outcome ? { last_outcome: ev.outcome } : {}),
+          },
+        };
+        state.cards.set(ev.thread_key, updated);
         renderAll();
+        syncOpenDrawerOnCardUpdate(updated);
       } else {
         refreshCards().catch(() => {});
       }
       break;
     }
-    case 'whisper':
-      if (ev.meeting_id) state.activeMeetingId = ev.meeting_id;
-      if (ev.whisper) {
-        state.whispers.unshift(ev.whisper);
-        if (state.whispers.length > 100) state.whispers.length = 100;
+    case 'whisper': {
+      const meetingId = ev.meeting_id || ev.whisper?.meeting_id;
+      if (meetingId && ev.whisper) {
+        noteIncomingMeetingId(meetingId);
+        mergeWhispers(meetingId, [ev.whisper]);
         renderMeeting();
         renderBadges();
       }
       break;
-    case 'transcript':
-      if (ev.meeting_id) state.activeMeetingId = ev.meeting_id;
-      if (ev.entry) {
-        state.transcripts.push(ev.entry);
-        if (state.transcripts.length > 400) state.transcripts.shift();
+    }
+    case 'transcript': {
+      const meetingId = ev.meeting_id || ev.entry?.meeting_id;
+      if (meetingId && ev.entry) {
+        noteIncomingMeetingId(meetingId);
+        mergeTranscripts(meetingId, [ev.entry]);
         renderMeeting();
       }
       break;
+    }
     case 'badge':
       if (ev.counts) {
         state.badge = ev.counts;
-        if (!ev.counts.ear_alert && state.earAlert) state.earAlert = null;
+        if (ev.counts.ear_alert) {
+          if (!getActiveEarAlertText()) {
+            state.globalEarAlert = DEFAULT_EAR_ALERT;
+          }
+          // Hydrate exact alert message from server health / active meeting
+          refreshHealth().catch(() => {});
+          if (state.activeMeetingId) {
+            refreshMeeting(state.activeMeetingId).catch(() => {});
+          }
+        } else {
+          state.globalEarAlert = null;
+          for (const [mid, st] of state.earStatusByMeeting.entries()) {
+            if (st && !st.ok) state.earStatusByMeeting.set(mid, { ok: true });
+          }
+        }
         renderEarAlert();
         renderBadges();
       }
@@ -1044,7 +1550,7 @@ function handleBusEvent(ev) {
         const cur = state.handoffLogs.get(ev.thread_key) || '';
         state.handoffLogs.set(ev.thread_key, cur + (ev.chunk || ''));
         if (ev.done) state.handoffBusy.delete(ev.thread_key);
-        if (state.openDrawerKey === ev.thread_key) renderDrawer();
+        updateDrawerHandoffInPlace(ev.thread_key);
       }
       break;
     case 'ledger.update':
@@ -1056,11 +1562,21 @@ function handleBusEvent(ev) {
         renderBadges();
       }
       break;
-    case 'ear.status':
-      state.earAlert = ev.ok ? null : ev.alert || '系统音频无输入，请检查屏幕与系统音频录制权限';
-      if (ev.meeting_id) state.activeMeetingId = ev.meeting_id;
+    case 'ear.status': {
+      const okFlag = Boolean(ev.ok);
+      const alertMsg = okFlag ? undefined : ev.alert || DEFAULT_EAR_ALERT;
+      if (ev.meeting_id) {
+        noteIncomingMeetingId(ev.meeting_id);
+        state.earStatusByMeeting.set(ev.meeting_id, { ok: okFlag, alert: alertMsg });
+      }
+      if (!okFlag) {
+        state.globalEarAlert = alertMsg;
+      } else if (!ev.meeting_id || !Array.from(state.earStatusByMeeting.values()).some((s) => s && !s.ok)) {
+        state.globalEarAlert = null;
+      }
       renderEarAlert();
       break;
+    }
     default:
       break;
   }
@@ -1124,6 +1640,16 @@ function connectSse() {
     state.sseRetryMs = Math.min(15000, Math.round(state.sseRetryMs * 1.8));
     state.sseTimer = setTimeout(connectSse, delay);
   };
+}
+
+function openCardFromHashIfPresent() {
+  const hash = window.location.hash || '';
+  const match = hash.match(/^#card=(.+)$/);
+  if (!match?.[1]) return;
+  const key = decodeURIComponent(match[1]);
+  if (key && state.openDrawerKey !== key) {
+    openDrawer(key);
+  }
 }
 
 function openSpecModal() {
@@ -1201,11 +1727,50 @@ function bindEvents() {
   $('#btn-teleprompter-mode').addEventListener('click', () => toggleTeleprompter());
   $('#btn-bookmark-latest').addEventListener('click', () => bookmarkWhisper(0));
 
+  // P1-17: Track unsent form edits in memory keyed by thread_key + payload_sha
+  $('#drawer-body').addEventListener('input', (e) => {
+    if (!state.openDrawerKey) return;
+    const target = e.target;
+    const form = ensureSavedForm(state.openDrawerKey, state.drawerDisplayedSha);
+    if (target.id === 'drawer-draft-input') {
+      form.draft = target.value;
+    } else if (target.id === 'drawer-spec-input') {
+      form.spec_markdown = target.value;
+    } else if (target.classList?.contains('grill-answer-input') && target.dataset.qid) {
+      form.answers = form.answers || {};
+      form.answers[target.dataset.qid] = target.value;
+    }
+  });
+
+  // P1-18: Meeting selector change handler
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'meeting-selector') {
+      state.activeMeetingId = e.target.value;
+      state.meetingPinnedByUser = true;
+      renderEarAlert();
+      renderMeeting();
+      renderBadges();
+      refreshMeeting(state.activeMeetingId).catch(() => {});
+    }
+  });
+
   // Delegated click handlers across lists & drawer
   document.addEventListener('click', (e) => {
     const target = e.target.closest('button');
     if (!target) return;
 
+    if (target.id === 'btn-drawer-load-latest') {
+      if (state.openDrawerKey) {
+        const latest = state.cards.get(state.openDrawerKey);
+        if (latest) {
+          state.drawerSnapshot = latest;
+          state.drawerDisplayedSha = latest.payload_sha || '';
+          state.drawerStalePending = false;
+          renderDrawer();
+        }
+      }
+      return;
+    }
     if (target.id === 'btn-exit-teleprompter') {
       toggleTeleprompter(false);
       return;
@@ -1223,16 +1788,16 @@ function bindEvents() {
       return;
     }
     if (target.dataset.lessLikeThis) {
-      executeCardChoice(target.dataset.lessLikeThis, 'less_like_this');
+      executeCardChoice(target.dataset.lessLikeThis, 'less_like_this', undefined, target.dataset.sha);
       return;
     }
     if (target.dataset.calibrate) {
       const choice = target.dataset.vote === 'up' ? 'calibration_up' : 'calibration_down';
-      executeCardChoice(target.dataset.calibrate, choice, { vote: target.dataset.vote });
+      executeCardChoice(target.dataset.calibrate, choice, { vote: target.dataset.vote }, target.dataset.sha);
       return;
     }
     if (target.dataset.grantOffer) {
-      grantOfferForCard(target.dataset.grantOffer);
+      grantOfferForCard(target.dataset.grantOffer, target.dataset.sha);
       return;
     }
     if (target.dataset.undoLedger) {
@@ -1248,7 +1813,7 @@ function bindEvents() {
       return;
     }
     if (target.dataset.drawerExec) {
-      const card = state.cards.get(state.openDrawerKey);
+      const card = state.drawerSnapshot || state.cards.get(state.openDrawerKey);
       if (!card) return;
       const action = target.dataset.cardAction;
       if (action === 'handoff_terminal') {
@@ -1256,22 +1821,23 @@ function bindEvents() {
         return;
       }
       const edits = collectDrawerEdits(card);
-      executeCardChoice(card.thread_key, target.dataset.drawerExec, edits);
+      executeCardChoice(card.thread_key, target.dataset.drawerExec, edits, state.drawerDisplayedSha);
       return;
     }
     if (target.dataset.cardAction && target.dataset.key) {
       const key = target.dataset.key;
       const choice = target.dataset.choice;
       const action = target.dataset.cardAction;
+      const sha = target.dataset.sha;
       if (action === 'open_detail' || action === 'handoff_terminal') {
         openDrawer(key);
         return;
       }
       if (action === 'grant_offer') {
-        grantOfferForCard(key);
+        grantOfferForCard(key, sha);
         return;
       }
-      executeCardChoice(key, choice);
+      executeCardChoice(key, choice, undefined, sha);
     }
   });
 
@@ -1301,6 +1867,8 @@ function bindEvents() {
       else closeSpecModal();
     }
   });
+
+  window.addEventListener('hashchange', openCardFromHashIfPresent);
 }
 
 function registerServiceWorker() {

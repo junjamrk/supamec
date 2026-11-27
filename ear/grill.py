@@ -1,15 +1,20 @@
 """NO_OP-default real-time meeting Grill engine for AIU-SPY (S4).
 
 Pure Python standard-library implementation with a persistent `codex app-server`
-JSON-RPC 2.0 stdio client and pluggable backend / mlx-lm NO_OP pre-filter hooks.
+JSON-RPC 2.0 stdio client (proper initialize/initialized handshake, ack-first turn/start
++ notification dispatch, deadline-bounded non-blocking reads via selectors, stderr drain,
+and independent subprocess recovery) plus pluggable backend / mlx-lm NO_OP pre-filter hooks.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import selectors
 import statistics
 import subprocess
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -44,6 +49,13 @@ _TRIGGER_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
 _NORM_TOPIC_RE = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
+
+DEFAULT_GRILL_INSTRUCTIONS = (
+    "你是 AIU-SPY 静默会议 Grill 助手。默认输出 {\"action\":\"NO_OP\"}。"
+    "仅在发现高价值冲突(conflict)、方案缺口(gap)、缺Owner/DDL(owner)或点名(mentioned)时输出 "
+    "{\"action\":\"WHISPER\",\"kind\":\"conflict|gap|owner|mentioned\","
+    "\"text\":\"可直接说出口的简短追问\",\"confidence\":0.0-1.0,\"topic\":\"简短主题\",\"source_quote\":\"原话\"}。"
+)
 
 
 @dataclass(frozen=True)
@@ -120,7 +132,6 @@ def truncate_to_tokens(text: str, max_tokens: int) -> str:
         return ""
     if estimate_tokens(text) <= max_tokens:
         return text
-    # Binary search largest prefix within token budget
     lo, hi = 0, len(text)
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -199,7 +210,6 @@ def parse_grill_decision(raw_text: str) -> GrillDecision:
     if not raw_text:
         return GrillDecision(action="NO_OP")
     candidate = raw_text.strip()
-    # Extract outermost JSON object if wrapped in markdown fences or prose
     start = candidate.find("{")
     end = candidate.rfind("}")
     if start == -1 or end == -1 or end < start:
@@ -224,11 +234,68 @@ def parse_grill_decision(raw_text: str) -> GrillDecision:
     )
 
 
-class CodexAppServerClient:
-    """Persistent JSON-RPC 2.0 stdio client for `codex app-server` at low reasoning effort.
+def _extract_turn_id(obj: dict[str, Any]) -> Optional[str]:
+    if not isinstance(obj, dict):
+        return None
+    for key in ("turnId", "turn_id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val:
+            return val
+    turn = obj.get("turn")
+    if isinstance(turn, dict):
+        tid = turn.get("id")
+        if isinstance(tid, str) and tid:
+            return tid
+    item = obj.get("item")
+    if isinstance(item, dict):
+        tid = item.get("turnId") or item.get("turn_id")
+        if isinstance(tid, str) and tid:
+            return tid
+    return None
 
-    Accepts injected `stdin_stream`/`stdout_stream` for deterministic unit tests without
-    spawning an external process.
+
+def _extract_completed_item_text(item: Any) -> str:
+    if not isinstance(item, dict):
+        return ""
+    item_type = str(item.get("type", "")).lower()
+    role = str(item.get("role", "")).lower()
+    # Ignore non-assistant/user/tool items if explicitly typed as something else
+    if item_type and item_type not in ("agentmessage", "agent_message", "message", "assistant_message", "text"):
+        return ""
+    if role and role not in ("assistant", "agent", "model"):
+        return ""
+    text = item.get("text")
+    if isinstance(text, str) and text.strip():
+        return text
+    content = item.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                t = part.get("text") or part.get("value")
+                if isinstance(t, str):
+                    parts.append(t)
+            elif isinstance(part, str):
+                parts.append(part)
+        joined = "".join(parts)
+        if joined.strip():
+            return joined
+    return ""
+
+
+class CodexAppServerClient:
+    """Persistent JSON-RPC 2.0 stdio client for `codex app-server` (P0-10).
+
+    Implements:
+    - Full `initialize` -> response -> `initialized` notification -> `thread/start` handshake
+    - Ack-first `turn/start` extracting `turn_id`, then reading notifications until matching
+      `turn/completed` / `turn/failed` (ignoring interleaved notifications for other turns,
+      avoiding double-counting between `item/agentMessage/delta` and `item/completed`)
+    - Non-blocking deadline-bounded stdout reading via `selectors` on raw fd (never hangs)
+    - Background daemon thread draining subprocess `stderr` so pipe buffers never deadlock
+    - Independent recovery (`reset()`) on timeout / EOF without crashing audio capture
     """
 
     def __init__(
@@ -238,120 +305,321 @@ class CodexAppServerClient:
         system_instructions: Optional[str] = None,
         stdin_stream: Optional[IO[str]] = None,
         stdout_stream: Optional[IO[str]] = None,
+        read_timeout_s: float = 4.5,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._command = command or ["codex", "app-server"]
         self._reasoning_effort = reasoning_effort
-        self._system_instructions = system_instructions or (
-            "你是 AIU-SPY 静默会议 Grill 助手。默认输出 {\"action\":\"NO_OP\"}。"
-            "仅在发现高价值冲突(conflict)、方案缺口(gap)、缺Owner/DDL(owner)或点名(mentioned)时输出 "
-            "{\"action\":\"WHISPER\",\"kind\":\"conflict|gap|owner|mentioned\","
-            "\"text\":\"可直接说出口的简短追问\",\"confidence\":0.0-1.0,\"topic\":\"简短主题\",\"source_quote\":\"原话\"}。"
-        )
-        self._proc: Optional[subprocess.Popen[str]] = None
+        self._system_instructions = system_instructions or DEFAULT_GRILL_INSTRUCTIONS
+        self._injected_streams = stdin_stream is not None and stdout_stream is not None
         self._stdin = stdin_stream
         self._stdout = stdout_stream
+        self._read_timeout_s = max(0.05, float(read_timeout_s))
+        self._monotonic = monotonic_clock
+
+        self._proc: Optional[subprocess.Popen[Any]] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_tail: deque[str] = deque(maxlen=32)
+        self._rx_buf = bytearray()
         self._next_id = 1
         self._thread_id: Optional[str] = None
         self._initialized = False
+        self.recovery_count = 0
+        self.last_error: Optional[str] = None
 
-    def start(self) -> None:
+    @property
+    def system_instructions(self) -> str:
+        return self._system_instructions
+
+    @property
+    def reasoning_effort(self) -> str:
+        return self._reasoning_effort
+
+    @property
+    def thread_id(self) -> Optional[str]:
+        return self._thread_id
+
+    def start(self, deadline: Optional[float] = None) -> None:
+        effective_deadline = deadline if deadline is not None else (self._monotonic() + self._read_timeout_s)
+
         if self._stdin is None or self._stdout is None:
             self._proc = subprocess.Popen(
                 self._command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
+                bufsize=0,
             )
             self._stdin = self._proc.stdin
             self._stdout = self._proc.stdout
+            self._rx_buf.clear()
+            if self._proc.stderr is not None:
+                self._stderr_thread = threading.Thread(
+                    target=self._drain_stderr,
+                    args=(self._proc.stderr,),
+                    daemon=True,
+                )
+                self._stderr_thread.start()
 
         if not self._initialized:
-            self._send_request(
+            init_id = self._send_frame(
                 "initialize",
                 {
                     "clientInfo": {"name": "aiu-spy-ear", "version": "0.1.0"},
                     "protocolVersion": "2025-03-26",
                 },
+                expect_id=True,
             )
+            self._wait_for_response(init_id, effective_deadline)
+            # Required JSON-RPC notification completing the handshake
+            self._send_frame("initialized", {}, expect_id=False)
             self._initialized = True
 
         if not self._thread_id:
-            res = self._send_request(
+            thread_req_id = self._send_frame(
                 "thread/start",
                 {
                     "sandbox": "read-only",
                     "reasoningEffort": self._reasoning_effort,
                     "instructions": self._system_instructions,
+                    "developerInstructions": self._system_instructions,
                 },
+                expect_id=True,
             )
+            res, _ = self._wait_for_response(thread_req_id, effective_deadline)
             thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
-            self._thread_id = str(res.get("threadId") or thread_obj.get("id") or "thread-default")
+            tid = res.get("threadId") or thread_obj.get("id")
+            if not tid:
+                raise RuntimeError("codex app-server thread/start did not return thread id")
+            self._thread_id = str(tid)
+
+    def _drain_stderr(self, stream: IO[Any]) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                if isinstance(line, bytes):
+                    text = line.decode("utf-8", errors="replace").strip()
+                else:
+                    text = str(line).strip()
+                if text:
+                    self._stderr_tail.append(text)
+        except Exception:
+            pass
 
     def close(self) -> None:
         if self._proc is not None:
             try:
                 self._proc.terminate()
-                self._proc.wait(timeout=2)
+                self._proc.wait(timeout=1.5)
             except Exception:
                 try:
                     self._proc.kill()
                 except Exception:
                     pass
             self._proc = None
+        if not self._injected_streams:
+            self._stdin = None
+            self._stdout = None
+        self._rx_buf.clear()
+        self._initialized = False
+        self._thread_id = None
 
-    def evaluate(self, prompt: str) -> GrillDecision:
-        if not self._initialized or not self._thread_id:
-            self.start()
-        res = self._send_request(
-            "turn/start",
-            {
-                "threadId": self._thread_id,
-                "reasoningEffort": self._reasoning_effort,
-                "input": [{"type": "text", "text": prompt}],
-            },
-        )
-        raw_text = self._extract_response_text(res)
-        return parse_grill_decision(raw_text)
+    def reset(self) -> None:
+        """Recover backend independently without disrupting audio capture."""
+        self.recovery_count += 1
+        self.close()
 
-    def _send_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        assert self._stdin is not None and self._stdout is not None
-        req_id = self._next_id
-        self._next_id += 1
-        frame = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        self._stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
+    def evaluate(self, prompt: str, timeout_s: Optional[float] = None) -> GrillDecision:
+        budget = self._read_timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        deadline = self._monotonic() + budget
+        try:
+            if not self._initialized or not self._thread_id:
+                self.start(deadline=deadline)
+
+            turn_req_id = self._send_frame(
+                "turn/start",
+                {
+                    "threadId": self._thread_id,
+                    "reasoningEffort": self._reasoning_effort,
+                    "input": [{"type": "text", "text": prompt}],
+                },
+                expect_id=True,
+            )
+
+            ack_result, pre_ack_notifications = self._wait_for_response(turn_req_id, deadline)
+            turn_id = _extract_turn_id(ack_result)
+            ack_turn = ack_result.get("turn") if isinstance(ack_result.get("turn"), dict) else {}
+            ack_status = str(ack_result.get("status") or ack_turn.get("status") or "").lower()
+
+            # Track deltas and completed-item text separately so we never double-count
+            deltas: list[str] = []
+            completed_item_text: str = ""
+            turn_failed = False
+            turn_done = False
+
+            def _handle_notification(msg: dict[str, Any]) -> None:
+                nonlocal completed_item_text, turn_failed, turn_done
+                method = str(msg.get("method", ""))
+                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                notif_turn_id = _extract_turn_id(params)
+                # Ignore interleaved notifications belonging to a different turn
+                if turn_id and notif_turn_id and notif_turn_id != turn_id:
+                    return
+
+                if method in ("item/agentMessage/delta", "turn/delta", "agentMessage/delta"):
+                    delta = params.get("delta")
+                    if not isinstance(delta, str):
+                        delta = params.get("text")
+                    if isinstance(delta, str):
+                        deltas.append(delta)
+                elif method == "item/completed":
+                    extracted = _extract_completed_item_text(params.get("item"))
+                    if extracted:
+                        completed_item_text = extracted
+                elif method in ("turn/failed", "turn/interrupted", "error"):
+                    turn_failed = True
+                    turn_done = True
+                elif method == "turn/completed":
+                    turn_obj = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+                    status = str(params.get("status") or turn_obj.get("status") or "completed").lower()
+                    if status in ("failed", "interrupted", "cancelled", "error") or params.get("error") or turn_obj.get("error"):
+                        turn_failed = True
+                    else:
+                        # Capture fallback text from turn/completed if neither delta nor item/completed arrived
+                        if not deltas and not completed_item_text:
+                            fallback = self._extract_inline_result_text(params)
+                            if fallback:
+                                completed_item_text = fallback
+                    turn_done = True
+
+            for buffered in pre_ack_notifications:
+                _handle_notification(buffered)
+
+            # Handle synchronous completion if a mock/server already completed inside turn/start ack
+            if not turn_done and ack_status in ("completed", "failed", "interrupted", "cancelled"):
+                if ack_status != "completed" or ack_result.get("error") or ack_turn.get("error"):
+                    turn_failed = True
+                elif not deltas and not completed_item_text:
+                    completed_item_text = self._extract_inline_result_text(ack_result)
+                turn_done = True
+
+            while not turn_done:
+                msg = self._read_json_message(deadline)
+                # Ignore unrelated RPC responses while awaiting turn notifications
+                if "method" in msg:
+                    _handle_notification(msg)
+
+            if turn_failed:
+                self.last_error = "turn failed or interrupted"
+                return GrillDecision(action="NO_OP")
+
+            final_text = "".join(deltas) if deltas else completed_item_text
+            self.last_error = None
+            return parse_grill_decision(final_text)
+
+        except (TimeoutError, EOFError, BrokenPipeError, OSError, RuntimeError, json.JSONDecodeError) as exc:
+            self.last_error = str(exc)
+            self.reset()
+            return GrillDecision(action="NO_OP")
+
+    def _send_frame(self, method: str, params: dict[str, Any], expect_id: bool) -> int:
+        assert self._stdin is not None
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        req_id = 0
+        if expect_id:
+            req_id = self._next_id
+            self._next_id += 1
+            frame["id"] = req_id
+        serialized = json.dumps(frame, ensure_ascii=False) + "\n"
+        if hasattr(self._stdin, "mode") and "b" in str(getattr(self._stdin, "mode", "")):
+            self._stdin.write(serialized.encode("utf-8"))  # type: ignore[arg-type]
+        else:
+            try:
+                self._stdin.write(serialized)
+            except TypeError:
+                self._stdin.write(serialized.encode("utf-8"))  # type: ignore[arg-type]
         self._stdin.flush()
+        return req_id
 
-        collected_deltas: list[str] = []
+    def _wait_for_response(self, req_id: int, deadline: float) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        buffered_notifications: list[dict[str, Any]] = []
         while True:
-            line = self._stdout.readline()
-            if not line:
-                raise EOFError(f"codex app-server closed before responding to {method} (id={req_id})")
-            stripped = line.strip()
-            if not stripped:
-                continue
-            msg = json.loads(stripped)
-            # Capture streamed delta notifications while waiting for our request id
+            msg = self._read_json_message(deadline)
             if "id" not in msg or msg.get("id") is None:
-                n_params = msg.get("params") or {}
-                delta = n_params.get("delta") or n_params.get("text")
-                if isinstance(delta, str):
-                    collected_deltas.append(delta)
+                if "method" in msg:
+                    buffered_notifications.append(msg)
                 continue
             if msg.get("id") != req_id:
                 continue
-            if "error" in msg and msg["error"]:
+            if msg.get("error"):
                 raise RuntimeError(f"codex app-server error: {msg['error']}")
             result = msg.get("result")
             if not isinstance(result, dict):
                 result = {"text": str(result) if result is not None else ""}
-            if collected_deltas and "text" not in result and "outputText" not in result:
-                result["text"] = "".join(collected_deltas)
-            return result
+            return result, buffered_notifications
+
+    def _read_json_message(self, deadline: float) -> dict[str, Any]:
+        while True:
+            line = self._readline_with_deadline(deadline)
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return parsed
+
+    def _readline_with_deadline(self, deadline: float) -> str:
+        assert self._stdout is not None
+        fd: Optional[int] = None
+        try:
+            fd = self._stdout.fileno()
+        except Exception:
+            fd = None
+
+        if fd is None:
+            # In-memory stream (e.g. io.StringIO)
+            if self._monotonic() > deadline:
+                raise TimeoutError("codex app-server read deadline exceeded")
+            line = self._stdout.readline()
+            if not line:
+                raise EOFError("codex app-server stream closed")
+            return line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+
+        # Real file descriptor: use raw os.read + selectors so Python IO buffering never hides data
+        while True:
+            nl_idx = self._rx_buf.find(b"\n")
+            if nl_idx != -1:
+                raw_line = bytes(self._rx_buf[: nl_idx + 1])
+                del self._rx_buf[: nl_idx + 1]
+                return raw_line.decode("utf-8", errors="replace")
+
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                raise TimeoutError("codex app-server read deadline exceeded")
+
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(fd, selectors.EVENT_READ)
+                events = sel.select(timeout=remaining)
+            finally:
+                sel.close()
+
+            if not events:
+                raise TimeoutError("codex app-server read deadline exceeded")
+
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if self._rx_buf:
+                    raw_line = bytes(self._rx_buf)
+                    self._rx_buf.clear()
+                    return raw_line.decode("utf-8", errors="replace")
+                raise EOFError("codex app-server closed stdout")
+            self._rx_buf.extend(chunk)
 
     @staticmethod
-    def _extract_response_text(res: dict[str, Any]) -> str:
+    def _extract_inline_result_text(res: dict[str, Any]) -> str:
         for key in ("outputText", "text", "message", "content"):
             val = res.get(key)
             if isinstance(val, str) and val.strip():
@@ -365,15 +633,20 @@ class CodexAppServerClient:
             items = turn.get("items")
             if isinstance(items, list):
                 for item in reversed(items):
-                    if isinstance(item, dict) and isinstance(item.get("text"), str):
-                        return item["text"]
-        return json.dumps(res, ensure_ascii=False)
+                    extracted = _extract_completed_item_text(item)
+                    if extracted:
+                        return extracted
+        return ""
 
 
 class MlxLmNoOpPrefilter:
     """Optional fast local mlx-lm NO_OP pre-filter used only when app-server p50 > 2.5s."""
 
-    def __init__(self, model: str = "mlx-community/Qwen2.5-1.5B-Instruct-4bit", generate_fn: Optional[Callable[..., str]] = None) -> None:
+    def __init__(
+        self,
+        model: str = "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
+        generate_fn: Optional[Callable[..., str]] = None,
+    ) -> None:
         self._model = model
         self._generate_fn = generate_fn
         self._loaded: Any = None
@@ -478,7 +751,6 @@ class GrillEngine:
             self._them_accumulated_s += turn.duration_s
             return None
 
-        # Reset speech accumulation once gate fires
         self._them_accumulated_s = 0.0
         prompt = self.build_context_window(now_s)
 
@@ -492,7 +764,16 @@ class GrillEngine:
                 return None
 
         eval_start = self.clock()
-        decision = self.backend.evaluate(prompt)
+        elapsed_so_far = max(0.0, eval_start - (turn.ended_at / 1000.0))
+        remaining_s = self.config.max_latency_s - elapsed_so_far
+        if remaining_s <= 0:
+            return None
+
+        if isinstance(self.backend, CodexAppServerClient):
+            decision = self.backend.evaluate(prompt, timeout_s=remaining_s)
+        else:
+            decision = self.backend.evaluate(prompt)
+
         eval_end = self.clock()
         self._backend_latencies_s.append(max(0.0, eval_end - eval_start))
 

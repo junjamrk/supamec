@@ -119,7 +119,9 @@ export class SpyDb {
         cooldown_until INT,
         hits INT DEFAULT 0,
         first_seen INT,
-        last_seen INT
+        last_seen INT,
+        payload TEXT,
+        recovered_at INT
       );
 
       CREATE TABLE IF NOT EXISTS jobs (
@@ -185,7 +187,10 @@ export class SpyDb {
         chat_id TEXT,
         after_msg_id TEXT,
         deadline INT,
-        nudged INT DEFAULT 0
+        nudged INT DEFAULT 0,
+        target_user TEXT,
+        thread_id TEXT,
+        sent_at INT
       );
 
       CREATE TABLE IF NOT EXISTS policies (
@@ -220,7 +225,11 @@ export class SpyDb {
         started_at INT,
         ended_at INT,
         dir TEXT,
-        whispers INT DEFAULT 0
+        whispers INT DEFAULT 0,
+        chat_id TEXT,
+        vc_meeting_id TEXT,
+        minute_token TEXT,
+        active_at INT
       );
 
       CREATE TABLE IF NOT EXISTS meeting_entries (
@@ -235,6 +244,7 @@ export class SpyDb {
       CREATE INDEX IF NOT EXISTS idx_cards_state_channel ON cards(state, channel, updated_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_state_scenario ON jobs(state, scenario);
       CREATE INDEX IF NOT EXISTS idx_ledger_thread ON ledger(thread_key, decided_at);
+      CREATE INDEX IF NOT EXISTS idx_ledger_revision ON ledger(thread_key, payload_sha);
       CREATE INDEX IF NOT EXISTS idx_metrics_k ON metrics(k, at);
       CREATE INDEX IF NOT EXISTS idx_meeting_entries_meeting ON meeting_entries(meeting_id, entry_type, id);
     `);
@@ -242,6 +252,15 @@ export class SpyDb {
     this.ensureColumn('cards', 'grant_offer', 'INT DEFAULT 0');
     this.ensureColumn('cards', 'detail', 'TEXT');
     this.ensureColumn('grants', 'used_day', "TEXT DEFAULT ''");
+    this.ensureColumn('fingerprints', 'payload', 'TEXT');
+    this.ensureColumn('fingerprints', 'recovered_at', 'INT');
+    this.ensureColumn('waits', 'target_user', 'TEXT');
+    this.ensureColumn('waits', 'thread_id', 'TEXT');
+    this.ensureColumn('waits', 'sent_at', 'INT');
+    this.ensureColumn('meetings', 'chat_id', 'TEXT');
+    this.ensureColumn('meetings', 'vc_meeting_id', 'TEXT');
+    this.ensureColumn('meetings', 'minute_token', 'TEXT');
+    this.ensureColumn('meetings', 'active_at', 'INT');
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -273,11 +292,16 @@ export class SpyDb {
     return rows.map((r) => String(r.name));
   }
 
+  /**
+   * Re-entrant transaction wrapper (P2-01):
+   * Increments `txDepth` ONLY AFTER `BEGIN IMMEDIATE` / `SAVEPOINT` succeeds so a failed
+   * acquisition never leaves `txDepth` stuck > 0 on the connection.
+   */
   transaction<T>(fn: () => T): T {
     if (this.txDepth > 0) {
       const sp = `sp_${this.txDepth}`;
-      this.txDepth += 1;
       this.db.exec(`SAVEPOINT ${sp}`);
+      this.txDepth += 1;
       try {
         const result = fn();
         this.db.exec(`RELEASE SAVEPOINT ${sp}`);
@@ -294,8 +318,8 @@ export class SpyDb {
       }
     }
 
-    this.txDepth = 1;
     this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -411,15 +435,55 @@ export class SpyDb {
     scenario: string,
     groupUntil: number | null,
     now: number = Date.now(),
+    payload?: Record<string, unknown> | null,
   ): FingerprintRecord {
+    const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     this.db
       .prepare(
         `INSERT OR IGNORE INTO fingerprints
-         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen)
-         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?)`,
+         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at)
+         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL)`,
       )
-      .run(fp, scenario, groupUntil, now, now);
+      .run(fp, scenario, groupUntil, now, now, payloadJson);
+    if (payloadJson !== null) {
+      this.db
+        .prepare('UPDATE fingerprints SET payload = ?, last_seen = ? WHERE fp = ?')
+        .run(payloadJson, now, fp);
+    }
     return this.getFingerprint(fp)!;
+  }
+
+  /**
+   * Starts a brand-new alert episode for `fp` (first occurrence, after recovery, or after cooldown expires).
+   * Gives every new episode a fresh `group_until` and clears `recovered_at`/`cooldown_until`/`hits`.
+   */
+  startFingerprintEpisode(
+    fp: string,
+    scenario: string,
+    groupUntil: number | null,
+    now: number = Date.now(),
+    payload?: Record<string, unknown> | null,
+  ): FingerprintRecord {
+    const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO fingerprints
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at)
+           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL)
+           ON CONFLICT(fp) DO UPDATE SET
+             scenario = excluded.scenario,
+             group_until = excluded.group_until,
+             cooldown_until = NULL,
+             hits = 0,
+             last_seen = excluded.last_seen,
+             payload = COALESCE(excluded.payload, fingerprints.payload),
+             recovered_at = NULL
+           WHERE fingerprints.inflight_job IS NULL`,
+        )
+        .run(fp, scenario, groupUntil, now, now, payloadJson);
+      return this.getFingerprint(fp)!;
+    });
   }
 
   getFingerprint(fp: string): FingerprintRecord | null {
@@ -429,10 +493,20 @@ export class SpyDb {
     return row ? this.mapFingerprint(row) : null;
   }
 
-  incrementFingerprintHits(fp: string, now: number = Date.now()): FingerprintRecord | null {
-    this.db
-      .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
-      .run(now, fp);
+  incrementFingerprintHits(
+    fp: string,
+    now: number = Date.now(),
+    payload?: Record<string, unknown> | null,
+  ): FingerprintRecord | null {
+    if (payload !== undefined && payload !== null) {
+      this.db
+        .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
+        .run(now, JSON.stringify(payload), fp);
+    } else {
+      this.db
+        .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
+        .run(now, fp);
+    }
     return this.getFingerprint(fp);
   }
 
@@ -446,15 +520,17 @@ export class SpyDb {
     jobId: string,
     now: number = Date.now(),
     scenario: string = 's2_soc',
+    payload?: Record<string, unknown> | null,
   ): { claimed: boolean; record: FingerprintRecord } {
+    const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     return this.transaction(() => {
       this.db
         .prepare(
           `INSERT OR IGNORE INTO fingerprints
-           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen)
-           VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?)`,
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at)
+           VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL)`,
         )
-        .run(fp, scenario, now, now);
+        .run(fp, scenario, now, now, payloadJson);
 
       const res = this.db
         .prepare(
@@ -464,34 +540,149 @@ export class SpyDb {
 
       const claimed = Number(res.changes) === 1;
       if (!claimed) {
-        this.db
-          .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
-          .run(now, fp);
+        if (payloadJson !== null) {
+          this.db
+            .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
+            .run(now, payloadJson, fp);
+        } else {
+          this.db
+            .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
+            .run(now, fp);
+        }
       } else {
-        this.db
-          .prepare('UPDATE fingerprints SET last_seen = ?, group_until = NULL WHERE fp = ?')
-          .run(now, fp);
+        if (payloadJson !== null) {
+          this.db
+            .prepare(
+              'UPDATE fingerprints SET last_seen = ?, group_until = NULL, recovered_at = NULL, payload = ? WHERE fp = ?',
+            )
+            .run(now, payloadJson, fp);
+        } else {
+          this.db
+            .prepare('UPDATE fingerprints SET last_seen = ?, group_until = NULL, recovered_at = NULL WHERE fp = ?')
+            .run(now, fp);
+        }
       }
       const record = this.getFingerprint(fp)!;
       return { claimed, record };
     });
   }
 
-  releaseFingerprint(fp: string, cooldownMs: number, now: number = Date.now()): void {
+  /**
+   * Releases a fingerprint's Single-Flight lock and starts cooldown.
+   * When `expectedJobId` is supplied (P0-06), enforces `AND inflight_job = ?` so an earlier worker
+   * can NEVER release a later owner's lock.
+   */
+  releaseFingerprint(
+    fp: string,
+    cooldownMs: number,
+    now: number = Date.now(),
+    expectedJobId?: string,
+  ): boolean {
     const cooldownUntil = cooldownMs > 0 ? now + cooldownMs : null;
-    this.db
+    if (expectedJobId !== undefined) {
+      const res = this.db
+        .prepare(
+          `UPDATE fingerprints
+           SET inflight_job = NULL, cooldown_until = ?, last_seen = ?
+           WHERE fp = ? AND inflight_job = ?`,
+        )
+        .run(cooldownUntil, now, fp, expectedJobId);
+      return Number(res.changes) === 1;
+    }
+    const res = this.db
       .prepare(
         `UPDATE fingerprints
          SET inflight_job = NULL, cooldown_until = ?, last_seen = ?
          WHERE fp = ?`,
       )
       .run(cooldownUntil, now, fp);
+    return Number(res.changes) === 1;
   }
 
-  clearFingerprintInflight(fp: string, now: number = Date.now()): void {
-    this.db
+  /**
+   * Clears inflight lock without starting cooldown; optionally guards with `AND inflight_job = ?`.
+   */
+  clearFingerprintInflight(fp: string, now: number = Date.now(), expectedJobId?: string): boolean {
+    if (expectedJobId !== undefined) {
+      const res = this.db
+        .prepare('UPDATE fingerprints SET inflight_job = NULL, last_seen = ? WHERE fp = ? AND inflight_job = ?')
+        .run(now, fp, expectedJobId);
+      return Number(res.changes) === 1;
+    }
+    const res = this.db
       .prepare('UPDATE fingerprints SET inflight_job = NULL, last_seen = ? WHERE fp = ?')
       .run(now, fp);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * P0-06: On alert recovery, clear `inflight_job`, cancel pending `group_until = NULL`,
+   * and stamp `recovered_at = now` so a pending `group_wait` NEVER fires after recovery!
+   */
+  markFingerprintRecovered(fp: string, now: number = Date.now(), expectedJobId?: string): boolean {
+    if (expectedJobId !== undefined) {
+      const res = this.db
+        .prepare(
+          `UPDATE fingerprints
+           SET inflight_job = NULL, group_until = NULL, recovered_at = ?, last_seen = ?
+           WHERE fp = ? AND (inflight_job IS NULL OR inflight_job = ?)`,
+        )
+        .run(now, now, fp, expectedJobId);
+      return Number(res.changes) === 1;
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE fingerprints
+         SET inflight_job = NULL, group_until = NULL, recovered_at = ?, last_seen = ?
+         WHERE fp = ?`,
+      )
+      .run(now, now, fp);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * P0-06: On engine startup, recover orphaned `inflight_job` claims whose job is not actively running.
+   * Re-arms `group_until = now` when persisted `payload` exists and episode was not recovered so
+   * the alert episode is cleanly dispatched instead of staying permanently locked!
+   */
+  recoverOrphanedFingerprints(
+    activeJobIds: ReadonlySet<string> = new Set(),
+    now: number = Date.now(),
+  ): string[] {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare('SELECT * FROM fingerprints WHERE inflight_job IS NOT NULL')
+        .all() as SqlRow[];
+      const recovered: string[] = [];
+      for (const row of rows) {
+        const fp = String(row.fp);
+        const ownerJob = String(row.inflight_job);
+        if (activeJobIds.has(ownerJob)) continue;
+
+        const hasPayload = typeof row.payload === 'string' && row.payload.trim().length > 0;
+        const isRecovered = row.recovered_at !== null && row.recovered_at !== undefined;
+        const nextGroupUntil = hasPayload && !isRecovered ? now : null;
+
+        this.db
+          .prepare(
+            `UPDATE fingerprints
+             SET inflight_job = NULL, group_until = ?, last_seen = ?
+             WHERE fp = ? AND inflight_job = ?`,
+          )
+          .run(nextGroupUntil, now, fp, ownerJob);
+
+        // Also mark any stale running/queued job row for that owner as cancelled
+        this.db
+          .prepare(
+            `UPDATE jobs SET state = 'cancelled', heartbeat_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')`,
+          )
+          .run(now, ownerJob);
+
+        recovered.push(fp);
+      }
+      return recovered;
+    });
   }
 
   listDueFingerprints(now: number = Date.now()): FingerprintRecord[] {
@@ -501,6 +692,7 @@ export class SpyDb {
          WHERE inflight_job IS NULL
            AND group_until IS NOT NULL
            AND group_until <= ?
+           AND recovered_at IS NULL
            AND (cooldown_until IS NULL OR cooldown_until < ?)
          ORDER BY group_until ASC`,
       )
@@ -529,6 +721,12 @@ export class SpyDb {
       hits: Number(row.hits ?? 0),
       first_seen: Number(row.first_seen ?? 0),
       last_seen: Number(row.last_seen ?? 0),
+      payload:
+        row.payload === null || row.payload === undefined
+          ? null
+          : safeJsonParse<Record<string, unknown> | null>(row.payload, null),
+      recovered_at:
+        row.recovered_at === null || row.recovered_at === undefined ? null : Number(row.recovered_at),
     };
   }
 
@@ -767,9 +965,13 @@ export class SpyDb {
     detailPatch?: Partial<CardDetail>,
     updatedAt: number = Date.now(),
     linesOverride?: string[],
+    expectedPayloadSha?: string,
   ): Card | null {
     const existing = this.getCard(threadKey);
     if (!existing) return null;
+    if (expectedPayloadSha !== undefined && existing.payload_sha !== expectedPayloadSha) {
+      return existing;
+    }
     const mergedDetail: CardDetail = {
       ...existing.detail,
       ...(detailPatch ?? {}),
@@ -889,6 +1091,25 @@ export class SpyDb {
     });
   }
 
+  /**
+   * Returns an existing claimed decision for a specific `(thread_key, payload_sha)` revision (P0-01).
+   */
+  getLedgerForRevision(threadKey: string, payloadSha: string): LedgerRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM ledger
+         WHERE thread_key = ? AND payload_sha = ?
+         ORDER BY rowid ASC LIMIT 1`,
+      )
+      .get(threadKey, payloadSha) as SqlRow | undefined;
+    return row ? this.mapLedger(row) : null;
+  }
+
+  deleteLedger(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM ledger WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
   updateLedgerResult(
     id: string,
     patch: {
@@ -997,29 +1218,43 @@ export class SpyDb {
 
   // ==================== grants ====================
 
+  /**
+   * Upserts a Grant while preserving same-day `used_today` / `used_day` on reissue (P0-02).
+   */
   upsertGrant(grant: GrantRecord, now: number = Date.now()): GrantRecord {
     const day = formatDay(now);
-    this.db
-      .prepare(
-        `INSERT INTO grants (kind, target, granted_at, expires_at, daily_cap, used_today, used_day)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(kind, target) DO UPDATE SET
-           granted_at = excluded.granted_at,
-           expires_at = excluded.expires_at,
-           daily_cap = excluded.daily_cap,
-           used_today = excluded.used_today,
-           used_day = excluded.used_day`,
-      )
-      .run(
-        grant.kind,
-        grant.target,
-        grant.granted_at,
-        grant.expires_at,
-        grant.daily_cap,
-        grant.used_today,
-        day,
-      );
-    return this.getGrant(grant.kind, grant.target, now)!;
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT used_today, used_day FROM grants WHERE kind = ? AND target = ?')
+        .get(grant.kind, grant.target) as SqlRow | undefined;
+
+      const preservedUsed =
+        existing && String(existing.used_day ?? '') === day
+          ? Math.max(Number(existing.used_today ?? 0), grant.used_today)
+          : grant.used_today;
+
+      this.db
+        .prepare(
+          `INSERT INTO grants (kind, target, granted_at, expires_at, daily_cap, used_today, used_day)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(kind, target) DO UPDATE SET
+             granted_at = excluded.granted_at,
+             expires_at = excluded.expires_at,
+             daily_cap = excluded.daily_cap,
+             used_today = excluded.used_today,
+             used_day = excluded.used_day`,
+        )
+        .run(
+          grant.kind,
+          grant.target,
+          grant.granted_at,
+          grant.expires_at,
+          grant.daily_cap,
+          preservedUsed,
+          day,
+        );
+      return this.getGrant(grant.kind, grant.target, now)!;
+    });
   }
 
   getGrant(kind: GrantKind, target: string, now: number = Date.now()): GrantRecord | null {
@@ -1048,21 +1283,46 @@ export class SpyDb {
   }
 
   consumeGrantQuota(kind: GrantKind, target: string, now: number = Date.now()): boolean {
+    return this.consumeAllGrantQuotas([{ kind, target }], now);
+  }
+
+  /**
+   * P0-02: Atomically checks and consumes ALL required grant quotas in ONE transaction.
+   * If ANY required grant is missing, expired, or at cap, consumes ZERO quotas and returns false.
+   */
+  consumeAllGrantQuotas(
+    requirements: Array<{ kind: GrantKind; target: string }>,
+    now: number = Date.now(),
+  ): boolean {
+    if (requirements.length === 0) return false;
     return this.transaction(() => {
       const today = formatDay(now);
-      const row = this.db
-        .prepare('SELECT * FROM grants WHERE kind = ? AND target = ?')
-        .get(kind, target) as SqlRow | undefined;
-      if (!row) return false;
-      const expiresAt = Number(row.expires_at ?? 0);
-      if (expiresAt <= now) return false;
-      const dailyCap = Number(row.daily_cap ?? 0);
-      const usedDay = String(row.used_day ?? '');
-      const currentUsed = usedDay === today ? Number(row.used_today ?? 0) : 0;
-      if (currentUsed >= dailyCap) return false;
-      this.db
-        .prepare('UPDATE grants SET used_today = ?, used_day = ? WHERE kind = ? AND target = ?')
-        .run(currentUsed + 1, today, kind, target);
+      const unique = new Map<string, { kind: GrantKind; target: string }>();
+      for (const req of requirements) {
+        unique.set(`${req.kind}:${req.target}`, req);
+      }
+
+      const verified: Array<{ kind: GrantKind; target: string; nextUsed: number }> = [];
+      for (const req of unique.values()) {
+        const row = this.db
+          .prepare('SELECT * FROM grants WHERE kind = ? AND target = ?')
+          .get(req.kind, req.target) as SqlRow | undefined;
+        if (!row) return false;
+        const expiresAt = Number(row.expires_at ?? 0);
+        if (expiresAt <= now) return false;
+        const dailyCap = Number(row.daily_cap ?? 0);
+        const usedDay = String(row.used_day ?? '');
+        const currentUsed = usedDay === today ? Number(row.used_today ?? 0) : 0;
+        if (currentUsed >= dailyCap) return false;
+        verified.push({ kind: req.kind, target: req.target, nextUsed: currentUsed + 1 });
+      }
+
+      const updateStmt = this.db.prepare(
+        'UPDATE grants SET used_today = ?, used_day = ? WHERE kind = ? AND target = ?',
+      );
+      for (const item of verified) {
+        updateStmt.run(item.nextUsed, today, item.kind, item.target);
+      }
       return true;
     });
   }
@@ -1096,15 +1356,27 @@ export class SpyDb {
   upsertWait(wait: WaitRecord): WaitRecord {
     this.db
       .prepare(
-        `INSERT INTO waits (job_id, chat_id, after_msg_id, deadline, nudged)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO waits (job_id, chat_id, after_msg_id, deadline, nudged, target_user, thread_id, sent_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(job_id) DO UPDATE SET
            chat_id = excluded.chat_id,
            after_msg_id = excluded.after_msg_id,
            deadline = excluded.deadline,
-           nudged = excluded.nudged`,
+           nudged = excluded.nudged,
+           target_user = COALESCE(excluded.target_user, waits.target_user),
+           thread_id = COALESCE(excluded.thread_id, waits.thread_id),
+           sent_at = COALESCE(excluded.sent_at, waits.sent_at)`,
       )
-      .run(wait.job_id, wait.chat_id, wait.after_msg_id, wait.deadline, wait.nudged);
+      .run(
+        wait.job_id,
+        wait.chat_id,
+        wait.after_msg_id,
+        wait.deadline,
+        wait.nudged,
+        wait.target_user ?? null,
+        wait.thread_id ?? null,
+        wait.sent_at ?? null,
+      );
     return this.getWait(wait.job_id)!;
   }
 
@@ -1121,7 +1393,9 @@ export class SpyDb {
   }
 
   listWaitsByChat(chatId: string): WaitRecord[] {
-    const rows = this.db.prepare('SELECT * FROM waits WHERE chat_id = ?').all(chatId) as SqlRow[];
+    const rows = this.db
+      .prepare('SELECT * FROM waits WHERE chat_id = ? ORDER BY COALESCE(sent_at, 0) ASC, deadline ASC')
+      .all(chatId) as SqlRow[];
     return rows.map((r) => this.mapWait(r));
   }
 
@@ -1150,6 +1424,11 @@ export class SpyDb {
       after_msg_id: String(row.after_msg_id),
       deadline: Number(row.deadline ?? 0),
       nudged: Number(row.nudged ?? 0),
+      target_user:
+        row.target_user === null || row.target_user === undefined ? null : String(row.target_user),
+      thread_id:
+        row.thread_id === null || row.thread_id === undefined ? null : String(row.thread_id),
+      sent_at: row.sent_at === null || row.sent_at === undefined ? null : Number(row.sent_at),
     };
   }
 
@@ -1286,6 +1565,7 @@ export class SpyDb {
       if (patch.locked !== undefined) stmt.run('locked', patch.locked ? '1' : '0', at);
       if (patch.focus !== undefined) stmt.run('focus', String(patch.focus), at);
       if (patch.in_meeting !== undefined) stmt.run('in_meeting', patch.in_meeting ? '1' : '0', at);
+      if (patch.can_notify !== undefined) stmt.run('can_notify', patch.can_notify ? '1' : '0', at);
       stmt.run('_updated_at', String(at), at);
     });
     return this.getUserState();
@@ -1304,6 +1584,7 @@ export class SpyDb {
       const val = map.get(k)?.v;
       return val === '1' || val === 'true';
     };
+    const canNotifyRaw = map.get('can_notify')?.v;
     return {
       idle: Number(map.get('idle')?.v ?? 0),
       front_app: map.get('front_app')?.v ?? '',
@@ -1311,6 +1592,9 @@ export class SpyDb {
       locked: parseBool('locked'),
       focus: map.get('focus')?.v ?? '',
       in_meeting: parseBool('in_meeting'),
+      ...(canNotifyRaw !== undefined
+        ? { can_notify: canNotifyRaw === '1' || canNotifyRaw === 'true' }
+        : {}),
       updated_at: maxAt,
     };
   }
@@ -1411,14 +1695,19 @@ export class SpyDb {
   upsertMeeting(meeting: MeetingRecord): MeetingRecord {
     this.db
       .prepare(
-        `INSERT INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO meetings
+         (id, cal_event, started_at, ended_at, dir, whispers, chat_id, vc_meeting_id, minute_token, active_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            cal_event = COALESCE(excluded.cal_event, meetings.cal_event),
            started_at = CASE WHEN meetings.started_at > 0 THEN meetings.started_at ELSE excluded.started_at END,
            ended_at = COALESCE(excluded.ended_at, meetings.ended_at),
            dir = CASE WHEN excluded.dir != '' THEN excluded.dir ELSE meetings.dir END,
-           whispers = MAX(meetings.whispers, excluded.whispers)`,
+           whispers = MAX(meetings.whispers, excluded.whispers),
+           chat_id = COALESCE(excluded.chat_id, meetings.chat_id),
+           vc_meeting_id = COALESCE(excluded.vc_meeting_id, meetings.vc_meeting_id),
+           minute_token = COALESCE(excluded.minute_token, meetings.minute_token),
+           active_at = COALESCE(excluded.active_at, meetings.active_at)`,
       )
       .run(
         meeting.id,
@@ -1427,6 +1716,10 @@ export class SpyDb {
         meeting.ended_at,
         meeting.dir,
         meeting.whispers,
+        meeting.chat_id ?? null,
+        meeting.vc_meeting_id ?? null,
+        meeting.minute_token ?? null,
+        meeting.active_at ?? null,
       );
     return this.getMeeting(meeting.id)!;
   }
@@ -1444,7 +1737,13 @@ export class SpyDb {
   }
 
   endMeeting(id: string, endedAt: number = Date.now()): MeetingRecord | null {
-    this.db.prepare('UPDATE meetings SET ended_at = ? WHERE id = ?').run(endedAt, id);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO meetings (id, cal_event, started_at, ended_at, dir, whispers)
+         VALUES (?, NULL, ?, ?, '', 0)`,
+      )
+      .run(id, endedAt, endedAt);
+    this.db.prepare('UPDATE meetings SET ended_at = COALESCE(ended_at, ?) WHERE id = ?').run(endedAt, id);
     return this.getMeeting(id);
   }
 
@@ -1579,6 +1878,12 @@ export class SpyDb {
       ended_at: row.ended_at === null || row.ended_at === undefined ? null : Number(row.ended_at),
       dir: String(row.dir ?? ''),
       whispers: Number(row.whispers ?? 0),
+      chat_id: row.chat_id === null || row.chat_id === undefined ? null : String(row.chat_id),
+      vc_meeting_id:
+        row.vc_meeting_id === null || row.vc_meeting_id === undefined ? null : String(row.vc_meeting_id),
+      minute_token:
+        row.minute_token === null || row.minute_token === undefined ? null : String(row.minute_token),
+      active_at: row.active_at === null || row.active_at === undefined ? null : Number(row.active_at),
     };
   }
 }
