@@ -343,9 +343,51 @@ export interface LarkPaginationInfo {
   invalid: boolean;
 }
 
+function extractContainerPagination(c: Record<string, unknown>): {
+  hasMore: boolean | undefined;
+  token: string | null;
+  invalid: boolean;
+} {
+  const hasMoreValues: unknown[] = [];
+  const rawTokenValues: unknown[] = [];
+  if (Object.prototype.hasOwnProperty.call(c, 'has_more')) hasMoreValues.push(c.has_more);
+  if (Object.prototype.hasOwnProperty.call(c, 'hasMore')) hasMoreValues.push(c.hasMore);
+  if (Object.prototype.hasOwnProperty.call(c, 'page_token')) rawTokenValues.push(c.page_token);
+  if (Object.prototype.hasOwnProperty.call(c, 'pageToken')) rawTokenValues.push(c.pageToken);
+
+  let hasMore: boolean | undefined;
+  for (const v of hasMoreValues) {
+    if (typeof v !== 'boolean') {
+      return { hasMore: undefined, token: null, invalid: true };
+    }
+    if (hasMore !== undefined && hasMore !== v) {
+      return { hasMore: undefined, token: null, invalid: true };
+    }
+    hasMore = v;
+  }
+
+  let token: string | null = null;
+  for (const v of rawTokenValues) {
+    if (v === null || v === undefined) continue;
+    if (typeof v !== 'string') {
+      return { hasMore: undefined, token: null, invalid: true };
+    }
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    if (token !== null && token !== trimmed) {
+      return { hasMore: undefined, token: null, invalid: true };
+    }
+    token = trimmed;
+  }
+
+  return { hasMore, token, invalid: false };
+}
+
 /**
- * R4-10: Explicitly distinguishes valid exhaustion (`has_more === false`) from invalid/truncated
- * pagination (`has_more === true` with missing/empty `page_token`).
+ * R4-10 / R4-22: Explicitly distinguishes valid exhaustion (`has_more === false`) from invalid/truncated
+ * pagination (`has_more === true` with missing/empty `page_token`) AND rejects cross-container
+ * contradictions where outer `has_more: false` suppresses a nested `data.page_token` (or vice versa)
+ * while preserving normal same-container last-page responses that carry an echoed trailing token.
  */
 export function extractLarkPagination(payload: unknown): LarkPaginationInfo {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -356,43 +398,32 @@ export function extractLarkPagination(payload: unknown): LarkPaginationInfo {
     obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
       ? (obj.data as Record<string, unknown>)
       : undefined;
-  const containers: Array<Record<string, unknown>> = data ? [obj, data] : [obj];
 
-  // R4-10 / R4-22: Inspect EVERY explicitly present pagination field across BOTH outer `obj`
-  // and nested `data` without letting one container mask malformed/populated values in the other!
-  const hasMoreValues: unknown[] = [];
-  const rawTokenValues: unknown[] = [];
-  for (const c of containers) {
-    if (Object.prototype.hasOwnProperty.call(c, 'has_more')) hasMoreValues.push(c.has_more);
-    if (Object.prototype.hasOwnProperty.call(c, 'hasMore')) hasMoreValues.push(c.hasMore);
-    if (Object.prototype.hasOwnProperty.call(c, 'page_token')) rawTokenValues.push(c.page_token);
-    if (Object.prototype.hasOwnProperty.call(c, 'pageToken')) rawTokenValues.push(c.pageToken);
+  const outer = extractContainerPagination(obj);
+  const nested = data
+    ? extractContainerPagination(data)
+    : { hasMore: undefined as boolean | undefined, token: null as string | null, invalid: false };
+
+  if (outer.invalid || nested.invalid) {
+    return { hasMore: false, pageToken: null, invalid: true };
+  }
+  if (outer.hasMore !== undefined && nested.hasMore !== undefined && outer.hasMore !== nested.hasMore) {
+    return { hasMore: false, pageToken: null, invalid: true };
+  }
+  if (outer.token !== null && nested.token !== null && outer.token !== nested.token) {
+    return { hasMore: false, pageToken: null, invalid: true };
+  }
+  // R4-10 / R4-22: Cross-container conflict — outer `has_more: false` MUST NOT suppress a nested
+  // continuation token when `data` did not itself declare `has_more: false` (and symmetrically!).
+  if (
+    (outer.hasMore === false && nested.hasMore === undefined && nested.token !== null) ||
+    (nested.hasMore === false && outer.hasMore === undefined && outer.token !== null)
+  ) {
+    return { hasMore: false, pageToken: null, invalid: true };
   }
 
-  let resolvedHasMore: boolean | undefined;
-  for (const v of hasMoreValues) {
-    if (typeof v !== 'boolean') {
-      return { hasMore: false, pageToken: null, invalid: true };
-    }
-    if (resolvedHasMore !== undefined && resolvedHasMore !== v) {
-      return { hasMore: false, pageToken: null, invalid: true };
-    }
-    resolvedHasMore = v;
-  }
-
-  let resolvedToken: string | null = null;
-  for (const v of rawTokenValues) {
-    if (v === null || v === undefined) continue;
-    if (typeof v !== 'string') {
-      return { hasMore: false, pageToken: null, invalid: true };
-    }
-    const trimmed = v.trim();
-    if (!trimmed) continue;
-    if (resolvedToken !== null && resolvedToken !== trimmed) {
-      return { hasMore: false, pageToken: null, invalid: true };
-    }
-    resolvedToken = trimmed;
-  }
+  const resolvedHasMore = outer.hasMore ?? nested.hasMore;
+  const resolvedToken = outer.token ?? nested.token;
 
   if (resolvedHasMore === true) {
     if (!resolvedToken) {
@@ -1627,6 +1658,7 @@ export class FeishuSensor implements FreshnessProbe {
       let anchorInThreadMsg: FeishuRawMessage | null = null;
       let truncatedBeforeAnchor = false;
       let truncatedAtPageLimit = false;
+      let paginationErrorReason: string | null = null;
       let sourceCounter = 0;
 
       for (let page = 0; page < MAX_CHAT_PAGES; page++) {
@@ -1634,9 +1666,16 @@ export class FeishuSensor implements FreshnessProbe {
         if (pageToken) {
           args.push('--page-token', pageToken);
         }
-        const raw = await this.runLarkCli(args);
+        let raw: unknown;
+        try {
+          raw = await this.runLarkCli(args);
+        } catch (err) {
+          paginationErrorReason = err instanceof Error ? err.message : '飞书新鲜度查询失败';
+          break;
+        }
         if (!isRecognizedLarkListEnvelope(raw)) {
-          return { status: 'unavailable', reason: '飞书消息列表返回格式不可识别' };
+          paginationErrorReason = '飞书消息列表返回格式不可识别';
+          break;
         }
         const rows = extractLarkItems(raw);
         const topLevelPageOrder: string[] = [];
@@ -1788,7 +1827,10 @@ export class FeishuSensor implements FreshnessProbe {
 
         const pag = extractLarkPagination(raw);
         if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
-          return { status: 'unavailable', reason: '飞书消息分页 token 异常，无法确认新鲜度' };
+          // R4-10: Do NOT preempt evaluation of already-collected pages — record the pagination
+          // error and break so any proven `stale` reply on collected pages still collapses the card!
+          paginationErrorReason = '飞书消息分页 token 异常，无法确认新鲜度';
+          break;
         }
         if (!pag.hasMore || !pag.pageToken) {
           break;
@@ -1804,9 +1846,11 @@ export class FeishuSensor implements FreshnessProbe {
       if (afterMsgId && !anchorFound) {
         return {
           status: 'unavailable',
-          reason: truncatedBeforeAnchor
-            ? '分页上限内未到达基准消息，无法确认新鲜度'
-            : '消息列表中未找到基准消息，无法确认新鲜度',
+          reason:
+            paginationErrorReason ??
+            (truncatedBeforeAnchor
+              ? '分页上限内未到达基准消息，无法确认新鲜度'
+              : '消息列表中未找到基准消息，无法确认新鲜度'),
         };
       }
 
@@ -1822,6 +1866,9 @@ export class FeishuSensor implements FreshnessProbe {
           if (c.threadHasMore || c.threadRepliesError) {
             hasIncompleteThread = true;
           }
+        }
+        if (paginationErrorReason) {
+          return { status: 'unavailable', reason: paginationErrorReason };
         }
         if (hasIncompleteThread) {
           return { status: 'unavailable', reason: '话题回复展开不完整，无法确认新鲜度' };
@@ -2083,9 +2130,13 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      // 3. R4-10: Only AFTER checking ALL tied self-replies (ensuring no confirmed `stale` reply
-      // was hidden behind an unresolved tie!), fail closed as `unavailable` if any tie remained
-      // unresolved, any thread expansion was truncated/errored, or pagination hit `MAX_CHAT_PAGES`!
+      // 3. R4-10: Only AFTER checking ALL collected pages & ALL tied self-replies (ensuring no
+      // confirmed `stale` reply was hidden behind a pagination error or unresolved tie!), fail
+      // closed as `unavailable` if pagination erred, any tie remained unresolved, any thread
+      // expansion was truncated/errored, or pagination hit `MAX_CHAT_PAGES`!
+      if (paginationErrorReason) {
+        return { status: 'unavailable', reason: paginationErrorReason };
+      }
       if (unresolvedTieReason) {
         return { status: 'unavailable', reason: unresolvedTieReason };
       }

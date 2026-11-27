@@ -42,6 +42,7 @@ import {
 } from '../src/notify.js';
 import {
   FeishuSensor,
+  extractLarkPagination,
   type IncomingReplyEvent,
   type ParsedMeegoPush,
   type ParsedSocAlert,
@@ -10337,6 +10338,289 @@ test('Round 12 R4-02/R4-10/R4-22: blocks 2-space-indented wrapped spec stream wi
       });
       const res = await multiTieSensor.hasHumanReply('oc_mt', 'om_anchor_mt');
       assert.equal(res.status, 'stale', 'R4-10: unresolved tied self-A MUST NOT hide proven-later tied self-B');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 46. Round 13 R4-02 (P0), R4-10/R4-22 (P1 x2): Banner-less TAP YAML stripping, outer false vs nested page_token conflict, and evaluating proven stale replies before pagination errors ───
+
+test('Round 13 R4-02/R4-10/R4-22: strips YAML in banner-less TAP (rejects skipped target with TODO YAML spoof, accepts genuine banner-less red), rejects outer has_more:false vs nested data.page_token, and returns stale on proven current-page tie despite pagination error', async () => {
+  const tmp = createTempDir('r13-all-3');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 46a. R4-02 (P0): Real Node 24 banner-less TAP probes!
+    // Probe 1: Skipped target `ok 1 - checkout # SKIP` + TODO test whose YAML diagnostic quotes
+    // `✔ checkout (1ms)` and `ℹ tests 1` (and `1 passed`), with wrapper stripping ONLY `TAP version 13`
+    // -> MUST BE REJECTED by BOTH focused green AND full-suite green!
+    {
+      const bodyMarker = join(tmp, 'r13-skip-body.marker');
+      const skipTapFile = join(tmp, 'r13-bannerless-skip.test.mjs');
+      writeFileSync(
+        skipTapFile,
+        [
+          'import { test } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          `test("checkout", { skip: true }, () => { writeFileSync(${JSON.stringify(bodyMarker)}, "ran"); });`,
+          'test("other", { todo: true }, () => {',
+          '  throw new Error("spoof\\n✔ checkout (1ms)\\nℹ tests 1\\n1 passed");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const run = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', skipTapFile], { cwd: tmp });
+      assert.equal(run.code, 0);
+      assert.equal(existsSync(bodyMarker), false);
+      const bannerlessTap = run.stdout.replace(/^TAP version 1[34]\r?\n/m, '');
+      assert.equal(bannerlessTap.includes('TAP version'), false);
+
+      assert.equal(
+        validateGreenTestExecution({ ...run, stdout: bannerlessTap }, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 (P0): banner-less TAP skipped target with TODO YAML quoting ✔ checkout (1ms) + ℹ tests 1 MUST be rejected by focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution({ ...run, stdout: bannerlessTap }, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 (P0): banner-less TAP skipped/TODO-only run quoting 1 passed inside YAML MUST be rejected by full green',
+      );
+
+      // Probe 2: Real Node 24 genuine body failure (`not ok 1 - checkout` with `failureType: testCodeFailure`)
+      // whose YAML diagnostic quotes `ℹ tests 1` and `✖ failing tests:`, with ONLY `TAP version 13` stripped
+      // -> MUST BE ACCEPTED by focused red!
+      const redTapFile = join(tmp, 'r13-bannerless-red.test.mjs');
+      writeFileSync(
+        redTapFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => {',
+          '  throw new Error("real failure\\nℹ tests 1\\n✖ failing tests:\\n# fail 0");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const redRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', redTapFile], { cwd: tmp });
+      assert.notEqual(redRun.code, 0);
+      const bannerlessRed = redRun.stdout.replace(/^TAP version 1[34]\r?\n/m, '');
+      assert.equal(bannerlessRed.includes('TAP version'), false);
+      assert.equal(
+        validateRedTestFailure({ ...redRun, stdout: bannerlessRed }, 'checkout').ok,
+        true,
+        'R4-02 (P0): genuine banner-less TAP testCodeFailure quoting ℹ tests 1 + # fail 0 inside YAML MUST be accepted',
+      );
+    }
+
+    // 46b. R4-10 / R4-22 (P1): Outer `has_more: false` conflicting with nested `data.page_token: "p2"` (and symmetric!)
+    {
+      // Direct helper assertions
+      assert.equal(
+        extractLarkPagination({ has_more: false, data: { items: [], page_token: 'p2' } }).invalid,
+        true,
+        'R4-10/R4-22: outer has_more:false + nested data.page_token without data.has_more:false MUST be invalid',
+      );
+      assert.equal(
+        extractLarkPagination({ page_token: 'p2', data: { items: [], has_more: false } }).invalid,
+        true,
+        'R4-10/R4-22: nested data.has_more:false + outer page_token without outer has_more:false MUST be invalid',
+      );
+      const sameContainerExhaustion = extractLarkPagination({
+        data: { items: [], has_more: false, page_token: 'trailing_tok' },
+      });
+      assert.equal(sameContainerExhaustion.invalid, false);
+      assert.equal(sameContainerExhaustion.hasMore, false);
+
+      // Probe 1: Freshness anchor page with outer `has_more: false` + nested `data.page_token: "p2"` (and newer self-reply on p2)
+      // MUST NOT return `fresh` (returns `unavailable` when page 1 has no self-reply)!
+      let freshCalls = 0;
+      const freshSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            freshCalls++;
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  has_more: false,
+                  data: {
+                    items: [{ message_id: 'om_anchor_r13', sender: { id: 'ou_alice' }, create_time: '1764210005000' }],
+                    page_token: 'p2',
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [{ message_id: 'om_self_p2_r13', sender: { id: 'ou_me' }, create_time: '1764210006000' }],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const freshRes = await freshSensor.hasHumanReply('oc_r13_conflict', 'om_anchor_r13');
+      assert.equal(freshCalls, 1);
+      assert.equal(
+        freshRes.status,
+        'unavailable',
+        'R4-10: outer has_more:false + nested data.page_token:p2 MUST return unavailable (NEVER fresh)',
+      );
+
+      // Probe 2: Bookmark sweep at `p21` with outer `has_more: false` + nested `data.page_token: "p22"` MUST NOT clear `p21`!
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const flagCalls: string[] = [];
+      const flagSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            flagCalls.push(ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1');
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                has_more: false,
+                data: { flag_items: [], page_token: 'p22' },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await flagSensor.sweepAtMeAndFlags();
+      assert.deepEqual(flagCalls, ['p21']);
+      assert.equal(
+        cursors.get('feishu:flags_page_token'),
+        'p21',
+        'R4-22: outer has_more:false + nested data.page_token:p22 MUST preserve saved bookmark cursor p21',
+      );
+    }
+
+    // 46c. R4-10 (P1): Codex's EXACT probe — newest-first page 1 `[newer, self-B, anchor, older]` (self-B tied
+    // with anchor) + `{ has_more: false, data: { ..., has_more: null } }` -> MUST return `stale` (NOT `unavailable`)!
+    // Also verify page 2 transport error after page 1 proven-later tie STILL returns `stale`!
+    {
+      const invalidPagStaleSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run() {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                has_more: false,
+                data: {
+                  has_more: null,
+                  items: [
+                    { message_id: 'om_newer_r13', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                    { message_id: 'om_self_B_r13', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    { message_id: 'om_anchor_r13_s', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    { message_id: 'om_older_r13', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res1 = await invalidPagStaleSensor.hasHumanReply('oc_r13_stale', 'om_anchor_r13_s');
+      assert.equal(
+        res1.status,
+        'stale',
+        'R4-10: proven-later tied self-B on current page MUST return stale despite malformed pagination metadata',
+      );
+
+      // Page 1 has proven-later tie + valid `page_token: p2`, Page 2 throws HTTP 500 -> MUST STILL return `stale`!
+      const page2FailStaleSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'p2_err',
+                    items: [
+                      { message_id: 'om_newer_p1', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                      { message_id: 'om_self_p1', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                      { message_id: 'om_anchor_p1', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_older_p1', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return { code: 1, stdout: '', stderr: 'HTTP 500 Internal Server Error' };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res2 = await page2FailStaleSensor.hasHumanReply('oc_r13_p2err', 'om_anchor_p1');
+      assert.equal(
+        res2.status,
+        'stale',
+        'R4-10: proven-later tied self-reply on page 1 MUST return stale even when page 2 fails',
+      );
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

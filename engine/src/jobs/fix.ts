@@ -846,29 +846,31 @@ function stripTapYamlBlocks(cleanOutput: string): string {
     const raw = srcLines[i]!;
     kept.push(raw);
     const trimmed = raw.trim();
-    if (/^(?:not ok|ok)\s+\d+(?:\s*-\s*|\s+).+$/.test(trimmed)) {
+    if (/^(?:not ok|ok)\s+\d+(?:\s|$)/.test(trimmed)) {
       const tapIndent = raw.length - raw.trimStart().length;
       const nextLine = srcLines[i + 1];
       if (nextLine !== undefined && /^[\t ]*---[\t ]*$/.test(nextLine)) {
         const yamlIndent = nextLine.length - nextLine.trimStart().length;
         if (yamlIndent > tapIndent) {
+          // Strip ONLY genuine closed TAP YAML diagnostic blocks (`<yamlIndent>---` ... `<yamlIndent>...`)
+          // so an unclosed fake `---` inside error output can never swallow a subsequent spec footer!
           let j = i + 2;
+          let closedAt = -1;
           while (j < srcLines.length) {
             const yRaw = srcLines[j]!;
             const yTrim = yRaw.trim();
             const yInd = yRaw.length - yRaw.trimStart().length;
             if (/^\.\.\.$/.test(yTrim) && yInd === yamlIndent) {
-              i = j;
+              closedAt = j;
               break;
             }
             if (yTrim && yInd <= tapIndent) {
-              i = j - 1;
               break;
             }
             j++;
           }
-          if (j >= srcLines.length) {
-            i = srcLines.length - 1;
+          if (closedAt >= 0) {
+            i = closedAt;
           }
         }
       }
@@ -888,22 +890,28 @@ function parseExecutedTestOutcomes(output: string): {
   const cleanOutput = stripAnsi(output);
   const lines = cleanOutput.split(/\r?\n/);
 
-  // R4-02: Indentation-tolerant & YAML-safe stream-level format isolation!
-  // 1. Strip TAP YAML diagnostic blocks (`<indent>---` ... `<indent>...` after `ok`/`not ok`)
-  //    when a TAP version banner is present so indented `▶` / `ℹ tests` / `✖ failing tests:`
-  //    quoted inside a genuine TAP `error: |-` body NEVER trigger spec detection!
+  // R4-02: Indentation-tolerant & YAML-safe stream-level format isolation (bannered AND banner-less TAP)!
+  // 1. Strip closed TAP YAML diagnostic blocks (`<indent>---` ... `<indent>...` immediately after
+  //    `ok`/`not ok N`) whenever a TAP banner OR TAP result line is present — so banner-less TAP
+  //    wrappers cannot let YAML `error: |-` bodies quoting `✔ target (1ms)` / `ℹ tests 1` trigger
+  //    Node spec classification!
   // 2. Match Node spec footers (`^\s*ℹ tests \d+\s*$` / `^\s*✖ failing tests:?\s*$`) on
   //    `outsideYaml` WITH leading indentation so wrapped 2-space-indented Node spec streams
   //    are ALWAYS isolated from Go/TAP/Pytest/Cargo/Jest parsers!
   const hasTapVersionBanner = /^[\t ]*TAP version 1[34]\s*$/m.test(cleanOutput);
-  const outsideYaml = hasTapVersionBanner ? stripTapYamlBlocks(cleanOutput) : cleanOutput;
+  const hasTapLikeLine = /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(cleanOutput);
+  const outsideYaml =
+    hasTapVersionBanner || hasTapLikeLine ? stripTapYamlBlocks(cleanOutput) : cleanOutput;
   const hasNodeSpecFooter =
     /^\s*ℹ\s+tests\s+\d+\s*$/m.test(outsideYaml) ||
     /^\s*✖\s+failing tests:?\s*$/m.test(outsideYaml);
   const hasTapStream =
-    /^[\t ]*TAP version 1[34]\s*$/m.test(outsideYaml) &&
-    /^[\t ]*(?:ok|not ok)\s+\d+/m.test(outsideYaml) &&
-    !hasNodeSpecFooter;
+    !hasNodeSpecFooter &&
+    ((/^[\t ]*TAP version 1[34]\s*$/m.test(outsideYaml) &&
+      /^[\t ]*(?:ok|not ok)\s+\d+/m.test(outsideYaml)) ||
+      (/^[\t ]*(?:ok|not ok)\s+\d+(?:\s*-\s*|\s+).+$/m.test(outsideYaml) &&
+        (/^[\t ]*1\.\.\d+\s*$/m.test(outsideYaml) ||
+          /^[\t ]*#\s*(?:tests|pass|fail|skipped|todo)\s+\d+\b/m.test(outsideYaml))));
   const isNodeSpecStream =
     hasNodeSpecFooter ||
     (!hasTapStream &&
@@ -1344,13 +1352,18 @@ export function validateRedTestFailure(
     }
   }
 
-  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(combined)) {
+  const hasTapLikeOutput =
+    /^[\t ]*TAP version 1[34]\s*$/m.test(combined) ||
+    /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(combined);
+  const outsideYaml = hasTapLikeOutput ? stripTapYamlBlocks(combined) : combined;
+
+  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(outsideYaml)) {
     return { ok: false, reason: `指定红测 "${target}" 未实际执行任何测试用例` };
   }
 
   // R4-02: Reject TAP/spec runs whose summary explicitly reports 0 failing tests (e.g., pre-aborted
   // AbortSignal emitting `# fail 0` + `# cancelled 1` + `failureType: 'testAborted'`)!
-  if (/^(?:#|ℹ)\s*fail\s+0\b/m.test(combined)) {
+  if (/^\s*(?:#|ℹ)\s*fail\s+0\b/m.test(outsideYaml)) {
     return { ok: false, reason: `指定红测 "${target}" 测试汇总显示 0 个失败用例（可能被取消或中止）` };
   }
 
@@ -1409,6 +1422,10 @@ export function validateGreenTestExecution(
   }
 
   const mode = opts.mode ?? 'focused';
+  const hasTapLikeOutput =
+    /^[\t ]*TAP version 1[34]\s*$/m.test(combined) ||
+    /^[\t ]*(?:ok|not ok)\s+\d+(?:\s|$)/m.test(combined);
+  const outsideYaml = hasTapLikeOutput ? stripTapYamlBlocks(combined) : combined;
   const { outcomes, goJsonPackagePasses } = parseExecutedTestOutcomes(combined);
   // R4-02: Exclude file-level entries, suite summaries, and hook/cancelled entries!
   const passedOutcomes = outcomes.filter(
@@ -1416,12 +1433,13 @@ export function validateGreenTestExecution(
   );
   const hasGoPackagePass =
     goJsonPackagePasses > 0 ||
-    /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(combined);
+    /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(outsideYaml);
   const hasPositiveSummary =
-    /(?:^#\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
-      combined,
+    /(?:^\s*#\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
+      outsideYaml,
     );
-  const hasZeroPassSummary = /(?:^#\s*tests\s+0\b|^#\s*pass\s+0\b|\b0\s+passed\b|\b0\s+passing\b)/im.test(combined);
+  const hasZeroPassSummary =
+    /(?:^\s*#\s*tests\s+0\b|^\s*#\s*pass\s+0\b|\b0\s+passed\b|\b0\s+passing\b)/im.test(outsideYaml);
 
   if (mode === 'full') {
     const hasAnyPackageOrTestPass = passedOutcomes.length > 0 || hasGoPackagePass || hasPositiveSummary;
