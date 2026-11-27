@@ -109,6 +109,8 @@ export function computeCardPayloadSha(input: {
     dispatch_plan_file: input.detail.dispatch_plan_file ?? null,
     dispatch_plan_sha: input.detail.dispatch_plan_sha ?? null,
     resume_after_bind: input.detail.resume_after_bind ?? null,
+    alert_fp: input.detail.alert_fp ?? null,
+    episode_gen: input.detail.episode_gen ?? null,
   });
   return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
 }
@@ -490,17 +492,52 @@ export class CardStore {
   }
 
   /**
-   * R3-13: Updates classification metadata (`would_interrupt`, `calibration_pending`) inside `detail`
-   * WITHOUT altering `state`, `payload_sha`, `lines`, or `buttons` (never reopening an auto-executed or collapsed card!).
+   * R4-03: Atomically verifies `verifyRecoveryCurrent(fp, { episodeGen, recoveredAt })` AND upserts the
+   * recovery/downgrade card inside ONE SQLite transaction so a delayed recovery worker NEVER overwrites
+   * a newer active alert episode!
+   */
+  upsertIfRecoveryCurrent(
+    input: CardUpsertInput,
+    recovery: { fp: string; episodeGen?: number; recoveredAt?: number },
+  ): Card | null {
+    const now = input.updated_at ?? this.now();
+    const saved = this.db.transaction(() => {
+      if (!this.db.verifyRecoveryCurrent(recovery.fp, recovery)) {
+        return null;
+      }
+      return this.performUpsertInTx(input, now);
+    });
+
+    if (!saved) return null;
+    this.bus.emit({ type: 'card.upsert', card: saved });
+    this.emitBadge();
+    if (saved.feishu_msg_id && this.notifier) {
+      void this.scheduleFeishuPatch(saved.feishu_msg_id, saved.thread_key);
+    }
+    return saved;
+  }
+
+  /**
+   * R3-13 & R4-24: Updates classification metadata (`would_interrupt`, `calibration_pending`) inside `detail`
+   * WITHOUT altering `state`, `payload_sha`, `lines`, or `buttons` (never reopening an auto-executed or collapsed card!),
+   * and when `cond` is supplied, conditions the update atomically on BOTH `job_id` AND `payload_sha` so an older S1
+   * completion NEVER corrupts a newer card in the same chat!
    */
   patchDetailMetadata(
     threadKey: string,
     patch: Partial<Pick<CardDetail, 'would_interrupt' | 'calibration_pending'>>,
+    cond?: { expectedJobId?: string; expectedPayloadSha?: string },
   ): Card | null {
     const now = this.now();
     const res = this.db.transaction(() => {
       const existing = this.db.getCard(threadKey);
-      if (!existing) return null;
+      if (!existing) return { matched: false, card: null as Card | null };
+      if (cond?.expectedJobId !== undefined && existing.job_id !== cond.expectedJobId) {
+        return { matched: false, card: null as Card | null };
+      }
+      if (cond?.expectedPayloadSha !== undefined && existing.payload_sha !== cond.expectedPayloadSha) {
+        return { matched: false, card: null as Card | null };
+      }
       const merged: CardDetail = {
         ...existing.detail,
         ...(patch.would_interrupt !== undefined ? { would_interrupt: patch.would_interrupt } : {}),
@@ -517,12 +554,13 @@ export class CardStore {
         existing.payload_sha,
         false,
       );
-      return updated.updated ? updated.card : existing;
+      return { matched: true, card: updated.updated ? updated.card : existing };
     });
-    if (res) {
-      this.bus.emit({ type: 'card.upsert', card: res });
+    if (res.matched && res.card) {
+      this.bus.emit({ type: 'card.upsert', card: res.card });
+      return res.card;
     }
-    return res;
+    return null;
   }
 
   upsertSync(input: CardUpsertInput): Card {
@@ -553,11 +591,28 @@ export class CardStore {
     return this.db.listCards(filter);
   }
 
-  attachFeishuMessage(threadKey: string, feishuMsgId: string): Card | null {
+  /**
+   * R4-21: Attaches the newly sent Feishu `message_id` and immediately enqueues a canonical patch
+   * if the persisted card has already closed/collapsed or advanced to a different `payload_sha`
+   * while the initial send was in flight (or if `sentPayloadSha` was omitted).
+   */
+  attachFeishuMessage(
+    threadKey: string,
+    feishuMsgId: string,
+    sentPayloadSha?: string,
+  ): Card | null {
     this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
     const updated = this.db.getCard(threadKey);
     if (updated) {
       this.bus.emit({ type: 'card.upsert', card: updated });
+      if (
+        this.notifier &&
+        (updated.state !== 'open' ||
+          !sentPayloadSha ||
+          updated.payload_sha !== sentPayloadSha)
+      ) {
+        void this.scheduleFeishuPatch(feishuMsgId, threadKey);
+      }
     }
     return updated;
   }

@@ -1,7 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   Card,
@@ -17,15 +16,36 @@ import type {
   ExecutionOp,
   JobRecord,
   JobScenario,
+  RepairWorktreePort,
   ReposConfig,
   ServiceConfig,
   TriggersConfig,
-  WorktreePort,
 } from '../types.js';
 import { expandHomePath } from '../runner/codex.js';
 import type { FileLockEntry, GitWorktreeManager } from '../runner/worktree.js';
 import { addWorkHours } from '../sensors/clock.js';
 import type { ParsedMeegoPush, ParsedSocAlert } from '../sensors/feishu.js';
+
+function canonicalizePath(rawPath: string): string {
+  const expanded = resolve(expandHomePath(rawPath));
+  try {
+    return realpathSync(expanded);
+  } catch {
+    return expanded;
+  }
+}
+
+export function assertRepairWorktreePort(wt: unknown): asserts wt is RepairWorktreePort {
+  const candidate = wt as Partial<RepairWorktreePort> | null | undefined;
+  const required = ['snapshotCandidateTree', 'diffTrees', 'lockFileInTree', 'commitTree'] as const;
+  for (const method of required) {
+    if (!candidate || typeof candidate[method] !== 'function') {
+      throw new Error(
+        `R4-05: RepairWorktreePort requires immutable Git tree-object method "${method}" (live diff/commitAll fallback is forbidden)`,
+      );
+    }
+  }
+}
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 function resolveEngineRoot(dir: string): string {
@@ -140,6 +160,11 @@ export interface FixJobPorts {
     input: FixCardUpsertInput,
     ownership: { fp: string; jobId: string; episodeGen?: number },
   ): Card | null | { upserted: boolean; card?: Card };
+  /** R4-03: Optional atomic conditional recovery card publication verifying recovery generation & timestamp in ONE SQLite tx. */
+  upsertIfRecoveryCurrent?(
+    input: FixCardUpsertInput,
+    recovery: { fp: string; episodeGen?: number; recoveredAt?: number },
+  ): Card | null | { upserted: boolean; card?: Card };
   collapseCard?(threadKey: string, reason: string): void;
   createJob?(job: JobRecord): void;
   updateJob?(id: string, patch: Partial<JobRecord>): void;
@@ -165,7 +190,7 @@ export interface FixJobOptions {
   repos: ReposConfig;
   triggers: TriggersConfig;
   codex: CodexRunnerPort;
-  worktree: WorktreePort;
+  worktree: RepairWorktreePort;
   cmd: CommandRunner;
   ports: FixJobPorts;
   vendorDir?: string;
@@ -228,6 +253,7 @@ export interface TddBlueprintResult {
   reviewRecords?: ReviewAuditRecord[];
   baseSha?: string;
   candidateTreeSha?: string;
+  reviewedTreeSha?: string;
   diffStat?: { files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string };
   pr?: PrPackageOutput;
   commitSha?: string;
@@ -626,9 +652,11 @@ export async function executeParameterizedCommand(
           return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
         }
         const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
+        // R4-26: Preserve original interpreter invocation name (`binToken`, e.g. `sh`, `/bin/sh`, `bash`)
+        // as implicit `$0` instead of substituting `_` when no explicit `$0` was passed!
         const argv =
           positionalArgs.length > 0
-            ? [...preFlags, script, '_', ...positionalArgs]
+            ? [...preFlags, script, binToken, ...positionalArgs]
             : [...preFlags, script];
         return cmdRunner.run(binToken, argv, { cwd, timeoutMs });
       }
@@ -685,54 +713,226 @@ const BUILD_OR_COLLECTION_ERROR_PATTERNS: RegExp[] = [
   /^Usage:/m,
 ];
 
-function extractFailedTestNames(output: string): string[] {
-  const names: string[] = [];
-  const patterns = [
-    /^\s*---\s*FAIL:\s*(.+)$/gm,
-    /^\s*not ok\s+\d+\s*(?:-\s*)?(.+)$/gm,
-    /^\s*✖\s+(.+)$/gm,
-    /^\s*FAILED\s+(.+)$/gm,
-    /^\s*(?:✕|×|●)\s+(.+)$/gm,
-    /^\s*test\s+(.+?)\s+\.\.\.\s+FAILED\s*$/gm,
-  ];
-  for (const pat of patterns) {
-    let m: RegExpExecArray | null;
-    while ((m = pat.exec(output)) !== null) {
-      const name = (m[1] ?? '').trim();
-      if (name) names.push(name);
-    }
-  }
-  return names;
+interface ParsedTestOutcome {
+  runner: 'go' | 'node_tap' | 'pytest' | 'jest_mocha' | 'cargo';
+  name: string;
+  fullId?: string;
+  status: 'pass' | 'fail' | 'skip';
+  isFileLevel?: boolean;
 }
 
-function extractPassedTestNames(output: string): string[] {
-  const names: string[] = [];
-  const patterns = [
-    /^\s*---\s*PASS:\s*(.+)$/gm,
-    /^\s*ok\s+\d+\s*(?:-\s*)?(.+)$/gm,
-    /^\s*✔\s+(.+)$/gm,
-    /^\s*PASSED\s+(.+)$/gm,
-    /^\s*(?:✓|√)\s+(.+)$/gm,
-    /^\s*test\s+(.+?)\s+\.\.\.\s+ok\s*$/gm,
-  ];
-  for (const pat of patterns) {
-    let m: RegExpExecArray | null;
-    while ((m = pat.exec(output)) !== null) {
-      const name = (m[1] ?? '').trim();
-      if (name) names.push(name);
-    }
-  }
-  return names;
+function stripTrailingTiming(raw: string): string {
+  return raw.replace(/\s*\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/i, '').trim();
+}
+
+function isLikelyTestFileName(name: string): boolean {
+  return /(?:^|\/)[^/]+\.(?:[cm]?[jt]sx?|py|go|rs|rb|swift|java)$/i.test(name.trim());
 }
 
 /**
- * P0-04 / R3-02: Strictly validates that a focused red test run ACTUALLY executed the test runner
- * and failed the targeted test!
- * - Rejects build/compile/import/loader/collection errors (`[build failed]`, `undefined:`, `SyntaxError`,
- *   bare loader `TypeError`/`ReferenceError` outside test runner, `Cannot find module`, `no test files`,
- *   `0 passed, 0 failed`, exit 126/127, timeout).
- * - Requires POSITIVE runner test-failure evidence (and when `expectedTestName` is specified,
- *   rejects failures from unrelated tests!).
+ * R4-02: Runner-specific structured & line-level test outcome extractor!
+ * Explicitly parses Go (`-v` & `-json`), Node test runner / TAP, Pytest, Jest/Vitest/Mocha, and Cargo,
+ * marking skipped/TODO/ignored cases as `status: 'skip'` so they can NEVER pass as executed red/green evidence!
+ */
+function parseExecutedTestOutcomes(output: string): {
+  outcomes: ParsedTestOutcome[];
+  goJsonPackagePasses: number;
+} {
+  const outcomes: ParsedTestOutcome[] = [];
+  let goJsonPackagePasses = 0;
+  const lines = output.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // 1. Go `-json` event line
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const ev = JSON.parse(trimmed) as Record<string, unknown>;
+        const action = typeof ev.Action === 'string' ? ev.Action.toLowerCase() : '';
+        const testName = typeof ev.Test === 'string' ? ev.Test.trim() : '';
+        if (testName) {
+          if (action === 'pass') {
+            outcomes.push({ runner: 'go', name: testName, status: 'pass' });
+          } else if (action === 'fail') {
+            outcomes.push({ runner: 'go', name: testName, status: 'fail' });
+          } else if (action === 'skip') {
+            outcomes.push({ runner: 'go', name: testName, status: 'skip' });
+          }
+          continue;
+        } else if (action === 'pass' && typeof ev.Package === 'string') {
+          goJsonPackagePasses++;
+          continue;
+        }
+      } catch {
+        // not JSON; fall through to line parsers
+      }
+    }
+
+    // 2. Go `-v` lines: `--- FAIL: TestName (0.00s)`, `--- PASS: TestName (0.00s)`, `--- SKIP: TestName (0.00s)`
+    const goMatch = trimmed.match(/^---\s*(PASS|FAIL|SKIP):\s*(\S+)(?:\s+\([^)]*\))?$/);
+    if (goMatch) {
+      const kind = goMatch[1]!;
+      const name = goMatch[2]!;
+      outcomes.push({
+        runner: 'go',
+        name,
+        status: kind === 'PASS' ? 'pass' : kind === 'FAIL' ? 'fail' : 'skip',
+      });
+      continue;
+    }
+
+    // 3. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name`, with explicit `# SKIP` / `# TODO` rejection!
+    const tapMatch = trimmed.match(/^(not ok|ok)\s+\d+(?:\s*-\s*|\s+)(.+)$/);
+    if (tapMatch) {
+      const isOk = tapMatch[1] === 'ok';
+      const rest = tapMatch[2]!.trim();
+      const directiveMatch = rest.match(/^(.*?)\s*#\s*(SKIP|TODO)\b/i);
+      if (directiveMatch) {
+        const cleanName = stripTrailingTiming(directiveMatch[1]!.trim());
+        outcomes.push({
+          runner: 'node_tap',
+          name: cleanName,
+          status: 'skip',
+          isFileLevel: isLikelyTestFileName(cleanName),
+        });
+      } else {
+        const cleanName = stripTrailingTiming(rest);
+        outcomes.push({
+          runner: 'node_tap',
+          name: cleanName,
+          status: isOk ? 'pass' : 'fail',
+          isFileLevel: isLikelyTestFileName(cleanName),
+        });
+      }
+      continue;
+    }
+
+    // 4. `node --test` spec reporter: `✔ name (1.2ms)`, `✖ name (1.2ms)`, `− name # SKIP`
+    const nodeSpecMatch = trimmed.match(/^([✔✖])\s+(.+)$/);
+    if (nodeSpecMatch) {
+      const isPass = nodeSpecMatch[1] === '✔';
+      const rest = nodeSpecMatch[2]!.trim();
+      if (/#\s*(?:SKIP|TODO)\b/i.test(rest)) {
+        const cleanName = stripTrailingTiming(rest.replace(/\s*#\s*(?:SKIP|TODO).*$/i, '').trim());
+        outcomes.push({
+          runner: 'node_tap',
+          name: cleanName,
+          status: 'skip',
+          isFileLevel: isLikelyTestFileName(cleanName),
+        });
+      } else {
+        const cleanName = stripTrailingTiming(rest);
+        outcomes.push({
+          runner: 'node_tap',
+          name: cleanName,
+          status: isPass ? 'pass' : 'fail',
+          isFileLevel: isLikelyTestFileName(cleanName),
+        });
+      }
+      continue;
+    }
+
+    // 5. Pytest verbose: `tests/test_foo.py::test_bar PASSED|FAILED|SKIPPED|XFAIL|ERROR` or `FAILED tests/test_foo.py::test_bar`
+    const pytestTrailing = trimmed.match(/^(\S+::\S+)\s+(PASSED|FAILED|SKIPPED|XFAIL|ERROR)\b/);
+    if (pytestTrailing) {
+      const fullId = pytestTrailing[1]!;
+      const leaf = fullId.slice(fullId.lastIndexOf('::') + 2);
+      const statusRaw = pytestTrailing[2]!;
+      outcomes.push({
+        runner: 'pytest',
+        name: leaf,
+        fullId,
+        status: statusRaw === 'PASSED' ? 'pass' : statusRaw === 'FAILED' ? 'fail' : 'skip',
+      });
+      continue;
+    }
+    const pytestLeading = trimmed.match(/^(PASSED|FAILED|SKIPPED|XFAIL|ERROR)\s+(\S+::\S+)/);
+    if (pytestLeading) {
+      const statusRaw = pytestLeading[1]!;
+      const fullId = pytestLeading[2]!;
+      const leaf = fullId.slice(fullId.lastIndexOf('::') + 2);
+      outcomes.push({
+        runner: 'pytest',
+        name: leaf,
+        fullId,
+        status: statusRaw === 'PASSED' ? 'pass' : statusRaw === 'FAILED' ? 'fail' : 'skip',
+      });
+      continue;
+    }
+
+    // 6. Cargo test: `test mod::test_name ... ok|FAILED|ignored`
+    const cargoMatch = trimmed.match(/^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)$/);
+    if (cargoMatch) {
+      const fullId = cargoMatch[1]!;
+      const leaf = fullId.includes('::') ? fullId.slice(fullId.lastIndexOf('::') + 2) : fullId;
+      const statusRaw = cargoMatch[2]!;
+      outcomes.push({
+        runner: 'cargo',
+        name: leaf,
+        fullId,
+        status: statusRaw === 'ok' ? 'pass' : statusRaw === 'FAILED' ? 'fail' : 'skip',
+      });
+      continue;
+    }
+
+    // 7. Jest / Vitest / Mocha symbols: `✓ title (2 ms)`, `✕ title`, `× title`, `● title`, `○ skipped`
+    const jestMatch = trimmed.match(/^([✓√✕×●○↓])\s+(.+)$/);
+    if (jestMatch) {
+      const sym = jestMatch[1]!;
+      const rest = jestMatch[2]!.trim();
+      if (sym === '○' || sym === '↓' || /\b(?:skipped|todo|pending)\b/i.test(rest)) {
+        outcomes.push({ runner: 'jest_mocha', name: stripTrailingTiming(rest), status: 'skip' });
+      } else {
+        outcomes.push({
+          runner: 'jest_mocha',
+          name: stripTrailingTiming(rest),
+          status: sym === '✓' || sym === '√' ? 'pass' : 'fail',
+        });
+      }
+      continue;
+    }
+  }
+
+  return { outcomes, goJsonPackagePasses };
+}
+
+/**
+ * R4-02: Strict exact test identity matcher (NEVER substring `includes` that lets `TestCartLegacy` match `TestCart`!).
+ */
+function matchesExactTestIdentity(outcome: ParsedTestOutcome, expectedTestName: string): boolean {
+  const target = expectedTestName.trim();
+  if (!target) return false;
+
+  if (outcome.runner === 'go') {
+    // Exact test name OR explicit Go subtest (`TestCart/subcase`), NEVER `TestCartLegacy`!
+    return outcome.name === target || outcome.name.startsWith(`${target}/`);
+  }
+
+  if (outcome.runner === 'pytest' || outcome.runner === 'cargo') {
+    if (outcome.name === target) return true;
+    if (outcome.fullId && outcome.fullId === target) return true;
+    // Allow parameterized pytest case `test_cart[param]` when target is `test_cart`
+    if (outcome.runner === 'pytest' && outcome.name.startsWith(`${target}[`)) return true;
+    return false;
+  }
+
+  // Node TAP / spec / Jest / Vitest / Mocha: exact test title equality (normalized whitespace)
+  const normOutcome = outcome.name.replace(/\s+/g, ' ').trim();
+  const normTarget = target.replace(/\s+/g, ' ').trim();
+  return normOutcome === normTarget;
+}
+
+const LOADER_OR_FILE_FAILURE_PATTERN =
+  /(?:file-level failure|failed to load|ERR_MODULE_NOT_FOUND|Cannot find module|SyntaxError:|ImportError|ModuleNotFoundError|^\s*TypeError:[^\n]*\n\s+at\s+(?:file:\/\/|\/)[^\n]*:\d+:\d+)/im;
+
+/**
+ * P0-04 / R3-02 / R4-02: Strictly validates that a focused red test run ACTUALLY executed the targeted
+ * test and failed it!
+ * - REQUIRES a nonempty `expectedTestName` (rejects empty/blank target immediately!).
+ * - Matches the EXACT executed test identity using runner-specific results (NEVER substring matching!).
+ * - Rejects skipped/TODO cases, file-level loader failures, build/compile/collection errors, exit 126/127, and timeouts.
  */
 export function validateRedTestFailure(
   run: CommandResult,
@@ -746,6 +946,11 @@ export function validateRedTestFailure(
   }
   if (run.code === 126 || run.code === 127) {
     return { ok: false, reason: `红测命令无法执行或未找到（exit ${run.code}）：${run.stderr.trim()}` };
+  }
+
+  const target = expectedTestName?.trim() ?? '';
+  if (!target) {
+    return { ok: false, reason: '红测缺少明确的聚焦测试用例名（expectedTestName 不能为空）' };
   }
 
   const combined = `${run.stdout}\n${run.stderr}`.trim();
@@ -762,46 +967,43 @@ export function validateRedTestFailure(
     }
   }
 
-  // R3-02: Require actual test-runner failure lines (NEVER accept bare top-level loader TypeError/ReferenceError!)
-  const failedTestLines = extractFailedTestNames(combined);
-  const hasRunnerFailureSummary =
-    /(?:^#\s*fail\s+[1-9]\d*\b|=+\s*[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failed\b.*\b(?:passed|total)\b|test result:\s*FAILED\.\s*\d+\s+passed;\s*[1-9]\d*\s+failed)/im.test(
-      combined,
-    );
+  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(combined)) {
+    return { ok: false, reason: `指定红测 "${target}" 未实际执行任何测试用例` };
+  }
 
-  if (failedTestLines.length === 0 && !hasRunnerFailureSummary) {
+  const { outcomes } = parseExecutedTestOutcomes(combined);
+  const failedNonFileOutcomes = outcomes.filter((o) => {
+    if (o.status !== 'fail') return false;
+    // Reject file-level loader crash outcomes (e.g. `not ok 1 - test/foo.test.mjs` with loader error)
+    if (o.isFileLevel && LOADER_OR_FILE_FAILURE_PATTERN.test(combined)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (failedNonFileOutcomes.length === 0) {
     return {
       ok: false,
-      reason: `红测退出码 ${run.code} 但未检测到测试运行器失败结果（疑似模块加载/启动异常）：${combined.slice(0, 180)}`,
+      reason: `红测退出码 ${run.code} 但未检测到实际测试用例失败结果（疑似模块加载/文件级错误）：${combined.slice(0, 180)}`,
     };
   }
 
-  // If the test runner reported a total test count of 0, reject even if an error line appeared
-  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?)\b/i.test(combined)) {
-    return { ok: false, reason: '红测未实际执行任何测试用例（0 tests）' };
-  }
-
-  if (expectedTestName && expectedTestName.trim().length > 0) {
-    if (/\btesting:\s*warning:\s*no tests to run\b/i.test(combined)) {
-      return { ok: false, reason: `指定红测 "${expectedTestName}" 未匹配执行` };
-    }
-    const needle = expectedTestName.trim().toLowerCase();
-    const matchedExpected = failedTestLines.some((line) => line.toLowerCase().includes(needle));
-    if (!matchedExpected) {
-      return {
-        ok: false,
-        reason: `红测失败用例（${failedTestLines.slice(0, 3).join(', ') || '无命名用例'}）未包含目标聚焦用例 "${expectedTestName}"`,
-      };
-    }
+  const matchedExpected = failedNonFileOutcomes.some((o) => matchesExactTestIdentity(o, target));
+  if (!matchedExpected) {
+    return {
+      ok: false,
+      reason: `红测失败用例（${failedNonFileOutcomes.slice(0, 3).map((o) => o.name).join(', ')}）未精确匹配目标聚焦用例 "${target}"`,
+    };
   }
 
   return { ok: true };
 }
 
 /**
- * P0-04 / R3-02: Verifies on green that tests actually ran & passed!
- * - Rejects exit 0 with empty stdout/stderr or 0 executed tests!
- * - Focused mode (`mode !== 'full'`): requires positive runner pass evidence for `expectedTestName` when specified.
+ * P0-04 / R3-02 / R4-02: Verifies on green that tests actually ran & passed!
+ * - Rejects exit 0 with empty stdout/stderr or 0 executed tests (`# pass 0`, `# tests 0`, `0 passed`).
+ * - Focused mode (`mode !== 'full'`): REQUIRES nonempty `expectedTestName`, rejects `# SKIP`/`# TODO`/`SKIPPED`,
+ *   and requires EXACT runner pass match for `expectedTestName`!
  * - Full-suite mode (`mode === 'full'`): evaluates counts across packages so a valid multi-package Go suite
  *   containing `[no test files]` for some packages is ACCEPTED as long as at least one package/test passed!
  */
@@ -825,31 +1027,21 @@ export function validateGreenTestExecution(
     };
   }
 
-  const mode = opts.mode ?? (expectedTestName ? 'focused' : 'focused');
-  const passedTestLines = extractPassedTestNames(combined);
-  const hasGoPackagePass = /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(combined);
+  const mode = opts.mode ?? 'focused';
+  const { outcomes, goJsonPackagePasses } = parseExecutedTestOutcomes(combined);
+  const passedOutcomes = outcomes.filter((o) => o.status === 'pass' && !o.isFileLevel);
+  const hasGoPackagePass =
+    goJsonPackagePasses > 0 ||
+    /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(combined);
   const hasPositiveSummary =
     /(?:^#\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
       combined,
     );
-  const hasAnyPositivePass = passedTestLines.length > 0 || hasGoPackagePass || hasPositiveSummary;
-
-  // Unconditional 0-test summary rejection
-  const hasExplicitZeroTotal =
-    /(?:^#\s*tests\s+0\b|^#\s*pass\s+0\b|\b0\s+passed\b|\b0\s+tests?\s+ran\b|\bran\s+0\s+tests?\b|\bcollected 0 items\b|\bNo tests found\b|\bmatched 0 tests\b|\btesting:\s*warning:\s*no tests to run\b)/im.test(
-      combined,
-    );
-  if (hasExplicitZeroTotal && !hasAnyPositivePass) {
-    return {
-      ok: false,
-      reason: `绿测返回 exit 0 但未实际执行任何测试${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
-    };
-  }
+  const hasZeroPassSummary = /(?:^#\s*tests\s+0\b|^#\s*pass\s+0\b|\b0\s+passed\b|\b0\s+passing\b)/im.test(combined);
 
   if (mode === 'full') {
-    // R3-02: In multi-package full suites (e.g. `go test ./...`), one `[no test files]` package is fine
-    // as long as at least one package/test positively executed and passed!
-    if (!hasAnyPositivePass) {
+    const hasAnyPackageOrTestPass = passedOutcomes.length > 0 || hasGoPackagePass || hasPositiveSummary;
+    if (!hasAnyPackageOrTestPass || (hasZeroPassSummary && !hasGoPackagePass && passedOutcomes.length === 0)) {
       return {
         ok: false,
         reason: `全量测试返回 exit 0 但未检测到任何实际通过的测试包/用例：${combined.slice(0, 160)}`,
@@ -858,30 +1050,41 @@ export function validateGreenTestExecution(
     return { ok: true };
   }
 
-  // Focused mode: reject `[no test files]` / `[no tests to run]` and require positive pass evidence
-  if (/\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(combined)) {
+  // Focused mode: REQUIRE nonempty target test name, reject skip/0-pass summaries, require EXACT test match!
+  const target = expectedTestName?.trim() ?? '';
+  if (!target) {
+    return { ok: false, reason: '聚焦绿测缺少明确的目标测试用例名（expectedTestName 不能为空）' };
+  }
+
+  if (
+    hasZeroPassSummary ||
+    /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|collected 0 items|No tests found|matched 0 tests|testing:\s*warning:\s*no tests to run)\b/i.test(
+      combined,
+    ) ||
+    /\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(combined)
+  ) {
     return {
       ok: false,
-      reason: `绿测返回 exit 0 但未找到可执行测试${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
+      reason: `聚焦绿测返回 exit 0 但未实际通过任何测试 (${target})：${combined.slice(0, 160)}`,
     };
   }
 
-  if (!hasAnyPositivePass) {
+  const skippedExpected = outcomes.some(
+    (o) => o.status === 'skip' && matchesExactTestIdentity(o, target),
+  );
+  if (skippedExpected) {
     return {
       ok: false,
-      reason: `绿测返回 exit 0 但缺少测试运行器通过证据${expectedTestName ? ` (${expectedTestName})` : ''}：${combined.slice(0, 160)}`,
+      reason: `聚焦绿测目标用例 "${target}" 被跳过（SKIP/TODO），未实际执行通过`,
     };
   }
 
-  if (expectedTestName && expectedTestName.trim().length > 0) {
-    const needle = expectedTestName.trim().toLowerCase();
-    const matchedExpected = passedTestLines.some((line) => line.toLowerCase().includes(needle));
-    if (!matchedExpected) {
-      return {
-        ok: false,
-        reason: `绿测通过用例（${passedTestLines.slice(0, 3).join(', ') || '无命名用例'}）未包含目标聚焦用例 "${expectedTestName}"`,
-      };
-    }
+  const matchedPassed = passedOutcomes.some((o) => matchesExactTestIdentity(o, target));
+  if (!matchedPassed) {
+    return {
+      ok: false,
+      reason: `聚焦绿测通过用例（${passedOutcomes.slice(0, 3).map((o) => o.name).join(', ') || '无命名用例'}）未精确匹配目标用例 "${target}"`,
+    };
   }
 
   return { ok: true };
@@ -1142,7 +1345,7 @@ export class FixJobRunner {
   private readonly repos: ReposConfig;
   private readonly triggers: TriggersConfig;
   private readonly codex: CodexRunnerPort;
-  private readonly worktree: WorktreePort;
+  private readonly worktree: RepairWorktreePort;
   private readonly cmd: CommandRunner;
   private readonly ports: FixJobPorts;
   private readonly vendorDir: string;
@@ -1152,6 +1355,7 @@ export class FixJobRunner {
   private readonly now: () => number;
 
   constructor(opts: FixJobOptions) {
+    assertRepairWorktreePort(opts.worktree);
     this.repos = opts.repos;
     this.triggers = opts.triggers;
     this.codex = opts.codex;
@@ -1208,38 +1412,19 @@ export class FixJobRunner {
   }
 
   /**
-   * R3-02: Locks a file directly against an immutable Git tree via `git ls-tree -z <treeSha> -- <path>`,
-   * NEVER following symlinks via `fs.stat`!
+   * R3-02 / R4-05: Locks a file strictly against an immutable Git tree via `lockFileInTree`
+   * (NEVER following symlinks via `fs.stat` or falling back to live filesystem hashing!).
    */
   private async lockSingleFile(
     worktreePath: string,
     relPath: string,
-    treeSha?: string,
+    treeSha: string,
   ): Promise<FileLockEntry> {
-    const mgr = this.worktree as Partial<GitWorktreeManager>;
-    if (treeSha && typeof mgr.lockFileInTree === 'function') {
-      return mgr.lockFileInTree(worktreePath, treeSha, relPath);
-    }
-    if (typeof mgr.lockFile === 'function') {
-      return mgr.lockFile(worktreePath, relPath);
-    }
-    const fullPath = join(worktreePath, relPath);
-    if (!existsSync(fullPath)) {
-      throw new Error(`Locked red test file missing: ${relPath}`);
-    }
-    const st = statSync(fullPath);
-    const mode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
-    const buf = readFileSync(fullPath);
-    const blobSha = createHash('sha256').update(buf).digest('hex');
-    return { path: relPath, mode, blobSha };
+    return this.worktree.lockFileInTree(worktreePath, treeSha, relPath);
   }
 
   private async snapshotCandidateTree(worktreePath: string): Promise<string> {
-    const mgr = this.worktree as Partial<GitWorktreeManager>;
-    if (typeof mgr.snapshotCandidateTree === 'function') {
-      return mgr.snapshotCandidateTree(worktreePath);
-    }
-    return this.worktree.headSha(worktreePath, 'HEAD^{tree}');
+    return this.worktree.snapshotCandidateTree(worktreePath);
   }
 
   private async verifyRedLocks(
@@ -1269,8 +1454,8 @@ export class FixJobRunner {
   }
 
   /**
-   * P0-03 / P0-04 / R3-01: Runs parallel dual-axis code review against the EXACT Git tree diff
-   * between `baseSha` and immutable `candidateTreeSha` (`git diff --binary --full-index -M`),
+   * P0-03 / P0-04 / R3-01 / R4-05: Runs parallel dual-axis code review strictly against the exact Git tree diff
+   * between `baseSha` and immutable `candidateTreeSha` (`diffTrees`, ZERO live-diff fallback!),
    * validates both responses strictly against `review.json` (`additionalProperties: false`),
    * and persists raw outputs & validation records via `mergeResult`.
    */
@@ -1291,13 +1476,7 @@ export class FixJobRunner {
   }> {
     const { input, episode, round, baseSha, candidateTreeSha, stallTimeoutMs, allReviewRecords } = params;
 
-    const mgr = this.worktree as Partial<GitWorktreeManager>;
-    const currentDiff =
-      typeof mgr.diffTrees === 'function'
-        ? await mgr.diffTrees(input.worktreePath, baseSha, candidateTreeSha)
-        : this.worktree.diffStatSince
-          ? await this.worktree.diffStatSince(input.worktreePath, baseSha)
-          : await this.worktree.diffStat(input.worktreePath, baseSha);
+    const currentDiff = await this.worktree.diffTrees(input.worktreePath, baseSha, candidateTreeSha);
 
     // Write complete patch to an external temp file (outside worktree so working tree stays clean)
     // AND inline the COMPLETE patch in prompts (NO 12,000-char silent truncation!).
@@ -1402,7 +1581,9 @@ export class FixJobRunner {
     matchValue: string;
     why: string;
     resumePayload: Record<string, unknown>;
-  }): Card {
+    extraDetail?: Partial<CardDetail>;
+    publishFn?: (input: FixCardUpsertInput) => Card | null;
+  }): Card | null {
     const resumeAfterBind = {
       job_id: params.jobId,
       scenario: params.scenario,
@@ -1432,7 +1613,7 @@ export class FixJobRunner {
       ops: [{ op: 'policy.demote', params: { key: `${params.matchField}:${params.matchValue}` } }],
     });
 
-    return this.ports.upsertCard({
+    const input: FixCardUpsertInput = {
       thread_key: params.threadKey,
       job_id: params.jobId,
       type: 'choose',
@@ -1448,8 +1629,10 @@ export class FixJobRunner {
         scenario: params.scenario,
         policy_key: `${params.matchField}:${params.matchValue}`,
         resume_after_bind: resumeAfterBind,
+        ...(params.extraDetail ?? {}),
       },
-    });
+    };
+    return params.publishFn ? params.publishFn(input) : this.ports.upsertCard(input);
   }
 
   private surfaceReportCard(params: {
@@ -1466,11 +1649,12 @@ export class FixJobRunner {
     channel?: CardChannel;
     why: string;
     extraDetail?: Partial<CardDetail>;
-  }): Card {
+    publishFn?: (input: FixCardUpsertInput) => Card | null;
+  }): Card | null {
     const hypotheses = Array.isArray(params.hypotheses) ? params.hypotheses : [];
     const evidence = Array.isArray(params.evidence) ? params.evidence : [];
     const hypSummary = hypotheses.slice(0, 3).map((h, i) => `${i + 1}.${h}`).join('；');
-    return this.ports.upsertCard({
+    const input: FixCardUpsertInput = {
       thread_key: params.threadKey,
       job_id: params.jobId,
       type: 'report',
@@ -1497,7 +1681,8 @@ export class FixJobRunner {
         worktree_path: params.worktreePath,
         ...(params.extraDetail ?? {}),
       },
-    });
+    };
+    return params.publishFn ? params.publishFn(input) : this.ports.upsertCard(input);
   }
 
   /**
@@ -1760,6 +1945,7 @@ export class FixJobRunner {
       }
 
       if (input.service.lint_cmd) {
+        const beforeLintTree = await this.snapshotCandidateTree(input.worktreePath);
         const lintRes = await executeParameterizedCommand(
           this.cmd,
           input.service.lint_cmd,
@@ -1771,13 +1957,50 @@ export class FixJobRunner {
           lastFeedback = `lint 失败：\n${(lintRes.stderr || lintRes.stdout).slice(0, 2000)}`;
           continue;
         }
+
+        // R4-05: If lint mutated ANY file (`afterLintTree !== beforeLintTree`), MUST re-verify
+        // red locks AND re-run focused green test AND full test suite on the post-lint tree BEFORE review!
+        const afterLintTree = await this.snapshotCandidateTree(input.worktreePath);
+        if (afterLintTree !== beforeLintTree) {
+          const postLintLock = await this.verifyRedLocks(input.worktreePath, redLocks, afterLintTree);
+          if (!postLintLock.ok) {
+            lastFailureReason = `lint 修改了红测文件：${postLintLock.reason}`;
+            lastFeedback = `硬性违规：${postLintLock.reason}`;
+            continue;
+          }
+          const postLintFocused = await executeParameterizedCommand(
+            this.cmd,
+            input.service.focused_test_cmd,
+            focusedVars,
+            input.worktreePath,
+          );
+          const postLintFocusedCheck = validateGreenTestExecution(postLintFocused, focusedVars.test_name, {
+            mode: 'focused',
+          });
+          if (!postLintFocusedCheck.ok) {
+            lastFailureReason = `第 ${roundsUsed} 轮 lint 改写代码后 focused ${postLintFocusedCheck.reason}`;
+            lastFeedback = `lint 后 focused 测试失败：\n${(postLintFocused.stderr || postLintFocused.stdout).slice(0, 2000)}`;
+            continue;
+          }
+          const postLintFull = await executeParameterizedCommand(
+            this.cmd,
+            input.service.test_cmd,
+            {},
+            input.worktreePath,
+          );
+          const postLintFullCheck = validateGreenTestExecution(postLintFull, undefined, { mode: 'full' });
+          if (!postLintFullCheck.ok) {
+            lastFailureReason = `第 ${roundsUsed} 轮 lint 改写代码后全量${postLintFullCheck.reason}`;
+            lastFeedback = `lint 后全量测试失败：\n${(postLintFull.stderr || postLintFull.stdout).slice(0, 2000)}`;
+            continue;
+          }
+        }
       }
 
-      // Re-snapshot right after test/lint to guarantee tests/linters didn't mutate files silently
-      const postGateTreeSha = await this.snapshotCandidateTree(input.worktreePath);
-      const finalReviewTreeSha = postGateTreeSha;
-      if (postGateTreeSha !== candidateTreeSha) {
-        const postLock = await this.verifyRedLocks(input.worktreePath, redLocks, postGateTreeSha);
+      // Re-snapshot right after all gates; if test execution mutated the tree, re-verify red locks + tests!
+      const finalReviewTreeSha = await this.snapshotCandidateTree(input.worktreePath);
+      if (finalReviewTreeSha !== candidateTreeSha) {
+        const postLock = await this.verifyRedLocks(input.worktreePath, redLocks, finalReviewTreeSha);
         if (!postLock.ok) {
           lastFailureReason = postLock.reason;
           lastFeedback = `硬性违规：${postLock.reason}`;
@@ -1831,10 +2054,8 @@ export class FixJobRunner {
     // ─── Step 5: PACKAGE (commit exact reviewed tree -> optional rebase -> UNCONDITIONAL tree-equality gate!) ───
     const commitMsg = `fix(${input.service.id}): ${truncate(input.diagnose.summary || input.diagnose.root_cause, 60)}`;
     const wtMgr = this.worktree as Partial<GitWorktreeManager>;
-    let commitSha =
-      typeof wtMgr.commitTree === 'function' && reviewedTreeSha
-        ? await wtMgr.commitTree(input.worktreePath, reviewedTreeSha, commitMsg)
-        : await this.worktree.commitAll(input.worktreePath, commitMsg);
+    // R4-05: Always commit the exact reviewed immutable tree object via `commitTree` (NO `commitAll` fallback!)
+    let commitSha = await this.worktree.commitTree(input.worktreePath, reviewedTreeSha, commitMsg);
     let effectiveBaseSha = baseSha;
 
     const dryRun = await this.worktree.rebaseDryRun(input.worktreePath, input.baseBranch);
@@ -2010,12 +2231,8 @@ export class FixJobRunner {
       reviewedTreeSha = packagedTreeSha;
     }
 
-    const diffStat =
-      typeof wtMgr.diffTrees === 'function'
-        ? await wtMgr.diffTrees(input.worktreePath, effectiveBaseSha, reviewedTreeSha)
-        : this.worktree.diffStatSince
-          ? await this.worktree.diffStatSince(input.worktreePath, effectiveBaseSha)
-          : await this.worktree.diffStat(input.worktreePath, input.baseBranch);
+    // R4-05: Always build final packaged diff strictly from immutable tree objects (`diffTrees`, ZERO live fallback!)
+    const diffStat = await this.worktree.diffTrees(input.worktreePath, effectiveBaseSha, reviewedTreeSha);
 
     const prPrompt = [
       'Generate a concise, high-signal Draft PR title, summary (<=24 Chinese chars), markdown PR body, and Meego comment based on the diagnosis and diff.',
@@ -2064,6 +2281,7 @@ export class FixJobRunner {
       reviewRecords: allReviewRecords,
       baseSha: effectiveBaseSha,
       candidateTreeSha: reviewedTreeSha,
+      reviewedTreeSha,
       diffStat,
       pr,
       commitSha,
@@ -2072,8 +2290,10 @@ export class FixJobRunner {
 
   /**
    * S2 SOC / Risk-Control alert pipeline.
-   * P0-06: Verifies episode ownership (`isEpisodeStillOwned(fp, jobId, episodeGen)`) at entry,
-   * before Phase B, and before card publication so a superseded/cancelled episode NEVER overwrites a newer card!
+   * P0-06 / R4-03:
+   * - Pins `alert_fp` and `episode_gen` inside BOTH `card.detail` and `card.detail.freshness` on EVERY SOC card!
+   * - Conditions delayed recovery card publication on `upsertIfRecoveryCurrent` so a delayed recovery worker
+   *   NEVER overwrites a newer active episode!
    */
   async runSocAlert(
     alert: ParsedSocAlert,
@@ -2081,6 +2301,8 @@ export class FixJobRunner {
       fp: string;
       jobId?: string;
       episodeGen?: number;
+      recoveryGen?: number;
+      recoveredAt?: number;
       mergedHits?: number;
       channel?: CardChannel;
     },
@@ -2097,8 +2319,42 @@ export class FixJobRunner {
       return true;
     };
 
+    const publishRecoveryCard = (input: FixCardUpsertInput): Card | null => {
+      if (this.ports.upsertIfRecoveryCurrent) {
+        const res = this.ports.upsertIfRecoveryCurrent(input, {
+          fp: opts.fp,
+          episodeGen: opts.recoveryGen ?? opts.episodeGen,
+          recoveredAt: opts.recoveredAt,
+        });
+        if (!res) return null;
+        if ('upserted' in res) {
+          return res.upserted ? (res.card ?? null) : null;
+        }
+        return res;
+      }
+      return this.ports.upsertCard(input);
+    };
+
+    const publishSocCard = (input: FixCardUpsertInput): Card | null => {
+      if (this.ports.upsertIfFingerprintOwned) {
+        const res = this.ports.upsertIfFingerprintOwned(input, {
+          fp: opts.fp,
+          jobId,
+          episodeGen: opts.episodeGen,
+        });
+        if (!res) return null;
+        if ('upserted' in res) {
+          return res.upserted ? (res.card ?? null) : null;
+        }
+        return res;
+      }
+      if (!checkOwned()) return null;
+      return this.ports.upsertCard(input);
+    };
+
     if (alert.recovered) {
-      const card = this.ports.upsertCard({
+      const recoveryGen = opts.recoveryGen ?? opts.episodeGen;
+      const card = publishRecoveryCard({
         thread_key: threadKey,
         job_id: jobId,
         type: 'report',
@@ -2114,9 +2370,19 @@ export class FixJobRunner {
           scenario: 's2_soc',
           alert_fp: opts.fp,
           alert_recovered: true,
+          episode_gen: recoveryGen,
+          recovery_gen: recoveryGen,
+          recovered_at: opts.recoveredAt,
           merged_hits: opts.mergedHits,
+          freshness: {
+            alert_fp: opts.fp,
+            episode_gen: recoveryGen,
+          },
         },
       });
+      if (!card) {
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey };
+      }
       return { status: 'recovered_downgraded', job_id: jobId, thread_key: threadKey, card };
     }
 
@@ -2159,12 +2425,24 @@ export class FixJobRunner {
         resumePayload: {
           alert,
           fp: opts.fp,
+          episodeGen: opts.episodeGen,
           mergedHits: opts.mergedHits,
           channel: opts.channel,
         },
+        extraDetail: {
+          alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
+          merged_hits: opts.mergedHits,
+          freshness: { alert_fp: opts.fp, episode_gen: opts.episodeGen },
+        },
+        publishFn: publishSocCard,
       });
+      if (!card) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey };
+      }
       this.ports.updateJob?.(jobId, { state: 'awaiting_decision', heartbeat_at: this.now() });
-      return { status: 'unmatched_repo', job_id: jobId, thread_key: threadKey, card };
+      return { status: 'unmatched_repo', job_id: jobId, thread_key: threadKey, card: card ?? undefined };
     }
 
     const repoPath = expandHomePath(service.repo);
@@ -2258,31 +2536,25 @@ export class FixJobRunner {
         codexThread: diagRes.threadId,
         channel: alert.is_p0 ? 'interrupt' : 'decide',
         why: alert.is_p0 ? 'P0 告警诊断受阻' : 'SOC 告警诊断失败',
-        extraDetail: { alert_fp: opts.fp, service_id: service.id, merged_hits: opts.mergedHits },
+        extraDetail: {
+          alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
+          service_id: service.id,
+          merged_hits: opts.mergedHits,
+          freshness: { alert_fp: opts.fp, episode_gen: opts.episodeGen },
+        },
+        publishFn: publishSocCard,
       });
+      if (!card) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey, worktreePath };
+      }
       this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-      return { status: 'report', job_id: jobId, thread_key: threadKey, card, worktreePath };
+      return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
     }
 
     const diag = diagRes.output;
     let rcaCard: Card | undefined;
-
-    const publishSocCard = (input: FixCardUpsertInput): Card | null => {
-      if (this.ports.upsertIfFingerprintOwned) {
-        const res = this.ports.upsertIfFingerprintOwned(input, {
-          fp: opts.fp,
-          jobId,
-          episodeGen: opts.episodeGen,
-        });
-        if (!res) return null;
-        if ('upserted' in res) {
-          return res.upserted ? (res.card ?? null) : null;
-        }
-        return res;
-      }
-      if (!checkOwned()) return null;
-      return this.ports.upsertCard(input);
-    };
 
     if (alert.is_p0) {
       const verifiedCommit = await this.verifyGitCommit(worktreePath, diag.suspect_commit ?? '');
@@ -2314,6 +2586,7 @@ export class FixJobRunner {
         detail: {
           scenario: 's2_soc',
           alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
           service_id: service.id,
           repo_path: repoPath,
           worktree_path: worktreePath,
@@ -2326,6 +2599,7 @@ export class FixJobRunner {
           merged_hits: opts.mergedHits,
           freshness: {
             alert_fp: opts.fp,
+            episode_gen: opts.episodeGen,
             repo_path: repoPath,
             worktree_path: worktreePath,
             branch: branchName,
@@ -2357,8 +2631,19 @@ export class FixJobRunner {
         codexThread: diagRes.threadId,
         channel: alert.is_p0 ? 'interrupt' : 'decide',
         why: '无法在本地构建确定性红测，保留 worktree 交给人排查',
-        extraDetail: { alert_fp: opts.fp, service_id: service.id, seam: diag.seam },
+        extraDetail: {
+          alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
+          service_id: service.id,
+          seam: diag.seam,
+          freshness: { alert_fp: opts.fp, episode_gen: opts.episodeGen },
+        },
+        publishFn: publishSocCard,
       });
+      if (!card) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
+      }
       this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
       return { status: 'report', job_id: jobId, thread_key: threadKey, card, rcaCard, worktreePath };
     }
@@ -2369,7 +2654,8 @@ export class FixJobRunner {
       return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
     }
     if (this.ports.isAlertRecovered?.(opts.fp)) {
-      const card = this.downgradeSocRecovered(threadKey, jobId, alert, opts.fp);
+      const card = this.downgradeSocRecovered(threadKey, jobId, alert, opts.fp, opts.episodeGen, opts.recoveredAt);
+      if (!card) return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
       return { status: 'recovered_downgraded', job_id: jobId, thread_key: threadKey, card, rcaCard, worktreePath };
     }
 
@@ -2395,7 +2681,8 @@ export class FixJobRunner {
     }
 
     if (bp.cancelled || this.ports.isAlertRecovered?.(opts.fp)) {
-      const card = this.downgradeSocRecovered(threadKey, jobId, alert, opts.fp);
+      const card = this.downgradeSocRecovered(threadKey, jobId, alert, opts.fp, opts.episodeGen, opts.recoveredAt);
+      if (!card) return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
       return { status: 'recovered_downgraded', job_id: jobId, thread_key: threadKey, card, rcaCard, worktreePath };
     }
 
@@ -2413,8 +2700,19 @@ export class FixJobRunner {
         codexThread: bp.codexThread,
         channel: alert.is_p0 ? 'interrupt' : 'decide',
         why: `修复 Blueprint 经过 ${bp.roundsUsed} 轮仍未通过门禁`,
-        extraDetail: { alert_fp: opts.fp, service_id: service.id, seam: diag.seam },
+        extraDetail: {
+          alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
+          service_id: service.id,
+          seam: diag.seam,
+          freshness: { alert_fp: opts.fp, episode_gen: opts.episodeGen },
+        },
+        publishFn: publishSocCard,
       });
+      if (!card) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey, rcaCard, worktreePath };
+      }
       this.mergeResult(
         jobId,
         { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
@@ -2480,6 +2778,7 @@ export class FixJobRunner {
       detail: {
         scenario: 's2_soc',
         alert_fp: opts.fp,
+        episode_gen: opts.episodeGen,
         service_id: service.id,
         repo_path: repoPath,
         worktree_path: worktreePath,
@@ -2499,6 +2798,7 @@ export class FixJobRunner {
         merged_hits: opts.mergedHits,
         freshness: {
           alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
           repo_path: repoPath,
           worktree_path: worktreePath,
           branch: branchName,
@@ -2607,9 +2907,11 @@ export class FixJobRunner {
     jobId: string,
     alert: ParsedSocAlert,
     fp: string,
-  ): Card {
+    episodeGen?: number,
+    recoveredAt?: number,
+  ): Card | null {
     this.ports.updateJob?.(jobId, { state: 'done', heartbeat_at: this.now() });
-    return this.ports.upsertCard({
+    const cardInput: FixCardUpsertInput = {
       thread_key: threadKey,
       job_id: jobId,
       type: 'report',
@@ -2625,8 +2927,23 @@ export class FixJobRunner {
         scenario: 's2_soc',
         alert_fp: fp,
         alert_recovered: true,
+        episode_gen: episodeGen,
+        recovery_gen: episodeGen,
+        recovered_at: recoveredAt,
+        freshness: { alert_fp: fp, episode_gen: episodeGen },
       },
-    });
+    };
+    if (this.ports.upsertIfRecoveryCurrent) {
+      const res = this.ports.upsertIfRecoveryCurrent(cardInput, {
+        fp,
+        episodeGen,
+        recoveredAt,
+      });
+      if (!res) return null;
+      if ('upserted' in res) return res.upserted ? (res.card ?? null) : null;
+      return res;
+    }
+    return this.ports.upsertCard(cardInput);
   }
 
   /**
@@ -2718,10 +3035,11 @@ export class FixJobRunner {
         },
       });
       this.ports.updateJob?.(jobId, { state: 'awaiting_decision', heartbeat_at: this.now() });
-      return { status: 'unmatched_repo', job_id: jobId, thread_key: threadKey, card };
+      return { status: 'unmatched_repo', job_id: jobId, thread_key: threadKey, card: card ?? undefined };
     }
 
     const repoPath = expandHomePath(service.repo);
+    const expectedRepoRoot = canonicalizePath(repoPath);
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
     const savedWorktree = existingJob?.worktree ?? null;
@@ -2733,6 +3051,10 @@ export class FixJobRunner {
       typeof existingJob?.result?.base_sha === 'string' && existingJob.result.base_sha.trim()
         ? existingJob.result.base_sha.trim()
         : undefined;
+    const savedHeadSha =
+      typeof existingJob?.result?.head_sha === 'string' && existingJob.result.head_sha.trim()
+        ? existingJob.result.head_sha.trim()
+        : savedBaseSha;
 
     let worktreePath = savedWorktree || join(worktreeRoot, jobId);
     let branchName = savedBranch || `spy/meego-${sanitizeId(itemId)}-${nowMs % 10000}`;
@@ -2742,19 +3064,76 @@ export class FixJobRunner {
     try {
       let reusedExisting = false;
       if (existsSync(worktreePath)) {
-        // R3-17: Inspect & verify persisted worktree/branch instead of calling `git worktree add` onto existing path!
+        // R3-17 / R4-14: Verify repository root identity, checked-out branch name (NEVER accept detached HEAD
+        // blindly when a named branch was persisted!), AND expected commit SHA BEFORE reusing!
         try {
+          if (typeof wtMgr.resolveRepoRoot === 'function') {
+            const actualRoot = await wtMgr.resolveRepoRoot(worktreePath);
+            if (!actualRoot || actualRoot !== expectedRepoRoot) {
+              throw new Error(
+                `persisted worktree repo root mismatch: expected ${expectedRepoRoot}, got ${actualRoot ?? 'none'}`,
+              );
+            }
+          }
+
           const headSha = await this.worktree.headSha(worktreePath, 'HEAD');
           const actualBranch =
             typeof wtMgr.currentBranch === 'function'
               ? await wtMgr.currentBranch(worktreePath)
               : branchName;
-          if (savedBranch && actualBranch && actualBranch !== savedBranch && actualBranch !== 'HEAD') {
-            throw new Error(`persisted worktree branch mismatch: expected ${savedBranch}, got ${actualBranch}`);
+
+          if (savedHeadSha && headSha !== savedHeadSha) {
+            throw new Error(
+              `persisted worktree HEAD mismatch: expected ${savedHeadSha}, got ${headSha}`,
+            );
           }
-          if (actualBranch && actualBranch !== 'HEAD') {
+
+          if (savedBranch) {
+            if (actualBranch === 'HEAD') {
+              // R4-14: Detached HEAD — only restore if at exact saved commit, savedBranch points to that exact commit, AND clean status!
+              let branchTargetSha = '';
+              try {
+                branchTargetSha = await this.worktree.headSha(worktreePath, `refs/heads/${savedBranch}`);
+              } catch {
+                branchTargetSha = '';
+              }
+              const dirtyFiles = await this.worktree.changedFiles(worktreePath);
+              const canSafelyRestore =
+                Boolean(savedHeadSha) &&
+                headSha === savedHeadSha &&
+                branchTargetSha === savedHeadSha &&
+                dirtyFiles.length === 0 &&
+                typeof wtMgr.checkoutBranch === 'function';
+              if (!canSafelyRestore) {
+                throw new Error(
+                  `persisted worktree is detached at ${headSha.slice(0, 10)} (expected branch ${savedBranch})`,
+                );
+              }
+              await wtMgr.checkoutBranch!(worktreePath, savedBranch);
+              const postRestoreBranch =
+                typeof wtMgr.currentBranch === 'function'
+                  ? await wtMgr.currentBranch(worktreePath)
+                  : savedBranch;
+              if (postRestoreBranch !== savedBranch) {
+                throw new Error(
+                  `failed to restore branch ${savedBranch} (now on ${postRestoreBranch})`,
+                );
+              }
+              branchName = savedBranch;
+            } else if (actualBranch !== savedBranch) {
+              throw new Error(
+                `persisted worktree branch mismatch: expected ${savedBranch}, got ${actualBranch}`,
+              );
+            } else {
+              branchName = actualBranch;
+            }
+          } else {
+            if (actualBranch === 'HEAD') {
+              throw new Error('persisted worktree is on detached HEAD without named branch');
+            }
             branchName = actualBranch;
           }
+
           mainHeadSha = savedBaseSha || headSha;
           reusedExisting = true;
         } catch (verifyErr) {
@@ -2792,7 +3171,13 @@ export class FixJobRunner {
     }
 
     this.ports.updateJob?.(jobId, { service: service.id, worktree: worktreePath, heartbeat_at: this.now() });
-    this.mergeResult(jobId, { branch: branchName, base_sha: mainHeadSha, worktree_path: worktreePath });
+    this.mergeResult(jobId, {
+      branch: branchName,
+      base_sha: mainHeadSha,
+      head_sha: mainHeadSha,
+      repo_root: expectedRepoRoot,
+      worktree_path: worktreePath,
+    });
 
     const specContext = [
       `Meego URL: ${push.url}`,
@@ -2835,7 +3220,7 @@ export class FixJobRunner {
         extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
       });
       this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-      return { status: 'report', job_id: jobId, thread_key: threadKey, card, worktreePath };
+      return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
     }
 
     const diag = diagRes.output;
@@ -2861,7 +3246,7 @@ export class FixJobRunner {
         extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id, seam: diag.seam },
       });
       this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-      return { status: 'report', job_id: jobId, thread_key: threadKey, card, worktreePath };
+      return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
     }
 
     if (diag.ambiguity_kind === 'ask_reporter' && diag.ambiguity_question.trim()) {
@@ -2896,7 +3281,7 @@ export class FixJobRunner {
           status: 'report',
           job_id: jobId,
           thread_key: threadKey,
-          card,
+          card: card ?? undefined,
           worktreePath,
           failureReason: '未解析到报告人飞书会话/ID，已阻止错发追问',
         };
@@ -3055,7 +3440,7 @@ export class FixJobRunner {
         status: 'report',
         job_id: jobId,
         thread_key: threadKey,
-        card,
+        card: card ?? undefined,
         worktreePath,
         roundsUsed: bp.roundsUsed,
         failureReason: bp.failureReason,

@@ -8,9 +8,11 @@ structured JSON object to stdout and exits 0 only on verified mutation receipts.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any, Callable
 
@@ -73,14 +75,26 @@ def _authenticate(
     client.token = token.strip()
 
 
+def _valid_scalar_id(val: Any) -> str:
+    # R4-07: Explicitly reject Python booleans BEFORE int check (isinstance(False, int) is True!).
+    if isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return ""
+
+
 def _extract_comment_id(data: Any) -> str:
-    if isinstance(data, (int, str)) and str(data).strip():
-        return str(data).strip()
+    direct = _valid_scalar_id(data)
+    if direct:
+        return direct
     if isinstance(data, dict):
         for key in ("comment_id", "id"):
-            val = data.get(key)
-            if isinstance(val, (int, str)) and str(val).strip():
-                return str(val).strip()
+            candidate = _valid_scalar_id(data.get(key))
+            if candidate:
+                return candidate
     return ""
 
 
@@ -99,16 +113,66 @@ def _extract_state(data: Any, fallback_requested: str = "") -> str:
     return fallback_requested
 
 
+def _is_ambiguous_write_error(exc: MeegoError) -> bool:
+    write_steps = {"comment_create", "comment_delete", "state_change"}
+    if exc.step not in write_steps:
+        return False
+    # Definite rejections (business error codes or explicit 4xx other than 408 timeout) are NOT uncertain.
+    if exc.reason in {
+        "api_business_error",
+        "plugin_credentials_rejected",
+        "permission_denied",
+        "rate_limited",
+        "redirect_refused",
+    }:
+        return False
+    if exc.reason == "http_error":
+        if exc.status is None:
+            return True
+        return exc.status == 408 or 500 <= exc.status <= 599
+    if exc.reason in {
+        "api_transport_error",
+        "invalid_api_response",
+        "empty_api_data",
+        "response_too_large",
+    }:
+        return True
+    return False
+
+
+def _call_write_request(
+    client: Client,
+    step: str,
+    path: str,
+    payload: dict[str, Any] | None,
+    *,
+    user_key: str,
+    method: str,
+) -> dict[str, Any]:
+    try:
+        return client.request(step, path, payload, user_key=user_key, method=method)
+    except MeegoError:
+        raise
+    except (
+        TimeoutError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+    ):
+        raise MeegoError("api_transport_error", step) from None
+
+
 def run_mutation(
     args: argparse.Namespace,
     *,
     env: dict[str, str] | None = None,
     supplied_creds: dict[str, Any] | None = None,
-    client_factory: Callable[[str], Client] = Client,
+    client_factory: Callable[[str], Client] | None = None,
 ) -> dict[str, Any]:
     effective_env = dict(os.environ if env is None else env)
     target = target_from_url(args.url)
-    client = client_factory(target["host"])
+    factory = client_factory or Client
+    client = factory(target["host"])
     _authenticate(client, effective_env, supplied_creds)
     caller_key = _resolve_caller_user_key(
         client,
@@ -122,15 +186,24 @@ def run_mutation(
     work_item_id = str(target["id"])
 
     if args.command == "comment":
-        comment_text = (args.comment or "").strip()
-        if not comment_text:
+        # R4-25: Validate nonblank separately and send the EXACT untrimmed comment string!
+        comment_text = args.comment if isinstance(args.comment, str) else ""
+        if not comment_text.strip():
             raise MeegoError("empty_comment", "comment")
         path = f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}/comment/create"
-        resp = client.request("comment_create", path, {"content": comment_text}, user_key=caller_key, method="POST")
+        resp = _call_write_request(
+            client,
+            "comment_create",
+            path,
+            {"content": comment_text},
+            user_key=caller_key,
+            method="POST",
+        )
         comment_id = _extract_comment_id(resp.get("data"))
         if not comment_id:
             return {
                 "ok": False,
+                "status": "uncertain",
                 "action": "comment",
                 "work_item_id": work_item_id,
                 "write_attempted": True,
@@ -140,6 +213,7 @@ def run_mutation(
             }
         return {
             "ok": True,
+            "status": "ok",
             "action": "comment",
             "work_item_id": work_item_id,
             "comment_id": comment_id,
@@ -151,9 +225,17 @@ def run_mutation(
         if not comment_id:
             raise MeegoError("missing_comment_id", "delete_comment")
         path = f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}/comment/{comment_id}"
-        client.request("comment_delete", path, None, user_key=caller_key, method="DELETE")
+        _call_write_request(
+            client,
+            "comment_delete",
+            path,
+            None,
+            user_key=caller_key,
+            method="DELETE",
+        )
         return {
             "ok": True,
+            "status": "ok",
             "action": "delete-comment",
             "work_item_id": work_item_id,
             "comment_id": comment_id,
@@ -166,7 +248,8 @@ def run_mutation(
         if not target_state:
             raise MeegoError("missing_target_state", "transition")
         path = f"/open_api/{project_key}/work_item/{work_item_type}/{work_item_id}/node/state_change"
-        resp = client.request(
+        resp = _call_write_request(
+            client,
             "state_change",
             path,
             {"transition_id": target_state, "state_key": target_state},
@@ -177,6 +260,7 @@ def run_mutation(
         if not confirmed:
             return {
                 "ok": False,
+                "status": "uncertain",
                 "action": "transition",
                 "work_item_id": work_item_id,
                 "write_attempted": True,
@@ -186,6 +270,7 @@ def run_mutation(
             }
         return {
             "ok": True,
+            "status": "ok",
             "action": "transition",
             "work_item_id": work_item_id,
             "state": confirmed,
@@ -244,14 +329,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result.get("ok") else 1
     except MeegoError as exc:
         write_steps = {"comment_create", "comment_delete", "state_change"}
-        uncertain = exc.step in write_steps and exc.reason in {"api_transport_error", "invalid_api_response", "empty_api_data"}
+        uncertain = _is_ambiguous_write_error(exc)
         print(
             json.dumps(
                 {
                     "ok": False,
+                    "status": "uncertain" if uncertain else "error",
                     "reason": exc.reason,
                     "step": exc.step,
-                    "status": exc.status,
+                    "http_status": exc.status,
                     "write_attempted": exc.step in write_steps,
                     "uncertain": uncertain,
                 }
@@ -259,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     except Exception as exc:  # noqa: BLE001
-        print(json.dumps({"ok": False, "reason": "unexpected_error", "error": str(exc)}))
+        print(json.dumps({"ok": False, "status": "error", "reason": "unexpected_error", "error": str(exc)}))
         return 1
 
 

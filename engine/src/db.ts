@@ -73,6 +73,7 @@ export interface ExtendedFingerprintRecord extends FingerprintRecord {
 
 export interface ExtendedMeetingRecord extends MeetingRecord {
   digest_state: MeetingDigestState;
+  partial_capture?: boolean;
 }
 
 export interface ExtendedLedgerRecord extends LedgerRecord {
@@ -294,11 +295,15 @@ export class SpyDb {
     this.ensureColumn('waits', 'target_user', 'TEXT');
     this.ensureColumn('waits', 'thread_id', 'TEXT');
     this.ensureColumn('waits', 'sent_at', 'INT');
+    this.ensureColumn('waits', 'claim_job_id', 'TEXT');
+    this.ensureColumn('waits', 'claim_reply_msg_id', 'TEXT');
+    this.ensureColumn('waits', 'claimed_at', 'INT');
     this.ensureColumn('meetings', 'chat_id', 'TEXT');
     this.ensureColumn('meetings', 'vc_meeting_id', 'TEXT');
     this.ensureColumn('meetings', 'minute_token', 'TEXT');
     this.ensureColumn('meetings', 'active_at', 'INT');
     this.ensureColumn('meetings', 'digest_state', "TEXT DEFAULT 'idle'");
+    this.ensureColumn('meetings', 'partial_capture', 'INT DEFAULT 0');
 
     // R3-22: Backfill legacy Round 2 calibration-only ledger rows so they NEVER block real decisions!
     const calCandidates = this.db
@@ -1419,16 +1424,149 @@ export class SpyDb {
   }
 
   /**
-   * P0-01 Phase 2: Atomically promotes a `pending` pre-execution reservation to `executing`
-   * ONLY IF the card is STILL `state = 'open'` at `expectedPayloadSha` AND the pending claim
-   * was NOT cancelled by a concurrent collapse or card upgrade during async freshness probes!
+   * R4-03: Authoritative alert-episode & recovery freshness check in SQLite.
+   * Rejects execution if the card's `alert_fp` has recovered (`recovered_at != null`) or moved to a newer `episode_gen`.
+   */
+  checkCardAlertFreshness(card: Card): { fresh: true } | { fresh: false; reason: string; recovered?: boolean } {
+    const alertFp = card.detail.alert_fp ?? card.detail.freshness?.alert_fp;
+    if (!alertFp) return { fresh: true };
+    if (card.detail.alert_recovered === true) {
+      return { fresh: false, reason: '告警已自动恢复', recovered: true };
+    }
+    const fpRec = this.getFingerprint(alertFp);
+    if (fpRec && fpRec.recovered_at !== null && fpRec.recovered_at !== undefined) {
+      return { fresh: false, reason: '告警已自动恢复', recovered: true };
+    }
+    const expectedGen = card.detail.episode_gen ?? card.detail.freshness?.episode_gen;
+    if (expectedGen !== undefined && fpRec && fpRec.episode_gen !== expectedGen) {
+      return { fresh: false, reason: '告警已进入新周期', recovered: false };
+    }
+    return { fresh: true };
+  }
+
+  /**
+   * R4-03: Verifies inside SQLite that the fingerprint is CURRENTLY in the recovered state matching
+   * `(episodeGen, recoveredAt)` so a delayed recovery worker NEVER overwrites a newer active episode!
+   */
+  verifyRecoveryCurrent(
+    fp: string,
+    expected?: { episodeGen?: number; recoveredAt?: number },
+  ): boolean {
+    const fpRec = this.getFingerprint(fp);
+    if (!fpRec || fpRec.recovered_at === null || fpRec.recovered_at === undefined) {
+      return false;
+    }
+    if (expected?.episodeGen !== undefined && fpRec.episode_gen !== expected.episodeGen) {
+      return false;
+    }
+    if (expected?.recoveredAt !== undefined && fpRec.recovered_at !== expected.recoveredAt) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * R4-03: Atomically verifies recovery currency and upserts the card in ONE SQLite transaction.
+   */
+  upsertCardIfRecoveryCurrent(
+    card: Card,
+    recovery: { fp: string; episodeGen?: number; recoveredAt?: number },
+  ): Card | null {
+    return this.transaction(() => {
+      if (!this.verifyRecoveryCurrent(recovery.fp, recovery)) {
+        return null;
+      }
+      return this.upsertCard(card);
+    });
+  }
+
+  private cancelPendingRowsInTx(
+    rows: Array<{ id: string; idem_key: string; receipt: unknown }>,
+    reason: string,
+  ): number {
+    let count = 0;
+    const stmt = this.db.prepare(
+      `UPDATE ledger
+       SET claim_status = 'cancelled',
+           outcome = 'failed',
+           idem_key = ?,
+           receipt = ?
+       WHERE id = ? AND claim_status = 'pending'`,
+    );
+    for (const r of rows) {
+      const existingReceipt = safeJsonParse<Record<string, unknown>>(r.receipt, {});
+      const originalIdemKey =
+        typeof existingReceipt.original_idem_key === 'string'
+          ? existingReceipt.original_idem_key
+          : r.idem_key;
+      const releasedIdemKey = r.idem_key.includes(':cancelled:')
+        ? r.idem_key
+        : `${r.idem_key}:cancelled:${r.id}`;
+      const nextReceipt = {
+        ...existingReceipt,
+        cancelled: true,
+        reason,
+        original_idem_key: originalIdemKey,
+      };
+      const res = stmt.run(releasedIdemKey, JSON.stringify(nextReceipt), r.id);
+      count += Number(res.changes);
+    }
+    return count;
+  }
+
+  /**
+   * P0-01 Phase 2 & R4-03: Atomically promotes a `pending` pre-execution reservation to `executing`
+   * ONLY IF:
+   * - the card is STILL `state = 'open'` at `expectedPayloadSha`,
+   * - the pending claim was NOT cancelled by a concurrent collapse/upgrade, AND
+   * - for alert-backed cards (`checkAlertFreshness !== false`), the fingerprint has NOT recovered or changed episode_gen!
    */
   promotePendingDecisionToExecuting(
     ledgerId: string,
     threadKey: string,
     expectedPayloadSha: string,
-  ): { promoted: boolean; card: Card | null } {
+    opts?: { checkAlertFreshness?: boolean; now?: number },
+  ): { promoted: boolean; card: Card | null; staleAlert?: boolean; staleReason?: string } {
     return this.transaction(() => {
+      const currentCard = this.getCard(threadKey);
+      if (!currentCard || currentCard.state !== 'open' || currentCard.payload_sha !== expectedPayloadSha) {
+        const pendingRows = this.db
+          .prepare(`SELECT id, idem_key, receipt FROM ledger WHERE id = ? AND claim_status = 'pending'`)
+          .all(ledgerId) as Array<{ id: string; idem_key: string; receipt: unknown }>;
+        this.cancelPendingRowsInTx(pendingRows, 'stale_or_closed_card');
+        return { promoted: false, card: currentCard };
+      }
+
+      if (opts?.checkAlertFreshness !== false) {
+        const alertCheck = this.checkCardAlertFreshness(currentCard);
+        if (!alertCheck.fresh) {
+          const ts = opts?.now ?? Date.now();
+          const pendingRows = this.db
+            .prepare(`SELECT id, idem_key, receipt FROM ledger WHERE id = ? AND claim_status = 'pending'`)
+            .all(ledgerId) as Array<{ id: string; idem_key: string; receipt: unknown }>;
+          this.cancelPendingRowsInTx(pendingRows, alertCheck.reason);
+          this.updateCardState(
+            threadKey,
+            'collapsed',
+            {
+              collapse_reason: alertCheck.reason,
+              ...(alertCheck.recovered ? { alert_recovered: true } : {}),
+              last_outcome: 'failed',
+            },
+            ts,
+            undefined,
+            expectedPayloadSha,
+            true,
+          );
+          return {
+            promoted: false,
+            staleAlert: true,
+            staleReason: alertCheck.reason,
+            card: this.getCard(threadKey),
+          };
+        }
+      }
+
       const res = this.db
         .prepare(
           `UPDATE ledger
@@ -1444,41 +1582,39 @@ export class SpyDb {
 
       const promoted = Number(res.changes) === 1;
       if (!promoted) {
-        // Ensure stale pending reservation is cleanly marked cancelled if still pending
-        this.db
-          .prepare(
-            `UPDATE ledger SET claim_status = 'cancelled', outcome = 'failed'
-             WHERE id = ? AND claim_status = 'pending'`,
-          )
-          .run(ledgerId);
+        const pendingRows = this.db
+          .prepare(`SELECT id, idem_key, receipt FROM ledger WHERE id = ? AND claim_status = 'pending'`)
+          .all(ledgerId) as Array<{ id: string; idem_key: string; receipt: unknown }>;
+        this.cancelPendingRowsInTx(pendingRows, 'stale_or_closed_card');
       }
       return { promoted, card: this.getCard(threadKey) };
     });
   }
 
   /**
-   * P0-01: Atomically cancels any `pending` pre-execution reservation for `threadKey`
-   * (optionally filtered to `oldPayloadSha`) when the card collapses or upgrades to a new revision!
+   * P0-01 & R4-06: Atomically cancels any `pending` pre-execution reservation for `threadKey`
+   * (optionally filtered to `oldPayloadSha`) while releasing the unique `idem_key` (preserving
+   * `original_idem_key` in receipt) so never-executed reservations NEVER block later retries!
    */
   cancelPendingDecisions(threadKey: string, reason: string, oldPayloadSha?: string): number {
-    const receiptJson = JSON.stringify({ cancelled: true, reason });
-    const res =
-      oldPayloadSha !== undefined
-        ? this.db
-            .prepare(
-              `UPDATE ledger
-               SET claim_status = 'cancelled', outcome = 'failed', receipt = ?
-               WHERE thread_key = ? AND payload_sha = ? AND claim_status = 'pending'`,
-            )
-            .run(receiptJson, threadKey, oldPayloadSha)
-        : this.db
-            .prepare(
-              `UPDATE ledger
-               SET claim_status = 'cancelled', outcome = 'failed', receipt = ?
-               WHERE thread_key = ? AND claim_status = 'pending'`,
-            )
-            .run(receiptJson, threadKey);
-    return Number(res.changes);
+    return this.transaction(() => {
+      const rows = (
+        oldPayloadSha !== undefined
+          ? this.db
+              .prepare(
+                `SELECT id, idem_key, receipt FROM ledger
+                 WHERE thread_key = ? AND payload_sha = ? AND claim_status = 'pending'`,
+              )
+              .all(threadKey, oldPayloadSha)
+          : this.db
+              .prepare(
+                `SELECT id, idem_key, receipt FROM ledger
+                 WHERE thread_key = ? AND claim_status = 'pending'`,
+              )
+              .all(threadKey)
+      ) as Array<{ id: string; idem_key: string; receipt: unknown }>;
+      return this.cancelPendingRowsInTx(rows, reason);
+    });
   }
 
   /**
@@ -1493,19 +1629,17 @@ export class SpyDb {
   }
 
   /**
-   * R3-07: Under the exclusive runtime flock lock at startup, cancels stale `pending` reservations
-   * left behind by a dead prior process while preserving `executing` rows as uncertain (`unknown`)!
+   * R3-07 & R4-06: Under the exclusive runtime flock lock at startup, cancels stale `pending` reservations
+   * left behind by a dead prior process while releasing their unique `idem_key` (retaining cancellation history
+   * + `original_idem_key` in receipt) so retrying the exact same button/revision/edits after restart succeeds!
    */
   cancelStalePendingDecisions(reason: string = 'runtime_restart_stale_pending'): number {
-    const receiptJson = JSON.stringify({ cancelled: true, reason });
-    const res = this.db
-      .prepare(
-        `UPDATE ledger
-         SET claim_status = 'cancelled', outcome = 'failed', receipt = ?
-         WHERE claim_status = 'pending'`,
-      )
-      .run(receiptJson);
-    return Number(res.changes);
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare(`SELECT id, idem_key, receipt FROM ledger WHERE claim_status = 'pending'`)
+        .all() as Array<{ id: string; idem_key: string; receipt: unknown }>;
+      return this.cancelPendingRowsInTx(rows, reason);
+    });
   }
 
   /**
@@ -1877,8 +2011,8 @@ export class SpyDb {
   upsertWait(wait: WaitRecord): WaitRecord {
     this.db
       .prepare(
-        `INSERT INTO waits (job_id, chat_id, after_msg_id, deadline, nudged, target_user, thread_id, sent_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO waits (job_id, chat_id, after_msg_id, deadline, nudged, target_user, thread_id, sent_at, claim_job_id, claim_reply_msg_id, claimed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
          ON CONFLICT(job_id) DO UPDATE SET
            chat_id = excluded.chat_id,
            after_msg_id = excluded.after_msg_id,
@@ -1886,7 +2020,10 @@ export class SpyDb {
            nudged = excluded.nudged,
            target_user = COALESCE(excluded.target_user, waits.target_user),
            thread_id = COALESCE(excluded.thread_id, waits.thread_id),
-           sent_at = COALESCE(excluded.sent_at, waits.sent_at)`,
+           sent_at = COALESCE(excluded.sent_at, waits.sent_at),
+           claim_job_id = CASE WHEN waits.after_msg_id != excluded.after_msg_id THEN NULL ELSE waits.claim_job_id END,
+           claim_reply_msg_id = CASE WHEN waits.after_msg_id != excluded.after_msg_id THEN NULL ELSE waits.claim_reply_msg_id END,
+           claimed_at = CASE WHEN waits.after_msg_id != excluded.after_msg_id THEN NULL ELSE waits.claimed_at END`,
       )
       .run(
         wait.job_id,
@@ -1939,14 +2076,14 @@ export class SpyDb {
   }
 
   /**
-   * R3-16: Lists DM waits whose canonical `oc_...` chat_id is still pending resolution.
+   * R3-16 & R4-12: Lists DM waits whose canonical `oc_...` chat_id is pending resolution
+   * (including BOTH empty/null `chat_id` AND legacy rows storing `ou_...` in `chat_id`!).
    */
   listUnresolvedWaits(): WaitRecord[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM waits
-         WHERE (chat_id IS NULL OR chat_id = '')
-           AND target_user IS NOT NULL
+         WHERE (chat_id IS NULL OR chat_id = '' OR chat_id LIKE 'ou_%')
            AND after_msg_id != ''
          ORDER BY COALESCE(sent_at, 0) ASC`,
       )
@@ -1961,6 +2098,87 @@ export class SpyDb {
     return Number(res.changes) === 1;
   }
 
+  /**
+   * R4-13: Atomically claims an open wait for a specific continuation job + reply message,
+   * conditioned on `(job_id, after_msg_id)` matching AND `claim_job_id IS NULL`!
+   */
+  claimWaitContinuation(
+    waitJobId: string,
+    outboundAnchor: string,
+    continuationJobId: string,
+    replyMsgId: string,
+    now: number = Date.now(),
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE waits
+         SET claim_job_id = ?, claim_reply_msg_id = ?, claimed_at = ?
+         WHERE job_id = ?
+           AND after_msg_id = ?
+           AND (claim_job_id IS NULL OR claim_job_id = '')`,
+      )
+      .run(continuationJobId, replyMsgId, now, waitJobId, outboundAnchor);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * R4-13: Deletes the wait ONLY IF `(job_id, after_msg_id, claim_job_id)` match the finalizing continuation!
+   */
+  finalizeWaitContinuation(
+    waitJobId: string,
+    outboundAnchor: string,
+    continuationJobId: string,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `DELETE FROM waits
+         WHERE job_id = ? AND after_msg_id = ? AND claim_job_id = ?`,
+      )
+      .run(waitJobId, outboundAnchor, continuationJobId);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * R4-13: Clears claim columns on failure while retaining the wait (and saved reply) for retry!
+   */
+  releaseWaitContinuation(
+    waitJobId: string,
+    outboundAnchor: string,
+    continuationJobId: string,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE waits
+         SET claim_job_id = NULL, claim_reply_msg_id = NULL, claimed_at = NULL
+         WHERE job_id = ? AND after_msg_id = ? AND claim_job_id = ?`,
+      )
+      .run(waitJobId, outboundAnchor, continuationJobId);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * R4-13: Releases orphaned wait claims at startup recovery whose `claim_job_id` is no longer active.
+   */
+  releaseStaleWaitClaims(activeJobIds: ReadonlySet<string> = new Set()): number {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare(`SELECT job_id, claim_job_id FROM waits WHERE claim_job_id IS NOT NULL AND claim_job_id != ''`)
+        .all() as SqlRow[];
+      let released = 0;
+      const clearStmt = this.db.prepare(
+        `UPDATE waits SET claim_job_id = NULL, claim_reply_msg_id = NULL, claimed_at = NULL WHERE job_id = ? AND claim_job_id = ?`,
+      );
+      for (const r of rows) {
+        const claimId = String(r.claim_job_id);
+        if (!activeJobIds.has(claimId)) {
+          const res = clearStmt.run(String(r.job_id), claimId);
+          released += Number(res.changes);
+        }
+      }
+      return released;
+    });
+  }
+
   private mapWait(row: SqlRow): WaitRecord {
     return {
       job_id: String(row.job_id),
@@ -1973,6 +2191,14 @@ export class SpyDb {
       thread_id:
         row.thread_id === null || row.thread_id === undefined ? null : String(row.thread_id),
       sent_at: row.sent_at === null || row.sent_at === undefined ? null : Number(row.sent_at),
+      claim_job_id:
+        row.claim_job_id === null || row.claim_job_id === undefined ? null : String(row.claim_job_id),
+      claim_reply_msg_id:
+        row.claim_reply_msg_id === null || row.claim_reply_msg_id === undefined
+          ? null
+          : String(row.claim_reply_msg_id),
+      claimed_at:
+        row.claimed_at === null || row.claimed_at === undefined ? null : Number(row.claimed_at),
     };
   }
 
@@ -2140,8 +2366,18 @@ export class SpyDb {
       const val = map.get(k)?.v;
       return val === '1' || val === 'true';
     };
-    const canNotifyRaw = map.get('can_notify')?.v;
-    const canNotifyAtRaw = map.get('can_notify_at')?.v;
+    const canNotifyRow = map.get('can_notify');
+    const canNotifyRaw = canNotifyRow?.v;
+    const canNotifyAtRow = map.get('can_notify_at');
+    // R4-27: If legacy DB has `can_notify` without `can_notify_at`, use ONLY the `can_notify` row's
+    // OWN `at` timestamp (finite > 0) — NEVER fall back to general heartbeat `updated_at`!
+    let canNotifyAt: number | undefined;
+    if (canNotifyAtRow !== undefined) {
+      const parsed = Number(canNotifyAtRow.v);
+      canNotifyAt = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    } else if (canNotifyRow !== undefined) {
+      canNotifyAt = Number.isFinite(canNotifyRow.at) && canNotifyRow.at > 0 ? canNotifyRow.at : 0;
+    }
     return {
       idle: Number(map.get('idle')?.v ?? 0),
       front_app: map.get('front_app')?.v ?? '',
@@ -2152,7 +2388,7 @@ export class SpyDb {
       ...(canNotifyRaw !== undefined
         ? { can_notify: canNotifyRaw === '1' || canNotifyRaw === 'true' }
         : {}),
-      ...(canNotifyAtRaw !== undefined ? { can_notify_at: Number(canNotifyAtRaw) } : {}),
+      ...(canNotifyAt !== undefined ? { can_notify_at: canNotifyAt } : {}),
       updated_at: maxAt,
     };
   }
@@ -2325,10 +2561,15 @@ export class SpyDb {
   }
 
   /**
-   * P1-14 / R2-05: Atomically claims digest generation under SQLite `digest_state`
-   * (`idle | failed -> pending`), surviving restarts and allowing retry after failure!
+   * P1-14 / R2-05 / R4-18: Atomically claims digest generation under SQLite `digest_state`
+   * (`idle | failed -> pending`, or `pending -> pending` when `allowReclaimPending` is explicitly set
+   * after an earlier reap-timeout deferral with no active in-flight digest).
    */
-  claimMeetingDigest(meetingId: string, now: number = Date.now()): boolean {
+  claimMeetingDigest(
+    meetingId: string,
+    now: number = Date.now(),
+    opts?: { allowReclaimPending?: boolean },
+  ): boolean {
     return this.transaction(() => {
       this.db
         .prepare(
@@ -2336,11 +2577,14 @@ export class SpyDb {
            VALUES (?, NULL, ?, ?, '', 0, 'idle')`,
         )
         .run(meetingId, now, now);
+      const allowedStates = opts?.allowReclaimPending
+        ? `('idle', 'failed', 'pending')`
+        : `('idle', 'failed')`;
       const res = this.db
         .prepare(
           `UPDATE meetings
            SET digest_state = 'pending', ended_at = COALESCE(ended_at, ?)
-           WHERE id = ? AND COALESCE(digest_state, 'idle') IN ('idle', 'failed')`,
+           WHERE id = ? AND COALESCE(digest_state, 'idle') IN ${allowedStates}`,
         )
         .run(now, meetingId);
       return Number(res.changes) === 1;
@@ -2351,6 +2595,12 @@ export class SpyDb {
     this.db
       .prepare('UPDATE meetings SET digest_state = ? WHERE id = ?')
       .run(state, meetingId);
+  }
+
+  setMeetingPartialCapture(meetingId: string, partial: boolean): void {
+    this.db
+      .prepare('UPDATE meetings SET partial_capture = ? WHERE id = ?')
+      .run(partial ? 1 : 0, meetingId);
   }
 
   /**
@@ -2552,6 +2802,7 @@ export class SpyDb {
         row.minute_token === null || row.minute_token === undefined ? null : String(row.minute_token),
       active_at: row.active_at === null || row.active_at === undefined ? null : Number(row.active_at),
       digest_state: digestState,
+      partial_capture: Number(row.partial_capture ?? 0) !== 0,
     };
   }
 }

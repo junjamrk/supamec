@@ -202,8 +202,15 @@ export class AttentionEngine {
     if (state.can_notify !== true) {
       return 'remote';
     }
+    // R4-27: Require a finite, positive, FRESH `can_notify_at` capability timestamp!
+    // Missing or stale `can_notify_at` (e.g. legacy pre-upgrade state refreshed only by general heartbeat) MUST route remote!
     const canNotifyAt = (state as UserStateSnapshot & { can_notify_at?: number }).can_notify_at;
-    if (canNotifyAt !== undefined && (canNotifyAt <= 0 || nowMs - canNotifyAt > staleThresholdMs)) {
+    if (
+      typeof canNotifyAt !== 'number' ||
+      !Number.isFinite(canNotifyAt) ||
+      canNotifyAt <= 0 ||
+      nowMs - canNotifyAt > staleThresholdMs
+    ) {
       return 'remote';
     }
     const macActive =

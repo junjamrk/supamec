@@ -74,6 +74,7 @@ export interface DeliverableSpec {
   base_branch: string;
   head_sha: string;
   base_sha: string;
+  reviewed_tree_sha?: string;
   diff_stat: { files: number; insertions: number; deletions: number };
   diff: string;
   pr_title: string;
@@ -114,6 +115,9 @@ export interface CardDetail {
   meego_status?: string;
   alert_fp?: string;
   alert_recovered?: boolean;
+  episode_gen?: number;
+  recovery_gen?: number;
+  recovered_at?: number;
   merged_hits?: number;
   would_interrupt?: boolean;
   calibration_pending?: boolean;
@@ -150,6 +154,7 @@ export interface CardDetail {
     expected_meego_status?: string;
     expected_assignee?: string;
     alert_fp?: string;
+    episode_gen?: number;
     worktree_path?: string;
     repo_path?: string;
     branch?: string;
@@ -261,6 +266,9 @@ export interface WaitRecord {
   target_user?: string | null;
   thread_id?: string | null;
   sent_at?: number | null;
+  claim_job_id?: string | null;
+  claim_reply_msg_id?: string | null;
+  claimed_at?: number | null;
 }
 
 export interface PolicyRecord {
@@ -562,6 +570,12 @@ export interface CodexRunnerPort {
   resume<T = unknown>(opts: CodexResumeOptions): Promise<CodexExecResult<T>>;
 }
 
+export interface TreeFileLockEntry {
+  path: string;
+  mode: string;
+  blobSha: string;
+}
+
 export interface WorktreePort {
   fetch(repoPath: string): Promise<void>;
   create(repoPath: string, worktreePath: string, baseBranch: string, branchName: string): Promise<void>;
@@ -582,6 +596,20 @@ export interface WorktreePort {
   headSha(repoOrWorktreePath: string, ref?: string): Promise<string>;
   commitAll(worktreePath: string, message: string): Promise<string>;
   push(worktreePath: string, branch: string): Promise<void>;
+  pushRefspec?(worktreePath: string, sha: string, branch: string): Promise<void>;
+  remoteHeadSha?(worktreePath: string, branch: string): Promise<string | null>;
+  snapshotCandidateTree?(worktreePath: string): Promise<string>;
+  diffTrees?(
+    worktreePath: string,
+    baseSha: string,
+    candidateTreeSha: string,
+  ): Promise<{ files: number; insertions: number; deletions: number; changedFiles: string[]; diff: string }>;
+  lockFileInTree?(worktreePath: string, treeSha: string, relPath: string): Promise<TreeFileLockEntry>;
+  commitTree?(worktreePath: string, treeSha: string, message: string): Promise<string>;
+  currentBranch?(worktreePath: string): Promise<string>;
+  resolveRepoRoot?(worktreePath: string): Promise<string | null>;
+  createAtCommit?(repoPath: string, worktreePath: string, branchName: string, commitSha: string): Promise<void>;
+  resetHard?(worktreePath: string, commitSha: string): Promise<void>;
   createRevertBranch?(
     repoPath: string,
     worktreePath: string,
@@ -590,6 +618,12 @@ export interface WorktreePort {
     targetCommit: string,
   ): Promise<{ revertSha: string }>;
 }
+
+/** R4-05: Repair & Spec runners require immutable Git tree-object operations (no live-diff or commitAll fallback). */
+export type RepairWorktreePort = WorktreePort &
+  Required<
+    Pick<WorktreePort, 'snapshotCandidateTree' | 'diffTrees' | 'lockFileInTree' | 'commitTree'>
+  >;
 
 export interface NotifierPort {
   sendInterruptCard(card: Card): Promise<{ messageId: string } | null>;
@@ -611,8 +645,19 @@ export interface FreshnessProbe {
   ): Promise<{ status: string; closed?: boolean; assigneeChanged?: boolean; unavailable?: boolean; reason?: string } | null>;
 }
 
+export interface ChoiceContinuationContext {
+  opParams?: Record<string, unknown>;
+  card?: Card;
+  payloadSha?: string;
+}
+
 export interface JobContinuationHandler {
-  onChoice?(jobId: string, choice: string, edits?: Record<string, unknown>): Promise<void>;
+  onChoice?(
+    jobId: string,
+    choice: string,
+    edits?: Record<string, unknown>,
+    ctx?: ChoiceContinuationContext,
+  ): Promise<void>;
   onWaitReply?(wait: WaitRecord, replyText: string, replyMsgId: string): Promise<void>;
   onStartSpec?(payload: { title: string; source_url?: string; description?: string; service_id?: string }): Promise<Card>;
   onRepoBound?(resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> }, serviceId: string): Promise<void>;

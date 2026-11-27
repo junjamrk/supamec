@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import type { CommandRunner, WorktreePort } from '../types.js';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { CommandRunner, RepairWorktreePort } from '../types.js';
 import { createDefaultCommandRunner } from './codex.js';
 
 export interface FileLockEntry {
@@ -11,7 +11,7 @@ export interface FileLockEntry {
   blobSha: string;
 }
 
-export class GitWorktreeManager implements WorktreePort {
+export class GitWorktreeManager implements RepairWorktreePort {
   private readonly cmd: CommandRunner;
 
   constructor(cmd?: CommandRunner) {
@@ -365,7 +365,133 @@ export class GitWorktreeManager implements WorktreePort {
   }
 
   /**
-   * R3-20: Recreates a missing worktree & branch pinned at an exact verified commit SHA.
+   * R4-14 / R4-16: Resolves the canonical repository root path that owns `worktreePath`
+   * using `git rev-parse --git-common-dir`. Returns `null` if not a valid Git checkout.
+   */
+  async resolveRepoRoot(worktreePath: string): Promise<string | null> {
+    if (!existsSync(worktreePath)) return null;
+    const res = await this.git(worktreePath, ['rev-parse', '--git-common-dir']);
+    if (res.code !== 0 || !res.stdout.trim()) {
+      return null;
+    }
+    const rawCommon = res.stdout.trim();
+    const absCommon = isAbsolute(rawCommon) ? rawCommon : resolve(worktreePath, rawCommon);
+    let canonCommon = absCommon;
+    try {
+      canonCommon = realpathSync(absCommon);
+    } catch {
+      canonCommon = resolve(absCommon);
+    }
+    if (canonCommon.endsWith('/.git') || canonCommon.endsWith('\\.git')) {
+      const parent = dirname(canonCommon);
+      try {
+        return realpathSync(parent);
+      } catch {
+        return parent;
+      }
+    }
+    return canonCommon;
+  }
+
+  /**
+   * Canonicalizes a path that may not currently exist on disk by resolving its deepest
+   * existing ancestor via `realpathSync` (handles macOS `/var` -> `/private/var` symlinks).
+   */
+  private canonicalizeMaybeMissingPath(targetPath: string): string {
+    const norm = resolve(targetPath);
+    const trailing: string[] = [];
+    let cur = norm;
+    while (!existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      trailing.unshift(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+      cur = parent;
+    }
+    let base = cur;
+    if (existsSync(cur)) {
+      try {
+        base = realpathSync(cur);
+      } catch {
+        base = cur;
+      }
+    }
+    return trailing.length > 0 ? join(base, ...trailing) : base;
+  }
+
+  /**
+   * R4-16: If `missingWorktreePath` no longer exists on disk (e.g. manually `rm -rf`'d),
+   * inspects `git worktree list --porcelain` & `.git/worktrees` and removes ONLY that
+   * specific stale missing-path registration so `git worktree add` succeeds without touching
+   * any other worktree!
+   */
+  async pruneStaleWorktreeRegistration(repoPath: string, missingWorktreePath: string): Promise<boolean> {
+    if (existsSync(missingWorktreePath)) return false;
+
+    const targetNorm = resolve(missingWorktreePath);
+    const targetCanon = this.canonicalizeMaybeMissingPath(missingWorktreePath);
+
+    const listRes = await this.git(repoPath, ['worktree', 'list', '--porcelain']);
+    if (listRes.code !== 0) return false;
+
+    const blocks = listRes.stdout.split(/\n\n+/);
+    let matchedStale = false;
+    for (const block of blocks) {
+      const wtLine = block.split('\n').find((l) => l.startsWith('worktree '));
+      if (!wtLine) continue;
+      const registeredPath = wtLine.slice('worktree '.length).trim();
+      const regNorm = resolve(registeredPath);
+      const regCanon = this.canonicalizeMaybeMissingPath(registeredPath);
+      if (
+        (regNorm === targetNorm || regNorm === targetCanon || regCanon === targetNorm || regCanon === targetCanon) &&
+        !existsSync(registeredPath)
+      ) {
+        matchedStale = true;
+        break;
+      }
+    }
+    if (!matchedStale) return false;
+
+    // Remove ONLY the matching `.git/worktrees/<entry>` admin directory when identifiable
+    const commonRes = await this.git(repoPath, ['rev-parse', '--git-common-dir']);
+    if (commonRes.code === 0 && commonRes.stdout.trim()) {
+      const rawCommon = commonRes.stdout.trim();
+      const absCommon = isAbsolute(rawCommon) ? rawCommon : resolve(repoPath, rawCommon);
+      const wtAdminRoot = join(absCommon, 'worktrees');
+      if (existsSync(wtAdminRoot)) {
+        try {
+          for (const entry of readdirSync(wtAdminRoot)) {
+            const entryDir = join(wtAdminRoot, entry);
+            const gitdirFile = join(entryDir, 'gitdir');
+            if (!existsSync(gitdirFile)) continue;
+            const recordedGitdir = readFileSync(gitdirFile, 'utf8').trim();
+            const absGitdir = isAbsolute(recordedGitdir)
+              ? resolve(recordedGitdir)
+              : resolve(entryDir, recordedGitdir);
+            const recordedWtNorm = dirname(absGitdir);
+            const recordedWtCanon = this.canonicalizeMaybeMissingPath(recordedWtNorm);
+            if (
+              recordedWtNorm === targetNorm ||
+              recordedWtNorm === targetCanon ||
+              recordedWtCanon === targetNorm ||
+              recordedWtCanon === targetCanon
+            ) {
+              rmSync(entryDir, { recursive: true, force: true });
+              return true;
+            }
+          }
+        } catch {
+          // fall through to `git worktree prune`
+        }
+      }
+    }
+
+    const pruneRes = await this.git(repoPath, ['worktree', 'prune']);
+    return pruneRes.code === 0;
+  }
+
+  /**
+   * R3-20 / R4-16: Recreates a missing worktree & branch pinned at an exact verified commit SHA,
+   * automatically pruning a specific stale missing-path Git worktree registration first if needed.
    */
   async createAtCommit(
     repoPath: string,
@@ -373,6 +499,7 @@ export class GitWorktreeManager implements WorktreePort {
     branchName: string,
     commitSha: string,
   ): Promise<void> {
+    await this.pruneStaleWorktreeRegistration(repoPath, worktreePath);
     mkdirSync(dirname(worktreePath), { recursive: true });
     const verify = await this.git(repoPath, ['rev-parse', '--verify', '--quiet', `${commitSha}^{commit}`]);
     if (verify.code !== 0) {
@@ -396,7 +523,7 @@ export class GitWorktreeManager implements WorktreePort {
   }
 
   /**
-   * R3-17: Returns the current checked-out branch name for an existing worktree.
+   * R3-17 / R4-14: Returns the current checked-out branch name for an existing worktree (`HEAD` if detached).
    */
   async currentBranch(worktreePath: string): Promise<string> {
     const res = await this.git(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
@@ -404,6 +531,16 @@ export class GitWorktreeManager implements WorktreePort {
       throw new Error(`git rev-parse --abbrev-ref HEAD failed: ${res.stderr.trim()}`);
     }
     return res.stdout.trim();
+  }
+
+  /**
+   * R4-14: Checks out an existing named branch inside a clean detached worktree.
+   */
+  async checkoutBranch(worktreePath: string, branchName: string): Promise<void> {
+    const res = await this.git(worktreePath, ['checkout', branchName]);
+    if (res.code !== 0) {
+      throw new Error(`git checkout ${branchName} failed: ${res.stderr.trim()}`);
+    }
   }
 
   /**

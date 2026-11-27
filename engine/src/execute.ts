@@ -16,6 +16,7 @@ import { formatDay, type SpyDb, type StatefulUndoDescriptor } from './db.js';
 import {
   ALLOWED_GRANT_KINDS,
   type Card,
+  type ChoiceContinuationContext,
   type CommandResult,
   type CommandRunner,
   type DecisionVia,
@@ -143,6 +144,7 @@ export type ExtendedContinuationHandler = Omit<JobContinuationHandler, 'onChoice
     jobId: string,
     choice: string,
     edits?: Record<string, unknown>,
+    ctx?: ChoiceContinuationContext,
   ) => Promise<ContinuationChoiceOutcome | void>;
   onRepoBound?: (
     resume: { job_id: string; scenario: JobScenario; payload: Record<string, unknown> },
@@ -165,6 +167,12 @@ export interface ActionExecutorDeps {
   notifier?: NotifierPort;
   freshness?: FreshnessProbe;
   continuation?: ExtendedContinuationHandler;
+  verifyCreatedPr?: (pr: {
+    bin: string;
+    pr_id: string;
+    pr_url: string;
+    cwd?: string;
+  }) => Promise<Record<string, unknown> | null>;
   onReposUpdated?: (repos: ReposConfig) => void;
   now?: () => number;
 }
@@ -385,59 +393,101 @@ export interface PrReceiptExpectations {
   expectedRepoSlug?: string;
   expectedHeadRef?: string;
   expectedBaseRef?: string;
+  expectedHeadSha?: string;
 }
 
-/**
- * P1-03 & R3-10 & R3-25:
- * Strictly parses PR creation receipts from EITHER:
- * - Authoritative structured JSON (`pr_id`, `pull_request_id`, `pr_number`, `merge_request_iid`,
- *   or `number` paired with a recognized PR/MR URL), OR
- * - Recognized PR/MR URL lines (`/pull/<N>`, `/pulls/<N>`, `/merge_requests/<N>`, `/pr/<N>`).
- * STRICTLY REJECTS `/issues/42`, arbitrary numeric HTTP URLs, and mismatched repo/head/base refs!
- */
-export function parsePrCreateReceipt(
+interface ParsedPrReceiptDetails {
+  pr_id: string;
+  pr_url: string;
+  provider_id?: string;
+  repo_slug?: string;
+  head_ref?: string;
+  head_sha?: string;
+  base_ref?: string;
+}
+
+function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
+  repoSlug?: string;
+  headRef?: string;
+  headSha?: string;
+  baseRef?: string;
+} {
+  let repoSlug = extractStringField(jsonObj, ['repo', 'repository', 'repo_slug'])?.toLowerCase();
+  if (!repoSlug) {
+    const ownerObj =
+      (jsonObj.headRepositoryOwner && typeof jsonObj.headRepositoryOwner === 'object'
+        ? (jsonObj.headRepositoryOwner as Record<string, unknown>)
+        : undefined) ??
+      (jsonObj.baseRepositoryOwner && typeof jsonObj.baseRepositoryOwner === 'object'
+        ? (jsonObj.baseRepositoryOwner as Record<string, unknown>)
+        : undefined);
+    const repoObj =
+      (jsonObj.headRepository && typeof jsonObj.headRepository === 'object'
+        ? (jsonObj.headRepository as Record<string, unknown>)
+        : undefined) ??
+      (jsonObj.baseRepository && typeof jsonObj.baseRepository === 'object'
+        ? (jsonObj.baseRepository as Record<string, unknown>)
+        : undefined);
+    const owner = ownerObj ? extractStringField(ownerObj, ['login', 'name']) : undefined;
+    const repoName = repoObj ? extractStringField(repoObj, ['name']) : undefined;
+    const nameWithOwner = repoObj ? extractStringField(repoObj, ['nameWithOwner']) : undefined;
+    if (nameWithOwner && nameWithOwner.includes('/')) {
+      repoSlug = nameWithOwner.toLowerCase();
+    } else if (owner && repoName) {
+      repoSlug = `${owner}/${repoName}`.toLowerCase();
+    }
+  }
+  const headObj =
+    jsonObj.head && typeof jsonObj.head === 'object' && !Array.isArray(jsonObj.head)
+      ? (jsonObj.head as Record<string, unknown>)
+      : undefined;
+  const headRef =
+    extractStringField(jsonObj, ['headRefName', 'head_ref', 'head_branch']) ??
+    (headObj ? extractStringField(headObj, ['ref', 'branch']) : undefined);
+  const headSha =
+    extractStringField(jsonObj, ['headRefOid', 'head_sha', 'headOid']) ??
+    (headObj ? extractStringField(headObj, ['sha', 'oid']) : undefined);
+  const baseObj =
+    jsonObj.base && typeof jsonObj.base === 'object' && !Array.isArray(jsonObj.base)
+      ? (jsonObj.base as Record<string, unknown>)
+      : undefined;
+  const baseRef =
+    extractStringField(jsonObj, ['baseRefName', 'base_ref', 'base_branch']) ??
+    (baseObj ? extractStringField(baseObj, ['ref', 'branch']) : undefined);
+
+  return { repoSlug, headRef, headSha, baseRef };
+}
+
+function parsePrCreateReceiptDetails(
   stdout: string,
   expected?: PrReceiptExpectations,
-): { pr_id: string; pr_url: string } | null {
+): ParsedPrReceiptDetails | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
 
   const verifyRepoAndRefs = (
     urlDetails: { repo_slug?: string } | null,
-    jsonObj?: Record<string, unknown> | null,
+    meta?: { repoSlug?: string; headRef?: string; headSha?: string; baseRef?: string },
   ): boolean => {
     if (expected?.expectedRepoSlug) {
       const wantRepo = expected.expectedRepoSlug.trim().toLowerCase();
-      const gotRepo =
-        urlDetails?.repo_slug ??
-        extractStringField(jsonObj ?? {}, ['repo', 'repository', 'repo_slug'])?.toLowerCase();
+      const gotRepo = urlDetails?.repo_slug ?? meta?.repoSlug;
       if (gotRepo && gotRepo !== wantRepo) {
         return false;
       }
     }
-    if (jsonObj && expected?.expectedHeadRef) {
-      const headObj =
-        jsonObj.head && typeof jsonObj.head === 'object' && !Array.isArray(jsonObj.head)
-          ? (jsonObj.head as Record<string, unknown>)
-          : undefined;
-      const gotHead =
-        extractStringField(jsonObj, ['headRefName', 'head_ref', 'head_branch']) ??
-        (headObj ? extractStringField(headObj, ['ref', 'branch']) : undefined);
-      if (gotHead && gotHead !== expected.expectedHeadRef) {
-        return false;
-      }
+    if (expected?.expectedHeadRef && meta?.headRef && meta.headRef !== expected.expectedHeadRef) {
+      return false;
     }
-    if (jsonObj && expected?.expectedBaseRef) {
-      const baseObj =
-        jsonObj.base && typeof jsonObj.base === 'object' && !Array.isArray(jsonObj.base)
-          ? (jsonObj.base as Record<string, unknown>)
-          : undefined;
-      const gotBase =
-        extractStringField(jsonObj, ['baseRefName', 'base_ref', 'base_branch']) ??
-        (baseObj ? extractStringField(baseObj, ['ref', 'branch']) : undefined);
-      if (gotBase && gotBase !== expected.expectedBaseRef) {
-        return false;
-      }
+    if (expected?.expectedBaseRef && meta?.baseRef && meta.baseRef !== expected.expectedBaseRef) {
+      return false;
+    }
+    if (
+      expected?.expectedHeadSha &&
+      meta?.headSha &&
+      meta.headSha.toLowerCase() !== expected.expectedHeadSha.toLowerCase()
+    ) {
+      return false;
     }
     return true;
   };
@@ -446,27 +496,68 @@ export function parsePrCreateReceipt(
   if (jsonObj) {
     const rawUrl = extractStringField(jsonObj, ['pr_url', 'url', 'html_url']);
     const urlDetails = rawUrl ? extractPrUrlDetails(rawUrl) : null;
-    // If JSON contains a URL field, it MUST be a valid PR/MR URL (never accept `/issues/42` in JSON!)
     if (rawUrl && !urlDetails) {
       return null;
     }
-    const authoritativePrId = extractStringField(jsonObj, [
-      'pr_id',
-      'pull_request_id',
-      'pr_number',
-      'merge_request_iid',
-    ]);
-    const numericPrNum = extractStringField(jsonObj, ['number']);
 
-    const resolvedId = authoritativePrId ?? (urlDetails ? (numericPrNum ?? urlDetails.pr_id) : undefined);
+    // R4-09: Parse repo-scoped numeric PR numbers SEPARATELY from opaque provider IDs (`node_id` / non-numeric IDs)
+    // and REQUIRE exact equality whenever multiple numeric PR numbers or URL + JSON numbers are present!
+    const numericCandidates: string[] = [];
+    for (const k of ['number', 'pr_number', 'merge_request_iid', 'iid']) {
+      const v = extractStringField(jsonObj, [k]);
+      if (v !== undefined) {
+        if (!/^\d+$/.test(v)) return null;
+        numericCandidates.push(v);
+      }
+    }
+
+    let opaqueProviderId = extractStringField(jsonObj, ['node_id', 'provider_id']);
+    for (const k of ['pr_id', 'pull_request_id']) {
+      const v = extractStringField(jsonObj, [k]);
+      if (v !== undefined) {
+        if (/^\d+$/.test(v)) {
+          numericCandidates.push(v);
+        } else {
+          opaqueProviderId = opaqueProviderId ?? v;
+        }
+      }
+    }
+
+    // Ensure all numeric JSON PR numbers agree with each other
+    const distinctJsonNums = new Set(numericCandidates);
+    if (distinctJsonNums.size > 1) {
+      return null;
+    }
+    const jsonPrNumber = numericCandidates[0];
+
+    // If BOTH URL PR number and JSON numeric PR number are present, REQUIRE exact agreement!
+    if (urlDetails && jsonPrNumber && urlDetails.pr_id !== jsonPrNumber) {
+      return null;
+    }
+
+    // Require either a valid PR/MR URL or an authoritative explicit PR identifier (`pr_id`/`pull_request_id`/`pr_number`/`merge_request_iid`)
+    const hasAuthoritativeNonUrlId = Boolean(
+      extractStringField(jsonObj, ['pr_id', 'pull_request_id', 'pr_number', 'merge_request_iid']),
+    );
+    const resolvedId = urlDetails?.pr_id ?? (hasAuthoritativeNonUrlId ? (jsonPrNumber ?? opaqueProviderId) : undefined);
     const resolvedUrl = urlDetails?.pr_url ?? '';
     if (!resolvedId) {
       return null;
     }
-    if (!verifyRepoAndRefs(urlDetails, jsonObj)) {
+
+    const meta = extractPrMetaFromJson(jsonObj);
+    if (!verifyRepoAndRefs(urlDetails, meta)) {
       return null;
     }
-    return { pr_id: resolvedId, pr_url: resolvedUrl };
+    return {
+      pr_id: resolvedId,
+      pr_url: resolvedUrl,
+      provider_id: opaqueProviderId,
+      repo_slug: urlDetails?.repo_slug ?? meta.repoSlug,
+      head_ref: meta.headRef,
+      head_sha: meta.headSha,
+      base_ref: meta.baseRef,
+    };
   }
 
   // Plain URL lines (default `gh pr create` outputs `https://github.com/org/repo/pull/42`)
@@ -474,13 +565,31 @@ export function parsePrCreateReceipt(
   for (const candidate of urls) {
     const details = extractPrUrlDetails(candidate);
     if (!details) continue;
-    if (!verifyRepoAndRefs(details, null)) {
+    if (!verifyRepoAndRefs(details, undefined)) {
       return null;
     }
-    return { pr_id: details.pr_id, pr_url: details.pr_url };
+    return {
+      pr_id: details.pr_id,
+      pr_url: details.pr_url,
+      repo_slug: details.repo_slug,
+    };
   }
 
   return null;
+}
+
+/**
+ * P1-03, R3-10, R3-25 & R4-09:
+ * Strictly parses PR creation receipts, rejecting `/issues/42`, arbitrary URLs,
+ * contradictory URL vs JSON PR numbers, and mismatched repo/head/base/SHA metadata.
+ */
+export function parsePrCreateReceipt(
+  stdout: string,
+  expected?: PrReceiptExpectations,
+): { pr_id: string; pr_url: string } | null {
+  const details = parsePrCreateReceiptDetails(stdout, expected);
+  if (!details) return null;
+  return { pr_id: details.pr_id, pr_url: details.pr_url };
 }
 
 function getYmdInTimezone(tsMs: number, timeZone: string): { year: number; month: number; day: number; dow: number } {
@@ -565,9 +674,68 @@ function addCalendarDaysYmd(year: number, month: number, day: number, days: numb
   return formatYmd(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
 }
 
+function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1970 ||
+    year > 9999 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
 /**
- * P1-16 & R3-29: Normalizes due-date inputs to ONLY `lark-cli 1.0.50`-accepted formats:
- * - Plain `YYYY-MM-DD` (NEVER `date:YYYY-MM-DD` or `relative:+Nd`!)
+ * R4-20: Strictly validates direct `lark-cli 1.0.50` due strings against real calendar dates
+ * (`Date.UTC` round-trip rejecting `2026-02-31`, `2025-02-29`, month > 12, etc.), clock bounds,
+ * and valid timezone offset range (`<= ±14:00`).
+ */
+export function isValidDirectLarkDue(raw: string): boolean {
+  if (!LARK_DIRECT_DUE_RE.test(raw)) return false;
+  if (/^\d{13}$/.test(raw)) {
+    const ms = Number(raw);
+    return Number.isFinite(ms) && ms > 0;
+  }
+  const dateOnly = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnly) {
+    return isValidCalendarYmd(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3]));
+  }
+  const iso = raw.match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$/,
+  );
+  if (!iso) return false;
+  const year = Number(iso[1]);
+  const month = Number(iso[2]);
+  const day = Number(iso[3]);
+  const hour = Number(iso[4]);
+  const minute = Number(iso[5]);
+  const second = iso[6] !== undefined ? Number(iso[6]) : 0;
+  if (!isValidCalendarYmd(year, month, day)) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (iso[7] !== 'Z') {
+    const offH = Number(iso[9]);
+    const offM = Number(iso[10]);
+    if (offM > 59) return false;
+    if (offH * 60 + offM > 14 * 60) return false;
+  }
+  return true;
+}
+
+/**
+ * P1-16, R3-29 & R4-20: Normalizes due-date inputs to ONLY `lark-cli 1.0.50`-accepted formats
+ * with strict calendar date & timezone offset validation:
+ * - Plain `YYYY-MM-DD` (NEVER `date:YYYY-MM-DD` or `relative:+Nd`, rejects impossible dates like `2026-02-31`!)
  * - ISO 8601 `YYYY-MM-DDTHH:mm:ss±HH:MM` (offset resolved AT target local wall time!)
  * - 13-digit ms timestamp
  */
@@ -583,12 +751,14 @@ export function normalizeTodoDue(
   const trimmed = rawDue.trim();
   if (!trimmed) return undefined;
 
-  if (LARK_DIRECT_DUE_RE.test(trimmed)) return trimmed;
+  if (LARK_DIRECT_DUE_RE.test(trimmed)) {
+    return isValidDirectLarkDue(trimmed) ? trimmed : undefined;
+  }
 
-  // Convert legacy `date:YYYY-MM-DD` -> plain `YYYY-MM-DD` accepted by lark-cli 1.0.50
+  // Convert legacy `date:YYYY-MM-DD` -> plain `YYYY-MM-DD` accepted by lark-cli 1.0.50 (strict calendar validation!)
   const datePrefixMatch = trimmed.match(/^date:(\d{4}-\d{2}-\d{2})$/);
   if (datePrefixMatch?.[1]) {
-    return datePrefixMatch[1];
+    return isValidDirectLarkDue(datePrefixMatch[1]) ? datePrefixMatch[1] : undefined;
   }
 
   // Convert legacy `relative:+Nd` / `+Nh` / `+Nm` -> concrete date or ISO instant
@@ -715,6 +885,7 @@ export class ActionExecutor {
   private readonly worktree?: ExtendedWorktreePort;
   private readonly freshness?: FreshnessProbe;
   private readonly continuation?: ExtendedContinuationHandler;
+  private readonly verifyCreatedPr?: ActionExecutorDeps['verifyCreatedPr'];
   private readonly onReposUpdated?: (repos: ReposConfig) => void;
   private readonly now: () => number;
   private readonly inflightByIdemKey = new Map<string, Promise<ExecuteResponse>>();
@@ -733,6 +904,7 @@ export class ActionExecutor {
     this.worktree = deps.worktree;
     this.freshness = deps.freshness;
     this.continuation = deps.continuation;
+    this.verifyCreatedPr = deps.verifyCreatedPr;
     this.onReposUpdated = deps.onReposUpdated;
     this.now = deps.now ?? (() => Date.now());
   }
@@ -924,18 +1096,28 @@ export class ActionExecutor {
           const headSha = String(
             p.head_sha ?? card.detail.candidate_sha ?? card.detail.freshness?.candidate_sha ?? '',
           ).trim();
+          const worktreePath = String(p.worktree_path ?? card.detail.worktree_path ?? '').trim();
           if (!branch) {
             throw new Error(`${op.op} requires branch`);
           }
           if (!headSha) {
             throw new Error(`${op.op} requires reviewed candidate head_sha`);
           }
+          // R4-08: Require worktree_path + WorktreePort.pushRefspec + WorktreePort.remoteHeadSha in prevalidation!
+          if (!worktreePath) {
+            throw new Error(`${op.op} requires worktree_path for exact-SHA verified push`);
+          }
+          if (!this.worktree || !this.worktree.pushRefspec || !this.worktree.remoteHeadSha) {
+            throw new Error(
+              `${op.op} requires WorktreePort.pushRefspec and WorktreePort.remoteHeadSha for exact-SHA verified push`,
+            );
+          }
           break;
         }
         case 'meego.comment': {
           const url = String(p.url ?? card.detail.meego_url ?? '').trim();
-          const comment = (resolved.comment?.effective ?? '').trim();
-          if (!url || !comment) {
+          const comment = resolved.comment?.effective ?? '';
+          if (!url || !comment.trim()) {
             throw new Error('meego.comment requires url and explicit comment text');
           }
           break;
@@ -957,16 +1139,27 @@ export class ActionExecutor {
               `mitigation.revert_pr requires a resolved commit SHA (got "${commit || '(empty)'}")`,
             );
           }
+          const serviceId = String(p.service_id ?? card.detail.service_id ?? '');
+          const svc = this.repos.services.find((s) => s.id === serviceId);
+          const repoPath = expandHome(String(p.repo_path ?? card.detail.repo_path ?? svc?.repo ?? '')).trim();
+          if (!repoPath) {
+            throw new Error('mitigation.revert_pr requires repo_path');
+          }
+          if (!this.worktree || !this.worktree.pushRefspec || !this.worktree.remoteHeadSha) {
+            throw new Error(
+              'mitigation.revert_pr requires WorktreePort.pushRefspec and WorktreePort.remoteHeadSha',
+            );
+          }
           break;
         }
         case 'todo.create': {
-          const title = (resolved.title?.effective ?? '').trim();
-          if (!title) {
+          const title = resolved.title?.effective ?? '';
+          if (!title.trim()) {
             throw new Error('todo.create requires non-empty title');
           }
           if (p.due !== undefined && p.due !== null && String(p.due).trim() !== '') {
             const normalizedDue = normalizeTodoDue(p.due, nowMs, tz);
-            if (!normalizedDue || !LARK_DIRECT_DUE_RE.test(normalizedDue)) {
+            if (!normalizedDue || !isValidDirectLarkDue(normalizedDue)) {
               throw new Error(`todo.create has invalid due value: "${String(p.due)}"`);
             }
           }
@@ -1082,9 +1275,10 @@ export class ActionExecutor {
     try {
       const f = card.detail.freshness ?? {};
 
-      // 1. Alert recovered check
-      if (card.detail.alert_recovered === true) {
-        return { status: 'stale', reason: '告警已自动恢复' };
+      // 1. R4-03: Authoritative alert-recovered / episode-generation check in SQLite!
+      const alertFresh = this.db.checkCardAlertFreshness(card);
+      if (!alertFresh.fresh) {
+        return { status: 'stale', reason: alertFresh.reason };
       }
 
       // 2. Self-reply check (human already replied in Feishu)
@@ -1570,13 +1764,39 @@ export class ActionExecutor {
         };
       }
 
-      // P0-01 Phase 2: Atomic gate right BEFORE the first side effect!
+      // P0-01 Phase 2 & R4-03: Atomic gate right BEFORE the first side effect (including alert recovery/episode check)!
+      const shouldCheckAlertFreshness = !pinnedOps.every((o) => SKIP_FRESHNESS_OPS.has(o.op));
       const promotion = this.db.promotePendingDecisionToExecuting(
         ledgerId,
         pinnedCard.thread_key,
         pinnedCard.payload_sha,
+        { checkAlertFreshness: shouldCheckAlertFreshness, now: this.now() },
       );
       if (!promotion.promoted) {
+        if (promotion.staleAlert && promotion.card) {
+          this.bus.emit({
+            type: 'card.state',
+            thread_key: promotion.card.thread_key,
+            state: 'collapsed',
+            reason: promotion.staleReason,
+            outcome: 'failed',
+          });
+          this.bus.emit({ type: 'card.upsert', card: promotion.card });
+          if (promotion.card.feishu_msg_id) {
+            void this.cards.scheduleFeishuPatch(promotion.card.feishu_msg_id, promotion.card.thread_key);
+          }
+          return {
+            ok: false,
+            collapsed: true,
+            collapse_reason: promotion.staleReason,
+            superseded: true,
+            ledger_id: ledgerId,
+            outcome: 'failed',
+            receipt: { collapsed: true, reason: promotion.staleReason },
+            card: promotion.card,
+            error: promotion.staleReason,
+          };
+        }
         return {
           ok: false,
           superseded: true,
@@ -1860,17 +2080,20 @@ export class ActionExecutor {
     }
   }
 
+  /**
+   * R4-12: Uses `lark-cli 1.0.50`-supported `im +messages-mget --message-ids <id> --as user --json`,
+   * matching the exact returned message ID and validating its `oc_...` `chat_id`.
+   */
   async lookupCanonicalChatIdForMessage(messageId: string): Promise<string | undefined> {
     if (!this.runner || !messageId) return undefined;
     try {
       const args = [
         'im',
-        'messages',
-        'get',
+        '+messages-mget',
+        '--message-ids',
+        messageId,
         '--as',
         'user',
-        '--params',
-        JSON.stringify({ message_id: messageId }),
         '--json',
       ];
       if (this.triggers.feishu.app_profile) {
@@ -1878,13 +2101,35 @@ export class ActionExecutor {
       }
       const res = await this.runner.run('lark-cli', args, { timeoutMs: 10_000 });
       if (res.code !== 0 || res.timedOut) return undefined;
-      const parsed = parseJsonOrText(res.stdout);
-      const direct = extractStringField(parsed, ['chat_id']);
-      if (direct && direct.startsWith('oc_')) return direct;
-      const items = (parsed.data as Record<string, unknown> | undefined)?.items;
-      if (Array.isArray(items) && items[0] && typeof items[0] === 'object') {
-        const cid = extractStringField(items[0] as Record<string, unknown>, ['chat_id']);
-        if (cid && cid.startsWith('oc_')) return cid;
+      const parsed = parseStrictJsonObject(res.stdout);
+      if (!parsed) return undefined;
+
+      const candidateArrays: unknown[] = [
+        parsed.items,
+        parsed.messages,
+        (parsed.data as Record<string, unknown> | undefined)?.items,
+        (parsed.data as Record<string, unknown> | undefined)?.messages,
+      ];
+      const records: Record<string, unknown>[] = [];
+      for (const arr of candidateArrays) {
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              records.push(item as Record<string, unknown>);
+            }
+          }
+        }
+      }
+      if (records.length === 0) {
+        records.push(parsed);
+      }
+      for (const rec of records) {
+        const recMsgId = extractStringField(rec, ['message_id', 'msg_id', 'id']);
+        if (recMsgId && recMsgId !== messageId) continue;
+        const cid = extractStringField(rec, ['chat_id']);
+        if (cid && cid.startsWith('oc_')) {
+          return cid;
+        }
       }
     } catch {
       // Best-effort lookup only.
@@ -1937,17 +2182,174 @@ export class ActionExecutor {
     });
     const bin = parts[0];
     if (!bin) throw new Error('Invalid repos.defaults.pr_create template');
-    const args = parts.slice(1);
-    // R3-10: Ensure `gh pr create` ALWAYS pins `--head <branch>` and `--base <baseBranch>` explicitly!
-    if (bin === 'gh' && args[0] === 'pr' && args[1] === 'create') {
-      if (!args.includes('--head') && !args.includes('-H')) {
-        args.push('--head', branch);
+    const rawArgs = parts.slice(1);
+    // R3-10 & R4-08: Strip ANY pre-configured/conflicting `--head`/`-H`/`--base`/`-B` flags from template
+    // and ALWAYS enforce the exact approved `branch` & `baseBranch`!
+    const sanitized: string[] = [];
+    for (let i = 0; i < rawArgs.length; i += 1) {
+      const arg = rawArgs[i]!;
+      if (arg === '--head' || arg === '-H' || arg === '--base' || arg === '-B') {
+        i += 1; // skip paired value
+        continue;
       }
-      if (!args.includes('--base') && !args.includes('-B')) {
-        args.push('--base', baseBranch);
+      if (
+        arg.startsWith('--head=') ||
+        arg.startsWith('--base=') ||
+        (arg.startsWith('-H') && arg.length > 2) ||
+        (arg.startsWith('-B') && arg.length > 2)
+      ) {
+        continue;
       }
+      sanitized.push(arg);
     }
-    return { bin, args };
+    if (bin === 'gh' && sanitized[0] === 'pr' && sanitized[1] === 'create') {
+      sanitized.push('--head', branch, '--base', baseBranch);
+    }
+    return { bin, args: sanitized };
+  }
+
+  /**
+   * R4-08: Reads back and verifies the created PR's repository, head ref/SHA, base ref, and PR number
+   * whenever `pr_create` stdout (e.g. default plain URL output) does not already contain all verified fields.
+   * Any readback error or mismatch AFTER PR creation throws `UnknownOutcomeError` (`outcome: 'unknown'`)!
+   */
+  private async verifyCreatedPrReceipt(params: {
+    bin: string;
+    parsed: ParsedPrReceiptDetails;
+    cwd?: string;
+    expectedRepoSlug?: string;
+    expectedHeadRef: string;
+    expectedBaseRef: string;
+    expectedHeadSha?: string;
+  }): Promise<ParsedPrReceiptDetails> {
+    const {
+      bin,
+      parsed,
+      cwd,
+      expectedRepoSlug,
+      expectedHeadRef,
+      expectedBaseRef,
+      expectedHeadSha,
+    } = params;
+
+    const repoOk =
+      !expectedRepoSlug ||
+      (Boolean(parsed.repo_slug) && parsed.repo_slug === expectedRepoSlug.toLowerCase());
+    const headRefOk = parsed.head_ref === expectedHeadRef;
+    const baseRefOk = parsed.base_ref === expectedBaseRef;
+    const headShaOk =
+      !expectedHeadSha ||
+      (Boolean(parsed.head_sha) &&
+        parsed.head_sha!.toLowerCase() === expectedHeadSha.toLowerCase());
+
+    if (repoOk && headRefOk && baseRefOk && headShaOk) {
+      return parsed;
+    }
+
+    let metaObj: Record<string, unknown> | null = null;
+    try {
+      if (this.verifyCreatedPr) {
+        metaObj = await this.verifyCreatedPr({
+          bin,
+          pr_id: parsed.pr_id,
+          pr_url: parsed.pr_url,
+          cwd,
+        });
+      } else if (bin === 'gh') {
+        const res = await this.runCommandRaw(
+          'gh',
+          [
+            'pr',
+            'view',
+            parsed.pr_url || parsed.pr_id,
+            '--json',
+            'number,url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner',
+          ],
+          { cwd, timeoutMs: 20_000 },
+        );
+        if (res.timedOut || res.code !== 0) {
+          throw new UnknownOutcomeError(
+            `PR created (${parsed.pr_url || parsed.pr_id}) but gh pr view readback failed (code=${res.code})`,
+            { pr_id: parsed.pr_id, pr_url: parsed.pr_url, stderr: res.stderr, stdout: res.stdout },
+          );
+        }
+        metaObj = parseStrictJsonObject(res.stdout);
+      }
+    } catch (err) {
+      if (err instanceof UnknownOutcomeError) throw err;
+      throw new UnknownOutcomeError(
+        `PR created (${parsed.pr_url || parsed.pr_id}) but readback verification threw: ${err instanceof Error ? err.message : String(err)}`,
+        { pr_id: parsed.pr_id, pr_url: parsed.pr_url },
+      );
+    }
+
+    if (!metaObj) {
+      throw new UnknownOutcomeError(
+        `PR created (${parsed.pr_url || parsed.pr_id}) but could not read back verified PR metadata`,
+        { pr_id: parsed.pr_id, pr_url: parsed.pr_url },
+      );
+    }
+
+    const readUrl = extractStringField(metaObj, ['pr_url', 'url', 'html_url']);
+    const readUrlDetails = readUrl ? extractPrUrlDetails(readUrl) : null;
+    if (readUrl && !readUrlDetails) {
+      throw new UnknownOutcomeError('PR readback returned non-PR URL', {
+        pr_id: parsed.pr_id,
+        read_url: readUrl,
+      });
+    }
+    const readNumber = extractStringField(metaObj, ['number', 'pr_number', 'merge_request_iid', 'iid']);
+    if (readNumber && readNumber !== parsed.pr_id) {
+      throw new UnknownOutcomeError(
+        `PR readback number mismatch: created ${parsed.pr_id}, readback ${readNumber}`,
+        { pr_id: parsed.pr_id, read_number: readNumber },
+      );
+    }
+    if (readUrlDetails && readUrlDetails.pr_id !== parsed.pr_id) {
+      throw new UnknownOutcomeError(
+        `PR readback URL number mismatch: created ${parsed.pr_id}, readback ${readUrlDetails.pr_id}`,
+        { pr_id: parsed.pr_id, read_url: readUrl },
+      );
+    }
+
+    const meta = extractPrMetaFromJson(metaObj);
+    const verifiedRepo = readUrlDetails?.repo_slug ?? meta.repoSlug ?? parsed.repo_slug;
+    if (expectedRepoSlug && verifiedRepo !== expectedRepoSlug.toLowerCase()) {
+      throw new UnknownOutcomeError(
+        `PR readback repo mismatch: expected ${expectedRepoSlug}, got ${verifiedRepo ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_repo: expectedRepoSlug, got_repo: verifiedRepo },
+      );
+    }
+    if (meta.headRef !== expectedHeadRef) {
+      throw new UnknownOutcomeError(
+        `PR readback headRef mismatch: expected ${expectedHeadRef}, got ${meta.headRef ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_head: expectedHeadRef, got_head: meta.headRef },
+      );
+    }
+    if (meta.baseRef !== expectedBaseRef) {
+      throw new UnknownOutcomeError(
+        `PR readback baseRef mismatch: expected ${expectedBaseRef}, got ${meta.baseRef ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_base: expectedBaseRef, got_base: meta.baseRef },
+      );
+    }
+    if (
+      expectedHeadSha &&
+      (!meta.headSha || meta.headSha.toLowerCase() !== expectedHeadSha.toLowerCase())
+    ) {
+      throw new UnknownOutcomeError(
+        `PR readback headRefOid mismatch: expected ${expectedHeadSha}, got ${meta.headSha ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_sha: expectedHeadSha, got_sha: meta.headSha },
+      );
+    }
+
+    return {
+      ...parsed,
+      pr_url: readUrlDetails?.pr_url ?? parsed.pr_url,
+      repo_slug: verifiedRepo,
+      head_ref: meta.headRef,
+      head_sha: meta.headSha,
+      base_ref: meta.baseRef,
+    };
   }
 
   private async executeSingleOp(
@@ -2140,54 +2542,63 @@ export class ActionExecutor {
           throw new Error(`${op.op} requires branch and head_sha`);
         }
 
-        // R3-10: Require BOTH `pushRefspec` AND `remoteHeadSha` — NEVER claim `verified_remote: true` without remote readback!
-        if (this.worktree && worktreePath) {
-          if (!this.worktree.pushRefspec || !this.worktree.remoteHeadSha) {
-            throw new Error(
-              `${op.op} requires WorktreePort.pushRefspec and WorktreePort.remoteHeadSha for exact-SHA verified push`,
-            );
-          }
-          await this.worktree.fetch(repoPath || worktreePath);
-          const actualSha = await this.worktree.headSha(worktreePath);
-          if (actualSha !== expectedHeadSha) {
-            throw new Error(
-              `Candidate head_sha changed before push: expected ${expectedHeadSha}, got ${actualSha}`,
-            );
-          }
-          const dry = await this.worktree.rebaseDryRun(worktreePath, baseBranch);
-          if (!dry.ok) {
-            throw new Error(`Rebase conflict before push: ${dry.conflicts.join(', ')}`);
-          }
-
-          await this.worktree.pushRefspec(worktreePath, expectedHeadSha, branch);
-
-          const remoteSha = await this.worktree.remoteHeadSha(worktreePath, branch);
-          if (!remoteSha || remoteSha.toLowerCase() !== expectedHeadSha.toLowerCase()) {
-            throw new UnknownOutcomeError(
-              `Remote refs/heads/${branch} SHA mismatch after push: expected ${expectedHeadSha}, got ${remoteSha ?? '(missing)'}`,
-              { branch, expected_sha: expectedHeadSha, remote_sha: remoteSha },
-            );
-          }
-
-          // Persist verified push receipt into ledger BEFORE invoking pr_create!
-          const pushedList = Array.isArray(batchCtx.receipt.pushed_branches)
-            ? (batchCtx.receipt.pushed_branches as Record<string, unknown>[])
-            : [];
-          pushedList.push({
-            branch,
-            base_branch: baseBranch,
-            head_sha: expectedHeadSha,
-            remote_sha: remoteSha,
-            worktree_path: worktreePath,
-            verified_remote: true,
-          });
-          batchCtx.receipt.pushed_branches = pushedList;
-          this.db.updateLedgerResult(batchCtx.ledgerId, {
-            outcome: 'unknown',
-            receipt: batchCtx.receipt,
-            claim_status: 'executing',
-          });
+        // R3-10 & R4-08: Unconditionally require worktree_path + pushRefspec + remoteHeadSha (NEVER skip verified push!)
+        if (!worktreePath) {
+          throw new Error(`${op.op} requires worktree_path for exact-SHA verified push`);
         }
+        if (!this.worktree || !this.worktree.pushRefspec || !this.worktree.remoteHeadSha) {
+          throw new Error(
+            `${op.op} requires WorktreePort.pushRefspec and WorktreePort.remoteHeadSha for exact-SHA verified push`,
+          );
+        }
+        await this.worktree.fetch(repoPath || worktreePath);
+        const actualSha = await this.worktree.headSha(worktreePath);
+        if (actualSha !== expectedHeadSha) {
+          throw new Error(
+            `Candidate head_sha changed before push: expected ${expectedHeadSha}, got ${actualSha}`,
+          );
+        }
+        const dry = await this.worktree.rebaseDryRun(worktreePath, baseBranch);
+        if (!dry.ok) {
+          throw new Error(`Rebase conflict before push: ${dry.conflicts.join(', ')}`);
+        }
+
+        await this.worktree.pushRefspec(worktreePath, expectedHeadSha, branch);
+
+        let remoteSha: string | null;
+        try {
+          remoteSha = await this.worktree.remoteHeadSha(worktreePath, branch);
+        } catch (err) {
+          throw new UnknownOutcomeError(
+            `Remote refs/heads/${branch} readback threw after push: ${err instanceof Error ? err.message : String(err)}`,
+            { branch, expected_sha: expectedHeadSha },
+          );
+        }
+        if (!remoteSha || remoteSha.toLowerCase() !== expectedHeadSha.toLowerCase()) {
+          throw new UnknownOutcomeError(
+            `Remote refs/heads/${branch} SHA mismatch after push: expected ${expectedHeadSha}, got ${remoteSha ?? '(missing)'}`,
+            { branch, expected_sha: expectedHeadSha, remote_sha: remoteSha },
+          );
+        }
+
+        // Persist verified push receipt into ledger BEFORE invoking pr_create!
+        const pushedList = Array.isArray(batchCtx.receipt.pushed_branches)
+          ? (batchCtx.receipt.pushed_branches as Record<string, unknown>[])
+          : [];
+        pushedList.push({
+          branch,
+          base_branch: baseBranch,
+          head_sha: expectedHeadSha,
+          remote_sha: remoteSha,
+          worktree_path: worktreePath,
+          verified_remote: true,
+        });
+        batchCtx.receipt.pushed_branches = pushedList;
+        this.db.updateLedgerResult(batchCtx.ledgerId, {
+          outcome: 'unknown',
+          receipt: batchCtx.receipt,
+          claim_status: 'executing',
+        });
 
         const expectedRepoSlug =
           (typeof p.repo_slug === 'string' && p.repo_slug.trim() ? p.repo_slug.trim().toLowerCase() : undefined) ??
@@ -2205,10 +2616,11 @@ export class ActionExecutor {
             const res = await this.runCommandStrict(bin, args, {
               cwd: worktreePath || undefined,
             });
-            const parsedReceipt = parsePrCreateReceipt(res.stdout, {
+            const parsedReceipt = parsePrCreateReceiptDetails(res.stdout, {
               expectedRepoSlug,
               expectedHeadRef: branch,
               expectedBaseRef: baseBranch,
+              expectedHeadSha,
             });
             if (!parsedReceipt) {
               throw new UnknownOutcomeError(
@@ -2216,8 +2628,17 @@ export class ActionExecutor {
                 { branch, base_branch: baseBranch, stdout: res.stdout },
               );
             }
-            prId = parsedReceipt.pr_id;
-            prUrl = parsedReceipt.pr_url;
+            const verifiedReceipt = await this.verifyCreatedPrReceipt({
+              bin,
+              parsed: parsedReceipt,
+              cwd: worktreePath || undefined,
+              expectedRepoSlug,
+              expectedHeadRef: branch,
+              expectedBaseRef: baseBranch,
+              expectedHeadSha,
+            });
+            prId = verifiedReceipt.pr_id;
+            prUrl = verifiedReceipt.pr_url;
           }
 
           if (op.op === 'git.push_pr') {
@@ -2257,10 +2678,11 @@ export class ActionExecutor {
       }
 
       case 'meego.comment': {
-        // P1-08 & R3-08: Capture code + stdout together; respect `parsed.uncertain === true` as ledger `unknown`!
+        // P1-08, R3-08, R4-07 & R4-25: Capture code + stdout together; respect `uncertain === true || status === 'uncertain'`;
+        // validate nonblank separately and pass the EXACT verbatim comment string!
         const url = String(p.url ?? card.detail.meego_url ?? '').trim();
-        const comment = (resolvedStrs.comment?.effective ?? '').trim();
-        if (!url || !comment) {
+        const comment = resolvedStrs.comment?.effective ?? '';
+        if (!url || !comment.trim()) {
           throw new Error('meego.comment requires url and explicit comment');
         }
         const args = [
@@ -2277,7 +2699,7 @@ export class ActionExecutor {
           throw new UnknownOutcomeError('meego.comment timed out', { url, timedOut: true });
         }
         const parsed = parseStrictJsonObject(res.stdout);
-        if (parsed?.uncertain === true) {
+        if (parsed?.uncertain === true || parsed?.status === 'uncertain') {
           throw new UnknownOutcomeError(
             `meego.comment uncertain outcome: ${String(parsed.reason ?? 'write_attempted_no_receipt')}`,
             { url, raw: parsed },
@@ -2344,7 +2766,7 @@ export class ActionExecutor {
           throw new UnknownOutcomeError('meego.transition timed out', { url, expected: targetState, timedOut: true });
         }
         const parsed = parseStrictJsonObject(res.stdout);
-        if (parsed?.uncertain === true) {
+        if (parsed?.uncertain === true || parsed?.status === 'uncertain') {
           throw new UnknownOutcomeError(
             `meego.transition uncertain outcome: ${String(parsed.reason ?? 'write_attempted_no_receipt')}`,
             { url, expected: targetState, raw: parsed },
@@ -2431,7 +2853,15 @@ export class ActionExecutor {
 
           await this.worktree.pushRefspec(tempWtPath, revertSha, revertBranch);
 
-          const remoteSha = await this.worktree.remoteHeadSha(tempWtPath, revertBranch);
+          let remoteSha: string | null;
+          try {
+            remoteSha = await this.worktree.remoteHeadSha(tempWtPath, revertBranch);
+          } catch (err) {
+            throw new UnknownOutcomeError(
+              `mitigation.revert_pr remote readback threw after push: ${err instanceof Error ? err.message : String(err)}`,
+              { branch: revertBranch, expected_sha: revertSha },
+            );
+          }
           if (!remoteSha || remoteSha.toLowerCase() !== revertSha.toLowerCase()) {
             throw new UnknownOutcomeError(
               `mitigation.revert_pr remote SHA mismatch after push: expected ${revertSha}, got ${remoteSha ?? '(missing)'}`,
@@ -2465,10 +2895,11 @@ export class ActionExecutor {
           );
           const { bin, args } = this.buildPrCreateArgv(prTitle, bodyFile, revertBranch, baseBranch);
           const res = await this.runCommandStrict(bin, args, { cwd: tempWtPath });
-          const parsedReceipt = parsePrCreateReceipt(res.stdout, {
+          const parsedReceipt = parsePrCreateReceiptDetails(res.stdout, {
             expectedRepoSlug,
             expectedHeadRef: revertBranch,
             expectedBaseRef: baseBranch,
+            expectedHeadSha: revertSha,
           });
           if (!parsedReceipt) {
             throw new UnknownOutcomeError('mitigation.revert_pr missing or unverified PR ID/URL in receipt', {
@@ -2476,6 +2907,15 @@ export class ActionExecutor {
               stdout: res.stdout,
             });
           }
+          const verifiedReceipt = await this.verifyCreatedPrReceipt({
+            bin,
+            parsed: parsedReceipt,
+            cwd: tempWtPath,
+            expectedRepoSlug,
+            expectedHeadRef: revertBranch,
+            expectedBaseRef: baseBranch,
+            expectedHeadSha: revertSha,
+          });
 
           return {
             receipt: {
@@ -2483,8 +2923,8 @@ export class ActionExecutor {
               revert_sha: revertSha,
               branch: revertBranch,
               base_branch: baseBranch,
-              pr_id: parsedReceipt.pr_id,
-              pr_url: parsedReceipt.pr_url,
+              pr_id: verifiedReceipt.pr_id,
+              pr_url: verifiedReceipt.pr_url,
               reverted: true,
             },
           };
@@ -2525,9 +2965,9 @@ export class ActionExecutor {
       }
 
       case 'todo.create': {
-        // P1-16 & R3-29: Strict `lark-cli 1.0.50` due format + DST-accurate offset + strict task_guid receipt!
-        const title = (resolvedStrs.title?.effective ?? '').trim();
-        if (!title) {
+        // P1-16, R3-29, R4-20 & R4-25: Strict due format + DST-accurate offset + exact verbatim title + strict task_guid receipt!
+        const title = resolvedStrs.title?.effective ?? '';
+        if (!title.trim()) {
           throw new Error('todo.create requires non-empty title');
         }
         const tz = this.triggers.active_hours.timezone ?? 'Asia/Shanghai';
@@ -2678,8 +3118,8 @@ export class ActionExecutor {
       }
 
       case 'memory.apply_style': {
-        const rule = (resolvedStrs.rule?.effective ?? '').trim();
-        if (!rule) {
+        const rule = resolvedStrs.rule?.effective ?? '';
+        if (!rule.trim()) {
           throw new Error('memory.apply_style requires rule');
         }
         const userMdPath = join(this.stateDir, 'memory', 'USER.md');
@@ -2803,6 +3243,7 @@ export class ActionExecutor {
           jobId,
           option,
           req.edits as Record<string, unknown> | undefined,
+          { opParams: p, card, payloadSha: card.payload_sha },
         );
         if (contRes && contRes.ok === false) {
           throw new ContinuationFailureError(
@@ -2824,6 +3265,7 @@ export class ActionExecutor {
           jobId,
           choice,
           req.edits as Record<string, unknown> | undefined,
+          { opParams: p, card, payloadSha: card.payload_sha },
         );
         if (contRes && contRes.ok === false) {
           throw new ContinuationFailureError(
@@ -2946,20 +3388,47 @@ export class ActionExecutor {
     const idemKey = computeIdemKey(card.thread_key, primary.id, card.payload_sha, null);
     const ledgerId = `led_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
 
-    const claimed = this.db.transaction(() => {
+    type GrantClaimResult =
+      | { status: 'claimed' }
+      | { status: 'rejected' }
+      | { status: 'stale_alert'; reason: string; card: Card | null };
+
+    const claimResult = this.db.transaction((): GrantClaimResult => {
       const latest = this.db.getCard(card.thread_key);
       if (!latest || latest.state !== 'open' || latest.payload_sha !== card.payload_sha) {
-        return false;
+        return { status: 'rejected' };
+      }
+      // R4-03: Atomically verify alert recovery / episode generation inside the Grant claim transaction!
+      const alertFresh = this.db.checkCardAlertFreshness(latest);
+      if (!alertFresh.fresh) {
+        this.db.updateCardState(
+          latest.thread_key,
+          'collapsed',
+          {
+            collapse_reason: alertFresh.reason,
+            ...(alertFresh.recovered ? { alert_recovered: true } : {}),
+            last_outcome: 'failed',
+          },
+          now,
+          undefined,
+          latest.payload_sha,
+          true,
+        );
+        return {
+          status: 'stale_alert',
+          reason: alertFresh.reason,
+          card: this.db.getCard(latest.thread_key),
+        };
       }
       if (
         this.db.getLedgerByIdemKey(idemKey) ||
         this.db.getLedgerForRevision(card.thread_key, card.payload_sha)
       ) {
-        return false;
+        return { status: 'rejected' };
       }
       const consumed = this.db.consumeAllGrantQuotas(requiredGrants, now);
       if (!consumed) {
-        return false;
+        return { status: 'rejected' };
       }
       const inserted = this.db.insertLedgerIdempotent({
         id: ledgerId,
@@ -2977,10 +3446,27 @@ export class ActionExecutor {
         claim_status: 'executing',
         record_kind: 'decision',
       });
-      return inserted.inserted;
+      return inserted.inserted ? { status: 'claimed' } : { status: 'rejected' };
     });
 
-    if (!claimed) {
+    if (claimResult.status === 'stale_alert') {
+      if (claimResult.card) {
+        this.bus.emit({
+          type: 'card.state',
+          thread_key: claimResult.card.thread_key,
+          state: 'collapsed',
+          reason: claimResult.reason,
+          outcome: 'failed',
+        });
+        this.bus.emit({ type: 'card.upsert', card: claimResult.card });
+        if (claimResult.card.feishu_msg_id) {
+          void this.cards.scheduleFeishuPatch(claimResult.card.feishu_msg_id, claimResult.card.thread_key);
+        }
+      }
+      return null;
+    }
+
+    if (claimResult.status !== 'claimed') {
       return null;
     }
 

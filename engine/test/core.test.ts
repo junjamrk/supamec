@@ -904,12 +904,29 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
     let freshnessStatus: 'unavailable' | 'fresh' = 'unavailable';
     const pushedBranches: string[] = [];
     const revertedCommits: string[] = [];
+    let lastPrHead = '';
+    let lastPrBase = 'main';
     const { runner, calls } = makeMockRunner((cmd, args) => {
       if (cmd === 'gh' && args.includes('create')) {
         if (failPrCreate) {
           return { code: 1, stdout: '', stderr: 'gh api rate limit' };
         }
+        lastPrHead = args[args.indexOf('--head') + 1] ?? '';
+        lastPrBase = args[args.indexOf('--base') + 1] ?? 'main';
         return { code: 0, stdout: JSON.stringify({ pr_id: '555', url: 'https://example/pull/555' }), stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 555,
+            url: 'https://example/pull/555',
+            headRefName: lastPrHead,
+            headRefOid: 'feedface9999',
+            baseRefName: lastPrBase,
+          }),
+          stderr: '',
+        };
       }
       if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
         return { code: 0, stdout: JSON.stringify({ message_id: 'om_outbound_anchor_99' }), stderr: '' };
@@ -1426,12 +1443,29 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
       if (releaseProbe) releaseProbe();
     };
     let pauseFreshness = false;
+    let lastR2PrHead = '';
+    let lastR2PrBase = 'main';
     const { runner, calls } = makeMockRunner((cmd, args) => {
       if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
         return { code: 0, stdout: JSON.stringify({ message_id: 'om_r2_sent' }), stderr: '' };
       }
       if (cmd === 'gh' && args.includes('create')) {
+        lastR2PrHead = args[args.indexOf('--head') + 1] ?? '';
+        lastR2PrBase = args[args.indexOf('--base') + 1] ?? 'main';
         return { code: 0, stdout: 'https://github.com/org/repo/pull/42\n', stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 42,
+            url: 'https://github.com/org/repo/pull/42',
+            headRefName: lastR2PrHead,
+            headRefOid: 'deadbeef1234',
+            baseRefName: lastR2PrBase,
+          }),
+          stderr: '',
+        };
       }
       return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
     });
@@ -1638,6 +1672,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
                   grant_kind: 'git.draft_pr',
                   target: 'svc-pr-edit',
                   params: {
+                    worktree_path: tmpdir(),
                     branch: `spy/fix-${i}`,
                     head_sha: 'deadbeef1234',
                     body: 'Original generated PR body',
@@ -1739,9 +1774,26 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
     let meegoDeleteStdout = JSON.stringify({ ok: true, deleted: true, comment_id: 'cmt_99' });
     let slowDeleteCount = 0;
 
+    let lastP1PrHead = '';
+    let lastP1PrBase = 'main';
     const { runner, calls } = makeMockRunner(async (cmd, args) => {
       if (cmd === 'gh' && args.includes('create')) {
+        lastP1PrHead = args[args.indexOf('--head') + 1] ?? '';
+        lastP1PrBase = args[args.indexOf('--base') + 1] ?? 'main';
         return { code: 0, stdout: 'https://github.com/org/repo/pull/42\n', stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 42,
+            url: 'https://github.com/org/repo/pull/42',
+            headRefName: lastP1PrHead,
+            headRefOid: 'aabbccdd11223344556677889900aabbccdd1122',
+            baseRefName: lastP1PrBase,
+          }),
+          stderr: '',
+        };
       }
       if (cmd === 'lark-cli' && args.includes('+messages-send')) {
         return {
@@ -2249,9 +2301,26 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
     const gate = new Gate(db, triggers);
 
     let throwOnGitFreshness = true;
+    let lastR3Head = '';
+    let lastR3Base = 'main';
     const { runner } = makeMockRunner((cmd, args) => {
       if (cmd === 'gh' && args.includes('create')) {
+        lastR3Head = args[args.indexOf('--head') + 1] ?? '';
+        lastR3Base = args[args.indexOf('--base') + 1] ?? 'main';
         return { code: 0, stdout: 'https://github.com/org/repo/pull/307\n', stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 307,
+            url: 'https://github.com/org/repo/pull/307',
+            headRefName: lastR3Head,
+            headRefOid: 'abc123456789',
+            baseRefName: lastR3Base,
+          }),
+          stderr: '',
+        };
       }
       if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
         return { code: 0, stdout: JSON.stringify({ message_id: 'om_r3_ws' }), stderr: '' };
@@ -2590,12 +2659,31 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
       if (cmd === 'gh' && args.includes('create')) {
         return { code: 0, stdout: 'https://github.com/org/repo/pull/310\n', stderr: '' };
       }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 310,
+            url: 'https://github.com/org/repo/pull/310',
+            headRefName: 'spy/explicit-ref',
+            headRefOid: '112233445566',
+            baseRefName: 'release/v2',
+          }),
+          stderr: '',
+        };
+      }
       if (cmd === 'lark-cli' && args.includes('+messages-send')) {
         return { code: 0, stdout: JSON.stringify({ message_id: 'om_dm_unresolved_1' }), stderr: '' };
       }
-      if (cmd === 'lark-cli' && args.includes('messages') && args.includes('get')) {
+      if (cmd === 'lark-cli' && args.includes('+messages-mget')) {
         return messageGetChatId
-          ? { code: 0, stdout: JSON.stringify({ data: { items: [{ chat_id: messageGetChatId }] } }), stderr: '' }
+          ? {
+              code: 0,
+              stdout: JSON.stringify({
+                data: { items: [{ message_id: 'om_dm_unresolved_1', chat_id: messageGetChatId }] },
+              }),
+              stderr: '',
+            }
           : { code: 1, stdout: '', stderr: 'not_found' };
       }
       if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
@@ -2890,6 +2978,502 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
       assert.equal(finishedInflight.outcome, 'unknown');
     } finally {
       await httpSrv.close();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 4 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-01 (ChoiceContinuationContext), R4-03 (recovery blocks execute & grant auto-execute + upsertIfRecoveryCurrent), R4-06 (released idem_key retry after restart cancellation), R4-21 (attachFeishuMessage canonical patch on in-flight collapse), R4-24 (conditioned patchDetailMetadata), and R4-27 (finite fresh can_notify_at required)', async () => {
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    triggers.delivery.mac_heartbeat_stale_s = 20;
+    const { notifier, patched } = makeMockNotifier();
+    const cards = new CardStore(db, bus, { notifier, triggers });
+    const attention = new AttentionEngine(db, triggers);
+    const gate = new Gate(db, triggers);
+
+    const capturedChoiceCtx: Array<{ jobId: string; choice: string; opParams?: Record<string, unknown>; payloadSha?: string }> = [];
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
+        return { code: 0, stdout: JSON.stringify({ message_id: 'om_r4_rep' }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      continuation: {
+        async onChoice(jobId, choice, _edits, ctx) {
+          capturedChoiceCtx.push({ jobId, choice, opParams: ctx?.opParams, payloadSha: ctx?.payloadSha });
+          return { ok: true, outcome: 'ok' };
+        },
+      },
+    });
+
+    try {
+      // R4-01: job.choose forwards claimed op's immutable opParams + card + payloadSha into onChoice!
+      const pinnedTickets = [{ id: 'tA', title: 'Ticket A', service_id: 'risk-gateway' }];
+      const specCard = await cards.upsert({
+        thread_key: 'spec:r4_01_ctx',
+        job_id: 'job_r4_01',
+        type: 'choose',
+        channel: 'decide',
+        lines: ['Spec 审批'],
+        buttons: [
+          {
+            id: 'approve_spec',
+            label: '批准',
+            primary: true,
+            ops: [{ op: 'job.choose', params: { job_id: 'job_r4_01', choice: 'approve_spec', pinned_tickets: pinnedTickets, spec_markdown: '# Pinned' } }],
+          },
+        ],
+        detail: { scenario: 's5_spec', spec_markdown: '# Pinned' },
+      });
+      const ctxRes = await executor.execute({
+        thread_key: specCard.thread_key,
+        choice: 'approve_spec',
+        payload_sha: specCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(ctxRes.ok, true);
+      assert.equal(capturedChoiceCtx.length, 1);
+      assert.deepEqual(capturedChoiceCtx[0]?.opParams?.pinned_tickets, pinnedTickets);
+      assert.equal(capturedChoiceCtx[0]?.payloadSha, specCard.payload_sha);
+
+      // R4-03 Codex exact probe: publish owner-checked mitigation card -> mark fp recovered in SQLite -> execute() AND tryAutoExecuteWithGrant() MUST NOT run!
+      const tNow = Date.now();
+      const claim = gate.claimSingleFlight('fp_r4_03_probe', 'job_soc_probe', 's2_soc', tNow);
+      assert.equal(claim.claimed, true);
+      const mitCard = cards.upsertIfFingerprintOwned(
+        {
+          thread_key: 'soc:fp_r4_03_probe',
+          job_id: 'job_soc_probe',
+          type: 'choose',
+          channel: 'interrupt',
+          lines: ['【SOC·P0】限流恢复测试'],
+          buttons: [
+            {
+              id: 'mit',
+              label: '执行限流',
+              primary: true,
+              ops: [{ op: 'mitigation.cmd', params: { cmd: 'echo should-never-run' } }],
+            },
+          ],
+          detail: {
+            scenario: 's2_soc',
+            alert_fp: 'fp_r4_03_probe',
+            episode_gen: claim.record.episode_gen,
+            freshness: { alert_fp: 'fp_r4_03_probe', episode_gen: claim.record.episode_gen },
+          },
+        },
+        { fp: 'fp_r4_03_probe', jobId: 'job_soc_probe', episodeGen: claim.record.episode_gen },
+      )!;
+      assert.ok(mitCard !== null);
+
+      // Mark fingerprint recovered in SQLite (simulating recovery before fix lane drains!)
+      gate.cancelFingerprint('fp_r4_03_probe', tNow + 100);
+      const fpAfterRecover = db.getFingerprint('fp_r4_03_probe')!;
+      assert.ok(fpAfterRecover.recovered_at !== null);
+
+      const callsBeforeProbe = calls.length;
+      const execAfterRecover = await executor.execute({
+        thread_key: mitCard.thread_key,
+        choice: 'mit',
+        payload_sha: mitCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(execAfterRecover.ok, false);
+      assert.equal(execAfterRecover.collapsed, true);
+      assert.equal(calls.length, callsBeforeProbe, 'Recording mitigation MUST NOT run after fingerprint recovery!');
+      assert.equal(cards.get(mitCard.thread_key)?.state, 'collapsed');
+
+      // Also test Grant auto-execution against a recovered fingerprint!
+      for (let i = 0; i < 5; i += 1) {
+        db.recordGrantApprovalEvent(`gr4_${i}`, 'feishu.simple_reply', 'oc_soc_grant', true);
+      }
+      executor.grant('feishu.simple_reply', 'oc_soc_grant', { dailyCap: 5 });
+      const grantSocCard = await cards.upsert({
+        thread_key: 'soc:fp_r4_03_grant',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['告警回复'],
+        buttons: [
+          {
+            id: 'send',
+            label: '发',
+            primary: true,
+            ops: [{ op: 'feishu.reply', grant_kind: 'feishu.simple_reply', target: 'oc_soc_grant', params: { message_id: 'om_soc_1', text: '已确认' } }],
+          },
+        ],
+        detail: { alert_fp: 'fp_r4_03_probe', episode_gen: claim.record.episode_gen },
+      });
+      const grantAutoRes = await executor.tryAutoExecuteWithGrant(grantSocCard);
+      assert.equal(grantAutoRes, null, 'tryAutoExecuteWithGrant MUST NOT execute when alert_fp is recovered!');
+      assert.equal(calls.length, callsBeforeProbe);
+      assert.equal(cards.get(grantSocCard.thread_key)?.state, 'collapsed');
+
+      // Delayed recovery publication via upsertIfRecoveryCurrent MUST fail once a newer episode starts!
+      const recGen = fpAfterRecover.episode_gen;
+      const recAt = fpAfterRecover.recovered_at!;
+      gate.claimSingleFlight('fp_r4_03_probe', 'job_soc_ep2', 's2_soc', tNow + 5_000);
+      const staleRecCard = cards.upsertIfRecoveryCurrent(
+        {
+          thread_key: 'soc:fp_r4_03_probe',
+          type: 'report',
+          channel: 'digest',
+          lines: ['延迟恢复卡不应覆盖新周期'],
+          buttons: [{ id: 'ok', label: 'OK' }],
+        },
+        { fp: 'fp_r4_03_probe', episodeGen: recGen, recoveredAt: recAt },
+      );
+      assert.equal(staleRecCard, null);
+
+      // R4-06: Startup cancellation of stale pending decision releases idem_key so retrying EXACT same button/revision/edits succeeds!
+      const retryCard = await cards.upsert({
+        thread_key: 'feishu:oc_r4_06:1',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['重启后重试按钮'],
+        buttons: [
+          {
+            id: 'send',
+            label: '发送',
+            primary: true,
+            ops: [{ op: 'feishu.reply', params: { message_id: 'om_r4_06', text: '收到' } }],
+          },
+        ],
+        detail: { chat_id: 'oc_r4_06', message_id: 'om_r4_06', draft: '收到' },
+      });
+      const exactEdits = { draft: '收到，马上去看' };
+      const exactIdem = computeIdemKey(retryCard.thread_key, 'send', retryCard.payload_sha, exactEdits);
+      db.insertLedgerIdempotent({
+        id: 'led_r4_06_stale',
+        thread_key: retryCard.thread_key,
+        choice: 'send',
+        ops: retryCard.buttons[0]!.ops!,
+        payload_sha: retryCard.payload_sha,
+        idem_key: exactIdem,
+        via: 'web',
+        decided_at: tNow,
+        executed_at: null,
+        outcome: 'unknown',
+        receipt: { claiming: true },
+        undo: null,
+        claim_status: 'pending',
+        record_kind: 'decision',
+      });
+      assert.equal(db.cancelStalePendingDecisions('restart_r4_06'), 1);
+      const cancelledHist = db.getLedger('led_r4_06_stale')!;
+      assert.equal(cancelledHist.claim_status, 'cancelled');
+      assert.equal(cancelledHist.receipt.original_idem_key, exactIdem);
+      // Now retry EXACT same button, payload_sha, and edits!
+      const retriedAfterRestart = await executor.execute({
+        thread_key: retryCard.thread_key,
+        choice: 'send',
+        payload_sha: retryCard.payload_sha,
+        edits: exactEdits,
+        via: 'web',
+      });
+      assert.equal(retriedAfterRestart.ok, true);
+      assert.equal(retriedAfterRestart.deduped, undefined);
+
+      // R4-21: Local collapse while initial sendInterruptCard is in flight -> attachFeishuMessage enqueues canonical patch!
+      const c21 = await cards.upsert({
+        thread_key: 'soc:r4_21_delayed_send',
+        type: 'choose',
+        channel: 'interrupt',
+        lines: ['延迟发送测试'],
+        buttons: [{ id: 'ok', label: '确认', primary: true }],
+      });
+      const sentSha = c21.payload_sha;
+      await cards.collapse(c21.thread_key, '本地先折叠');
+      const patchedBefore = patched.length;
+      cards.attachFeishuMessage(c21.thread_key, 'om_r4_21_delayed', sentSha);
+      await cards.flushPatches();
+      assert.ok(patched.length > patchedBefore);
+      assert.equal(patched[patched.length - 1]?.messageId, 'om_r4_21_delayed');
+      assert.equal(patched[patched.length - 1]?.card.state, 'collapsed');
+
+      // R4-24: patchDetailMetadata conditioned on (expectedJobId, expectedPayloadSha) MUST NOT overwrite a newer card in same chat!
+      const newerCard = await cards.upsert({
+        thread_key: 'feishu:oc_r4_24',
+        job_id: 'job_newer',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['新消息草稿'],
+        buttons: [{ id: 'send', label: '发', primary: true }],
+      });
+      const stalePatchRes = cards.patchDetailMetadata(
+        'feishu:oc_r4_24',
+        { would_interrupt: true, calibration_pending: true },
+        { expectedJobId: 'job_older', expectedPayloadSha: newerCard.payload_sha },
+      );
+      assert.equal(stalePatchRes, null);
+      assert.equal(cards.get('feishu:oc_r4_24')?.detail.calibration_pending, undefined);
+
+      // R4-27: Fresh general heartbeat + can_notify:true + missing/stale can_notify_at MUST select 'remote'!
+      const nowT = Date.UTC(2026, 3, 15, 6, 0, 0);
+      assert.equal(
+        attention.selectDeliveryTarget(
+          { idle: 1, front_app: 'Safari', mic_busy: false, locked: false, focus: '', in_meeting: false, can_notify: true, updated_at: nowT },
+          nowT + 1_000,
+        ),
+        'remote',
+      );
+      // Simulate pre-upgrade DB: stale `can_notify='1'` row (at=nowT-60_000) + fresh `_updated_at` (at=nowT) and NO `can_notify_at` row!
+      db.raw().exec('DELETE FROM user_state');
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('can_notify', '1', nowT - 60_000);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('idle', '1', nowT);
+      db.raw().prepare('INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)').run('_updated_at', String(nowT), nowT);
+      assert.equal(attention.selectDeliveryTarget(undefined, nowT + 1_000), 'remote');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enforces R4-07 (Meego status:uncertain vs error), R4-08 (worktree prevalidation, conflicting --head/--base sanitization, thrown remoteHeadSha -> unknown, URL-only gh pr view readback mismatch -> unknown), R4-09 (contradictory JSON vs URL PR number -> unknown), R4-12 (+messages-mget & legacy ou_ waits), R4-20 (impossible date 2026-02-31 rejected before first op), and R4-25 (verbatim untrimmed todo/meego text)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r4-core2-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+
+    // R4-20: Calendar validation rejects impossible February dates & out-of-range offsets while keeping DST valid!
+    assert.equal(normalizeTodoDue('2026-02-31'), undefined);
+    assert.equal(normalizeTodoDue('2025-02-29'), undefined);
+    assert.equal(normalizeTodoDue('date:2026-02-31'), undefined);
+    assert.equal(normalizeTodoDue('2026-03-08T18:00:00+15:00'), undefined);
+    assert.equal(normalizeTodoDue('2026-03-08T18:00:00-04:00'), '2026-03-08T18:00:00-04:00');
+
+    // R4-09: Contradictory JSON vs URL PR number rejected; opaque node_id + matching number accepted!
+    assert.equal(parsePrCreateReceipt('{"number":19,"url":"https://github.com/org/repo/pull/42"}'), null);
+    assert.equal(parsePrCreateReceipt('{"pr_id":"19","url":"https://github.com/org/repo/pull/42"}'), null);
+    assert.deepEqual(
+      parsePrCreateReceipt('{"node_id":"PR_kwDO123","number":42,"url":"https://github.com/org/repo/pull/42"}'),
+      { pr_id: '42', pr_url: 'https://github.com/org/repo/pull/42' },
+    );
+
+    let prCreateStdout = 'https://github.com/org/repo/pull/42\n';
+    let prViewResult: CommandResult = {
+      code: 0,
+      stdout: JSON.stringify({
+        number: 42,
+        url: 'https://github.com/org/repo/pull/42',
+        headRefName: 'wrong-branch',
+        headRefOid: 'aabbccdd1122',
+        baseRefName: 'main',
+      }),
+      stderr: '',
+    };
+    let meegoOut: CommandResult = {
+      code: 1,
+      stdout: JSON.stringify({ ok: false, status: 'uncertain', uncertain: true, write_attempted: true, reason: 'http_error', http_status: 500 }),
+      stderr: '',
+    };
+    let throwRemoteSha = false;
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: prCreateStdout, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return prViewResult;
+      }
+      if (cmd === 'python3' && args[0]?.endsWith('meego_mutate.py')) {
+        return meegoOut;
+      }
+      if (cmd === 'lark-cli' && args.includes('+messages-mget')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              items: [
+                { message_id: 'om_other', chat_id: 'oc_wrong' },
+                { message_id: 'om_legacy_anchor', chat_id: 'oc_healed_legacy' },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'lark-cli' && args.includes('+create')) {
+        return { code: 0, stdout: JSON.stringify({ task_guid: 'tg_r4_25' }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    // Repos config with intentionally CONFLICTING `--head other --base old` in template (R4-08)!
+    const conflictingRepos = makeSampleRepos();
+    conflictingRepos.defaults.pr_create = 'gh pr create --draft --head other --base old --title {{title}} --body-file {{body_file}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const origRemoteSha = wt.remoteHeadSha!;
+    wt.remoteHeadSha = async (p, b) => {
+      if (throwRemoteSha) throw new Error('network_dropped_after_push');
+      return origRemoteSha(p, b);
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: conflictingRepos,
+      runner,
+      worktree: wt,
+    });
+
+    try {
+      // R4-07: Meego HTTP 500 `status: 'uncertain'` -> ledger `unknown`; HTTP 400 `status: 'error'` -> ledger `failed`!
+      const c500 = await cards.upsert({
+        thread_key: 'meego:r4_07_500',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['500 测试'],
+        buttons: [{ id: 'go', label: '评论', primary: true, ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', comment: '  exact comment  ' } }] }],
+      });
+      assert.equal((await executor.execute({ thread_key: c500.thread_key, choice: 'go', payload_sha: c500.payload_sha })).outcome, 'unknown');
+      // R4-25: Verify exact untrimmed `--comment` string was passed to meego_mutate.py!
+      const meegoCall = calls.filter((c) => c.cmd === 'python3').pop()!;
+      assert.equal(meegoCall.args[meegoCall.args.indexOf('--comment') + 1], '  exact comment  ');
+
+      meegoOut = {
+        code: 1,
+        stdout: JSON.stringify({ ok: false, status: 'error', uncertain: false, write_attempted: true, reason: 'http_error', http_status: 400 }),
+        stderr: '',
+      };
+      const c400 = await cards.upsert({
+        thread_key: 'meego:r4_07_400',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['400 测试'],
+        buttons: [{ id: 'go', label: '评论', primary: true, ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/1', comment: 'hi' } }] }],
+      });
+      assert.equal((await executor.execute({ thread_key: c400.thread_key, choice: 'go', payload_sha: c400.payload_sha })).outcome, 'failed');
+
+      // R4-08: Missing worktree_path fails in prevalidation BEFORE any push/PR!
+      const missingWtCard = await cards.upsert({
+        thread_key: 'meego:r4_08_no_wt',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['缺少 worktree'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.draft_pr', params: { branch: 'spy/r4-08', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const callsBeforeMissingWt = calls.length;
+      const missingWtRes = await executor.execute({ thread_key: missingWtCard.thread_key, choice: 'pr', payload_sha: missingWtCard.payload_sha });
+      assert.equal(missingWtRes.ok, false);
+      assert.equal(calls.length, callsBeforeMissingWt);
+
+      // R4-08: Thrown remoteHeadSha after push -> outcome='unknown' (NOT 'failed'!)
+      throwRemoteSha = true;
+      const throwShaCard = await cards.upsert({
+        thread_key: 'meego:r4_08_throw_sha',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['远端读取异常'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.draft_pr', params: { worktree_path: tmpDir, branch: 'spy/r4-08-throw', head_sha: 'aabbccdd1122' } }] }],
+      });
+      assert.equal((await executor.execute({ thread_key: throwShaCard.thread_key, choice: 'pr', payload_sha: throwShaCard.payload_sha })).outcome, 'unknown');
+      throwRemoteSha = false;
+
+      // R4-08: Conflicting template `--head other --base old` stripped & replaced with approved refs; URL-only `gh pr view` mismatch -> outcome='unknown' BEFORE `pr_ready`!
+      const readbackMismatchCard = await cards.upsert({
+        thread_key: 'meego:r4_08_readback_mismatch',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['回读不匹配'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.push_pr', params: { worktree_path: tmpDir, branch: 'spy/reviewed', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const rbRes = await executor.execute({ thread_key: readbackMismatchCard.thread_key, choice: 'pr', payload_sha: readbackMismatchCard.payload_sha });
+      assert.equal(rbRes.outcome, 'unknown');
+      const ghCreateCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('create')).pop()!;
+      assert.equal(ghCreateCall.args.includes('other'), false, 'Conflicting template --head other MUST be stripped!');
+      assert.equal(ghCreateCall.args.includes('old'), false, 'Conflicting template --base old MUST be stripped!');
+      assert.equal(ghCreateCall.args[ghCreateCall.args.indexOf('--head') + 1], 'spy/reviewed');
+      assert.equal(ghCreateCall.args[ghCreateCall.args.indexOf('--base') + 1], 'main');
+      assert.equal(calls.some((c) => c.cmd === 'gh' && c.args.includes('ready')), false, 'pr_ready MUST NOT run on readback mismatch!');
+
+      // R4-09: Contradictory JSON number vs URL number -> outcome='unknown' BEFORE `pr_ready`!
+      prCreateStdout = JSON.stringify({ number: 19, url: 'https://github.com/org/repo/pull/42' });
+      const contraCard = await cards.upsert({
+        thread_key: 'meego:r4_09_contra',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['矛盾 PR 编号'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true, ops: [{ op: 'git.push_pr', params: { worktree_path: tmpDir, branch: 'spy/r4-09', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      assert.equal((await executor.execute({ thread_key: contraCard.thread_key, choice: 'pr', payload_sha: contraCard.payload_sha })).outcome, 'unknown');
+      assert.equal(calls.some((c) => c.cmd === 'gh' && c.args.includes('ready')), false);
+
+      // R4-12: Legacy `ou_...` wait is included in listUnresolvedWaits() and resolved via `im +messages-mget` matching exact message_id!
+      db.upsertWait({
+        job_id: 'job_legacy_ou_wait',
+        chat_id: 'ou_legacy_user_1',
+        after_msg_id: 'om_legacy_anchor',
+        deadline: Date.now() + 3600_000,
+        nudged: 0,
+        target_user: 'ou_legacy_user_1',
+      });
+      const unresolved = db.listUnresolvedWaits();
+      assert.equal(unresolved.some((w) => w.job_id === 'job_legacy_ou_wait'), true);
+      const healed = await executor.resolveWaitChatId(unresolved.find((w) => w.job_id === 'job_legacy_ou_wait')!);
+      assert.equal(healed, 'oc_healed_legacy');
+      assert.equal(db.getWait('job_legacy_ou_wait')?.chat_id, 'oc_healed_legacy');
+      const mgetCall = calls.filter((c) => c.cmd === 'lark-cli' && c.args.includes('+messages-mget')).pop()!;
+      assert.equal(mgetCall.args[mgetCall.args.indexOf('--message-ids') + 1], 'om_legacy_anchor');
+
+      // R4-20: Reply + task batch with impossible date `2026-02-31` fails prevalidation BEFORE reply sends!
+      const callsBeforeBadFeb = calls.length;
+      const badFebCard = await cards.upsert({
+        thread_key: 'feishu:r4_20_feb31',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['非法日期测试'],
+        buttons: [
+          {
+            id: 'go',
+            label: '执行',
+            primary: true,
+            ops: [
+              { op: 'feishu.reply', params: { message_id: 'om_feb', text: '不应该发出去' } },
+              { op: 'todo.create', params: { title: '非法日期任务', due: '2026-02-31' } },
+            ],
+          },
+        ],
+      });
+      const badFebRes = await executor.execute({ thread_key: badFebCard.thread_key, choice: 'go', payload_sha: badFebCard.payload_sha });
+      assert.equal(badFebRes.ok, false);
+      assert.equal(calls.length, callsBeforeBadFeb, 'feishu.reply MUST NOT send when todo.create due is 2026-02-31!');
+
+      // R4-25: todo.create sends exact untrimmed title matching Grant comparison!
+      const untrimmedTodoCard = await cards.upsert({
+        thread_key: 'feishu:r4_25_todo',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['保留空格标题'],
+        buttons: [
+          {
+            id: 'go',
+            label: '建待办',
+            primary: true,
+            ops: [{ op: 'todo.create', grant_kind: 'todo.create', target: 'oc_r4_25', params: { title: '  exact title  ' } }],
+          },
+        ],
+      });
+      const untrimmedRes = await executor.execute({ thread_key: untrimmedTodoCard.thread_key, choice: 'go', payload_sha: untrimmedTodoCard.payload_sha });
+      assert.equal(untrimmedRes.ok, true);
+      const todoCall = calls.filter((c) => c.cmd === 'lark-cli' && c.args.includes('+create')).pop()!;
+      assert.equal(todoCall.args[todoCall.args.indexOf('--summary') + 1], '  exact title  ');
+      assert.equal(db.getUneditedApprovalStreak('todo.create', 'oc_r4_25'), 1);
+    } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }

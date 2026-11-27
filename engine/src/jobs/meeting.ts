@@ -74,13 +74,20 @@ export interface EarSpawnArgs {
   promptPath: string;
   config: EarLaunchConfig;
   cliArgs: string[];
-  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+  onExit?: (code: number | null, signal: NodeJS.Signals | null, error?: Error) => void;
 }
 
 export interface EarProcessHandle {
   pid?: number;
   kill(signal?: NodeJS.Signals): void;
   waitForExit?: Promise<void>;
+}
+
+export interface StopEarResult {
+  stopped: boolean;
+  partialCapture: boolean;
+  timedOut: boolean;
+  reason?: string;
 }
 
 export interface MeetingCardUpsertInput {
@@ -97,6 +104,7 @@ export interface MeetingCardUpsertInput {
 
 export interface MeetingJobPorts {
   upsertCard(input: MeetingCardUpsertInput): Card;
+  getCard?(threadKey: string): Card | null;
   upsertMeeting?(meeting: MeetingRecord): void;
   getMeeting?(meetingId: string): MeetingRecord | null;
   findMeetingByAlias?(anyId: string): MeetingRecord | null;
@@ -109,7 +117,7 @@ export interface MeetingJobPorts {
   fetchRelatedMeego?(meetingTitle: string): Promise<string[]>;
   fetchOfficialMinutes?(minutesToken: string): Promise<string | null>;
   spawnEar?(args: EarSpawnArgs): EarProcessHandle | null;
-  onEarExited?(meetingId: string, code: number | null, signal: NodeJS.Signals | null): void;
+  onEarExited?(meetingId: string, code: number | null, signal: NodeJS.Signals | null, error?: Error): void;
 }
 
 export interface MeetingJobOptions {
@@ -230,6 +238,8 @@ export class MeetingJobRunner {
   private readonly now: () => number;
 
   private readonly earProcesses = new Map<string, EarProcessHandle>();
+  private readonly intentionalStops = new Set<string>();
+  private readonly digestLocks = new Map<string, Promise<void>>();
   private readonly meetingMeta = new Map<string, CalendarMeetingEvent>();
   private readonly externalIdMap = new Map<string, string>();
   private readonly finalizedDigests = new Map<
@@ -491,8 +501,13 @@ export class MeetingJobRunner {
       return { started: true, configPath, promptPath, cliArgs };
     }
 
-    const handleChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    let exitNotified = false;
+    const handleChildExit = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
+      if (exitNotified) return;
+      exitNotified = true;
+      const wasIntentional = this.intentionalStops.has(canonicalId);
       this.earProcesses.delete(canonicalId);
+      this.intentionalStops.delete(canonicalId);
       const rec = this.ports.getMeeting?.(canonicalId);
       if (rec && rec.ended_at === null) {
         this.ports.upsertMeeting?.({
@@ -500,7 +515,11 @@ export class MeetingJobRunner {
           ended_at: this.now(),
         });
       }
-      this.ports.onEarExited?.(canonicalId, code, signal);
+      // R4-19: Route BOTH spawn errors AND ALL unexpected exits (including `code === null` / signal deaths)
+      // through `onEarExited(canonicalId, code, signal, error)` when NOT an intentional `stopEar`!
+      if (!wasIntentional || error) {
+        this.ports.onEarExited?.(canonicalId, code, signal, error);
+      }
     };
 
     if (existingRec) {
@@ -550,8 +569,8 @@ export class MeetingJobRunner {
         handleChildExit(code, signal);
         resolveExit();
       });
-      child.once('error', () => {
-        this.earProcesses.delete(canonicalId);
+      child.once('error', (err) => {
+        handleChildExit(null, null, err);
         resolveExit();
       });
     });
@@ -571,14 +590,24 @@ export class MeetingJobRunner {
   }
 
   /**
-   * P1-14 / R2-05 / R3-26: Sends `SIGTERM` AND awaits actual child drain/exit up to `timeoutMs`.
-   * Only escalates to `SIGKILL` after grace timeout, still awaits child exit after `SIGKILL`,
-   * and records `partial_capture = true` whenever capture had to be force-killed before clean drain!
+   * P1-14 / R2-05 / R3-26 / R4-18: Sends `SIGTERM` AND awaits actual child drain/exit up to `timeoutMs`.
+   * - Keeps the handle in `this.earProcesses` UNTIL `waitForExit` actually resolves!
+   * - Escalates to `SIGKILL` after grace timeout and records `partial_capture = true`.
+   * - On post-`SIGKILL` reap timeout, DOES NOT delete the handle — returns
+   *   `{ stopped: false, partialCapture: true, timedOut: true, reason: 'ear_reap_timeout' }`!
    */
-  async stopEar(meetingId: string, timeoutMs = 5_000): Promise<boolean> {
+  async stopEar(meetingId: string, timeoutMs = 5_000): Promise<StopEarResult> {
     const canonicalId = this.resolveCanonicalMeetingId(meetingId);
     const handle = this.earProcesses.get(canonicalId);
-    if (!handle) return false;
+    if (!handle) {
+      return {
+        stopped: true,
+        partialCapture: this.partialCaptureMeetings.has(canonicalId),
+        timedOut: false,
+      };
+    }
+
+    this.intentionalStops.add(canonicalId);
 
     try {
       handle.kill('SIGTERM');
@@ -586,52 +615,108 @@ export class MeetingJobRunner {
       // ignore
     }
 
-    if (handle.waitForExit) {
-      let exitedCleanly = false;
-      let forcedKill = false;
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          handle.waitForExit.then(() => {
-            exitedCleanly = true;
-          }),
-          new Promise<void>((resolveTimeout) => {
-            timer = setTimeout(() => {
-              forcedKill = true;
-              try {
-                handle.kill('SIGKILL');
-              } catch {
-                // ignore
-              }
-              resolveTimeout();
-            }, timeoutMs);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-
-      if (forcedKill && !exitedCleanly) {
-        this.partialCaptureMeetings.add(canonicalId);
-        // Still wait briefly for the OS to reap the SIGKILLed child before returning
-        let reapTimer: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([
-            handle.waitForExit,
-            new Promise<void>((resolveReap) => {
-              reapTimer = setTimeout(resolveReap, 1_500);
-              reapTimer.unref?.();
-            }),
-          ]);
-        } finally {
-          if (reapTimer) clearTimeout(reapTimer);
-        }
-      }
+    if (!handle.waitForExit) {
+      this.earProcesses.delete(canonicalId);
+      this.intentionalStops.delete(canonicalId);
+      return { stopped: true, partialCapture: false, timedOut: false };
     }
 
-    this.earProcesses.delete(canonicalId);
-    return true;
+    let exited = false;
+    let forcedKill = false;
+    let timer: NodeJS.Timeout | undefined;
+    const exitPromise = handle.waitForExit.then(() => {
+      exited = true;
+    });
+
+    try {
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolveTimeout) => {
+          timer = setTimeout(() => {
+            forcedKill = true;
+            try {
+              handle.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            resolveTimeout();
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    if (exited) {
+      if (this.earProcesses.get(canonicalId) === handle) {
+        this.earProcesses.delete(canonicalId);
+      }
+      this.intentionalStops.delete(canonicalId);
+      return { stopped: true, partialCapture: forcedKill, timedOut: forcedKill };
+    }
+
+    // Forced kill path: mark partial capture and wait for OS reap
+    this.partialCaptureMeetings.add(canonicalId);
+    let reapTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolveReap) => {
+          reapTimer = setTimeout(resolveReap, 1_500);
+          reapTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (reapTimer) clearTimeout(reapTimer);
+    }
+
+    if (exited) {
+      if (this.earProcesses.get(canonicalId) === handle) {
+        this.earProcesses.delete(canonicalId);
+      }
+      this.intentionalStops.delete(canonicalId);
+      return { stopped: true, partialCapture: true, timedOut: true };
+    }
+
+    // R4-18: Child exit is still unconfirmed after SIGKILL reap timeout -> KEEP handle in `earProcesses`
+    // until `waitForExit` actually settles, and report `{ stopped: false }` so caller keeps digest retryable!
+    void exitPromise.finally(() => {
+      if (this.earProcesses.get(canonicalId) === handle) {
+        this.earProcesses.delete(canonicalId);
+      }
+      this.intentionalStops.delete(canonicalId);
+    });
+
+    return {
+      stopped: false,
+      partialCapture: true,
+      timedOut: true,
+      reason: 'ear_reap_timeout',
+    };
+  }
+
+  /**
+   * R4-23: Serializes post-meeting digest & minutes reconciliation per canonical meeting ID
+   * so a late local-transcript digest can NEVER overwrite a completed official-minutes revision!
+   */
+  private async withMeetingDigestLock<T>(canonicalId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.digestLocks.get(canonicalId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const chain = prev.catch(() => {}).then(() => gate);
+    this.digestLocks.set(canonicalId, chain);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.digestLocks.get(canonicalId) === chain) {
+        this.digestLocks.delete(canonicalId);
+      }
+    }
   }
 
   wasPartialCapture(meetingId: string): boolean {
@@ -683,11 +768,67 @@ export class MeetingJobRunner {
       chatId: opts.chatId,
     });
 
-    // P1-14 / R3-26: Await actual ear child exit before reading transcript.jsonl!
-    await this.stopEar(canonicalId);
-    const partialCapture = this.partialCaptureMeetings.has(canonicalId);
+    return this.withMeetingDigestLock(canonicalId, () =>
+      this.generatePostMeetingDigestLocked(canonicalId, opts),
+    );
+  }
 
+  private async generatePostMeetingDigestLocked(
+    canonicalId: string,
+    opts: {
+      title?: string;
+      chatId?: string;
+      vcMeetingId?: string;
+      calEventId?: string;
+      minutesText?: string;
+      minutesToken?: string;
+      reconciledFromMinutes?: boolean;
+      forceRegenerate?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    digestSuccess: boolean;
+    card?: Card;
+    digest?: MeetingDigestOutput;
+    skipped?: boolean;
+    partialCapture?: boolean;
+    error?: string;
+  }> {
+    const threadKey = `meeting:${canonicalId}`;
+
+    // R4-23: Under the per-meeting lock, official minutes reconciliation ALWAYS takes precedence!
+    // A late local-transcript digest (`!opts.reconciledFromMinutes`) MUST NEVER overwrite an
+    // existing official-minutes card revision!
     const existingDigest = this.finalizedDigests.get(canonicalId);
+    const persistedCard = this.ports.getCard?.(threadKey) ?? null;
+    if (!opts.reconciledFromMinutes) {
+      if (existingDigest?.reconciled === true) {
+        return { ok: true, digestSuccess: true, ...existingDigest, skipped: true };
+      }
+      if (persistedCard?.detail?.reconciled_from_minutes === true) {
+        return {
+          ok: true,
+          digestSuccess: true,
+          card: persistedCard,
+          digest: existingDigest?.digest,
+          skipped: true,
+          partialCapture: this.partialCaptureMeetings.has(canonicalId),
+        };
+      }
+    }
+
+    // P1-14 / R3-26 / R4-18: Await actual ear child exit before reading transcript.jsonl!
+    const stopRes = await this.stopEar(canonicalId);
+    const partialCapture = stopRes.partialCapture || this.partialCaptureMeetings.has(canonicalId);
+    if (!stopRes.stopped) {
+      return {
+        ok: false,
+        digestSuccess: false,
+        partialCapture: true,
+        error: stopRes.reason ?? 'ear_reap_timeout',
+      };
+    }
+
     if (existingDigest && !opts.reconciledFromMinutes && !opts.forceRegenerate) {
       return { ok: true, digestSuccess: true, ...existingDigest, skipped: true };
     }
@@ -805,7 +946,6 @@ export class MeetingJobRunner {
 
     const reconciledTag = opts.reconciledFromMinutes ? '（已用飞书妙记校正）' : '';
     const partialTag = partialCapture && !opts.reconciledFromMinutes ? '（⚠️ 录音非优雅退出，待妙记补齐）' : '';
-    const threadKey = `meeting:${canonicalId}`;
 
     const evidenceItems = [
       `决定 ${digest.decisions.length} 项`,

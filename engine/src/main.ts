@@ -1,19 +1,16 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
-  readSync,
-  rmSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AttentionEngine, type IntentKind } from './attention.js';
 import { EventBus } from './bus.js';
-import { CardStore, type CardUpsertInput } from './cards.js';
+import { CardStore } from './cards.js';
 import {
   expandHome,
   getDefaultStateDir,
@@ -31,7 +28,7 @@ import {
 } from './jobs/fix.js';
 import { MeetingJobRunner, type MeetingJobPorts } from './jobs/meeting.js';
 import { ReplyJobRunner } from './jobs/reply.js';
-import { SpecJobRunner } from './jobs/spec.js';
+import { SpecJobRunner, type PinnedSpecTicket } from './jobs/spec.js';
 import { FeishuNotifier } from './notify.js';
 import { RepoRouter } from './router.js';
 import {
@@ -50,12 +47,15 @@ import {
 import { LarkWsSensor, type NormalizedMeetingEventIds } from './sensors/lark-ws.js';
 import { createSpyServer, type SpyHttpServer } from './server.js';
 import type {
+  Card,
   CardChannel,
+  ChoiceContinuationContext,
   CodexRunnerPort,
   CommandRunner,
   FreshnessProbe,
   JobScenario,
   NotifierPort,
+  RepairWorktreePort,
   ReposConfig,
   TriggersConfig,
   WaitRecord,
@@ -103,152 +103,75 @@ function mapIntentHint(hint: IncomingReplyEvent['intent_hint']): IntentKind {
 }
 
 /**
- * R3-03: OS-kernel-owned non-blocking exclusive `fcntl.flock(fd, LOCK_EX | LOCK_NB)` on a stable,
- * NEVER-unlinked `<stateDir>/engine.lock` file.
- * The lightweight persistent `python3` holder subprocess attaches its stdin pipe to Node so that:
- * - Contending processes NEVER unlink or race on the lockfile inode;
- * - Even if Node dies via `SIGKILL`, the macOS kernel immediately closes the pipe, the holder exits
- *   and drops `flock(fd)` immediately, and the next runtime instance acquires cleanly.
+ * R3-03 & R4-04: Node-owned OS-kernel `fcntl.flock(LOCK_EX | LOCK_NB)` on a stable, NEVER-unlinked
+ * `<stateDir>/engine.lock` open file description!
+ * - Node opens `lockFd` itself and passes it as fd 3 to a short-lived bounded `spawnSync('python3', ..., timeout: 5000)`.
+ * - The helper applies `flock(3, LOCK_EX | LOCK_NB)`, writes parent PID to fd 3, and exits immediately.
+ * - Because BSD/macOS `flock(2)` locks belong to the kernel open file description, the lock stays held
+ *   by Node's `lockFd` AFTER the helper exits (helper death can NEVER drop the lock while Node serves!),
+ *   drops immediately on `closeSync(lockFd)` or Node `SIGKILL`, and has zero FIFO hang risk!
  */
-const FLOCK_HOLDER_SCRIPT = `
+const SHORT_FLOCK_SCRIPT = `
 import fcntl, os, sys
-lock_path, fifo_path = sys.argv[1], sys.argv[2]
-fd = None
 try:
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        with open(fifo_path, "w", encoding="utf-8") as f:
-            f.write("BUSY\\n")
-        sys.exit(2)
-    os.ftruncate(fd, 0)
-    os.write(fd, f"{os.getppid()}\\n".encode("utf-8"))
-    with open(fifo_path, "w", encoding="utf-8") as f:
-        f.write("LOCKED\\n")
-    try:
-        while os.read(0, 1):
-            pass
-    except Exception:
-        pass
-except Exception as exc:
-    try:
-        with open(fifo_path, "w", encoding="utf-8") as f:
-            f.write(f"ERR:{exc}\\n")
-    except Exception:
-        pass
-    sys.exit(1)
-finally:
-    if fd is not None:
-        try:
-            os.close(fd)
-        except Exception:
-            pass
+    fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(2)
+os.ftruncate(3, 0)
+os.lseek(3, 0, os.SEEK_SET)
+os.write(3, f"{os.getppid()}\\n".encode("utf-8"))
+sys.exit(0)
 `;
 
 interface KernelFlockHandle {
   lockPath: string;
-  holder: ChildProcess;
-  release(): Promise<void>;
+  fd: number;
+  releaseSync(): void;
 }
 
 function acquireKernelFlock(lockPath: string): KernelFlockHandle {
   mkdirSync(dirname(lockPath), { recursive: true });
-  const fifoDir = mkdtempSync(join(tmpdir(), 'aiu-spy-flock-'));
-  const fifoPath = join(fifoDir, 'status.fifo');
-  const mkfifoRes = spawnSync('mkfifo', [fifoPath], { stdio: 'ignore' });
-  if (mkfifoRes.status !== 0) {
-    rmSync(fifoDir, { recursive: true, force: true });
-    throw new Error(`Failed to create FIFO for kernel flock (${lockPath})`);
-  }
-
-  const holder = spawn('python3', ['-c', FLOCK_HOLDER_SCRIPT, lockPath, fifoPath], {
-    stdio: ['pipe', 'ignore', 'ignore'],
-  });
-  if (!holder.pid) {
-    rmSync(fifoDir, { recursive: true, force: true });
-    throw new Error(`Failed to spawn kernel flock holder for ${lockPath}`);
-  }
-  let exited = false;
-  const exitPromise = new Promise<void>((resolveExit) => {
-    holder.once('exit', () => {
-      exited = true;
-      resolveExit();
-    });
-    holder.once('error', () => {
-      exited = true;
-      resolveExit();
-    });
+  const lockFd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_RDWR, 0o600);
+  const res = spawnSync('python3', ['-c', SHORT_FLOCK_SCRIPT], {
+    stdio: ['ignore', 'pipe', 'pipe', lockFd],
+    timeout: 5_000,
+    encoding: 'utf8',
   });
 
-  let status = '';
-  try {
-    const fifoFd = openSync(fifoPath, 'r');
+  if (res.status === 2) {
     try {
-      const buf = Buffer.alloc(256);
-      const n = readSync(fifoFd, buf, 0, buf.length, null);
-      status = buf.subarray(0, n).toString('utf8').trim();
-    } finally {
-      closeSync(fifoFd);
-    }
-  } finally {
-    rmSync(fifoDir, { recursive: true, force: true });
-  }
-
-  if (status === 'BUSY') {
-    try {
-      holder.kill('SIGTERM');
+      closeSync(lockFd);
     } catch {
       // ignore
     }
     throw new Error(`AIU-SPY engine runtime lock already held (${lockPath})`);
   }
-  if (status !== 'LOCKED') {
+
+  if (res.error || res.signal || res.status !== 0) {
     try {
-      holder.kill('SIGTERM');
+      closeSync(lockFd);
     } catch {
       // ignore
     }
-    throw new Error(`Failed to acquire AIU-SPY kernel flock (${lockPath}): ${status || 'no_status'}`);
+    const detail = res.error
+      ? res.error.message
+      : res.signal
+        ? `signal=${res.signal}`
+        : `status=${String(res.status)} stderr=${(res.stderr ?? '').trim()}`;
+    throw new Error(`Failed to acquire AIU-SPY kernel flock (${lockPath}): ${detail}`);
   }
 
-  holder.unref();
-  (holder.stdin as unknown as { unref?: () => void } | null)?.unref?.();
+  let closed = false;
   return {
     lockPath,
-    holder,
-    async release(): Promise<void> {
-      if (exited) return;
+    fd: lockFd,
+    releaseSync(): void {
+      if (closed) return;
+      closed = true;
       try {
-        holder.stdin?.end();
+        closeSync(lockFd);
       } catch {
         // ignore
-      }
-      try {
-        holder.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          exitPromise,
-          new Promise<void>((resolveTimeout) => {
-            timer = setTimeout(() => {
-              if (!exited) {
-                try {
-                  holder.kill('SIGKILL');
-                } catch {
-                  // ignore
-                }
-              }
-              resolveTimeout();
-            }, 1_000);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
       }
     },
   };
@@ -275,6 +198,8 @@ type PendingJobWork =
       fp: string;
       mergedHits: number;
       alert: ParsedSocAlert;
+      recoveryGen?: number;
+      recoveredAt?: number;
     }
   | {
       kind: 's3_meego';
@@ -321,7 +246,7 @@ export interface CreateSpyRuntimeOptions {
   commandRunner?: CommandRunner;
   codexRunner?: CodexRunnerPort;
   notifier?: NotifierPort;
-  worktree?: WorktreePort;
+  worktree?: RepairWorktreePort;
   freshness?: FreshnessProbe;
   spawnEar?: MeetingJobPorts['spawnEar'];
   acquireLock?: boolean;
@@ -409,16 +334,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     mkdirSync(join(stateDir, 'meetings'), { recursive: true });
   }
 
-  // R3-03: Acquire OS-kernel non-blocking exclusive flock BEFORE opening DB or running orphan recovery!
+  // R3-03 & R4-04: Acquire Node-owned OS-kernel flock BEFORE opening DB or running orphan recovery!
+  // Wrap ALL post-lock initialization in try/catch so ANY construction failure immediately releases `lockFd`!
   const flockHandle = useExclusiveLock ? acquireKernelFlock(lockPath) : null;
-
-  let db: SpyDb;
+  let openedDb: SpyDb | null = null;
   try {
-    db = new SpyDb(dbPath);
-  } catch (err) {
-    if (flockHandle) void flockHandle.release();
-    throw err;
-  }
+  const db = new SpyDb(dbPath);
+  openedDb = db;
 
   let repos = options.repos ?? loadReposConfig(reposConfigPath);
   const triggers = options.triggers ?? loadTriggersConfig(triggersConfigPath);
@@ -444,7 +366,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       skillsDir: triggers.codex?.skills_dir,
       defaultStallTimeoutMs: repos.defaults.stall_timeout_s * 1000,
     });
-  const worktree = options.worktree ?? new GitWorktreeManager(commandRunner);
+  const worktree: RepairWorktreePort = options.worktree ?? new GitWorktreeManager(commandRunner);
   const publicBaseUrl = triggers.server.public_base_url ?? `http://${triggers.server.bind}`;
   const notifier =
     options.notifier ??
@@ -541,6 +463,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const recoveredAlertFps = new Set<string>();
   const remoteInterruptSent = new Set<string>();
   const activeMeetingIds = new Set<string>();
+  const inFlightMeetingDigests = new Set<string>();
 
   // Forward-declared references so circular callbacks bind cleanly
   let specRunner!: SpecJobRunner;
@@ -608,6 +531,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         status: 'unknown',
         unavailable: true,
         reason: ctx.reason ?? 'meego_openapi_error',
+      };
+    }
+    // R4-15: Enforce the exact same authoritative assignee-conflict decision as admission/reconciliation!
+    if ((ctx as { assignee_conflict?: boolean }).assignee_conflict === true) {
+      return {
+        status: ctx.status ?? 'unknown',
+        unavailable: true,
+        reason: 'Meego 负责人与当前开发节点存在冲突，无法核验新鲜度',
       };
     }
     if (!ctx.status || !ctx.status.trim()) {
@@ -723,7 +654,33 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     activeMeetingIds.delete(canonicalId);
     activeMeetingIds.delete(rawMeetingId);
 
-    await meetingRunner.stopEar(canonicalId);
+    // R4-18: Check typed stopEar outcome; if reap timed out (`!stopped`), persist `partial_capture = true`
+    // and leave `digest_state = 'pending'` (retryable!) WITHOUT generating digest on unconfirmed child exit!
+    const stopRes = (await meetingRunner.stopEar(canonicalId)) as
+      | boolean
+      | { stopped: boolean; partialCapture: boolean; timedOut: boolean; reason?: string };
+    const stoppedOk = typeof stopRes === 'boolean' ? stopRes : stopRes.stopped;
+    const partialCapture = typeof stopRes === 'boolean' ? false : Boolean(stopRes.partialCapture);
+
+    if (partialCapture) {
+      db.setMeetingPartialCapture(canonicalId, true);
+    }
+    if (!stoppedOk) {
+      db.endMeeting(canonicalId, now());
+      db.setMeetingPartialCapture(canonicalId, true);
+      db.claimMeetingDigest(canonicalId, now(), { allowReclaimPending: !inFlightMeetingDigests.has(canonicalId) });
+      if (httpServer) {
+        httpServer.reportEarStatus({
+          meeting_id: canonicalId,
+          ok: false,
+          alert: `spy-ear 退出确认超时（${typeof stopRes === 'object' && stopRes.reason ? stopRes.reason : 'ear_reap_timeout'}），等待进程退出后重试纪要`,
+          ended: false,
+          updated_at: now(),
+        });
+      }
+      return false;
+    }
+
     db.endMeeting(canonicalId, now());
     if (httpServer) {
       httpServer.reportEarStatus({
@@ -734,11 +691,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       });
     }
 
-    const claimed = db.claimMeetingDigest(canonicalId, now());
+    if (inFlightMeetingDigests.has(canonicalId)) {
+      return false;
+    }
+    const claimed = db.claimMeetingDigest(canonicalId, now(), { allowReclaimPending: true });
     if (!claimed) {
       return false;
     }
 
+    inFlightMeetingDigests.add(canonicalId);
     try {
       const digestRes = await meetingRunner.generatePostMeetingDigest(canonicalId, {
         vcMeetingId: links?.vcMeetingId,
@@ -763,6 +724,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     } catch (err) {
       db.setMeetingDigestState(canonicalId, 'failed');
       throw err;
+    } finally {
+      inFlightMeetingDigests.delete(canonicalId);
     }
   };
 
@@ -826,7 +789,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           detail: {
             scenario: 's2_soc',
             alert_fp: fp,
+            episode_gen: episodeGen,
             evidence: [`persisted_fix_attempts=${persistedAttempts}/${maxAttempts}`],
+            freshness: { alert_fp: fp, episode_gen: episodeGen },
           },
         },
         { fp, jobId, episodeGen },
@@ -889,12 +854,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           },
           jobId,
         );
-        // R3-13: Persist classification metadata WITHOUT reopening or rewriting state/payload_sha!
+        // R3-13 & R4-24: Condition metadata patch atomically on BOTH originating `jobId` AND `payload_sha`
+        // so an older S1 completion NEVER corrupts a newer card in the same chat!
         if (res.card && (work.wouldInterrupt || work.calibrationPending)) {
-          cards.patchDetailMetadata(res.card.thread_key, {
-            would_interrupt: work.wouldInterrupt,
-            calibration_pending: work.calibrationPending,
-          });
+          cards.patchDetailMetadata(
+            res.card.thread_key,
+            {
+              would_interrupt: work.wouldInterrupt,
+              calibration_pending: work.calibrationPending,
+            },
+            {
+              expectedJobId: jobId,
+              expectedPayloadSha: res.card.payload_sha,
+            },
+          );
         }
         const terminalState =
           res.status === 'collapsed'
@@ -926,6 +899,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           jobId,
           mergedHits: work.mergedHits,
           channel: 'digest',
+          recoveryGen: work.recoveryGen,
+          recoveredAt: work.recoveredAt,
+        } as Parameters<FixJobRunner['runSocAlert']>[1] & {
+          recoveryGen?: number;
+          recoveredAt?: number;
         });
         db.mergeJobResult(jobId, { checkpoint: 'completed', recovered: true }, now());
         db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
@@ -944,8 +922,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 'wait_reply': {
-        // R3-16: Wait continuation runs on bounded lane & deletes wait ONLY on typed continuation success!
-        await continuation.onWaitReply?.(work.wait, work.replyText, work.replyMsgId);
+        // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`;
+        // release claim on failure so wait & reply remain retryable!
+        const claimedWait: WaitRecord = {
+          ...work.wait,
+          claim_job_id: jobId,
+          claim_reply_msg_id: work.replyMsgId,
+        };
+        try {
+          await continuation.onWaitReply?.(claimedWait, work.replyText, work.replyMsgId);
+        } catch (err) {
+          db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
+          throw err;
+        }
         db.mergeJobResult(jobId, { checkpoint: 'completed' }, now());
         db.updateJob(jobId, { state: 'done', heartbeat_at: now() });
         return;
@@ -1108,20 +1097,45 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   const continuation: ExtendedContinuationHandler = {
-    onChoice: async (jobId, choice, edits) => {
+    onChoice: async (jobId, choice, edits, ctx?: ChoiceContinuationContext) => {
       // 1. S5 Spec sessions (in-memory OR rehydrated from SQLite after restart!)
       const specSession = specRunner.getSession(jobId);
       const dbJob = db.getJob(jobId);
       if (specSession || dbJob?.scenario === 's5_spec') {
         if (choice === 'approve_spec') {
+          // R4-01: Forward claimed op's immutable `pinned_tickets` & `spec_markdown` into `onSpecApproved`!
+          const hasOpPlan = Array.isArray(ctx?.opParams?.pinned_tickets);
+          const pinnedTickets = hasOpPlan
+            ? (ctx!.opParams!.pinned_tickets as PinnedSpecTicket[])
+            : undefined;
+          const approvedSpecMarkdown =
+            typeof ctx?.opParams?.spec_markdown === 'string'
+              ? ctx.opParams.spec_markdown
+              : ctx?.card?.detail?.spec_markdown;
           const specOverride =
             typeof edits?.spec_markdown === 'string' && edits.spec_markdown.trim()
               ? edits.spec_markdown
               : typeof edits?.draft === 'string' && edits.draft.trim()
                 ? edits.draft
                 : undefined;
-          const res = await specRunner.onSpecApproved(jobId, {
+          const specEdits =
+            typeof edits?.spec_markdown === 'string' || typeof edits?.draft === 'string'
+              ? {
+                  ...(typeof edits?.spec_markdown === 'string'
+                    ? { spec_markdown: edits.spec_markdown }
+                    : {}),
+                  ...(typeof edits?.draft === 'string' ? { draft: edits.draft } : {}),
+                }
+              : undefined;
+          const res = await (specRunner.onSpecApproved as (
+            id: string,
+            opts?: Record<string, unknown>,
+          ) => ReturnType<SpecJobRunner['onSpecApproved']>)(jobId, {
             specMarkdownOverride: specOverride,
+            edits: specEdits,
+            pinnedTickets,
+            approvedSpecMarkdown,
+            hasOpPlan,
           });
           return {
             ok: res.ok,
@@ -1171,13 +1185,28 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
 
     onWaitReply: async (wait, replyText, replyMsgId) => {
-      // R3-16 & R3-17: Delete wait ONLY AFTER typed successful continuation result!
+      // R3-16, R3-17 & R4-13: Finalize wait ONLY on typed continuation success (`mapped.ok === true`,
+      // i.e. `ready | choose | ask` — NEVER on `report`!), releasing the exact claim on failure!
+      const finalizeOwnedWait = (): void => {
+        if (wait.claim_job_id) {
+          db.finalizeWaitContinuation(wait.job_id, wait.after_msg_id, wait.claim_job_id);
+        } else {
+          db.deleteWait(wait.job_id);
+        }
+      };
+      const releaseOwnedWait = (): void => {
+        if (wait.claim_job_id) {
+          db.releaseWaitContinuation(wait.job_id, wait.after_msg_id, wait.claim_job_id);
+        }
+      };
+
       const job = db.getJob(wait.job_id);
       const card =
         (job ? cards.get(job.thread_key) : null) ??
         cards.list().find((c) => c.job_id === wait.job_id) ??
         null;
       if (!card) {
+        releaseOwnedWait();
         throw new Error(`No card found for wait job "${wait.job_id}"`);
       }
 
@@ -1198,19 +1227,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           existingThread: card.codex_thread,
         });
         const mapped = mapS3ContinuationOutcome(res);
-        // Only finalize/delete wait on valid continuation progression (`ready|choose|ask` or terminal `report` after consuming reply)
-        if (res.status === 'ready' || res.status === 'choose' || res.status === 'ask' || res.status === 'report') {
-          db.deleteWait(wait.job_id);
+        if (mapped.ok) {
+          finalizeOwnedWait();
           return;
         }
+        releaseOwnedWait();
         throw new Error(mapped.error ?? `S3 wait continuation returned ${res.status}`);
       }
 
       const res = await replyRunner.resumeOnWaitReply(wait, replyText, replyMsgId, card);
       if (res.status === 'failed') {
+        releaseOwnedWait();
         throw new Error(`Wait reply continuation failed: ${res.reason ?? 'unknown'}`);
       }
-      db.deleteWait(wait.job_id);
+      finalizeOwnedWait();
     },
 
     onStartSpec: async (payload) => {
@@ -1391,11 +1421,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
-  // R3-04: Wire atomic `upsertIfFingerprintOwned` matching `FixJobPorts`!
-  const fixPorts: FixJobPorts = {
+  // R3-04 & R4-03: Wire atomic `upsertIfFingerprintOwned` + `upsertIfRecoveryCurrent`!
+  const fixPorts: FixJobPorts & {
+    upsertIfRecoveryCurrent?: (
+      input: Parameters<FixJobPorts['upsertCard']>[0],
+      recovery: { fp: string; episodeGen?: number; recoveredAt?: number },
+    ) => { upserted: boolean; card?: Card };
+  } = {
     upsertCard: (input) => cards.upsertSync(input),
     upsertIfFingerprintOwned: (input, ownership) => {
       const card = cards.upsertIfFingerprintOwned(input, ownership);
+      return card ? { upserted: true, card } : { upserted: false };
+    },
+    upsertIfRecoveryCurrent: (input, recovery) => {
+      const card = cards.upsertIfRecoveryCurrent(input, recovery);
       return card ? { upserted: true, card } : { upserted: false };
     },
     collapseCard: (threadKey, reason) => {
@@ -1473,6 +1512,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     now,
     ports: {
       upsertCard: (input) => cards.upsertSync(input),
+      transaction: <T>(fn: () => T) => db.transaction(fn),
       createJob: (job) => {
         db.createJob(job);
       },
@@ -1507,6 +1547,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     now,
     ports: {
       upsertCard: (input) => cards.upsertSync(input),
+      getCard: (threadKey: string) => cards.get(threadKey),
       upsertMeeting: (meeting) => {
         if (meeting.ended_at === null) {
           activeMeetingIds.add(meeting.id);
@@ -1524,14 +1565,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       getBookmarkedWhispers: (meetingId) => db.getMeetingDetails(meetingId).bookmarks,
       matchServicesByKeywords: (text) => router.routeAll({ text }).map((m) => m.service),
       spawnEar: options.spawnEar,
-      // R3-30: Route unexpected child exit through the unified per-meeting ear status tracker!
-      onEarExited: (meetingId, code, signal) => {
-        if (code !== 0 && code !== null && !signal) {
+      // R3-30 & R4-19: Route ALL unexpected exits (including signal deaths with `code === null` and spawn `error`s)
+      // through the unified per-meeting ear status tracker!
+      onEarExited: (meetingId: string, code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
+        if (error || signal || code !== 0) {
+          const alert = error
+            ? `spy-ear 启动或运行异常 (${error.message})，请检查系统音频录制权限`
+            : signal
+              ? `spy-ear 被信号异常终止 (signal=${signal})，请检查系统音频录制权限`
+              : `spy-ear 意外退出 (code=${code ?? 'unknown'})，请检查系统音频录制权限`;
           if (httpServer) {
             httpServer.reportEarStatus({
               meeting_id: meetingId,
               ok: false,
-              alert: `spy-ear 意外退出 (code=${code})，请检查系统音频录制权限`,
+              alert,
               ended: false,
               updated_at: now(),
             });
@@ -1541,12 +1588,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               type: 'ear.status',
               meeting_id: meetingId,
               ok: false,
-              alert: `spy-ear 意外退出 (code=${code})，请检查系统音频录制权限`,
+              alert,
             });
           }
         }
       },
-    },
+    } as MeetingJobPorts & { getCard?: (threadKey: string) => Card | null },
   });
 
   // EventBus listener #1: Single-Device Interrupt Delivery (§4.1 & P1-19)
@@ -1559,12 +1606,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (target !== 'remote') return;
 
     remoteInterruptSent.add(card.thread_key);
+    // R4-21: Capture exact revision sent so attachFeishuMessage reconciles any concurrent local state change!
+    const sentPayloadSha = card.payload_sha;
     track(
       (async () => {
         try {
           const sent = await notifier.sendInterruptCard(card);
           if (sent?.messageId) {
-            cards.attachFeishuMessage(card.thread_key, sent.messageId);
+            cards.attachFeishuMessage(card.thread_key, sent.messageId, sentPayloadSha);
           } else {
             remoteInterruptSent.delete(card.thread_key);
           }
@@ -1609,7 +1658,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           await cards.collapse(c.thread_key, '你已在飞书手动回复');
         }
       },
-      // R3-16: Atomically associate wait reply event + durable continuation job; wait deleted ONLY on success!
+      // R3-16 & R4-13: Atomically claim wait `(job_id, after_msg_id)` + record event + durable job in ONE tx!
       onWaitReply: async (wait, replyText, replyMsgId) => {
         const origJob = db.getJob(wait.job_id);
         const lane: BudgetLane = origJob?.scenario === 's3_meego' ? 'fix' : 'reply';
@@ -1618,9 +1667,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         const work: PendingJobWork = { kind: 'wait_reply', wait, replyText, replyMsgId };
 
         const inserted = db.transaction(() => {
+          const extId = `wait_reply:${wait.job_id}:${replyMsgId}`;
+          if (db.getEventByExtId(extId)) return false;
+          const claimed = db.claimWaitContinuation(
+            wait.job_id,
+            wait.after_msg_id,
+            waitJobId,
+            replyMsgId,
+            now(),
+          );
+          if (!claimed) return false;
           const evRes = db.insertEvent({
             source: 'feishu',
-            ext_id: `wait_reply:${wait.job_id}:${replyMsgId}`,
+            ext_id: extId,
             chat_id: wait.chat_id,
             sender_id: wait.target_user ?? 'reporter',
             kind: 'wait_reply',
@@ -1630,7 +1689,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             payload: { wait_job_id: wait.job_id, reply_msg_id: replyMsgId, text: replyText },
             received_at: now(),
           });
-          if (!evRes.inserted) return false;
+          if (!evRes.inserted) {
+            db.releaseWaitContinuation(wait.job_id, wait.after_msg_id, waitJobId);
+            return false;
+          }
           db.createJob({
             id: waitJobId,
             scenario,
@@ -1659,7 +1721,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           });
         }
       },
-      // R3-05: Commit SOC dedup event, fingerprint transition, AND pending work in ONE atomic SQLite transaction!
+      // R3-05 & R4-03: Commit SOC dedup event, fingerprint transition, immediate open-card invalidation + pending cancellation, AND pending work in ONE atomic SQLite transaction!
       onSocAlert: async (alert) => {
         const fp = gate.computeSocFingerprint({
           rule_id: alert.rule_id,
@@ -1670,7 +1732,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
         type SocTxOutcome =
           | { kind: 'duplicate' }
-          | { kind: 'recovered'; jobId: string; work: PendingJobWork }
+          | { kind: 'recovered'; jobId: string; work: PendingJobWork; invalidatedCards: Card[] }
           | { kind: 'claim'; jobId: string; episodeGen: number; work: PendingJobWork }
           | { kind: 'merge'; hits: number }
           | { kind: 'wait' };
@@ -1694,13 +1756,50 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
           if (alert.recovered) {
             gate.cancelFingerprint(fp, ts);
-            const existingHits = db.getFingerprint(fp)?.hits ?? 0;
+            const fpRec = db.getFingerprint(fp);
+            const existingHits = fpRec?.hits ?? 0;
+            const recoveryGen = fpRec?.episode_gen;
+            const recoveredAt = fpRec?.recovered_at ?? ts;
+
+            // R4-03: Immediately collapse any open SOC card & cancel pending decisions inside the SAME transaction!
+            const candidates = new Map<string, Card>();
+            const directCard = db.getCard(`soc:${fp}`);
+            if (directCard && directCard.state === 'open') {
+              candidates.set(directCard.thread_key, directCard);
+            }
+            for (const c of db.findOpenCardsByAlertFp(fp)) {
+              candidates.set(c.thread_key, c);
+            }
+            const invalidatedCards: Card[] = [];
+            for (const c of candidates.values()) {
+              db.cancelPendingDecisions(c.thread_key, '告警已自动恢复');
+              const upd = db.updateCardState(
+                c.thread_key,
+                'collapsed',
+                {
+                  alert_recovered: true,
+                  collapse_reason: '告警已自动恢复',
+                  ...(recoveryGen !== undefined ? { recovery_gen: recoveryGen } : {}),
+                  recovered_at: recoveredAt,
+                },
+                ts,
+                undefined,
+                c.payload_sha,
+                true,
+              );
+              if (upd.updated && upd.card) {
+                invalidatedCards.push(upd.card);
+              }
+            }
+
             const recJobId = `s2_rec_${fp}_${ts}`;
             const work: PendingJobWork = {
               kind: 's2_soc_recovered',
               fp,
               mergedHits: existingHits,
               alert,
+              recoveryGen,
+              recoveredAt,
             };
             db.createJob({
               id: recJobId,
@@ -1716,7 +1815,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               result: { pending_work: work, lane: 'fix', checkpoint: 'queued' },
               created_at: ts,
             });
-            return { kind: 'recovered', jobId: recJobId, work };
+            return { kind: 'recovered', jobId: recJobId, work, invalidatedCards };
           }
 
           const claimedJobId = `s2_${fp}_${ts}`;
@@ -1773,6 +1872,18 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
         if (txOutcome.kind === 'recovered') {
           recoveredAlertFps.add(fp);
+          for (const inv of txOutcome.invalidatedCards) {
+            bus.emit({
+              type: 'card.state',
+              thread_key: inv.thread_key,
+              state: 'collapsed',
+              reason: '告警已自动恢复',
+            });
+            bus.emit({ type: 'card.upsert', card: inv });
+            if (inv.feishu_msg_id) {
+              void cards.scheduleFeishuPatch(inv.feishu_msg_id, inv.thread_key);
+            }
+          }
           persistAndEnqueueJob({
             id: txOutcome.jobId,
             lane: 'fix',
@@ -2157,9 +2268,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
 
-    // Interrupted S5 implementing stage: resume `onSpecApproved`
-    const specSess = job.result?.spec_session as { stage?: string; jobId?: string } | undefined;
-    if (job.scenario === 's5_spec' && job.state === 'running' && specSess?.stage === 'implementing' && specSess.jobId === job.id) {
+    // Interrupted S5 implementing stage: resume `onSpecApproved` with `{ resumeImplementing: true }` (R4-01)
+    const specSess = job.result?.spec_session as
+      | { stage?: string; jobId?: string; codexThread?: string | null }
+      | undefined;
+    if (
+      job.scenario === 's5_spec' &&
+      job.state === 'running' &&
+      specSess?.stage === 'implementing' &&
+      specSess.jobId === job.id
+    ) {
       resumedQueuedJobIds.push(job.id);
       enqueueLaneWork({
         id: job.id,
@@ -2167,10 +2285,55 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         scenario: 's5_spec',
         threadKey: job.thread_key,
         run: async () => {
-          await specRunner.onSpecApproved(job.id);
+          await (specRunner.onSpecApproved as (
+            id: string,
+            opts?: Record<string, unknown>,
+          ) => ReturnType<SpecJobRunner['onSpecApproved']>)(job.id, {
+            resumeImplementing: true,
+          });
         },
       });
       continue;
+    }
+
+    // R4-11: Interrupted S5 initial grill (entered `SpecJobRunner.start()` before first model response!)
+    if (
+      job.scenario === 's5_spec' &&
+      (job.state === 'running' || job.state === 'queued') &&
+      specSess?.stage === 'grill' &&
+      !specSess.codexThread
+    ) {
+      const savedInput = job.result?.initial_input as
+        | { title?: string; source_url?: string; description?: string; service_id?: string }
+        | undefined;
+      const pendingStar = job.result?.pending_work as
+        | { kind?: string; title?: string; description?: string; sourceUrl?: string }
+        | undefined;
+      const startTitle =
+        savedInput?.title ?? (pendingStar?.kind === 'star_handoff' ? pendingStar.title : undefined);
+      if (startTitle) {
+        resumedQueuedJobIds.push(job.id);
+        enqueueLaneWork({
+          id: job.id,
+          lane: 'grill',
+          scenario: 's5_spec',
+          threadKey: job.thread_key,
+          run: async () => {
+            await specRunner.start({
+              job_id: job.id,
+              title: startTitle,
+              description:
+                savedInput?.description ??
+                (pendingStar?.kind === 'star_handoff' ? pendingStar.description : undefined),
+              source_url:
+                savedInput?.source_url ??
+                (pendingStar?.kind === 'star_handoff' ? pendingStar.sourceUrl : undefined),
+              service_id: savedInput?.service_id,
+            });
+          },
+        });
+        continue;
+      }
     }
 
     const work = job.result?.pending_work as PendingJobWork | undefined;
@@ -2214,6 +2377,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       skipCreate: true,
     });
   }
+
+  // R4-13: Release orphaned wait continuation claims whose continuation job is no longer queued/running!
+  db.releaseStaleWaitClaims(new Set(resumedQueuedJobIds));
 
   let tickTimer: NodeJS.Timeout | null = null;
   let tickInFlight = false;
@@ -2385,9 +2551,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       startedHttp = false;
     }
     db.close();
-    // R3-03: Release kernel flock AFTER DB closes (NEVER unlinking `<stateDir>/engine.lock`!)
+    // R3-03 & R4-04: Release Node-owned kernel flock AFTER DB closes (NEVER unlinking `<stateDir>/engine.lock`!)
     if (flockHandle) {
-      await flockHandle.release();
+      flockHandle.releaseSync();
     }
   };
 
@@ -2422,6 +2588,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     start,
     stop,
   };
+  } catch (err) {
+    try {
+      openedDb?.close();
+    } catch {
+      // ignore
+    }
+    flockHandle?.releaseSync();
+    throw err;
+  }
 }
 
 async function runCli(): Promise<void> {

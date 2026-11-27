@@ -248,17 +248,43 @@ export function extractLarkItems(payload: unknown): Record<string, unknown>[] {
   return [];
 }
 
-export function extractLarkPageToken(payload: unknown): string | null {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+export interface LarkPaginationInfo {
+  hasMore: boolean;
+  pageToken: string | null;
+  invalid: boolean;
+}
+
+/**
+ * R4-10: Explicitly distinguishes valid exhaustion (`has_more === false`) from invalid/truncated
+ * pagination (`has_more === true` with missing/empty `page_token`).
+ */
+export function extractLarkPagination(payload: unknown): LarkPaginationInfo {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { hasMore: false, pageToken: null, invalid: false };
+  }
   const obj = payload as Record<string, unknown>;
   const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
   const rawHasMore = obj.has_more ?? data?.has_more;
-  const hasMore = rawHasMore === undefined ? true : Boolean(rawHasMore);
-  const token = obj.page_token ?? data?.page_token;
-  if (hasMore && typeof token === 'string' && token.trim()) {
-    return token.trim();
+  const rawToken = obj.page_token ?? data?.page_token;
+  const token = typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null;
+
+  if (rawHasMore === true) {
+    if (!token) {
+      return { hasMore: true, pageToken: null, invalid: true };
+    }
+    return { hasMore: true, pageToken: token, invalid: false };
   }
-  return null;
+  if (rawHasMore === false) {
+    return { hasMore: false, pageToken: null, invalid: false };
+  }
+  return token
+    ? { hasMore: true, pageToken: token, invalid: false }
+    : { hasMore: false, pageToken: null, invalid: false };
+}
+
+export function extractLarkPageToken(payload: unknown): string | null {
+  const pag = extractLarkPagination(payload);
+  return pag.hasMore && !pag.invalid ? pag.pageToken : null;
 }
 
 function parseChatCursor(raw: string | null): ChatCursorState | null {
@@ -642,6 +668,7 @@ export class FeishuSensor implements FreshnessProbe {
   private async fetchAllChats(): Promise<FeishuChatSummary[]> {
     const byId = new Map<string, FeishuChatSummary>();
     let pageToken: string | null = null;
+    const seenTokens = new Set<string>();
 
     for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
       const args = [
@@ -676,18 +703,24 @@ export class FeishuSensor implements FreshnessProbe {
           is_muted: isMuted,
         });
       }
-      const nextToken = extractLarkPageToken(chatListRaw);
-      if (!nextToken || nextToken === pageToken) break;
-      pageToken = nextToken;
+      const pag = extractLarkPagination(chatListRaw);
+      if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+        throw new Error('invalid_lark_chat_list_pagination');
+      }
+      if (!pag.hasMore || !pag.pageToken) break;
+      seenTokens.add(pag.pageToken);
+      pageToken = pag.pageToken;
     }
 
     return [...byId.values()];
   }
 
   /**
-   * P0-07: Fetches incremental chat messages paging back to `prevCursor`, breaking timestamp ties
-   * via `(ts, msgId)` tuple comparison, and returning `pendingPageToken` if `MAX_CHAT_PAGES` was hit
-   * so we never advance the cursor across an unread gap!
+   * P0-07 / R4-10: Fetches incremental chat messages across pages:
+   * - Skips known boundary IDs individually WITHOUT breaking pagination early (scans through the
+   *   ENTIRE boundary timestamp across pages, stopping ONLY at a strictly older timestamp `msgTs < prevCursor.ts`
+   *   or verified `has_more === false`!).
+   * - Throws on invalid/missing/repeated `page_token` when `has_more === true` so `pollChats` preserves the cursor!
    */
   private async fetchIncrementalChatMessages(
     chat: FeishuChatSummary,
@@ -695,6 +728,7 @@ export class FeishuSensor implements FreshnessProbe {
   ): Promise<{ messages: FeishuRawMessage[]; pendingPageToken?: string }> {
     const collected: FeishuRawMessage[] = [];
     let pageToken: string | null = prevCursor?.resume_page_token ?? null;
+    const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
     let pendingPageToken: string | undefined;
 
     for (let page = 0; page < MAX_CHAT_PAGES; page++) {
@@ -708,31 +742,43 @@ export class FeishuSensor implements FreshnessProbe {
         throw new Error(`unrecognized_lark_messages_envelope:${chat.chat_id}`);
       }
       const rows = extractLarkItems(raw);
-      let reachedCursor = false;
+      let reachedStrictlyOlder = false;
 
       for (const row of rows) {
         const msg = normalizeLarkMessage(row, chat.chat_id, chat.chat_type);
         if (!msg) continue;
-        if (prevCursor && isAtOrBeforeCursor(msg, prevCursor)) {
-          reachedCursor = true;
-          continue;
+        if (prevCursor) {
+          // Stop pagination ONLY when we hit a strictly older timestamp (`msgTs < prevCursor.ts`)!
+          if (prevCursor.ts > 0 && msg.create_time > 0 && msg.create_time < prevCursor.ts) {
+            reachedStrictlyOlder = true;
+            continue;
+          }
+          // R4-10: Skip known boundary IDs individually WITHOUT stopping pagination!
+          if (isAtOrBeforeCursor(msg, prevCursor)) {
+            continue;
+          }
         }
         collected.push(msg);
       }
 
-      if (reachedCursor) {
+      if (reachedStrictlyOlder) {
         pendingPageToken = undefined;
         break;
       }
 
-      const nextToken = extractLarkPageToken(raw);
-      if (!nextToken || nextToken === pageToken) {
+      const pag = extractLarkPagination(raw);
+      // R4-10: Missing/empty or repeated page_token while `has_more === true` is invalid/truncated pagination!
+      if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+        throw new Error(`invalid_lark_pagination_token:${chat.chat_id}`);
+      }
+      if (!pag.hasMore || !pag.pageToken) {
         pendingPageToken = undefined;
         break;
       }
-      pageToken = nextToken;
+      seenTokens.add(pag.pageToken);
+      pageToken = pag.pageToken;
       if (page === MAX_CHAT_PAGES - 1) {
-        pendingPageToken = nextToken;
+        pendingPageToken = pag.pageToken;
       }
     }
 
@@ -944,43 +990,92 @@ export class FeishuSensor implements FreshnessProbe {
     }
 
     if (this.triggers.feishu.star_to_handoff) {
+      // R4-22: Paginate ALL bookmark/flag pages with loop protection, deduplicate strictly by
+      // durable `star:<message_id>` key, and NEVER filter out older starred messages using
+      // message creation time! Only use a bookmark-event cursor if the API payload actually provides one.
       try {
-        const flagRaw = await this.runLarkCli(['im', '+flag-list', '--json']);
-        if (isRecognizedLarkListEnvelope(flagRaw)) {
-          const flagCursorKey = 'feishu:flag:last_time';
-          const prevFlag = Number(this.ports.getCursor(flagCursorKey) ?? '0');
-          let maxFlag = prevFlag;
+        const flagEventCursorKey = 'feishu:flag:event_time';
+        const prevEventTime = Number(this.ports.getCursor(flagEventCursorKey) ?? '0');
+        let maxEventTime = prevEventTime;
+        let sawBookmarkEventTime = false;
+        let allPagesSucceeded = true;
 
-          const flaggedMsgs = extractLarkItems(flagRaw)
-            .map((m) => normalizeLarkMessage(m))
-            .filter((m): m is FeishuRawMessage => m !== null)
-            .filter((m) => m.create_time === 0 || m.create_time >= prevFlag)
-            .sort((a, b) =>
-              compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
-            );
+        const collectedFlags: Array<{ msg: FeishuRawMessage; eventTs: number }> = [];
+        let pageToken: string | null = null;
+        const seenTokens = new Set<string>();
 
-          for (const msg of flaggedMsgs) {
-            msg.is_starred = true;
-            const starKey = `star:${msg.message_id}`;
-            if (this.isAlreadyProcessed(starKey)) continue;
+        for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
+          const args = ['im', '+flag-list', '--json'];
+          if (pageToken) {
+            args.push('--page-token', pageToken);
+          }
+          const flagRaw = await this.runLarkCli(args);
+          if (!isRecognizedLarkListEnvelope(flagRaw)) {
+            allPagesSucceeded = false;
+            break;
+          }
+          for (const rawItem of extractLarkItems(flagRaw)) {
+            const msg = normalizeLarkMessage(rawItem);
+            if (!msg) continue;
+            const rawBookmarkTs =
+              rawItem.flag_time ?? rawItem.flagged_at ?? rawItem.bookmark_time ?? rawItem.marked_at;
+            const eventTs =
+              rawBookmarkTs !== undefined && rawBookmarkTs !== null && rawBookmarkTs !== ''
+                ? toTimestampMs(rawBookmarkTs)
+                : 0;
+            if (eventTs > 0) sawBookmarkEventTime = true;
+            collectedFlags.push({ msg, eventTs });
+          }
+          const pag = extractLarkPagination(flagRaw);
+          if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+            allPagesSucceeded = false;
+            break;
+          }
+          if (!pag.hasMore || !pag.pageToken) break;
+          seenTokens.add(pag.pageToken);
+          pageToken = pag.pageToken;
+        }
 
-            const ev = this.toReplyEvent(msg, 'decision', 1);
-            try {
-              if (this.ports.onStarHandoff) {
-                await this.ports.onStarHandoff(ev);
-              } else {
-                await this.ports.onReplyMessage(ev);
-              }
-              this.markProcessed(starKey);
-              if (msg.create_time > maxFlag) maxFlag = msg.create_time;
-              flaggedCount++;
-            } catch {
-              break;
+        const dedupedByMsgId = new Map<string, { msg: FeishuRawMessage; eventTs: number }>();
+        for (const item of collectedFlags) {
+          if (!dedupedByMsgId.has(item.msg.message_id)) {
+            dedupedByMsgId.set(item.msg.message_id, item);
+          }
+        }
+
+        const orderedFlags = [...dedupedByMsgId.values()].sort((a, b) =>
+          compareMessageTuple(
+            { ts: a.eventTs || a.msg.create_time, msgId: a.msg.message_id },
+            { ts: b.eventTs || b.msg.create_time, msgId: b.msg.message_id },
+          ),
+        );
+
+        let allHandled = true;
+        for (const { msg, eventTs } of orderedFlags) {
+          if (eventTs > 0 && prevEventTime > 0 && eventTs < prevEventTime) {
+            continue;
+          }
+          msg.is_starred = true;
+          const starKey = `star:${msg.message_id}`;
+          if (this.isAlreadyProcessed(starKey)) continue;
+
+          const ev = this.toReplyEvent(msg, 'decision', 1);
+          try {
+            if (this.ports.onStarHandoff) {
+              await this.ports.onStarHandoff(ev);
+            } else {
+              await this.ports.onReplyMessage(ev);
             }
+            this.markProcessed(starKey);
+            if (eventTs > maxEventTime) maxEventTime = eventTs;
+            flaggedCount++;
+          } catch {
+            allHandled = false;
+            break;
           }
-          if (maxFlag > prevFlag) {
-            this.ports.setCursor(flagCursorKey, String(maxFlag), this.now());
-          }
+        }
+        if (allPagesSucceeded && allHandled && sawBookmarkEventTime && maxEventTime > prevEventTime) {
+          this.ports.setCursor(flagEventCursorKey, String(maxEventTime), this.now());
         }
       } catch {
         // tolerate transient flag-list errors
@@ -1253,20 +1348,27 @@ export class FeishuSensor implements FreshnessProbe {
   }
 
   /**
-   * P1-05: FreshnessProbe implementation returning structured `FreshnessCheckResult`:
+   * P1-05 / R4-10: FreshnessProbe implementation returning structured `FreshnessCheckResult`:
    * - Requires configured `selfUserId`
-   * - Validates `+chat-messages-list` response envelope (rejects unrecognized/empty envelope as `unavailable`)
-   * - Pages back until `afterMsgId` is located! If anchor is unreachable across pages, returns `unavailable`!
+   * - Validates `+chat-messages-list` response envelope & pagination tokens
+   * - Pages back until `afterMsgId` is located (returning `unavailable` if unreachable)
+   * - R4-10: NEVER breaks timestamp ties using opaque `message_id` comparison! Uses source page ordering
+   *   when direction is established, or returns `unavailable` if anchor & self-reply share the same
+   *   timestamp and their relative order cannot be unambiguously established!
    */
   async hasHumanReply(chatId: string, afterMsgId: string): Promise<FreshnessCheckResult> {
     if (!this.selfUserId || !this.selfUserId.trim()) {
       return { status: 'unavailable', reason: 'self_user_id_unavailable' };
     }
     try {
-      const collected: FeishuRawMessage[] = [];
+      const collected: Array<{ msg: FeishuRawMessage; sourceIdx: number }> = [];
+      const seenIds = new Set<string>();
+      const seenTokens = new Set<string>();
       let pageToken: string | null = null;
       let anchorFound = !afterMsgId;
+      let anchorTs = 0;
       let truncatedBeforeAnchor = false;
+      let sourceCounter = 0;
 
       for (let page = 0; page < MAX_CHAT_PAGES; page++) {
         const args = ['im', '+chat-messages-list', '--chat-id', chatId, '--json'];
@@ -1278,31 +1380,36 @@ export class FeishuSensor implements FreshnessProbe {
           return { status: 'unavailable', reason: '飞书消息列表返回格式不可识别' };
         }
         const rows = extractLarkItems(raw);
+        let sawStrictlyOlderThanAnchor = false;
         for (const r of rows) {
           const norm = normalizeLarkMessage(r, chatId);
           if (!norm) continue;
-          collected.push(norm);
+          if (!seenIds.has(norm.message_id)) {
+            seenIds.add(norm.message_id);
+            collected.push({ msg: norm, sourceIdx: sourceCounter++ });
+          }
           if (afterMsgId && norm.message_id === afterMsgId) {
             anchorFound = true;
+            anchorTs = norm.create_time;
+          } else if (anchorFound && anchorTs > 0 && norm.create_time > 0 && norm.create_time < anchorTs) {
+            sawStrictlyOlderThanAnchor = true;
           }
         }
-        if (anchorFound) break;
+        if (anchorFound && (sawStrictlyOlderThanAnchor || !afterMsgId)) break;
 
-        const nextToken = extractLarkPageToken(raw);
-        if (!nextToken || nextToken === pageToken) {
+        const pag = extractLarkPagination(raw);
+        if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+          return { status: 'unavailable', reason: '飞书消息分页 token 异常，无法确认新鲜度' };
+        }
+        if (!pag.hasMore || !pag.pageToken) {
           break;
         }
-        pageToken = nextToken;
+        seenTokens.add(pag.pageToken);
+        pageToken = pag.pageToken;
         if (page === MAX_CHAT_PAGES - 1) {
-          truncatedBeforeAnchor = true;
+          truncatedBeforeAnchor = !anchorFound;
         }
       }
-
-      const byId = new Map<string, FeishuRawMessage>();
-      for (const m of collected) byId.set(m.message_id, m);
-      const msgs = [...byId.values()].sort((a, b) =>
-        compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
-      );
 
       if (afterMsgId && !anchorFound) {
         return {
@@ -1313,11 +1420,74 @@ export class FeishuSensor implements FreshnessProbe {
         };
       }
 
-      const idx = afterMsgId ? msgs.findIndex((m) => m.message_id === afterMsgId) : -1;
-      const later = idx >= 0 ? msgs.slice(idx + 1) : msgs;
-      if (later.some((m) => m.sender_id === this.selfUserId)) {
-        return { status: 'stale', reason: '你已在飞书手动回复' };
+      if (!afterMsgId) {
+        if (collected.some((c) => c.msg.sender_id === this.selfUserId)) {
+          return { status: 'stale', reason: '你已在飞书手动回复' };
+        }
+        return { status: 'fresh' };
       }
+
+      const anchorEntry = collected.find((c) => c.msg.message_id === afterMsgId);
+      if (!anchorEntry) {
+        return { status: 'unavailable', reason: '消息列表中未找到基准消息，无法确认新鲜度' };
+      }
+
+      // 1. Any self-reply with strictly newer timestamp is unconditionally stale!
+      for (const entry of collected) {
+        if (entry.msg.message_id === afterMsgId) continue;
+        if (entry.msg.sender_id !== this.selfUserId) continue;
+        if (
+          anchorEntry.msg.create_time > 0 &&
+          entry.msg.create_time > anchorEntry.msg.create_time
+        ) {
+          return { status: 'stale', reason: '你已在飞书手动回复' };
+        }
+      }
+
+      // 2. Check self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
+      // Determine source page sort direction strictly from observed distinct timestamps!
+      const tiedSelfReplies = collected.filter(
+        (entry) =>
+          entry.msg.message_id !== afterMsgId &&
+          entry.msg.sender_id === this.selfUserId &&
+          (entry.msg.create_time === anchorEntry.msg.create_time ||
+            entry.msg.create_time === 0 ||
+            anchorEntry.msg.create_time === 0),
+      );
+      if (tiedSelfReplies.length > 0) {
+        let ascTransitions = 0;
+        let descTransitions = 0;
+        let prevTs = 0;
+        for (const entry of collected) {
+          const ts = entry.msg.create_time;
+          if (ts <= 0) continue;
+          if (prevTs > 0 && ts !== prevTs) {
+            if (ts > prevTs) ascTransitions++;
+            else descTransitions++;
+          }
+          prevTs = ts;
+        }
+
+        // If source direction cannot be unambiguously established (no distinct timestamps or mixed order),
+        // fail closed as `unavailable` instead of comparing opaque message_id strings!
+        if ((ascTransitions === 0 && descTransitions === 0) || (ascTransitions > 0 && descTransitions > 0)) {
+          return {
+            status: 'unavailable',
+            reason: '同毫秒基准消息与本人回复无法确定先后顺序，无法确认新鲜度',
+          };
+        }
+
+        const newestFirst = descTransitions > 0;
+        for (const reply of tiedSelfReplies) {
+          const isAfterAnchor = newestFirst
+            ? reply.sourceIdx < anchorEntry.sourceIdx
+            : reply.sourceIdx > anchorEntry.sourceIdx;
+          if (isAfterAnchor) {
+            return { status: 'stale', reason: '你已在飞书手动回复' };
+          }
+        }
+      }
+
       return { status: 'fresh' };
     } catch (err) {
       return {

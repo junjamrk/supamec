@@ -16,7 +16,7 @@ services:
       meego_modules: ["风控网关", "封控"]
       keywords: ["限流", "封控", "设备指纹"]
     test_cmd: "go test ./... -count=1"
-    focused_test_cmd: "go test ./{{pkg}} -run '{{test_name}}' -count=1"
+    focused_test_cmd: "go test -v ./{{pkg}} -run '^{{test_name}}$' -count=1"
     lint_cmd: "golangci-lint run ./..."
     log_query: "logcli --psm risk.gateway.api --since 15m --grep '{{signature}}'"
     runbook: ~/.aiu-spy/runbooks/risk-gateway.md

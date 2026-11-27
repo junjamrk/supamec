@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import contextlib
+import http.client
+import io
+import json
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -122,7 +128,136 @@ class TestMeegoMutate(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(res["write_attempted"])
         self.assertTrue(res["uncertain"])
+        self.assertEqual(res["status"], "uncertain")
         self.assertEqual(res["reason"], "missing_comment_id_receipt")
+
+    def test_r4_07_rejects_boolean_comment_id_and_preserves_untrimmed_text(self) -> None:
+        parser = meego_mutate.build_parser()
+        recorded_bodies: list[bytes] = []
+
+        class FakeResponse:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class RecordingOpener:
+            def open(self, req, timeout=25):
+                if req.data:
+                    recorded_bodies.append(req.data)
+                if "/plugin_token" in req.full_url:
+                    return FakeResponse(200, {"err_code": 0, "data": {"token": "tok_real"}})
+                return FakeResponse(200, {"err_code": 0, "data": False})
+
+        args = parser.parse_args(
+            ["comment", "--url", self.URL, "--user-key", "uk_123", "--comment", "  keep spaces  "]
+        )
+        res = meego_mutate.run_mutation(
+            args,
+            env=self.ENV,
+            client_factory=lambda host: meego_mutate.Client(host, opener=RecordingOpener()),
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["uncertain"])
+        self.assertEqual(res["status"], "uncertain")
+        self.assertEqual(res["reason"], "missing_comment_id_receipt")
+        self.assertNotIn("comment_id", res)
+        # R4-25: Exact untrimmed text sent in POST body!
+        comment_payload = json.loads(recorded_bodies[-1].decode("utf-8"))
+        self.assertEqual(comment_payload, {"content": "  keep spaces  "})
+
+    def test_r4_07_write_http_500_is_uncertain_while_400_and_business_err_are_definite_error(self) -> None:
+        class FakeResponse:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        orig_client = meego_mutate.Client
+
+        def run_cli_with_write_behavior(write_handler):
+            class Opener:
+                def open(self, req, timeout=25):
+                    if "/plugin_token" in req.full_url:
+                        return FakeResponse(200, {"err_code": 0, "data": {"token": "tok_real"}})
+                    return write_handler(req)
+
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(meego_mutate.os.environ, self.ENV, clear=False),
+                mock.patch.object(
+                    meego_mutate,
+                    "Client",
+                    side_effect=lambda host: orig_client(host, opener=Opener()),
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                code = meego_mutate.main(
+                    ["comment", "--url", self.URL, "--user-key", "uk_123", "--comment", "hello"]
+                )
+            return code, json.loads(buf.getvalue())
+
+        # 1. HTTP 500 after POST -> uncertain!
+        def raise_500(req):
+            raise urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {}, None)
+
+        code500, out500 = run_cli_with_write_behavior(raise_500)
+        self.assertEqual(code500, 1)
+        self.assertEqual(out500["status"], "uncertain")
+        self.assertTrue(out500["uncertain"])
+        self.assertTrue(out500["write_attempted"])
+        self.assertEqual(out500["http_status"], 500)
+
+        # 2. HTTP 408 timeout -> uncertain!
+        def raise_408(req):
+            raise urllib.error.HTTPError(req.full_url, 408, "Request Timeout", {}, None)
+
+        code408, out408 = run_cli_with_write_behavior(raise_408)
+        self.assertEqual(code408, 1)
+        self.assertEqual(out408["status"], "uncertain")
+        self.assertTrue(out408["uncertain"])
+
+        # 3. RemoteDisconnected mid-write -> uncertain!
+        def raise_disconnect(_req):
+            raise http.client.RemoteDisconnected("closed without response")
+
+        code_dc, out_dc = run_cli_with_write_behavior(raise_disconnect)
+        self.assertEqual(code_dc, 1)
+        self.assertEqual(out_dc["status"], "uncertain")
+        self.assertTrue(out_dc["uncertain"])
+
+        # 4. Explicit HTTP 400 rejection -> definite error (NOT uncertain)!
+        def raise_400(req):
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, None)
+
+        code400, out400 = run_cli_with_write_behavior(raise_400)
+        self.assertEqual(code400, 1)
+        self.assertEqual(out400["status"], "error")
+        self.assertFalse(out400["uncertain"])
+
+        # 5. Explicit Meego business error (err_code != 0) -> definite error (NOT uncertain)!
+        code_biz, out_biz = run_cli_with_write_behavior(
+            lambda _req: FakeResponse(200, {"err_code": 20001, "err_msg": "invalid field"})
+        )
+        self.assertEqual(code_biz, 1)
+        self.assertEqual(out_biz["status"], "error")
+        self.assertFalse(out_biz["uncertain"])
 
 
 if __name__ == "__main__":

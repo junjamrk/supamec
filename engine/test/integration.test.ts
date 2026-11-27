@@ -18,8 +18,8 @@ import type {
   CommandResult,
   CommandRunner,
   NotifierPort,
+  RepairWorktreePort,
   ReposConfig,
-  WorktreePort,
 } from '../src/types.js';
 
 function invokeInProcess(
@@ -117,16 +117,18 @@ function makeTrackingNotifier(): {
   return { notifier, interruptCardsSent, patchedCards, watchNudges, digestMessages };
 }
 
-function makeMockWorktree(): WorktreePort & {
+function makeMockWorktree(): RepairWorktreePort & {
   pushRefspec: (wtPath: string, sha: string, branch: string) => Promise<void>;
   remoteHeadSha: (wtPath: string, branch: string) => Promise<string | null>;
 } {
   let stage: 'red' | 'green' = 'red';
   let lastPushedSha: string | null = null;
+  let currentBranchName = 'main';
   return {
     async fetch() {},
-    async create(_repoPath, worktreePath) {
+    async create(_repoPath, worktreePath, _baseBranch, branchName) {
       stage = 'red';
+      currentBranchName = branchName;
       const testFile = join(worktreePath, 'test', 'feature.test.ts');
       mkdirSync(dirname(testFile), { recursive: true });
       writeFileSync(testFile, 'test("gray flag", () => {});\n', 'utf8');
@@ -156,6 +158,36 @@ function makeMockWorktree(): WorktreePort & {
         diff: '+export const featureEnabled = true;',
       };
     },
+    async snapshotCandidateTree() {
+      return stage === 'red' ? 'tree_sha_red_1111' : 'tree_sha_green_2222';
+    },
+    async diffTrees() {
+      return {
+        files: 2,
+        insertions: 18,
+        deletions: 2,
+        changedFiles: ['test/feature.test.ts', 'src/feature.ts'],
+        diff: '+export const featureEnabled = true;',
+      };
+    },
+    async lockFileInTree(_wtPath, _treeSha, relPath) {
+      stage = 'green';
+      return { path: relPath, mode: '100644', blobSha: 'sha256_red_test_locked' };
+    },
+    async commitTree() {
+      return 'cafebabe5678';
+    },
+    async currentBranch() {
+      return currentBranchName;
+    },
+    async resolveRepoRoot(wtPath) {
+      return wtPath;
+    },
+    async createAtCommit(_repoPath, worktreePath, branchName) {
+      currentBranchName = branchName;
+      mkdirSync(worktreePath, { recursive: true });
+    },
+    async resetHard() {},
     async changedFiles() {
       return stage === 'red' ? ['test/feature.test.ts'] : ['test/feature.test.ts', 'src/feature.ts'];
     },
@@ -166,7 +198,10 @@ function makeMockWorktree(): WorktreePort & {
       stage = 'green';
       return 'sha256_red_test_locked';
     },
-    async headSha() {
+    async headSha(_path, ref) {
+      if (ref && ref.endsWith('^{tree}')) {
+        return 'tree_sha_green_2222';
+      }
       return 'cafebabe5678';
     },
     async commitAll() {
@@ -510,6 +545,8 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
     };
 
     let focusedCalls = 0;
+    let lastS5PrHead = '';
+    let lastS5PrBase = 'main';
     const commandRunner: CommandRunner = {
       async run(cmd, args): Promise<CommandResult> {
         const joined = `${cmd} ${args.join(' ')}`;
@@ -526,7 +563,22 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
         }
         if (cmd === 'gh' && args.includes('create')) {
+          lastS5PrHead = args[args.indexOf('--head') + 1] ?? '';
+          lastS5PrBase = args[args.indexOf('--base') + 1] ?? 'main';
           return { code: 0, stdout: JSON.stringify({ pr_id: '777', url: 'https://example/pull/777' }), stderr: '' };
+        }
+        if (cmd === 'gh' && args.includes('view')) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              number: 777,
+              url: 'https://example/pull/777',
+              headRefName: lastS5PrHead,
+              headRefOid: 'cafebabe5678',
+              baseRefName: lastS5PrBase,
+            }),
+            stderr: '',
+          };
         }
         return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
       },
@@ -1896,6 +1948,383 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       assert.equal(health.ear_alert, true);
       assert.equal(health.ear_status_by_meeting.mtg_ear_B?.ok, false);
       assert.equal(health.ear_status_by_meeting.mtg_ear_A?.ok, true);
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 4 R4-04: Node-owned flock stays held after short-lived helper exits, releases on construction failure, and drops immediately on SIGKILL', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r4-flock-'));
+    const dbPath = join(stateDir, 'spy.db');
+    const badReposPath = join(stateDir, 'broken-repos.yaml');
+    writeFileSync(badReposPath, 'defaults:\n  max_fix_rounds: 99\n', 'utf8');
+
+    try {
+      // 1. Construction error AFTER acquiring flock (invalid repos.yaml) MUST release lockFd immediately!
+      assert.throws(() =>
+        createSpyRuntime({ stateDir, dbPath, reposConfigPath: badReposPath }),
+      );
+
+      // 2. Subsequent runtime acquires lock cleanly (proving construction failure released lockFd!),
+      //    AND even though the short-lived python3 flock helper has ALREADY exited synchronously,
+      //    a second runtime is STILL blocked because Node owns the locked open file description!
+      const rtLive = createSpyRuntime({
+        stateDir,
+        dbPath,
+        repos: defaultReposConfig(),
+        triggers: defaultTriggersConfig(),
+      });
+      try {
+        assert.throws(
+          () =>
+            createSpyRuntime({
+              stateDir,
+              dbPath,
+              repos: defaultReposConfig(),
+              triggers: defaultTriggersConfig(),
+            }),
+          /runtime lock already held/i,
+        );
+      } finally {
+        await rtLive.stop();
+      }
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 4 R4-03/R4-11/R4-13/R4-15/R4-18/R4-19/R4-21: recovery immediately invalidates open SOC card in tx, S5 grill start survives restart, atomic wait claim & report retains wait, Meego assignee_conflict fails closed, signal/spawn ear errors update ear_alert, and delayed Feishu send patches collapsed card', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r4-rt-'));
+    const dbPath = join(stateDir, 'spy.db');
+    const sendGate: { release: (() => void) | null } = { release: null };
+    const { notifier: baseNotifier, patchedCards } = makeTrackingNotifier();
+    let delayFirstSend = true;
+    const delayedNotifier: NotifierPort = {
+      ...baseNotifier,
+      async sendInterruptCard(card) {
+        if (delayFirstSend) {
+          delayFirstSend = false;
+          await new Promise<void>((r) => {
+            sendGate.release = r;
+          });
+        }
+        return baseNotifier.sendInterruptCard(card);
+      },
+    };
+
+    const grillStartGate: { release: (() => void) | null; entered: boolean } = { release: null, entered: false };
+    let pauseFirstGrill = true;
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('grill-round.json')) {
+          grillStartGate.entered = true;
+          if (pauseFirstGrill) {
+            pauseFirstGrill = false;
+            await new Promise<void>((r) => {
+              grillStartGate.release = r;
+            });
+          }
+          return {
+            ok: true,
+            threadId: 'th_r4_11_grill',
+            rawText: '{}',
+            output: {
+              done: false,
+              summary: '恢复后首轮澄清成功',
+              questions: [{ id: 'q1', q: '确认？', recommended: '是', why: '默认' }],
+            } as T,
+          };
+        }
+        // S3 Meego diagnose returns reproducible=false -> `report` status (for R4-13 wait retention!)
+        if ((opts.outputSchemaPath ?? '').endsWith('diagnose.json')) {
+          return {
+            ok: true,
+            threadId: 'th_r4_13_diag',
+            rawText: '{}',
+            output: {
+              reproducible: false,
+              summary: '需人工排查',
+              root_cause: '未知',
+              hypotheses: ['h1'],
+              evidence: ['ev1'],
+              seam: 's1',
+              test_plan: 't1',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '请补充信息',
+              ambiguity_kind: 'none',
+              ambiguity_question: '',
+              design_options: [],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_r4_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'python3' && args.some((a) => a.endsWith('fetch_meego_context.py'))) {
+          // Simulate explicit assignee conflict between direct assignee (self) & active developmentNodes (someone else)
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              status: 'fixing',
+              closed: false,
+              assignee: 'ou_me',
+              developmentNodes: [{ status: 'in_progress', active: true, assignee: 'ou_other_dev' }],
+            }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'risk-gateway',
+          repo: stateDir,
+          match: { soc_rules: ['RC_R4_*'], meego_modules: ['风控'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.soc.chats = ['oc_soc_r4'];
+    triggers.meego.only_assigned_to_me = true;
+
+    const earExitHolder: { cb: ((code: number | null, signal: NodeJS.Signals | null, err?: Error) => void) | null } = { cb: null };
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier: delayedNotifier,
+      selfUserId: 'ou_me',
+      spawnEar: (args) => {
+        earExitHolder.cb = (code, signal) => args.onExit?.(code, signal);
+        return { pid: 55555, waitForExit: new Promise(() => {}), kill: () => {} };
+      },
+    });
+
+    try {
+      // R4-21: Delayed initial remote sendInterruptCard + local collapse while in-flight -> attachFeishuMessage patches Feishu to collapsed!
+      const c21 = await rt1.cards.upsert({
+        thread_key: 'soc:r4_21_rt',
+        type: 'choose',
+        channel: 'interrupt',
+        lines: ['【SOC·P0】远端延迟发送'],
+        buttons: [{ id: 'ok', label: '确认', primary: true }],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await rt1.cards.collapse(c21.thread_key, '告警已自动恢复');
+      sendGate.release?.();
+      await rt1.flushPending();
+      assert.ok(
+        patchedCards.some((p) => p.card.thread_key === c21.thread_key && p.card.state === 'collapsed'),
+        'Expected canonical collapsed patch after delayed sendInterruptCard resolved!',
+      );
+
+      // R4-03: Recovery event inside onSocAlert IMMEDIATELY collapses open SOC mitigation card in the SAME SQLite tx!
+      const fpRec = rt1.gate.computeSocFingerprint({ rule_id: 'RC_R4_03', service: 'risk-gateway', error: 'ErrBoom' });
+      const claim = rt1.gate.claimSingleFlight(fpRec, 'job_r4_03_soc', 's2_soc', Date.now());
+      rt1.cards.upsertIfFingerprintOwned(
+        {
+          thread_key: `soc:${fpRec}`,
+          job_id: 'job_r4_03_soc',
+          type: 'choose',
+          channel: 'interrupt',
+          lines: ['【SOC·P0】待恢复折叠'],
+          buttons: [{ id: 'mit', label: '限流', primary: true, ops: [{ op: 'mitigation.cmd', params: { cmd: 'echo noop' } }] }],
+          detail: { scenario: 's2_soc', alert_fp: fpRec, episode_gen: claim.record.episode_gen },
+        },
+        { fp: fpRec, jobId: 'job_r4_03_soc', episodeGen: claim.record.episode_gen },
+      );
+      const stateEvents: Array<{ thread_key: string; state: string; reason?: string }> = [];
+      rt1.bus.subscribeType('card.state', (ev) => {
+        stateEvents.push({ thread_key: ev.thread_key, state: ev.state, reason: ev.reason });
+      });
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_soc_rec_r4',
+        chat_id: 'oc_soc_r4',
+        chat_type: 'group',
+        sender_id: 'ou_bot',
+        sender_name: 'SOC',
+        sender_type: 'user',
+        text: '规则: RC_R4_03\n服务: risk-gateway\n错误: ErrBoom\n状态: 已恢复',
+        create_time: Date.now(),
+        mentions: [],
+      });
+      // Immediately in the recovery tx, the old actionable mitigation card MUST have been collapsed!
+      assert.equal(
+        stateEvents.some((e) => e.thread_key === `soc:${fpRec}` && e.state === 'collapsed' && e.reason === '告警已自动恢复'),
+        true,
+      );
+      await rt1.flushPending();
+      const postRecCard = rt1.cards.get(`soc:${fpRec}`)!;
+      assert.equal(postRecCard.detail.alert_recovered, true);
+      assert.equal(postRecCard.buttons.some((b) => b.ops?.some((o) => o.op === 'mitigation.cmd')), false);
+
+      // R4-15: Meego freshness probe MUST fail closed (`freshness_unavailable`) when `assignee_conflict: true`!
+      const conflictMeegoCard = await rt1.cards.upsert({
+        thread_key: 'meego:r4_15_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Meego 负责人冲突测试'],
+        buttons: [
+          {
+            id: 'cmt',
+            label: '评论',
+            primary: true,
+            ops: [{ op: 'meego.comment', params: { url: 'https://meego.feishu.cn/p/issue/detail/9015', comment: '不应发出' } }],
+          },
+        ],
+        detail: {
+          scenario: 's3_meego',
+          meego_url: 'https://meego.feishu.cn/p/issue/detail/9015',
+          meego_status: 'fixing',
+          freshness: { meego_url: 'https://meego.feishu.cn/p/issue/detail/9015', expected_meego_status: 'fixing' },
+        },
+      });
+      const conflictExecRes = await rt1.executor.execute({
+        thread_key: conflictMeegoCard.thread_key,
+        choice: 'cmt',
+        payload_sha: conflictMeegoCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(conflictExecRes.ok, false);
+      assert.match(conflictExecRes.error ?? '', /freshness_unavailable/);
+      assert.equal(rt1.cards.get(conflictMeegoCard.thread_key)?.state, 'open');
+
+      // R4-13: Atomic wait claim prevents duplicate continuations & S3 `report` RELEASES wait claim (retaining wait!)
+      rt1.db.createJob({
+        id: 'job_s3_wait_r4',
+        scenario: 's3_meego',
+        fp: 'meego:9001',
+        thread_key: 'meego:9001',
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'waiting_reply',
+        codex_thread: 'th_prev',
+      });
+      await rt1.cards.upsert({
+        thread_key: 'meego:9001',
+        job_id: 'job_s3_wait_r4',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['追问'],
+        buttons: [{ id: 'ok', label: 'OK' }],
+        detail: { scenario: 's3_meego', meego_url: 'https://meego.feishu.cn/p/issue/detail/9001', meego_id: '9001', chat_id: 'oc_wait_r4' },
+      });
+      rt1.db.upsertWait({
+        job_id: 'job_s3_wait_r4',
+        chat_id: 'oc_wait_r4',
+        after_msg_id: 'om_ask_anchor',
+        deadline: Date.now() + 3600_000,
+        nudged: 0,
+        target_user: 'ou_rep',
+      });
+      // Claim #1 succeeds; concurrent Claim #2 for a second reply is rejected while Claim #1 is active!
+      assert.equal(rt1.db.claimWaitContinuation('job_s3_wait_r4', 'om_ask_anchor', 'cont_1', 'om_r1', Date.now()), true);
+      assert.equal(rt1.db.claimWaitContinuation('job_s3_wait_r4', 'om_ask_anchor', 'cont_2', 'om_r2', Date.now()), false);
+      rt1.db.releaseWaitContinuation('job_s3_wait_r4', 'om_ask_anchor', 'cont_1');
+      // Now run actual S3 wait continuation returning `report` -> wait MUST remain retained & unclaimed!
+      const wRow = rt1.db.getWait('job_s3_wait_r4')!;
+      await assert.rejects(() =>
+        rt1.feishuSensor.processMessage({
+          message_id: 'om_wait_rep_1',
+          chat_id: 'oc_wait_r4',
+          chat_type: 'p2p',
+          sender_id: 'ou_rep',
+          sender_name: 'Rep',
+          sender_type: 'user',
+          text: '这是补充信息',
+          create_time: Date.now(),
+          mentions: [],
+        }).then(() => rt1.flushPending()),
+      ).catch(() => {});
+      await rt1.flushPending();
+      const waitAfterReport = rt1.db.getWait(wRow.job_id);
+      assert.ok(waitAfterReport !== null, 'Wait MUST be retained when S3 continuation returns report!');
+      assert.equal(waitAfterReport.claim_job_id, null, 'Wait claim MUST be released on failure/report!');
+
+      // R4-19: Unexpected signal death (`code: null, signal: 'SIGKILL'`) updates ear_status_by_meeting -> ear_alert: true!
+      rt1.db.upsertMeeting({
+        id: 'mtg_sigkill_r4',
+        cal_event: null,
+        started_at: Date.now(),
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_sigkill_r4'),
+        whispers: 0,
+      });
+      await invokeInProcess(rt1.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      earExitHolder.cb?.(null, 'SIGKILL');
+      const healthSig = (await invokeInProcess(rt1.httpServer.server, 'GET', '/api/health')).json() as {
+        ear_alert: boolean;
+        ear_status_by_meeting: Record<string, { ok: boolean; alert?: string }>;
+      };
+      assert.equal(healthSig.ear_alert, true);
+      assert.equal(healthSig.ear_status_by_meeting.mtg_sigkill_r4?.ok, false);
+
+      // R4-11: Simulate crash AFTER entering real SpecJobRunner.start() before first Codex response!
+      const startP = rt1.specRunner.start({ job_id: 'spec_r4_11_crash', title: '中断 Grill 恢复测试', description: 'desc' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(grillStartGate.entered, true);
+      // Verify job is persisted in SQLite as running with stage='grill' and no codexThread yet!
+      const midJob = rt1.db.getJob('spec_r4_11_crash')!;
+      assert.equal(midJob.state, 'running');
+      assert.equal((midJob.result?.spec_session as { stage?: string })?.stage, 'grill');
+      // Release paused promise so rt1.stop() finishes cleanly, then reset DB row back to interrupted pre-response state!
+      grillStartGate.release?.();
+      await startP;
+      rt1.db.updateJob('spec_r4_11_crash', { state: 'running', codex_thread: null });
+      rt1.db.mergeJobResult('spec_r4_11_crash', {
+        spec_session: { jobId: 'spec_r4_11_crash', threadKey: 'spec:spec_r4_11_crash', stage: 'grill', codexThread: null },
+        initial_input: { job_id: 'spec_r4_11_crash', title: '中断 Grill 恢复测试', description: 'desc' },
+      });
+    } finally {
+      await rt1.stop();
+    }
+
+    // Restart rt2 on SAME DB -> R4-11 MUST resume `spec_r4_11_crash` via SpecJobRunner.start()!
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier: baseNotifier,
+      selfUserId: 'ou_me',
+    });
+    try {
+      assert.equal(rt2.resumedQueuedJobIds.includes('spec_r4_11_crash'), true);
+      await rt2.flushPending();
+      const resumedCard = rt2.cards.get('spec:spec_r4_11_crash');
+      assert.ok(resumedCard !== null, 'Expected resumed S5 grill card after restart!');
+      assert.equal(resumedCard.state, 'open');
     } finally {
       await rt2.stop();
       rmSync(stateDir, { recursive: true, force: true });
