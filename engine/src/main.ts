@@ -18,7 +18,11 @@ import {
   loadTriggersConfig,
 } from './config.js';
 import { SpyDb } from './db.js';
-import { ActionExecutor, type ExtendedContinuationHandler } from './execute.js';
+import {
+  ActionExecutor,
+  findUnverifiedSharedRepoWorkspaces,
+  type ExtendedContinuationHandler,
+} from './execute.js';
 import { Gate, type BudgetLane } from './gate.js';
 import {
   FixJobRunner,
@@ -914,13 +918,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
   };
 
-  // R3-16, R3-17 & R4-13: Executes ONE wait-reply model turn without touching wait claim/deletion
-  // so `case 'wait_reply'` can atomically re-check `replyRev` before finalizing!
+  // R3-16, R3-17 & R4-13: Executes ONE wait-reply model turn with atomic revision-gated publication
+  // so a superseded Turn 1 NEVER publishes an actionable draft after Reply #2 has merged!
   const executeWaitReplyTurn = async (
     wait: WaitRecord,
     replyText: string,
     replyMsgId: string,
-  ): Promise<void> => {
+    opts?: { continuationJobId?: string; snapshotRev?: number },
+  ): Promise<'ok' | 'superseded'> => {
     const job = db.getJob(wait.job_id);
     const card =
       (job ? cards.get(job.thread_key) : null) ??
@@ -929,6 +934,26 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (!card) {
       throw new Error(`No card found for wait job "${wait.job_id}"`);
     }
+
+    const revisionOpts =
+      opts?.continuationJobId !== undefined && opts?.snapshotRev !== undefined
+        ? {
+            isRevisionCurrent: (): boolean => {
+              const latest = db.getJob(opts.continuationJobId!);
+              const latestWork = latest?.result?.pending_work as
+                | { kind?: string; replyRev?: number }
+                | undefined;
+              const latestRev =
+                latestWork?.kind === 'wait_reply' &&
+                typeof latestWork.replyRev === 'number' &&
+                Number.isFinite(latestWork.replyRev)
+                  ? latestWork.replyRev
+                  : 1;
+              return latestRev === opts.snapshotRev;
+            },
+            runAtomicPublish: <T>(fn: () => T): T => db.transaction(fn),
+          }
+        : undefined;
 
     if (job?.scenario === 's3_meego' && card.detail.meego_url) {
       const push: ParsedMeegoPush = {
@@ -945,18 +970,32 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         channel: card.channel,
         resumeAnswer: replyText,
         existingThread: card.codex_thread,
+        ...(revisionOpts ?? {}),
       });
+      if (res.status === 'superseded') {
+        return 'superseded';
+      }
       const mapped = mapS3ContinuationOutcome(res);
       if (!mapped.ok) {
         throw new Error(mapped.error ?? `S3 wait continuation returned ${res.status}`);
       }
-      return;
+      return 'ok';
     }
 
-    const res = await replyRunner.resumeOnWaitReply(wait, replyText, replyMsgId, card);
+    const res = await replyRunner.resumeOnWaitReply(
+      wait,
+      replyText,
+      replyMsgId,
+      card,
+      revisionOpts,
+    );
+    if (res.status === 'superseded') {
+      return 'superseded';
+    }
     if (res.status === 'failed') {
       throw new Error(`Wait reply continuation failed: ${res.reason ?? 'unknown'}`);
     }
+    return 'ok';
   };
 
   // Executes a single durable `PendingJobWork` record under ONE canonical `jobId`!
@@ -1071,8 +1110,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             claim_reply_msg_id: activeWork.replyMsgId,
           };
 
+          let turnStatus: 'ok' | 'superseded' = 'ok';
           try {
-            await executeWaitReplyTurn(claimedWait, effectiveReplyText, activeWork.replyMsgId);
+            turnStatus = await executeWaitReplyTurn(
+              claimedWait,
+              effectiveReplyText,
+              activeWork.replyMsgId,
+              { continuationJobId: jobId, snapshotRev },
+            );
           } catch (err) {
             db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
             const ts = now();
@@ -1118,7 +1163,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               Number.isFinite(curPending.replyRev)
                 ? curPending.replyRev
                 : 1;
-            if (latestRev > snapshotRev) {
+            if (turnStatus === 'superseded' || latestRev > snapshotRev) {
               db.mergeJobResult(
                 jobId,
                 {
@@ -1914,14 +1959,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         const waitJobId = `wait_${wait.job_id}_${replyMsgId}`;
         const work: PendingJobWork = { kind: 'wait_reply', wait, replyText, replyMsgId, replyRev: 1 };
 
+        let collapsedSupersededCard: Card | null = null;
+        const collapseReason = '收到补充回复，正在重新生成草稿';
         const inserted = db.transaction(() => {
           const extId = `wait_reply:${wait.job_id}:${replyMsgId}`;
           if (db.getEventByExtId(extId)) return false;
 
           // R4-13: If a queued/retrying/running continuation ALREADY reserves this outbound wait anchor,
           // record the follow-up reply's dedup event, append its text into the existing continuation's
-          // `pending_work.replyText`, and monotonically bump `replyRev` in ONE SQLite tx so neither
-          // reply is lost (even if the continuation is mid-flight!) and Reply #2 NEVER displaces Reply #1!
+          // `pending_work.replyText`, monotonically bump `replyRev`, AND invalidate any stale open card
+          // on that thread in ONE SQLite tx so an obsolete draft can NEVER be sent while Turn 2 runs!
           const existingCont = db.findActiveWaitContinuation(wait.job_id, wait.after_msg_id);
           if (existingCont) {
             const evRes = db.insertEvent({
@@ -1969,6 +2016,23 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                 now(),
               );
             }
+            const targetThreadKey = origJob?.thread_key ?? existingCont.thread_key;
+            const openCard = db.getCard(targetThreadKey);
+            if (openCard && openCard.state === 'open') {
+              db.cancelPendingDecisions(targetThreadKey, collapseReason);
+              const collapsed = db.updateCardState(
+                targetThreadKey,
+                'collapsed',
+                { collapse_reason: collapseReason },
+                now(),
+                undefined,
+                undefined,
+                true,
+              );
+              if (collapsed.updated) {
+                collapsedSupersededCard = collapsed.card;
+              }
+            }
             return false;
           }
 
@@ -2012,6 +2076,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           });
           return true;
         });
+
+        if (collapsedSupersededCard) {
+          const cc = collapsedSupersededCard as Card;
+          bus.emit({
+            type: 'card.state',
+            thread_key: cc.thread_key,
+            state: 'collapsed',
+            reason: collapseReason,
+          });
+          bus.emit({ type: 'card.upsert', card: cc });
+          if (cc.feishu_msg_id) {
+            void cards.scheduleFeishuPatch(cc.feishu_msg_id, cc.thread_key);
+          }
+        }
 
         if (inserted) {
           persistAndEnqueueJob({
@@ -2562,18 +2640,76 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
-  // R3-14, R4-13 & R5/R8 S5 single-owner restart recovery:
-  // First reconcile any stranded Round 7 bind-card parents in `awaiting_decision` + `spec_review`
-  // carrying a stale `implementation_owner` so binding a repo after upgrade proceeds cleanly!
+  // R3-14, R4-13, R4-17 & R5/R8/R9 S5 restart recovery:
+  // 1. Reconcile stranded Round 7 bind-card parents in `awaiting_decision` + `spec_review` carrying
+  //    stale `implementation_owner` so binding a repo after upgrade proceeds cleanly.
+  // 2. R4-17: Scan `awaiting_decision` + `pr_ready` jobs for shared repositories (>1 distinct service)
+  //    lacking verified `reviewedGateFingerprints` covering EVERY mapped service; atomically invalidate
+  //    the open PR card and queue `implementing` revalidation so ALL services' gates run first!
   for (const awaitingJob of db.listAllJobsByStates(['awaiting_decision'])) {
     if (awaitingJob.scenario !== 's5_spec') continue;
-    const awaitingSess = awaitingJob.result?.spec_session as { stage?: string } | undefined;
+    const awaitingSess = awaitingJob.result?.spec_session as
+      | (Record<string, unknown> & { stage?: string })
+      | undefined;
     if (awaitingSess?.stage === 'spec_review' && awaitingJob.result?.implementation_owner != null) {
       db.mergeJobResult(
         awaitingJob.id,
         { implementation_owner: null, checkpoint: 'reconciled_stale_impl_owner_on_restart' },
         now(),
       );
+      continue;
+    }
+    if (awaitingSess?.stage === 'pr_ready') {
+      const unverifiedShared = findUnverifiedSharedRepoWorkspaces(awaitingJob, repos.services);
+      if (unverifiedShared.length > 0) {
+        const revalReason = `升级复验：共享仓库缺少完整服务门禁覆盖（${unverifiedShared.join(', ')}）`;
+        let collapsedPrCard: Card | null = null;
+        db.transaction(() => {
+          const openPrCard = db.getCard(awaitingJob.thread_key);
+          if (openPrCard && openPrCard.state === 'open') {
+            db.cancelPendingDecisions(awaitingJob.thread_key, revalReason);
+            const collapsed = db.updateCardState(
+              awaitingJob.thread_key,
+              'collapsed',
+              { collapse_reason: revalReason },
+              now(),
+              undefined,
+              undefined,
+              true,
+            );
+            if (collapsed.updated) {
+              collapsedPrCard = collapsed.card;
+            }
+          }
+          db.mergeJobResult(
+            awaitingJob.id,
+            {
+              spec_session: {
+                ...awaitingSess,
+                stage: 'implementing',
+              },
+              implementation_owner: awaitingJob.id,
+              pending_work: null,
+              checkpoint: 'shared_repo_gate_revalidation_queued',
+            },
+            now(),
+          );
+          db.updateJob(awaitingJob.id, { state: 'queued', heartbeat_at: now() });
+        });
+        if (collapsedPrCard) {
+          const cc = collapsedPrCard as Card;
+          bus.emit({
+            type: 'card.state',
+            thread_key: cc.thread_key,
+            state: 'collapsed',
+            reason: revalReason,
+          });
+          bus.emit({ type: 'card.upsert', card: cc });
+          if (cc.feishu_msg_id) {
+            void cards.scheduleFeishuPatch(cc.feishu_msg_id, cc.thread_key);
+          }
+        }
+      }
     }
   }
 
@@ -2936,8 +3072,23 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         clockError = err instanceof Error ? err.message : String(err);
       }
 
-      if (!stopping && db.getUserState().in_meeting) {
-        maybeStartPendingMeetingCapture(now());
+      // R4-19: Require FRESH live `in_meeting` heartbeat evidence before restarting ear capture
+      // inside `tick()` so a stale persisted `in_meeting=true` from before downtime NEVER launches
+      // capture under an old meeting ID!
+      if (!stopping) {
+        const userState = db.getUserState();
+        const tsNow = now();
+        const staleMs = Math.max(1, triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
+        const heartbeatAge = tsNow - userState.updated_at;
+        const hasFreshMeetingHeartbeat =
+          userState.in_meeting === true &&
+          Number.isFinite(userState.updated_at) &&
+          userState.updated_at > 0 &&
+          heartbeatAge >= 0 &&
+          heartbeatAge <= staleMs;
+        if (hasFreshMeetingHeartbeat) {
+          maybeStartPendingMeetingCapture(tsNow);
+        }
       }
 
       return {

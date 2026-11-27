@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -4555,6 +4555,359 @@ describe('Round 8 Codex Review Regression Suite (Core & Server)', () => {
       );
       assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('view')).length, viewBeforeC);
       assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeC);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 9 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (pre-push repo_slug conflict rejection with 0 push calls, contradictory headRepository.url vs headRepositoryOwner.login rejection, and single-label forge host https://forge/acme/shop/pull/7 verification) and R4-17 (executor fails closed on unverified shared-repo s5_spec PR card with 0 push calls)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r9-core-'));
+    const sharedRepoDir = join(tmpDir, 'shared-repo');
+    mkdirSync(sharedRepoDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-27T16:00:00+08:00').getTime();
+
+    let originRemote = 'https://git.corp.example/acme/shop.git';
+    let prCreateUrl = 'https://github.com/acme/shop/pull/7';
+    let prViewPayload: Record<string, unknown> = {
+      number: 7,
+      url: 'https://github.com/acme/shop/pull/7',
+      headRefName: 'fix',
+      headRefOid: 'aabbccdd1122',
+      baseRefName: 'main',
+      headRepository: { name: 'shop', url: 'https://github.com/acme/shop' },
+      headRepositoryOwner: { login: 'fork-owner' },
+    };
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: `${originRemote}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: `${prCreateUrl}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return { code: 0, stdout: JSON.stringify(prViewPayload), stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('ready')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    let pushCalls = 0;
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const origPushRefspec = wt.pushRefspec!;
+    wt.pushRefspec = async (wtPath, sha, branch) => {
+      pushCalls += 1;
+      return origPushRefspec(wtPath, sha, branch);
+    };
+
+    const repos: ReposConfig = {
+      ...makeSampleRepos(),
+      services: [
+        {
+          id: 'svc-shared-a',
+          repo: sharedRepoDir,
+          match: { keywords: ['shared-a'] },
+          test_cmd: 'npm run test:a',
+          focused_test_cmd: 'npm run test:a',
+          lint_cmd: 'npm run lint:a',
+        },
+        {
+          id: 'svc-shared-b',
+          repo: sharedRepoDir,
+          match: { keywords: ['shared-b'] },
+          test_cmd: 'npm run test:b',
+          focused_test_cmd: 'npm run test:b',
+          lint_cmd: 'npm run lint:b',
+        },
+      ],
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe 1 (R4-08 pre-push): Contradictory `repo_slug` MUST fail BEFORE `pushRefspec` (`pushCalls === 0`)!
+      const cPrePush = await cards.upsert({
+        thread_key: 'meego:r9_08_pre_push',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Push 前 repo_slug 冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  repo_slug: 'evil/other',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const prePushRes = await executor.execute({
+        thread_key: cPrePush.thread_key,
+        choice: 'pr',
+        payload_sha: cPrePush.payload_sha,
+      });
+      assert.equal(prePushRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'Contradictory repo_slug MUST reject BEFORE any pushRefspec call!');
+
+      // Also verify `mitigation.revert_pr` rejects contradictory `repo_slug` BEFORE any push!
+      const cRevertConflict = await cards.upsert({
+        thread_key: 'soc:r9_08_revert_pre_push',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Revert PR Push 前冲突校验'],
+        buttons: [
+          {
+            id: 'revert',
+            label: '回滚 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'mitigation.revert_pr',
+                params: {
+                  commit: 'aabbccdd1122',
+                  repo_path: tmpDir,
+                  repo_slug: 'evil/other',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const revConflictRes = await executor.execute({
+        thread_key: cRevertConflict.thread_key,
+        choice: 'revert',
+        payload_sha: cRevertConflict.payload_sha,
+      });
+      assert.equal(revConflictRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'mitigation.revert_pr contradictory repo_slug MUST reject BEFORE push!');
+
+      // Probe 2 (R4-08 contradictory headRepository.url vs headRepositoryOwner.login): MUST fail with `unknown`!
+      originRemote = 'https://github.com/acme/shop.git';
+      const readyBeforeOwner = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cOwnerConflict = await cards.upsert({
+        thread_key: 'meego:r9_08_owner_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['源仓库 Owner 矛盾校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const ownerConflictRes = await executor.execute({
+        thread_key: cOwnerConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cOwnerConflict.payload_sha,
+      });
+      assert.equal(
+        ownerConflictRes.outcome,
+        'unknown',
+        'headRepository.url (acme/shop) + headRepositoryOwner.login (fork-owner) MUST be rejected!',
+      );
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeOwner);
+
+      // Probe 3 (R4-08 single-label corporate host `https://forge/acme/shop/pull/7`): MUST SUCCEED cleanly!
+      const parsedSingleLabel = parsePrCreateReceipt('https://forge/acme/shop/pull/7\n', {
+        expectedRepo: { host: 'forge', slug: 'acme/shop', full: 'forge/acme/shop' },
+        expectedRepoHost: 'forge',
+        expectedRepoSlug: 'acme/shop',
+        expectedRepoFull: 'forge/acme/shop',
+      });
+      assert.deepEqual(parsedSingleLabel, {
+        pr_id: '7',
+        pr_url: 'https://forge/acme/shop/pull/7',
+      });
+
+      originRemote = 'https://forge/acme/shop.git';
+      prCreateUrl = 'https://forge/acme/shop/pull/7';
+      prViewPayload = {
+        number: 7,
+        url: 'https://forge/acme/shop/pull/7',
+        headRefName: 'fix',
+        headRefOid: 'aabbccdd1122',
+        baseRefName: 'main',
+        headRepository: { name: 'shop', url: 'https://forge/acme/shop' },
+        headRepositoryOwner: { login: 'acme' },
+      };
+      const cSingleLabel = await cards.upsert({
+        thread_key: 'meego:r9_08_single_label',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['单标签 Host PR 校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 Draft PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'fix: single-label forge',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const singleLabelRes = await executor.execute({
+        thread_key: cSingleLabel.thread_key,
+        choice: 'pr',
+        payload_sha: cSingleLabel.payload_sha,
+      });
+      assert.equal(
+        singleLabelRes.ok,
+        true,
+        `Single-label forge host https://forge/acme/shop/pull/7 MUST succeed, got: ${JSON.stringify(singleLabelRes)}`,
+      );
+
+      // Probe 4 (R4-17 defense in depth in ActionExecutor): Seed Round 7 shared-repo s5_spec `pr_ready`
+      // job + card WITHOUT `reviewedGateFingerprints` -> executor MUST refuse push (`pushCalls` unchanged)!
+      db.createJob({
+        id: 'spec_r9_shared_exec',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r9_shared_exec',
+        service: 'svc-shared-a',
+        worktree: tmpDir,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r9_shared',
+        result: {
+          spec_session: {
+            jobId: 'spec_r9_shared_exec',
+            threadKey: 'spec:spec_r9_shared_exec',
+            stage: 'pr_ready',
+            pinnedTickets: [
+              {
+                id: 't1',
+                service_id: 'svc-shared-a',
+                resolved_service_id: 'svc-shared-a',
+                repo_path: sharedRepoDir,
+                canonical_repo: sharedRepoDir,
+              },
+              {
+                id: 't2',
+                service_id: 'svc-shared-b',
+                resolved_service_id: 'svc-shared-b',
+                repo_path: sharedRepoDir,
+                canonical_repo: sharedRepoDir,
+              },
+            ],
+            repoProgress: {
+              [sharedRepoDir]: {
+                repoKey: sharedRepoDir,
+                serviceId: 'svc-shared-a',
+                repoPath: sharedRepoDir,
+                worktreePath: tmpDir,
+                branch: 'fix',
+                baseBranch: 'main',
+                repoBaseSha: '000011112222',
+                headSha: 'aabbccdd1122',
+                reviewedTreeSha: 'tree_123',
+                // Deliberately missing `reviewedGateFingerprints` (Round 7 checkpoint!)
+              },
+            },
+          },
+        },
+      });
+      const cSharedUnverified = await cards.upsert({
+        thread_key: 'spec:spec_r9_shared_exec',
+        job_id: 'spec_r9_shared_exec',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['共享仓库未复验 PR 卡'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  service_id: 'svc-shared-a',
+                  repo_path: sharedRepoDir,
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'feat: shared repo unverified',
+                },
+              },
+            ],
+          },
+        ],
+        detail: {
+          scenario: 's5_spec',
+          spec_stage: 'pr_ready',
+          repo_path: sharedRepoDir,
+          worktree_path: tmpDir,
+          branch: 'fix',
+          base_branch: 'main',
+          candidate_sha: 'aabbccdd1122',
+        },
+      });
+      const pushesBeforeShared = pushCalls;
+      const sharedUnverifiedRes = await executor.execute({
+        thread_key: cSharedUnverified.thread_key,
+        choice: 'pr',
+        payload_sha: cSharedUnverified.payload_sha,
+      });
+      assert.equal(sharedUnverifiedRes.ok, false);
+      assert.match(sharedUnverifiedRes.error ?? '', /shared_repo_gates_unverified/);
+      assert.equal(
+        pushCalls,
+        pushesBeforeShared,
+        'Unverified shared-repo s5_spec PR card MUST NOT invoke pushRefspec!',
+      );
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });

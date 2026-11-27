@@ -85,7 +85,7 @@ export interface ReplyJobOptions {
 }
 
 export interface ReplyJobRunResult {
-  status: 'surfaced' | 'auto_executed' | 'collapsed' | 'failed';
+  status: 'surfaced' | 'auto_executed' | 'collapsed' | 'failed' | 'superseded';
   job_id: string;
   thread_key: string;
   card?: Card;
@@ -388,6 +388,10 @@ export class ReplyJobRunner {
     replyText: string,
     replyMsgId: string,
     existingCard: Card,
+    opts?: {
+      isRevisionCurrent?: () => boolean;
+      runAtomicPublish?: <T>(fn: () => T) => T;
+    },
   ): Promise<ReplyJobRunResult> {
     const schemaPath = join(this.schemasDir, 'reply.json');
     const threadKey = existingCard.thread_key;
@@ -439,27 +443,39 @@ export class ReplyJobRunner {
       received_at: this.now(),
     };
 
-    const card = this.surfaceReplyCard({
-      jobId: wait.job_id,
-      threadKey,
-      event: fakeEvent,
-      out: codexRes.output,
-      channel: existingCard.channel === 'silent' ? 'decide' : existingCard.channel,
-      why: '对方已回复澄清问题，已续跑更新草稿',
-      codexThread: codexRes.threadId ?? existingCard.codex_thread,
-    });
+    const runPublish = opts?.runAtomicPublish ?? (<T>(fn: () => T) => fn());
+    return runPublish<ReplyJobRunResult>(() => {
+      if (opts?.isRevisionCurrent && !opts.isRevisionCurrent()) {
+        return {
+          status: 'superseded',
+          job_id: wait.job_id,
+          thread_key: threadKey,
+          reason: 'wait_reply_revision_superseded',
+        };
+      }
 
-    this.ports.updateJob?.(wait.job_id, {
-      state: codexRes.output.kind === 'ask' ? 'waiting_reply' : 'awaiting_decision',
-      heartbeat_at: this.now(),
-    });
+      const card = this.surfaceReplyCard({
+        jobId: wait.job_id,
+        threadKey,
+        event: fakeEvent,
+        out: codexRes.output!,
+        channel: existingCard.channel === 'silent' ? 'decide' : existingCard.channel,
+        why: '对方已回复澄清问题，已续跑更新草稿',
+        codexThread: codexRes.threadId ?? existingCard.codex_thread,
+      });
 
-    return {
-      status: 'surfaced',
-      job_id: wait.job_id,
-      thread_key: threadKey,
-      card,
-    };
+      this.ports.updateJob?.(wait.job_id, {
+        state: codexRes.output!.kind === 'ask' ? 'waiting_reply' : 'awaiting_decision',
+        heartbeat_at: this.now(),
+      });
+
+      return {
+        status: 'surfaced',
+        job_id: wait.job_id,
+        thread_key: threadKey,
+        card,
+      };
+    });
   }
 
   private surfaceReplyCard(params: {

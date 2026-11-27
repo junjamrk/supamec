@@ -596,6 +596,73 @@ class TestMeegoMutate(unittest.TestCase):
         self.assertEqual(res_ok["status"], "ok")
         self.assertFalse(res_ok["exists"])
 
+    def test_r9_r4_07_idless_comment_rows_never_count_toward_coverage_or_establish_absence(self) -> None:
+        parser = meego_mutate.build_parser()
+
+        # Codex R9 exact probe: same ID-less comment row returned on 2 pages advertising total=2
+        # MUST return `status: "uncertain"` (NEVER `exists: False` / `already_deleted`!).
+        class RepeatedIdlessClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_r9_idless"}}
+                return {
+                    "err_code": 0,
+                    "data": [{"content": "missing comment id"}],
+                    "pagination": {"page_num": 1 if "page_num=1" in path else 2, "page_size": 200, "total": 2},
+                }
+
+        args_missing = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "c_missing"]
+        )
+        res_idless = meego_mutate.run_mutation(
+            args_missing, env=self.ENV, client_factory=RepeatedIdlessClient
+        )
+        self.assertFalse(res_idless["ok"])
+        self.assertEqual(res_idless["status"], "uncertain")
+        self.assertTrue(res_idless["uncertain"])
+        self.assertEqual(res_idless["reason"], "comment_listing_incomplete")
+        self.assertNotIn("exists", res_idless)
+
+        # Mixed page with 1 valid ID + 1 ID-less row (has_more: False, total: 2) -> STILL uncertain!
+        class MixedIdlessClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_r9_mix"}}
+                return {
+                    "err_code": 0,
+                    "data": [{"id": "c_other_1"}, {"content": "no id row"}],
+                    "pagination": {"page_num": 1, "page_size": 200, "total": 2, "has_more": False},
+                }
+
+        res_mixed = meego_mutate.run_mutation(
+            args_missing, env=self.ENV, client_factory=MixedIdlessClient
+        )
+        self.assertFalse(res_mixed["ok"])
+        self.assertEqual(res_mixed["status"], "uncertain")
+        self.assertTrue(res_mixed["uncertain"])
+
+        # Target IS present alongside an ID-less row -> confirmed `exists: True`!
+        args_present = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "c_other_1"]
+        )
+        res_present = meego_mutate.run_mutation(
+            args_present, env=self.ENV, client_factory=MixedIdlessClient
+        )
+        self.assertTrue(res_present["ok"])
+        self.assertTrue(res_present["exists"])
+
 
 if __name__ == "__main__":
     unittest.main()

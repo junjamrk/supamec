@@ -3789,4 +3789,548 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('Round 9 R4-13/R4-17/R4-19: superseded Turn 1 NEVER leaves an actionable Send card while Turn 2 is paused, startup invalidates Round 7 unverified shared-repo pr_ready card & schedules revalidation, and stale persisted in_meeting=true NEVER restarts ear capture on tick() until fresh heartbeat arrives', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r9-rt-'));
+    const sharedRepoDir = join(stateDir, 'shared-repo');
+    mkdirSync(sharedRepoDir, { recursive: true });
+    const canonicalSharedRepo = realpathSync(sharedRepoDir);
+    const dbPath = join(stateDir, 'spy.db');
+    let nowMs = new Date('2026-11-27T17:00:00+08:00').getTime();
+    const { notifier } = makeTrackingNotifier();
+
+    let replyDraftCalls = 0;
+    const turn1Gate: { release: (() => void) | null; entered: boolean } = {
+      release: null,
+      entered: false,
+    };
+    const turn2Gate: { release: (() => void) | null; entered: boolean } = {
+      release: null,
+      entered: false,
+    };
+    const revalReviewGate = {
+      entered: false,
+      released: false,
+      resolvers: [] as Array<() => void>,
+      releaseAll() {
+        this.released = true;
+        while (this.resolvers.length > 0) {
+          this.resolvers.shift()?.();
+        }
+      },
+    };
+    const sentFeishuReplies: string[] = [];
+    const seenGateCommands: string[] = [];
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('reply.json')) {
+          replyDraftCalls += 1;
+          const callNum = replyDraftCalls;
+          if (callNum === 1) {
+            turn1Gate.entered = true;
+            await new Promise<void>((r) => {
+              turn1Gate.release = r;
+            });
+            return {
+              ok: true,
+              threadId: 'th_r9_reply_1',
+              rawText: '{}',
+              output: {
+                kind: 'ready',
+                conclusion: 'Turn 1 过时草稿',
+                evidence: ['来自 Reply 1'],
+                draft: 'TURN1_OBSOLETE_DRAFT',
+                confidence: 0.9,
+                follow_up_title: '',
+                follow_up_eta: '',
+              } as T,
+            };
+          }
+          turn2Gate.entered = true;
+          await new Promise<void>((r) => {
+            turn2Gate.release = r;
+          });
+          return {
+            ok: true,
+            threadId: 'th_r9_reply_2',
+            rawText: '{}',
+            output: {
+              kind: 'ready',
+              conclusion: 'Turn 2 合并草稿',
+              evidence: ['来自 Reply 1 + Reply 2'],
+              draft: 'TURN2_COMBINED_DRAFT',
+              confidence: 0.95,
+              follow_up_title: '',
+              follow_up_eta: '',
+            } as T,
+          };
+        }
+        if ((opts.outputSchemaPath ?? '').endsWith('review.json')) {
+          revalReviewGate.entered = true;
+          if (!revalReviewGate.released) {
+            await new Promise<void>((r) => {
+              revalReviewGate.resolvers.push(r);
+            });
+          }
+          const isSpec = opts.prompt.toLowerCase().includes('spec');
+          return {
+            ok: true,
+            threadId: 'th_r9_reval',
+            rawText: '{}',
+            output: {
+              axis: isSpec ? 'spec' : 'standards',
+              approved: true,
+              blockers: [],
+              judgments: ['revalidated ok'],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_r9_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'lark-cli' && args.includes('+messages-reply')) {
+          const textIdx = args.indexOf('--text');
+          sentFeishuReplies.push(textIdx >= 0 ? (args[textIdx + 1] ?? '') : '');
+          return { code: 0, stdout: JSON.stringify({ message_id: `om_sent_${sentFeishuReplies.length}` }), stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: 'https://github.com/acme/shared-repo.git\n', stderr: '' };
+        }
+        const joined = `${cmd} ${args.join(' ')}`;
+        if (joined.includes('test:shared-a') || joined.includes('test:shared-b')) {
+          seenGateCommands.push(joined);
+          return {
+            code: 0,
+            stdout: 'TAP version 13\nok 1 - shared gate pass\n1..1\n# tests 1\n# pass 1\n# fail 0\n',
+            stderr: '',
+          };
+        }
+        if (joined.includes('lint:shared-a') || joined.includes('lint:shared-b')) {
+          seenGateCommands.push(joined);
+          return { code: 0, stdout: 'lint ok\n', stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'svc-shared-a',
+          repo: canonicalSharedRepo,
+          match: { keywords: ['shared-a'] },
+          test_cmd: 'npm run test:shared-a',
+          focused_test_cmd: 'npm run test:shared-a',
+          lint_cmd: 'npm run lint:shared-a',
+        },
+        {
+          id: 'svc-shared-b',
+          repo: canonicalSharedRepo,
+          match: { keywords: ['shared-b'] },
+          test_cmd: 'npm run test:shared-b',
+          focused_test_cmd: 'npm run test:shared-b',
+          lint_cmd: 'npm run lint:shared-b',
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.delivery.mac_heartbeat_stale_s = 20;
+
+    let pushCalls = 0;
+    const makeTrackingWorktree = () => {
+      const wt = makeMockWorktree();
+      wt.headSha = async () => 'aabbccdd1122';
+      wt.snapshotCandidateTree = async () => 'aabbccdd1122';
+      wt.resolveRepoRoot = async () => canonicalSharedRepo;
+      wt.currentBranch = async () => 'spy/spec-shared';
+      wt.changedFiles = async () => [];
+      wt.diffTrees = async () => ({
+        files: 1,
+        insertions: 2,
+        deletions: 0,
+        changedFiles: ['src/shared.ts'],
+        diff: '+revalidated',
+      });
+      const origPush = wt.pushRefspec!;
+      wt.pushRefspec = async (wtPath, sha, branch) => {
+        pushCalls += 1;
+        return origPush(wtPath, sha, branch);
+      };
+      return wt;
+    };
+
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeTrackingWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      freshness: {
+        hasHumanReply: async () => ({ status: 'fresh' }),
+      },
+      now: () => nowMs,
+    });
+
+    let oldPrPayloadSha = '';
+    try {
+      // 1. R4-13 Codex exact probe: pause Turn 1 -> deliver Reply 2 -> let Turn 1 resolve while Turn 2 is paused!
+      rt1.db.createJob({
+        id: 'job_s1_r9_wait',
+        scenario: 's1_reply',
+        fp: null,
+        thread_key: 'feishu:oc_r9_wait',
+        service: null,
+        worktree: null,
+        state: 'waiting_reply',
+        codex_thread: null,
+      });
+      await rt1.cards.upsert({
+        thread_key: 'feishu:oc_r9_wait',
+        job_id: 'job_s1_r9_wait',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['等待回复 R9'],
+        buttons: [{ id: 'dismiss', label: '关闭', action: 'dismiss' }],
+        detail: {
+          scenario: 's1_reply',
+          chat_id: 'oc_r9_wait',
+          message_id: 'om_r9_orig',
+          sender_id: 'ou_rep_r9',
+          sender_name: 'Rep',
+        },
+      });
+      await rt1.cards.collapse('feishu:oc_r9_wait', '已发出追问');
+      rt1.db.upsertWait({
+        job_id: 'job_s1_r9_wait',
+        chat_id: 'oc_r9_wait',
+        after_msg_id: 'om_r9_ask_anchor',
+        deadline: nowMs + 3_600_000,
+        nudged: 0,
+        target_user: 'ou_rep_r9',
+      });
+
+      // Deliver Reply #1 -> pauses inside Turn 1
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r9_rep_1',
+        chat_id: 'oc_r9_wait',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r9',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: 'FIRST_PART_R9',
+        create_time: nowMs,
+        mentions: [],
+      });
+      for (let i = 0; i < 40 && !turn1Gate.entered; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(turn1Gate.entered, true);
+
+      // Deliver Reply #2 while Turn 1 is paused -> bumps replyRev to 2
+      nowMs += 1_000;
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r9_rep_2',
+        chat_id: 'oc_r9_wait',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r9',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: 'CORRECTION_PART_R9',
+        create_time: nowMs,
+        mentions: [],
+      });
+
+      // Let Turn 1 resolve -> Turn 1 MUST detect superseded revision BEFORE publishing its draft
+      // and loop into Turn 2 (which pauses on turn2Gate)!
+      turn1Gate.release?.();
+      for (let i = 0; i < 40 && !turn2Gate.entered; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(turn2Gate.entered, true, 'Turn 2 should start while holding wait!');
+
+      // CRITICAL R4-13 ASSERTION: While Turn 2 is paused, NO open actionable Send card exists for Turn 1's draft!
+      const midCard = rt1.cards.get('feishu:oc_r9_wait')!;
+      assert.notEqual(
+        midCard.state,
+        'open',
+        `Superseded Turn 1 MUST NOT leave an open actionable card! Got state=${midCard.state}, draft=${String(midCard.detail.draft)}`,
+      );
+      assert.notEqual(midCard.detail.draft, 'TURN1_OBSOLETE_DRAFT');
+      const blockedExec = await rt1.executor.execute({
+        thread_key: midCard.thread_key,
+        choice: 'send',
+        payload_sha: midCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(blockedExec.ok, false);
+      assert.equal(sentFeishuReplies.length, 0, 'Obsolete Turn 1 draft MUST NEVER be sent!');
+
+      // Now let Turn 2 finish -> publishes Turn 2's combined draft and finalizes wait!
+      turn2Gate.release?.();
+      await rt1.flushPending();
+      const finalCard = rt1.cards.get('feishu:oc_r9_wait')!;
+      assert.equal(finalCard.state, 'open');
+      assert.equal(finalCard.detail.draft, 'TURN2_COMBINED_DRAFT');
+      assert.equal(rt1.db.getWait('job_s1_r9_wait'), null);
+      const sendRes = await rt1.executor.execute({
+        thread_key: finalCard.thread_key,
+        choice: 'send',
+        payload_sha: finalCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(sendRes.ok, true);
+      assert.deepEqual(sentFeishuReplies, ['TURN2_COMBINED_DRAFT']);
+
+      // 2. Seed Round 7 `awaiting_decision` + `pr_ready` shared-repo checkpoint + open PR card
+      //    WITHOUT `reviewedGateFingerprints` (for R4-17 startup upgrade verification!)
+      const wtDir = join(stateDir, 'worktrees', 'spec_r9_shared_wt');
+      mkdirSync(wtDir, { recursive: true });
+      rt1.db.createJob({
+        id: 'spec_r9_shared_upgrade',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r9_shared_upgrade',
+        service: 'svc-shared-a',
+        worktree: wtDir,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r7_shared',
+        result: {
+          spec_session: {
+            jobId: 'spec_r9_shared_upgrade',
+            threadKey: 'spec:spec_r9_shared_upgrade',
+            title: '共享仓库升级复验',
+            description: 'shared repo',
+            stage: 'pr_ready',
+            factsContext: '',
+            round: 1,
+            codexThread: 'th_r7_shared',
+            lastQuestions: [],
+            spec: {
+              title: '共享仓库升级复验',
+              summary: 'shared',
+              spec_markdown: '# Shared Spec',
+              seams: ['seam-a', 'seam-b'],
+              tickets: [
+                { id: 't1', title: 'A', description: 'A', seam: 'seam-a', service_id: 'svc-shared-a' },
+                { id: 't2', title: 'B', description: 'B', seam: 'seam-b', service_id: 'svc-shared-b' },
+              ],
+              needs_team_dispatch: false,
+              dispatch_reason: '',
+            },
+            pinnedTickets: [
+              {
+                id: 't1',
+                title: 'A',
+                description: 'A',
+                seam: 'seam-a',
+                service_id: 'svc-shared-a',
+                resolved_service_id: 'svc-shared-a',
+                repo_path: canonicalSharedRepo,
+                canonical_repo: canonicalSharedRepo,
+              },
+              {
+                id: 't2',
+                title: 'B',
+                description: 'B',
+                seam: 'seam-b',
+                service_id: 'svc-shared-b',
+                resolved_service_id: 'svc-shared-b',
+                repo_path: canonicalSharedRepo,
+                canonical_repo: canonicalSharedRepo,
+              },
+            ],
+            completedTicketIds: ['t1', 't2'],
+            repoProgress: {
+              [canonicalSharedRepo]: {
+                repoKey: canonicalSharedRepo,
+                serviceId: 'svc-shared-a',
+                repoPath: canonicalSharedRepo,
+                worktreePath: wtDir,
+                branch: 'spy/spec-shared',
+                baseBranch: 'main',
+                repoBaseSha: '000011112222',
+                headSha: 'aabbccdd1122',
+                reviewedTreeSha: 'aabbccdd1122',
+                prTitle: 'feat: shared',
+                prBody: 'body',
+                prSummary: 'summary',
+                judgments: ['old'],
+                completedTicketIds: ['t1', 't2'],
+              },
+            },
+          },
+        },
+      });
+      const oldPrCard = await rt1.cards.upsert({
+        thread_key: 'spec:spec_r9_shared_upgrade',
+        job_id: 'spec_r9_shared_upgrade',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Round 7 共享仓库旧 PR 卡'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  service_id: 'svc-shared-a',
+                  repo_path: canonicalSharedRepo,
+                  worktree_path: wtDir,
+                  branch: 'spy/spec-shared',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'feat: old unverified shared pr',
+                },
+              },
+            ],
+          },
+        ],
+        detail: {
+          scenario: 's5_spec',
+          spec_stage: 'pr_ready',
+          repo_path: canonicalSharedRepo,
+          worktree_path: wtDir,
+          branch: 'spy/spec-shared',
+          base_branch: 'main',
+          candidate_sha: 'aabbccdd1122',
+        },
+      });
+      oldPrPayloadSha = oldPrCard.payload_sha;
+
+      // 3. Seed open active 3h-old meeting + STALE 3-day-old `user_state.in_meeting = true` (for R4-19!)
+      rt1.db.upsertMeeting({
+        id: 'mtg_r9_stale_guard',
+        cal_event: null,
+        started_at: nowMs - 3 * 3_600_000,
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_r9_stale_guard'),
+        whispers: 0,
+        active_at: nowMs - 3 * 3_600_000,
+      });
+      rt1.db.setUserState(
+        {
+          idle: 0,
+          front_app: 'Lark',
+          mic_busy: true,
+          locked: false,
+          in_meeting: true,
+          can_notify: true,
+        },
+        nowMs - 3 * 86_400_000,
+      );
+    } finally {
+      await rt1.stop();
+    }
+
+    // Restart rt2 on SAME DB!
+    const rt2SpawnedMeetings: string[] = [];
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeTrackingWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      spawnEar: (args) => {
+        rt2SpawnedMeetings.push(args.meetingId);
+        let resolveExit!: () => void;
+        const waitForExit = new Promise<void>((r) => {
+          resolveExit = r;
+        });
+        return {
+          pid: 99001,
+          waitForExit,
+          kill: () => {
+            args.onExit?.(0, null);
+            resolveExit();
+          },
+        };
+      },
+    });
+    try {
+      // R4-17: Startup MUST have collapsed the old unverified PR card AND scheduled revalidation!
+      assert.equal(
+        rt2.resumedQueuedJobIds.includes('spec_r9_shared_upgrade'),
+        true,
+        'Startup MUST schedule shared-repo revalidation for Round 7 pr_ready job lacking gate fingerprints!',
+      );
+      assert.equal(
+        rt2.cards.get('spec:spec_r9_shared_upgrade')?.state,
+        'collapsed',
+        'Startup MUST immediately collapse the unverified Round 7 PR card before revalidation!',
+      );
+      const oldClickRes = await rt2.executor.execute({
+        thread_key: 'spec:spec_r9_shared_upgrade',
+        choice: 'pr',
+        payload_sha: oldPrPayloadSha,
+        via: 'web',
+      });
+      assert.equal(oldClickRes.ok, false);
+      assert.equal(pushCalls, 0, 'Clicking collapsed Round 7 shared-repo PR card MUST NOT push!');
+
+      // Release paused revalidation so BOTH services' gates + dual-axis review complete cleanly!
+      for (let i = 0; i < 40 && !revalReviewGate.entered; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(revalReviewGate.entered, true, 'Revalidation MUST run dual-axis review after both service gates!');
+      assert.ok(seenGateCommands.some((c) => c.includes('test:shared-a')));
+      assert.ok(seenGateCommands.some((c) => c.includes('test:shared-b')));
+      revalReviewGate.releaseAll();
+      await rt2.flushPending();
+      const revalJob = rt2.db.getJob('spec_r9_shared_upgrade');
+      const revalProgress = (
+        revalJob?.result?.spec_session as {
+          repoProgress?: Record<string, { reviewedGateFingerprints?: string[] }>;
+        }
+      )?.repoProgress?.[canonicalSharedRepo];
+      assert.deepEqual(revalProgress?.reviewedGateFingerprints, [
+        'svc-shared-a::npm run test:shared-a::npm run lint:shared-a',
+        'svc-shared-b::npm run test:shared-b::npm run lint:shared-b',
+      ]);
+
+      // R4-19: Running `tick()` with 3-day-old `in_meeting=true` MUST NOT restart ear capture!
+      await rt2.tick();
+      assert.equal(
+        rt2SpawnedMeetings.length,
+        0,
+        'Stale 3-day-old persisted in_meeting=true MUST NOT start ear capture during tick()!',
+      );
+
+      // Delivering a FRESH live heartbeat `{ in_meeting: true }` MUST restart ear capture even for the 3h-old meeting!
+      await invokeInProcess(rt2.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      assert.deepEqual(rt2SpawnedMeetings, ['mtg_r9_stale_guard']);
+    } finally {
+      revalReviewGate.releaseAll();
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

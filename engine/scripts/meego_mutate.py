@@ -262,7 +262,7 @@ def run_mutation(
         exists = False
         exhausted = False
         seen_comment_ids: set[str] = set()
-        seen_unidentified = 0
+        unidentified_seen = False
         observed_total: int | None = None
         for page_num in range(1, max_pages + 1):
             path = (
@@ -316,7 +316,7 @@ def run_mutation(
             if total is not None:
                 observed_total = total if observed_total is None else max(observed_total, total)
 
-            prev_unique_seen = len(seen_comment_ids) + seen_unidentified
+            prev_unique_seen = len(seen_comment_ids)
             for entry in items:
                 if isinstance(entry, dict):
                     cid = _extract_comment_id(entry)
@@ -326,18 +326,18 @@ def run_mutation(
                             break
                         seen_comment_ids.add(cid)
                     else:
-                        seen_unidentified += 1
+                        unidentified_seen = True
                 else:
-                    seen_unidentified += 1
+                    unidentified_seen = True
             if exists:
                 break
 
-            unique_seen = len(seen_comment_ids) + seen_unidentified
+            unique_seen = len(seen_comment_ids)
             made_progress = unique_seen > prev_unique_seen
 
-            # R4-07: Only confirmed full listing establishes absence!
-            # Track cumulative distinct items actually delivered (`unique_seen`) against advertised
-            # `observed_total` rather than assuming `(page_num - 1) * page_size + len(items)` was delivered.
+            # R4-07: Only confirmed full listing with valid distinct comment IDs establishes absence!
+            # ID-less rows NEVER count toward `observed_total`, and encountering ANY ID-less row makes
+            # absence unprovable unless the target comment is found elsewhere.
             if observed_total is not None:
                 if unique_seen < observed_total:
                     if len(items) == 0 or not made_progress or has_more is False:
@@ -357,7 +357,11 @@ def run_mutation(
             if has_more is False or (has_more is None and len(items) < page_size):
                 exhausted = True
                 break
-        if not exists and not exhausted:
+        if not exists and (
+            not exhausted
+            or unidentified_seen
+            or (observed_total is not None and len(seen_comment_ids) < observed_total)
+        ):
             return {
                 "ok": False,
                 "status": "uncertain",

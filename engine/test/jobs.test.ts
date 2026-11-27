@@ -9084,3 +9084,424 @@ test('Round 8 R4-02/R4-10/R4-17/R4-22: setImmediate beforeEach fails red in spec
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 42. Round 9 R4-02 (P0a/P0b/P2), R4-10, R4-13, R4-22: testAborted & spoofed multiline spec error rejection, wrapper-script argv preservation, overlapping-page host merge, atomic superseded wait-reply guard, malformed next-page cursor preservation ───
+
+test('Round 9 R4-02/R4-10/R4-13/R4-22: rejects testAborted & spoofed spec failureType, leaves node wrapper scripts untouched, merges overlapping thread hosts, suppresses superseded draft publish, and preserves p21 on malformed next-page metadata', async () => {
+  const tmp = createTempDir('r9-all-4');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+    const triggers = makeBaseTriggers();
+
+    // 42a. R4-02 (P0a): Pre-aborted `AbortSignal` (`failureType: 'testAborted'`, `# fail 0`, `# cancelled 1`) -> REJECTED in BOTH TAP and spec!
+    {
+      const abortMarker = join(tmp, 'r9-abort-body.marker');
+      const abortFile = join(tmp, 'r9-aborted.test.mjs');
+      writeFileSync(
+        abortFile,
+        [
+          'import { test } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          'const ac = new AbortController();',
+          'ac.abort(new Error("pre-aborted"));',
+          `test("checkout", { signal: ac.signal }, () => { writeFileSync(${JSON.stringify(abortMarker)}, "ran"); });`,
+        ].join('\n'),
+        'utf8',
+      );
+      for (const reporter of ['tap', 'spec'] as const) {
+        const run = await cmd.run(process.execPath, ['--test', `--test-reporter=${reporter}`, abortFile], { cwd: tmp });
+        assert.notEqual(run.code, 0);
+        assert.equal(existsSync(abortMarker), false, `${reporter}: pre-aborted test body must not execute`);
+        assert.equal(
+          validateRedTestFailure(run, 'checkout').ok,
+          false,
+          `R4-02 (${reporter}): pre-aborted testAborted / fail 0 MUST be rejected`,
+        );
+      }
+    }
+
+    // 42b. R4-02 (P0b): Async `beforeEach` throwing multiline error containing `"failureType: testCodeFailure"` -> REJECTED in BOTH spec AND TAP!
+    {
+      const spoofMarker = join(tmp, 'r9-spoof-body.marker');
+      const spoofFile = join(tmp, 'r9-spoof-hook.test.mjs');
+      writeFileSync(
+        spoofFile,
+        [
+          'import { describe, test, beforeEach } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          'describe("suite", () => {',
+          '  beforeEach(async () => { await new Promise((r) => setImmediate(r)); throw new Error("setup failed\\n  failureType: testCodeFailure"); });',
+          `  test("checkout", () => { writeFileSync(${JSON.stringify(spoofMarker)}, "ran"); });`,
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      for (const reporter of ['spec', 'tap'] as const) {
+        const run = await cmd.run(process.execPath, ['--test', `--test-reporter=${reporter}`, spoofFile], { cwd: tmp });
+        assert.notEqual(run.code, 0);
+        assert.equal(existsSync(spoofMarker), false);
+        assert.equal(
+          validateRedTestFailure(run, 'checkout').ok,
+          false,
+          `R4-02 (${reporter}): multiline beforeEach error spoofing failureType: testCodeFailure MUST be rejected`,
+        );
+      }
+    }
+
+    // 42c. R4-02 (P2 regression): `node scripts/qa.mjs --test cart.test.mjs` and `node -e "..." --test` MUST NOT be rewritten,
+    // while `node -r ./preload.cjs --test cart.test.mjs` STILL injects `--test-reporter=tap`!
+    {
+      const captured: Array<{ bin: string; args: string[] }> = [];
+      const spyCmd: CommandRunner = {
+        async run(bin, args) {
+          captured.push({ bin, args: [...args] });
+          return { code: 0, stdout: 'ok', stderr: '' };
+        },
+      };
+      await executeParameterizedCommand(spyCmd, 'node scripts/qa.mjs --test {{file}}', { file: 'cart.test.mjs' }, tmp);
+      await executeParameterizedCommand(spyCmd, 'node -e "process.exit(0)" --test {{file}}', { file: 'cart.test.mjs' }, tmp);
+      await executeParameterizedCommand(spyCmd, 'node -r ./preload.cjs --test {{file}}', { file: 'cart.test.mjs' }, tmp);
+      await executeParameterizedCommand(spyCmd, 'node --test --test-reporter spec {{file}}', { file: 'cart.test.mjs' }, tmp);
+
+      assert.deepEqual(
+        captured[0]!.args,
+        ['scripts/qa.mjs', '--test', 'cart.test.mjs'],
+        'R4-02 P2: wrapper script args after entry point MUST remain untouched',
+      );
+      assert.deepEqual(
+        captured[1]!.args,
+        ['-e', 'process.exit(0)', '--test', 'cart.test.mjs'],
+        'R4-02 P2: args after -e eval script MUST remain untouched',
+      );
+      assert.deepEqual(
+        captured[2]!.args,
+        ['-r', './preload.cjs', '--test', '--test-reporter=tap', 'cart.test.mjs'],
+        'R4-02 P2: Node own --test after -r <mod> MUST receive --test-reporter=tap',
+      );
+      assert.deepEqual(
+        captured[3]!.args,
+        ['--test', '--test-reporter', 'spec', 'cart.test.mjs'],
+        'R4-02 P2: explicit --test-reporter spec MUST not be duplicated',
+      );
+    }
+
+    // 42d. R4-10: Overlapping pages — Page 1 has host `H` without newer self-reply; Page 2 repeats host `H`
+    // WITH a strictly newer self-reply in `thread_replies` followed by anchor -> MUST merge and return `stale`!
+    // Conflicting reply metadata across overlapping pages -> returns `unavailable`!
+    {
+      const overlapSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'ov_p2',
+                    items: [
+                      {
+                        message_id: 'om_host_overlap',
+                        thread_id: 'omt_ov',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764210001000',
+                        thread_replies: [],
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_host_overlap',
+                      thread_id: 'omt_ov',
+                      sender: { id: 'ou_bob' },
+                      create_time: '1764210001000',
+                      thread_replies: [
+                        { message_id: 'om_self_ov', sender: { id: 'ou_me' }, create_time: '1764210006000' },
+                      ],
+                    },
+                    { message_id: 'om_anchor_ov', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const ovRes = await overlapSensor.hasHumanReply('oc_ov', 'om_anchor_ov');
+      assert.equal(ovRes.status, 'stale', 'R4-10: repeated host on overlapping page MUST merge newer thread_replies and return stale');
+
+      // Disagreement on overlapping reply metadata -> fail closed as `unavailable`!
+      const conflictSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'cf_p2',
+                    items: [
+                      {
+                        message_id: 'om_host_cf',
+                        thread_id: 'omt_cf',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764210001000',
+                        thread_replies: [
+                          { message_id: 'om_r1', sender: { id: 'ou_other' }, create_time: '1764210004000' },
+                        ],
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_host_cf',
+                      thread_id: 'omt_cf',
+                      sender: { id: 'ou_bob' },
+                      create_time: '1764210001000',
+                      thread_replies: [
+                        { message_id: 'om_r1', sender: { id: 'ou_me' }, create_time: '1764210006000' },
+                      ],
+                    },
+                    { message_id: 'om_anchor_cf', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const cfRes = await conflictSensor.hasHumanReply('oc_cf', 'om_anchor_cf');
+      assert.equal(cfRes.status, 'unavailable', 'R4-10: conflicting repeated reply across overlapping pages MUST return unavailable');
+    }
+
+    // 42e. R4-13 (jobs hooks): Superseded `resumeOnWaitReply` & `runMeegoBug` MUST NOT upsert any actionable card!
+    {
+      let replyUpserts = 0;
+      let txEntered = 0;
+      const replyRunner = new ReplyJobRunner({
+        triggers,
+        codex: {
+          async exec<T>(): Promise<CodexExecResult<T>> {
+            return {
+              ok: true,
+              threadId: 'th_sup',
+              output: {
+                conclusion: '旧草稿',
+                evidence: ['旧证据'],
+                draft: 'OBSOLETE_TURN_1_DRAFT',
+                kind: 'ready',
+                confidence: 0.9,
+              } as unknown as T,
+              rawText: '',
+            };
+          },
+          async resume<T>(): Promise<CodexExecResult<T>> {
+            return {
+              ok: true,
+              threadId: 'th_sup',
+              output: {
+                conclusion: '旧草稿',
+                evidence: ['旧证据'],
+                draft: 'OBSOLETE_TURN_1_DRAFT',
+                kind: 'ready',
+                confidence: 0.9,
+              } as unknown as T,
+              rawText: '',
+            };
+          },
+        },
+        ports: {
+          upsertCard: () => {
+            replyUpserts++;
+            throw new Error('superseded resumeOnWaitReply MUST NOT upsert card');
+          },
+          collapseCard: () => {},
+        },
+      });
+      const existingCard = new InMemoryCardStore().upsert({
+        thread_key: 'reply:oc_sup',
+        job_id: 'job_sup',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['ask'],
+        buttons: [],
+        links: {},
+        detail: { sender_id: 'ou_alice', sender_name: 'Alice' },
+        codex_thread: 'th_sup',
+      });
+      const supRes = await replyRunner.resumeOnWaitReply(
+        { job_id: 'job_sup', chat_id: 'oc_sup', after_msg_id: 'om_q1', deadline: Date.now() + 60_000, nudged: 0 },
+        'Reply 1',
+        'om_r1',
+        existingCard,
+        {
+          isRevisionCurrent: () => false,
+          runAtomicPublish: (fn) => {
+            txEntered++;
+            return fn();
+          },
+        },
+      );
+      assert.equal(supRes.status, 'superseded');
+      assert.equal(txEntered, 1);
+      assert.equal(replyUpserts, 0, 'R4-13: superseded ReplyJobRunner turn MUST NOT publish draft card');
+
+      // Also verify FixJobRunner.runMeegoBug atomic revision guard suppresses superseded `choose` card!
+      const repoDir = createTempGitRepo(tmp, {
+        'src/a.mjs': 'export const x = 1;\n',
+        'test/base.test.mjs': 'import test from "node:test"; import assert from "node:assert/strict"; test("b", () => assert.ok(true));\n',
+      });
+      const wtRoot = join(tmp, 'worktrees-r9');
+      const repos = makeReposConfig(repoDir, wtRoot);
+      let fixUpserts = 0;
+      let fixTx = 0;
+      const fixRunner = new FixJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec<T>(): Promise<CodexExecResult<T>> {
+            return {
+              ok: true,
+              threadId: 'th_f9',
+              output: {
+                reproducible: true,
+                summary: 'tradeoff',
+                root_cause: 'choice',
+                hypotheses: ['h'],
+                evidence: ['e'],
+                seam: 'x',
+                test_plan: 't',
+                recommended_mitigation: 'none',
+                suspect_commit: '',
+                minimal_ask: '',
+                ambiguity_kind: 'choose_design',
+                ambiguity_question: '',
+                design_options: [
+                  { id: 'a', label: 'A', tradeoff: 'fast', recommended: true },
+                  { id: 'b', label: 'B', tradeoff: 'safe', recommended: false },
+                ],
+              } as unknown as T,
+              rawText: '',
+            };
+          },
+          async resume() { throw new Error('unused'); },
+        },
+        ports: {
+          upsertCard: () => {
+            fixUpserts++;
+            throw new Error('superseded FixJobRunner MUST NOT upsert choose card');
+          },
+          routeService: () => repos.services[0]!,
+          listServices: () => repos.services,
+          fetchMeegoContext: async () => ({ ok: true, id: '913', title: 'superseded meego', module: '下单页', assignee: 'user_me' }),
+        },
+      });
+      const fixSup = await fixRunner.runMeegoBug(
+        { chat_id: 'oc_m', message_id: 'om_913', url: 'https://meego.feishu.cn/proj/issue/detail/913', item_type: 'issue', item_id: '913', raw_text: 'sup', received_at: Date.now() },
+        {
+          resumeAnswer: 'Reply 1',
+          isRevisionCurrent: () => false,
+          runAtomicPublish: (fn) => {
+            fixTx++;
+            return fn();
+          },
+        },
+      );
+      assert.equal(fixSup.status, 'superseded');
+      assert.equal(fixTx, 1);
+      assert.equal(fixUpserts, 0, 'R4-13: superseded FixJobRunner turn MUST NOT publish choose card');
+    }
+
+    // 42f. R4-22 (P2): Codex's EXACT probe — at saved cursor `p21`, provider returns valid envelope
+    // `{ code: 0, data: { flag_items: [], has_more: true } }` missing *next*-page token -> MUST preserve `p21` and NOT fetch page 1!
+    {
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const calls: string[] = [];
+      const sensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            calls.push(ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1');
+            return {
+              code: 0,
+              stdout: JSON.stringify({ code: 0, data: { flag_items: [], has_more: true } }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sensor.sweepAtMeAndFlags();
+      assert.deepEqual(calls, ['p21'], 'R4-22: malformed next-page metadata MUST NOT clear p21 or fetch PAGE_1');
+      assert.equal(cursors.get('feishu:flags_page_token'), 'p21', 'R4-22: saved cursor p21 MUST remain intact');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

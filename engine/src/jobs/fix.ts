@@ -675,18 +675,7 @@ export async function executeParameterizedCommand(
     if (!bin) {
       return { code: 127, stdout: '', stderr: 'empty command binary' };
     }
-    const execArgs = argv.slice(1);
-    // R4-02: Auto-inject `--test-reporter=tap` for `node --test` when no `--test-reporter` is
-    // specified so Node emits structured YAML `failureType` (`hookFailed` vs `testCodeFailure`)!
-    const binBase = basename(bin).toLowerCase();
-    const nodeTestIdx = execArgs.indexOf('--test');
-    if (
-      (binBase === 'node' || binBase === 'node.exe') &&
-      nodeTestIdx >= 0 &&
-      !execArgs.some((a) => a === '--test-reporter' || a.startsWith('--test-reporter='))
-    ) {
-      execArgs.splice(nodeTestIdx + 1, 0, '--test-reporter=tap');
-    }
+    const execArgs = maybeInjectNodeTapReporter(bin, argv.slice(1));
     return cmdRunner.run(bin, execArgs, { cwd, timeoutMs });
   }
 
@@ -753,13 +742,93 @@ function isLikelyTestFileName(name: string): boolean {
  *   executed leaf tests can satisfy focused red/green gates!
  * - Marks `# SKIP` / `# TODO` / YAML `skip:` / `todo:` / `SKIPPED` / `ignored` as `status: 'skip'`.
  */
-const NON_BODY_FAILURE_TYPES = new Set([
-  'hookfailed',
-  'parent',
-  'cancelled',
-  'cancelledbyparent',
-  'subtestsfailed',
-  'filefailure',
+/**
+ * R4-02: Node CLI options that consume the immediately following argv element as their value
+ * when not passed with `=`. Used to scan ONLY Node's own option list BEFORE the first script
+ * entry point (e.g. `node scripts/qa.mjs --test cart.test.mjs` must NEVER be rewritten!).
+ */
+const NODE_OPTIONS_TAKING_VALUE = new Set([
+  '-e', '--eval',
+  '-p', '--print',
+  '-r', '--require',
+  '-C', '--conditions',
+  '--import',
+  '--loader', '--experimental-loader',
+  '--env-file', '--env-file-if-exists',
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-concurrency',
+  '--test-shard',
+  '--test-timeout',
+  '--test-rerun-failures',
+  '--test-coverage-branches', '--test-coverage-functions', '--test-coverage-lines',
+  '--test-coverage-include', '--test-coverage-exclude',
+  '--inspect-port', '--debug-port',
+  '--max-old-space-size', '--max-semi-space-size',
+  '--v8-pool-size',
+  '--title',
+  '--redirect-warnings',
+  '--diagnostic-dir', '--report-dir', '--report-directory', '--report-filename', '--report-signal',
+  '--cpu-prof-dir', '--cpu-prof-interval', '--cpu-prof-name',
+  '--heap-prof-dir', '--heap-prof-interval', '--heap-prof-name',
+  '--openssl-config', '--tls-cipher-list',
+  '--input-type', '--experimental-default-type',
+  '--watch-path', '--watch-kill-signal',
+  '--allow-fs-read', '--allow-fs-write',
+  '--dns-result-order', '--network-family-autoselection-attempt-timeout',
+  '--icu-data-dir',
+]);
+
+function maybeInjectNodeTapReporter(bin: string, args: string[]): string[] {
+  const binBase = basename(bin).toLowerCase();
+  if (binBase !== 'node' && binBase !== 'node.exe') {
+    return args;
+  }
+  let nodeTestIdx = -1;
+  let hasTestReporter = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') break;
+    // First non-option positional argument is the script entry point (e.g. `scripts/qa.mjs`);
+    // stop immediately so script flags like `--test` are NEVER rewritten!
+    if (!arg.startsWith('-') || arg === '-') break;
+    // Inline eval/print flags end Node's test-runner mode (remaining args belong to eval script)
+    if (
+      arg === '-e' ||
+      arg === '--eval' ||
+      arg === '-p' ||
+      arg === '--print' ||
+      arg.startsWith('--eval=') ||
+      arg.startsWith('--print=')
+    ) {
+      break;
+    }
+    if (arg === '--test') {
+      if (nodeTestIdx < 0) nodeTestIdx = i;
+      continue;
+    }
+    if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
+      hasTestReporter = true;
+      if (arg === '--test-reporter') i++;
+      continue;
+    }
+    if (!arg.includes('=') && NODE_OPTIONS_TAKING_VALUE.has(arg)) {
+      i++;
+    }
+  }
+  if (nodeTestIdx < 0 || hasTestReporter) {
+    return args;
+  }
+  const out = [...args];
+  out.splice(nodeTestIdx + 1, 0, '--test-reporter=tap');
+  return out;
+}
+
+const CONFIRMED_NODE_BODY_FAILURE_TYPES = new Set([
+  'testcodefailure',
+  'assertionerror',
 ]);
 const NODE_HOOK_STACK_PATTERN = /\b(?:TestHook\.(?:run|runInAsyncScope)|(?:Suite|Test)\.runHook)\b/;
 const NODE_CANCELLED_MSG_PATTERN = /test did not finish before its parent and was cancelled/i;
@@ -782,9 +851,6 @@ function parseExecutedTestOutcomes(output: string): {
   let inSpecFailingSection = false;
   let hasSpecFailingSection = false;
   let hasNodeSpecMarkers = false;
-  const specFailingClassByName = new Map<string, { hasBody: boolean; hasHookOrCancelled: boolean }>();
-  const inlineSpecHookNames = new Set<string>();
-  const inlineSpecBodyNames = new Set<string>();
   const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -922,15 +988,17 @@ function parseExecutedTestOutcomes(output: string): {
         yamlType === 'file' ||
         yamlFailureType === 'filefailure' ||
         isLikelyTestFileName(cleanName);
-      // R4-02: Give structured `yamlFailureType` STRICT precedence over error wording!
-      // When a Node TAP YAML diagnostic block is present on a failing test, REQUIRE a structured
-      // `yamlFailureType` NOT in `NON_BODY_FAILURE_TYPES` (e.g. `testcodefailure`, `assertionerror`)!
+      // R4-02: Strict ALLOW-LIST for Node TAP YAML failure blocks!
+      // On failing TAP outcomes with YAML diagnostics, REQUIRE `yamlFailureType` to be in
+      // `CONFIRMED_NODE_BODY_FAILURE_TYPES` (`testcodefailure` / `assertionerror`). Any other
+      // `failureType` (`testAborted`, `hookFailed`, `cancelled`, `cancelledByParent`, `parent`,
+      // `subtestsFailed`, `fileFailure`, `testTimeoutFailure`, or missing) is rejected!
       const yamlStack = yamlStackLines.join('\n');
-      const isHookOrCancelled = yamlFailureType
-        ? NON_BODY_FAILURE_TYPES.has(yamlFailureType)
-        : (!isOk && hasYamlBlock) ||
-          NODE_CANCELLED_MSG_PATTERN.test(yamlError) ||
-          NODE_HOOK_STACK_PATTERN.test(yamlStack);
+      const isHookOrCancelled = !isOk
+        ? hasYamlBlock
+          ? !CONFIRMED_NODE_BODY_FAILURE_TYPES.has(yamlFailureType)
+          : NODE_CANCELLED_MSG_PATTERN.test(yamlError) || NODE_HOOK_STACK_PATTERN.test(yamlStack)
+        : false;
       const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
       outcomes.push({
@@ -1009,15 +1077,13 @@ function parseExecutedTestOutcomes(output: string): {
       specIndentsWithChildren.delete(indent);
       activeSpecSuiteIndents.delete(indent);
 
-      // R4-02: Node's spec reporter strips `failureType`, so arbitrary stack frames (e.g.
-      // `at Immediate.<anonymous>` from an async `beforeEach` rejecting inside `setImmediate`)
-      // CANNOT prove executed-body failure! REQUIRE an explicit structured `failureType:` (NOT in
-      // `NON_BODY_FAILURE_TYPES`) to confirm a Node spec-reporter failure as executed-body!
+      // R4-02: Node's spec reporter emits free-form error text (so a multiline `beforeEach` error
+      // containing `"failureType: testCodeFailure"` can spoof regex scanning!). NEVER parse
+      // `failureType:` from unstructured spec-reporter text; consume the indented detail block and
+      // classify EVERY Node spec-reporter `✖` failure unconditionally as unverified (`isHookOrCancelled = true`)!
       let detailHookOrCancelled = false;
-      let detailConfirmedBody = false;
       let hasDetailBlock = false;
       if (!isPass && !isSkipDirective) {
-        const detailLines: string[] = [];
         let lastConsumed = i;
         let j = i + 1;
         while (j < lines.length) {
@@ -1036,7 +1102,7 @@ function parseExecutedTestOutcomes(output: string): {
                 nextInd > indent &&
                 !/^(?:test at\s+|[▶✔✖ℹ]\s)/.test(nextTrim)
               ) {
-                detailLines.push('');
+                hasDetailBlock = true;
                 lastConsumed = j;
                 j++;
                 continue;
@@ -1047,42 +1113,14 @@ function parseExecutedTestOutcomes(output: string): {
           if (dInd <= indent || /^(?:test at\s+|[▶✔✖ℹ]\s)/.test(dTrim)) {
             break;
           }
-          detailLines.push(dRaw);
+          hasDetailBlock = true;
           lastConsumed = j;
           j++;
         }
         i = lastConsumed;
-        hasDetailBlock = detailLines.length > 0;
 
-        if (hasDetailBlock || inSpecFailingSection) {
-          const detailBlock = detailLines.join('\n');
-          const ftMatch = detailBlock.match(/^\s*failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/m);
-          if (ftMatch?.[1]) {
-            const ft = ftMatch[1].toLowerCase();
-            if (NON_BODY_FAILURE_TYPES.has(ft)) {
-              detailHookOrCancelled = true;
-            } else {
-              detailConfirmedBody = true;
-            }
-          } else {
-            // Unstructured Node spec-reporter detail without `failureType:` (including async
-            // `setImmediate` hook rejections) CANNOT verify test-body execution -> fail closed!
-            detailHookOrCancelled = true;
-          }
-
-          if (inSpecFailingSection) {
-            const prev = specFailingClassByName.get(cleanName) ?? {
-              hasBody: false,
-              hasHookOrCancelled: false,
-            };
-            specFailingClassByName.set(cleanName, {
-              hasBody: prev.hasBody || (detailConfirmedBody && !isSpecSuite),
-              hasHookOrCancelled: prev.hasHookOrCancelled || detailHookOrCancelled,
-            });
-          } else {
-            if (detailHookOrCancelled) inlineSpecHookNames.add(cleanName);
-            if (detailConfirmedBody) inlineSpecBodyNames.add(cleanName);
-          }
+        if (hasDetailBlock || inSpecFailingSection || hasNodeSpecMarkers || hasTiming) {
+          detailHookOrCancelled = true;
         }
       }
 
@@ -1162,27 +1200,14 @@ function parseExecutedTestOutcomes(output: string): {
     }
   }
 
-  // R4-02: Propagate Node spec-reporter failure classification from `✖ failing tests:` (and inline
-  // detail blocks / Node spec markers) back to duplicate tree-section `✖ <name>` rows so unstructured
-  // Node spec failures (which omit `failureType`) NEVER pass as executed-body red evidence!
-  if (hasSpecFailingSection) {
-    for (const { idx } of specTreeOutcomes) {
-      const o = outcomes[idx];
-      if (!o || o.status !== 'fail') continue;
-      const summary = specFailingClassByName.get(o.name);
-      if (!summary || !summary.hasBody) {
-        o.isHookOrCancelled = true;
-      }
-    }
-  } else {
-    for (const { idx, hasTiming, hasDetail } of specTreeOutcomes) {
-      const o = outcomes[idx];
-      if (!o || o.status !== 'fail') continue;
-      const isNodeSpecRow =
-        hasNodeSpecMarkers || hasTiming || hasDetail || inlineSpecHookNames.has(o.name);
-      if (isNodeSpecRow && !inlineSpecBodyNames.has(o.name)) {
-        o.isHookOrCancelled = true;
-      }
+  // R4-02: Unconditionally reject ALL Node spec-reporter `✖ <name>` tree rows whenever ANY Node
+  // spec-reporter marker (`✖ failing tests:`, `▶`, `ℹ`, `test at`, `(ms)` timing, or detail block)
+  // is present — unstructured Node spec output can NEVER satisfy `validateRedTestFailure`!
+  for (const { idx, hasTiming, hasDetail } of specTreeOutcomes) {
+    const o = outcomes[idx];
+    if (!o || o.status !== 'fail') continue;
+    if (hasSpecFailingSection || hasNodeSpecMarkers || hasTiming || hasDetail) {
+      o.isHookOrCancelled = true;
     }
   }
 
@@ -1260,6 +1285,12 @@ export function validateRedTestFailure(
 
   if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(combined)) {
     return { ok: false, reason: `指定红测 "${target}" 未实际执行任何测试用例` };
+  }
+
+  // R4-02: Reject TAP/spec runs whose summary explicitly reports 0 failing tests (e.g., pre-aborted
+  // AbortSignal emitting `# fail 0` + `# cancelled 1` + `failureType: 'testAborted'`)!
+  if (/^(?:#|ℹ)\s*fail\s+0\b/m.test(combined)) {
+    return { ok: false, reason: `指定红测 "${target}" 测试汇总显示 0 个失败用例（可能被取消或中止）` };
   }
 
   const { outcomes } = parseExecutedTestOutcomes(combined);
@@ -3512,13 +3543,37 @@ export class FixJobRunner {
    */
   async runMeegoBug(
     push: ParsedMeegoPush,
-    opts: { jobId?: string; channel?: CardChannel; resumeAnswer?: string; existingThread?: string | null } = {},
+    opts: {
+      jobId?: string;
+      channel?: CardChannel;
+      resumeAnswer?: string;
+      existingThread?: string | null;
+      isRevisionCurrent?: () => boolean;
+      runAtomicPublish?: <T>(fn: () => T) => T;
+    } = {},
   ): Promise<FixJobOutcome> {
     const nowMs = this.now();
     const itemId = push.item_id || sanitizeId(push.url);
     const threadKey = `meego:${itemId}`;
     const jobId = opts.jobId ?? `s3_${sanitizeId(itemId)}_${nowMs}`;
     const existingJob = opts.jobId ? (this.ports.getJob?.(opts.jobId) ?? null) : null;
+    const runPublish = opts.runAtomicPublish ?? (<T>(fn: () => T) => fn());
+    const publishActionableIfCurrent = (
+      currentWorktreePath: string | undefined,
+      publishFn: () => FixJobOutcome,
+    ): FixJobOutcome =>
+      runPublish(() => {
+        if (opts.isRevisionCurrent && !opts.isRevisionCurrent()) {
+          return {
+            status: 'superseded',
+            job_id: jobId,
+            thread_key: threadKey,
+            worktreePath: currentWorktreePath,
+            failureReason: 'wait_reply_revision_superseded',
+          };
+        }
+        return publishFn();
+      });
 
     if (existingJob) {
       this.ports.updateJob?.(jobId, {
@@ -4038,60 +4093,62 @@ export class FixJobRunner {
         : { user_id: validReporterOpenId, receive_id: validReporterOpenId, text: diag.ambiguity_question };
       const target = validReporterChat ?? validReporterOpenId!;
 
-      const card = this.ports.upsertCard({
-        thread_key: threadKey,
-        job_id: jobId,
-        type: 'ask',
-        channel: opts.channel ?? 'decide',
-        lines: [
-          `【Meego·${truncate(title, 14)}】需向报告人确认 1 个细节`,
-          `证据：${truncate(diag.evidence.join('；') || diag.root_cause, 68)}`,
-          `已拟追问：${truncate(diag.ambiguity_question, 64)}`,
-          '因为：补齐复现条件后可自动继续修复',
-        ],
-        buttons: [
-          {
-            id: 'ask_reporter',
-            label: '发出',
-            primary: true,
-            ops: [
-              {
-                op: 'feishu.send',
-                target,
-                params: sendParams,
-              },
-              {
-                op: 'wait.start',
-                params: {
-                  job_id: jobId,
-                  chat_id: validReporterChat ?? target,
-                  target_user: validReporterOpenId,
-                  after_msg_id: push.message_id,
-                  deadline,
+      return publishActionableIfCurrent(worktreePath, () => {
+        const card = this.ports.upsertCard({
+          thread_key: threadKey,
+          job_id: jobId,
+          type: 'ask',
+          channel: opts.channel ?? 'decide',
+          lines: [
+            `【Meego·${truncate(title, 14)}】需向报告人确认 1 个细节`,
+            `证据：${truncate(diag.evidence.join('；') || diag.root_cause, 68)}`,
+            `已拟追问：${truncate(diag.ambiguity_question, 64)}`,
+            '因为：补齐复现条件后可自动继续修复',
+          ],
+          buttons: [
+            {
+              id: 'ask_reporter',
+              label: '发出',
+              primary: true,
+              ops: [
+                {
+                  op: 'feishu.send',
+                  target,
+                  params: sendParams,
                 },
-              },
-            ],
+                {
+                  op: 'wait.start',
+                  params: {
+                    job_id: jobId,
+                    chat_id: validReporterChat ?? target,
+                    target_user: validReporterOpenId,
+                    after_msg_id: push.message_id,
+                    deadline,
+                  },
+                },
+              ],
+            },
+            { id: 'edit', label: '改', action: 'open_detail' },
+            { id: 'take_over', label: '我来', action: 'dismiss' },
+          ],
+          links: { detail: `/cards/${encodeURIComponent(threadKey)}` },
+          codex_thread: diagRes.threadId,
+          detail: {
+            scenario: 's3_meego',
+            chat_id: validReporterChat,
+            draft: diag.ambiguity_question,
+            original_draft: diag.ambiguity_question,
+            evidence: diag.evidence,
+            meego_url: push.url,
+            meego_id: itemId,
+            meego_status: ctx.status,
+            service_id: service.id,
+            worktree_path: worktreePath,
           },
-          { id: 'edit', label: '改', action: 'open_detail' },
-          { id: 'take_over', label: '我来', action: 'dismiss' },
-        ],
-        links: { detail: `/cards/${encodeURIComponent(threadKey)}` },
-        codex_thread: diagRes.threadId,
-        detail: {
-          scenario: 's3_meego',
-          chat_id: validReporterChat,
-          draft: diag.ambiguity_question,
-          original_draft: diag.ambiguity_question,
-          evidence: diag.evidence,
-          meego_url: push.url,
-          meego_id: itemId,
-          meego_status: ctx.status,
-          service_id: service.id,
-          worktree_path: worktreePath,
-        },
+        });
+        this.ports.updateJob?.(jobId, { state: 'waiting_reply', heartbeat_at: this.now() });
+        return { status: 'ask', job_id: jobId, thread_key: threadKey, card, worktreePath };
       });
-      this.ports.updateJob?.(jobId, { state: 'waiting_reply', heartbeat_at: this.now() });
-      return { status: 'ask', job_id: jobId, thread_key: threadKey, card, worktreePath };
     }
 
     if (diag.ambiguity_kind === 'choose_design' && diag.design_options.length >= 2) {
@@ -4109,32 +4166,44 @@ export class FixJobRunner {
       }));
       buttons.push({ id: 'drop', label: '都不要', action: 'dismiss' });
 
-      const card = this.ports.upsertCard({
-        thread_key: threadKey,
-        job_id: jobId,
-        type: 'choose',
-        channel: opts.channel ?? 'decide',
-        lines: [
-          `【Meego·${truncate(title, 14)}】存在方案取舍`,
-          `证据：${truncate(diag.evidence.join('；') || diag.root_cause, 68)}`,
-          `选项：${opts2.map((o) => `${o.label}(${o.tradeoff})`).join(' vs ')}`,
-          '因为：选中后自动继续写红测并提 PR',
-        ],
-        buttons,
-        links: { detail: `/cards/${encodeURIComponent(threadKey)}` },
-        codex_thread: diagRes.threadId,
-        detail: {
-          scenario: 's3_meego',
-          evidence: diag.evidence,
-          seam: diag.seam,
-          meego_url: push.url,
-          meego_id: itemId,
-          service_id: service.id,
-          worktree_path: worktreePath,
-        },
+      return publishActionableIfCurrent(worktreePath, () => {
+        const card = this.ports.upsertCard({
+          thread_key: threadKey,
+          job_id: jobId,
+          type: 'choose',
+          channel: opts.channel ?? 'decide',
+          lines: [
+            `【Meego·${truncate(title, 14)}】存在方案取舍`,
+            `证据：${truncate(diag.evidence.join('；') || diag.root_cause, 68)}`,
+            `选项：${opts2.map((o) => `${o.label}(${o.tradeoff})`).join(' vs ')}`,
+            '因为：选中后自动继续写红测并提 PR',
+          ],
+          buttons,
+          links: { detail: `/cards/${encodeURIComponent(threadKey)}` },
+          codex_thread: diagRes.threadId,
+          detail: {
+            scenario: 's3_meego',
+            evidence: diag.evidence,
+            seam: diag.seam,
+            meego_url: push.url,
+            meego_id: itemId,
+            service_id: service.id,
+            worktree_path: worktreePath,
+          },
+        });
+        this.ports.updateJob?.(jobId, { state: 'awaiting_decision', heartbeat_at: this.now() });
+        return { status: 'choose', job_id: jobId, thread_key: threadKey, card, worktreePath };
       });
-      this.ports.updateJob?.(jobId, { state: 'awaiting_decision', heartbeat_at: this.now() });
-      return { status: 'choose', job_id: jobId, thread_key: threadKey, card, worktreePath };
+    }
+
+    if (opts.isRevisionCurrent && !opts.isRevisionCurrent()) {
+      return {
+        status: 'superseded',
+        job_id: jobId,
+        thread_key: threadKey,
+        worktreePath,
+        failureReason: 'wait_reply_revision_superseded',
+      };
     }
 
     const bp = await this.runTddRepairSteps({
@@ -4244,88 +4313,96 @@ export class FixJobRunner {
     const judgmentNote =
       bp.reviewJudgments.length > 0 ? ` · 提示:${truncate(bp.reviewJudgments[0]!, 20)}` : '';
 
-    const card = this.ports.upsertCard({
-      thread_key: threadKey,
-      job_id: jobId,
-      type: 'ready',
-      channel: opts.channel ?? 'decide',
-      lines: [
-        `【Meego·${truncate(title, 14)}】${truncate(bp.pr.summary, 20)}`,
-        `证据：${bp.redTestFiles[0] ?? '红测'} 红→绿 · Review 0 硬伤${judgmentNote}`,
-        `已做：复现单测 + 修复（${bp.roundsUsed}轮）+ 双轴评审 · seam:${truncate(diag.seam, 18)}`,
-        `diff：${bp.diffStat.files} 文件 +${bp.diffStat.insertions}/-${bp.diffStat.deletions}`,
-        `因为：指派给你 · Meego #${itemId}`,
-      ],
-      buttons: [
-        {
-          id: 'pr',
-          label: primaryLabel,
-          primary: true,
-          ops: primaryOps,
-        },
-        { id: 'diff', label: '看 diff', action: 'open_detail' },
-        { id: 'drop', label: '丢弃', action: 'dismiss' },
-      ],
-      links: { diff: `/cards/${encodeURIComponent(threadKey)}` },
-      codex_thread: bp.codexThread,
-      detail: {
-        scenario: 's3_meego',
-        service_id: service.id,
-        repo_path: repoPath,
-        worktree_path: worktreePath,
-        branch: branchName,
-        base_branch: baseBranch,
-        candidate_sha: bp.commitSha,
-        base_sha: bp.baseSha ?? mainHeadSha,
-        meego_url: push.url,
-        meego_id: itemId,
-        meego_status: ctx.status,
-        seam: diag.seam,
-        evidence: diag.evidence,
-        diff: bp.diffStat.diff,
-        diff_stat: {
-          files: bp.diffStat.files,
-          insertions: bp.diffStat.insertions,
-          deletions: bp.diffStat.deletions,
-        },
-        review_judgments: bp.reviewJudgments,
-        grant_candidate: {
-          kind: 'git.draft_pr',
-          target: service.id,
-          label: `自动为 ${service.id} 创建 Draft PR`,
-        },
-        freshness: {
-          meego_url: push.url,
-          expected_meego_status: ctx.status,
-          expected_assignee: expectedAssignee,
+    const published = publishActionableIfCurrent(worktreePath, () => {
+      const card = this.ports.upsertCard({
+        thread_key: threadKey,
+        job_id: jobId,
+        type: 'ready',
+        channel: opts.channel ?? 'decide',
+        lines: [
+          `【Meego·${truncate(title, 14)}】${truncate(bp.pr!.summary, 20)}`,
+          `证据：${bp.redTestFiles[0] ?? '红测'} 红→绿 · Review 0 硬伤${judgmentNote}`,
+          `已做：复现单测 + 修复（${bp.roundsUsed}轮）+ 双轴评审 · seam:${truncate(diag.seam, 18)}`,
+          `diff：${bp.diffStat!.files} 文件 +${bp.diffStat!.insertions}/-${bp.diffStat!.deletions}`,
+          `因为：指派给你 · Meego #${itemId}`,
+        ],
+        buttons: [
+          {
+            id: 'pr',
+            label: primaryLabel,
+            primary: true,
+            ops: primaryOps,
+          },
+          { id: 'diff', label: '看 diff', action: 'open_detail' },
+          { id: 'drop', label: '丢弃', action: 'dismiss' },
+        ],
+        links: { diff: `/cards/${encodeURIComponent(threadKey)}` },
+        codex_thread: bp.codexThread,
+        detail: {
+          scenario: 's3_meego',
+          service_id: service.id,
           repo_path: repoPath,
           worktree_path: worktreePath,
           branch: branchName,
           base_branch: baseBranch,
-          main_head_sha: mainHeadSha,
           candidate_sha: bp.commitSha,
+          base_sha: bp.baseSha ?? mainHeadSha,
+          meego_url: push.url,
+          meego_id: itemId,
+          meego_status: ctx.status,
+          seam: diag.seam,
+          evidence: diag.evidence,
+          diff: bp.diffStat!.diff,
+          diff_stat: {
+            files: bp.diffStat!.files,
+            insertions: bp.diffStat!.insertions,
+            deletions: bp.diffStat!.deletions,
+          },
+          review_judgments: bp.reviewJudgments,
+          grant_candidate: {
+            kind: 'git.draft_pr',
+            target: service.id,
+            label: `自动为 ${service.id} 创建 Draft PR`,
+          },
+          freshness: {
+            meego_url: push.url,
+            expected_meego_status: ctx.status,
+            expected_assignee: expectedAssignee,
+            repo_path: repoPath,
+            worktree_path: worktreePath,
+            branch: branchName,
+            base_branch: baseBranch,
+            main_head_sha: mainHeadSha,
+            candidate_sha: bp.commitSha,
+          },
         },
-      },
+      });
+
+      this.ports.updateJob?.(jobId, {
+        state: 'awaiting_decision',
+        codex_thread: bp.codexThread,
+        heartbeat_at: this.now(),
+      });
+
+      return {
+        status: 'ready',
+        job_id: jobId,
+        thread_key: threadKey,
+        card,
+        worktreePath,
+        roundsUsed: bp.roundsUsed,
+      };
     });
 
-    this.ports.updateJob?.(jobId, {
-      state: 'awaiting_decision',
-      codex_thread: bp.codexThread,
-      heartbeat_at: this.now(),
-    });
-
-    if (this.ports.tryAutoExecuteWithGrant) {
-      await this.ports.tryAutoExecuteWithGrant(card);
+    if (published.status === 'superseded') {
+      return published;
     }
 
-    return {
-      status: 'ready',
-      job_id: jobId,
-      thread_key: threadKey,
-      card,
-      worktreePath,
-      roundsUsed: bp.roundsUsed,
-    };
+    if (published.card && this.ports.tryAutoExecuteWithGrant) {
+      await this.ports.tryAutoExecuteWithGrant(published.card);
+    }
+
+    return published;
   }
 
   private async loadMeegoContext(url: string, itemId: string): Promise<MeegoContextData> {
