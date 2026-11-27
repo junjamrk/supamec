@@ -723,6 +723,7 @@ interface ParsedTestOutcome {
   isFileLevel?: boolean;
   isSuite?: boolean;
   isHookOrCancelled?: boolean;
+  isLoaderOrEnvError?: boolean;
 }
 
 function stripTrailingTiming(raw: string): string {
@@ -830,6 +831,16 @@ const CONFIRMED_NODE_BODY_FAILURE_TYPES = new Set([
   'testcodefailure',
   'assertionerror',
 ]);
+const NODE_LOADER_OR_ENV_ERROR_CODES = new Set([
+  'module_not_found',
+  'err_module_not_found',
+  'err_require_esm',
+  'err_invalid_module_specifier',
+  'err_unsupported_dir_import',
+  'err_package_path_not_exported',
+  'err_unknown_file_extension',
+  'err_unsupported_esm_url_scheme',
+]);
 const NODE_HOOK_STACK_PATTERN = /\b(?:TestHook\.(?:run|runInAsyncScope)|(?:Suite|Test)\.runHook)\b/;
 const NODE_CANCELLED_MSG_PATTERN = /test did not finish before its parent and was cancelled/i;
 
@@ -856,11 +867,9 @@ function stripTapYamlBlocks(cleanOutput: string): {
       if (nextLine !== undefined && /^[\t ]*---[\t ]*$/.test(nextLine)) {
         const yamlIndent = nextLine.length - nextLine.trimStart().length;
         if (yamlIndent > tapIndent) {
-          // R4-02a: Strip TAP YAML diagnostic lines (`yInd >= yamlIndent`, plus blank lines preceding
-          // deeper lines) EVEN IF truncated before the closing `<yamlIndent>...` line, so truncated
-          // diagnostic text quoting `✔ target (1ms)` / `ℹ tests 1` can NEVER trigger spec detection!
-          // Stop before any non-blank line dedented shallower than `yamlIndent` so genuine outer
-          // lines (like a spec footer at root indent) remain visible in `outsideYaml`.
+          // R4-02a / P2: Strict O(n) scan stripping TAP YAML diagnostic lines (`yInd >= yamlIndent`,
+          // jumping past entire runs of blank lines in a single step!) EVEN IF truncated before
+          // `<yamlIndent>...`, while stopping before any non-blank line dedented `< yamlIndent`.
           let j = i + 2;
           let closed = false;
           let lastStripped = i + 1;
@@ -874,7 +883,6 @@ function stripTapYamlBlocks(cleanOutput: string): {
               break;
             }
             if (!yTrim) {
-              // Keep scanning past blank lines if followed by a line still inside YAML (`>= yamlIndent`) or EOF
               let k = j + 1;
               while (k < srcLines.length && !srcLines[k]!.trim()) k++;
               if (k >= srcLines.length) {
@@ -886,8 +894,9 @@ function stripTapYamlBlocks(cleanOutput: string): {
               if (nextInd < yamlIndent) {
                 break;
               }
-              lastStripped = j;
-              j++;
+              // Jump straight to `k` so consecutive blank lines are scanned O(n), never O(n²)!
+              lastStripped = k - 1;
+              j = k;
               continue;
             }
             if (yInd < yamlIndent) {
@@ -938,21 +947,27 @@ function classifyTestStream(cleanOutput: string): {
     (!hasTapStream &&
       (/^\s*▶\s+\S/m.test(outsideYaml) ||
         /^\s*test at\s+\S/m.test(outsideYaml) ||
-        /^\s*[✔✖]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(outsideYaml)));
+        /^\s*[✔✖⚠]\s+.+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/m.test(outsideYaml)));
   return { outsideYaml, hadTruncatedYaml, hasNodeSpecFooter, hasTapStream, isNodeSpecStream };
 }
 
 function parseExecutedTestOutcomes(output: string): {
   outcomes: ParsedTestOutcome[];
   goJsonPackagePasses: number;
+  specSummaryLines: string[];
+  specNonDiagnosticLines: string[];
 } {
   const outcomes: ParsedTestOutcome[] = [];
+  const specSummaryLines: string[] = [];
+  const specNonDiagnosticLines: string[] = [];
   let goJsonPackagePasses = 0;
   // R4-02: Strip ANSI escape sequences FIRST so `FORCE_COLOR=1` codes before `ℹ tests`,
   // `✖ failing tests:`, `▶`, `✔`, `✖` can NEVER defeat stream format detection!
   const cleanOutput = stripAnsi(output);
-  const lines = cleanOutput.split(/\r?\n/);
-  const { hasTapStream, isNodeSpecStream } = classifyTestStream(cleanOutput);
+  const { outsideYaml, hasTapStream, isNodeSpecStream } = classifyTestStream(cleanOutput);
+  // R4-02 (P0-1): When `isNodeSpecStream` is true, scan `outsideYaml` (NOT raw `cleanOutput`) so
+  // quoted `✔ target (1ms)` lines inside any TAP YAML block can NEVER be parsed as spec passes!
+  const lines = (isNodeSpecStream ? outsideYaml : cleanOutput).split(/\r?\n/);
 
   // TAP subtest & Node spec-reporter nesting state
   const activeTapSubtestIndents = new Set<number>();
@@ -962,9 +977,11 @@ function parseExecutedTestOutcomes(output: string): {
   const activeSpecSuiteIndents = new Set<number>();
   const specIndentsWithChildren = new Set<number>();
   let inSpecFailingSection = false;
+  let failingSectionIndent = 0;
   let hasSpecFailingSection = false;
   let hasNodeSpecMarkers = isNodeSpecStream;
   const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
+  const pendingSpecPassIndices: number[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i]!;
@@ -1048,6 +1065,7 @@ function parseExecutedTestOutcomes(output: string): {
         let hasYamlBlock = false;
         let yamlType = '';
         let yamlFailureType = '';
+        let yamlCode = '';
         let yamlSkip = false;
         let yamlTodo = false;
 
@@ -1076,6 +1094,8 @@ function parseExecutedTestOutcomes(output: string): {
                 if (typeM?.[1]) yamlType = typeM[1].toLowerCase();
                 const failTypeM = yTrim.match(/^failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
                 if (failTypeM?.[1]) yamlFailureType = failTypeM[1].toLowerCase();
+                const codeM = yTrim.match(/^code:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
+                if (codeM?.[1]) yamlCode = codeM[1].toLowerCase();
                 const skipM = yTrim.match(/^skip:\s*(.+)$/);
                 if (skipM?.[1] && !/^(?:false|null|~|''|"")$/i.test(skipM[1].trim())) yamlSkip = true;
                 const todoM = yTrim.match(/^todo:\s*(.+)$/);
@@ -1099,6 +1119,9 @@ function parseExecutedTestOutcomes(output: string): {
         const isHookOrCancelled = !isOk
           ? !hasYamlBlock || !CONFIRMED_NODE_BODY_FAILURE_TYPES.has(yamlFailureType)
           : false;
+        // R4-02 (P0-2): Structured TAP YAML loader/dependency error codes (`MODULE_NOT_FOUND`,
+        // `ERR_MODULE_NOT_FOUND`, etc.) MUST reject red even when `failureType: 'testCodeFailure'`!
+        const isLoaderOrEnvError = !isOk && NODE_LOADER_OR_ENV_ERROR_CODES.has(yamlCode);
         const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
         outcomes.push({
@@ -1108,6 +1131,7 @@ function parseExecutedTestOutcomes(output: string): {
           isFileLevel,
           isSuite,
           isHookOrCancelled,
+          isLoaderOrEnvError,
         });
         continue;
       }
@@ -1116,16 +1140,47 @@ function parseExecutedTestOutcomes(output: string): {
       }
     }
 
+    // R4-02 (P1-2): Exit `inSpecFailingSection` when a second concatenated spec run begins at
+    // `indent <= failingSectionIndent` (any line other than `test at ...`, `✖ ...`, or `⚠`/`﹣`/`−`
+    // failing/TODO headers, since every error detail body beneath them is consumed at `dInd > indent`!).
+    if (
+      inSpecFailingSection &&
+      indent <= failingSectionIndent &&
+      !/^test at\s+/.test(trimmed) &&
+      !/^[✖⚠﹣−-]\s+/.test(trimmed)
+    ) {
+      inSpecFailingSection = false;
+    }
+
+    if (!inSpecFailingSection) {
+      specNonDiagnosticLines.push(rawLine);
+    }
+
     // 4a. `node --test` spec reporter suite header (`▶ suite`), info summary (`ℹ tests`), or location (`test at `)
-    if (/^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(trimmed) || /^test at\s+/.test(trimmed)) {
+    if (/^ℹ\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(trimmed)) {
+      hasNodeSpecMarkers = true;
+      if (!inSpecFailingSection) {
+        specSummaryLines.push(rawLine);
+        if (/^ℹ\s+pass\s+0\b/.test(trimmed) || /^ℹ\s+tests\s+0\b/.test(trimmed)) {
+          // Per-run invalidation: if a spec run's genuine summary says `ℹ pass 0` / `ℹ tests 0`,
+          // any `✔` seen in that run (e.g. from `console.log`) is NOT a genuine passing test!
+          for (const pIdx of pendingSpecPassIndices) {
+            if (outcomes[pIdx]) outcomes[pIdx]!.isHookOrCancelled = true;
+          }
+          pendingSpecPassIndices.length = 0;
+        } else if (/^ℹ\s+pass\s+[1-9]\d*\b/.test(trimmed)) {
+          pendingSpecPassIndices.length = 0;
+        }
+      }
+      continue;
+    }
+    if (/^test at\s+/.test(trimmed)) {
       hasNodeSpecMarkers = true;
       continue;
     }
     const specHeaderMatch = trimmed.match(/^▶\s+(.+)$/);
     if (specHeaderMatch) {
       hasNodeSpecMarkers = true;
-      // R4-02b: Once `✖ failing tests:` starts, NEVER let a quoted `▶` inside failure diagnostics
-      // clear `inSpecFailingSection`!
       if (!inSpecFailingSection) {
         for (const parentIndent of activeSpecSuiteIndents) {
           if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
@@ -1139,15 +1194,15 @@ function parseExecutedTestOutcomes(output: string): {
       continue;
     }
 
-    // 4b. `node --test` spec reporter skipped/todo line: `﹣ name # SKIP|TODO` / `− name # SKIP|TODO`
-    const specSkipMatch = trimmed.match(/^[﹣−-]\s+(.+?)\s+#\s*(?:SKIP|TODO)\b/i);
+    // 4b. `node --test` spec reporter skipped/todo line: `﹣ name # SKIP|TODO`, `− name # SKIP|TODO`, `⚠ name # TODO`
+    const specSkipMatch =
+      trimmed.match(/^[﹣−⚠-]\s+(.+?)\s+#\s*(?:SKIP|TODO)\b/i) ?? trimmed.match(/^⚠\s+(.+)$/);
     if (specSkipMatch) {
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
       }
       const cleanName = stripTrailingTiming(specSkipMatch[1]!.trim());
-      // R4-02b: Consume any deeper-indented error detail block beneath a failing/TODO spec line
-      // so quoted `✔ target (1ms)` lines inside its diagnostic body are NEVER parsed as passes!
+      // R4-02b / P2: Strict O(n) detail-block consumption beneath skipped/TODO spec lines!
       let lastConsumed = i;
       let j = i + 1;
       while (j < lines.length) {
@@ -1158,8 +1213,8 @@ function parseExecutedTestOutcomes(output: string): {
           let k = j + 1;
           while (k < lines.length && !lines[k]!.trim()) k++;
           if (k < lines.length && lines[k]!.length - lines[k]!.trimStart().length > indent) {
-            lastConsumed = j;
-            j++;
+            lastConsumed = k - 1;
+            j = k;
             continue;
           }
           break;
@@ -1182,6 +1237,7 @@ function parseExecutedTestOutcomes(output: string): {
     if (/^✖\s+failing tests:?$/i.test(trimmed)) {
       hasNodeSpecMarkers = true;
       inSpecFailingSection = true;
+      failingSectionIndent = indent;
       hasSpecFailingSection = true;
       continue;
     }
@@ -1211,11 +1267,8 @@ function parseExecutedTestOutcomes(output: string): {
       specIndentsWithChildren.delete(indent);
       activeSpecSuiteIndents.delete(indent);
 
-      // R4-02: Node's spec reporter emits free-form error text (so a multiline `beforeEach` error
-      // containing `"failureType: testCodeFailure"` or a failing `# TODO` error quoting `✔ target (1ms)`
-      // can spoof regex scanning!). ALWAYS consume deeper-indented detail blocks beneath ANY `✖` line
-      // (including `# TODO`/`# SKIP`), and classify EVERY Node spec-reporter `✖` failure unconditionally
-      // as unverified (`isHookOrCancelled = true`)!
+      // R4-02 / P2: Strict O(n) detail-block consumption beneath ANY `✖` line (including `# TODO`/`# SKIP`),
+      // classifying EVERY Node spec-reporter `✖` failure unconditionally as unverified (`isHookOrCancelled = true`)!
       let detailHookOrCancelled = false;
       let hasDetailBlock = false;
       if (!isPass) {
@@ -1226,7 +1279,6 @@ function parseExecutedTestOutcomes(output: string): {
           const dTrim = dRaw.trim();
           const dInd = dRaw.length - dRaw.trimStart().length;
           if (!dTrim) {
-            // Allow blank lines inside multi-line AssertionError diffs if followed by a deeper-indented line
             let k = j + 1;
             while (k < lines.length && !lines[k]!.trim()) k++;
             if (k < lines.length) {
@@ -1234,8 +1286,8 @@ function parseExecutedTestOutcomes(output: string): {
               const nextInd = nextRaw.length - nextRaw.trimStart().length;
               if (nextInd > indent) {
                 hasDetailBlock = true;
-                lastConsumed = j;
-                j++;
+                lastConsumed = k - 1;
+                j = k;
                 continue;
               }
             }
@@ -1264,6 +1316,9 @@ function parseExecutedTestOutcomes(output: string): {
         isSuite: isSpecSuite,
         isHookOrCancelled: detailHookOrCancelled,
       });
+      if (isPass && !isSkipDirective) {
+        pendingSpecPassIndices.push(idx);
+      }
       if (!inSpecFailingSection && !isPass && !isSkipDirective) {
         specTreeOutcomes.push({ idx, hasTiming, hasDetail: hasDetailBlock });
       }
@@ -1346,7 +1401,8 @@ function parseExecutedTestOutcomes(output: string): {
     }
   }
 
-  return { outcomes, goJsonPackagePasses };
+  // Return parsed outcomes + genuine spec summary & non-diagnostic lines
+  return { outcomes, goJsonPackagePasses, specSummaryLines, specNonDiagnosticLines };
 }
 
 /**
@@ -1412,7 +1468,8 @@ export function validateRedTestFailure(
   const { outsideYaml, hadTruncatedYaml, hasTapStream, isNodeSpecStream } =
     classifyTestStream(combined);
 
-  if (hadTruncatedYaml && !isNodeSpecStream) {
+  // R4-02 (P0-1): Unconditionally reject truncated TAP YAML diagnostics (even when preceded by spec output!)
+  if (hadTruncatedYaml) {
     return {
       ok: false,
       reason: `指定红测 "${target}" 的 TAP YAML 诊断输出被截断，无法验证测试结果完整性`,
@@ -1432,22 +1489,31 @@ export function validateRedTestFailure(
     }
   }
 
-  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(outsideYaml)) {
+  const { outcomes, specSummaryLines, specNonDiagnosticLines } = parseExecutedTestOutcomes(combined);
+  const redSummarySurface = isNodeSpecStream ? specSummaryLines.join('\n') : outsideYaml;
+  const redCheckSurface = isNodeSpecStream ? specNonDiagnosticLines.join('\n') : outsideYaml;
+
+  if (/\b(?:tests\s+0|0\s+tests?\s+ran|ran\s+0\s+tests?|testing:\s*warning:\s*no tests to run)\b/i.test(redCheckSurface)) {
     return { ok: false, reason: `指定红测 "${target}" 未实际执行任何测试用例` };
   }
 
   // R4-02: Reject TAP/spec runs whose summary explicitly reports 0 failing tests (e.g., pre-aborted
   // AbortSignal emitting `# fail 0` + `# cancelled 1` + `failureType: 'testAborted'`)!
-  if (/^\s*(?:#|ℹ)\s*fail\s+0\b/m.test(outsideYaml)) {
+  if (/^\s*(?:#|ℹ)\s*fail\s+0\b/m.test(redSummarySurface) && !/^\s*(?:#|ℹ)\s*fail\s+[1-9]\d*\b/m.test(redSummarySurface)) {
     return { ok: false, reason: `指定红测 "${target}" 测试汇总显示 0 个失败用例（可能被取消或中止）` };
   }
 
-  const { outcomes } = parseExecutedTestOutcomes(combined);
   // R4-02: ONLY executed leaf tests count — UNCONDITIONALLY exclude file-level (`type: 'file'`, file paths),
-  // suite summaries (`type: 'suite'`, parent wrapping subtests), AND setup/teardown hook failures or
-  // parent cancellations (`failureType: 'hookFailed'`, `'parent'`, `'cancelled'`)!
+  // suite summaries (`type: 'suite'`, parent wrapping subtests), setup/teardown hook failures or
+  // parent cancellations (`failureType: 'hookFailed'`, `'parent'`, `'cancelled'`), AND structured
+  // TAP YAML module/dependency loader errors (`code: 'MODULE_NOT_FOUND'`, `'ERR_MODULE_NOT_FOUND'`, etc.)!
   const failedLeafOutcomes = outcomes.filter(
-    (o) => o.status === 'fail' && !o.isFileLevel && !o.isSuite && !o.isHookOrCancelled,
+    (o) =>
+      o.status === 'fail' &&
+      !o.isFileLevel &&
+      !o.isSuite &&
+      !o.isHookOrCancelled &&
+      !o.isLoaderOrEnvError,
   );
 
   if (failedLeafOutcomes.length === 0) {
@@ -1498,36 +1564,56 @@ export function validateGreenTestExecution(
 
   const mode = opts.mode ?? 'focused';
   const { outsideYaml, hadTruncatedYaml, isNodeSpecStream } = classifyTestStream(combined);
-  if (hadTruncatedYaml && !isNodeSpecStream) {
+  // R4-02 (P0-1): Unconditionally reject truncated TAP YAML diagnostics (even when preceded by spec output!)
+  if (hadTruncatedYaml) {
     return {
       ok: false,
       reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
-  const { outcomes, goJsonPackagePasses } = parseExecutedTestOutcomes(combined);
+  const { outcomes, goJsonPackagePasses, specSummaryLines, specNonDiagnosticLines } =
+    parseExecutedTestOutcomes(combined);
   // R4-02: Exclude file-level entries, suite summaries, and hook/cancelled entries!
   const passedOutcomes = outcomes.filter(
     (o) => o.status === 'pass' && !o.isFileLevel && !o.isSuite && !o.isHookOrCancelled,
   );
+  const fileOrSuiteOnlyPasses = outcomes.filter(
+    (o) => o.status === 'pass' && (o.isFileLevel || o.isSuite),
+  );
+  // R4-02 (P1-1): For spec streams, inspect genuine non-diagnostic spec summary lines so an
+  // indented error diagnostic quoting `ℹ pass 0` can NEVER veto a genuine `ℹ pass 1` footer!
+  const summarySurface = isNodeSpecStream ? specSummaryLines.join('\n') : outsideYaml;
+  const nonDiagSurface = isNodeSpecStream ? specNonDiagnosticLines.join('\n') : outsideYaml;
+
   const hasGoPackagePass =
     goJsonPackagePasses > 0 ||
     /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(outsideYaml);
   const hasPositiveSummary =
     /(?:^\s*(?:#|ℹ)\s*pass\s+[1-9]\d*\b|\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+passing\b|test result:\s*ok\.\s*[1-9]\d*\s+passed)/im.test(
-      outsideYaml,
+      summarySurface,
     );
-  // R4-02b: Explicit Node TAP (`# tests 0` / `# pass 0`) or Node spec (`ℹ tests 0` / `ℹ pass 0`)
-  // zero-pass runner summary UNCONDITIONALLY rejects BOTH focused and full-suite green!
-  const hasExplicitRunnerZeroPass =
-    /^\s*(?:#|ℹ)\s*(?:tests|pass)\s+0\b/m.test(outsideYaml);
+  const hasGenuinePositiveRunnerPass = /^\s*(?:#|ℹ)\s*pass\s+[1-9]\d*\b/m.test(summarySurface);
+  const hasGenuineZeroRunnerPass = /^\s*(?:#|ℹ)\s*(?:tests|pass)\s+0\b/m.test(summarySurface);
+  // R4-02b / P1-1: Explicit Node TAP/spec zero-pass summary UNCONDITIONALLY rejects when no
+  // concatenated run genuinely passed (and per-run invalidation above already strips any fake `✔`
+  // from a 0-pass run when multiple spec runs are concatenated!).
+  const hasExplicitRunnerZeroPass = hasGenuineZeroRunnerPass && !hasGenuinePositiveRunnerPass;
   const hasZeroPassSummary =
-    hasExplicitRunnerZeroPass || /\b0\s+passed\b|\b0\s+passing\b/i.test(outsideYaml);
+    hasExplicitRunnerZeroPass || /\b0\s+passed\b|\b0\s+passing\b/i.test(nonDiagSurface);
 
   if (mode === 'full') {
     if (hasExplicitRunnerZeroPass) {
       return {
         ok: false,
         reason: `全量测试汇总显式报告 0 个通过用例：${combined.slice(0, 160)}`,
+      };
+    }
+    // R4-02 (P0-3): Reject file/suite-only passes (e.g. `✔ engine/dist/src/types.js` + `ℹ pass 1`
+    // with ZERO executed leaf test cases) — do NOT let `ℹ pass 1` / `# pass 1` override a 0-test file!
+    if (passedOutcomes.length === 0 && !hasGoPackagePass && fileOrSuiteOnlyPasses.length > 0) {
+      return {
+        ok: false,
+        reason: `全量测试仅包含文件/套件级通过项而无实际叶子测试用例通过：${combined.slice(0, 160)}`,
       };
     }
     const hasAnyPackageOrTestPass = passedOutcomes.length > 0 || hasGoPackagePass || hasPositiveSummary;
@@ -1546,14 +1632,14 @@ export function validateGreenTestExecution(
     return { ok: false, reason: '聚焦绿测缺少明确的目标测试用例名（expectedTestName 不能为空）' };
   }
 
-  // R4-02c: Run zero-test/no-tests-found checks on `outsideYaml` so diagnostic text inside an
-  // unrelated TODO test's closed TAP YAML block cannot falsely reject a passing target test!
+  // R4-02c / P1-1: Run zero-test/no-tests-found checks on `nonDiagSurface` so diagnostic text
+  // inside an unrelated TODO test's TAP YAML or spec detail block cannot falsely reject a pass!
   if (
     hasZeroPassSummary ||
     /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|collected 0 items|No tests found|matched 0 tests|testing:\s*warning:\s*no tests to run)\b/i.test(
-      outsideYaml,
+      nonDiagSurface,
     ) ||
-    /\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(outsideYaml)
+    /\[no test files\]|\[no tests to run\]|\bno test files\b|\bno tests to run\b/i.test(nonDiagSurface)
   ) {
     return {
       ok: false,

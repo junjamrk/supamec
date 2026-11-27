@@ -1663,6 +1663,16 @@ export class FeishuSensor implements FreshnessProbe {
       let overlapConflictReason: string | null = null;
       const conflictedSenderIds = new Set<string>();
       const conflictedTimeIds = new Set<string>();
+      const conflictedLinkIds = new Set<string>();
+      const minObservedTime = new Map<string, number>();
+      const maxObservedTime = new Map<string, number>();
+      const recordObservedTime = (id: string, ts: number): void => {
+        if (ts <= 0) return;
+        const prevMin = minObservedTime.get(id);
+        const prevMax = maxObservedTime.get(id);
+        minObservedTime.set(id, prevMin === undefined ? ts : Math.min(prevMin, ts));
+        maxObservedTime.set(id, prevMax === undefined ? ts : Math.max(prevMax, ts));
+      };
       let sourceCounter = 0;
 
       for (let page = 0; page < MAX_CHAT_PAGES; page++) {
@@ -1690,6 +1700,7 @@ export class FeishuSensor implements FreshnessProbe {
         for (const r of rows) {
           const norm = normalizeLarkMessage(r, chatId);
           if (!norm) continue;
+          recordObservedTime(norm.message_id, norm.create_time);
           if (!seenTopLevelInPage.has(norm.message_id)) {
             seenTopLevelInPage.add(norm.message_id);
             topLevelPageOrder.push(norm.message_id);
@@ -1700,14 +1711,17 @@ export class FeishuSensor implements FreshnessProbe {
             for (const tr of r.thread_replies) {
               if (!tr || typeof tr !== 'object') continue;
               const trNorm = normalizeLarkMessage(tr as Record<string, unknown>, chatId);
-              if (trNorm) threadReplies.push(trNorm);
+              if (trNorm) {
+                recordObservedTime(trNorm.message_id, trNorm.create_time);
+                threadReplies.push(trNorm);
+              }
             }
           }
           // R4-10: Merge overlapping-page observations for a repeated host:
-          // - Fill missing `sender_id` / `create_time` when an anonymous/partial row is identified on a later page!
-          // - On conflicting `sender_id` or `create_time`, DO NOT immediately preempt independent proven `stale`
-          //   evidence — record `overlapConflictReason` and taint the specific conflicted message_id's sender/time
-          //   so conflicted fields are never trusted while unconflicted rows can still prove `stale`!
+          // - Track `minObservedTime`/`maxObservedTime` across EVERY page for every message ID!
+          // - On conflicting `sender_id`, `create_time`, or `parent_id`/`root_id`, DO NOT preempt
+          //   independent proven `stale` evidence — record `overlapConflictReason` and taint only
+          //   the conflicted fields!
           let activeHostRec = collectedById.get(norm.message_id);
           if (!activeHostRec) {
             activeHostRec = {
@@ -1731,6 +1745,13 @@ export class FeishuSensor implements FreshnessProbe {
               Boolean(activeHostRec.msg.sender_id) &&
               Boolean(norm.sender_id) &&
               activeHostRec.msg.sender_id !== norm.sender_id;
+            const linkConflict =
+              (Boolean(activeHostRec.msg.parent_id) &&
+                Boolean(norm.parent_id) &&
+                activeHostRec.msg.parent_id !== norm.parent_id) ||
+              (Boolean(activeHostRec.msg.root_id) &&
+                Boolean(norm.root_id) &&
+                activeHostRec.msg.root_id !== norm.root_id);
             if (timeConflict) {
               conflictedTimeIds.add(norm.message_id);
               overlapConflictReason ??= '重叠分页消息数据不一致，无法确认新鲜度';
@@ -1739,11 +1760,21 @@ export class FeishuSensor implements FreshnessProbe {
               conflictedSenderIds.add(norm.message_id);
               overlapConflictReason ??= '重叠分页消息数据不一致，无法确认新鲜度';
             }
+            if (linkConflict) {
+              conflictedLinkIds.add(norm.message_id);
+              overlapConflictReason ??= '重叠分页消息数据不一致，无法确认新鲜度';
+            }
             if (!timeConflict && activeHostRec.msg.create_time === 0 && norm.create_time > 0) {
               activeHostRec.msg.create_time = norm.create_time;
             }
             if (!senderConflict && !activeHostRec.msg.sender_id && norm.sender_id) {
               activeHostRec.msg.sender_id = norm.sender_id;
+            }
+            if (!linkConflict && !activeHostRec.msg.parent_id && norm.parent_id) {
+              activeHostRec.msg.parent_id = norm.parent_id;
+            }
+            if (!linkConflict && !activeHostRec.msg.root_id && norm.root_id) {
+              activeHostRec.msg.root_id = norm.root_id;
             }
             if (!activeHostRec.threadId && rawThreadId) {
               activeHostRec.threadId = rawThreadId;
@@ -1763,6 +1794,9 @@ export class FeishuSensor implements FreshnessProbe {
                   prev.create_time > 0 && tr.create_time > 0 && prev.create_time !== tr.create_time;
                 const trSenderConflict =
                   Boolean(prev.sender_id) && Boolean(tr.sender_id) && prev.sender_id !== tr.sender_id;
+                const trLinkConflict =
+                  (Boolean(prev.parent_id) && Boolean(tr.parent_id) && prev.parent_id !== tr.parent_id) ||
+                  (Boolean(prev.root_id) && Boolean(tr.root_id) && prev.root_id !== tr.root_id);
                 if (trTimeConflict) {
                   conflictedTimeIds.add(tr.message_id);
                   overlapConflictReason ??= '重叠分页话题回复数据不一致，无法确认新鲜度';
@@ -1771,11 +1805,21 @@ export class FeishuSensor implements FreshnessProbe {
                   conflictedSenderIds.add(tr.message_id);
                   overlapConflictReason ??= '重叠分页话题回复数据不一致，无法确认新鲜度';
                 }
+                if (trLinkConflict) {
+                  conflictedLinkIds.add(tr.message_id);
+                  overlapConflictReason ??= '重叠分页话题回复数据不一致，无法确认新鲜度';
+                }
                 if (!trTimeConflict && prev.create_time === 0 && tr.create_time > 0) {
                   prev.create_time = tr.create_time;
                 }
                 if (!trSenderConflict && !prev.sender_id && tr.sender_id) {
                   prev.sender_id = tr.sender_id;
+                }
+                if (!trLinkConflict && !prev.parent_id && tr.parent_id) {
+                  prev.parent_id = tr.parent_id;
+                }
+                if (!trLinkConflict && !prev.root_id && tr.root_id) {
+                  prev.root_id = tr.root_id;
                 }
               } else {
                 activeHostRec.replyById.set(tr.message_id, tr);
@@ -1803,47 +1847,9 @@ export class FeishuSensor implements FreshnessProbe {
               anchorThreadId = activeHostRec.threadId;
             }
           }
-
-          // R4-10: Safe immediate short-circuit as soon as an UNCONFLICTED strictly newer self-reply
-          // is observed (without stopping pagination early on older top-level hosts, which can
-          // still carry strictly newer replies inside `thread_replies` on later pages!).
-          if (!afterMsgId) {
-            if (
-              activeHostRec.msg.sender_id === this.selfUserId &&
-              !conflictedSenderIds.has(activeHostRec.msg.message_id)
-            ) {
-              return { status: 'stale', reason: '你已在飞书手动回复' };
-            }
-            if (
-              activeHostRec.threadReplies.some(
-                (tr) => tr.sender_id === this.selfUserId && !conflictedSenderIds.has(tr.message_id),
-              )
-            ) {
-              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
-            }
-          } else if (anchorFound && anchorTs > 0 && !conflictedTimeIds.has(afterMsgId)) {
-            if (
-              activeHostRec.msg.message_id !== afterMsgId &&
-              activeHostRec.msg.sender_id === this.selfUserId &&
-              !conflictedSenderIds.has(activeHostRec.msg.message_id) &&
-              !conflictedTimeIds.has(activeHostRec.msg.message_id) &&
-              activeHostRec.msg.create_time > anchorTs
-            ) {
-              return { status: 'stale', reason: '你已在飞书手动回复' };
-            }
-            if (
-              activeHostRec.threadReplies.some(
-                (tr) =>
-                  tr.message_id !== afterMsgId &&
-                  tr.sender_id === this.selfUserId &&
-                  !conflictedSenderIds.has(tr.message_id) &&
-                  !conflictedTimeIds.has(tr.message_id) &&
-                  tr.create_time > anchorTs,
-              )
-            ) {
-              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
-            }
-          }
+          // R4-10 (P1-4): NEVER short-circuit `stale` mid-page or mid-loop before ingesting ALL
+          // rows of ALL fetched pages — otherwise a conflicting timestamp/sender appearing later on
+          // the same page or a subsequent page can cause a false collapse!
         }
         if (topLevelPageOrder.length > 0) {
           observedTopLevelPages.push(topLevelPageOrder);
@@ -1921,44 +1927,61 @@ export class FeishuSensor implements FreshnessProbe {
         return { status: 'unavailable', reason: '消息列表中未找到基准消息，无法确认新鲜度' };
       }
 
-      // 1. R4-10: Chat-wide check across BOTH top-level messages AND ALL expanded `thread_replies` of ALL hosts
-      // BEFORE narrowing causal/same-timestamp ordering checks to the anchor's host!
-      // Any unconflicted strictly newer self-reply anywhere in the chat is `stale`,
-      // and any truncated/errored thread expansion in the chat sets `incompleteThreadExpansion = true`!
+      // 1. R4-10 (P1-3): Chat-wide check across BOTH top-level messages AND ALL expanded `thread_replies`
+      // using min/max observed timestamp bounds AND direct causal parent/root/thread-host linkage so a
+      // 1ms timestamp shift on `afterMsgId` across pages CANNOT suppress a proven self-authored reply!
       const anchorTimeConflicted = conflictedTimeIds.has(afterMsgId);
+      const anchorMinTs = minObservedTime.get(afterMsgId);
+      const anchorMaxTs = maxObservedTime.get(afterMsgId);
+      const isDirectChildOfAnchor = (msg: FeishuRawMessage, isUnderAnchorHost: boolean): boolean => {
+        if (isUnderAnchorHost) return true;
+        if (conflictedLinkIds.has(msg.message_id)) return false;
+        return msg.parent_id === afterMsgId || msg.root_id === afterMsgId;
+      };
+      const isProvenAfterAnchorByBoundsOrChild = (
+        msg: FeishuRawMessage,
+        isUnderAnchorHost: boolean,
+      ): boolean => {
+        const msgMinTs = minObservedTime.get(msg.message_id);
+        // Min/max timestamp proof: later than EVERY observed timestamp of the anchor!
+        if (anchorMaxTs !== undefined && msgMinTs !== undefined && msgMinTs > anchorMaxTs) {
+          return true;
+        }
+        // Causal direct-child proof: reply directly references `afterMsgId` (or sits in `afterMsgId`'s
+        // own `thread_replies`), and does not contradict causality (`msgMinTs >= anchorMinTs` when both exist)
+        if (isDirectChildOfAnchor(msg, isUnderAnchorHost)) {
+          if (anchorMinTs === undefined || msgMinTs === undefined || msgMinTs >= anchorMinTs) {
+            return true;
+          }
+        }
+        return false;
+      };
+
       let incompleteThreadExpansion = false;
       for (const entry of collected) {
         if (entry.threadHasMore || entry.threadRepliesError) {
           incompleteThreadExpansion = true;
         }
         if (
-          !anchorTimeConflicted &&
           entry.msg.message_id !== afterMsgId &&
           entry.msg.sender_id === this.selfUserId &&
           !conflictedSenderIds.has(entry.msg.message_id) &&
-          !conflictedTimeIds.has(entry.msg.message_id) &&
-          effectiveAnchorMsg.create_time > 0 &&
-          entry.msg.create_time > effectiveAnchorMsg.create_time
+          isProvenAfterAnchorByBoundsOrChild(entry.msg, false)
         ) {
           return { status: 'stale', reason: '你已在飞书手动回复' };
         }
+        const isAnchorHost = entry.msg.message_id === afterMsgId;
         for (const reply of entry.threadReplies) {
           if (reply.message_id === afterMsgId) continue;
           if (reply.sender_id !== this.selfUserId) continue;
-          if (conflictedSenderIds.has(reply.message_id) || conflictedTimeIds.has(reply.message_id)) {
-            continue;
-          }
-          if (
-            !anchorTimeConflicted &&
-            effectiveAnchorMsg.create_time > 0 &&
-            reply.create_time > effectiveAnchorMsg.create_time
-          ) {
+          if (conflictedSenderIds.has(reply.message_id)) continue;
+          if (isProvenAfterAnchorByBoundsOrChild(reply, isAnchorHost)) {
             return { status: 'stale', reason: '你已在飞书话题中手动回复' };
           }
         }
       }
 
-      // 1b. R4-10: Inspect causal & same-timestamp ordering inside the anchor's own host/thread!
+      // 1b. R4-10: Inspect same-timestamp ties inside the anchor's own host/thread!
       // NEVER early-return `unavailable` on an unresolved tie while other tied self-replies remain
       // unchecked — a confirmed `stale` reply anywhere always takes precedence!
       let unresolvedTieReason: string | null = null;
@@ -1981,16 +2004,7 @@ export class FeishuSensor implements FreshnessProbe {
             continue;
           }
 
-          // If anchor IS the host message itself, any self-reply inside its thread_replies is causally after it
-          if (host.msg.message_id === afterMsgId) {
-            if (
-              effectiveAnchorMsg.create_time === 0 ||
-              reply.create_time === 0 ||
-              reply.create_time >= effectiveAnchorMsg.create_time
-            ) {
-              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
-            }
-          } else if (
+          if (
             host === anchorInThreadHost &&
             (reply.create_time === effectiveAnchorMsg.create_time ||
               reply.create_time === 0 ||

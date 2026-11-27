@@ -6996,3 +6996,269 @@ describe('Round 14 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 15 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08a (opaque PR-A readback still rejects number=7 vs /pull/8 AND supplied /pull/8 vs readback number=7) and R4-08b (GitLab global merge_request_id=813 + project-local merge_request_iid=7 succeeds with pr_id="7", while merge_request_id=813 alone without iid/url fails closed as unknown)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r15-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T06:00:00+08:00').getTime();
+
+    let originUrl = 'https://github.com/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    try {
+      // Probe 1 (R4-08a): Supplied opaque `pr_id: "PR-A"` + readback `{ pr_id: "PR-A", number: 7, html_url: ".../pull/8" }`
+      // MUST fail closed as `unknown` with 0 ready calls!
+      readbackPayload = {
+        pr_id: 'PR-A',
+        number: 7,
+        html_url: 'https://github.com/acme/shop/pull/8',
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cOpaqueNumUrlMismatch = await cards.upsert({
+        thread_key: 'meego:r15_opaque_readback_num_url_mismatch',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Opaque ID 不掩盖 Readback 编号与 URL 冲突'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const probe1Res = await executor.execute({
+        thread_key: cOpaqueNumUrlMismatch.thread_key,
+        choice: 'pr',
+        payload_sha: cOpaqueNumUrlMismatch.payload_sha,
+      });
+      assert.equal(probe1Res.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 2 (R4-08a): Supplied `pr_id: "PR-A"` + supplied URL `.../pull/8` + readback `{ pr_id: "PR-A", number: 7 }`
+      // MUST fail closed as `unknown` with 0 ready calls!
+      readbackPayload = {
+        pr_id: 'PR-A',
+        number: 7,
+        head: {
+          ref: 'fix',
+          label: 'acme:fix',
+          sha: 'aabbccdd1122',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          label: 'acme:main',
+          repo: { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop' },
+        },
+      };
+      const cOpaqueSuppliedUrlMismatch = await cards.upsert({
+        thread_key: 'meego:r15_opaque_supplied_url_num_mismatch',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Opaque ID 不掩盖入参 URL 与 Readback 编号冲突'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  pr_url: 'https://github.com/acme/shop/pull/8',
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const probe2Res = await executor.execute({
+        thread_key: cOpaqueSuppliedUrlMismatch.thread_key,
+        choice: 'pr',
+        payload_sha: cOpaqueSuppliedUrlMismatch.payload_sha,
+      });
+      assert.equal(probe2Res.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 3 (R4-08b): GitLab `{ merge_request_id: 813, merge_request_iid: 7, web_url: ".../merge_requests/7" }`
+      // MUST succeed with `pr_id: "7"` and pass the verified URL (NEVER treating global 813 as conflicting with iid 7)!
+      originUrl = 'https://gitlab.example.com/acme/shop.git';
+      adapterCreateStdout = JSON.stringify({
+        merge_request_id: 813,
+        merge_request_iid: 7,
+        web_url: 'https://gitlab.example.com/acme/shop/-/merge_requests/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      });
+      const cGitlabValid = await cards.upsert({
+        thread_key: 'meego:r15_gitlab_global_mr_id_and_local_iid',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['GitLab 全局 merge_request_id 与项目级 merge_request_iid 共存'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const probe3Res = await executor.execute({
+        thread_key: cGitlabValid.thread_key,
+        choice: 'pr',
+        payload_sha: cGitlabValid.payload_sha,
+      });
+      assert.equal(probe3Res.outcome, 'ok');
+      const gitlabReadyCall = calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1);
+      assert.ok(gitlabReadyCall, 'pr-adapter ready must be called for valid GitLab MR');
+      assert.deepEqual(gitlabReadyCall.args, [
+        'ready',
+        '--url',
+        'https://gitlab.example.com/acme/shop/-/merge_requests/7',
+      ]);
+
+      // Probe 4 (R4-08b): GitLab `{ merge_request_id: 813 }` ALONE (no iid, no URL)
+      // MUST fail closed as `unknown` (NEVER passing global database ID "813" to `ready --url`)!
+      const readyCountBeforeProbe4 = calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length;
+      adapterCreateStdout = JSON.stringify({
+        merge_request_id: 813,
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      });
+      const cGitlabGlobalOnly = await cards.upsert({
+        thread_key: 'meego:r15_gitlab_global_mr_id_only_rejected',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['拒绝仅含全局 merge_request_id 的无 IID 回执'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const probe4Res = await executor.execute({
+        thread_key: cGitlabGlobalOnly.thread_key,
+        choice: 'pr',
+        payload_sha: cGitlabGlobalOnly.payload_sha,
+      });
+      assert.equal(probe4Res.outcome, 'unknown');
+      assert.equal(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length,
+        readyCountBeforeProbe4,
+        'Global merge_request_id=813 alone MUST NOT invoke ready --url 813!',
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

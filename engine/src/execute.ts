@@ -890,6 +890,7 @@ interface ParsedPrReceiptDetails {
   pr_url: string;
   pr_url_is_api?: boolean;
   opaque_pr_id?: string;
+  merge_request_id?: string;
   provider_id?: string;
   repo_host?: string;
   repo_slug?: string;
@@ -1204,6 +1205,7 @@ function parsePrBranchLabel(
 function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   number?: string;
   opaquePrId?: string;
+  mergeRequestId?: string;
   opaqueProviderId?: string;
   hasAuthoritativeNonUrlId: boolean;
   conflict?: string;
@@ -1221,14 +1223,13 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   const authoritativeKeys = new Set([
     'pr_id',
     'pull_request_id',
-    'merge_request_id',
     'pr_number',
     'merge_request_iid',
     'pull_request_number',
     'pull_number',
   ]);
 
-  // R4-08: Collect EVERY populated PR-number alias across outer AND nested containers
+  // R4-08: Collect EVERY populated project-local PR/MR number alias across outer AND nested containers
   // (`data`, `pull_request`, `merge_request`) so `{ number: 7, data: { number: 11 } }` ALWAYS fails closed!
   for (const k of strictNumericKeys) {
     const read = readStrictScalarValues(obj, k, {
@@ -1250,6 +1251,29 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
         hasAuthoritativeNonUrlId = true;
       }
     }
+  }
+
+  // R4-08: Keep GitLab's instance-global database ID (`merge_request_id`) strictly separate from
+  // project-local `merge_request_iid` / `iid` / URL numbers — check internal consistency across
+  // containers, NEVER compare it against project-local numbers, and NEVER use it alone as a PR selector!
+  let agreedMergeRequestId: string | undefined;
+  let agreedMergeRequestIdKey = '';
+  const mrIdRead = readStrictScalarValues(obj, 'merge_request_id', {
+    allowNumber: true,
+    allowNestedContainers: true,
+  });
+  if (mrIdRead.conflict) {
+    return { hasAuthoritativeNonUrlId: false, conflict: mrIdRead.conflict };
+  }
+  for (const entry of mrIdRead.values) {
+    if (agreedMergeRequestId !== undefined && agreedMergeRequestId !== entry.value) {
+      return {
+        hasAuthoritativeNonUrlId: false,
+        conflict: `conflicting merge_request_id values (${agreedMergeRequestIdKey}=${agreedMergeRequestId} vs ${entry.label}=${entry.value})`,
+      };
+    }
+    agreedMergeRequestId = agreedMergeRequestId ?? entry.value;
+    agreedMergeRequestIdKey = agreedMergeRequestIdKey || entry.label;
   }
 
   const providerIdByBaseKey = new Map<string, { key: string; value: string }>();
@@ -1275,11 +1299,11 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     }
   }
 
-  // R4-08: Collect EVERY populated opaque PR ID (`pr_id`, `pull_request_id`, `merge_request_id`)
-  // across ALL outer + nested containers and REQUIRE strict agreement (including same-key numeric vs opaque)!
+  // R4-08: Collect EVERY populated PR ID (`pr_id`, `pull_request_id`) across ALL outer + nested
+  // containers and REQUIRE strict agreement (including same-key numeric vs opaque)!
   const opaquePrIdCandidates: Array<{ key: string; baseKey: string; value: string }> = [];
   const prIdValuesByKey = new Map<string, { key: string; value: string }>();
-  for (const k of ['pr_id', 'pull_request_id', 'merge_request_id']) {
+  for (const k of ['pr_id', 'pull_request_id']) {
     const read = readStrictScalarValues(obj, k, {
       allowNumber: true,
       allowNestedContainers: true,
@@ -1334,6 +1358,7 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   return {
     number: agreedNum,
     opaquePrId: agreedOpaquePrId,
+    mergeRequestId: agreedMergeRequestId,
     opaqueProviderId: agreedOpaquePrId ?? firstProviderId,
     hasAuthoritativeNonUrlId,
   };
@@ -1834,6 +1859,7 @@ function parsePrCreateReceiptDetails(
       pr_url: resolvedUrl,
       pr_url_is_api: urlDetails?.is_api_url,
       opaque_pr_id: numRes.opaquePrId,
+      merge_request_id: numRes.mergeRequestId,
       provider_id: opaqueProviderId,
       repo_host: urlDetails?.repo_host ?? meta.baseRepoHost,
       repo_slug: urlDetails?.repo_slug ?? meta.baseRepoSlug,
@@ -3965,24 +3991,39 @@ export class ActionExecutor {
         pr_id: parsed.pr_id,
       });
     }
+
+    // R4-08: Unconditionally verify numeric PR number & URL number agreement regardless of whether
+    // `parsed.pr_id` is opaque ("PR-A") or numeric ("7"), so a matching opaque ID can NEVER mask
+    // a readback number vs URL contradiction (e.g. `number: 7` vs `/pull/8`) or supplied URL drift!
+    if (readNumRes.number && readUrlDetails?.pr_id && readNumRes.number !== readUrlDetails.pr_id) {
+      throw new UnknownOutcomeError(
+        `PR readback number vs URL contradiction: number=${readNumRes.number}, url=${readUrlDetails.pr_id}`,
+        { pr_id: parsed.pr_id, read_number: readNumRes.number, read_url: readUrlDetails.pr_url },
+      );
+    }
+
     const parsedIsNumericId = /^\d+$/.test(parsed.pr_id);
+    const expectedNumericPrId = parsedIsNumericId ? parsed.pr_id : parsedUrlDetails?.pr_id;
+    if (expectedNumericPrId) {
+      if (readNumRes.number && readNumRes.number !== expectedNumericPrId) {
+        throw new UnknownOutcomeError(
+          `PR readback number mismatch: expected ${expectedNumericPrId}, readback ${readNumRes.number}`,
+          { pr_id: parsed.pr_id, expected_number: expectedNumericPrId, read_number: readNumRes.number },
+        );
+      }
+      if (readUrlDetails && readUrlDetails.pr_id !== expectedNumericPrId) {
+        throw new UnknownOutcomeError(
+          `PR readback URL number mismatch: expected ${expectedNumericPrId}, readback ${readUrlDetails.pr_id}`,
+          { pr_id: parsed.pr_id, expected_number: expectedNumericPrId, read_url: readUrlDetails.pr_url },
+        );
+      }
+    }
+
     if (parsedIsNumericId) {
       if (!readNumRes.number && !readUrlDetails?.pr_id) {
         throw new UnknownOutcomeError(
           `PR readback missing verified PR number for ${parsed.pr_id}`,
           { pr_id: parsed.pr_id },
-        );
-      }
-      if (readNumRes.number && readNumRes.number !== parsed.pr_id) {
-        throw new UnknownOutcomeError(
-          `PR readback number mismatch: created ${parsed.pr_id}, readback ${readNumRes.number}`,
-          { pr_id: parsed.pr_id, read_number: readNumRes.number },
-        );
-      }
-      if (readUrlDetails && readUrlDetails.pr_id !== parsed.pr_id) {
-        throw new UnknownOutcomeError(
-          `PR readback URL number mismatch: created ${parsed.pr_id}, readback ${readUrlDetails.pr_id}`,
-          { pr_id: parsed.pr_id, read_url: readUrlDetails.pr_url },
         );
       }
     } else {
@@ -4006,6 +4047,20 @@ export class ActionExecutor {
           pr_id: parsed.pr_id,
           expected_opaque_id: parsed.opaque_pr_id,
           read_opaque_id: readNumRes.opaquePrId,
+        },
+      );
+    }
+    if (
+      parsed.merge_request_id &&
+      readNumRes.mergeRequestId &&
+      parsed.merge_request_id !== readNumRes.mergeRequestId
+    ) {
+      throw new UnknownOutcomeError(
+        `PR readback merge_request_id mismatch: created ${parsed.merge_request_id}, readback ${readNumRes.mergeRequestId}`,
+        {
+          pr_id: parsed.pr_id,
+          expected_merge_request_id: parsed.merge_request_id,
+          read_merge_request_id: readNumRes.mergeRequestId,
         },
       );
     }

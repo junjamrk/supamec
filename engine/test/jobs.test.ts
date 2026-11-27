@@ -10913,3 +10913,320 @@ test('Round 14 R4-02/R4-10: rejects truncated TAP YAML and spec TODO-quoted ✔ 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 48. Round 15 R4-02 (P0 x3, P1 x2, P2) & R4-10 (P1 x2): Spec+truncated TAP, MODULE_NOT_FOUND YAML code, 0-test file full green, spec TODO quoting ℹ pass 0, concatenated spec runs, 16k blank lines O(n), direct child & min/max bounds across anchor shift, and no mid-page stale short-circuit ───
+
+test('Round 15 R4-02/R4-10: blocks spec+truncated TAP, MODULE_NOT_FOUND YAML, and 0-test file passes; accepts spec TODO quoting ℹ pass 0 and concatenated spec runs; strips 16k YAML blanks in O(n); proves direct-child/bounds stale across anchor shift; avoids mid-page stale on buffered conflict', async () => {
+  const tmp = createTempDir('r15-all-8');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 48a. P0-1: Concatenated passing spec control + truncated banner-less TAP stream quoting
+    // `✔ checkout (1ms)` and `ℹ tests 1` before `...` -> MUST BE REJECTED by BOTH focused & full green!
+    {
+      const ctrlFile = join(tmp, 'r15-ctrl-spec.test.mjs');
+      writeFileSync(ctrlFile, 'import { test } from "node:test";\ntest("control", () => {});\n', 'utf8');
+      const ctrlSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', ctrlFile], { cwd: tmp });
+      assert.equal(ctrlSpec.code, 0);
+
+      const tapFile = join(tmp, 'r15-skip-trunc.test.mjs');
+      writeFileSync(
+        tapFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", { skip: true }, () => {});',
+          'test("other", { todo: true }, () => { throw new Error("spoof\\n✔ checkout (1ms)\\nℹ tests 1"); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const tapRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', tapFile], { cwd: tmp });
+      assert.equal(tapRun.code, 0);
+      const bannerless = tapRun.stdout.replace(/^TAP version 1[34]\r?\n/m, '');
+      const markerIdx = bannerless.indexOf('ℹ tests 1');
+      assert.ok(markerIdx > 0);
+      const truncatedTap = bannerless.slice(0, markerIdx + 'ℹ tests 1'.length);
+      const combinedStdout = `${ctrlSpec.stdout}\n${truncatedTap}`;
+
+      assert.equal(
+        validateGreenTestExecution({ code: 0, stdout: combinedStdout, stderr: '' }, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-1: preceding spec footer MUST NOT bypass truncated TAP YAML rejection on focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution({ code: 0, stdout: combinedStdout, stderr: '' }, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-1: preceding spec footer MUST NOT bypass truncated TAP YAML rejection on full green',
+      );
+    }
+
+    // 48b. P0-2: Missing dependency (`require('./absent-helper')` -> TAP YAML `code: 'MODULE_NOT_FOUND'`)
+    // MUST BE REJECTED by red gate, while genuine `AssertionError` comparing `"SyntaxError: invalid token"` passes!
+    {
+      const missingDepFile = join(tmp, 'r15-missing-dep.test.cjs');
+      writeFileSync(
+        missingDepFile,
+        [
+          'const { test } = require("node:test");',
+          'test("checkout", () => {',
+          '  require("./absent-setup-helper");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const depRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', missingDepFile], { cwd: tmp });
+      assert.notEqual(depRun.code, 0);
+      assert.match(depRun.stdout, /code:\s*'MODULE_NOT_FOUND'/);
+      assert.equal(
+        validateRedTestFailure(depRun, 'checkout').ok,
+        false,
+        'R4-02 P0-2: TAP YAML `code: MODULE_NOT_FOUND` MUST be rejected as a loader/dependency error on red',
+      );
+    }
+
+    // 48c. P0-3: A JS file containing ZERO test cases (`✔ .../empty-mod.js` + `ℹ pass 1`) MUST NOT pass full-suite green!
+    {
+      const zeroTestJs = join(tmp, 'r15-types-like.js');
+      writeFileSync(zeroTestJs, 'export const EMPTY_MARKER = 1;\n', 'utf8');
+      const specZero = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', zeroTestJs], { cwd: tmp });
+      assert.equal(specZero.code, 0);
+      assert.match(specZero.stdout, /ℹ\s+pass\s+1\b/);
+      assert.equal(
+        validateGreenTestExecution(specZero, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-3: file with 0 tests emitting file-level ✔ + ℹ pass 1 MUST be rejected by full-suite green',
+      );
+      const tapZero = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', zeroTestJs], { cwd: tmp });
+      assert.equal(tapZero.code, 0);
+      assert.equal(
+        validateGreenTestExecution(tapZero, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-3: TAP file-level ok + # pass 1 with 0 leaf tests MUST be rejected by full-suite green',
+      );
+    }
+
+    // 48d. P1-1: Passing `checkout` + unrelated spec TODO quoting `    ℹ pass 0` + real footer `ℹ pass 1`
+    // MUST PASS both focused and full-suite green!
+    {
+      const quotedZeroFile = join(tmp, 'r15-spec-quoted-zero.test.mjs');
+      writeFileSync(
+        quotedZeroFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => {});',
+          'test("other", { todo: true }, () => {',
+          '  throw new Error("diag\\n    ℹ pass 0\\n    No tests found");',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      const run = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', quotedZeroFile], { cwd: tmp });
+      assert.equal(run.code, 0);
+      assert.equal(
+        validateGreenTestExecution(run, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02 P1-1: indented spec TODO quoting ℹ pass 0 MUST NOT veto genuine ℹ pass 1 on focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(run, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-1: indented spec TODO quoting ℹ pass 0 MUST NOT veto genuine ℹ pass 1 on full green',
+      );
+    }
+
+    // 48e. P1-2: Concatenated two exit-zero spec runs where Run 1 has a failing TODO footer (`✖ failing tests:`)
+    // and Run 2 genuinely passes `✔ checkout` -> MUST PASS focused green (and full green)!
+    {
+      const run1File = join(tmp, 'r15-concat-1.test.mjs');
+      writeFileSync(
+        run1File,
+        'import { test } from "node:test";\ntest("other", { todo: true }, () => { throw new Error("todo fail"); });\n',
+        'utf8',
+      );
+      const run2File = join(tmp, 'r15-concat-2.test.mjs');
+      writeFileSync(
+        run2File,
+        'import { test } from "node:test";\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const r1 = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', run1File], { cwd: tmp });
+      const r2 = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', run2File], { cwd: tmp });
+      assert.equal(r1.code, 0);
+      assert.equal(r2.code, 0);
+      const concatRun: CommandResult = { code: 0, stdout: `${r1.stdout}\n${r2.stdout}`, stderr: '' };
+      assert.equal(
+        validateGreenTestExecution(concatRun, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02 P1-2: completed failing section in Run 1 MUST NOT hide genuine ✔ checkout in concatenated Run 2',
+      );
+      assert.equal(
+        validateGreenTestExecution(concatRun, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-2: concatenated spec runs with genuine Run 2 pass MUST pass full green',
+      );
+    }
+
+    // 48f. P2: 16,000 blank lines inside a TAP YAML diagnostic block MUST validate in strict O(n) (< 100ms)!
+    {
+      const blanks = '\n'.repeat(16_000);
+      const bigTap = [
+        'TAP version 13',
+        '# Subtest: checkout',
+        'ok 1 - checkout',
+        '  ---',
+        '  duration_ms: 0.4',
+        '  ...',
+        '# Subtest: other',
+        'ok 2 - other # TODO',
+        '  ---',
+        '  duration_ms: 0.5',
+        `  error: |-${blanks}    tail`,
+        '  ...',
+        '1..2',
+        '# tests 2',
+        '# pass 1',
+        '# fail 0',
+        '# todo 1',
+      ].join('\n');
+      const t0 = performance.now();
+      const res = validateGreenTestExecution({ code: 0, stdout: bigTap, stderr: '' }, 'checkout', { mode: 'focused' });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.ok, true);
+      assert.ok(elapsedMs < 200, `R4-02 P2: 16,000 blank lines in TAP YAML took ${elapsedMs.toFixed(1)}ms (expected O(n) < 200ms)`);
+    }
+
+    // 48g. P1-3: Page 2 shifts anchor timestamp by 1ms AND includes a self-authored direct child
+    // (later than BOTH observed timestamps of anchor) -> MUST return `stale`!
+    {
+      const directChildSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'dc_p2',
+                    items: [
+                      { message_id: 'om_anchor_dc', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_anchor_dc',
+                      sender: { id: 'ou_alice' },
+                      create_time: '1764210005001',
+                      thread_replies: [
+                        {
+                          message_id: 'om_self_child_dc',
+                          parent_id: 'om_anchor_dc',
+                          sender: { id: 'ou_me' },
+                          create_time: '1764210005005',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const dcRes = await directChildSensor.hasHumanReply('oc_r15_dc', 'om_anchor_dc');
+      assert.equal(
+        dcRes.status,
+        'stale',
+        'R4-10 P1-3: direct self-authored child later than both anchor timestamps MUST return stale despite 1ms shift',
+      );
+    }
+
+    // 48h. P1-4: Page 1 places self-reply B 1ms after anchor A; Page 2 has unrelated sender conflict,
+    // repeats B, then places A 1ms AFTER B -> MUST NOT short-circuit stale mid-page (returns `unavailable`)!
+    {
+      const bufferedConflictSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'bc_p2',
+                    items: [
+                      { message_id: 'om_self_B_bc', sender: { id: 'ou_me' }, create_time: '1764210005001' },
+                      { message_id: 'om_anchor_A_bc', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      { message_id: 'om_other_bc', sender: { id: 'ou_carol' }, create_time: '1764210003000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_other_bc', sender: { id: 'ou_dave_conflict' }, create_time: '1764210003000' },
+                    { message_id: 'om_self_B_bc', sender: { id: 'ou_me' }, create_time: '1764210005001' },
+                    { message_id: 'om_anchor_A_bc', sender: { id: 'ou_alice' }, create_time: '1764210005002' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const bcRes = await bufferedConflictSensor.hasHumanReply('oc_r15_bc', 'om_anchor_A_bc');
+      assert.equal(
+        bcRes.status,
+        'unavailable',
+        'R4-10 P1-4: buffered page-2 conflict placing A 1ms after B MUST return unavailable (never mid-page stale)',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
