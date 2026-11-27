@@ -4207,3 +4207,143 @@ describe('Round 6 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 7 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (cross-host PR git.corp.example vs github.com rejected with unknown; same enterprise host succeeds & retains host-qualified URL/--repo) and R4-13 (claimWaitContinuation blocks competing continuation while retry job is queued, while allowing same retrying job to reclaim)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r7-core-'));
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-27T10:00:00+08:00').getTime();
+
+    // 1. R4-13 direct SQLite probe: Reply #1 retry job is queued (unclaimed wait) -> competing cont_2 CANNOT claim,
+    //    while cont_1 (same retrying job via excludeJobId) CAN reclaim!
+    const waitRow = db.upsertWait({
+      job_id: 'job_r7_wait',
+      chat_id: 'oc_r7_wait',
+      after_msg_id: 'om_r7_anchor',
+      deadline: fixedNow + 3_600_000,
+      nudged: 0,
+      target_user: 'ou_rep_r7',
+    });
+    db.createJob({
+      id: 'wait_job_r7_wait_om_r7_reply1',
+      scenario: 's3_meego',
+      fp: null,
+      thread_key: 'meego:7713',
+      service: null,
+      worktree: null,
+      state: 'queued',
+      round: 0,
+      codex_thread: null,
+      heartbeat_at: fixedNow,
+      result: {
+        pending_work: {
+          kind: 'wait_reply',
+          wait: waitRow,
+          replyText: '第一条补充',
+          replyMsgId: 'om_r7_reply1',
+        },
+        retry_count: 1,
+        next_retry_at: fixedNow + 30_000,
+      },
+      created_at: fixedNow,
+    });
+    assert.equal(db.hasQueuedWaitContinuation('job_r7_wait', 'om_r7_anchor'), true);
+    assert.equal(
+      db.hasQueuedWaitContinuation('job_r7_wait', 'om_r7_anchor', 'wait_job_r7_wait_om_r7_reply1'),
+      false,
+    );
+    // Competing Reply #2 continuation MUST NOT displace Reply #1!
+    assert.equal(
+      db.claimWaitContinuation('job_r7_wait', 'om_r7_anchor', 'wait_job_r7_wait_om_r7_reply2', 'om_r7_reply2', fixedNow),
+      false,
+    );
+    // Same retrying continuation job CAN reclaim when backoff expires!
+    assert.equal(
+      db.claimWaitContinuation('job_r7_wait', 'om_r7_anchor', 'wait_job_r7_wait_om_r7_reply1', 'om_r7_reply1', fixedNow),
+      true,
+    );
+
+    // 2. R4-08 cross-host probe: origin `git.corp.example/acme/shop` + readback `github.com/acme/shop/pull/7` MUST fail with `unknown`!
+    let originRemote = 'https://git.corp.example/acme/shop.git';
+    let readbackUrl = 'https://github.com/acme/shop/pull/7';
+    let headRepoUrl: string | undefined;
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return { code: 0, stdout: `${originRemote}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 7,
+            url: readbackUrl,
+            headRefName: 'fix',
+            headRefOid: 'aabbccdd1122',
+            baseRefName: 'main',
+            headRepository: { name: 'shop', ...(headRepoUrl ? { url: headRepoUrl } : {}) },
+            headRepositoryOwner: { login: 'acme' },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'gh' && args.includes('ready')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: makeSampleRepos(),
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe A: HTTPS enterprise origin vs github.com readback -> REJECTED with `unknown` BEFORE `pr_ready`!
+      const readyBefore = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cCrossHost = await cards.upsert({
+        thread_key: 'meego:r7_08_cross_host',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['跨 Host PR 校验'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const crossRes = await executor.execute({ thread_key: cCrossHost.thread_key, choice: 'pr', payload_sha: cCrossHost.payload_sha });
+      assert.equal(crossRes.outcome, 'unknown', 'github.com/acme/shop/pull/7 MUST be rejected when origin is git.corp.example/acme/shop!');
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBefore);
+
+      // Verify `gh pr view` for bare pr_id passed host-qualified `--repo git.corp.example/acme/shop`!
+      const viewCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('view')).pop()!;
+      assert.equal(viewCall.args[viewCall.args.indexOf('--repo') + 1], 'git.corp.example/acme/shop');
+
+      // Probe B: SSH enterprise origin (`git@git.corp.example:acme/shop.git`) + matching host readback -> SUCCEEDS and retains host-qualified URL!
+      originRemote = 'git@git.corp.example:acme/shop.git';
+      readbackUrl = 'https://git.corp.example/acme/shop/pull/7';
+      headRepoUrl = 'https://git.corp.example/acme/shop';
+      const cSameHost = await cards.upsert({
+        thread_key: 'meego:r7_08_same_host',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['同 Enterprise Host PR'],
+        buttons: [{ id: 'pr', label: '发 PR', primary: true, ops: [{ op: 'git.push_pr', params: { pr_id: '7', worktree_path: tmpDir, branch: 'fix', base_branch: 'main', head_sha: 'aabbccdd1122' } }] }],
+      });
+      const sameRes = await executor.execute({ thread_key: cSameHost.thread_key, choice: 'pr', payload_sha: cSameHost.payload_sha });
+      assert.equal(sameRes.ok, true);
+      const readyCall = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).pop()!;
+      assert.ok(readyCall.args.includes('https://git.corp.example/acme/shop/pull/7'));
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

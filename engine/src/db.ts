@@ -2261,26 +2261,46 @@ export class SpyDb {
   }
 
   /**
+   * R4-13: Finds any `queued` or `running` `wait_reply` continuation job reserving `(waitJobId, afterMsgId)`
+   * (optionally excluding `excludeJobId` so a retrying continuation does not block itself).
+   */
+  findActiveWaitContinuation(
+    waitJobId: string,
+    afterMsgId: string,
+    excludeJobId?: string,
+  ): JobRecord | null {
+    const active = this.listAllJobsByStates(['queued', 'running']);
+    return (
+      active.find((job) => {
+        if (excludeJobId && job.id === excludeJobId) return false;
+        const work = job.result?.pending_work as
+          | { kind?: string; wait?: { job_id?: string; after_msg_id?: string } }
+          | undefined;
+        return (
+          work?.kind === 'wait_reply' &&
+          work.wait?.job_id === waitJobId &&
+          work.wait?.after_msg_id === afterMsgId
+        );
+      }) ?? null
+    );
+  }
+
+  /**
    * R4-13: Returns true if any `queued` or `running` `wait_reply` continuation job is pending
    * (including sitting in retry backoff) for the exact `(waitJobId, afterMsgId)` outbound anchor.
    */
-  hasQueuedWaitContinuation(waitJobId: string, afterMsgId: string): boolean {
-    const active = this.listAllJobsByStates(['queued', 'running']);
-    return active.some((job) => {
-      const work = job.result?.pending_work as
-        | { kind?: string; wait?: { job_id?: string; after_msg_id?: string } }
-        | undefined;
-      return (
-        work?.kind === 'wait_reply' &&
-        work.wait?.job_id === waitJobId &&
-        work.wait?.after_msg_id === afterMsgId
-      );
-    });
+  hasQueuedWaitContinuation(
+    waitJobId: string,
+    afterMsgId: string,
+    excludeJobId?: string,
+  ): boolean {
+    return this.findActiveWaitContinuation(waitJobId, afterMsgId, excludeJobId) !== null;
   }
 
   /**
    * R4-13: Atomically claims an open wait for a specific continuation job + reply message,
-   * conditioned on `(job_id, after_msg_id)` matching AND `claim_job_id IS NULL`!
+   * conditioned on `(job_id, after_msg_id)` matching, `claim_job_id IS NULL`, AND no OTHER
+   * queued/retrying continuation job reserving the anchor!
    */
   claimWaitContinuation(
     waitJobId: string,
@@ -2289,16 +2309,21 @@ export class SpyDb {
     replyMsgId: string,
     now: number = Date.now(),
   ): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE waits
-         SET claim_job_id = ?, claim_reply_msg_id = ?, claimed_at = ?
-         WHERE job_id = ?
-           AND after_msg_id = ?
-           AND (claim_job_id IS NULL OR claim_job_id = '')`,
-      )
-      .run(continuationJobId, replyMsgId, now, waitJobId, outboundAnchor);
-    return Number(res.changes) === 1;
+    return this.transaction(() => {
+      if (this.hasQueuedWaitContinuation(waitJobId, outboundAnchor, continuationJobId)) {
+        return false;
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE waits
+           SET claim_job_id = ?, claim_reply_msg_id = ?, claimed_at = ?
+           WHERE job_id = ?
+             AND after_msg_id = ?
+             AND (claim_job_id IS NULL OR claim_job_id = '')`,
+        )
+        .run(continuationJobId, replyMsgId, now, waitJobId, outboundAnchor);
+      return Number(res.changes) === 1;
+    });
   }
 
   /**

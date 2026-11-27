@@ -342,17 +342,59 @@ function extractStringField(obj: Record<string, unknown>, keys: string[]): strin
   return undefined;
 }
 
-function extractRepoSlugFromRemoteUrl(rawUrl: string): string | undefined {
-  const trimmed = rawUrl.trim().replace(/\.git$/i, '');
-  // SSH form: git@github.com:org/repo
-  const ssh = trimmed.match(/^[^@]+@[^:]+:([^/]+\/[^/]+)$/);
-  if (ssh?.[1]) return ssh[1].toLowerCase();
-  // HTTPS form: https://github.com/org/repo
+interface RepoIdentity {
+  host?: string;
+  slug: string; // owner/repo (lowercase)
+  full: string; // host/owner/repo when host known, else owner/repo
+}
+
+function normalizeGitHost(rawHost: string, protocol?: string): string {
+  let h = rawHost.trim().toLowerCase();
+  if (!h) return '';
+  if (protocol === 'ssh:' && h.endsWith(':22')) h = h.slice(0, -3);
+  if (h.endsWith(':443')) h = h.slice(0, -4);
+  if (h.endsWith(':80')) h = h.slice(0, -3);
+  return h;
+}
+
+function extractHostFromUrl(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  const ssh = trimmed.match(/^[^@\s/]+@([^:\s/]+):\/?.+$/);
+  if (ssh?.[1]) {
+    const h = normalizeGitHost(ssh[1], 'ssh:');
+    return h || undefined;
+  }
   try {
     const u = new URL(trimmed);
+    const h = normalizeGitHost(u.host, u.protocol);
+    return h || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractRepoIdentityFromRemoteUrl(rawUrl: string): RepoIdentity | undefined {
+  const trimmed = rawUrl.trim().replace(/\.git$/i, '');
+  if (!trimmed) return undefined;
+  // SCP-style SSH form: git@git.corp.example:acme/shop
+  const ssh = trimmed.match(/^[^@\s/]+@([^:\s/]+):\/?(.+)$/);
+  if (ssh?.[1] && ssh[2]) {
+    const host = normalizeGitHost(ssh[1], 'ssh:');
+    const parts = ssh[2].split('/').filter(Boolean);
+    if (host && parts.length >= 2) {
+      const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+      return { host, slug, full: `${host}/${slug}` };
+    }
+  }
+  // URL form: https://git.corp.example/acme/shop or ssh://git@git.corp.example:22/acme/shop
+  try {
+    const u = new URL(trimmed);
+    const host = normalizeGitHost(u.host, u.protocol);
     const parts = u.pathname.split('/').filter(Boolean);
-    if (parts.length >= 2) {
-      return `${parts[0]}/${parts[1]}`.toLowerCase();
+    if (host && parts.length >= 2) {
+      const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+      return { host, slug, full: `${host}/${slug}` };
     }
   } catch {
     // Ignore non-URL
@@ -360,7 +402,32 @@ function extractRepoSlugFromRemoteUrl(rawUrl: string): string | undefined {
   return undefined;
 }
 
-function extractPrUrlDetails(rawUrl: string): { pr_id: string; pr_url: string; repo_slug?: string } | null {
+function parseRepoIdentitySpec(raw: string): RepoIdentity | undefined {
+  const trimmed = raw.trim().replace(/\.git$/i, '');
+  if (!trimmed) return undefined;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || /^[^@\s/]+@[^:\s/]+:/.test(trimmed)) {
+    return extractRepoIdentityFromRemoteUrl(trimmed);
+  }
+  const parts = trimmed.split('/').filter(Boolean);
+  if (parts.length >= 3 && (parts[0]!.includes('.') || parts[0]!.includes(':') || parts[0]!.toLowerCase() === 'localhost')) {
+    const host = normalizeGitHost(parts[0]!);
+    const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+    return host ? { host, slug, full: `${host}/${slug}` } : { slug, full: slug };
+  }
+  if (parts.length >= 2) {
+    const slug = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
+    return { slug, full: slug };
+  }
+  return undefined;
+}
+
+function extractPrUrlDetails(rawUrl: string): {
+  pr_id: string;
+  pr_url: string;
+  repo_host?: string;
+  repo_slug?: string;
+  repo_full?: string;
+} | null {
   const cleaned = rawUrl.trim().replace(/[.,);]+$/, '');
   if (!/^https?:\/\//i.test(cleaned)) return null;
   let parsedUrl: URL;
@@ -379,19 +446,25 @@ function extractPrUrlDetails(rawUrl: string): { pr_id: string; pr_url: string; r
     prefixSegments[prefixSegments.length - 1] === '-'
       ? prefixSegments.slice(0, -1)
       : prefixSegments;
+  const repoHost = normalizeGitHost(parsedUrl.host, parsedUrl.protocol) || undefined;
   const repoSlug =
     cleanedPrefix.length >= 2
       ? `${cleanedPrefix[cleanedPrefix.length - 2]}/${cleanedPrefix[cleanedPrefix.length - 1]}`.toLowerCase()
       : undefined;
+  const repoFull = repoHost && repoSlug ? `${repoHost}/${repoSlug}` : undefined;
   return {
     pr_id: match[2],
     pr_url: cleaned,
+    repo_host: repoHost,
     repo_slug: repoSlug,
+    repo_full: repoFull,
   };
 }
 
 export interface PrReceiptExpectations {
   expectedRepoSlug?: string;
+  expectedRepoHost?: string;
+  expectedRepoFull?: string;
   expectedHeadRef?: string;
   expectedBaseRef?: string;
   expectedHeadSha?: string;
@@ -401,38 +474,64 @@ interface ParsedPrReceiptDetails {
   pr_id: string;
   pr_url: string;
   provider_id?: string;
+  repo_host?: string;
   repo_slug?: string;
+  repo_full?: string;
+  head_repo_host?: string;
   head_repo_slug?: string;
+  head_repo_full?: string;
   head_ref?: string;
   head_sha?: string;
   base_ref?: string;
 }
 
-function extractRepoSlugFromRepoObject(
+function extractRepoIdentityFromRepoObject(
   repoObj: Record<string, unknown> | undefined,
   ownerObj?: Record<string, unknown>,
-): string | undefined {
+  fallbackHost?: string,
+): RepoIdentity | undefined {
   if (!repoObj) return undefined;
+  const explicitUrl = extractStringField(repoObj, ['url', 'html_url', 'web_url', 'http_url_to_repo', 'ssh_url_to_repo']);
+  const urlIdentity = explicitUrl ? extractRepoIdentityFromRemoteUrl(explicitUrl) : undefined;
+  const explicitHost = explicitUrl ? extractHostFromUrl(explicitUrl) : undefined;
+
   const fullName = extractStringField(repoObj, ['full_name', 'nameWithOwner', 'path_with_namespace']);
+  let slug: string | undefined;
   if (fullName && fullName.includes('/')) {
-    return fullName.toLowerCase();
+    slug = fullName.toLowerCase();
+  } else {
+    const repoName = extractStringField(repoObj, ['name']);
+    const embeddedOwner =
+      repoObj.owner && typeof repoObj.owner === 'object' && !Array.isArray(repoObj.owner)
+        ? extractStringField(repoObj.owner as Record<string, unknown>, ['login', 'name', 'username'])
+        : undefined;
+    const owner =
+      (ownerObj ? extractStringField(ownerObj, ['login', 'name', 'username']) : undefined) ?? embeddedOwner;
+    if (owner && repoName) {
+      slug = `${owner}/${repoName}`.toLowerCase();
+    } else if (urlIdentity?.slug) {
+      slug = urlIdentity.slug;
+    }
   }
-  const repoName = extractStringField(repoObj, ['name']);
-  const embeddedOwner =
-    repoObj.owner && typeof repoObj.owner === 'object' && !Array.isArray(repoObj.owner)
-      ? extractStringField(repoObj.owner as Record<string, unknown>, ['login', 'name', 'username'])
-      : undefined;
-  const owner =
-    (ownerObj ? extractStringField(ownerObj, ['login', 'name', 'username']) : undefined) ?? embeddedOwner;
-  if (owner && repoName) {
-    return `${owner}/${repoName}`.toLowerCase();
-  }
-  return undefined;
+  if (!slug) return undefined;
+  const host = explicitHost ?? urlIdentity?.host ?? (fallbackHost ? normalizeGitHost(fallbackHost) || undefined : undefined);
+  return {
+    host,
+    slug,
+    full: host ? `${host}/${slug}` : slug,
+  };
 }
 
-function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
+function extractPrMetaFromJson(
+  jsonObj: Record<string, unknown>,
+  fallbackHost?: string,
+): {
+  baseRepoHost?: string;
   baseRepoSlug?: string;
+  baseRepoFull?: string;
+  headRepoHost?: string;
   headRepoSlug?: string;
+  headRepoFull?: string;
   headRef?: string;
   headSha?: string;
   baseRef?: string;
@@ -446,8 +545,8 @@ function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
       ? (jsonObj.base as Record<string, unknown>)
       : undefined;
 
-  // R4-08: Parse head/source repository and base/target repository SEPARATELY so a PR URL
-  // for `acme/shop#7` can NEVER mask a fork source repository `bob/shop:fix`!
+  // R4-08: Parse head/source repository and base/target repository SEPARATELY WITH Git host
+  // so neither a cross-fork PR (`bob/shop:fix`) nor a cross-host PR (`github.com` vs `git.corp.example`) can pass!
   const headOwnerObj =
     jsonObj.headRepositoryOwner && typeof jsonObj.headRepositoryOwner === 'object' && !Array.isArray(jsonObj.headRepositoryOwner)
       ? (jsonObj.headRepositoryOwner as Record<string, unknown>)
@@ -459,9 +558,18 @@ function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
     (headObj?.repo && typeof headObj.repo === 'object' && !Array.isArray(headObj.repo)
       ? (headObj.repo as Record<string, unknown>)
       : undefined);
-  const headRepoSlug =
-    extractStringField(jsonObj, ['head_repo', 'head_repository', 'head_repo_slug'])?.toLowerCase() ??
-    extractRepoSlugFromRepoObject(headRepoObj, headOwnerObj);
+  const rawHeadStr = extractStringField(jsonObj, ['head_repo', 'head_repository', 'head_repo_slug']);
+  const headIdFromStr = rawHeadStr ? parseRepoIdentitySpec(rawHeadStr) : undefined;
+  const headIdentity =
+    (headIdFromStr
+      ? {
+          host: headIdFromStr.host ?? fallbackHost,
+          slug: headIdFromStr.slug,
+          full: (headIdFromStr.host ?? fallbackHost)
+            ? `${headIdFromStr.host ?? fallbackHost}/${headIdFromStr.slug}`
+            : headIdFromStr.slug,
+        }
+      : undefined) ?? extractRepoIdentityFromRepoObject(headRepoObj, headOwnerObj, fallbackHost);
 
   const baseOwnerObj =
     jsonObj.baseRepositoryOwner && typeof jsonObj.baseRepositoryOwner === 'object' && !Array.isArray(jsonObj.baseRepositoryOwner)
@@ -474,9 +582,25 @@ function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
     (baseObj?.repo && typeof baseObj.repo === 'object' && !Array.isArray(baseObj.repo)
       ? (baseObj.repo as Record<string, unknown>)
       : undefined);
-  const baseRepoSlug =
-    extractStringField(jsonObj, ['base_repo', 'base_repository', 'base_repo_slug', 'repo', 'repository', 'repo_slug'])?.toLowerCase() ??
-    extractRepoSlugFromRepoObject(baseRepoObj, baseOwnerObj);
+  const rawBaseStr = extractStringField(jsonObj, [
+    'base_repo',
+    'base_repository',
+    'base_repo_slug',
+    'repo',
+    'repository',
+    'repo_slug',
+  ]);
+  const baseIdFromStr = rawBaseStr ? parseRepoIdentitySpec(rawBaseStr) : undefined;
+  const baseIdentity =
+    (baseIdFromStr
+      ? {
+          host: baseIdFromStr.host ?? fallbackHost,
+          slug: baseIdFromStr.slug,
+          full: (baseIdFromStr.host ?? fallbackHost)
+            ? `${baseIdFromStr.host ?? fallbackHost}/${baseIdFromStr.slug}`
+            : baseIdFromStr.slug,
+        }
+      : undefined) ?? extractRepoIdentityFromRepoObject(baseRepoObj, baseOwnerObj, fallbackHost);
 
   const headRef =
     extractStringField(jsonObj, ['headRefName', 'head_ref', 'head_branch']) ??
@@ -488,7 +612,17 @@ function extractPrMetaFromJson(jsonObj: Record<string, unknown>): {
     extractStringField(jsonObj, ['baseRefName', 'base_ref', 'base_branch']) ??
     (baseObj ? extractStringField(baseObj, ['ref', 'branch']) : undefined);
 
-  return { baseRepoSlug, headRepoSlug, headRef, headSha, baseRef };
+  return {
+    baseRepoHost: baseIdentity?.host,
+    baseRepoSlug: baseIdentity?.slug,
+    baseRepoFull: baseIdentity?.full,
+    headRepoHost: headIdentity?.host,
+    headRepoSlug: headIdentity?.slug,
+    headRepoFull: headIdentity?.full,
+    headRef,
+    headSha,
+    baseRef,
+  };
 }
 
 function parsePrCreateReceiptDetails(
@@ -499,19 +633,46 @@ function parsePrCreateReceiptDetails(
   if (!trimmed) return null;
 
   const verifyRepoAndRefs = (
-    urlDetails: { repo_slug?: string } | null,
-    meta?: { baseRepoSlug?: string; headRepoSlug?: string; headRef?: string; headSha?: string; baseRef?: string },
+    urlDetails: { repo_host?: string; repo_slug?: string; repo_full?: string } | null,
+    meta?: {
+      baseRepoHost?: string;
+      baseRepoSlug?: string;
+      baseRepoFull?: string;
+      headRepoHost?: string;
+      headRepoSlug?: string;
+      headRepoFull?: string;
+      headRef?: string;
+      headSha?: string;
+      baseRef?: string;
+    },
   ): boolean => {
-    if (expected?.expectedRepoSlug) {
-      const wantRepo = expected.expectedRepoSlug.trim().toLowerCase();
-      const gotBaseRepo = urlDetails?.repo_slug ?? meta?.baseRepoSlug;
-      if (gotBaseRepo && gotBaseRepo !== wantRepo) {
+    const wantSpec = expected?.expectedRepoFull
+      ? parseRepoIdentitySpec(expected.expectedRepoFull)
+      : expected?.expectedRepoSlug
+        ? parseRepoIdentitySpec(expected.expectedRepoSlug)
+        : undefined;
+    const wantHost = expected?.expectedRepoHost?.trim().toLowerCase() || wantSpec?.host;
+    const wantSlug = wantSpec?.slug;
+    if (wantSlug) {
+      const gotBaseSlug = urlDetails?.repo_slug ?? meta?.baseRepoSlug;
+      if (gotBaseSlug && gotBaseSlug !== wantSlug) {
         return false;
       }
-      if (meta?.baseRepoSlug && meta.baseRepoSlug !== wantRepo) {
+      if (meta?.baseRepoSlug && meta.baseRepoSlug !== wantSlug) {
         return false;
       }
-      if (meta?.headRepoSlug && meta.headRepoSlug !== wantRepo) {
+      if (meta?.headRepoSlug && meta.headRepoSlug !== wantSlug) {
+        return false;
+      }
+    }
+    if (wantHost) {
+      if (urlDetails?.repo_host && urlDetails.repo_host !== wantHost) {
+        return false;
+      }
+      if (meta?.baseRepoHost && meta.baseRepoHost !== wantHost) {
+        return false;
+      }
+      if (meta?.headRepoHost && meta.headRepoHost !== wantHost) {
         return false;
       }
     }
@@ -584,7 +745,7 @@ function parsePrCreateReceiptDetails(
       return null;
     }
 
-    const meta = extractPrMetaFromJson(jsonObj);
+    const meta = extractPrMetaFromJson(jsonObj, urlDetails?.repo_host);
     if (!verifyRepoAndRefs(urlDetails, meta)) {
       return null;
     }
@@ -592,8 +753,12 @@ function parsePrCreateReceiptDetails(
       pr_id: resolvedId,
       pr_url: resolvedUrl,
       provider_id: opaqueProviderId,
+      repo_host: urlDetails?.repo_host ?? meta.baseRepoHost,
       repo_slug: urlDetails?.repo_slug ?? meta.baseRepoSlug,
+      repo_full: urlDetails?.repo_full ?? meta.baseRepoFull,
+      head_repo_host: meta.headRepoHost,
       head_repo_slug: meta.headRepoSlug,
+      head_repo_full: meta.headRepoFull,
       head_ref: meta.headRef,
       head_sha: meta.headSha,
       base_ref: meta.baseRef,
@@ -611,7 +776,9 @@ function parsePrCreateReceiptDetails(
     return {
       pr_id: details.pr_id,
       pr_url: details.pr_url,
+      repo_host: details.repo_host,
       repo_slug: details.repo_slug,
+      repo_full: details.repo_full,
     };
   }
 
@@ -2276,7 +2443,7 @@ export class ActionExecutor {
     return null;
   }
 
-  private async resolveOriginRepoSlug(cwd?: string): Promise<string | undefined> {
+  private async resolveOriginRepoIdentity(cwd?: string): Promise<RepoIdentity | undefined> {
     if (!this.runner || !cwd || !existsSync(cwd)) return undefined;
     try {
       const res = await this.runner.run('git', ['remote', 'get-url', 'origin'], {
@@ -2284,10 +2451,34 @@ export class ActionExecutor {
         timeoutMs: 5_000,
       });
       if (res.code !== 0 || !res.stdout.trim()) return undefined;
-      return extractRepoSlugFromRemoteUrl(res.stdout.trim());
+      return extractRepoIdentityFromRemoteUrl(res.stdout.trim());
     } catch {
       return undefined;
     }
+  }
+
+  private async resolveExpectedRepoIdentity(
+    explicitRepoSlug: unknown,
+    worktreePath?: string,
+    repoPath?: string,
+  ): Promise<RepoIdentity | undefined> {
+    const originId =
+      (await this.resolveOriginRepoIdentity(worktreePath || undefined)) ??
+      (repoPath && repoPath !== worktreePath
+        ? await this.resolveOriginRepoIdentity(repoPath)
+        : undefined);
+    const explicitStr = typeof explicitRepoSlug === 'string' ? explicitRepoSlug.trim() : '';
+    if (!explicitStr) {
+      return originId;
+    }
+    const parsedExplicit = parseRepoIdentitySpec(explicitStr);
+    if (!parsedExplicit) {
+      return undefined;
+    }
+    if (!parsedExplicit.host && originId?.host && parsedExplicit.slug === originId.slug) {
+      return originId;
+    }
+    return parsedExplicit;
   }
 
   private isGhBinary(bin: string): boolean {
@@ -2432,16 +2623,16 @@ export class ActionExecutor {
   }
 
   /**
-   * R4-08: Reads back and verifies BOTH base repository AND head/source repository, head ref/SHA,
-   * base ref, and PR number whenever `pr_create` stdout does not already contain all verified fields.
-   * Fails closed with `UnknownOutcomeError` if `expectedRepoSlug` is unavailable OR if either base
-   * or head repository is missing or differs from `expectedRepoSlug` (rejecting cross-fork PRs!).
+   * R4-08: Reads back and verifies BOTH base repository AND head/source repository WITH Git host
+   * (`<host>/<owner>/<repo>`), head ref/SHA, base ref, and PR number whenever `pr_create` stdout
+   * does not already contain all verified fields. Fails closed with `UnknownOutcomeError` if
+   * expected repository identity is unavailable OR if host/base/head repo is missing or differs!
    */
   private async verifyCreatedPrReceipt(params: {
     bin: string;
     parsed: ParsedPrReceiptDetails;
     cwd?: string;
-    expectedRepoSlug?: string;
+    expectedRepo?: RepoIdentity;
     expectedHeadRef: string;
     expectedBaseRef: string;
     expectedHeadSha?: string;
@@ -2450,22 +2641,28 @@ export class ActionExecutor {
       bin,
       parsed,
       cwd,
-      expectedRepoSlug,
+      expectedRepo,
       expectedHeadRef,
       expectedBaseRef,
       expectedHeadSha,
     } = params;
 
-    const wantRepo = expectedRepoSlug?.trim().toLowerCase();
-    if (!wantRepo) {
+    if (!expectedRepo?.slug) {
       throw new UnknownOutcomeError(
-        `Cannot verify PR repository identity (${parsed.pr_url || parsed.pr_id}): expected origin repo slug unavailable`,
+        `Cannot verify PR repository identity (${parsed.pr_url || parsed.pr_id}): expected origin repo identity unavailable`,
         { pr_id: parsed.pr_id, pr_url: parsed.pr_url },
       );
     }
+    const wantFull = expectedRepo.full;
+    const wantHost = expectedRepo.host;
+    const wantSlug = expectedRepo.slug;
 
-    const baseRepoOk = Boolean(parsed.repo_slug) && parsed.repo_slug === wantRepo;
-    const headRepoOk = Boolean(parsed.head_repo_slug) && parsed.head_repo_slug === wantRepo;
+    const baseRepoOk = wantHost
+      ? Boolean(parsed.repo_full) && parsed.repo_full === wantFull
+      : Boolean(parsed.repo_slug) && parsed.repo_slug === wantSlug;
+    const headRepoOk = wantHost
+      ? Boolean(parsed.head_repo_full) && parsed.head_repo_full === wantFull
+      : Boolean(parsed.head_repo_slug) && parsed.head_repo_slug === wantSlug;
     const headRefOk = parsed.head_ref === expectedHeadRef;
     const baseRefOk = parsed.base_ref === expectedBaseRef;
     const headShaOk =
@@ -2491,7 +2688,7 @@ export class ActionExecutor {
           'pr',
           'view',
           parsed.pr_url || parsed.pr_id,
-          ...(!parsed.pr_url ? ['--repo', wantRepo] : []),
+          ...(!parsed.pr_url ? ['--repo', wantFull] : []),
           '--json',
           'number,url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner',
         ];
@@ -2541,8 +2738,14 @@ export class ActionExecutor {
       );
     }
 
-    const meta = extractPrMetaFromJson(metaObj);
-    const verifiedBaseRepo = readUrlDetails?.repo_slug ?? meta.baseRepoSlug ?? parsed.repo_slug;
+    const meta = extractPrMetaFromJson(metaObj, readUrlDetails?.repo_host);
+    const verifiedBaseHost = readUrlDetails?.repo_host ?? meta.baseRepoHost ?? parsed.repo_host;
+    const verifiedBaseSlug = readUrlDetails?.repo_slug ?? meta.baseRepoSlug ?? parsed.repo_slug;
+    const verifiedBaseFull =
+      readUrlDetails?.repo_full ??
+      meta.baseRepoFull ??
+      (verifiedBaseHost && verifiedBaseSlug ? `${verifiedBaseHost}/${verifiedBaseSlug}` : verifiedBaseSlug);
+
     if (
       readUrlDetails?.repo_slug &&
       meta.baseRepoSlug &&
@@ -2553,18 +2756,37 @@ export class ActionExecutor {
         { pr_id: parsed.pr_id, url_repo: readUrlDetails.repo_slug, meta_base_repo: meta.baseRepoSlug },
       );
     }
-    if (!verifiedBaseRepo || verifiedBaseRepo !== wantRepo) {
+    if (
+      readUrlDetails?.repo_host &&
+      meta.baseRepoHost &&
+      readUrlDetails.repo_host !== meta.baseRepoHost
+    ) {
       throw new UnknownOutcomeError(
-        `PR readback base repo mismatch: expected ${wantRepo}, got ${verifiedBaseRepo ?? '(missing)'}`,
-        { pr_id: parsed.pr_id, expected_repo: wantRepo, got_base_repo: verifiedBaseRepo },
+        `PR readback base host contradiction: URL=${readUrlDetails.repo_host}, metadata=${meta.baseRepoHost}`,
+        { pr_id: parsed.pr_id, url_host: readUrlDetails.repo_host, meta_base_host: meta.baseRepoHost },
       );
     }
 
-    const verifiedHeadRepo = meta.headRepoSlug;
-    if (!verifiedHeadRepo || verifiedHeadRepo !== wantRepo) {
+    const baseMatches = wantHost
+      ? Boolean(verifiedBaseHost && verifiedBaseSlug && verifiedBaseFull === wantFull)
+      : Boolean(verifiedBaseSlug && verifiedBaseSlug === wantSlug);
+    if (!baseMatches) {
       throw new UnknownOutcomeError(
-        `PR readback head/source repo mismatch: expected ${wantRepo}, got ${verifiedHeadRepo ?? '(missing)'}`,
-        { pr_id: parsed.pr_id, expected_repo: wantRepo, got_head_repo: verifiedHeadRepo },
+        `PR readback base repo mismatch: expected ${wantFull}, got ${verifiedBaseFull ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_repo: wantFull, got_base_repo: verifiedBaseFull },
+      );
+    }
+
+    const verifiedHeadHost = meta.headRepoHost;
+    const verifiedHeadSlug = meta.headRepoSlug;
+    const verifiedHeadFull = meta.headRepoFull;
+    const headMatches = wantHost
+      ? Boolean(verifiedHeadHost && verifiedHeadSlug && verifiedHeadFull === wantFull)
+      : Boolean(verifiedHeadSlug && verifiedHeadSlug === wantSlug);
+    if (!headMatches) {
+      throw new UnknownOutcomeError(
+        `PR readback head/source repo mismatch: expected ${wantFull}, got ${verifiedHeadFull ?? '(missing)'}`,
+        { pr_id: parsed.pr_id, expected_repo: wantFull, got_head_repo: verifiedHeadFull },
       );
     }
 
@@ -2593,8 +2815,12 @@ export class ActionExecutor {
     return {
       ...parsed,
       pr_url: readUrlDetails?.pr_url ?? parsed.pr_url,
-      repo_slug: verifiedBaseRepo,
-      head_repo_slug: verifiedHeadRepo,
+      repo_host: verifiedBaseHost,
+      repo_slug: verifiedBaseSlug,
+      repo_full: verifiedBaseFull,
+      head_repo_host: verifiedHeadHost,
+      head_repo_slug: verifiedHeadSlug,
+      head_repo_full: verifiedHeadFull,
       head_ref: meta.headRef,
       head_sha: meta.headSha,
       base_ref: meta.baseRef,
@@ -2838,9 +3064,11 @@ export class ActionExecutor {
           claim_status: 'executing',
         });
 
-        const expectedRepoSlug =
-          (typeof p.repo_slug === 'string' && p.repo_slug.trim() ? p.repo_slug.trim().toLowerCase() : undefined) ??
-          (await this.resolveOriginRepoSlug(worktreePath || repoPath || undefined));
+        const expectedRepo = await this.resolveExpectedRepoIdentity(
+          p.repo_slug,
+          worktreePath,
+          repoPath,
+        );
 
         const tempDir = mkdtempSync(join(tmpdir(), 'aiu-spy-pr-'));
         const bodyFile = join(tempDir, 'pr-body.md');
@@ -2855,7 +3083,9 @@ export class ActionExecutor {
               cwd: worktreePath || undefined,
             });
             const parsedReceipt = parsePrCreateReceiptDetails(res.stdout, {
-              expectedRepoSlug,
+              expectedRepoSlug: expectedRepo?.slug,
+              expectedRepoHost: expectedRepo?.host,
+              expectedRepoFull: expectedRepo?.full,
               expectedHeadRef: branch,
               expectedBaseRef: baseBranch,
               expectedHeadSha,
@@ -2870,7 +3100,7 @@ export class ActionExecutor {
               bin,
               parsed: parsedReceipt,
               cwd: worktreePath || undefined,
-              expectedRepoSlug,
+              expectedRepo,
               expectedHeadRef: branch,
               expectedBaseRef: baseBranch,
               expectedHeadSha,
@@ -2878,7 +3108,7 @@ export class ActionExecutor {
             prId = verifiedReceipt.pr_id;
             prUrl = verifiedReceipt.pr_url;
           } else {
-            // R4-08: Pre-supplied `pr_id` MUST ALSO undergo readback identity verification (repo, head, base, SHA)
+            // R4-08: Pre-supplied `pr_id` MUST ALSO undergo readback identity verification (host, repo, head, base, SHA)
             // BEFORE `pr_ready` or receipt acceptance!
             const urlDetails = prUrl ? extractPrUrlDetails(prUrl) : null;
             if (prUrl && (!urlDetails || (/^\d+$/.test(prId) && urlDetails.pr_id !== prId))) {
@@ -2902,10 +3132,12 @@ export class ActionExecutor {
               parsed: {
                 pr_id: prId,
                 pr_url: urlDetails?.pr_url ?? prUrl,
+                repo_host: urlDetails?.repo_host,
                 repo_slug: urlDetails?.repo_slug,
+                repo_full: urlDetails?.repo_full,
               },
               cwd: worktreePath || undefined,
-              expectedRepoSlug,
+              expectedRepo,
               expectedHeadRef: branch,
               expectedBaseRef: baseBranch,
               expectedHeadSha,
@@ -2915,12 +3147,12 @@ export class ActionExecutor {
           }
 
           if (op.op === 'git.push_pr') {
-            // R4-08: Retain the verified PR identity (`prUrl` or verified `prId` + `--repo <slug>`)
-            // when invoking `pr_ready` so a template/env mismatch can never ready a different PR!
+            // R4-08: Retain the verified host-qualified PR identity (`prUrl` or verified `prId` + `--repo <host>/<owner>/<repo>`)
+            // when invoking `pr_ready` so a template/env mismatch can never ready a PR on another host or repo!
             const rawParts = interpolateTemplateToArgv(this.repos.defaults.pr_ready, {
               pr_id: prId,
               pr_url: prUrl,
-              repo_slug: expectedRepoSlug ?? '',
+              repo_slug: expectedRepo?.full ?? '',
               branch,
               base_branch: baseBranch,
             });
@@ -2947,8 +3179,8 @@ export class ActionExecutor {
                 }
                 sanitizedReady.push(arg);
               }
-              if (!prUrl && expectedRepoSlug) {
-                sanitizedReady.push('--repo', expectedRepoSlug);
+              if (!prUrl && expectedRepo?.full) {
+                sanitizedReady.push('--repo', expectedRepo.full);
               }
               readyArgs = sanitizedReady;
             }
@@ -3175,9 +3407,11 @@ export class ActionExecutor {
             claim_status: 'executing',
           });
 
-          const expectedRepoSlug =
-            (typeof p.repo_slug === 'string' && p.repo_slug.trim() ? p.repo_slug.trim().toLowerCase() : undefined) ??
-            (await this.resolveOriginRepoSlug(repoPath));
+          const expectedRepo = await this.resolveExpectedRepoIdentity(
+            p.repo_slug,
+            tempWtPath,
+            repoPath,
+          );
 
           const prTitle = `revert: rollback ${commit.slice(0, 10)} (${card.thread_key})`;
           writeFileSync(
@@ -3188,7 +3422,9 @@ export class ActionExecutor {
           const { bin, args } = this.buildPrCreateArgv(prTitle, bodyFile, revertBranch, baseBranch);
           const res = await this.runCommandStrict(bin, args, { cwd: tempWtPath });
           const parsedReceipt = parsePrCreateReceiptDetails(res.stdout, {
-            expectedRepoSlug,
+            expectedRepoSlug: expectedRepo?.slug,
+            expectedRepoHost: expectedRepo?.host,
+            expectedRepoFull: expectedRepo?.full,
             expectedHeadRef: revertBranch,
             expectedBaseRef: baseBranch,
             expectedHeadSha: revertSha,
@@ -3203,7 +3439,7 @@ export class ActionExecutor {
             bin,
             parsed: parsedReceipt,
             cwd: tempWtPath,
-            expectedRepoSlug,
+            expectedRepo,
             expectedHeadRef: revertBranch,
             expectedBaseRef: baseBranch,
             expectedHeadSha: revertSha,

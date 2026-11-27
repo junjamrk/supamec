@@ -3045,4 +3045,287 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('Round 7 R4-13 (second inbound reply during retry backoff combines into queued continuation without displacing Reply #1) & R4-19 (mid-meeting runtime stop() keeps ended_at === null so restarted engine recovers capture)', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r7-rt-'));
+    const dbPath = join(stateDir, 'spy.db');
+    let nowMs = new Date(2026, 3, 15, 11, 30, 0).getTime();
+    const { notifier } = makeTrackingNotifier();
+
+    let diagAttempt = 0;
+    const seenDiagPrompts: string[] = [];
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
+        if ((opts.outputSchemaPath ?? '').endsWith('diagnose.json')) {
+          diagAttempt += 1;
+          seenDiagPrompts.push(opts.prompt);
+          if (diagAttempt === 1) {
+            // Attempt 1 fails with `report` -> wait stays open & Reply #1 enters 30s retry backoff!
+            return {
+              ok: true,
+              threadId: 'th_r7_diag_1',
+              rawText: '{}',
+              output: {
+                reproducible: false,
+                summary: '首次暂未复现',
+                root_cause: '需重试',
+                hypotheses: ['h1'],
+                evidence: ['e1'],
+                seam: 's1',
+                test_plan: 't1',
+                recommended_mitigation: 'none',
+                suspect_commit: '',
+                minimal_ask: '稍后重试',
+                ambiguity_kind: 'none',
+                ambiguity_question: '',
+                design_options: [],
+              } as T,
+            };
+          }
+          // Attempt 2 succeeds (`choose_design`) -> finalizes wait!
+          return {
+            ok: true,
+            threadId: 'th_r7_diag_2',
+            rawText: '{}',
+            output: {
+              reproducible: true,
+              summary: '合并回复后诊断成功',
+              root_cause: '校验缺失',
+              hypotheses: ['h1'],
+              evidence: ['e2'],
+              seam: 's1',
+              test_plan: 't1',
+              recommended_mitigation: 'none',
+              suspect_commit: '',
+              minimal_ask: '',
+              ambiguity_kind: 'choose_design',
+              ambiguity_question: '选哪个方案？',
+              design_options: [
+                { id: 'opt_a', label: 'A', recommended: true, tradeoff: '低风险' },
+                { id: 'opt_b', label: 'B', recommended: false, tradeoff: '大改动' },
+              ],
+            } as T,
+          };
+        }
+        return { ok: true, threadId: 'th_r7_other', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'python3' && args.some((a) => a.endsWith('fetch_meego_context.py'))) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, status: 'fixing', closed: false, assignee: 'ou_me', module: '风控' }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    const repos: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'risk-gateway',
+          repo: stateDir,
+          match: { meego_modules: ['风控'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.meego.only_assigned_to_me = false;
+
+    let rt1EarSpawns = 0;
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      waitRetryBackoffMs: 30_000,
+      spawnEar: (args) => {
+        rt1EarSpawns += 1;
+        let resolveExit!: () => void;
+        const waitForExit = new Promise<void>((r) => {
+          resolveExit = r;
+        });
+        return {
+          pid: 88001,
+          waitForExit,
+          kill: () => {
+            args.onExit?.(0, null);
+            resolveExit();
+          },
+        };
+      },
+    });
+
+    try {
+      // 1. R4-13: Reply #1 fails -> enters 30s backoff. Reply #2 arrives during backoff -> MUST combine into Reply #1's
+      //    queued continuation WITHOUT displacing Reply #1 or consuming the wait prematurely!
+      rt1.db.createJob({
+        id: 'job_s3_r7_comb',
+        scenario: 's3_meego',
+        fp: 'meego:9713',
+        thread_key: 'meego:9713',
+        service: 'risk-gateway',
+        worktree: null,
+        state: 'waiting_reply',
+        codex_thread: 'th_orig_9713',
+      });
+      await rt1.cards.upsert({
+        thread_key: 'meego:9713',
+        job_id: 'job_s3_r7_comb',
+        type: 'ask',
+        channel: 'decide',
+        lines: ['等待回复 R7'],
+        buttons: [{ id: 'ok', label: 'OK' }],
+        detail: {
+          scenario: 's3_meego',
+          meego_url: 'https://meego.feishu.cn/p/issue/detail/9713',
+          meego_id: '9713',
+          chat_id: 'oc_wait_r7',
+        },
+      });
+      rt1.db.upsertWait({
+        job_id: 'job_s3_r7_comb',
+        chat_id: 'oc_wait_r7',
+        after_msg_id: 'om_r7_anchor',
+        deadline: nowMs + 3_600_000,
+        nudged: 0,
+        target_user: 'ou_rep_r7',
+      });
+
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r7_reply_1',
+        chat_id: 'oc_wait_r7',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r7',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: 'FIRST_REPLY_TOKEN',
+        create_time: nowMs,
+        mentions: [],
+      });
+      await rt1.flushPending();
+      assert.equal(diagAttempt, 1);
+      assert.equal(rt1.db.getJob('wait_job_s3_r7_comb_om_r7_reply_1')?.state, 'queued');
+      assert.ok(rt1.db.getWait('job_s3_r7_comb') !== null);
+
+      // Now Reply #2 arrives DURING Reply #1's backoff window!
+      nowMs += 5_000;
+      await rt1.feishuSensor.processMessage({
+        message_id: 'om_r7_reply_2',
+        chat_id: 'oc_wait_r7',
+        chat_type: 'p2p',
+        sender_id: 'ou_rep_r7',
+        sender_name: 'Rep',
+        sender_type: 'user',
+        text: 'SECOND_REPLY_TOKEN',
+        create_time: nowMs,
+        mentions: [],
+      });
+      await rt1.flushPending();
+
+      // Reply #2 MUST NOT have displaced Reply #1 or spawned a competing continuation!
+      assert.equal(diagAttempt, 1);
+      assert.equal(rt1.db.getJob('wait_job_s3_r7_comb_om_r7_reply_2'), null);
+      assert.ok(rt1.db.getWait('job_s3_r7_comb') !== null);
+      const combinedWork = rt1.db.getJob('wait_job_s3_r7_comb_om_r7_reply_1')?.result?.pending_work as
+        | { replyText?: string }
+        | undefined;
+      assert.ok(combinedWork?.replyText?.includes('FIRST_REPLY_TOKEN'));
+      assert.ok(combinedWork?.replyText?.includes('SECOND_REPLY_TOKEN'));
+
+      // Advance clock past backoff -> retry runs ONCE with BOTH replies combined and finalizes the wait!
+      nowMs += 30_000;
+      await rt1.tick();
+      await rt1.flushPending();
+      assert.equal(diagAttempt, 2);
+      assert.ok(seenDiagPrompts[1]?.includes('FIRST_REPLY_TOKEN'));
+      assert.ok(seenDiagPrompts[1]?.includes('SECOND_REPLY_TOKEN'));
+      assert.equal(rt1.db.getJob('wait_job_s3_r7_comb_om_r7_reply_1')?.state, 'done');
+      assert.equal(rt1.db.getWait('job_s3_r7_comb'), null);
+
+      // 2. R4-19: Start a meeting + ear capture, then stop runtime MID-MEETING (`rt1.stop()`).
+      //    SQLite MUST keep `ended_at === null` so restarted engine's capture recovery restarts ear!
+      rt1.db.upsertMeeting({
+        id: 'mtg_r7_mid_restart',
+        cal_event: null,
+        started_at: nowMs,
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_r7_mid_restart'),
+        whispers: 0,
+      });
+      await invokeInProcess(rt1.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      assert.equal(rt1EarSpawns, 1);
+    } finally {
+      await rt1.stop();
+    }
+
+    let rt2EarSpawns = 0;
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeMockWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      spawnEar: () => {
+        rt2EarSpawns += 1;
+        return { pid: 88002, waitForExit: Promise.resolve(), kill: () => {} };
+      },
+    });
+    try {
+      const mtgAfterRestart = rt2.db.getMeeting('mtg_r7_mid_restart')!;
+      assert.equal(
+        mtgAfterRestart.ended_at,
+        null,
+        'Mid-meeting engine shutdown MUST NOT stamp ended_at in SQLite!',
+      );
+      assert.equal(
+        rt2.db.findPendingMeetingForCapture(nowMs)?.id,
+        'mtg_r7_mid_restart',
+        'Restarted engine capture recovery query MUST include still-active meeting!',
+      );
+      await invokeInProcess(rt2.httpServer.server, 'POST', '/api/state', {
+        idle: 1,
+        front_app: 'Lark',
+        mic_busy: true,
+        locked: false,
+        in_meeting: true,
+        can_notify: true,
+      });
+      assert.equal(rt2EarSpawns, 1, 'Restarted engine MUST restart ear capture on in_meeting heartbeat!');
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

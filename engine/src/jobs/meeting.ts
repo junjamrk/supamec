@@ -508,17 +508,10 @@ export class MeetingJobRunner {
       const wasIntentional = this.intentionalStops.has(canonicalId);
       this.earProcesses.delete(canonicalId);
       this.intentionalStops.delete(canonicalId);
-      const rec = this.ports.getMeeting?.(canonicalId);
-      // R4-19: ONLY stamp `ended_at` on intentional `stopEar` shutdown! Unexpected exits (including
-      // external SIGTERM exiting `(0, null)` or spawn errors) must leave `ended_at: null` so the
-      // still-active meeting stays eligible for capture recovery!
-      if (wasIntentional && rec && rec.ended_at === null) {
-        this.ports.upsertMeeting?.({
-          ...rec,
-          ended_at: this.now(),
-        });
-      }
-      // R4-19: Route BOTH spawn errors AND ALL unexpected exits (including `code === null` / signal deaths)
+      // R4-19: NEVER stamp `ended_at` in `handleChildExit` (neither on unexpected deaths NOR on
+      // intentional `stopEar()` during mid-meeting engine shutdown)! Only the meeting-end handler
+      // (`handleMeetingEndedIdempotent` / `db.endMeeting` / `generatePostMeetingDigest`) owns `ended_at`.
+      // Route BOTH spawn errors AND ALL unexpected exits (including `code === null` / signal deaths)
       // through `onEarExited(canonicalId, code, signal, error)` when NOT an intentional `stopEar`!
       if (!wasIntentional || error) {
         this.ports.onEarExited?.(canonicalId, code, signal, error);

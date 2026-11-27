@@ -98,6 +98,16 @@ def _extract_comment_id(data: Any) -> str:
     return ""
 
 
+def _extract_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def _extract_state(data: Any, fallback_requested: str = "") -> str:
     if isinstance(data, dict):
         for key in ("state_key", "state", "work_item_status", "current_state"):
@@ -267,6 +277,9 @@ def run_mutation(
             data = resp.get("data")
             items: list[Any]
             has_more: bool | None = None
+            pagination: dict[str, Any] | None = (
+                resp.get("pagination") if isinstance(resp.get("pagination"), dict) else None
+            )
             if isinstance(data, list):
                 items = data
             elif isinstance(data, dict):
@@ -280,8 +293,40 @@ def run_mutation(
                 items = raw_items
                 if isinstance(data.get("has_more"), bool):
                     has_more = data["has_more"]
+                if pagination is None and isinstance(data.get("pagination"), dict):
+                    pagination = data["pagination"]
             else:
                 raise MeegoError("invalid_api_response", "comment_check")
+
+            if has_more is None and pagination and isinstance(pagination.get("has_more"), bool):
+                has_more = pagination["has_more"]
+            if has_more is None and isinstance(resp.get("has_more"), bool):
+                has_more = resp["has_more"]
+
+            total: int | None = None
+            if pagination is not None:
+                total = _extract_nonneg_int(pagination.get("total"))
+            if total is None and isinstance(data, dict):
+                total = _extract_nonneg_int(data.get("total"))
+            if total is None:
+                total = _extract_nonneg_int(resp.get("total"))
+
+            if has_more is None and total is not None:
+                if total == 0:
+                    has_more = False
+                else:
+                    eff_page_num = (
+                        _extract_nonneg_int(pagination.get("page_num")) if pagination else None
+                    ) or page_num
+                    eff_page_size = (
+                        _extract_nonneg_int(pagination.get("page_size")) if pagination else None
+                    ) or page_size
+                    if eff_page_num < 1:
+                        eff_page_num = page_num
+                    if eff_page_size < 1:
+                        eff_page_size = page_size
+                    covered = (eff_page_num - 1) * eff_page_size + len(items)
+                    has_more = total > covered
 
             for entry in items:
                 if isinstance(entry, dict):
@@ -292,8 +337,14 @@ def run_mutation(
             if exists:
                 break
             # R4-07: Only confirmed exhaustion establishes absence!
-            # NEVER stop early when `has_more is True` even if `len(items) < page_size`.
-            if has_more is False or (has_more is None and len(items) < page_size):
+            # Honor SDK top-level `pagination` (`total`, `page_num`, `page_size`) & `has_more`.
+            # If server claims more comments exist (`has_more is True`) yet returns an empty page,
+            # abort with `exhausted = False` -> `status: "uncertain"`!
+            if has_more is True:
+                if len(items) == 0:
+                    break
+                continue
+            if has_more is False or (has_more is None and total is None and len(items) < page_size):
                 exhausted = True
                 break
         if not exists and not exhausted:

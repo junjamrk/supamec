@@ -1069,23 +1069,49 @@ export class FeishuSensor implements FreshnessProbe {
       // across 20-page-capped sweeps, reset & rescan from page 1 if a saved continuation token is
       // rejected as invalid/expired, deduplicate strictly by durable `star:<message_id>` key, and
       // NEVER suppress older newly-starred messages by message creation time!
-      const isTransientFlagError = (msg: string): boolean =>
-        /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|502|503|504|429|timeout|timed out|rate limit|temporarily unavailable|network)\b/i.test(
-          msg,
-        );
+      // R4-22: Strict allow-list for resetting `feishu:flags_page_token`!
+      // ONLY reset on an EXPLICIT pagination-token/cursor rejection (never on HTTP 500/502/503/504/429,
+      // auth/access_token expiry, generic CLI/server errors, or unknown errors)!
+      const AUTH_TOKEN_PATTERN =
+        /\b(?:access|refresh|tenant_access|user_access|app_access|bearer|auth)[_ -]?token\b/i;
+      const EXPLICIT_PAGE_TOKEN_REJECTION =
+        /(?:invalid|expired|illegal|bad|unknown|malformed|stale|outdated|rejected|unrecognized)[^\n]{0,40}\b(?:page[_ -]?token|pageToken|cursor|pagination[_ -]?token)\b|\b(?:page[_ -]?token|pageToken|cursor|pagination[_ -]?token)\b[^\n]{0,40}(?:invalid|expired|illegal|bad|unknown|malformed|stale|outdated|rejected|unrecognized)/i;
+      const GENERIC_INVALID_TOKEN =
+        /\b(?:invalid|expired|illegal|bad|malformed)\s+token\b/i;
+      const matchesExplicitPageTokenError = (text: string): boolean => {
+        if (!text || AUTH_TOKEN_PATTERN.test(text)) return false;
+        return EXPLICIT_PAGE_TOKEN_REJECTION.test(text) || GENERIC_INVALID_TOKEN.test(text);
+      };
       const isDefinitiveTokenRejection = (errMsg: string, rawPayload?: unknown): boolean => {
-        if (/(?:invalid|expired|illegal|bad|unknown|malformed).*(?:page.?token|cursor|token)|(?:page.?token|cursor).*(?:invalid|expired|illegal|bad|rejected)/i.test(errMsg)) {
+        if (matchesExplicitPageTokenError(errMsg)) {
           return true;
         }
         if (rawPayload && typeof rawPayload === 'object') {
           const obj = rawPayload as Record<string, unknown>;
-          const code = typeof obj.code === 'number' ? obj.code : 0;
-          const msg = String(obj.msg ?? obj.message ?? obj.error ?? '');
-          if (code !== 0 && !isTransientFlagError(msg)) {
+          const errObj =
+            obj.error && typeof obj.error === 'object'
+              ? (obj.error as Record<string, unknown>)
+              : null;
+          const dataObj =
+            obj.data && typeof obj.data === 'object'
+              ? (obj.data as Record<string, unknown>)
+              : null;
+          const textParts = [
+            obj.msg,
+            obj.message,
+            typeof obj.error === 'string' ? obj.error : undefined,
+            errObj?.message,
+            errObj?.msg,
+            dataObj?.msg,
+            dataObj?.message,
+          ]
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .join(' ');
+          if (matchesExplicitPageTokenError(textParts)) {
             return true;
           }
         }
-        return Boolean(errMsg && !isTransientFlagError(errMsg));
+        return false;
       };
 
       try {
@@ -1623,30 +1649,42 @@ export class FeishuSensor implements FreshnessProbe {
         return { status: 'unavailable', reason: '消息列表中未找到基准消息，无法确认新鲜度' };
       }
 
-      // 1. Any top-level self-reply with strictly newer timestamp is unconditionally stale!
+      // 1. R4-10: Chat-wide check across BOTH top-level messages AND ALL expanded `thread_replies` of ALL hosts
+      // BEFORE narrowing causal/same-timestamp ordering checks to the anchor's host!
+      // Any strictly newer self-reply anywhere in the chat (top-level or another expanded thread) is `stale`,
+      // and any truncated/errored thread expansion in the chat sets `incompleteThreadExpansion = true`!
+      let incompleteThreadExpansion = false;
       for (const entry of collected) {
-        if (entry.msg.message_id === afterMsgId) continue;
-        if (entry.msg.sender_id !== this.selfUserId) continue;
+        if (entry.threadHasMore || entry.threadRepliesError) {
+          incompleteThreadExpansion = true;
+        }
         if (
+          entry.msg.message_id !== afterMsgId &&
+          entry.msg.sender_id === this.selfUserId &&
           effectiveAnchorMsg.create_time > 0 &&
           entry.msg.create_time > effectiveAnchorMsg.create_time
         ) {
           return { status: 'stale', reason: '你已在飞书手动回复' };
         }
+        for (const reply of entry.threadReplies) {
+          if (reply.message_id === afterMsgId) continue;
+          if (reply.sender_id !== this.selfUserId) continue;
+          if (
+            effectiveAnchorMsg.create_time > 0 &&
+            reply.create_time > effectiveAnchorMsg.create_time
+          ) {
+            return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+          }
+        }
       }
 
-      // 1b. R4-10: Inspect expanded `thread_replies` on the anchor host (or any host sharing anchor's `thread_id`)!
-      let incompleteThreadExpansion = false;
+      // 1b. R4-10: Inspect causal & same-timestamp ordering inside the anchor's own host/thread!
       for (const host of collected) {
         const isAnchorHost =
           host.msg.message_id === afterMsgId ||
           host === anchorInThreadHost ||
           (Boolean(anchorThreadId) && host.threadId === anchorThreadId);
         if (!isAnchorHost) continue;
-
-        if (host.threadHasMore || host.threadRepliesError) {
-          incompleteThreadExpansion = true;
-        }
 
         for (let rIdx = 0; rIdx < host.threadReplies.length; rIdx++) {
           const reply = host.threadReplies[rIdx]!;
@@ -1662,11 +1700,6 @@ export class FeishuSensor implements FreshnessProbe {
             ) {
               return { status: 'stale', reason: '你已在飞书话题中手动回复' };
             }
-          } else if (
-            effectiveAnchorMsg.create_time > 0 &&
-            reply.create_time > effectiveAnchorMsg.create_time
-          ) {
-            return { status: 'stale', reason: '你已在飞书话题中手动回复' };
           } else if (
             host === anchorInThreadHost &&
             anchorInThreadReplyIdx >= 0 &&
@@ -1701,8 +1734,9 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      // 2. Check top-level self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
-      // - If anchor is top-level (`anchorEntry`), determine source page sort direction strictly from observed distinct timestamps.
+      // 2. Check self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
+      // - If anchor is top-level (`anchorEntry`), determine top-level page sort direction strictly from observed distinct
+      //   timestamps, and fail closed as `unavailable` if any OTHER host has a tied self-reply inside `thread_replies`.
       // - R4-10: If anchor is nested inside `thread_replies` (`!anchorEntry`), relative order against a same-timestamp
       //   top-level self-reply (or a self-reply in another thread) CANNOT be established -> fail closed as `unavailable`!
       if (anchorEntry) {
@@ -1746,6 +1780,23 @@ export class FeishuSensor implements FreshnessProbe {
               return { status: 'stale', reason: '你已在飞书手动回复' };
             }
           }
+        }
+        const hasTiedOtherThreadSelfReply = collected.some((host) => {
+          if (host === anchorEntry) return false;
+          return host.threadReplies.some(
+            (tr) =>
+              tr.message_id !== afterMsgId &&
+              tr.sender_id === this.selfUserId &&
+              (tr.create_time === anchorEntry.msg.create_time ||
+                tr.create_time === 0 ||
+                anchorEntry.msg.create_time === 0),
+          );
+        });
+        if (hasTiedOtherThreadSelfReply) {
+          return {
+            status: 'unavailable',
+            reason: '同毫秒顶层基准消息与其他话题本人回复无法确定先后顺序，无法确认新鲜度',
+          };
         }
       } else {
         // Anchor is nested inside `thread_replies` (`effectiveAnchorMsg`)

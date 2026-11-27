@@ -418,6 +418,81 @@ class TestMeegoMutate(unittest.TestCase):
         self.assertEqual(res_cap["reason"], "comment_listing_incomplete")
         self.assertNotIn("exists", res_cap)
 
+    def test_r4_07_check_comment_sdk_top_level_pagination_with_array_data(self) -> None:
+        parser = meego_mutate.build_parser()
+
+        # Codex R7 exact probe: SDK `ListCommentsResp` has array `data: [...]` + sibling `pagination: {page_num: 1, page_size: 1, total: 2}`!
+        class SdkPaginationFoundClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+                self.pages: list[str] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_sdk"}}
+                self.pages.append(path)
+                if "page_num=1" in path:
+                    return {
+                        "err_code": 0,
+                        "data": [{"id": "c_other"}],
+                        "pagination": {"page_num": 1, "page_size": 1, "total": 2},
+                    }
+                return {
+                    "err_code": 0,
+                    "data": [{"id": "c_surviving"}],
+                    "pagination": {"page_num": 2, "page_size": 1, "total": 2},
+                }
+
+        found_clients: list[SdkPaginationFoundClient] = []
+
+        def make_found_client(host: str):
+            c = SdkPaginationFoundClient(host)
+            found_clients.append(c)
+            return c
+
+        args_found = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "c_surviving"]
+        )
+        res_found = meego_mutate.run_mutation(args_found, env=self.ENV, client_factory=make_found_client)
+        self.assertEqual(len(found_clients[0].pages), 2)
+        self.assertTrue(res_found["ok"])
+        self.assertTrue(res_found["exists"])
+
+        # Truncated page 2 (empty array while pagination says total: 2) -> MUST return `uncertain`, NOT `exists: False`!
+        class SdkPaginationTruncatedClient:
+            def __init__(self, host: str):
+                self.host = host
+                self.token = ""
+                self.attempts: list[dict] = []
+
+            def request(self, step: str, path: str, payload=None, *, user_key: str = "", config: bool = False, method: str = ""):
+                self.attempts.append({"kind": step, "ok": True, "httpStatus": 200})
+                if step == "plugin_token":
+                    return {"err_code": 0, "data": {"token": "tok_sdk2"}}
+                if "page_num=1" in path:
+                    return {
+                        "err_code": 0,
+                        "data": [{"id": "c_other"}],
+                        "pagination": {"page_num": 1, "page_size": 1, "total": 2},
+                    }
+                return {
+                    "err_code": 0,
+                    "data": [],
+                    "pagination": {"page_num": 2, "page_size": 1, "total": 2},
+                }
+
+        args_trunc = parser.parse_args(
+            ["check-comment", "--url", self.URL, "--user-key", "uk_123", "--comment-id", "c_missing"]
+        )
+        res_trunc = meego_mutate.run_mutation(args_trunc, env=self.ENV, client_factory=SdkPaginationTruncatedClient)
+        self.assertFalse(res_trunc["ok"])
+        self.assertEqual(res_trunc["status"], "uncertain")
+        self.assertTrue(res_trunc["uncertain"])
+        self.assertEqual(res_trunc["reason"], "comment_listing_incomplete")
+
 
 if __name__ == "__main__":
     unittest.main()

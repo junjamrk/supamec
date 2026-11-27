@@ -741,6 +741,17 @@ function isLikelyTestFileName(name: string): boolean {
  *   executed leaf tests can satisfy focused red/green gates!
  * - Marks `# SKIP` / `# TODO` / YAML `skip:` / `todo:` / `SKIPPED` / `ignored` as `status: 'skip'`.
  */
+const NON_BODY_FAILURE_TYPES = new Set([
+  'hookfailed',
+  'parent',
+  'cancelled',
+  'cancelledbyparent',
+  'subtestsfailed',
+  'filefailure',
+]);
+const NODE_HOOK_STACK_PATTERN = /\b(?:TestHook\.(?:run|runInAsyncScope)|(?:Suite|Test)\.runHook)\b/;
+const NODE_CANCELLED_MSG_PATTERN = /test did not finish before its parent and was cancelled/i;
+
 function parseExecutedTestOutcomes(output: string): {
   outcomes: ParsedTestOutcome[];
   goJsonPackagePasses: number;
@@ -753,8 +764,15 @@ function parseExecutedTestOutcomes(output: string): {
   const activeTapSubtestIndents = new Set<number>();
   const tapIndentsWithChildren = new Set<number>();
   const specSuiteHeaders = new Set<string>();
+  const specKnownSuiteNames = new Set<string>();
   const activeSpecSuiteIndents = new Set<number>();
   const specIndentsWithChildren = new Set<number>();
+  let inSpecFailingSection = false;
+  let hasSpecFailingSection = false;
+  const specFailingClassByName = new Map<string, { hasBody: boolean; hasHookOrCancelled: boolean }>();
+  const inlineSpecHookNames = new Set<string>();
+  const inlineSpecBodyNames = new Set<string>();
+  const specTreeOutcomeIndices: number[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i]!;
@@ -835,7 +853,8 @@ function parseExecutedTestOutcomes(output: string): {
       let yamlType = '';
       let yamlFailureType = '';
       let yamlError = '';
-      let yamlCode = '';
+      const yamlStackLines: string[] = [];
+      let inYamlStack = false;
       let yamlSkip = false;
       let yamlTodo = false;
 
@@ -856,20 +875,25 @@ function parseExecutedTestOutcomes(output: string): {
               i = j - 1;
               break;
             }
-            // Only read top-level YAML keys at yamlIndent (ignore nested error stack lines)
             if (yInd === yamlIndent) {
+              inYamlStack = false;
               const typeM = yTrim.match(/^type:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
               if (typeM?.[1]) yamlType = typeM[1].toLowerCase();
               const failTypeM = yTrim.match(/^failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
               if (failTypeM?.[1]) yamlFailureType = failTypeM[1].toLowerCase();
               const errM = yTrim.match(/^error:\s*(.+)$/);
               if (errM?.[1]) yamlError = errM[1].trim();
-              const codeM = yTrim.match(/^code:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
-              if (codeM?.[1]) yamlCode = codeM[1].toLowerCase();
+              if (/^stack:\s*/.test(yTrim)) {
+                inYamlStack = true;
+                const inlineStack = yTrim.replace(/^stack:\s*(?:\|-?|>?-?)?\s*/, '').trim();
+                if (inlineStack) yamlStackLines.push(inlineStack);
+              }
               const skipM = yTrim.match(/^skip:\s*(.+)$/);
               if (skipM?.[1] && !/^(?:false|null|~|''|"")$/i.test(skipM[1].trim())) yamlSkip = true;
               const todoM = yTrim.match(/^todo:\s*(.+)$/);
               if (todoM?.[1] && !/^(?:false|null|~|''|"")$/i.test(todoM[1].trim())) yamlTodo = true;
+            } else if (inYamlStack && yInd > yamlIndent && yTrim) {
+              yamlStackLines.push(yTrim);
             }
             j++;
           }
@@ -883,17 +907,13 @@ function parseExecutedTestOutcomes(output: string): {
         yamlType === 'file' ||
         yamlFailureType === 'filefailure' ||
         isLikelyTestFileName(cleanName);
-      // R4-02: Exclude setup/teardown hook failures (`failureType: 'hookFailed'`) and parent
-      // cancellations (`parent`, `cancelled`, `cancelledByParent`) from executed-leaf evidence!
-      const isHookOrCancelled =
-        yamlFailureType === 'hookfailed' ||
-        yamlFailureType === 'parent' ||
-        yamlFailureType === 'cancelled' ||
-        yamlFailureType === 'cancelledbyparent' ||
-        yamlFailureType === 'subtestsfailed' ||
-        yamlFailureType === 'filefailure' ||
-        /(?:\b(?:before|beforeEach|after|afterEach)\b.*\bhook\b|\bhook\b.*\bfailed\b)/i.test(yamlError) ||
-        (yamlCode === 'err_test_failure' && /\b(?:before|beforeEach|after|afterEach)\b/i.test(yamlError));
+      // R4-02: Give structured `yamlFailureType` STRICT precedence over error wording!
+      // Genuine body failures (`failureType: 'testCodeFailure'` with e.g. `Error("before balance is incorrect")`)
+      // MUST NOT be discarded because the message happens to contain the word "before"!
+      const yamlStack = yamlStackLines.join('\n');
+      const isHookOrCancelled = yamlFailureType
+        ? NON_BODY_FAILURE_TYPES.has(yamlFailureType)
+        : NODE_CANCELLED_MSG_PATTERN.test(yamlError) || NODE_HOOK_STACK_PATTERN.test(yamlStack);
       const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
       outcomes.push({
@@ -910,11 +930,13 @@ function parseExecutedTestOutcomes(output: string): {
     // 4a. `node --test` spec reporter suite header: `▶ suite name`
     const specHeaderMatch = trimmed.match(/^▶\s+(.+)$/);
     if (specHeaderMatch) {
+      inSpecFailingSection = false;
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
       }
       const suiteName = stripTrailingTiming(specHeaderMatch[1]!.trim());
       specSuiteHeaders.add(`${indent}:${suiteName}`);
+      specKnownSuiteNames.add(suiteName);
       activeSpecSuiteIndents.add(indent);
       specIndentsWithChildren.delete(indent);
       continue;
@@ -936,7 +958,14 @@ function parseExecutedTestOutcomes(output: string): {
       continue;
     }
 
-    // 4c. `node --test` spec reporter: `✔ name (1.2ms)`, `✖ name (1.2ms)`
+    // 4c. `node --test` spec reporter failing summary section header: `✖ failing tests:`
+    if (/^✖\s+failing tests:?$/i.test(trimmed)) {
+      inSpecFailingSection = true;
+      hasSpecFailingSection = true;
+      continue;
+    }
+
+    // 4d. `node --test` spec reporter: `✔ name (1.2ms)`, `✖ name (1.2ms)`
     const nodeSpecMatch = trimmed.match(/^([✔✖])\s+(.+)$/);
     if (nodeSpecMatch) {
       for (const parentIndent of activeSpecSuiteIndents) {
@@ -949,18 +978,108 @@ function parseExecutedTestOutcomes(output: string): {
         isSkipDirective ? rest.replace(/\s*#\s*(?:SKIP|TODO).*$/i, '').trim() : rest,
       );
       const isSpecSuite =
-        specSuiteHeaders.has(`${indent}:${cleanName}`) || specIndentsWithChildren.has(indent);
+        specSuiteHeaders.has(`${indent}:${cleanName}`) ||
+        specIndentsWithChildren.has(indent) ||
+        (inSpecFailingSection && specKnownSuiteNames.has(cleanName));
       specSuiteHeaders.delete(`${indent}:${cleanName}`);
       specIndentsWithChildren.delete(indent);
       activeSpecSuiteIndents.delete(indent);
 
+      // R4-02: Scan the indented error/detail block directly below `✖ <name>` (both inline AND inside
+      // `✖ failing tests:`) so `beforeEach`/`before`/`after`/`afterEach` hook failures (`TestHook.run` /
+      // `Suite.runHook` / `Test.runHook` / `failureType: 'hookFailed'`) and parent cancellations are
+      // strictly excluded from executed-leaf evidence!
+      let detailHookOrCancelled = false;
+      let detailConfirmedBody = false;
+      if (!isPass && !isSkipDirective) {
+        const detailLines: string[] = [];
+        let lastConsumed = i;
+        let j = i + 1;
+        while (j < lines.length) {
+          const dRaw = lines[j]!;
+          const dTrim = dRaw.trim();
+          const dInd = dRaw.length - dRaw.trimStart().length;
+          if (!dTrim) {
+            // Allow blank lines inside multi-line AssertionError diffs if followed by a deeper-indented line
+            let k = j + 1;
+            while (k < lines.length && !lines[k]!.trim()) k++;
+            if (k < lines.length) {
+              const nextRaw = lines[k]!;
+              const nextTrim = nextRaw.trim();
+              const nextInd = nextRaw.length - nextRaw.trimStart().length;
+              if (
+                nextInd > indent &&
+                !/^(?:test at\s+|[▶✔✖ℹ]\s)/.test(nextTrim)
+              ) {
+                detailLines.push('');
+                lastConsumed = j;
+                j++;
+                continue;
+              }
+            }
+            break;
+          }
+          if (dInd <= indent || /^(?:test at\s+|[▶✔✖ℹ]\s)/.test(dTrim)) {
+            break;
+          }
+          detailLines.push(dRaw);
+          lastConsumed = j;
+          j++;
+        }
+        i = lastConsumed;
+
+        if (detailLines.length > 0 || inSpecFailingSection) {
+          const detailBlock = detailLines.join('\n');
+          const ftMatch = detailBlock.match(/^\s*failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/m);
+          if (ftMatch?.[1]) {
+            const ft = ftMatch[1].toLowerCase();
+            if (NON_BODY_FAILURE_TYPES.has(ft)) {
+              detailHookOrCancelled = true;
+            } else {
+              detailConfirmedBody = true;
+            }
+          } else if (
+            NODE_HOOK_STACK_PATTERN.test(detailBlock) ||
+            NODE_CANCELLED_MSG_PATTERN.test(detailBlock)
+          ) {
+            detailHookOrCancelled = true;
+          } else if (/^\s*at\s+\S+/m.test(detailBlock)) {
+            detailConfirmedBody = true;
+          } else if (inSpecFailingSection) {
+            // Node spec reporter strips `failureType` on primitive throws / timeouts (e.g. `'setup broke'`,
+            // `'test timed out...'`); without stack-frame or `failureType` evidence we cannot confirm
+            // executed-body failure -> fail closed as non-body!
+            detailHookOrCancelled = true;
+          }
+
+          if (inSpecFailingSection) {
+            const prev = specFailingClassByName.get(cleanName) ?? {
+              hasBody: false,
+              hasHookOrCancelled: false,
+            };
+            specFailingClassByName.set(cleanName, {
+              hasBody: prev.hasBody || (detailConfirmedBody && !isSpecSuite),
+              hasHookOrCancelled: prev.hasHookOrCancelled || detailHookOrCancelled,
+            });
+          } else {
+            if (detailHookOrCancelled) inlineSpecHookNames.add(cleanName);
+            if (detailConfirmedBody) inlineSpecBodyNames.add(cleanName);
+          }
+        }
+      }
+
+      const idx = outcomes.length;
       outcomes.push({
         runner: 'node_tap',
         name: cleanName,
         status: isSkipDirective ? 'skip' : isPass ? 'pass' : 'fail',
         isFileLevel: isLikelyTestFileName(cleanName),
         isSuite: isSpecSuite,
+        isHookOrCancelled: detailHookOrCancelled,
       });
+      if (!inSpecFailingSection && !isPass && !isSkipDirective) {
+        specTreeOutcomeIndices.push(idx);
+      }
       continue;
     }
 
@@ -1022,6 +1141,28 @@ function parseExecutedTestOutcomes(output: string): {
         });
       }
       continue;
+    }
+  }
+
+  // R4-02: Propagate Node spec-reporter failure classification from `✖ failing tests:` (and inline
+  // detail blocks) back to duplicate tree-section `✖ <name>` rows so setup/hook/cancelled failures
+  // cannot slip through via the detail-less tree line!
+  if (hasSpecFailingSection) {
+    for (const idx of specTreeOutcomeIndices) {
+      const o = outcomes[idx];
+      if (!o || o.status !== 'fail') continue;
+      const summary = specFailingClassByName.get(o.name);
+      if (!summary || !summary.hasBody) {
+        o.isHookOrCancelled = true;
+      }
+    }
+  } else if (inlineSpecHookNames.size > 0) {
+    for (const idx of specTreeOutcomeIndices) {
+      const o = outcomes[idx];
+      if (!o || o.status !== 'fail') continue;
+      if (inlineSpecHookNames.has(o.name) && !inlineSpecBodyNames.has(o.name)) {
+        o.isHookOrCancelled = true;
+      }
     }
   }
 
@@ -2504,9 +2645,10 @@ export class FixJobRunner {
 
   /**
    * R4-17: Revalidates a persisted committed tree (e.g. a genuine Round 4 `608088b` S5 workspace
-   * that completed its tickets before `reviewedTreeSha` was recorded) by running full `test_cmd`,
-   * optional `lint_cmd`, asserting exact tree invariance (`afterTree === committedTreeSha`), and
-   * running parallel dual-axis `code-review` against `diffTrees(baseSha, committedTreeSha)`!
+   * that completed its tickets before `reviewedTreeSha` was recorded) by running EVERY distinct
+   * `test_cmd` and `lint_cmd` across all services mapped to the repository (`params.services ??
+   * [params.service]`), asserting exact tree invariance (`afterTree === committedTreeSha`) after
+   * each command, and running parallel dual-axis `code-review` against `diffTrees(baseSha, committedTreeSha)`!
    */
   async revalidateCommittedTree(params: {
     jobId: string;
@@ -2514,6 +2656,7 @@ export class FixJobRunner {
     scenario: JobScenario;
     threadKey: string;
     service: ServiceConfig;
+    services?: ServiceConfig[];
     worktreePath: string;
     branchName: string;
     baseBranch: string;
@@ -2549,33 +2692,63 @@ export class FixJobRunner {
       };
     }
 
-    const fullRes = await executeParameterizedCommand(
-      this.cmd,
-      params.service.test_cmd,
-      {},
-      params.worktreePath,
-    );
-    const fullCheck = validateGreenTestExecution(fullRes, undefined, { mode: 'full' });
-    if (!fullCheck.ok) {
-      return {
-        ok: false,
-        judgments: [],
-        failureReason: `升级复验全量${fullCheck.reason}`,
-      };
+    const targetServices =
+      params.services && params.services.length > 0 ? params.services : [params.service];
+    const distinctTestCmds: Array<{ serviceId: string; cmd: string }> = [];
+    const seenTestCmds = new Set<string>();
+    const distinctLintCmds: Array<{ serviceId: string; cmd: string }> = [];
+    const seenLintCmds = new Set<string>();
+
+    for (const svc of targetServices) {
+      const tc = svc.test_cmd?.trim();
+      if (tc && !seenTestCmds.has(tc)) {
+        seenTestCmds.add(tc);
+        distinctTestCmds.push({ serviceId: svc.id, cmd: tc });
+      }
+      const lc = svc.lint_cmd?.trim();
+      if (lc && !seenLintCmds.has(lc)) {
+        seenLintCmds.add(lc);
+        distinctLintCmds.push({ serviceId: svc.id, cmd: lc });
+      }
     }
-    const postTestTree = await this.snapshotCandidateTree(params.worktreePath);
-    if (postTestTree !== committedTreeSha) {
+
+    if (distinctTestCmds.length === 0) {
       return {
         ok: false,
         judgments: [],
-        failureReason: `升级复验全量测试改写工作区树（${committedTreeSha.slice(0, 10)} -> ${postTestTree.slice(0, 10)}）`,
+        failureReason: '升级复验缺少可执行的 test_cmd',
       };
     }
 
-    if (params.service.lint_cmd) {
+    for (const { serviceId, cmd } of distinctTestCmds) {
+      const fullRes = await executeParameterizedCommand(
+        this.cmd,
+        cmd,
+        {},
+        params.worktreePath,
+      );
+      const fullCheck = validateGreenTestExecution(fullRes, undefined, { mode: 'full' });
+      if (!fullCheck.ok) {
+        return {
+          ok: false,
+          judgments: [],
+          failureReason: `升级复验全量(${serviceId})${fullCheck.reason}`,
+        };
+      }
+      const postTestTree = await this.snapshotCandidateTree(params.worktreePath);
+      if (postTestTree !== committedTreeSha) {
+        return {
+          ok: false,
+          judgments: [],
+          failureReason: `升级复验全量测试(${serviceId})改写工作区树（${committedTreeSha.slice(0, 10)} -> ${postTestTree.slice(0, 10)}）`,
+        };
+      }
+    }
+
+    for (const { serviceId, cmd } of distinctLintCmds) {
       const lintRes = await executeParameterizedCommand(
         this.cmd,
-        params.service.lint_cmd,
+        cmd,
         {},
         params.worktreePath,
       );
@@ -2583,7 +2756,7 @@ export class FixJobRunner {
         return {
           ok: false,
           judgments: [],
-          failureReason: `升级复验 lint 未通过（exit ${lintRes.code}）`,
+          failureReason: `升级复验 lint(${serviceId})未通过（exit ${lintRes.code}）`,
         };
       }
       const postLintTree = await this.snapshotCandidateTree(params.worktreePath);
@@ -2591,7 +2764,7 @@ export class FixJobRunner {
         return {
           ok: false,
           judgments: [],
-          failureReason: `升级复验 lint 改写工作区树（${committedTreeSha.slice(0, 10)} -> ${postLintTree.slice(0, 10)}）`,
+          failureReason: `升级复验 lint(${serviceId})改写工作区树（${committedTreeSha.slice(0, 10)} -> ${postLintTree.slice(0, 10)}）`,
         };
       }
     }
@@ -3415,6 +3588,13 @@ export class FixJobRunner {
     const savedBranch =
       typeof existingJob?.result?.branch === 'string' && existingJob.result.branch.trim()
         ? existingJob.result.branch.trim()
+        : typeof existingJob?.result?.worktree_branch === 'string' && existingJob.result.worktree_branch.trim()
+          ? existingJob.result.worktree_branch.trim()
+          : undefined;
+    const savedPendingReplacementBranch =
+      typeof existingJob?.result?.pending_replacement_branch === 'string' &&
+      existingJob.result.pending_replacement_branch.trim()
+        ? existingJob.result.pending_replacement_branch.trim()
         : undefined;
     const savedBaseSha =
       typeof existingJob?.result?.base_sha === 'string' && existingJob.result.base_sha.trim()
@@ -3464,7 +3644,7 @@ export class FixJobRunner {
     try {
       let reusedExisting = false;
       if (existsSync(worktreePath)) {
-        // R3-17 / R4-14: Verify repository root identity, checked-out branch name (NEVER accept detached HEAD
+        // R3-17 / R4-14 / R4-16: Verify repository root identity, checked-out branch name (NEVER accept detached HEAD
         // blindly when a named branch was persisted!), AND expected commit SHA BEFORE reusing!
         try {
           if (typeof wtMgr.resolveRepoRoot === 'function') {
@@ -3521,9 +3701,25 @@ export class FixJobRunner {
               }
               branchName = savedBranch;
             } else if (actualBranch !== savedBranch) {
-              throw new Error(
-                `persisted worktree branch mismatch: expected ${savedBranch}, got ${actualBranch}`,
-              );
+              // R4-16: Reconcile crash-recovery intent when a previous restore persisted `pending_replacement_branch`
+              // and created that branch at `savedHeadSha` inside the verified repo before crashing!
+              if (
+                savedPendingReplacementBranch &&
+                actualBranch === savedPendingReplacementBranch &&
+                Boolean(savedHeadSha) &&
+                headSha === savedHeadSha
+              ) {
+                branchName = savedPendingReplacementBranch;
+                this.mergeResult(jobId, {
+                  branch: savedPendingReplacementBranch,
+                  worktree_branch: savedPendingReplacementBranch,
+                  pending_replacement_branch: null,
+                });
+              } else {
+                throw new Error(
+                  `persisted worktree branch mismatch: expected ${savedBranch}, got ${actualBranch}`,
+                );
+              }
             } else {
               branchName = actualBranch;
             }
@@ -3555,16 +3751,49 @@ export class FixJobRunner {
 
       const isResumingPersistedCheckout = Boolean(savedWorktree || savedHeadSha || savedBranch);
       if (!reusedExisting && isResumingPersistedCheckout) {
+        // R4-14: Require independent repository identity when restoring a missing persisted checkout!
+        // Pre-`repo_root` (`608088b`) checkpoints missing both the checkout directory AND `savedRepoRoot`
+        // MUST fail closed BEFORE git restore, BEFORE writing `repo_root`, and BEFORE Codex diagnosis!
+        if (!savedRepoRoot) {
+          const reason = '既有旧版 S3 检查点缺少 repo_root 且工作区目录已丢失，无法验证目标仓库身份，拒绝自动恢复';
+          const card = this.surfaceReportCard({
+            jobId,
+            scenario: 's3_meego',
+            threadKey,
+            subject: `Meego·${truncate(title, 14)}`,
+            reason: '旧版检查点缺少仓库身份记录，停止恢复',
+            hypotheses: ['旧版检查点未持久化 repo_root 且原工作区已被清理'],
+            evidence: [reason],
+            minimalAsk: '请核对目标仓库后重新发起排查或手动绑定仓库',
+            worktreePath,
+            codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
+            why: '拒绝在未确认原仓库根路径的情况下恢复缺失工作区或覆写 repo_root',
+            extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+          });
+          this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+          return {
+            status: 'report',
+            error: 'legacy_checkpoint_missing_repo_root',
+            job_id: jobId,
+            thread_key: threadKey,
+            card: card ?? undefined,
+            worktreePath,
+            failureReason: reason,
+          };
+        }
+
         // R4-14 / R4-16: When resuming an S3 job whose checkout directory was removed, NEVER fall through to
         // `worktree.create(..., baseBranch, branch)` and NEVER rewind `savedBranch` if it advanced elsewhere!
         // Restore strictly at `savedHeadSha` with `{ forceBranch: false }`; if `savedBranch` has diverged,
-        // allocate a fresh non-forcing branch (`-r1`, `-r2`, ...) leaving `savedBranch` untouched!
+        // persist `pending_replacement_branch` BEFORE creating the fresh `-rN` branch so a crash before the
+        // final checkpoint write reconciles cleanly on restart!
         let restoreError: string | null = null;
         if (!savedHeadSha || !savedBranch || typeof wtMgr.createAtCommit !== 'function') {
           restoreError = '缺失持久化的 S3 分支或 commit SHA，拒绝切换到最新基线';
         } else {
           try {
             let targetBranch = savedBranch;
+            let allocatedReplacement = false;
             try {
               await wtMgr.createAtCommit(repoPath, worktreePath, targetBranch, savedHeadSha, {
                 forceBranch: false,
@@ -3587,6 +3816,9 @@ export class FixJobRunner {
                 candBranch = `${savedBranch}-r${attempt}`;
               }
               targetBranch = candBranch;
+              allocatedReplacement = true;
+              // Persist replacement intent BEFORE creating the branch so crash-restart reconciles it!
+              this.mergeResult(jobId, { pending_replacement_branch: targetBranch });
               await wtMgr.createAtCommit(repoPath, worktreePath, targetBranch, savedHeadSha, {
                 forceBranch: false,
               });
@@ -3598,6 +3830,13 @@ export class FixJobRunner {
               branchName = targetBranch;
               mainHeadSha = savedBaseSha || savedHeadSha;
               reusedExisting = true;
+              if (allocatedReplacement) {
+                this.mergeResult(jobId, {
+                  branch: targetBranch,
+                  worktree_branch: targetBranch,
+                  pending_replacement_branch: null,
+                });
+              }
             }
           } catch (err) {
             restoreError = err instanceof Error ? err.message : String(err);
@@ -3653,6 +3892,8 @@ export class FixJobRunner {
     this.ports.updateJob?.(jobId, { service: service.id, worktree: worktreePath, heartbeat_at: this.now() });
     this.mergeResult(jobId, {
       branch: branchName,
+      worktree_branch: branchName,
+      pending_replacement_branch: null,
       base_sha: mainHeadSha,
       head_sha: effectiveHeadSha,
       repo_root: expectedRepoRoot,

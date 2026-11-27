@@ -934,22 +934,28 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 'wait_reply': {
-        // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`;
-        // on failure release the wait claim and keep the saved continuation `queued` with retry backoff
-        // (`retry_count <= 3`) so `tick()` / startup can retry it under the original outbound anchor!
+        // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`,
+        // reading the latest combined `replyText` from SQLite in case follow-up replies arrived while queued;
+        // on failure release the wait claim and keep the saved continuation `queued` with retry backoff!
         const liveWait = db.getWait(work.wait.job_id);
         if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
           db.mergeJobResult(jobId, { checkpoint: 'wait_anchor_gone' }, now());
           db.updateJob(jobId, { state: 'cancelled', heartbeat_at: now() });
           return;
         }
+        const latestJob = db.getJob(jobId);
+        const latestPending = latestJob?.result?.pending_work as PendingJobWork | undefined;
+        const effectiveReplyText =
+          latestPending && latestPending.kind === 'wait_reply'
+            ? latestPending.replyText
+            : work.replyText;
         const claimedWait: WaitRecord = {
           ...liveWait,
           claim_job_id: jobId,
           claim_reply_msg_id: work.replyMsgId,
         };
         try {
-          await continuation.onWaitReply?.(claimedWait, work.replyText, work.replyMsgId);
+          await continuation.onWaitReply?.(claimedWait, effectiveReplyText, work.replyMsgId);
         } catch (err) {
           db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
           const ts = now();
@@ -1840,6 +1846,56 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         const inserted = db.transaction(() => {
           const extId = `wait_reply:${wait.job_id}:${replyMsgId}`;
           if (db.getEventByExtId(extId)) return false;
+
+          // R4-13: If a queued/retrying/running continuation ALREADY reserves this outbound wait anchor,
+          // record the follow-up reply's dedup event and append/combine its text into the existing
+          // continuation's `pending_work.replyText` in ONE SQLite tx so neither reply is lost and
+          // Reply #2 NEVER displaces Reply #1!
+          const existingCont = db.findActiveWaitContinuation(wait.job_id, wait.after_msg_id);
+          if (existingCont) {
+            const evRes = db.insertEvent({
+              source: 'feishu',
+              ext_id: extId,
+              chat_id: wait.chat_id,
+              sender_id: wait.target_user ?? 'reporter',
+              kind: 'wait_reply',
+              fp: null,
+              score: 0,
+              channel: 'decide',
+              payload: {
+                wait_job_id: wait.job_id,
+                reply_msg_id: replyMsgId,
+                text: replyText,
+                combined_into_job_id: existingCont.id,
+              },
+              received_at: now(),
+            });
+            if (!evRes.inserted) return false;
+            const prevWork = existingCont.result?.pending_work as
+              | (Extract<PendingJobWork, { kind: 'wait_reply' }> & { extraReplyMsgIds?: string[] })
+              | undefined;
+            if (prevWork && prevWork.kind === 'wait_reply') {
+              const combinedText = prevWork.replyText
+                ? `${prevWork.replyText}\n${replyText}`
+                : replyText;
+              const extraIds = Array.isArray(prevWork.extraReplyMsgIds)
+                ? [...prevWork.extraReplyMsgIds, replyMsgId]
+                : [replyMsgId];
+              db.mergeJobResult(
+                existingCont.id,
+                {
+                  pending_work: {
+                    ...prevWork,
+                    replyText: combinedText,
+                    extraReplyMsgIds: extraIds,
+                  },
+                },
+                now(),
+              );
+            }
+            return false;
+          }
+
           const claimed = db.claimWaitContinuation(
             wait.job_id,
             wait.after_msg_id,

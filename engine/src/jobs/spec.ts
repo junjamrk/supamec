@@ -847,9 +847,10 @@ export class SpecJobRunner {
     session.pinnedTickets = pinnedTicketPlan;
 
     const specCard = this.runInTx(() => {
-      // Additional S5 restart gap: clear stale `pending_work` when leaving initial grill into `spec_review`!
+      // Additional S5 restart gap: clear stale `pending_work` & `implementation_owner` when entering `spec_review`!
       this.persistSession(session, 'awaiting_decision', {
         pinned_tickets: pinnedTicketPlan,
+        implementation_owner: null,
         pending_work: null,
       });
       return this.upsertSpecReviewCard(session, spec, pinnedTicketPlan);
@@ -1356,6 +1357,7 @@ export class SpecJobRunner {
         this.persistSession(session, 'awaiting_decision', {
           pinned_tickets: refreshedPlan,
           repair_reason: 'bind_plan_unrecoverable',
+          implementation_owner: null,
           pending_work: null,
         });
         return this.upsertSpecReviewCard(session, session.spec!, refreshedPlan, notice);
@@ -1506,6 +1508,7 @@ export class SpecJobRunner {
           this.persistSession(session, 'awaiting_decision', {
             pinned_tickets: repairedPlan,
             repair_reason: 'incomplete_legacy_pin',
+            implementation_owner: null,
             pending_work: null,
           });
           return this.upsertSpecReviewCard(session, spec, repairedPlan, notice);
@@ -1610,6 +1613,7 @@ export class SpecJobRunner {
             this.persistSession(session, 'awaiting_decision', {
               pinned_tickets: refreshedPlan,
               drift_reason: driftMsg,
+              implementation_owner: null,
               pending_work: null,
             });
             return this.upsertSpecReviewCard(session, spec, refreshedPlan, driftMsg);
@@ -1668,8 +1672,13 @@ export class SpecJobRunner {
       }));
       buttons.push({ id: 'close', label: '关闭', action: 'dismiss' });
 
+      session.stage = 'spec_review';
       const chooseCard = this.runInTx(() => {
-        this.persistSession(session, 'awaiting_decision', { pinned_tickets: pinnedList, pending_work: null });
+        this.persistSession(session, 'awaiting_decision', {
+          pinned_tickets: pinnedList,
+          implementation_owner: null,
+          pending_work: null,
+        });
         return this.ports.upsertCard({
           thread_key: session.threadKey,
           job_id: jobId,
@@ -1962,24 +1971,34 @@ export class SpecJobRunner {
       }
 
       // R4-17: Genuine Round 4 (`608088b`) workspace has persisted `headSha` & `completedTicketIds`
-      // without `reviewedTreeSha`. Revalidate the saved commit (full test_cmd + optional lint_cmd +
-      // exact tree equality + dual-axis parallel review) BEFORE packaging so upgraded workspaces finish cleanly!
+      // without `reviewedTreeSha`. Revalidate the saved commit across ALL distinct services mapped to `rk`
+      // (every distinct `test_cmd` & `lint_cmd` + exact tree equality + dual-axis parallel review) BEFORE packaging!
       let revalidationFailure: string | undefined;
       if (!ws.reviewedTreeSha && committedTreeSha) {
-        const repoService = resolvedTickets.find((r) => r.repoKey === rk)?.service;
-        if (repoService) {
+        const repoServices: ServiceConfig[] = [];
+        const seenServiceIds = new Set<string>();
+        for (const r of resolvedTickets) {
+          if (r.repoKey !== rk) continue;
+          if (seenServiceIds.has(r.service.id)) continue;
+          seenServiceIds.add(r.service.id);
+          repoServices.push(r.service);
+        }
+        const primaryService = repoServices[0];
+        if (primaryService) {
+          const serviceIdsLabel = repoServices.map((s) => s.id).join(', ');
           const reval = await this.fixRunner.revalidateCommittedTree({
             jobId,
             episodeKey: `${session.threadKey}:revalidate:${ws.serviceId}`,
             scenario: 's5_spec',
             threadKey: session.threadKey,
-            service: repoService,
+            service: primaryService,
+            services: repoServices,
             worktreePath: ws.worktreePath,
             branchName: ws.branch,
             baseBranch: ws.baseBranch,
             baseSha: ws.repoBaseSha,
             commitSha: ws.headSha,
-            specContext: `# Approved Spec\n${effectiveMarkdown}\n\n## Revalidated Legacy Workspace (${ws.serviceId})`,
+            specContext: `# Approved Spec\n${effectiveMarkdown}\n\n## Revalidated Legacy Workspace (${serviceIdsLabel})`,
             rootCause: spec.summary || spec.title,
             seam: spec.seams[0] ?? 'spec seam',
           });
