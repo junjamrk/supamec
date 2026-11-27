@@ -835,8 +835,9 @@ const CONFIRMED_NODE_BODY_FAILURE_TYPES = new Set([
 const NODE_LOADER_ERROR_CODE_PATTERN =
   /^err_(?:module|require|import|package|invalid_module|invalid_package|unsupported_dir_import|unsupported_esm|unsupported_resolve|unsupported_typescript|unknown_file_extension|no_typescript)/i;
 const NODE_LOADER_STACK_PATTERN =
-  /(?:^|[(\s])(?:node:)?internal\/modules\/(?:esm|cjs|typescript|run_main)\b|\b(?:compileSourceTextModule|ModuleLoader\.|Module\._compile|Module\.load|wrapSafe|packageImportsResolve|packageExportsResolve|moduleResolve|defaultResolve)\b/;
-const NODE_VM_COMPILE_FRAME_PATTERN = /(?:^|[(\s])node:vm\b|\bcompileFunction\b/;
+  /(?:^|[(\s])(?:node:)?internal\/modules\/(?:esm|cjs|typescript|run_main)\b|\b(?:compileSourceTextModule|ModuleLoader\.|Module\._compile|Module\.load|wrapSafe|packageImportsResolve|packageExportsResolve|moduleResolve|defaultResolve|finalizeResolution)\b/;
+const NODE_INTERNAL_HELPER_FRAME_PATTERN =
+  /(?:^|[(\s])(?:node:(?!internal\/test_runner\/)|internal\/(?!test_runner\/))|\bcompileFunction\b/;
 const NODE_HOOK_STACK_PATTERN = /\b(?:TestHook\.(?:run|runInAsyncScope)|(?:Suite|Test)\.runHook)\b/;
 const NODE_CANCELLED_MSG_PATTERN = /test did not finish before its parent and was cancelled/i;
 
@@ -855,7 +856,7 @@ function isNodeLoaderOrCompileError(
     if (NODE_LOADER_STACK_PATTERN.test(frame)) {
       return true;
     }
-    if (NODE_VM_COMPILE_FRAME_PATTERN.test(frame)) {
+    if (NODE_INTERNAL_HELPER_FRAME_PATTERN.test(frame)) {
       continue;
     }
     break;
@@ -919,6 +920,7 @@ interface ScannedTestStream {
   specSummaryBlocks: NodeSummaryBlock[];
   authoritativeTapBlocks: NodeSummaryBlock[];
   authoritativeSpecBlocks: NodeSummaryBlock[];
+  lastAuthFooterEndIdx: number;
 }
 
 function parseContiguousNodeSummaryBlocks(
@@ -938,7 +940,18 @@ function parseContiguousNodeSummaryBlocks(
     if (!cur) return;
     if (cur.tests !== undefined && (cur.pass !== undefined || cur.fail !== undefined)) {
       cur.distinctKeyCount = curKeys.size;
-      cur.isFullNodeFooter = cur.duration_ms !== undefined || curKeys.size >= 4;
+      // R4-02 (P0-2): Require ALL 8 canonical Node runner footer keys to qualify as `isFullNodeFooter`
+      // so a logged 4-field spec summary (`tests`, `suites`, `pass`, `fail`) cannot defeat a real
+      // 8-field Node `pass 0` footer!
+      cur.isFullNodeFooter =
+        cur.tests !== undefined &&
+        cur.suites !== undefined &&
+        cur.pass !== undefined &&
+        cur.fail !== undefined &&
+        cur.cancelled !== undefined &&
+        cur.skipped !== undefined &&
+        cur.todo !== undefined &&
+        cur.duration_ms !== undefined;
       validBlocks.push(cur);
     }
     cur = null;
@@ -1155,6 +1168,13 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
   const specSummaryBlocks = parseContiguousNodeSummaryBlocks(nonDiagLines, 'ℹ');
   const authoritativeTapBlocks = selectAuthoritativeSummaryBlocks(tapSummaryBlocks);
   const authoritativeSpecBlocks = selectAuthoritativeSummaryBlocks(specSummaryBlocks);
+  let lastAuthFooterEndIdx = -1;
+  for (const b of authoritativeSpecBlocks) {
+    if (b.endLineIdx > lastAuthFooterEndIdx) lastAuthFooterEndIdx = b.endLineIdx;
+  }
+  for (const b of authoritativeTapBlocks) {
+    if (b.endLineIdx > lastAuthFooterEndIdx) lastAuthFooterEndIdx = b.endLineIdx;
+  }
 
   const hasNodeSpecFooter =
     specSummaryBlocks.length > 0 ||
@@ -1189,6 +1209,7 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     specSummaryBlocks,
     authoritativeTapBlocks,
     authoritativeSpecBlocks,
+    lastAuthFooterEndIdx,
   };
 }
 
@@ -1206,7 +1227,7 @@ function parseExecutedTestOutcomes(
   // `✖ failing tests:`, `▶`, `✔`, `✖` can NEVER defeat stream format detection!
   const cleanOutput = stripAnsi(output);
   const scanned = preScanned ?? scanTestStream(cleanOutput);
-  const { rawLines, hasTapStream, isNodeSpecStream } = scanned;
+  const { rawLines, hasTapStream, isNodeSpecStream, lastAuthFooterEndIdx } = scanned;
 
   const authSpecEndMap = new Map<number, NodeSummaryBlock>();
   for (const blk of scanned.authoritativeSpecBlocks) {
@@ -1220,19 +1241,26 @@ function parseExecutedTestOutcomes(
   const specKnownSuiteNames = new Set<string>();
   const activeSpecSuiteIndents = new Set<number>();
   const specIndentsWithChildren = new Set<number>();
+  const specIndentsWithPassingChildren = new Set<number>();
   let hasSpecFailingSection = false;
   let hasNodeSpecMarkers = isNodeSpecStream;
   const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
-  // R4-02 (P0-2 & P0-3): Per-run spec accounting reconciled at each authoritative spec summary block!
+  // R4-02 (P0-2, P0-3, P1-1): Per-run spec accounting reconciled at each authoritative spec summary block!
   const pendingUnmarkedPassIndices: number[] = [];
   let filePassCount = 0;
-  let knownSuitesCount = 0;
+  let knownSuitesWithPassingChildren = 0;
+  let skippedOrTodoRowCount = 0;
 
   const reconcileSpecRunAtFooter = (blk: NodeSummaryBlock): void => {
     const passCount = blk.pass ?? 0;
     const suitesCount = blk.suites ?? 0;
     const unmarkedCount = pendingUnmarkedPassIndices.length;
     const nonFilePassBudget = Math.max(0, passCount - filePassCount);
+    const skippedOrTodoSuites = Math.max(
+      0,
+      skippedOrTodoRowCount - ((blk.skipped ?? 0) + (blk.todo ?? 0)),
+    );
+    const activeSuitesCount = Math.max(0, suitesCount - skippedOrTodoSuites);
 
     if (passCount - filePassCount <= 0) {
       // Covers `pass 0`, zero-test `types.js` alone, `types.js` + empty `describe("checkout", () => {})`,
@@ -1243,7 +1271,7 @@ function parseExecutedTestOutcomes(
     } else {
       const unaccountedSuites = Math.max(
         0,
-        suitesCount - knownSuitesCount,
+        activeSuitesCount - knownSuitesWithPassingChildren,
         unmarkedCount - nonFilePassBudget,
       );
       const provenLeafPassesInRun = Math.max(
@@ -1264,7 +1292,9 @@ function parseExecutedTestOutcomes(
     }
     pendingUnmarkedPassIndices.length = 0;
     filePassCount = 0;
-    knownSuitesCount = 0;
+    knownSuitesWithPassingChildren = 0;
+    skippedOrTodoRowCount = 0;
+    specIndentsWithPassingChildren.clear();
   };
 
   const iterLines = scanned.nonDiagLines;
@@ -1282,7 +1312,10 @@ function parseExecutedTestOutcomes(
       continue;
     }
 
-    if (!isNodeSpecStream && !hasTapStream) {
+    const allowGoParsingOnLine =
+      (!isNodeSpecStream && !hasTapStream) ||
+      (lastAuthFooterEndIdx >= 0 && i > lastAuthFooterEndIdx);
+    if (allowGoParsingOnLine) {
       // 1. Go `-json` event line
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
@@ -1456,7 +1489,6 @@ function parseExecutedTestOutcomes(
     const specHeaderMatch = trimmed.match(/^▶\s+(.+)$/);
     if (specHeaderMatch) {
       hasNodeSpecMarkers = true;
-      knownSuitesCount++;
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
       }
@@ -1465,6 +1497,7 @@ function parseExecutedTestOutcomes(
       specKnownSuiteNames.add(suiteName);
       activeSpecSuiteIndents.add(indent);
       specIndentsWithChildren.delete(indent);
+      specIndentsWithPassingChildren.delete(indent);
       continue;
     }
 
@@ -1472,6 +1505,7 @@ function parseExecutedTestOutcomes(
     const specSkipMatch =
       trimmed.match(/^[﹣−⚠-]\s+(.+?)\s+#\s*(?:SKIP|TODO)\b/i) ?? trimmed.match(/^⚠\s+(.+)$/);
     if (specSkipMatch) {
+      skippedOrTodoRowCount++;
       for (const parentIndent of activeSpecSuiteIndents) {
         if (parentIndent < indent) specIndentsWithChildren.add(parentIndent);
       }
@@ -1501,6 +1535,9 @@ function parseExecutedTestOutcomes(
       }
       const rest = nodeSpecMatch[2]!.trim();
       const isSkipDirective = /#\s*(?:SKIP|TODO)\b/i.test(rest);
+      if (isSkipDirective) {
+        skippedOrTodoRowCount++;
+      }
       const hasTiming = /\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/i.test(rest);
       const cleanName = stripTrailingTiming(
         isSkipDirective ? rest.replace(/\s*#\s*(?:SKIP|TODO).*$/i, '').trim() : rest,
@@ -1508,8 +1545,10 @@ function parseExecutedTestOutcomes(
       const isSpecSuite =
         specSuiteHeaders.has(`${indent}:${cleanName}`) ||
         specIndentsWithChildren.has(indent);
+      const hadPassingChildren = specIndentsWithPassingChildren.has(indent);
       specSuiteHeaders.delete(`${indent}:${cleanName}`);
       specIndentsWithChildren.delete(indent);
+      specIndentsWithPassingChildren.delete(indent);
       activeSpecSuiteIndents.delete(indent);
 
       // Check whether `scanTestStream` consumed a deeper-indented diagnostic block beneath this `✖` line
@@ -1533,8 +1572,19 @@ function parseExecutedTestOutcomes(
       if (isPass && !isSkipDirective) {
         if (isFileLevel) {
           filePassCount++;
-        } else if (!isSpecSuite) {
-          pendingUnmarkedPassIndices.push(idx);
+        } else {
+          if (!isSpecSuite || hadPassingChildren) {
+            for (const parentIndent of activeSpecSuiteIndents) {
+              if (parentIndent < indent) specIndentsWithPassingChildren.add(parentIndent);
+            }
+          }
+          if (isSpecSuite) {
+            if (hadPassingChildren) {
+              knownSuitesWithPassingChildren++;
+            }
+          } else {
+            pendingUnmarkedPassIndices.push(idx);
+          }
         }
       }
       if (!isPass && !isSkipDirective) {
@@ -1809,13 +1859,21 @@ export function validateGreenTestExecution(
     (o) => o.status === 'pass' && (o.isFileLevel || o.isSuite),
   );
 
-  // R4-02 (P0-4): Gate Go-package & non-Node summary regexes behind `!isNodeSpecStream && !hasTapStream`
-  // AND scan `nonDiagText` ONLY (NEVER spec diagnostic bodies or TAP YAML)!
+  // R4-02 (P0-4 & P1-2): Allow Go package pass matching on `nonDiagLines` whenever the stream is
+  // non-Node OR on separate top-level lines appearing AFTER the completed Node runner footer
+  // (`line.index > scanned.lastAuthFooterEndIdx`), while NEVER matching inside spec diagnostics or
+  // pre-footer `console.log("ok fake/pkg 0.1s")`!
+  const goEligibleLines =
+    !isNodeSpecStream && !hasTapStream
+      ? scanned.nonDiagLines
+      : scanned.lastAuthFooterEndIdx >= 0
+        ? scanned.nonDiagLines.filter((l) => l.index > scanned.lastAuthFooterEndIdx)
+        : [];
   const hasGoPackagePass =
-    !isNodeSpecStream &&
-    !hasTapStream &&
-    (goJsonPackagePasses > 0 ||
-      /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/m.test(nonDiagText));
+    goJsonPackagePasses > 0 ||
+    goEligibleLines.some((l) =>
+      /^\s*ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\)|coverage:)/.test(l.raw),
+    );
   const hasNonNodePositiveSummary =
     !isNodeSpecStream &&
     !hasTapStream &&
@@ -1824,7 +1882,7 @@ export function validateGreenTestExecution(
     );
 
   // R4-02 (P0-2): Use parsed authoritative contiguous Node summary blocks (ignoring standalone
-  // `console.log("pass 1")` and partial 2-line logged blocks when any full Node footer exists!)
+  // `console.log("pass 1")` and partial 4-field logged blocks when any full 8-field Node footer exists!)
   const authSummaryBlocks = isNodeSpecStream
     ? scanned.authoritativeSpecBlocks
     : hasTapStream
@@ -1843,17 +1901,16 @@ export function validateGreenTestExecution(
     (!isNodeSpecStream && !hasTapStream && /\b0\s+passed\b|\b0\s+passing\b/i.test(nonDiagText));
 
   if (mode === 'full') {
-    if (hasExplicitRunnerZeroPass) {
+    if (hasExplicitRunnerZeroPass && !hasGoPackagePass) {
       return {
         ok: false,
         reason: `全量测试汇总显式报告 0 个通过用例：${combined.slice(0, 160)}`,
       };
     }
-    // R4-02 (P0-2 / P0-3 / P0-4): On Node TAP and Node spec streams, EVERY passing leaf test emits
-    // a parsed leaf pass outcome — NEVER let a file-only pass, empty suite, logged `# pass 1`, or
-    // quoted `ok fake/pkg 0.1s` certify full-suite green when `passedOutcomesForFull.length === 0`!
+    // R4-02 (P0-2 / P0-3 / P0-4 / P1-2): On Node TAP and Node spec streams, require at least one
+    // proven passing leaf test OR a genuine post-footer top-level Go package pass!
     if (isNodeSpecStream || hasTapStream) {
-      if (passedOutcomesForFull.length === 0) {
+      if (passedOutcomesForFull.length === 0 && !hasGoPackagePass) {
         return {
           ok: false,
           reason: `全量测试未检测到任何实际通过的叶子测试用例：${combined.slice(0, 160)}`,

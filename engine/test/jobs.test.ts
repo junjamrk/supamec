@@ -11654,3 +11654,226 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 50. Round 17 R4-02 (P0 x3, P1 x2) & R4-10 (P1 x1): Setup file:// URL resolution error, 4-field logged spec summary, empty suite + parent skipped child vs describe.skip/todo, post-footer Go package result, and cross-view contradictory same-ms ordering ───
+
+test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field logged spec summary, and empty suite + skipped child parent; accepts fileURLToPath, describe.skip/todo, and post-footer Go pass; flags contradictory top-level vs thread_replies same-ms tie', async () => {
+  const tmp = createTempDir('r17-all-6');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 50a. R4-02 P0-1: `import("file://remotehost/tmp/setup.mjs")` (`ERR_INVALID_FILE_URL_HOST`,
+    // `node:internal/url` -> `finalizeResolution` in `node:internal/modules/esm/resolve`) -> REJECTED on red;
+    // direct user call `fileURLToPath("file://remotehost/tmp/a")` (`node:internal/url` -> `TestContext`) -> ACCEPTED!
+    {
+      const urlImportFile = join(tmp, 'r17-url-import.test.mjs');
+      writeFileSync(
+        urlImportFile,
+        'import { test } from "node:test";\ntest("checkout", () => import("file://remotehost/tmp/setup.mjs"));\n',
+        'utf8',
+      );
+      const rUrlImp = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', urlImportFile], { cwd: tmp });
+      assert.notEqual(rUrlImp.code, 0);
+      assert.equal(
+        validateRedTestFailure(rUrlImp, 'checkout').ok,
+        false,
+        'R4-02 P0-1: setup file:// URL resolution error reaching ESM resolver MUST be rejected on red',
+      );
+
+      const userUrlFile = join(tmp, 'r17-user-fileurl.test.mjs');
+      writeFileSync(
+        userUrlFile,
+        'import { test } from "node:test";\nimport { fileURLToPath } from "node:url";\ntest("checkout", () => { fileURLToPath("file://remotehost/tmp/a"); });\n',
+        'utf8',
+      );
+      const rUserUrl = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', userUrlFile], { cwd: tmp });
+      assert.notEqual(rUserUrl.code, 0);
+      assert.equal(
+        validateRedTestFailure(rUserUrl, 'checkout').ok,
+        true,
+        'R4-02 P0-1: direct user call to fileURLToPath throwing ERR_INVALID_FILE_URL_HOST MUST pass red',
+      );
+    }
+
+    // 50b. R4-02 P0-2: Logged 4-field spec summary (`ℹ tests 1 / ℹ suites 0 / ℹ pass 1 / ℹ fail 0`)
+    // before genuine 8-field `ℹ pass 0` footer MUST be rejected by BOTH focused & full green!
+    {
+      const fourFieldFile = join(tmp, 'r17-four-field-log.test.mjs');
+      writeFileSync(
+        fourFieldFile,
+        [
+          'import { test } from "node:test";',
+          'console.log("✔ checkout (1ms)\\nℹ tests 1\\nℹ suites 0\\nℹ pass 1\\nℹ fail 0");',
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const r4f = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', fourFieldFile], { cwd: tmp });
+      assert.equal(r4f.code, 0);
+      assert.equal(
+        validateGreenTestExecution(r4f, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-2: logged 4-field spec summary MUST NOT defeat genuine 8-field pass 0 footer on focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(r4f, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-2: logged 4-field spec summary MUST NOT defeat genuine 8-field pass 0 footer on full green',
+      );
+    }
+
+    // 50c. R4-02 P0-3 & P1-1:
+    // - `describe("checkout", () => {})` + `test("parent", t => t.test("child", { skip: true }))` -> REJECTED by BOTH!
+    // - `describe.skip("unused", () => {})` + `test("checkout", () => {})` -> ACCEPTED by BOTH!
+    // - `describe.todo("unused", () => {})` + `test("checkout", () => {})` -> ACCEPTED by BOTH!
+    // - `describe("suite", () => { test("checkout", () => {}); })` -> ACCEPTED by BOTH!
+    {
+      const parentSkipFile = join(tmp, 'r17-empty-parent-skip.test.mjs');
+      writeFileSync(
+        parentSkipFile,
+        [
+          'import { describe, test } from "node:test";',
+          'describe("checkout", () => {});',
+          'test("parent", async (t) => { await t.test("child", { skip: true }, () => {}); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const rParentSkip = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', parentSkipFile], { cwd: tmp });
+      assert.equal(rParentSkip.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rParentSkip, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0-3: empty describe("checkout") + parent with only skipped child MUST fail focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rParentSkip, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0-3: empty describe("checkout") + parent with only skipped child MUST fail full green',
+      );
+
+      const descSkipFile = join(tmp, 'r17-desc-skip.test.mjs');
+      writeFileSync(
+        descSkipFile,
+        'import { describe, test } from "node:test";\ndescribe.skip("unused", () => {});\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rDescSkip = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descSkipFile], { cwd: tmp });
+      assert.equal(rDescSkip.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rDescSkip, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02 P1-1: describe.skip("unused") + test("checkout") MUST pass focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rDescSkip, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-1: describe.skip("unused") + test("checkout") MUST pass full green',
+      );
+
+      const descTodoFile = join(tmp, 'r17-desc-todo.test.mjs');
+      writeFileSync(
+        descTodoFile,
+        'import { describe, test } from "node:test";\ndescribe.todo("unused", () => {});\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rDescTodo = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descTodoFile], { cwd: tmp });
+      assert.equal(rDescTodo.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rDescTodo, 'checkout', { mode: 'focused' }).ok,
+        true,
+        'R4-02 P1-1: describe.todo("unused") + test("checkout") MUST pass focused green',
+      );
+      assert.equal(
+        validateGreenTestExecution(rDescTodo, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-1: describe.todo("unused") + test("checkout") MUST pass full green',
+      );
+    }
+
+    // 50d. R4-02 P1-2: Zero-test `types.js` spec report + separate post-footer top-level Go package
+    // pass `ok  example/pkg  0.012s` -> ACCEPTED for full green; pre-footer `console.log("ok fake/pkg 0.1s")` -> REJECTED!
+    {
+      const zeroJs = join(tmp, 'r17-types.js');
+      writeFileSync(zeroJs, 'export const R17 = 1;\n', 'utf8');
+      const rZero = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', zeroJs], { cwd: tmp });
+      assert.equal(rZero.code, 0);
+
+      const combinedWithGo: CommandResult = {
+        code: 0,
+        stdout: `${rZero.stdout}\nok  \texample/pkg\t0.012s\n`,
+        stderr: '',
+      };
+      assert.equal(
+        validateGreenTestExecution(combinedWithGo, undefined, { mode: 'full' }).ok,
+        true,
+        'R4-02 P1-2: post-footer top-level Go package pass MUST clear full-suite green',
+      );
+
+      const preFooterGoLog = join(tmp, 'r17-prefooter-go.js');
+      writeFileSync(preFooterGoLog, 'console.log("ok  fake/pkg  0.1s");\n', 'utf8');
+      const rPreGo = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', preFooterGoLog], { cwd: tmp });
+      assert.equal(rPreGo.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rPreGo, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P1-2: pre-footer console.log("ok  fake/pkg  0.1s") MUST STILL be rejected by full green',
+      );
+    }
+
+    // 50e. R4-10 P1-4: Contradictory same-ms ordering between top-level rows (A before B -> B earlier)
+    // and `thread_replies` (B before A -> B later) in newest-first views MUST return `unavailable` (NEVER `stale`)!
+    {
+      const crossOrderSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run() {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    { message_id: 'om_newer_xo', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                    { message_id: 'om_A_xo', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                    { message_id: 'om_B_xo', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                    {
+                      message_id: 'om_host_xo',
+                      sender: { id: 'ou_carol' },
+                      create_time: '1764210003000',
+                      thread_replies: [
+                        { message_id: 'om_newer_xo', sender: { id: 'ou_bob' }, create_time: '1764210007000' },
+                        { message_id: 'om_B_xo', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                        { message_id: 'om_A_xo', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const xoRes = await crossOrderSensor.hasHumanReply('oc_r17_xo', 'om_A_xo');
+      assert.equal(
+        xoRes.status,
+        'unavailable',
+        'R4-10 P1-4: contradictory same-ms order between top-level (A before B) and thread_replies (B before A) MUST return unavailable',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -7577,3 +7577,336 @@ describe('Round 16 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 17 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (plain Issue { id: 900, iid: 7 } fails closed on readback too; Issue creation payload with object_kind/issue_type/single target_branch fails closed; valid GitLab MR { merge_request_id: 813, iid: 7 } and { id: 813, iid: 7, source_branch, target_branch } succeed with ready --url 7)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r17-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T06:50:00+08:00').getTime();
+
+    const originUrl = 'https://gitlab.example.com/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    try {
+      // Probe 1 (R4-08 P1): Supplied `pr_id: "7"` + plain Issue readback `{ id: 900, iid: 7, ... }` (no MR identity, no URL)
+      // MUST fail closed as `unknown` with 0 ready calls!
+      readbackPayload = {
+        id: 900,
+        iid: 7,
+        head: {
+          ref: 'fix/1',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      };
+      const cIssueReadback = await cards.upsert({
+        thread_key: 'meego:r17_issue_iid_readback_rejected',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Readback 裸 Issue IID 拒绝放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const issueReadbackRes = await executor.execute({
+        thread_key: cIssueReadback.thread_key,
+        choice: 'pr',
+        payload_sha: cIssueReadback.payload_sha,
+      });
+      assert.equal(issueReadbackRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 2a (R4-08 P1): Creation payload with `object_kind: "issue"`, `issue_type: "issue"`, `target_branch: "main"` -> REJECTED!
+      // Probe 2b (R4-08 P1): Creation payload with bare `iid: 7` + ONLY single `target_branch: "main"` (no `source_branch`) -> REJECTED!
+      // Probe 2c (R4-08 P1): Readback with explicit `object_kind: "issue"` even alongside `source_branch`+`target_branch` -> REJECTED!
+      for (const [suffix, payload] of [
+        [
+          'issue_discriminators',
+          {
+            id: 900,
+            iid: 7,
+            object_kind: 'issue',
+            issue_type: 'issue',
+            target_branch: 'main',
+            head: {
+              ref: 'fix/1',
+              sha: 'aabbccdd1122',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+            base: {
+              ref: 'main',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+          },
+        ],
+        [
+          'single_target_branch_only',
+          {
+            id: 900,
+            iid: 7,
+            target_branch: 'main',
+            head: {
+              ref: 'fix/1',
+              sha: 'aabbccdd1122',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+            base: {
+              ref: 'main',
+              repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+            },
+          },
+        ],
+      ] as const) {
+        adapterCreateStdout = JSON.stringify(payload);
+        const cCreateNeg = await cards.upsert({
+          thread_key: `meego:r17_create_neg_${suffix}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`创建回执拦截 ${suffix}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const res = await executor.execute({
+          thread_key: cCreateNeg.thread_key,
+          choice: 'pr',
+          payload_sha: cCreateNeg.payload_sha,
+        });
+        assert.equal(res.outcome, 'unknown', `${suffix} MUST fail closed as unknown!`);
+      }
+      readbackPayload = {
+        id: 900,
+        iid: 7,
+        object_kind: 'issue',
+        source_branch: 'fix/1',
+        target_branch: 'main',
+        head: {
+          ref: 'fix/1',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      };
+      const cReadbackIssueKind = await cards.upsert({
+        thread_key: 'meego:r17_readback_object_kind_issue',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Readback object_kind=issue 拒绝'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const readbackKindRes = await executor.execute({
+        thread_key: cReadbackIssueKind.thread_key,
+        choice: 'pr',
+        payload_sha: cReadbackIssueKind.payload_sha,
+      });
+      assert.equal(readbackKindRes.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Positive control 1: `{ merge_request_id: 813, iid: 7, ... }` (supplied pr_id readback + creation) -> `ok`, `ready --url 7`!
+      readbackPayload = {
+        merge_request_id: 813,
+        iid: 7,
+        head: {
+          ref: 'fix/1',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      };
+      const cPosMrId = await cards.upsert({
+        thread_key: 'meego:r17_pos_mr_id_and_iid',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['合法 GitLab merge_request_id + iid Readback 放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const posMrIdRes = await executor.execute({
+        thread_key: cPosMrId.thread_key,
+        choice: 'pr',
+        payload_sha: cPosMrId.payload_sha,
+      });
+      assert.equal(posMrIdRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', '7'],
+      );
+
+      // Positive control 2: `{ id: 813, iid: 7, source_branch: "fix/1", target_branch: "main", ... }` (no issue discriminators,
+      // both creation AND readback, plus nested `author: { type: "User" }` must NOT trigger issue rejection!) -> `ok`, `ready --url 7`!
+      const validBranchMrPayload = {
+        id: 813,
+        iid: 7,
+        source_branch: 'fix/1',
+        target_branch: 'main',
+        author: { id: 1, username: 'dev', type: 'User' },
+        head: {
+          ref: 'fix/1',
+          sha: 'aabbccdd1122',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+        base: {
+          ref: 'main',
+          repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+        },
+      };
+      adapterCreateStdout = JSON.stringify(validBranchMrPayload);
+      readbackPayload = validBranchMrPayload;
+      const cPosBothBranches = await cards.upsert({
+        thread_key: 'meego:r17_pos_both_mr_branches_and_iid',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['合法 GitLab source_branch + target_branch + iid 放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const posBothRes = await executor.execute({
+        thread_key: cPosBothBranches.thread_key,
+        choice: 'pr',
+        payload_sha: cPosBothBranches.payload_sha,
+      });
+      assert.equal(posBothRes.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', '7'],
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

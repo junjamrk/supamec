@@ -2005,37 +2005,56 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      // 1b. R4-10: Inspect same-timestamp ties inside the anchor's own host/thread!
-      // NEVER early-return `unavailable` on an unresolved tie while other tied self-replies remain
-      // unchecked — a confirmed `stale` reply anywhere always takes precedence!
+      // 1b & 2. R4-10 (P1-4): Unified same-timestamp tie voting across BOTH expanded `thread_replies`
+      // AND `observedTopLevelPages` BEFORE deciding `stale` vs `unavailable`!
+      // If top-level rows place `A` before `B` while `thread_replies` places `B` before `A`,
+      // both votes accumulate into `tieVotes.get(B)` (`sawLater && sawEarlier`) -> `unavailable`!
       let unresolvedTieReason: string | null = null;
-      for (const host of collected) {
-        const isAnchorHost =
-          host.msg.message_id === afterMsgId ||
-          host === anchorInThreadHost ||
-          (Boolean(anchorThreadId) && host.threadId === anchorThreadId);
-        if (!isAnchorHost) continue;
-
-        for (let rIdx = 0; rIdx < host.threadReplies.length; rIdx++) {
-          const reply = host.threadReplies[rIdx]!;
-          if (reply.message_id === afterMsgId) continue;
-          if (!isSelfUnconflicted(reply.message_id)) continue;
-          const rObs = observedById.get(reply.message_id);
-          if (!rObs || anchorTimeConflicted || rObs.timeConflict) {
-            continue;
+      if (!anchorTimeConflicted) {
+        const allTiedSelfIds = new Set<string>();
+        const isTiedSelfCandidate = (id: string): boolean => {
+          if (id === afterMsgId) return false;
+          if (!isSelfUnconflicted(id)) return false;
+          const obs = observedById.get(id);
+          if (!obs || obs.timeConflict) return false;
+          return obs.firstTime === anchorFirstTs || obs.firstTime === 0 || anchorFirstTs === 0;
+        };
+        for (const host of collected) {
+          if (isTiedSelfCandidate(host.msg.message_id)) {
+            allTiedSelfIds.add(host.msg.message_id);
           }
+          for (const reply of host.threadReplies) {
+            if (isTiedSelfCandidate(reply.message_id)) {
+              allTiedSelfIds.add(reply.message_id);
+            }
+          }
+        }
 
-          if (
-            host === anchorInThreadHost &&
-            (rObs.firstTime === anchorFirstTs || rObs.firstTime === 0 || anchorFirstTs === 0)
-          ) {
-            let sawLater = false;
-            let sawEarlier = false;
-            let sawAmbiguousCoOccurrence = false;
+        if (allTiedSelfIds.size > 0) {
+          interface TieVote {
+            sawLater: boolean;
+            sawEarlier: boolean;
+            sawAmbiguous: boolean;
+            fromThread: boolean;
+          }
+          const tieVotes = new Map<string, TieVote>();
+          const getVote = (id: string, fromThread: boolean): TieVote => {
+            let v = tieVotes.get(id);
+            if (!v) {
+              v = { sawLater: false, sawEarlier: false, sawAmbiguous: false, fromThread };
+              tieVotes.set(id, v);
+            } else if (fromThread) {
+              v.fromThread = true;
+            }
+            return v;
+          };
+
+          // Pass A: Accumulate tie votes from EVERY host's `observedReplyPages` where BOTH
+          // `afterMsgId` and a tied self-reply co-occur!
+          for (const host of collected) {
             for (const pageIds of host.observedReplyPages) {
               const aIdx = pageIds.indexOf(afterMsgId);
-              const rIdxPage = pageIds.indexOf(reply.message_id);
-              if (aIdx < 0 || rIdxPage < 0) continue;
+              if (aIdx < 0) continue;
               let tAsc = 0;
               let tDesc = 0;
               let prevT = 0;
@@ -2048,40 +2067,25 @@ export class FeishuSensor implements FreshnessProbe {
                 }
                 prevT = idObs.firstTime;
               }
-              if ((tAsc === 0 && tDesc === 0) || (tAsc > 0 && tDesc > 0)) {
-                sawAmbiguousCoOccurrence = true;
-                continue;
+              const pageDir: 'asc' | 'desc' | null =
+                tAsc > 0 && tDesc === 0 ? 'asc' : tDesc > 0 && tAsc === 0 ? 'desc' : null;
+              for (let rIdxPage = 0; rIdxPage < pageIds.length; rIdxPage++) {
+                const id = pageIds[rIdxPage]!;
+                if (!allTiedSelfIds.has(id)) continue;
+                const vote = getVote(id, true);
+                if (!pageDir) {
+                  vote.sawAmbiguous = true;
+                  continue;
+                }
+                const isLater = pageDir === 'desc' ? rIdxPage < aIdx : rIdxPage > aIdx;
+                if (isLater) vote.sawLater = true;
+                else vote.sawEarlier = true;
               }
-              const pageNewestFirst = tDesc > 0;
-              const isLater = pageNewestFirst ? rIdxPage < aIdx : rIdxPage > aIdx;
-              if (isLater) {
-                sawLater = true;
-              } else {
-                sawEarlier = true;
-              }
-            }
-            if (sawLater && !sawEarlier) {
-              return { status: 'stale', reason: '你已在飞书话题中手动回复' };
-            }
-            if (sawLater && sawEarlier) {
-              unresolvedTieReason ??= '重叠分页同时间戳回复先后顺序冲突，无法确认新鲜度';
-            } else if (!sawEarlier || sawAmbiguousCoOccurrence) {
-              unresolvedTieReason ??= '重叠分页同时间戳回复先后顺序无法确认，无法确认新鲜度';
             }
           }
-        }
-      }
 
-      // 2. Check self-replies sharing the EXACT same timestamp (or missing timestamps) as anchor:
-      if (anchorEntry && !anchorTimeConflicted) {
-        const tiedSelfReplies = collected.filter((entry) => {
-          if (entry.msg.message_id === afterMsgId) return false;
-          if (!isSelfUnconflicted(entry.msg.message_id)) return false;
-          const eObs = observedById.get(entry.msg.message_id);
-          if (!eObs || eObs.timeConflict) return false;
-          return eObs.firstTime === anchorFirstTs || eObs.firstTime === 0 || anchorFirstTs === 0;
-        });
-        if (tiedSelfReplies.length > 0) {
+          // Pass B: Accumulate tie votes from EVERY page in `observedTopLevelPages` where BOTH
+          // `afterMsgId` and a tied self-reply co-occur!
           let globalPageAsc = 0;
           let globalPageDesc = 0;
           for (const pageIds of observedTopLevelPages) {
@@ -2114,88 +2118,60 @@ export class FeishuSensor implements FreshnessProbe {
                 ? 'desc'
                 : null;
 
-          for (const reply of tiedSelfReplies) {
-            let sawLater = false;
-            let sawEarlier = false;
-            let sawAmbiguousCoOccurrence = false;
-            for (const pageIds of observedTopLevelPages) {
-              const aIdx = pageIds.indexOf(afterMsgId);
-              const rIdx = pageIds.indexOf(reply.msg.message_id);
-              if (aIdx < 0 || rIdx < 0) continue;
-
-              let pAsc = 0;
-              let pDesc = 0;
-              let prevTs = 0;
-              for (const id of pageIds) {
-                const idObs = observedById.get(id);
-                if (!idObs || idObs.timeConflict || idObs.firstTime <= 0) continue;
-                const ts = idObs.firstTime;
-                if (prevTs > 0 && ts !== prevTs) {
-                  if (ts > prevTs) pAsc++;
-                  else pDesc++;
-                }
-                prevTs = ts;
+          for (const pageIds of observedTopLevelPages) {
+            const aIdx = pageIds.indexOf(afterMsgId);
+            if (aIdx < 0) continue;
+            let pAsc = 0;
+            let pDesc = 0;
+            let prevTs = 0;
+            for (const id of pageIds) {
+              const idObs = observedById.get(id);
+              if (!idObs || idObs.timeConflict || idObs.firstTime <= 0) continue;
+              const ts = idObs.firstTime;
+              if (prevTs > 0 && ts !== prevTs) {
+                if (ts > prevTs) pAsc++;
+                else pDesc++;
               }
-              let pageDir: 'asc' | 'desc' | null = null;
-              if (pAsc > 0 && pDesc === 0) pageDir = 'asc';
-              else if (pDesc > 0 && pAsc === 0) pageDir = 'desc';
-              else if (pAsc === 0 && pDesc === 0) pageDir = globalDirection;
+              prevTs = ts;
+            }
+            let pageDir: 'asc' | 'desc' | null = null;
+            if (pAsc > 0 && pDesc === 0) pageDir = 'asc';
+            else if (pDesc > 0 && pAsc === 0) pageDir = 'desc';
+            else if (pAsc === 0 && pDesc === 0) pageDir = globalDirection;
 
+            for (let rIdx = 0; rIdx < pageIds.length; rIdx++) {
+              const id = pageIds[rIdx]!;
+              if (!allTiedSelfIds.has(id)) continue;
+              const vote = getVote(id, false);
               if (!pageDir) {
-                sawAmbiguousCoOccurrence = true;
+                vote.sawAmbiguous = true;
                 continue;
               }
               const isAfterAnchor = pageDir === 'desc' ? rIdx < aIdx : rIdx > aIdx;
-              if (isAfterAnchor) {
-                sawLater = true;
-              } else {
-                sawEarlier = true;
-              }
-            }
-            if (sawLater && !sawEarlier) {
-              return { status: 'stale', reason: '你已在飞书手动回复' };
-            }
-            if (sawLater && sawEarlier) {
-              unresolvedTieReason ??= '重叠分页同时间戳顶层消息先后顺序冲突，无法确认新鲜度';
-            } else if (!sawEarlier || sawAmbiguousCoOccurrence) {
-              unresolvedTieReason ??= '重叠分页同时间戳顶层消息先后顺序无法确认，无法确认新鲜度';
+              if (isAfterAnchor) vote.sawLater = true;
+              else vote.sawEarlier = true;
             }
           }
-        }
-        const hasTiedOtherThreadSelfReply = collected.some((host) => {
-          if (host === anchorEntry) return false;
-          return host.threadReplies.some((tr) => {
-            if (tr.message_id === afterMsgId) return false;
-            if (!isSelfUnconflicted(tr.message_id)) return false;
-            const trObs = observedById.get(tr.message_id);
-            if (!trObs || trObs.timeConflict) return false;
-            return trObs.firstTime === anchorFirstTs || trObs.firstTime === 0 || anchorFirstTs === 0;
-          });
-        });
-        if (hasTiedOtherThreadSelfReply) {
-          unresolvedTieReason ??= '同毫秒顶层基准消息与其他话题本人回复无法确定先后顺序，无法确认新鲜度';
-        }
-      } else {
-        // Anchor is nested inside `thread_replies` (`effectiveAnchorMsg`)
-        const hasTiedTopLevelSelfReply = collected.some((entry) => {
-          if (entry.msg.message_id === afterMsgId) return false;
-          if (!isSelfUnconflicted(entry.msg.message_id)) return false;
-          const eObs = observedById.get(entry.msg.message_id);
-          if (!eObs || eObs.timeConflict) return false;
-          return eObs.firstTime === anchorFirstTs || eObs.firstTime === 0 || anchorFirstTs === 0;
-        });
-        const hasTiedOtherThreadSelfReply = collected.some((host) => {
-          if (host === anchorInThreadHost) return false;
-          return host.threadReplies.some((tr) => {
-            if (tr.message_id === afterMsgId) return false;
-            if (!isSelfUnconflicted(tr.message_id)) return false;
-            const trObs = observedById.get(tr.message_id);
-            if (!trObs || trObs.timeConflict) return false;
-            return trObs.firstTime === anchorFirstTs || trObs.firstTime === 0 || anchorFirstTs === 0;
-          });
-        });
-        if (hasTiedTopLevelSelfReply || hasTiedOtherThreadSelfReply) {
-          unresolvedTieReason ??= '同毫秒话题基准消息与顶层本人回复无法确定先后顺序，无法确认新鲜度';
+
+          // Final unified tie verdict across ALL tied self-replies after accumulating ALL views!
+          for (const id of allTiedSelfIds) {
+            const vote = tieVotes.get(id);
+            if (!vote) {
+              unresolvedTieReason ??= '同时间戳消息先后顺序无法确认，无法确认新鲜度';
+              continue;
+            }
+            if (vote.sawLater && !vote.sawEarlier) {
+              return {
+                status: 'stale',
+                reason: vote.fromThread ? '你已在飞书话题中手动回复' : '你已在飞书手动回复',
+              };
+            }
+            if (vote.sawLater && vote.sawEarlier) {
+              unresolvedTieReason ??= '跨视图/重叠分页同时间戳消息先后顺序冲突，无法确认新鲜度';
+            } else if (!vote.sawEarlier || vote.sawAmbiguous) {
+              unresolvedTieReason ??= '同时间戳消息先后顺序无法确认，无法确认新鲜度';
+            }
+          }
         }
       }
 

@@ -1208,8 +1208,68 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   mergeRequestId?: string;
   opaqueProviderId?: string;
   hasAuthoritativeNonUrlId: boolean;
+  onlyUnqualifiedIid?: boolean;
   conflict?: string;
 } {
+  // R4-08: Reject explicit non-PR/MR resource discriminators across outer & nested PR containers
+  // (never inspecting nested user/repo objects like `author.type = "User"`)!
+  const allowedObjectKinds = new Set(['merge_request', 'pull_request', 'mr', 'pr']);
+  const disallowedResourceTypes = new Set([
+    'issue',
+    'confidential_issue',
+    'incident',
+    'epic',
+    'task',
+    'test_case',
+    'note',
+    'commit',
+    'snippet',
+    'milestone',
+    'wiki_page',
+    'pipeline',
+    'build',
+    'job',
+    'push',
+    'tag_push',
+  ]);
+  const issueTypeRead = readStrictScalarValues(obj, 'issue_type', { allowNestedContainers: true });
+  if (issueTypeRead.conflict) {
+    return { hasAuthoritativeNonUrlId: false, conflict: issueTypeRead.conflict };
+  }
+  if (issueTypeRead.values.length > 0) {
+    const first = issueTypeRead.values[0]!;
+    return {
+      hasAuthoritativeNonUrlId: false,
+      conflict: `payload is an issue (${first.label}=${first.value})`,
+    };
+  }
+  const objectKindRead = readStrictScalarValues(obj, 'object_kind', { allowNestedContainers: true });
+  if (objectKindRead.conflict) {
+    return { hasAuthoritativeNonUrlId: false, conflict: objectKindRead.conflict };
+  }
+  for (const entry of objectKindRead.values) {
+    if (!allowedObjectKinds.has(entry.value.toLowerCase())) {
+      return {
+        hasAuthoritativeNonUrlId: false,
+        conflict: `non-PR/MR object_kind "${entry.value}" (${entry.label})`,
+      };
+    }
+  }
+  for (const typeKey of ['resource_type', 'entity_type', 'kind', 'type']) {
+    const typeRead = readStrictScalarValues(obj, typeKey, { allowNestedContainers: true });
+    if (typeRead.conflict) {
+      return { hasAuthoritativeNonUrlId: false, conflict: typeRead.conflict };
+    }
+    for (const entry of typeRead.values) {
+      if (disallowedResourceTypes.has(entry.value.toLowerCase())) {
+        return {
+          hasAuthoritativeNonUrlId: false,
+          conflict: `non-PR/MR resource type "${entry.value}" (${entry.label})`,
+        };
+      }
+    }
+  }
+
   const strictNumericKeys = [
     'number',
     'pr_number',
@@ -1362,9 +1422,10 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     agreedOpaqueKey = agreedOpaqueKey || c.key;
   }
 
-  // R4-08: When `merge_request_id` unambiguously identifies a GitLab MR (or GitLab MR branch fields
-  // accompany `iid`), treat a verified project-local `agreedNum` (`iid`/`number`) as authoritative
-  // WITHOUT ever using global `merge_request_id` alone as a PR selector!
+  // R4-08: When `merge_request_id` unambiguously identifies a GitLab MR (or BOTH GitLab MR branch
+  // fields `source_branch` AND `target_branch` accompany `iid`), treat a verified project-local
+  // `agreedNum` (`iid`/`number`) as authoritative WITHOUT ever using global `merge_request_id`
+  // alone as a PR selector!
   if (agreedMergeRequestId !== undefined && agreedNum !== undefined) {
     hasAuthoritativeNonUrlId = true;
   }
@@ -1377,10 +1438,17 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     if (tgtBranch.conflict) {
       return { hasAuthoritativeNonUrlId: false, conflict: tgtBranch.conflict };
     }
-    if (srcBranch.values.length > 0 || tgtBranch.values.length > 0) {
+    if (srcBranch.values.length > 0 && tgtBranch.values.length > 0) {
       hasAuthoritativeNonUrlId = true;
     }
   }
+
+  const onlyUnqualifiedIid = Boolean(
+    agreedNum !== undefined &&
+      !hasAuthoritativeNonUrlId &&
+      hasIidField &&
+      numericCandidates.every((c) => c.baseKey === 'iid'),
+  );
 
   return {
     number: agreedNum,
@@ -1388,6 +1456,7 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     mergeRequestId: agreedMergeRequestId,
     opaqueProviderId: agreedOpaquePrId ?? firstProviderId,
     hasAuthoritativeNonUrlId,
+    onlyUnqualifiedIid,
   };
 }
 
@@ -4017,6 +4086,12 @@ export class ActionExecutor {
       throw new UnknownOutcomeError(`PR readback number contradiction: ${readNumRes.conflict}`, {
         pr_id: parsed.pr_id,
       });
+    }
+    if (readNumRes.onlyUnqualifiedIid && !readUrlDetails?.pr_id) {
+      throw new UnknownOutcomeError(
+        `PR readback contains unqualified iid (${readNumRes.number}) without MR identity or URL`,
+        { pr_id: parsed.pr_id, read_number: readNumRes.number },
+      );
     }
 
     // R4-08: Unconditionally verify numeric PR number & URL number agreement regardless of whether
