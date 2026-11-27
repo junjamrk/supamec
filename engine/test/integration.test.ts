@@ -4333,4 +4333,447 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('Round 10 R4-17a/R4-17b/R4-19: routing drift still invalidates open shared-repo PR card on upgrade, completed done PR card is NEVER requeued on upgrade, and unrelated POST /api/state {idle:3} plus calendar preload do NOT restart ear capture from stale in_meeting=true', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r10-rt-'));
+    const sharedRepoDir = join(stateDir, 'shared-repo');
+    const movedRepoDir = join(stateDir, 'moved-repo');
+    const wtDriftDir = join(stateDir, 'worktrees', 'spec_r10_drift');
+    const wtDoneDir = join(stateDir, 'worktrees', 'spec_r10_done');
+    mkdirSync(sharedRepoDir, { recursive: true });
+    mkdirSync(movedRepoDir, { recursive: true });
+    mkdirSync(wtDriftDir, { recursive: true });
+    mkdirSync(wtDoneDir, { recursive: true });
+    const canonicalShared = realpathSync(sharedRepoDir);
+    const canonicalMoved = realpathSync(movedRepoDir);
+    const dbPath = join(stateDir, 'spy.db');
+    let nowMs = new Date('2026-11-27T19:00:00+08:00').getTime();
+    const { notifier } = makeTrackingNotifier();
+
+    let pushCalls = 0;
+    const makeTrackingWorktree = () => {
+      const wt = makeMockWorktree();
+      wt.headSha = async () => 'aabbccdd1122';
+      wt.snapshotCandidateTree = async () => 'aabbccdd1122';
+      wt.resolveRepoRoot = async () => canonicalShared;
+      wt.currentBranch = async () => 'spy/spec-drift';
+      wt.changedFiles = async () => [];
+      const origPush = wt.pushRefspec!;
+      wt.pushRefspec = async (wtPath, sha, branch) => {
+        pushCalls += 1;
+        return origPush(wtPath, sha, branch);
+      };
+      return wt;
+    };
+
+    const codexRunner: CodexRunnerPort = {
+      async exec<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: 'th_r10', rawText: '{}', output: null };
+      },
+      async resume<T>(): Promise<CodexExecResult<T>> {
+        return { ok: true, threadId: null, rawText: '', output: null };
+      },
+    };
+
+    const upcomingMeetingStartMs = nowMs + 5 * 60_000;
+    const commandRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'lark-cli' && args.includes('calendar') && args.includes('+agenda')) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              items: [
+                {
+                  event_id: 'cal_r10_preload',
+                  summary: 'R10 预加载会议',
+                  start_time: String(Math.floor(upcomingMeetingStartMs / 1000)),
+                  end_time: String(Math.floor((upcomingMeetingStartMs + 3_600_000) / 1000)),
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: JSON.stringify({ items: [] }), stderr: '' };
+      },
+    };
+
+    // Initial config (both services on canonicalShared when jobs were pinned in Round 7)
+    const reposBefore: ReposConfig = {
+      ...defaultReposConfig(),
+      defaults: { ...defaultReposConfig().defaults, worktree_root: join(stateDir, 'worktrees') },
+      services: [
+        {
+          id: 'svc-r10-a',
+          repo: canonicalShared,
+          match: { keywords: ['r10-a'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+        {
+          id: 'svc-r10-b',
+          repo: canonicalShared,
+          match: { keywords: ['r10-b'] },
+          test_cmd: 'true',
+          focused_test_cmd: 'true',
+        },
+      ],
+    };
+
+    // Upgraded config: svc-r10-b was moved to canonicalMoved (routing drift!)
+    const reposAfterDrift: ReposConfig = {
+      ...reposBefore,
+      services: [
+        reposBefore.services[0]!,
+        {
+          ...reposBefore.services[1]!,
+          repo: canonicalMoved,
+        },
+      ],
+    };
+
+    const triggers = defaultTriggersConfig();
+    triggers.delivery.mac_heartbeat_stale_s = 20;
+
+    let openDriftPayloadSha = '';
+    const rt1 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos: reposBefore,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeTrackingWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+    });
+    try {
+      // 1. Seed Round 7 shared-repo `awaiting_decision/pr_ready` WITH OPEN PR CARD (for R4-17a drift test)
+      rt1.db.createJob({
+        id: 'spec_r10_drift_open',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r10_drift_open',
+        service: 'svc-r10-a',
+        worktree: wtDriftDir,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r10_drift',
+        result: {
+          spec_session: {
+            jobId: 'spec_r10_drift_open',
+            threadKey: 'spec:spec_r10_drift_open',
+            title: 'R10 漂移未复验卡',
+            description: 'drift',
+            stage: 'pr_ready',
+            factsContext: '',
+            round: 1,
+            codexThread: 'th_r10_drift',
+            lastQuestions: [],
+            spec: {
+              title: 'R10 漂移未复验卡',
+              summary: 'drift',
+              spec_markdown: '# Drift',
+              seams: ['s1', 's2'],
+              tickets: [
+                { id: 't1', title: 'A', description: 'A', seam: 's1', service_id: 'svc-r10-a' },
+                { id: 't2', title: 'B', description: 'B', seam: 's2', service_id: 'svc-r10-b' },
+              ],
+              needs_team_dispatch: false,
+              dispatch_reason: '',
+            },
+            pinnedTickets: [
+              {
+                id: 't1',
+                title: 'A',
+                description: 'A',
+                seam: 's1',
+                service_id: 'svc-r10-a',
+                resolved_service_id: 'svc-r10-a',
+                repo_path: canonicalShared,
+                canonical_repo: canonicalShared,
+              },
+              {
+                id: 't2',
+                title: 'B',
+                description: 'B',
+                seam: 's2',
+                service_id: 'svc-r10-b',
+                resolved_service_id: 'svc-r10-b',
+                repo_path: canonicalShared,
+                canonical_repo: canonicalShared,
+              },
+            ],
+            completedTicketIds: ['t1', 't2'],
+            repoProgress: {
+              [canonicalShared]: {
+                repoKey: canonicalShared,
+                serviceId: 'svc-r10-a',
+                repoPath: canonicalShared,
+                worktreePath: wtDriftDir,
+                branch: 'spy/spec-drift',
+                baseBranch: 'main',
+                repoBaseSha: '000011112222',
+                headSha: 'aabbccdd1122',
+                reviewedTreeSha: 'aabbccdd1122',
+                prTitle: 'feat: drift',
+                prBody: 'body',
+                prSummary: 'summary',
+                judgments: ['old'],
+                completedTicketIds: ['t1', 't2'],
+              },
+            },
+          },
+        },
+      });
+      const driftOpenCard = await rt1.cards.upsert({
+        thread_key: 'spec:spec_r10_drift_open',
+        job_id: 'spec_r10_drift_open',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['R10 漂移旧 PR 卡'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  service_id: 'svc-r10-a',
+                  repo_path: canonicalShared,
+                  worktree_path: wtDriftDir,
+                  branch: 'spy/spec-drift',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'feat: drift',
+                },
+              },
+            ],
+          },
+        ],
+        detail: {
+          scenario: 's5_spec',
+          spec_stage: 'pr_ready',
+          repo_path: canonicalShared,
+          worktree_path: wtDriftDir,
+          branch: 'spy/spec-drift',
+          base_branch: 'main',
+          candidate_sha: 'aabbccdd1122',
+        },
+      });
+      openDriftPayloadSha = driftOpenCard.payload_sha;
+
+      // 2. Seed Round 7 shared-repo `awaiting_decision/pr_ready` WITH ALREADY-COMPLETED (`done`) PR CARD (for R4-17b!)
+      rt1.db.createJob({
+        id: 'spec_r10_already_done',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r10_already_done',
+        service: 'svc-r10-a',
+        worktree: wtDoneDir,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r10_done',
+        result: {
+          spec_session: {
+            jobId: 'spec_r10_already_done',
+            threadKey: 'spec:spec_r10_already_done',
+            title: 'R10 已完成 PR 卡',
+            description: 'done',
+            stage: 'pr_ready',
+            factsContext: '',
+            round: 1,
+            codexThread: 'th_r10_done',
+            lastQuestions: [],
+            spec: {
+              title: 'R10 已完成 PR 卡',
+              summary: 'done',
+              spec_markdown: '# Done',
+              seams: ['s1', 's2'],
+              tickets: [
+                { id: 't1', title: 'A', description: 'A', seam: 's1', service_id: 'svc-r10-a' },
+                { id: 't2', title: 'B', description: 'B', seam: 's2', service_id: 'svc-r10-b' },
+              ],
+              needs_team_dispatch: false,
+              dispatch_reason: '',
+            },
+            pinnedTickets: [
+              {
+                id: 't1',
+                title: 'A',
+                description: 'A',
+                seam: 's1',
+                service_id: 'svc-r10-a',
+                resolved_service_id: 'svc-r10-a',
+                repo_path: canonicalShared,
+                canonical_repo: canonicalShared,
+              },
+              {
+                id: 't2',
+                title: 'B',
+                description: 'B',
+                seam: 's2',
+                service_id: 'svc-r10-b',
+                resolved_service_id: 'svc-r10-b',
+                repo_path: canonicalShared,
+                canonical_repo: canonicalShared,
+              },
+            ],
+            completedTicketIds: ['t1', 't2'],
+            repoProgress: {
+              [canonicalShared]: {
+                repoKey: canonicalShared,
+                serviceId: 'svc-r10-a',
+                repoPath: canonicalShared,
+                worktreePath: wtDoneDir,
+                branch: 'spy/spec-done',
+                baseBranch: 'main',
+                repoBaseSha: '000011112222',
+                headSha: 'aabbccdd1122',
+                reviewedTreeSha: 'aabbccdd1122',
+                prTitle: 'feat: done',
+                prBody: 'body',
+                prSummary: 'summary',
+                judgments: ['old'],
+                completedTicketIds: ['t1', 't2'],
+              },
+            },
+          },
+        },
+      });
+      await rt1.cards.upsert({
+        thread_key: 'spec:spec_r10_already_done',
+        job_id: 'spec_r10_already_done',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['R10 已完成 PR 卡'],
+        buttons: [{ id: 'pr', label: '提 PR', primary: true }],
+        detail: { scenario: 's5_spec', spec_stage: 'pr_ready' },
+      });
+      await rt1.cards.markDone('spec:spec_r10_already_done', {
+        outcome: 'ok',
+        ledgerId: 'led_r10_done',
+      });
+      assert.equal(rt1.cards.get('spec:spec_r10_already_done')?.state, 'done');
+
+      // 3. Seed open 3h-old active meeting + 3-day-old `in_meeting: true` (for R4-19!)
+      rt1.db.upsertMeeting({
+        id: 'mtg_r10_stale_idle',
+        cal_event: null,
+        started_at: nowMs - 3 * 3_600_000,
+        ended_at: null,
+        dir: join(stateDir, 'meetings', 'mtg_r10_stale_idle'),
+        whispers: 0,
+        active_at: nowMs - 3 * 3_600_000,
+      });
+      rt1.db.setUserState(
+        {
+          idle: 0,
+          front_app: 'Lark',
+          mic_busy: true,
+          locked: false,
+          in_meeting: true,
+          can_notify: true,
+        },
+        nowMs - 3 * 86_400_000,
+      );
+    } finally {
+      await rt1.stop();
+    }
+
+    // Restart rt2 with DRIFTED repos config (svc-r10-b moved to canonicalMoved)!
+    const rt2SpawnedMeetings: string[] = [];
+    const rt2 = createSpyRuntime({
+      stateDir,
+      dbPath,
+      repos: reposAfterDrift,
+      triggers,
+      commandRunner,
+      codexRunner,
+      worktree: makeTrackingWorktree(),
+      notifier,
+      selfUserId: 'ou_me',
+      now: () => nowMs,
+      spawnEar: (args) => {
+        rt2SpawnedMeetings.push(args.meetingId);
+        let resolveExit!: () => void;
+        const waitForExit = new Promise<void>((r) => {
+          resolveExit = r;
+        });
+        return {
+          pid: 99101,
+          waitForExit,
+          kill: () => {
+            args.onExit?.(0, null);
+            resolveExit();
+          },
+        };
+      },
+    });
+    try {
+      // R4-17a: Startup MUST STILL detect & schedule revalidation for `spec_r10_drift_open` despite routing drift!
+      assert.equal(
+        rt2.resumedQueuedJobIds.includes('spec_r10_drift_open'),
+        true,
+        'Routing drift MUST NOT bypass startup shared-repo gate check!',
+      );
+      const oldDriftClick = await rt2.executor.execute({
+        thread_key: 'spec:spec_r10_drift_open',
+        choice: 'pr',
+        payload_sha: openDriftPayloadSha,
+        via: 'web',
+      });
+      assert.equal(oldDriftClick.ok, false);
+      assert.equal(pushCalls, 0);
+
+      // R4-17b: Completed `done` PR card (`spec_r10_already_done`) MUST NOT be requeued!
+      assert.equal(
+        rt2.resumedQueuedJobIds.includes('spec_r10_already_done'),
+        false,
+        'Completed done PR card MUST NOT be requeued by upgrade recovery!',
+      );
+      await rt2.flushPending();
+      assert.equal(
+        rt2.cards.get('spec:spec_r10_already_done')?.state,
+        'done',
+        'Completed done PR card MUST remain done!',
+      );
+
+      // R4-19a: Unrelated `POST /api/state { idle: 3 }` MUST NOT refresh `in_meeting_at` or start ear capture!
+      const idleRes = await invokeInProcess(rt2.httpServer.server, 'POST', '/api/state', {
+        idle: 3,
+      });
+      assert.equal(idleRes.status, 200);
+      assert.equal(
+        rt2SpawnedMeetings.length,
+        0,
+        'Unrelated POST /api/state {idle:3} MUST NOT restart capture from 3-day-old in_meeting=true!',
+      );
+      assert.equal(
+        rt2.db.getUserState().in_meeting_at,
+        nowMs - 3 * 86_400_000,
+        'Unrelated {idle:3} patch MUST NOT refresh in_meeting_at!',
+      );
+
+      // R4-19b: Calendar preload during `tick()` with stale `in_meeting=true` MUST NOT start ear capture!
+      await rt2.tick();
+      assert.equal(
+        rt2SpawnedMeetings.length,
+        0,
+        'Calendar preload with stale 3-day-old in_meeting=true MUST NOT start ear capture!',
+      );
+
+      // R4-19c: Fresh live `POST /api/state { in_meeting: true }` refreshes `in_meeting_at` and starts capture!
+      const liveMeetRes = await invokeInProcess(rt2.httpServer.server, 'POST', '/api/state', {
+        in_meeting: true,
+      });
+      assert.equal(liveMeetRes.status, 200);
+      assert.equal(rt2.db.getUserState().in_meeting_at, nowMs);
+      assert.deepEqual(rt2SpawnedMeetings, ['mtg_r10_stale_idle']);
+    } finally {
+      await rt2.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

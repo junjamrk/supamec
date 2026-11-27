@@ -2533,7 +2533,7 @@ export class SpyDb {
   setUserState(
     patch: Partial<Omit<UserStateSnapshot, 'updated_at'>>,
     at: number = Date.now(),
-  ): UserStateSnapshot & { can_notify_at?: number } {
+  ): UserStateSnapshot & { can_notify_at?: number; in_meeting_at?: number } {
     const stmt = this.db.prepare(
       `INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)
        ON CONFLICT(k) DO UPDATE SET v = excluded.v, at = excluded.at`,
@@ -2544,7 +2544,10 @@ export class SpyDb {
       if (patch.mic_busy !== undefined) stmt.run('mic_busy', patch.mic_busy ? '1' : '0', at);
       if (patch.locked !== undefined) stmt.run('locked', patch.locked ? '1' : '0', at);
       if (patch.focus !== undefined) stmt.run('focus', String(patch.focus), at);
-      if (patch.in_meeting !== undefined) stmt.run('in_meeting', patch.in_meeting ? '1' : '0', at);
+      if (patch.in_meeting !== undefined) {
+        stmt.run('in_meeting', patch.in_meeting ? '1' : '0', at);
+        stmt.run('in_meeting_at', String(at), at);
+      }
       if (patch.can_notify !== undefined) {
         stmt.run('can_notify', patch.can_notify ? '1' : '0', at);
         stmt.run('can_notify_at', String(at), at);
@@ -2558,7 +2561,7 @@ export class SpyDb {
     return this.getUserState();
   }
 
-  getUserState(): UserStateSnapshot & { can_notify_at?: number } {
+  getUserState(): UserStateSnapshot & { can_notify_at?: number; in_meeting_at?: number } {
     const rows = this.db.prepare('SELECT k, v, at FROM user_state').all() as SqlRow[];
     const map = new Map<string, { v: string; at: number }>();
     let maxAt = 0;
@@ -2583,6 +2586,17 @@ export class SpyDb {
     } else if (canNotifyRow !== undefined) {
       canNotifyAt = Number.isFinite(canNotifyRow.at) && canNotifyRow.at > 0 ? canNotifyRow.at : 0;
     }
+    const inMeetingRow = map.get('in_meeting');
+    const inMeetingAtRow = map.get('in_meeting_at');
+    // R4-19: Track `in_meeting` freshness independently; for legacy DB rows without `in_meeting_at`,
+    // use ONLY the `in_meeting` row's OWN `at` timestamp — NEVER general `_updated_at`!
+    let inMeetingAt: number | undefined;
+    if (inMeetingAtRow !== undefined) {
+      const parsed = Number(inMeetingAtRow.v);
+      inMeetingAt = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    } else if (inMeetingRow !== undefined) {
+      inMeetingAt = Number.isFinite(inMeetingRow.at) && inMeetingRow.at > 0 ? inMeetingRow.at : 0;
+    }
     return {
       idle: Number(map.get('idle')?.v ?? 0),
       front_app: map.get('front_app')?.v ?? '',
@@ -2594,6 +2608,7 @@ export class SpyDb {
         ? { can_notify: canNotifyRaw === '1' || canNotifyRaw === 'true' }
         : {}),
       ...(canNotifyAt !== undefined ? { can_notify_at: canNotifyAt } : {}),
+      ...(inMeetingAt !== undefined ? { in_meeting_at: inMeetingAt } : {}),
       updated_at: maxAt,
     };
   }

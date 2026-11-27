@@ -353,9 +353,18 @@ export function extractLarkPagination(payload: unknown): LarkPaginationInfo {
   }
   const obj = payload as Record<string, unknown>;
   const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
-  const rawHasMore = obj.has_more ?? data?.has_more;
-  const rawToken = obj.page_token ?? data?.page_token;
+  const rawHasMore = obj.has_more ?? obj.hasMore ?? data?.has_more ?? data?.hasMore;
+  const rawToken = obj.page_token ?? obj.pageToken ?? data?.page_token ?? data?.pageToken;
   const token = typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null;
+
+  // R4-22: When `has_more` / `hasMore` is present (and not null/undefined), REQUIRE strict boolean!
+  // Non-boolean values (`"true"`, `1`, `0`, `{}`) are malformed pagination (NOT exhausted!).
+  if (rawHasMore !== undefined && rawHasMore !== null && typeof rawHasMore !== 'boolean') {
+    return { hasMore: false, pageToken: null, invalid: true };
+  }
+  if (rawToken !== undefined && rawToken !== null && typeof rawToken !== 'string') {
+    return { hasMore: false, pageToken: null, invalid: true };
+  }
 
   if (rawHasMore === true) {
     if (!token) {
@@ -1575,6 +1584,8 @@ export class FeishuSensor implements FreshnessProbe {
         threadHasMore: boolean;
         threadRepliesError: boolean;
         threadReplies: FeishuRawMessage[];
+        replyById: Map<string, FeishuRawMessage>;
+        observedReplyPages: string[][];
       }
       const collected: CollectedHostRecord[] = [];
       const collectedById = new Map<string, CollectedHostRecord>();
@@ -1584,7 +1595,6 @@ export class FeishuSensor implements FreshnessProbe {
       let anchorTs = 0;
       let anchorThreadId: string | undefined;
       let anchorInThreadHost: CollectedHostRecord | null = null;
-      let anchorInThreadReplyIdx = -1;
       let anchorInThreadMsg: FeishuRawMessage | null = null;
       let truncatedBeforeAnchor = false;
       let truncatedAtPageLimit = false;
@@ -1612,34 +1622,22 @@ export class FeishuSensor implements FreshnessProbe {
               if (trNorm) threadReplies.push(trNorm);
             }
           }
-          // R4-10: Merge overlapping-page observations for a repeated host instead of discarding
-          // its newly observed `thread_replies` / flags; fail closed as `unavailable` on conflict!
+          // R4-10: Merge overlapping-page observations for a repeated host:
+          // - Fill missing `sender_id` / `create_time` when an anonymous/partial row is identified on a later page!
+          // - Only trigger conflict (`unavailable`) when BOTH existing and incoming values are non-empty and DISAGREE!
+          // - Record per-page ordered reply ID snapshots (`observedReplyPages`) so same-timestamp ties preserve
+          //   the exact per-page order instead of artificially appending newer replies after the anchor!
           let activeHostRec = collectedById.get(norm.message_id);
           if (!activeHostRec) {
-            const dedupReplies: FeishuRawMessage[] = [];
-            for (const tr of threadReplies) {
-              const prev = dedupReplies.find((x) => x.message_id === tr.message_id);
-              if (prev) {
-                if (
-                  (prev.create_time > 0 && tr.create_time > 0 && prev.create_time !== tr.create_time) ||
-                  (prev.sender_id && tr.sender_id && prev.sender_id !== tr.sender_id)
-                ) {
-                  return {
-                    status: 'unavailable',
-                    reason: '重叠分页话题回复数据不一致，无法确认新鲜度',
-                  };
-                }
-              } else {
-                dedupReplies.push(tr);
-              }
-            }
             activeHostRec = {
               msg: norm,
               sourceIdx: sourceCounter++,
               threadId: rawThreadId,
               threadHasMore: r.thread_has_more === true,
               threadRepliesError: r.thread_replies_error === true,
-              threadReplies: dedupReplies,
+              threadReplies: [],
+              replyById: new Map<string, FeishuRawMessage>(),
+              observedReplyPages: [],
             };
             collectedById.set(norm.message_id, activeHostRec);
             collected.push(activeHostRec);
@@ -1657,14 +1655,25 @@ export class FeishuSensor implements FreshnessProbe {
                 reason: '重叠分页消息数据不一致，无法确认新鲜度',
               };
             }
+            if (activeHostRec.msg.create_time === 0 && norm.create_time > 0) {
+              activeHostRec.msg.create_time = norm.create_time;
+            }
+            if (!activeHostRec.msg.sender_id && norm.sender_id) {
+              activeHostRec.msg.sender_id = norm.sender_id;
+            }
             if (!activeHostRec.threadId && rawThreadId) {
               activeHostRec.threadId = rawThreadId;
             }
             activeHostRec.threadHasMore = activeHostRec.threadHasMore || r.thread_has_more === true;
             activeHostRec.threadRepliesError =
               activeHostRec.threadRepliesError || r.thread_replies_error === true;
+          }
+
+          if (threadReplies.length > 0) {
+            const pageOrder: string[] = [];
+            const seenInPage = new Set<string>();
             for (const tr of threadReplies) {
-              const prev = activeHostRec.threadReplies.find((x) => x.message_id === tr.message_id);
+              const prev = activeHostRec.replyById.get(tr.message_id);
               if (prev) {
                 if (
                   (prev.create_time > 0 && tr.create_time > 0 && prev.create_time !== tr.create_time) ||
@@ -1675,24 +1684,35 @@ export class FeishuSensor implements FreshnessProbe {
                     reason: '重叠分页话题回复数据不一致，无法确认新鲜度',
                   };
                 }
+                if (prev.create_time === 0 && tr.create_time > 0) {
+                  prev.create_time = tr.create_time;
+                }
+                if (!prev.sender_id && tr.sender_id) {
+                  prev.sender_id = tr.sender_id;
+                }
               } else {
+                activeHostRec.replyById.set(tr.message_id, tr);
                 activeHostRec.threadReplies.push(tr);
               }
+              if (!seenInPage.has(tr.message_id)) {
+                seenInPage.add(tr.message_id);
+                pageOrder.push(tr.message_id);
+              }
             }
+            activeHostRec.observedReplyPages.push(pageOrder);
           }
 
           if (afterMsgId && norm.message_id === afterMsgId) {
             anchorFound = true;
             anchorTs = activeHostRec.msg.create_time;
             anchorThreadId = activeHostRec.threadId;
-          } else if (afterMsgId && !anchorFound && activeHostRec.threadReplies.length > 0) {
-            const idxInThread = activeHostRec.threadReplies.findIndex((tr) => tr.message_id === afterMsgId);
-            if (idxInThread >= 0) {
+          } else if (afterMsgId) {
+            const anchorReply = activeHostRec.replyById.get(afterMsgId);
+            if (anchorReply) {
               anchorFound = true;
               anchorInThreadHost = activeHostRec;
-              anchorInThreadReplyIdx = idxInThread;
-              anchorInThreadMsg = activeHostRec.threadReplies[idxInThread]!;
-              anchorTs = anchorInThreadMsg.create_time;
+              anchorInThreadMsg = anchorReply;
+              anchorTs = anchorReply.create_time;
               anchorThreadId = activeHostRec.threadId;
             }
           }
@@ -1836,33 +1856,58 @@ export class FeishuSensor implements FreshnessProbe {
             }
           } else if (
             host === anchorInThreadHost &&
-            anchorInThreadReplyIdx >= 0 &&
             (reply.create_time === effectiveAnchorMsg.create_time ||
               reply.create_time === 0 ||
               effectiveAnchorMsg.create_time === 0)
           ) {
-            // Same-timestamp tie inside thread_replies: infer direction from distinct timestamps in thread_replies
-            let tAsc = 0;
-            let tDesc = 0;
-            let prevT = 0;
-            for (const tr of host.threadReplies) {
-              if (tr.create_time <= 0) continue;
-              if (prevT > 0 && tr.create_time !== prevT) {
-                if (tr.create_time > prevT) tAsc++;
-                else tDesc++;
+            // R4-10: Same-timestamp tie inside `thread_replies`: inspect EVERY observed per-page
+            // snapshot of this host containing BOTH anchor and tied self-reply (hydrated with
+            // merged timestamps/senders) so overlapping pages preserve true per-page ordering!
+            let sawLater = false;
+            let sawEarlier = false;
+            let sawAmbiguousCoOccurrence = false;
+            for (const pageIds of host.observedReplyPages) {
+              const aIdx = pageIds.indexOf(afterMsgId);
+              const rIdxPage = pageIds.indexOf(reply.message_id);
+              if (aIdx < 0 || rIdxPage < 0) continue;
+              let tAsc = 0;
+              let tDesc = 0;
+              let prevT = 0;
+              for (const id of pageIds) {
+                const tr = host.replyById.get(id);
+                if (!tr || tr.create_time <= 0) continue;
+                if (prevT > 0 && tr.create_time !== prevT) {
+                  if (tr.create_time > prevT) tAsc++;
+                  else tDesc++;
+                }
+                prevT = tr.create_time;
               }
-              prevT = tr.create_time;
+              if ((tAsc === 0 && tDesc === 0) || (tAsc > 0 && tDesc > 0)) {
+                sawAmbiguousCoOccurrence = true;
+                continue;
+              }
+              const pageNewestFirst = tDesc > 0;
+              const isLater = pageNewestFirst ? rIdxPage < aIdx : rIdxPage > aIdx;
+              if (isLater) {
+                sawLater = true;
+              } else {
+                sawEarlier = true;
+              }
             }
-            if ((tAsc === 0 && tDesc === 0) || (tAsc > 0 && tDesc > 0)) {
+            if (sawLater && sawEarlier) {
               return {
                 status: 'unavailable',
-                reason: '同毫秒话题基准消息与本人回复无法确定先后顺序，无法确认新鲜度',
+                reason: '重叠分页同时间戳回复先后顺序冲突，无法确认新鲜度',
               };
             }
-            const threadNewestFirst = tDesc > 0;
-            const isLater = threadNewestFirst ? rIdx < anchorInThreadReplyIdx : rIdx > anchorInThreadReplyIdx;
-            if (isLater) {
+            if (sawLater) {
               return { status: 'stale', reason: '你已在飞书话题中手动回复' };
+            }
+            if (!sawEarlier || sawAmbiguousCoOccurrence) {
+              return {
+                status: 'unavailable',
+                reason: '重叠分页同时间戳回复先后顺序无法确认，无法确认新鲜度',
+              };
             }
           }
         }

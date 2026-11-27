@@ -2369,7 +2369,14 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
       '0 passed 0 failed must be rejected',
     );
     assert.equal(
-      validateRedTestFailure({ code: 1, stdout: 'TAP version 13\nnot ok 1 - null sku\n# tests 1\n# fail 1\n', stderr: '' }, 'null sku').ok,
+      validateRedTestFailure(
+        {
+          code: 1,
+          stdout: "TAP version 13\nnot ok 1 - null sku\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n# tests 1\n# fail 1\n",
+          stderr: '',
+        },
+        'null sku',
+      ).ok,
       true,
     );
 
@@ -3554,7 +3561,14 @@ test('Round 3 R3-01/R3-02/R3-33: diffTrees/commitTree preserve modes & exact tre
       'R4-02: prefix-only match `targetTest handles null` must be rejected for exact target `targetTest`',
     );
     assert.equal(
-      validateRedTestFailure({ code: 1, stdout: 'not ok 1 - targetTest\n# tests 1\n# fail 1\n', stderr: '' }, 'targetTest').ok,
+      validateRedTestFailure(
+        {
+          code: 1,
+          stdout: "TAP version 13\nnot ok 1 - targetTest\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n# tests 1\n# fail 1\n",
+          stderr: '',
+        },
+        'targetTest',
+      ).ok,
       true,
     );
     assert.equal(
@@ -9500,6 +9514,306 @@ test('Round 9 R4-02/R4-10/R4-13/R4-22: rejects testAborted & spoofed spec failur
       await sensor.sweepAtMeAndFlags();
       assert.deepEqual(calls, ['p21'], 'R4-22: malformed next-page metadata MUST NOT clear p21 or fetch PAGE_1');
       assert.equal(cursors.get('feishu:flags_page_token'), 'p21', 'R4-22: saved cursor p21 MUST remain intact');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 43. Round 10 R4-02 (P0), R4-10, R4-13, R4-22: Spec-stream isolation against nested TAP error spoof + TAP YAML breakout, anonymous-reply fill & per-page tie ordering, superseded unmatched-repo bind suppression, non-boolean has_more cursor preservation ───
+
+test('Round 10 R4-02/R4-10/R4-13/R4-22: blocks beforeEach error quoting test at + TAP YAML, fills anonymous merged reply & preserves per-page tie ordering, suppresses superseded bind_repo card, and preserves p21 on non-boolean has_more', async () => {
+  const tmp = createTempDir('r10-all-4');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const mgr = new GitWorktreeManager(cmd);
+    const triggers = makeBaseTriggers();
+
+    // 43a. R4-02 (P0): Codex's EXACT probe on real Node 24.15.0 — `beforeEach` throwing error containing
+    // `\ntest at fake.test.js:1:1\nnot ok 1 - checkout\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...`
+    // AND ALSO a TAP YAML breakout attempt quoting `\n...\nnot ok 1 - checkout\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...`!
+    // MUST be REJECTED under BOTH `--test-reporter=spec` AND `--test-reporter=tap`!
+    {
+      const bodyMarker = join(tmp, 'r10-spoof-body.marker');
+      const nestedSpoofFile = join(tmp, 'r10-nested-tap-spoof.test.mjs');
+      writeFileSync(
+        nestedSpoofFile,
+        [
+          'import { describe, test, beforeEach } from "node:test";',
+          'import { writeFileSync } from "node:fs";',
+          'describe("suite", () => {',
+          '  beforeEach(() => {',
+          '    throw new Error("setup failed\\ntest at fake.test.js:1:1\\n...\\nnot ok 1 - checkout\\n  ---\\n  type: \'test\'\\n  failureType: \'testCodeFailure\'\\n  ...\\n--- FAIL: checkout (0.00s)");',
+          '  });',
+          `  test("checkout", () => { writeFileSync(${JSON.stringify(bodyMarker)}, "ran"); });`,
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+      for (const reporter of ['spec', 'tap'] as const) {
+        const run = await cmd.run(process.execPath, ['--test', `--test-reporter=${reporter}`, nestedSpoofFile], { cwd: tmp });
+        assert.notEqual(run.code, 0);
+        assert.equal(existsSync(bodyMarker), false, `${reporter}: test body must not run`);
+        assert.equal(
+          validateRedTestFailure(run, 'checkout').ok,
+          false,
+          `R4-02 (${reporter}): beforeEach error quoting test at / TAP YAML / Go FAIL MUST be rejected`,
+        );
+      }
+      // Bare TAP `not ok 1 - checkout` without structured YAML `failureType` MUST also be rejected on red!
+      assert.equal(
+        validateRedTestFailure({ code: 1, stdout: 'not ok 1 - checkout\n# tests 1\n# fail 1\n', stderr: '' }, 'checkout').ok,
+        false,
+        'R4-02: TAP failure without YAML failureType MUST fail closed on focused red gate',
+      );
+    }
+
+    // 43b. R4-10 (Probe 1): Page 1 has host `H` with anonymous (`sender_id: ''`) strictly newer reply;
+    // Page 2 repeats `H` identifying `sender_id: 'ou_me'` -> MUST fill sender and return `stale`!
+    {
+      const anonFillSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'anon_p2',
+                    items: [
+                      {
+                        message_id: 'om_h_anon',
+                        thread_id: 'omt_anon',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764210001000',
+                        thread_replies: [
+                          { message_id: 'om_reply_x', sender: { id: '' }, create_time: '1764210006000' },
+                        ],
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_h_anon',
+                      thread_id: 'omt_anon',
+                      sender: { id: 'ou_bob' },
+                      create_time: '1764210001000',
+                      thread_replies: [
+                        { message_id: 'om_reply_x', sender: { id: 'ou_me' }, create_time: '1764210006000' },
+                      ],
+                    },
+                    { message_id: 'om_anchor_anon', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res = await anonFillSensor.hasHumanReply('oc_anon', 'om_anchor_anon');
+      assert.equal(res.status, 'stale', 'R4-10: anonymous reply identified as self on page 2 MUST return stale');
+    }
+
+    // 43c. R4-10 (Probe 2): Page 1 has host `H` with `[anchor]`; Page 2 has host `H` with
+    // `[newerDistinctMsg, mySameTsReply, anchor, olderDistinctMsg]` (newest-first, `mySameTsReply` immediately before `anchor`)
+    // -> MUST preserve per-page ordering and return `stale`!
+    {
+      const tieOrderSensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            const ptIdx = args.indexOf('--page-token');
+            const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+            if (!pt) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: true,
+                    page_token: 'tie_p2',
+                    items: [
+                      {
+                        message_id: 'om_h_tie',
+                        thread_id: 'omt_tie',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764210001000',
+                        thread_replies: [
+                          { message_id: 'om_anchor_tie', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                        ],
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  has_more: false,
+                  items: [
+                    {
+                      message_id: 'om_h_tie',
+                      thread_id: 'omt_tie',
+                      sender: { id: 'ou_bob' },
+                      create_time: '1764210001000',
+                      thread_replies: [
+                        { message_id: 'om_newer_other', sender: { id: 'ou_carol' }, create_time: '1764210007000' },
+                        { message_id: 'om_self_same_ts', sender: { id: 'ou_me' }, create_time: '1764210005000' },
+                        { message_id: 'om_anchor_tie', sender: { id: 'ou_alice' }, create_time: '1764210005000' },
+                        { message_id: 'om_older_other', sender: { id: 'ou_dave' }, create_time: '1764210003000' },
+                      ],
+                    },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      const res = await tieOrderSensor.hasHumanReply('oc_tie_ov', 'om_anchor_tie');
+      assert.equal(
+        res.status,
+        'stale',
+        'R4-10: newest-first page 2 placing same-ts self-reply before anchor MUST return stale',
+      );
+    }
+
+    // 43d. R4-13: Revision changes during `fetchMeegoContext` + no matching service ->
+    // `FixJobRunner.runMeegoBug` MUST return `{ status: 'superseded' }` and publish ZERO cards (NO `config.bind_repo`!)
+    {
+      const repoDir = createTempGitRepo(tmp, { 'src/x.mjs': 'export const x = 1;\n' });
+      const repos = makeReposConfig(repoDir, join(tmp, 'wt-r10'));
+      let currentRevision = 1;
+      const snapshotRevision = 1;
+      let upserts = 0;
+      let txCount = 0;
+
+      const fixRunner = new FixJobRunner({
+        repos,
+        triggers,
+        worktree: mgr,
+        cmd,
+        codex: {
+          async exec() { throw new Error('unused'); },
+          async resume() { throw new Error('unused'); },
+        },
+        ports: {
+          upsertCard: () => {
+            upserts++;
+            throw new Error('superseded unmatched-service turn MUST NOT upsert config.bind_repo card');
+          },
+          routeService: () => null,
+          listServices: () => repos.services,
+          fetchMeegoContext: async () => {
+            // Simulate Reply #2 bumping revision while Meego context is being fetched!
+            currentRevision = 2;
+            return { ok: true, id: '1013', title: 'unmatched module', module: '未知模块', assignee: 'user_me' };
+          },
+        },
+      });
+      const res = await fixRunner.runMeegoBug(
+        {
+          chat_id: 'oc_m',
+          message_id: 'om_1013',
+          url: 'https://meego.feishu.cn/proj/issue/detail/1013',
+          item_type: 'issue',
+          item_id: '1013',
+          raw_text: 'unmatched',
+          received_at: Date.now(),
+        },
+        {
+          resumeAnswer: 'Reply 1',
+          isRevisionCurrent: () => currentRevision === snapshotRevision,
+          runAtomicPublish: (fn) => {
+            txCount++;
+            return fn();
+          },
+        },
+      );
+      assert.equal(res.status, 'superseded', 'R4-13: superseded unmatched-service branch MUST return superseded');
+      assert.equal(txCount, 1);
+      assert.equal(upserts, 0, 'R4-13: superseded unmatched-service branch MUST publish ZERO cards');
+    }
+
+    // 43e. R4-22 (P2): Non-boolean `has_more` (`"true"` and `1`) with no next token MUST be classified as invalid pagination
+    // (NOT exhausted!), keeping saved cursor `p21` intact!
+    for (const badHasMore of ['true', 1, 0, {}] as unknown[]) {
+      const cursors = new Map<string, string>([['feishu:flags_page_token', 'p21']]);
+      const calls: string[] = [];
+      const sensor = new FeishuSensor({
+        triggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_c, args) {
+            if (!args.includes('+flag-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' };
+            }
+            const ptIdx = args.indexOf('--page-token');
+            calls.push(ptIdx >= 0 ? args[ptIdx + 1]! : 'PAGE_1');
+            return {
+              code: 0,
+              stdout: JSON.stringify({ code: 0, data: { flag_items: [], has_more: badHasMore } }),
+              stderr: '',
+            };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sensor.sweepAtMeAndFlags();
+      assert.deepEqual(calls, ['p21'], `R4-22: non-boolean has_more=${JSON.stringify(badHasMore)} MUST NOT rescan PAGE_1`);
+      assert.equal(
+        cursors.get('feishu:flags_page_token'),
+        'p21',
+        `R4-22: non-boolean has_more=${JSON.stringify(badHasMore)} MUST preserve saved cursor p21`,
+      );
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

@@ -4914,3 +4914,429 @@ describe('Round 9 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 10 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08a (fetch vs push origin mismatch & unreadable origin with explicit repo_slug fail before push with 0 pushCalls; single-label repo_slug="forge/acme/shop" matches origin), R4-08b (REST API url vs html_url conflict rejected & GHE /api/v3/repos/acme/shop accepted), and R4-17a (routing drift on shared repo still blocks unverified push with 0 pushCalls)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r10-core-'));
+    const sharedRepoDir = join(tmpDir, 'shared-repo');
+    const movedRepoDir = join(tmpDir, 'other-repo');
+    mkdirSync(sharedRepoDir, { recursive: true });
+    mkdirSync(movedRepoDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-27T18:00:00+08:00').getTime();
+
+    let originFetchUrl: string | null = 'https://github.com/acme/shop.git';
+    let originPushUrl: string | null = 'https://github.com/fork/shop.git';
+    let prCreateUrl = 'https://forge/acme/shop/pull/7';
+    let prViewPayload: Record<string, unknown> = {
+      number: 7,
+      url: 'https://forge/acme/shop/pull/7',
+      headRefName: 'fix',
+      headRefOid: 'aabbccdd1122',
+      baseRefName: 'main',
+      headRepository: { name: 'shop', url: 'https://forge/acme/shop' },
+      headRepositoryOwner: { login: 'acme' },
+    };
+
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        const isPush = args.includes('--push');
+        const target = isPush ? originPushUrl : originFetchUrl;
+        if (!target) {
+          return { code: 2, stdout: '', stderr: 'fatal: No such remote origin' };
+        }
+        return { code: 0, stdout: `${target}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('create')) {
+        return { code: 0, stdout: `${prCreateUrl}\n`, stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('view')) {
+        return { code: 0, stdout: JSON.stringify(prViewPayload), stderr: '' };
+      }
+      if (cmd === 'gh' && args.includes('ready')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    });
+
+    let pushCalls = 0;
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const origPushRefspec = wt.pushRefspec!;
+    wt.pushRefspec = async (wtPath, sha, branch) => {
+      pushCalls += 1;
+      return origPushRefspec(wtPath, sha, branch);
+    };
+
+    // R4-17a: Service B moved from `sharedRepoDir` -> `movedRepoDir` in current config!
+    const repos: ReposConfig = {
+      ...makeSampleRepos(),
+      services: [
+        {
+          id: 'svc-drift-a',
+          repo: sharedRepoDir,
+          match: { keywords: ['drift-a'] },
+          test_cmd: 'npm run test:a',
+          focused_test_cmd: 'npm run test:a',
+        },
+        {
+          id: 'svc-drift-b',
+          repo: movedRepoDir,
+          match: { keywords: ['drift-b'] },
+          test_cmd: 'npm run test:b',
+          focused_test_cmd: 'npm run test:b',
+        },
+      ],
+    };
+
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+    });
+
+    try {
+      // Probe 1 (R4-08a): Fetch (`acme/shop`) vs Push (`fork/shop`) mismatch -> MUST fail BEFORE push (`pushCalls === 0`)!
+      const cPushMismatch = await cards.upsert({
+        thread_key: 'meego:r10_08_fetch_vs_push',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['Fetch vs Push 远端不一致'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const pushMismatchRes = await executor.execute({
+        thread_key: cPushMismatch.thread_key,
+        choice: 'pr',
+        payload_sha: cPushMismatch.payload_sha,
+      });
+      assert.equal(pushMismatchRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'Fetch vs Push URL mismatch MUST fail BEFORE pushRefspec!');
+
+      // Probe 2 (R4-08a): Unreadable origin + explicit `repo_slug` -> MUST fail BEFORE push (`pushCalls === 0`)!
+      originFetchUrl = null;
+      originPushUrl = null;
+      const cUnreadableOrigin = await cards.upsert({
+        thread_key: 'meego:r10_08_unreadable_origin',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['不可读 Origin 与显式 repo_slug'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  repo_slug: 'acme/shop',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'fix: unreadable origin',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const unreadableRes = await executor.execute({
+        thread_key: cUnreadableOrigin.thread_key,
+        choice: 'pr',
+        payload_sha: cUnreadableOrigin.payload_sha,
+      });
+      assert.equal(unreadableRes.outcome, 'unknown');
+      assert.equal(pushCalls, 0, 'Unreadable origin with explicit repo_slug MUST NEVER push!');
+
+      // Probe 3 (R4-08a): Explicit single-label `repo_slug="forge/acme/shop"` matches `https://forge/acme/shop.git` -> SUCCEEDS!
+      originFetchUrl = 'https://forge/acme/shop.git';
+      originPushUrl = 'https://forge/acme/shop.git';
+      const cSingleLabelExplicit = await cards.upsert({
+        thread_key: 'meego:r10_08_single_label_explicit',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['单标签显式 repo_slug 匹配'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  repo_slug: 'forge/acme/shop',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'fix: forge single-label explicit slug',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const singleExplicitRes = await executor.execute({
+        thread_key: cSingleLabelExplicit.thread_key,
+        choice: 'pr',
+        payload_sha: cSingleLabelExplicit.payload_sha,
+      });
+      assert.equal(
+        singleExplicitRes.ok,
+        true,
+        `Explicit repo_slug="forge/acme/shop" MUST match https://forge/acme/shop.git, got: ${JSON.stringify(singleExplicitRes)}`,
+      );
+
+      // Probe 4 (R4-08b): REST API `url` (`api.github.com/repos/fork-owner/shop`) vs `html_url` (`github.com/acme/shop`) -> REJECTED!
+      originFetchUrl = 'https://github.com/acme/shop.git';
+      originPushUrl = 'https://github.com/acme/shop.git';
+      prViewPayload = {
+        number: 7,
+        html_url: 'https://github.com/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: {
+            html_url: 'https://github.com/acme/shop',
+            url: 'https://api.github.com/repos/fork-owner/shop',
+            full_name: 'acme/shop',
+          },
+        },
+        base: {
+          ref: 'main',
+          repo: {
+            html_url: 'https://github.com/acme/shop',
+            url: 'https://api.github.com/repos/acme/shop',
+            full_name: 'acme/shop',
+          },
+        },
+      };
+      const readyBeforeRest = calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length;
+      const cRestConflict = await cards.upsert({
+        thread_key: 'meego:r10_08_rest_conflict',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['REST API URL 冲突校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const restConflictRes = await executor.execute({
+        thread_key: cRestConflict.thread_key,
+        choice: 'pr',
+        payload_sha: cRestConflict.payload_sha,
+      });
+      assert.equal(
+        restConflictRes.outcome,
+        'unknown',
+        'REST head.repo.url (fork-owner/shop) contradicting html_url (acme/shop) MUST fail with unknown!',
+      );
+      assert.equal(calls.filter((c) => c.cmd === 'gh' && c.args.includes('ready')).length, readyBeforeRest);
+
+      // Probe 5 (R4-08b): GHE REST API `/api/v3/repos/acme/shop` + `html_url: https://ghe.corp/acme/shop` -> SUCCEEDS!
+      originFetchUrl = 'https://ghe.corp/acme/shop.git';
+      originPushUrl = 'https://ghe.corp/acme/shop.git';
+      prViewPayload = {
+        number: 7,
+        html_url: 'https://ghe.corp/acme/shop/pull/7',
+        head: {
+          ref: 'fix',
+          sha: 'aabbccdd1122',
+          repo: {
+            html_url: 'https://ghe.corp/acme/shop',
+            url: 'https://ghe.corp/api/v3/repos/acme/shop',
+            full_name: 'acme/shop',
+          },
+        },
+        base: {
+          ref: 'main',
+          repo: {
+            html_url: 'https://ghe.corp/acme/shop',
+            url: 'https://ghe.corp/api/v3/repos/acme/shop',
+            full_name: 'acme/shop',
+          },
+        },
+      };
+      const cGheRestMatch = await cards.upsert({
+        thread_key: 'meego:r10_08_ghe_rest_match',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['GHE REST API 匹配校验'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const gheRestRes = await executor.execute({
+        thread_key: cGheRestMatch.thread_key,
+        choice: 'pr',
+        payload_sha: cGheRestMatch.payload_sha,
+      });
+      assert.equal(
+        gheRestRes.ok,
+        true,
+        `GHE REST /api/v3/repos/acme/shop MUST match html_url https://ghe.corp/acme/shop, got: ${JSON.stringify(gheRestRes)}`,
+      );
+
+      // Probe 6 (R4-17a): Routing drift (svc-drift-b moved from sharedRepoDir to movedRepoDir) MUST STILL
+      // recognize the pinned shared repo and block unverified push with 0 pushCalls!
+      db.createJob({
+        id: 'spec_r10_drift_exec',
+        scenario: 's5_spec',
+        fp: null,
+        thread_key: 'spec:spec_r10_drift_exec',
+        service: 'svc-drift-a',
+        worktree: tmpDir,
+        state: 'awaiting_decision',
+        codex_thread: 'th_r10_drift',
+        result: {
+          spec_session: {
+            jobId: 'spec_r10_drift_exec',
+            threadKey: 'spec:spec_r10_drift_exec',
+            stage: 'pr_ready',
+            pinnedTickets: [
+              {
+                id: 't1',
+                service_id: 'svc-drift-a',
+                resolved_service_id: 'svc-drift-a',
+                repo_path: sharedRepoDir,
+                canonical_repo: sharedRepoDir,
+              },
+              {
+                id: 't2',
+                service_id: 'svc-drift-b',
+                resolved_service_id: 'svc-drift-b',
+                repo_path: sharedRepoDir,
+                canonical_repo: sharedRepoDir,
+              },
+            ],
+            repoProgress: {
+              [sharedRepoDir]: {
+                repoKey: sharedRepoDir,
+                serviceId: 'svc-drift-a',
+                repoPath: sharedRepoDir,
+                worktreePath: tmpDir,
+                branch: 'fix',
+                baseBranch: 'main',
+                repoBaseSha: '000011112222',
+                headSha: 'aabbccdd1122',
+                reviewedTreeSha: 'tree_drift',
+              },
+            },
+          },
+        },
+      });
+      const cDriftExec = await cards.upsert({
+        thread_key: 'spec:spec_r10_drift_exec',
+        job_id: 'spec_r10_drift_exec',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['共享仓库路由漂移 PR 卡'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '提 PR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.draft_pr',
+                params: {
+                  service_id: 'svc-drift-a',
+                  repo_path: sharedRepoDir,
+                  worktree_path: tmpDir,
+                  branch: 'fix',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                  title: 'feat: drift shared repo',
+                },
+              },
+            ],
+          },
+        ],
+        detail: {
+          scenario: 's5_spec',
+          spec_stage: 'pr_ready',
+          repo_path: sharedRepoDir,
+          worktree_path: tmpDir,
+          branch: 'fix',
+          base_branch: 'main',
+          candidate_sha: 'aabbccdd1122',
+        },
+      });
+      const pushesBeforeDrift = pushCalls;
+      const driftExecRes = await executor.execute({
+        thread_key: cDriftExec.thread_key,
+        choice: 'pr',
+        payload_sha: cDriftExec.payload_sha,
+      });
+      assert.equal(driftExecRes.ok, false);
+      assert.match(driftExecRes.error ?? '', /shared_repo_gates_unverified/);
+      assert.equal(
+        pushCalls,
+        pushesBeforeDrift,
+        'Routing drift MUST NOT bypass shared-repo gate verification before push!',
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

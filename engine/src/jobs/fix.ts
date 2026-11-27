@@ -841,6 +841,19 @@ function parseExecutedTestOutcomes(output: string): {
   let goJsonPackagePasses = 0;
   const lines = output.split(/\r?\n/);
 
+  // R4-02: Stream-level format isolation!
+  // Detect a Node spec-reporter stream at the stream level (never letting indented error text like
+  // `"  TAP version 13\nnot ok 1 - checkout"` disable detection!). When `isNodeSpecStream` is true,
+  // SKIP all non-spec parsers (Go, TAP, Pytest, Cargo, Jest) for every line in that stream so a
+  // `beforeEach` error quoting nested test output can NEVER spoof an independent failure!
+  const firstNonEmptyLine = lines.find((l) => l.trim().length > 0) ?? '';
+  const startsWithTapVersion = /^TAP version 1[34]\b/.test(firstNonEmptyLine);
+  const isNodeSpecStream =
+    !startsWithTapVersion &&
+    (/^✖\s+failing tests:?$/m.test(output) ||
+      /^ℹ\s+tests\s+\d+/m.test(output) ||
+      /^\s*▶\s+\S/m.test(output));
+
   // TAP subtest & Node spec-reporter nesting state
   const activeTapSubtestIndents = new Set<number>();
   const tapIndentsWithChildren = new Set<number>();
@@ -850,7 +863,7 @@ function parseExecutedTestOutcomes(output: string): {
   const specIndentsWithChildren = new Set<number>();
   let inSpecFailingSection = false;
   let hasSpecFailingSection = false;
-  let hasNodeSpecMarkers = false;
+  let hasNodeSpecMarkers = isNodeSpecStream;
   const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -859,157 +872,143 @@ function parseExecutedTestOutcomes(output: string): {
     if (!trimmed) continue;
     const indent = rawLine.length - rawLine.trimStart().length;
 
-    // 1. Go `-json` event line
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const ev = JSON.parse(trimmed) as Record<string, unknown>;
-        const action = typeof ev.Action === 'string' ? ev.Action.toLowerCase() : '';
-        const testName = typeof ev.Test === 'string' ? ev.Test.trim() : '';
-        if (testName) {
-          if (action === 'pass') {
-            outcomes.push({ runner: 'go', name: testName, status: 'pass' });
-          } else if (action === 'fail') {
-            outcomes.push({ runner: 'go', name: testName, status: 'fail' });
-          } else if (action === 'skip') {
-            outcomes.push({ runner: 'go', name: testName, status: 'skip' });
+    if (!isNodeSpecStream) {
+      // 1. Go `-json` event line
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const ev = JSON.parse(trimmed) as Record<string, unknown>;
+          const action = typeof ev.Action === 'string' ? ev.Action.toLowerCase() : '';
+          const testName = typeof ev.Test === 'string' ? ev.Test.trim() : '';
+          if (testName) {
+            if (action === 'pass') {
+              outcomes.push({ runner: 'go', name: testName, status: 'pass' });
+            } else if (action === 'fail') {
+              outcomes.push({ runner: 'go', name: testName, status: 'fail' });
+            } else if (action === 'skip') {
+              outcomes.push({ runner: 'go', name: testName, status: 'skip' });
+            }
+            continue;
+          } else if (action === 'pass' && typeof ev.Package === 'string') {
+            goJsonPackagePasses++;
+            continue;
           }
-          continue;
-        } else if (action === 'pass' && typeof ev.Package === 'string') {
-          goJsonPackagePasses++;
-          continue;
+        } catch {
+          // not JSON; fall through to line parsers
         }
-      } catch {
-        // not JSON; fall through to line parsers
       }
-    }
 
-    // 2. Go `-v` lines: `--- FAIL: TestName (0.00s)`, `--- PASS: TestName (0.00s)`, `--- SKIP: TestName (0.00s)`
-    const goMatch = trimmed.match(/^---\s*(PASS|FAIL|SKIP):\s*(\S+)(?:\s+\([^)]*\))?$/);
-    if (goMatch) {
-      const kind = goMatch[1]!;
-      const name = goMatch[2]!;
-      outcomes.push({
-        runner: 'go',
-        name,
-        status: kind === 'PASS' ? 'pass' : kind === 'FAIL' ? 'fail' : 'skip',
-      });
-      continue;
-    }
-
-    // 3a. TAP `# Subtest: <name>` header & subtest plan `1..N`
-    if (/^#\s*Subtest:\s*/.test(trimmed)) {
-      for (const parentIndent of activeTapSubtestIndents) {
-        if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+      // 2. Go `-v` lines: `--- FAIL: TestName (0.00s)`, `--- PASS: TestName (0.00s)`, `--- SKIP: TestName (0.00s)`
+      const goMatch = trimmed.match(/^---\s*(PASS|FAIL|SKIP):\s*(\S+)(?:\s+\([^)]*\))?$/);
+      if (goMatch) {
+        const kind = goMatch[1]!;
+        const name = goMatch[2]!;
+        outcomes.push({
+          runner: 'go',
+          name,
+          status: kind === 'PASS' ? 'pass' : kind === 'FAIL' ? 'fail' : 'skip',
+        });
+        continue;
       }
-      activeTapSubtestIndents.add(indent);
-      tapIndentsWithChildren.delete(indent);
-      continue;
-    }
-    if (/^1\.\.\d+$/.test(trimmed)) {
-      for (const parentIndent of activeTapSubtestIndents) {
-        if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+
+      // 3a. TAP `# Subtest: <name>` header & subtest plan `1..N`
+      if (/^#\s*Subtest:\s*/.test(trimmed)) {
+        for (const parentIndent of activeTapSubtestIndents) {
+          if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+        }
+        activeTapSubtestIndents.add(indent);
+        tapIndentsWithChildren.delete(indent);
+        continue;
       }
-      continue;
-    }
-
-    // 3b. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name` + attached YAML diagnostic block (`  ---` ... `  ...`)
-    const tapMatch = trimmed.match(/^(not ok|ok)\s+\d+(?:\s*-\s*|\s+)(.+)$/);
-    if (tapMatch) {
-      for (const parentIndent of activeTapSubtestIndents) {
-        if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+      if (/^1\.\.\d+$/.test(trimmed)) {
+        for (const parentIndent of activeTapSubtestIndents) {
+          if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+        }
+        continue;
       }
-      const hasIndentedChildren = tapIndentsWithChildren.has(indent);
-      tapIndentsWithChildren.delete(indent);
-      activeTapSubtestIndents.delete(indent);
 
-      const isOk = tapMatch[1] === 'ok';
-      const rest = tapMatch[2]!.trim();
-      const directiveMatch = rest.match(/^(.*?)\s*#\s*(SKIP|TODO)\b/i);
-      const rawName = directiveMatch ? directiveMatch[1]!.trim() : rest;
-      const cleanName = stripTrailingTiming(rawName);
+      // 3b. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name` + attached YAML diagnostic block (`  ---` ... `  ...`)
+      const tapMatch = trimmed.match(/^(not ok|ok)\s+\d+(?:\s*-\s*|\s+)(.+)$/);
+      if (tapMatch) {
+        for (const parentIndent of activeTapSubtestIndents) {
+          if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
+        }
+        const hasIndentedChildren = tapIndentsWithChildren.has(indent);
+        tapIndentsWithChildren.delete(indent);
+        activeTapSubtestIndents.delete(indent);
 
-      // Parse optional TAP YAML diagnostic block directly following this TAP line
-      let hasYamlBlock = false;
-      let yamlType = '';
-      let yamlFailureType = '';
-      let yamlError = '';
-      const yamlStackLines: string[] = [];
-      let inYamlStack = false;
-      let yamlSkip = false;
-      let yamlTodo = false;
+        const isOk = tapMatch[1] === 'ok';
+        const rest = tapMatch[2]!.trim();
+        const directiveMatch = rest.match(/^(.*?)\s*#\s*(SKIP|TODO)\b/i);
+        const rawName = directiveMatch ? directiveMatch[1]!.trim() : rest;
+        const cleanName = stripTrailingTiming(rawName);
 
-      const nextLine = lines[i + 1];
-      if (nextLine !== undefined && /^\s*---\s*$/.test(nextLine)) {
-        const yamlIndent = nextLine.length - nextLine.trimStart().length;
-        if (yamlIndent > indent) {
-          hasYamlBlock = true;
-          let j = i + 2;
-          while (j < lines.length) {
-            const yRaw = lines[j]!;
-            const yTrim = yRaw.trim();
-            const yInd = yRaw.length - yRaw.trimStart().length;
-            if (/^\.\.\.$/.test(yTrim) && yInd <= yamlIndent + 2) {
-              i = j;
-              break;
-            }
-            if (yTrim && yInd <= indent) {
-              i = j - 1;
-              break;
-            }
-            if (yInd === yamlIndent) {
-              inYamlStack = false;
-              const typeM = yTrim.match(/^type:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
-              if (typeM?.[1]) yamlType = typeM[1].toLowerCase();
-              const failTypeM = yTrim.match(/^failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
-              if (failTypeM?.[1]) yamlFailureType = failTypeM[1].toLowerCase();
-              const errM = yTrim.match(/^error:\s*(.+)$/);
-              if (errM?.[1]) yamlError = errM[1].trim();
-              if (/^stack:\s*/.test(yTrim)) {
-                inYamlStack = true;
-                const inlineStack = yTrim.replace(/^stack:\s*(?:\|-?|>?-?)?\s*/, '').trim();
-                if (inlineStack) yamlStackLines.push(inlineStack);
+        // Parse optional TAP YAML diagnostic block directly following this TAP line
+        let hasYamlBlock = false;
+        let yamlType = '';
+        let yamlFailureType = '';
+        let yamlSkip = false;
+        let yamlTodo = false;
+
+        const nextLine = lines[i + 1];
+        if (nextLine !== undefined && /^\s*---\s*$/.test(nextLine)) {
+          const yamlIndent = nextLine.length - nextLine.trimStart().length;
+          if (yamlIndent > indent) {
+            hasYamlBlock = true;
+            let j = i + 2;
+            while (j < lines.length) {
+              const yRaw = lines[j]!;
+              const yTrim = yRaw.trim();
+              const yInd = yRaw.length - yRaw.trimStart().length;
+              // R4-02: Real TAP YAML closing `...` sits at EXACT `yamlIndent` (NOT `yamlIndent + 2`,
+              // which is the indentation of multiline `error: |-` bodies that might quote `...`!)
+              if (/^\.\.\.$/.test(yTrim) && yInd === yamlIndent) {
+                i = j;
+                break;
               }
-              const skipM = yTrim.match(/^skip:\s*(.+)$/);
-              if (skipM?.[1] && !/^(?:false|null|~|''|"")$/i.test(skipM[1].trim())) yamlSkip = true;
-              const todoM = yTrim.match(/^todo:\s*(.+)$/);
-              if (todoM?.[1] && !/^(?:false|null|~|''|"")$/i.test(todoM[1].trim())) yamlTodo = true;
-            } else if (inYamlStack && yInd > yamlIndent && yTrim) {
-              yamlStackLines.push(yTrim);
+              if (yTrim && yInd <= indent) {
+                i = j - 1;
+                break;
+              }
+              if (yInd === yamlIndent) {
+                const typeM = yTrim.match(/^type:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
+                if (typeM?.[1]) yamlType = typeM[1].toLowerCase();
+                const failTypeM = yTrim.match(/^failureType:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/);
+                if (failTypeM?.[1]) yamlFailureType = failTypeM[1].toLowerCase();
+                const skipM = yTrim.match(/^skip:\s*(.+)$/);
+                if (skipM?.[1] && !/^(?:false|null|~|''|"")$/i.test(skipM[1].trim())) yamlSkip = true;
+                const todoM = yTrim.match(/^todo:\s*(.+)$/);
+                if (todoM?.[1] && !/^(?:false|null|~|''|"")$/i.test(todoM[1].trim())) yamlTodo = true;
+              }
+              j++;
             }
-            j++;
+            if (j >= lines.length) i = lines.length - 1;
           }
-          if (j >= lines.length) i = lines.length - 1;
         }
+
+        const isSuite =
+          yamlType === 'suite' || yamlFailureType === 'subtestsfailed' || hasIndentedChildren;
+        const isFileLevel =
+          yamlType === 'file' ||
+          yamlFailureType === 'filefailure' ||
+          isLikelyTestFileName(cleanName);
+        // R4-02: Strict ALLOW-LIST requiring structured TAP YAML `failureType` on EVERY `node_tap`
+        // red failure (`!isOk`): missing YAML block OR `yamlFailureType` outside
+        // `CONFIRMED_NODE_BODY_FAILURE_TYPES` (`testcodefailure` / `assertionerror`) is rejected!
+        const isHookOrCancelled = !isOk
+          ? !hasYamlBlock || !CONFIRMED_NODE_BODY_FAILURE_TYPES.has(yamlFailureType)
+          : false;
+        const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
+
+        outcomes.push({
+          runner: 'node_tap',
+          name: cleanName,
+          status: isSkip ? 'skip' : isOk ? 'pass' : 'fail',
+          isFileLevel,
+          isSuite,
+          isHookOrCancelled,
+        });
+        continue;
       }
-
-      const isSuite =
-        yamlType === 'suite' || yamlFailureType === 'subtestsfailed' || hasIndentedChildren;
-      const isFileLevel =
-        yamlType === 'file' ||
-        yamlFailureType === 'filefailure' ||
-        isLikelyTestFileName(cleanName);
-      // R4-02: Strict ALLOW-LIST for Node TAP YAML failure blocks!
-      // On failing TAP outcomes with YAML diagnostics, REQUIRE `yamlFailureType` to be in
-      // `CONFIRMED_NODE_BODY_FAILURE_TYPES` (`testcodefailure` / `assertionerror`). Any other
-      // `failureType` (`testAborted`, `hookFailed`, `cancelled`, `cancelledByParent`, `parent`,
-      // `subtestsFailed`, `fileFailure`, `testTimeoutFailure`, or missing) is rejected!
-      const yamlStack = yamlStackLines.join('\n');
-      const isHookOrCancelled = !isOk
-        ? hasYamlBlock
-          ? !CONFIRMED_NODE_BODY_FAILURE_TYPES.has(yamlFailureType)
-          : NODE_CANCELLED_MSG_PATTERN.test(yamlError) || NODE_HOOK_STACK_PATTERN.test(yamlStack)
-        : false;
-      const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
-
-      outcomes.push({
-        runner: 'node_tap',
-        name: cleanName,
-        status: isSkip ? 'skip' : isOk ? 'pass' : 'fail',
-        isFileLevel,
-        isSuite,
-        isHookOrCancelled,
-      });
-      continue;
     }
 
     // 4a. `node --test` spec reporter suite header (`▶ suite`), info summary (`ℹ tests`), or location (`test at `)
@@ -1136,6 +1135,10 @@ function parseExecutedTestOutcomes(output: string): {
       if (!inSpecFailingSection && !isPass && !isSkipDirective) {
         specTreeOutcomes.push({ idx, hasTiming, hasDetail: hasDetailBlock });
       }
+      continue;
+    }
+
+    if (isNodeSpecStream) {
       continue;
     }
 
@@ -3632,23 +3635,25 @@ export class FixJobRunner {
       });
 
     if (!service) {
-      const card = this.surfaceChooseRepoCard({
-        jobId,
-        scenario: 's3_meego',
-        threadKey,
-        headline: `【Meego·${truncate(title, 16)}】未匹配到仓库`,
-        matchField: moduleName ? 'meego_modules' : 'keywords',
-        matchValue: moduleName || truncate(title, 12),
-        why: 'Meego 模块未在 repos.yaml 配置映射',
-        resumePayload: {
-          push,
-          channel: opts.channel,
-          resumeAnswer: opts.resumeAnswer,
-          existingThread: opts.existingThread,
-        },
+      return publishActionableIfCurrent(undefined, () => {
+        const card = this.surfaceChooseRepoCard({
+          jobId,
+          scenario: 's3_meego',
+          threadKey,
+          headline: `【Meego·${truncate(title, 16)}】未匹配到仓库`,
+          matchField: moduleName ? 'meego_modules' : 'keywords',
+          matchValue: moduleName || truncate(title, 12),
+          why: 'Meego 模块未在 repos.yaml 配置映射',
+          resumePayload: {
+            push,
+            channel: opts.channel,
+            resumeAnswer: opts.resumeAnswer,
+            existingThread: opts.existingThread,
+          },
+        });
+        this.ports.updateJob?.(jobId, { state: 'awaiting_decision', heartbeat_at: this.now() });
+        return { status: 'unmatched_repo', job_id: jobId, thread_key: threadKey, card: card ?? undefined };
       });
-      this.ports.updateJob?.(jobId, { state: 'awaiting_decision', heartbeat_at: this.now() });
-      return { status: 'unmatched_repo', job_id: jobId, thread_key: threadKey, card: card ?? undefined };
     }
 
     const repoPath = expandHomePath(service.repo);
@@ -3689,30 +3694,32 @@ export class FixJobRunner {
     // fail closed with `saved_repo_root_mismatch` and preserve `savedRepoRoot`!
     if (savedRepoRoot && expectedRepoRoot !== savedRepoRoot) {
       const reason = `既有 S3 仓库根路径已变更（期望 ${savedRepoRoot}，当前 ${expectedRepoRoot}），拒绝在重映射仓库中恢复`;
-      const card = this.surfaceReportCard({
-        jobId,
-        scenario: 's3_meego',
-        threadKey,
-        subject: `Meego·${truncate(title, 14)}`,
-        reason: '仓库映射已变更，停止恢复',
-        hypotheses: ['repos.yaml 中该服务已重新指向其他仓库路径'],
-        evidence: [reason],
-        minimalAsk: '请核对 repos.yaml 仓库映射后重新发起排查',
-        worktreePath,
-        codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
-        why: '拒绝在不同仓库根目录恢复既有 S3 任务或覆写 repo_root',
-        extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+      return publishActionableIfCurrent(worktreePath, () => {
+        const card = this.surfaceReportCard({
+          jobId,
+          scenario: 's3_meego',
+          threadKey,
+          subject: `Meego·${truncate(title, 14)}`,
+          reason: '仓库映射已变更，停止恢复',
+          hypotheses: ['repos.yaml 中该服务已重新指向其他仓库路径'],
+          evidence: [reason],
+          minimalAsk: '请核对 repos.yaml 仓库映射后重新发起排查',
+          worktreePath,
+          codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
+          why: '拒绝在不同仓库根目录恢复既有 S3 任务或覆写 repo_root',
+          extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+        });
+        this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+        return {
+          status: 'report',
+          error: 'saved_repo_root_mismatch',
+          job_id: jobId,
+          thread_key: threadKey,
+          card: card ?? undefined,
+          worktreePath,
+          failureReason: reason,
+        };
       });
-      this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-      return {
-        status: 'report',
-        error: 'saved_repo_root_mismatch',
-        job_id: jobId,
-        thread_key: threadKey,
-        card: card ?? undefined,
-        worktreePath,
-        failureReason: reason,
-      };
     }
 
     const wtMgr = this.worktree as Partial<GitWorktreeManager>;
@@ -3831,30 +3838,32 @@ export class FixJobRunner {
         // MUST fail closed BEFORE git restore, BEFORE writing `repo_root`, and BEFORE Codex diagnosis!
         if (!savedRepoRoot) {
           const reason = '既有旧版 S3 检查点缺少 repo_root 且工作区目录已丢失，无法验证目标仓库身份，拒绝自动恢复';
-          const card = this.surfaceReportCard({
-            jobId,
-            scenario: 's3_meego',
-            threadKey,
-            subject: `Meego·${truncate(title, 14)}`,
-            reason: '旧版检查点缺少仓库身份记录，停止恢复',
-            hypotheses: ['旧版检查点未持久化 repo_root 且原工作区已被清理'],
-            evidence: [reason],
-            minimalAsk: '请核对目标仓库后重新发起排查或手动绑定仓库',
-            worktreePath,
-            codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
-            why: '拒绝在未确认原仓库根路径的情况下恢复缺失工作区或覆写 repo_root',
-            extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+          return publishActionableIfCurrent(worktreePath, () => {
+            const card = this.surfaceReportCard({
+              jobId,
+              scenario: 's3_meego',
+              threadKey,
+              subject: `Meego·${truncate(title, 14)}`,
+              reason: '旧版检查点缺少仓库身份记录，停止恢复',
+              hypotheses: ['旧版检查点未持久化 repo_root 且原工作区已被清理'],
+              evidence: [reason],
+              minimalAsk: '请核对目标仓库后重新发起排查或手动绑定仓库',
+              worktreePath,
+              codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
+              why: '拒绝在未确认原仓库根路径的情况下恢复缺失工作区或覆写 repo_root',
+              extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+            });
+            this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+            return {
+              status: 'report',
+              error: 'legacy_checkpoint_missing_repo_root',
+              job_id: jobId,
+              thread_key: threadKey,
+              card: card ?? undefined,
+              worktreePath,
+              failureReason: reason,
+            };
           });
-          this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-          return {
-            status: 'report',
-            error: 'legacy_checkpoint_missing_repo_root',
-            job_id: jobId,
-            thread_key: threadKey,
-            card: card ?? undefined,
-            worktreePath,
-            failureReason: reason,
-          };
         }
 
         // R4-14 / R4-16: When resuming an S3 job whose checkout directory was removed, NEVER fall through to
@@ -3919,30 +3928,32 @@ export class FixJobRunner {
         }
         if (restoreError) {
           const reason = `既有 S3 worktree 已丢失且无法按原基线恢复：${restoreError}`;
-          const card = this.surfaceReportCard({
-            jobId,
-            scenario: 's3_meego',
-            threadKey,
-            subject: `Meego·${truncate(title, 14)}`,
-            reason: '既有修复基线恢复失败',
-            hypotheses: ['持久化 worktree 目录被移除且原提交无法恢复'],
-            evidence: [reason],
-            minimalAsk: '请确认修复基线或手动重新发起工单排查',
-            worktreePath,
-            codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
-            why: '拒绝静默切换到最新主干基线继续诊断',
-            extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+          return publishActionableIfCurrent(worktreePath, () => {
+            const card = this.surfaceReportCard({
+              jobId,
+              scenario: 's3_meego',
+              threadKey,
+              subject: `Meego·${truncate(title, 14)}`,
+              reason: '既有修复基线恢复失败',
+              hypotheses: ['持久化 worktree 目录被移除且原提交无法恢复'],
+              evidence: [reason],
+              minimalAsk: '请确认修复基线或手动重新发起工单排查',
+              worktreePath,
+              codexThread: opts.existingThread ?? existingJob?.codex_thread ?? null,
+              why: '拒绝静默切换到最新主干基线继续诊断',
+              extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+            });
+            this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+            return {
+              status: 'report',
+              error: 'saved_checkout_restore_failed',
+              job_id: jobId,
+              thread_key: threadKey,
+              card: card ?? undefined,
+              worktreePath,
+              failureReason: reason,
+            };
           });
-          this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-          return {
-            status: 'report',
-            error: 'saved_checkout_restore_failed',
-            job_id: jobId,
-            thread_key: threadKey,
-            card: card ?? undefined,
-            worktreePath,
-            failureReason: reason,
-          };
         }
       }
 
@@ -4001,22 +4012,24 @@ export class FixJobRunner {
     });
 
     if (!diagRes.ok || !diagRes.output) {
-      const card = this.surfaceReportCard({
-        jobId,
-        scenario: 's3_meego',
-        threadKey,
-        subject: `Meego·${truncate(title, 14)}`,
-        reason: '诊断阶段执行失败',
-        hypotheses: ['需要人工检查 Meego 描述与复现条件'],
-        evidence: [diagRes.error ?? 'diagnose 无输出'],
-        minimalAsk: '请查看工单并确认复现步骤',
-        worktreePath,
-        codexThread: diagRes.threadId,
-        why: 'Meego 自动诊断未返回有效结果',
-        extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+      return publishActionableIfCurrent(worktreePath, () => {
+        const card = this.surfaceReportCard({
+          jobId,
+          scenario: 's3_meego',
+          threadKey,
+          subject: `Meego·${truncate(title, 14)}`,
+          reason: '诊断阶段执行失败',
+          hypotheses: ['需要人工检查 Meego 描述与复现条件'],
+          evidence: [diagRes.error ?? 'diagnose 无输出'],
+          minimalAsk: '请查看工单并确认复现步骤',
+          worktreePath,
+          codexThread: diagRes.threadId,
+          why: 'Meego 自动诊断未返回有效结果',
+          extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id },
+        });
+        this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+        return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
       });
-      this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-      return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
     }
 
     const diag = diagRes.output;
@@ -4027,22 +4040,24 @@ export class FixJobRunner {
       this.selfUserId;
 
     if (!diag.reproducible) {
-      const card = this.surfaceReportCard({
-        jobId,
-        scenario: 's3_meego',
-        threadKey,
-        subject: `Meego·${truncate(title, 14)}`,
-        reason: diag.summary || '本地无法复现',
-        hypotheses: diag.hypotheses,
-        evidence: diag.evidence,
-        minimalAsk: diag.minimal_ask || '请向报告人确认复现步骤/入参',
-        worktreePath,
-        codexThread: diagRes.threadId,
-        why: '无法构建确定性复现测试，不产生 diff，已保留 worktree',
-        extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id, seam: diag.seam },
+      return publishActionableIfCurrent(worktreePath, () => {
+        const card = this.surfaceReportCard({
+          jobId,
+          scenario: 's3_meego',
+          threadKey,
+          subject: `Meego·${truncate(title, 14)}`,
+          reason: diag.summary || '本地无法复现',
+          hypotheses: diag.hypotheses,
+          evidence: diag.evidence,
+          minimalAsk: diag.minimal_ask || '请向报告人确认复现步骤/入参',
+          worktreePath,
+          codexThread: diagRes.threadId,
+          why: '无法构建确定性复现测试，不产生 diff，已保留 worktree',
+          extraDetail: { meego_url: push.url, meego_id: itemId, service_id: service.id, seam: diag.seam },
+        });
+        this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+        return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
       });
-      this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-      return { status: 'report', job_id: jobId, thread_key: threadKey, card: card ?? undefined, worktreePath };
     }
 
     if (diag.ambiguity_kind === 'ask_reporter' && diag.ambiguity_question.trim()) {
@@ -4052,35 +4067,37 @@ export class FixJobRunner {
         ctx.reporter_open_id && /^ou_/.test(ctx.reporter_open_id) ? ctx.reporter_open_id : undefined;
 
       if (!validReporterChat && !validReporterOpenId) {
-        const card = this.surfaceReportCard({
-          jobId,
-          scenario: 's3_meego',
-          threadKey,
-          subject: `Meego·${truncate(title, 14)}`,
-          reason: '需向报告人追问但未解析到报告人会话',
-          hypotheses: diag.hypotheses,
-          evidence: [...diag.evidence, `待追问：${diag.ambiguity_question}`],
-          minimalAsk: `请手动联系报告人确认：${diag.ambiguity_question}`,
-          worktreePath,
-          codexThread: diagRes.threadId,
-          why: '未解析到报告人飞书 ID，已拦截防止错发到 Meego 推送群',
-          extraDetail: {
-            meego_url: push.url,
-            meego_id: itemId,
-            meego_status: ctx.status,
-            service_id: service.id,
-            draft: diag.ambiguity_question,
-          },
+        return publishActionableIfCurrent(worktreePath, () => {
+          const card = this.surfaceReportCard({
+            jobId,
+            scenario: 's3_meego',
+            threadKey,
+            subject: `Meego·${truncate(title, 14)}`,
+            reason: '需向报告人追问但未解析到报告人会话',
+            hypotheses: diag.hypotheses,
+            evidence: [...diag.evidence, `待追问：${diag.ambiguity_question}`],
+            minimalAsk: `请手动联系报告人确认：${diag.ambiguity_question}`,
+            worktreePath,
+            codexThread: diagRes.threadId,
+            why: '未解析到报告人飞书 ID，已拦截防止错发到 Meego 推送群',
+            extraDetail: {
+              meego_url: push.url,
+              meego_id: itemId,
+              meego_status: ctx.status,
+              service_id: service.id,
+              draft: diag.ambiguity_question,
+            },
+          });
+          this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
+          return {
+            status: 'report',
+            job_id: jobId,
+            thread_key: threadKey,
+            card: card ?? undefined,
+            worktreePath,
+            failureReason: '未解析到报告人飞书会话/ID，已阻止错发追问',
+          };
         });
-        this.ports.updateJob?.(jobId, { state: 'reported', heartbeat_at: this.now() });
-        return {
-          status: 'report',
-          job_id: jobId,
-          thread_key: threadKey,
-          card: card ?? undefined,
-          worktreePath,
-          failureReason: '未解析到报告人飞书会话/ID，已阻止错发追问',
-        };
       }
 
       const deadline = addWorkHours(
@@ -4221,40 +4238,42 @@ export class FixJobRunner {
     });
 
     if (!bp.ok || !bp.pr || !bp.diffStat || !bp.commitSha) {
-      const card = this.surfaceReportCard({
-        jobId,
-        scenario: 's3_meego',
-        threadKey,
-        subject: `Meego·${truncate(title, 14)}`,
-        reason: bp.failureReason ?? '2 轮内未能修绿',
-        hypotheses: diag.hypotheses,
-        evidence: [...diag.evidence, bp.failureReason ?? '修复失败'],
-        minimalAsk: '请查看保留的 worktree 继续定位',
-        worktreePath,
-        codexThread: bp.codexThread,
-        why: `经过 ${bp.roundsUsed} 轮仍未通过测试/评审门禁，已保留 worktree`,
-        extraDetail: {
-          meego_url: push.url,
-          meego_id: itemId,
-          meego_status: ctx.status,
-          service_id: service.id,
-          seam: diag.seam,
-        },
+      return publishActionableIfCurrent(worktreePath, () => {
+        const card = this.surfaceReportCard({
+          jobId,
+          scenario: 's3_meego',
+          threadKey,
+          subject: `Meego·${truncate(title, 14)}`,
+          reason: bp.failureReason ?? '2 轮内未能修绿',
+          hypotheses: diag.hypotheses,
+          evidence: [...diag.evidence, bp.failureReason ?? '修复失败'],
+          minimalAsk: '请查看保留的 worktree 继续定位',
+          worktreePath,
+          codexThread: bp.codexThread,
+          why: `经过 ${bp.roundsUsed} 轮仍未通过测试/评审门禁，已保留 worktree`,
+          extraDetail: {
+            meego_url: push.url,
+            meego_id: itemId,
+            meego_status: ctx.status,
+            service_id: service.id,
+            seam: diag.seam,
+          },
+        });
+        this.mergeResult(
+          jobId,
+          { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
+          { state: 'reported' },
+        );
+        return {
+          status: 'report',
+          job_id: jobId,
+          thread_key: threadKey,
+          card: card ?? undefined,
+          worktreePath,
+          roundsUsed: bp.roundsUsed,
+          failureReason: bp.failureReason,
+        };
       });
-      this.mergeResult(
-        jobId,
-        { failure_reason: bp.failureReason, review_failures: bp.failedReviews ?? [] },
-        { state: 'reported' },
-      );
-      return {
-        status: 'report',
-        job_id: jobId,
-        thread_key: threadKey,
-        card: card ?? undefined,
-        worktreePath,
-        roundsUsed: bp.roundsUsed,
-        failureReason: bp.failureReason,
-      };
     }
 
     const bodyFile = join(worktreePath, '.spy-pr-body.md');

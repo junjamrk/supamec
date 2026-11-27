@@ -625,6 +625,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     getMeegoStatus: (url, expectedAssignee) => fetchMeegoStatusImpl(url, expectedAssignee),
   };
 
+  const hasFreshInMeetingEvidence = (
+    userState: { in_meeting: boolean; in_meeting_at?: number },
+    tsNow: number,
+  ): boolean => {
+    if (userState.in_meeting !== true) return false;
+    const inMeetingAt = userState.in_meeting_at;
+    if (typeof inMeetingAt !== 'number' || !Number.isFinite(inMeetingAt) || inMeetingAt <= 0) {
+      return false;
+    }
+    const staleMs = Math.max(1, triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
+    const age = tsNow - inMeetingAt;
+    return age >= 0 && age <= staleMs;
+  };
+
   const maybeStartPendingMeetingCapture = (ts: number): boolean => {
     const pending = db.findPendingMeetingForCapture(ts);
     if (!pending) return false;
@@ -2584,8 +2598,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       onMeetingPreload: async (meeting) => {
         activeMeetingIds.add(meeting.id);
         await meetingRunner.preloadMeeting(meeting);
-        if (db.getUserState().in_meeting) {
-          maybeStartPendingMeetingCapture(now());
+        const tsNow = now();
+        if (hasFreshInMeetingEvidence(db.getUserState(), tsNow)) {
+          maybeStartPendingMeetingCapture(tsNow);
         }
       },
       onDigestSlot: async (slot, dayKey) => {
@@ -2619,9 +2634,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     webDir,
     continuation,
     onMeetingEnded: (meetingId) => handleMeetingEndedIdempotent(meetingId),
-    onUserStateChanged: (_prev, next) => {
-      if (next.in_meeting) {
-        maybeStartPendingMeetingCapture(now());
+    onUserStateChanged: (_prev, _next) => {
+      const tsNow = now();
+      if (hasFreshInMeetingEvidence(db.getUserState(), tsNow)) {
+        maybeStartPendingMeetingCapture(tsNow);
       }
     },
     heartbeatMs: options.heartbeatMs,
@@ -2660,27 +2676,36 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       continue;
     }
     if (awaitingSess?.stage === 'pr_ready') {
+      // R4-17: ONLY invalidate & requeue when an OPEN PR card is still awaiting decision!
+      // NEVER requeue already-completed (`done`) or `collapsed` deliveries!
+      const existingPrCard = cards.get(awaitingJob.thread_key);
+      if (!existingPrCard || existingPrCard.state !== 'open') {
+        continue;
+      }
       const unverifiedShared = findUnverifiedSharedRepoWorkspaces(awaitingJob, repos.services);
       if (unverifiedShared.length > 0) {
         const revalReason = `升级复验：共享仓库缺少完整服务门禁覆盖（${unverifiedShared.join(', ')}）`;
         let collapsedPrCard: Card | null = null;
+        let requeued = false;
         db.transaction(() => {
           const openPrCard = db.getCard(awaitingJob.thread_key);
-          if (openPrCard && openPrCard.state === 'open') {
-            db.cancelPendingDecisions(awaitingJob.thread_key, revalReason);
-            const collapsed = db.updateCardState(
-              awaitingJob.thread_key,
-              'collapsed',
-              { collapse_reason: revalReason },
-              now(),
-              undefined,
-              undefined,
-              true,
-            );
-            if (collapsed.updated) {
-              collapsedPrCard = collapsed.card;
-            }
+          if (!openPrCard || openPrCard.state !== 'open') {
+            return;
           }
+          db.cancelPendingDecisions(awaitingJob.thread_key, revalReason);
+          const collapsed = db.updateCardState(
+            awaitingJob.thread_key,
+            'collapsed',
+            { collapse_reason: revalReason },
+            now(),
+            undefined,
+            undefined,
+            true,
+          );
+          if (!collapsed.updated) {
+            return;
+          }
+          collapsedPrCard = collapsed.card;
           db.mergeJobResult(
             awaitingJob.id,
             {
@@ -2695,8 +2720,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             now(),
           );
           db.updateJob(awaitingJob.id, { state: 'queued', heartbeat_at: now() });
+          requeued = true;
         });
-        if (collapsedPrCard) {
+        if (requeued && collapsedPrCard) {
           const cc = collapsedPrCard as Card;
           bus.emit({
             type: 'card.state',
@@ -3072,21 +3098,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         clockError = err instanceof Error ? err.message : String(err);
       }
 
-      // R4-19: Require FRESH live `in_meeting` heartbeat evidence before restarting ear capture
-      // inside `tick()` so a stale persisted `in_meeting=true` from before downtime NEVER launches
-      // capture under an old meeting ID!
+      // R4-19: Require FRESH live `in_meeting` evidence (`in_meeting_at`, NEVER refreshed by unrelated
+      // idle/front_app patches!) before restarting ear capture inside `tick()`!
       if (!stopping) {
-        const userState = db.getUserState();
         const tsNow = now();
-        const staleMs = Math.max(1, triggers.delivery.mac_heartbeat_stale_s ?? 20) * 1000;
-        const heartbeatAge = tsNow - userState.updated_at;
-        const hasFreshMeetingHeartbeat =
-          userState.in_meeting === true &&
-          Number.isFinite(userState.updated_at) &&
-          userState.updated_at > 0 &&
-          heartbeatAge >= 0 &&
-          heartbeatAge <= staleMs;
-        if (hasFreshMeetingHeartbeat) {
+        if (hasFreshInMeetingEvidence(db.getUserState(), tsNow)) {
           maybeStartPendingMeetingCapture(tsNow);
         }
       }

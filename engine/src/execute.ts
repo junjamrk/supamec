@@ -430,7 +430,11 @@ export function findUnverifiedSharedRepoWorkspaces(
   for (const t of rawPinned) {
     const svcId = String(t.resolved_service_id ?? t.service_id ?? '').trim();
     const svc = svcId ? svcById.get(svcId) : undefined;
-    const rawRepo = svc?.repo || t.canonical_repo || t.repo_path || '';
+    // R4-17: Group strictly by the APPROVED PIN's `canonical_repo` / `repo_path` first (NEVER
+    // letting a moved path in current `repos.yaml` split a legacy shared-repo workspace into
+    // apparent single-service groups!).
+    const pinnedRawRepo = t.canonical_repo || t.repo_path || '';
+    const rawRepo = pinnedRawRepo || svc?.repo || '';
     const rk = rawRepo ? canonicalRepoPathForGates(rawRepo) : '';
     if (!rk) continue;
     let bucket = repoEntries.get(rk);
@@ -440,9 +444,12 @@ export function findUnverifiedSharedRepoWorkspaces(
     }
     if (svcId) {
       bucket.serviceIds.add(svcId);
-      if (svc) {
+      const svcCurrentRepo = svc?.repo ? canonicalRepoPathForGates(svc.repo) : '';
+      const svcStillMatchesPin = Boolean(svc && (!pinnedRawRepo || svcCurrentRepo === rk));
+      if (svc && svcStillMatchesPin) {
         bucket.resolvedServices.set(svc.id, svc);
       } else {
+        // Service was removed OR remapped away from the pinned shared repo -> cannot prove gate coverage!
         bucket.hasUnresolved = true;
       }
     }
@@ -688,6 +695,73 @@ function ownerMatchesRepoSlug(owner: string, slug: string, repoName?: string): b
   );
 }
 
+function extractRepoIdentityFromApiOrWebUrl(rawUrl: string): RepoIdentity | undefined {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return undefined;
+  if (/^[^@\s/]+@[^:\s/]+:/.test(trimmed)) {
+    return extractRepoIdentityFromRemoteUrl(trimmed);
+  }
+  try {
+    const u = new URL(trimmed);
+    let host = normalizeGitHost(u.host, u.protocol);
+    if (!host) return undefined;
+    const rawPath = u.pathname.replace(/\/+$/, '');
+
+    // GitHub Enterprise Server REST API: /api/v3/repos/<namespace>
+    const gheMatch = rawPath.match(/^\/api\/v3\/repos\/(.+)$/i);
+    if (gheMatch?.[1]) {
+      if (host === 'api.github.com') host = 'github.com';
+      const parts = gheMatch[1]
+        .replace(/\.git$/i, '')
+        .split('/')
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        const slug = parts.join('/').toLowerCase();
+        return { host, slug, full: `${host}/${slug}` };
+      }
+      return undefined;
+    }
+
+    // GitHub / REST API: /repos/<namespace>
+    const ghRestMatch = rawPath.match(/^\/repos\/(.+)$/i);
+    if (ghRestMatch?.[1]) {
+      if (host === 'api.github.com') host = 'github.com';
+      const parts = ghRestMatch[1]
+        .replace(/\.git$/i, '')
+        .split('/')
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        const slug = parts.join('/').toLowerCase();
+        return { host, slug, full: `${host}/${slug}` };
+      }
+      return undefined;
+    }
+
+    // GitLab REST API: /api/v4/projects/<url-encoded-namespace>
+    const glRestMatch = rawPath.match(/^\/api\/v4\/projects\/([^/]+)$/i);
+    if (glRestMatch?.[1]) {
+      let decoded = glRestMatch[1];
+      try {
+        decoded = decodeURIComponent(decoded);
+      } catch {
+        // keep raw
+      }
+      const parts = decoded
+        .replace(/\.git$/i, '')
+        .split('/')
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        const slug = parts.join('/').toLowerCase();
+        return { host, slug, full: `${host}/${slug}` };
+      }
+      return undefined;
+    }
+  } catch {
+    // fall through
+  }
+  return extractRepoIdentityFromRemoteUrl(trimmed);
+}
+
 function extractRepoIdentityFromRepoObject(
   repoObj: Record<string, unknown> | undefined,
   ownerObj?: Record<string, unknown>,
@@ -710,19 +784,20 @@ function extractRepoIdentityFromRepoObject(
   const suppliedOwner = externalOwner ?? embeddedOwner;
   if (!repoObj) return {};
 
-  const hasWebUrl = Boolean(
-    extractStringField(repoObj, ['html_url', 'web_url', 'http_url_to_repo', 'ssh_url_to_repo']),
-  );
-  const urlKeys = ['html_url', 'web_url', 'http_url_to_repo', 'ssh_url_to_repo', 'url'];
+  // R4-08: Inspect EVERY supplied web/git AND REST API URL field without skipping `url`,
+  // normalizing GitHub/GHE/GitLab REST API URLs so mismatches fail closed and matching GHE URLs pass!
+  const webUrlKeys = ['html_url', 'web_url', 'http_url_to_repo', 'ssh_url_to_repo'];
   const urlIdentities: RepoIdentity[] = [];
-  for (const k of urlKeys) {
+  for (const k of webUrlKeys) {
     const raw = extractStringField(repoObj, [k]);
     if (!raw) continue;
-    if (k === 'url' && hasWebUrl && /^https?:\/\/api\.[^/]+\/repos\//i.test(raw)) {
-      continue;
-    }
     const id = extractRepoIdentityFromRemoteUrl(raw);
     if (id) urlIdentities.push(id);
+  }
+  const rawApiOrWebUrl = extractStringField(repoObj, ['url']);
+  if (rawApiOrWebUrl) {
+    const apiOrWebId = extractRepoIdentityFromApiOrWebUrl(rawApiOrWebUrl);
+    if (apiOrWebId) urlIdentities.push(apiOrWebId);
   }
 
   const fullNameKeys = ['full_name', 'nameWithOwner', 'path_with_namespace'];
@@ -2793,17 +2868,50 @@ export class ActionExecutor {
     return null;
   }
 
-  private async resolveOriginRepoIdentity(cwd?: string): Promise<RepoIdentity | undefined> {
-    if (!this.runner || !cwd || !existsSync(cwd)) return undefined;
+  private async resolveOriginRepoIdentity(
+    cwd?: string,
+  ): Promise<{ identity?: RepoIdentity; conflict?: string }> {
+    if (!this.runner || !cwd || !existsSync(cwd)) return {};
     try {
-      const res = await this.runner.run('git', ['remote', 'get-url', 'origin'], {
+      const fetchRes = await this.runner.run('git', ['remote', 'get-url', 'origin'], {
         cwd,
         timeoutMs: 5_000,
       });
-      if (res.code !== 0 || !res.stdout.trim()) return undefined;
-      return extractRepoIdentityFromRemoteUrl(res.stdout.trim());
+      if (fetchRes.code !== 0 || !fetchRes.stdout.trim()) return {};
+      const fetchRaw = fetchRes.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '';
+      const fetchId = extractRepoIdentityFromRemoteUrl(fetchRaw);
+      if (!fetchId) {
+        return { conflict: `Unparseable origin fetch URL "${fetchRaw}"` };
+      }
+
+      // R4-08: Verify effective push destination (`git remote get-url --push origin`) matches fetch origin!
+      const pushRes = await this.runner.run('git', ['remote', 'get-url', '--push', 'origin'], {
+        cwd,
+        timeoutMs: 5_000,
+      });
+      if (pushRes.code !== 0 || !pushRes.stdout.trim()) {
+        return {
+          conflict: 'Unable to resolve origin push URL (`git remote get-url --push origin`)',
+        };
+      }
+      const pushLines = pushRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      for (const pushRaw of pushLines) {
+        const pushId = extractRepoIdentityFromRemoteUrl(pushRaw);
+        if (!pushId) {
+          return { conflict: `Unparseable origin push URL "${pushRaw}"` };
+        }
+        if (pushId.host !== fetchId.host || pushId.slug !== fetchId.slug) {
+          return {
+            conflict: `Origin push URL "${pushId.full}" conflicts with fetch URL "${fetchId.full}"`,
+          };
+        }
+      }
+      return { identity: fetchId };
     } catch {
-      return undefined;
+      return {};
     }
   }
 
@@ -2812,40 +2920,63 @@ export class ActionExecutor {
     worktreePath?: string,
     repoPath?: string,
   ): Promise<RepoIdentity | undefined> {
-    const originId =
-      (await this.resolveOriginRepoIdentity(worktreePath || undefined)) ??
-      (repoPath && repoPath !== worktreePath
-        ? await this.resolveOriginRepoIdentity(repoPath)
-        : undefined);
+    let originLookup = await this.resolveOriginRepoIdentity(worktreePath || undefined);
+    if (!originLookup.identity && !originLookup.conflict && repoPath && repoPath !== worktreePath) {
+      originLookup = await this.resolveOriginRepoIdentity(repoPath);
+    }
+    if (originLookup.conflict) {
+      throw new UnknownOutcomeError(originLookup.conflict, {
+        worktree_path: worktreePath,
+        repo_path: repoPath,
+      });
+    }
+    const originId = originLookup.identity;
+    if (!originId) {
+      // R4-08: NEVER fall back to an explicit `repo_slug` alone to execute `git push` when origin is unreadable!
+      return undefined;
+    }
+
     const explicitStr = typeof explicitRepoSlug === 'string' ? explicitRepoSlug.trim() : '';
     if (!explicitStr) {
       return originId;
     }
-    const parsedExplicit = parseRepoIdentitySpec(explicitStr);
-    if (!parsedExplicit) {
+
+    // R4-08: Compare explicit `repo_slug` directly against resolved `originId` (`full` or `slug`)
+    // WITHOUT relying on a `.`-based host heuristic so single-label forge hosts (`forge/acme/shop`)
+    // match `https://forge/acme/shop.git` cleanly!
+    let matchesOrigin = false;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(explicitStr) || /^[^@\s/]+@[^:\s/]+:/.test(explicitStr)) {
+      const parsedExplicitUrl = extractRepoIdentityFromRemoteUrl(explicitStr);
+      matchesOrigin = Boolean(
+        parsedExplicitUrl &&
+          parsedExplicitUrl.host === originId.host &&
+          parsedExplicitUrl.slug === originId.slug,
+      );
+    } else {
+      const normalizedExplicit = explicitStr
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.git$/i, '')
+        .replace(/\/+$/g, '')
+        .split('/')
+        .filter(Boolean)
+        .join('/')
+        .toLowerCase();
+      if (normalizedExplicit && normalizedExplicit.includes('/')) {
+        matchesOrigin =
+          normalizedExplicit === originId.full || normalizedExplicit === originId.slug;
+      }
+    }
+
+    if (!matchesOrigin) {
       throw new UnknownOutcomeError(
-        `Invalid explicit repo_slug "${explicitStr}" cannot be verified against origin repository`,
-        { explicit_repo_slug: explicitStr, origin_repo: originId?.full },
+        `Explicit repo_slug "${explicitStr}" conflicts with origin repository "${originId.full}"`,
+        {
+          explicit_repo_slug: explicitStr,
+          origin_repo: originId.full,
+        },
       );
     }
-    if (originId) {
-      // R4-08: Explicit repo_slug MUST NEVER override or drop a known origin host/port/namespace!
-      const conflict = parsedExplicit.host
-        ? parsedExplicit.full !== originId.full
-        : parsedExplicit.slug !== originId.slug;
-      if (conflict) {
-        throw new UnknownOutcomeError(
-          `Explicit repo_slug "${explicitStr}" conflicts with origin repository "${originId.full}"`,
-          {
-            explicit_repo_slug: explicitStr,
-            explicit_parsed: parsedExplicit.full,
-            origin_repo: originId.full,
-          },
-        );
-      }
-      return originId;
-    }
-    return parsedExplicit;
+    return originId;
   }
 
   private isGhBinary(bin: string): boolean {
