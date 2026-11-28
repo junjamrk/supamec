@@ -9212,9 +9212,25 @@ test('Round 9 R4-02/R4-10/R4-13/R4-22: rejects testAborted & spoofed spec failur
         'R4-02 P2: test file argument MUST remain intact after dual TAP reporter flags',
       );
       assert.deepEqual(
-        captured[3]!.args,
-        ['--test', '--test-reporter', 'spec', 'cart.test.mjs'],
-        'R4-02 P2: explicit --test-reporter spec MUST not be duplicated',
+        captured[3]!.args.slice(0, 5),
+        [
+          '--test',
+          '--test-reporter',
+          'spec',
+          '--test-reporter-destination=stdout',
+          '--test-reporter=tap',
+        ],
+        'R4-02 P0 #1: explicit --test-reporter spec MUST be preserved and paired with an isolated TAP reporter',
+      );
+      assert.match(
+        captured[3]!.args[5] ?? '',
+        /^--test-reporter-destination=.+tap-0\.tap$/,
+        'R4-02 P0 #1: explicit --test-reporter spec MUST receive isolated --test-reporter-destination temp file',
+      );
+      assert.equal(
+        captured[3]!.args[6],
+        'cart.test.mjs',
+        'R4-02 P2: test file argument MUST remain intact after paired isolated TAP reporter flags',
       );
     }
 
@@ -13843,6 +13859,279 @@ test('Round 21 R4-02: blocks spec+exit-hook TAP, raw 2-positive multi-TAP, shell
         capturedScripts[0],
         emptyDelimScript,
         'R4-02 P2 #1: quoted empty here-doc `cat <<\'\'` MUST preserve literal body verbatim',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 55. Round 22 R4-02 (P0 x5, P1 x2, P2 x1): Explicit `dot` reporter isolation & raw rejection, missing test file 0-byte mktemp & startup errors, `sed 1d` banner-stripped interrupted TAP, dual-stream & preTap failure scanning, Vitest colonless `Test Files  1 failed | 1 passed (2)`, duration-bearing pytest prose `1 failed attempt in 0.02s`, 2 logged `ℹ` counters before raw TAP, and bare multiline template preservation ───
+
+test('Round 22 R4-02: blocks explicit dot exit-hook TAP, missing test file beside isolated pass, sed 1d interrupted TAP, companion-stream & preTap Go/Pytest failures, and Vitest colonless Test Files; preserves duration-bearing pytest prose, 2 logged ℹ counters before raw TAP, and bare multiline heredoc whitespace', async () => {
+  const tmp = createTempDir('r22-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    const capturedPassTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 1',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+    const capturedFailTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'not ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      "  failureType: 'testCodeFailure'",
+      "  error: 'fake'",
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 0',
+      '# fail 1',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+
+    // 55a. R4-02 P0 #1: Explicit `--test-reporter=dot` with exit-hook TAP MUST fail BOTH raw AND via `executeParameterizedCommand` (red & green)!
+    {
+      const dotRedFile = join(tmp, 'r22-dot-red.test.mjs');
+      writeFileSync(
+        dotRedFile,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.log(${JSON.stringify(capturedFailTap)}); });\ntest("other", () => { throw new Error("other broke"); });\n`,
+        'utf8',
+      );
+      const rDotRedRaw = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=dot', dotRedFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(rDotRedRaw.code, 0);
+      assert.equal(validateRedTestFailure(rDotRedRaw, 'checkout').ok, false, 'raw dot + exit-hook failing TAP MUST fail red');
+
+      const rDotRedIso = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none --test-reporter=dot {{file}}',
+        { file: dotRedFile },
+        tmp,
+      );
+      assert.notEqual(rDotRedIso.code, 0);
+      assert.equal(rDotRedIso.structuredTapReports?.length, 1);
+      assert.equal(validateRedTestFailure(rDotRedIso, 'checkout').ok, false, 'isolated dot + exit-hook failing TAP MUST fail red for checkout');
+      assert.equal(validateRedTestFailure(rDotRedIso, 'other').ok, true, 'isolated dot run MUST still identify genuine failing other');
+
+      const dotGreenFile = join(tmp, 'r22-dot-green.test.mjs');
+      writeFileSync(
+        dotGreenFile,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });\ntest.todo("other");\n`,
+        'utf8',
+      );
+      const rDotGreenRaw = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=dot', dotGreenFile],
+        { cwd: tmp },
+      );
+      assert.equal(rDotGreenRaw.code, 0);
+      assert.equal(validateGreenTestExecution(rDotGreenRaw, 'checkout').ok, false, 'raw dot + exit-hook passing TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rDotGreenRaw, undefined, { mode: 'full' }).ok, false, 'raw dot + exit-hook passing TAP MUST fail full green');
+
+      const rDotGreenIso = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none --test-reporter=dot {{file}}',
+        { file: dotGreenFile },
+        tmp,
+      );
+      assert.equal(rDotGreenIso.code, 0);
+      assert.equal(rDotGreenIso.structuredTapReports?.length, 1);
+      assert.equal(validateGreenTestExecution(rDotGreenIso, 'checkout').ok, false, 'isolated dot + exit-hook passing TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rDotGreenIso, undefined, { mode: 'full' }).ok, false, 'isolated dot + exit-hook passing TAP MUST fail full green');
+    }
+
+    // 55b. R4-02 P0 #2: Passing isolated command followed by missing test file piped to `cat` MUST fail BOTH green gates (0-byte mktemp + `Could not find` stderr)!
+    {
+      const passFile = join(tmp, 'r22-pass.test.mjs');
+      const missingFile = join(tmp, 'r22-does-not-exist.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rMissing = await executeParameterizedCommand(
+        cmd,
+        'node --test {{passFile}} && node --test --test-reporter=tap --test-reporter-destination=stdout {{missingFile}} | cat',
+        { passFile, missingFile },
+        tmp,
+      );
+      assert.equal(rMissing.code, 0);
+      assert.equal(validateGreenTestExecution(rMissing, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: missing test file beside isolated pass MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rMissing, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: missing test file beside isolated pass MUST fail full green');
+
+      // Also verify raw 0-byte empty report in `structuredTapReports` fails closed even with empty stderr!
+      assert.equal(
+        validateGreenTestExecution(
+          { code: 0, stdout: capturedPassTap, stderr: '', structuredTapReports: [capturedPassTap, ''] },
+          'checkout',
+        ).ok,
+        false,
+        '0-byte empty structuredTapReports entry MUST fail focused green',
+      );
+      assert.equal(
+        validateRedTestFailure(
+          { code: 1, stdout: capturedFailTap, stderr: '', structuredTapReports: [capturedFailTap, ''] },
+          'checkout',
+        ).ok,
+        false,
+        '0-byte empty structuredTapReports entry MUST fail red',
+      );
+    }
+
+    // 55c. R4-02 P0 #3: `sed 1d` removing `TAP version 13` banner from interrupted `process.exit(3)` run MUST fail BOTH green gates (raw AND isolated)!
+    {
+      const exitMidFile = join(tmp, 'r22-sed-exit-mid.test.mjs');
+      writeFileSync(
+        exitMidFile,
+        'import { test } from "node:test";\ntest("checkout", () => {});\ntest("crashes", () => { process.exit(3); });\n',
+        'utf8',
+      );
+      const rSed = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none --test-reporter=tap --test-reporter-destination=stdout {{file}} | sed 1d',
+        { file: exitMidFile },
+        tmp,
+      );
+      assert.equal(rSed.code, 0);
+      assert.equal(validateGreenTestExecution(rSed, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: isolated `sed 1d` interrupted TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rSed, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: isolated `sed 1d` interrupted TAP MUST fail full green');
+
+      const rSedRaw: CommandResult = { code: 0, stdout: rSed.stdout, stderr: rSed.stderr };
+      assert.equal(validateGreenTestExecution(rSedRaw, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: raw `sed 1d` banner-stripped interrupted TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rSedRaw, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: raw `sed 1d` banner-stripped interrupted TAP MUST fail full green');
+
+      // Bare planless/footerless/bannerless/YAML-less `ok 1 - checkout` MUST also fail closed!
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: 'ok 1 - checkout\n', stderr: '' }, 'checkout').ok, false, 'bare `ok 1 - checkout` MUST fail focused green');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: 'ok 1 - checkout\n', stderr: '' }, undefined, { mode: 'full' }).ok, false, 'bare `ok 1 - checkout` MUST fail full green');
+    }
+
+    // 55d. R4-02 P0 #4: Companion-stream & `preTap` Go/Pytest failures MUST fail BOTH green gates!
+    {
+      // 1. Pytest pass on stdout + Pytest ERROR & `1 error` on stderr
+      const pyDual: CommandResult = {
+        code: 0,
+        stdout: 'tests/test_a.py::checkout PASSED\n1 passed in 0.01s\n',
+        stderr: 'tests/test_b.py::setup ERROR\n1 error in 0.01s\n',
+      };
+      assert.equal(validateGreenTestExecution(pyDual, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: stderr pytest ERROR MUST fail focused green');
+      assert.equal(validateGreenTestExecution(pyDual, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: stderr pytest ERROR MUST fail full green');
+
+      // 2. Raw TAP pass on stdout + Go JSON package `fail`/`FailedBuild` on stderr
+      const goFailJson = JSON.stringify({ Action: 'fail', Package: 'example/b', Elapsed: 0, FailedBuild: 'example/b' });
+      const tapPlusStderrGo: CommandResult = {
+        code: 0,
+        stdout: `${capturedPassTap}\n`,
+        stderr: `${goFailJson}\n`,
+      };
+      assert.equal(validateGreenTestExecution(tapPlusStderrGo, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: stderr Go JSON FailedBuild beside raw TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(tapPlusStderrGo, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: stderr Go JSON FailedBuild beside raw TAP MUST fail full green');
+
+      // 3. Isolated TAP report with pre-banner Go JSON `fail`/`FailedBuild` on stdout
+      const isoPlusPreTapGo: CommandResult = {
+        code: 0,
+        stdout: `${goFailJson}\n${capturedPassTap}\n`,
+        stderr: '',
+        structuredTapReports: [capturedPassTap],
+      };
+      assert.equal(validateGreenTestExecution(isoPlusPreTapGo, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: pre-banner stdout Go JSON FailedBuild beside isolated TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(isoPlusPreTapGo, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: pre-banner stdout Go JSON FailedBuild beside isolated TAP MUST fail full green');
+    }
+
+    // 55e. R4-02 P0 #5 & P1 #2: Vitest colonless `Test Files  1 failed | 1 passed (2)` REJECTED; duration-bearing pytest prose `1 failed attempt in 0.02s` ACCEPTED!
+    {
+      const vitestColonless = [
+        ' ✓ checkout (1 ms)',
+        ' Test Files  1 failed | 1 passed (2)',
+        '      Tests  1 passed (1)',
+      ].join('\n');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: vitestColonless, stderr: '' }, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #5: Vitest colonless `Test Files  1 failed` MUST fail focused green');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: vitestColonless, stderr: '' }, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #5: Vitest colonless `Test Files  1 failed` MUST fail full green');
+
+      const pytestDurationProse = [
+        '1 failed attempt in 0.02s',
+        'tests/test_a.py::checkout PASSED',
+        '1 passed in 0.02s',
+      ].join('\n');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pytestDurationProse, stderr: '' }, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: duration-bearing pytest prose `1 failed attempt in 0.02s` MUST pass focused green');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pytestDurationProse, stderr: '' }, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: duration-bearing pytest prose `1 failed attempt in 0.02s` MUST pass full green');
+    }
+
+    // 55f. R4-02 P1 #3: Two logged `ℹ tests 1` + `ℹ pass 1` counters before genuine raw TAP pass MUST pass BOTH green gates!
+    {
+      const twoCountersTap = join(tmp, 'r22-two-spec-counters.test.mjs');
+      writeFileSync(
+        twoCountersTap,
+        'import { test } from "node:test";\nconsole.log("ℹ tests 1\\nℹ pass 1");\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rTwoCounters = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', twoCountersTap],
+        { cwd: tmp },
+      );
+      assert.equal(rTwoCounters.code, 0);
+      assert.equal(validateGreenTestExecution(rTwoCounters, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: 2 logged `ℹ` counters before raw TAP MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rTwoCounters, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: 2 logged `ℹ` counters before raw TAP MUST pass full green');
+
+      // Passing `--test-isolation=none` test that logs `ok 1 - logged step` MUST still pass via isolated TAP report!
+      const loggedOkTap = join(tmp, 'r22-logged-ok.test.mjs');
+      writeFileSync(
+        loggedOkTap,
+        'import { test } from "node:test";\ntest("checkout", () => { console.log("ok 1 - logged step"); });\n',
+        'utf8',
+      );
+      const rLoggedOk = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none {{file}}',
+        { file: loggedOkTap },
+        tmp,
+      );
+      assert.equal(rLoggedOk.code, 0);
+      assert.equal(validateGreenTestExecution(rLoggedOk, 'checkout', { mode: 'focused' }).ok, true, 'isolated passing test logging `ok 1 - logged step` MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rLoggedOk, undefined, { mode: 'full' }).ok, true, 'isolated passing test logging `ok 1 - logged step` MUST pass full green');
+    }
+
+    // 55g. R4-02 P2 #1: Bare multiline template `cat <<''\nnode --test example.mjs  \n\n` preserves trailing body whitespace AND blank terminator verbatim!
+    {
+      const capturedScripts: string[] = [];
+      const captureRunner: CommandRunner = {
+        async run(_bin, args) {
+          const cIdx = args.indexOf('-c');
+          if (cIdx >= 0 && args[cIdx + 1] !== undefined) capturedScripts.push(args[cIdx + 1]!);
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      };
+      const bareMultiline = "cat <<''\nnode --test example.mjs  \n\n";
+      await executeParameterizedCommand(captureRunner, bareMultiline, {}, tmp);
+      assert.equal(capturedScripts.length, 1);
+      assert.equal(
+        capturedScripts[0],
+        bareMultiline,
+        'R4-02 P2 #1: bare multiline template MUST preserve trailing body spaces and blank here-doc terminator verbatim',
       );
     }
   } finally {

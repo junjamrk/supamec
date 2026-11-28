@@ -734,18 +734,46 @@ function collectPrContainers(
   return out;
 }
 
-function hasNestedPrOrMrField(o: Record<string, unknown>): boolean {
-  return isPlainObjectRecord(o.pull_request) || isPlainObjectRecord(o.merge_request);
+const PR_MR_ALLOWED_KINDS = new Set(['mergerequest', 'pullrequest', 'mr', 'pr']);
+const PR_MR_WRAPPER_EXACT_KINDS = new Set([
+  ...PR_MR_ALLOWED_KINDS,
+  'query',
+  'mutation',
+  'rootquerytype',
+  'rootmutationtype',
+  'response',
+  'result',
+  'envelope',
+  'payload',
+]);
+const PR_DISCRIMINATOR_KEYS = [
+  'object_kind',
+  '__typename',
+  'typename',
+  'resource_type',
+  'entity_type',
+  'object_type',
+  'node_type',
+  'kind',
+  'type',
+] as const;
+
+function normalizePrKind(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
 }
 
-function isPrWrapperContainer(c: { prefix: string; obj: Record<string, unknown> }): boolean {
-  if (c.prefix === '') {
-    return isPlainObjectRecord(c.obj.data) || hasNestedPrOrMrField(c.obj);
+function isAllowedPrWrapperKind(norm: string): boolean {
+  if (PR_MR_WRAPPER_EXACT_KINDS.has(norm)) return true;
+  if (
+    norm === 'keyresult' ||
+    norm === 'testresult' ||
+    /(?:issue|incident|epic|task|testcase|testsuite|workitem|deployment|pipeline|commit|note|project|repository|release)/.test(
+      norm,
+    )
+  ) {
+    return false;
   }
-  if (c.prefix === 'data.') {
-    return hasNestedPrOrMrField(c.obj);
-  }
-  return false;
+  return /(?:payload|response|result|query|mutation)$/.test(norm);
 }
 
 function getNestedPrMrEntities(
@@ -756,37 +784,14 @@ function getNestedPrMrEntities(
   );
 }
 
-/**
- * R4-08: Detects when the payload has a real wrapper-vs-entity boundary (either a nested
- * `pull_request`/`merge_request` entity OR a `data` object acting as the PR/MR entity beneath a
- * root envelope) so a wrapper envelope can NEVER supply a selector, URL, or verification metadata
- * on behalf of a different entity object.
- */
-function hasDedicatedNestedPrEntity(
-  root: Record<string, unknown>,
-  containers: Array<{ prefix: string; obj: Record<string, unknown> }>,
-): boolean {
-  if (getNestedPrMrEntities(containers).length === 1) {
-    return true;
-  }
-  if (!isPlainObjectRecord(root.data)) {
-    return false;
-  }
-  const d = root.data;
-  const entityHintKeys = [
-    'object_kind',
-    '__typename',
-    'typename',
-    'resource_type',
-    'entity_type',
-    'object_type',
-    'node_type',
-    'kind',
-    'type',
+function hasNonWrapperPrEntityHints(o: Record<string, unknown>): boolean {
+  const metadataHintKeys = [
     'head',
     'base',
     'headRepository',
     'baseRepository',
+    'headRepositoryOwner',
+    'baseRepositoryOwner',
     'head_repo',
     'head_repository',
     'head_repo_slug',
@@ -807,10 +812,108 @@ function hasDedicatedNestedPrEntity(
     'base_ref',
     'base_branch',
     'target_branch',
+    'head_label',
+    'headLabel',
+    'base_label',
+    'baseLabel',
   ];
-  return entityHintKeys.some(
-    (k) => Object.prototype.hasOwnProperty.call(d, k) && d[k] !== undefined && d[k] !== null,
+  if (
+    metadataHintKeys.some(
+      (k) => Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined && o[k] !== null,
+    )
+  ) {
+    return true;
+  }
+  for (const k of PR_DISCRIMINATOR_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+    const val = o[k];
+    if (typeof val === 'string' && val.trim().length > 0 && PR_MR_ALLOWED_KINDS.has(normalizePrKind(val))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPrSelectorFields(o: Record<string, unknown>): boolean {
+  const selectorKeys = [
+    'pr_url',
+    'html_url',
+    'web_url',
+    'url',
+    'number',
+    'pr_number',
+    'merge_request_iid',
+    'iid',
+    'pull_request_number',
+    'pull_number',
+    'pr_id',
+    'pull_request_id',
+    'merge_request_id',
+  ];
+  return selectorKeys.some(
+    (k) => Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined && o[k] !== null,
   );
+}
+
+/**
+ * R4-08: Resolves THE unique authoritative PR/MR entity container (`entityPrefix`) for a payload.
+ * Every container with `c.prefix !== entityPrefix` is treated uniformly as a wrapper/sibling
+ * container — so sibling `data.url` when `merge_request` exists, split `root`+`data` entity
+ * fields, or multiple nested `pull_request`/`merge_request` objects ALL fail closed!
+ */
+function resolvePrEntityOrigin(
+  root: Record<string, unknown>,
+  containers: Array<{ prefix: string; obj: Record<string, unknown> }>,
+): { entityPrefix: string; enforceEntityOrigin: boolean; conflict?: string } {
+  const nestedEntities = getNestedPrMrEntities(containers);
+  if (nestedEntities.length > 1) {
+    return {
+      entityPrefix: '',
+      enforceEntityOrigin: true,
+      conflict: 'ambiguous payload contains multiple nested pull_request/merge_request objects',
+    };
+  }
+  if (nestedEntities.length === 1) {
+    return {
+      entityPrefix: nestedEntities[0]!.prefix,
+      enforceEntityOrigin: true,
+    };
+  }
+  if (!isPlainObjectRecord(root.data)) {
+    return { entityPrefix: '', enforceEntityOrigin: false };
+  }
+
+  const dataHasHints = hasNonWrapperPrEntityHints(root.data);
+  const rootHasHints = hasNonWrapperPrEntityHints(root);
+  if (dataHasHints && !rootHasHints) {
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
+  }
+  if (rootHasHints && !dataHasHints) {
+    return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  if (dataHasHints && rootHasHints) {
+    return {
+      entityPrefix: '',
+      enforceEntityOrigin: true,
+      conflict: 'ambiguous payload contains PR/MR entity fields on both root and data objects',
+    };
+  }
+
+  const dataHasSel = hasPrSelectorFields(root.data);
+  const rootHasSel = hasPrSelectorFields(root);
+  const dataHasDisc = PR_DISCRIMINATOR_KEYS.some(
+    (k) =>
+      Object.prototype.hasOwnProperty.call(root.data, k) &&
+      (root.data as Record<string, unknown>)[k] !== undefined &&
+      (root.data as Record<string, unknown>)[k] !== null,
+  );
+  if ((dataHasSel || dataHasDisc) && !rootHasSel) {
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
+  }
+  if (rootHasSel && !dataHasSel && !dataHasDisc) {
+    return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  return { entityPrefix: '', enforceEntityOrigin: false };
 }
 
 /**
@@ -882,14 +985,14 @@ function extractConsistentTopLevelPrUrl(obj: Record<string, unknown>): {
   conflict?: string;
 } {
   const containers = collectPrContainers(obj);
-  const nestedEntities = getNestedPrMrEntities(containers);
-  if (nestedEntities.length > 1) {
+  const entityOrigin = resolvePrEntityOrigin(obj, containers);
+  if (entityOrigin.conflict) {
     return {
       details: null,
-      conflict: 'ambiguous payload contains multiple nested pull_request/merge_request objects',
+      conflict: entityOrigin.conflict,
     };
   }
-  const enforceEntityOrigin = hasDedicatedNestedPrEntity(obj, containers);
+  const enforceEntityOrigin = entityOrigin.enforceEntityOrigin;
 
   const keys = ['pr_url', 'html_url', 'web_url', 'url'] as const;
   const parsedList: Array<{
@@ -900,7 +1003,7 @@ function extractConsistentTopLevelPrUrl(obj: Record<string, unknown>): {
   }> = [];
 
   for (const c of containers) {
-    const fromWrapper = isPrWrapperContainer(c);
+    const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
     for (const key of keys) {
       const read = readStrictScalarValues(c.obj, key, { labelPrefix: c.prefix });
       if (read.conflict) {
@@ -1314,64 +1417,23 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   onlyUnqualifiedIid?: boolean;
   conflict?: string;
 } {
-  // R4-08: Strict allowlist discriminator handling across outer & nested PR containers
-  // with separator-free normalization (`TestSuite`, `test_suite`, `test-suite` -> `testsuite`)
-  // and wrapper-envelope vs entity distinction (e.g. `data.__typename: "Query"` wrapping `merge_request`).
-  // Never inspects nested user/repo objects like `author.type = "User"`.
-  const allowedPrMrKinds = new Set(['mergerequest', 'pullrequest', 'mr', 'pr']);
-  const allowedWrapperExactKinds = new Set([
-    ...allowedPrMrKinds,
-    'query',
-    'mutation',
-    'rootquerytype',
-    'rootmutationtype',
-    'response',
-    'result',
-    'envelope',
-    'payload',
-  ]);
-  const normalizeKind = (raw: string): string =>
-    raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
-  const isAllowedWrapperKind = (norm: string): boolean => {
-    if (allowedWrapperExactKinds.has(norm)) return true;
-    if (
-      norm === 'keyresult' ||
-      norm === 'testresult' ||
-      /(?:issue|incident|epic|task|testcase|testsuite|workitem|deployment|pipeline|commit|note|project|repository|release)/.test(
-        norm,
-      )
-    ) {
-      return false;
-    }
-    return /(?:payload|response|result|query|mutation)$/.test(norm);
-  };
-
-  const discriminatorKeys = [
-    'object_kind',
-    '__typename',
-    'typename',
-    'resource_type',
-    'entity_type',
-    'object_type',
-    'node_type',
-    'kind',
-    'type',
-  ] as const;
-
+  // R4-08: Strict allowlist discriminator handling + unified single-entity origin binding
+  // across outer & nested PR containers (never inspecting nested user/repo objects like `author.type`).
   let hasExplicitPrOrMrKind = false;
+  let hasEntityExplicitPrOrMrKind = false;
   let usedWrapperLeniency = false;
   const containers = collectPrContainers(obj);
-  const nestedEntities = getNestedPrMrEntities(containers);
-  if (nestedEntities.length > 1) {
+  const entityOrigin = resolvePrEntityOrigin(obj, containers);
+  if (entityOrigin.conflict) {
     return {
       hasAuthoritativeNonUrlId: false,
-      conflict: 'ambiguous payload contains multiple nested pull_request/merge_request objects',
+      conflict: entityOrigin.conflict,
     };
   }
-  const hasNestedEntity = hasDedicatedNestedPrEntity(obj, containers);
+  const hasNestedEntity = entityOrigin.enforceEntityOrigin;
 
   for (const c of containers) {
-    const isWrapper = isPrWrapperContainer(c);
+    const isWrapper = c.prefix !== entityOrigin.entityPrefix;
 
     const issueTypeRead = readStrictScalarValues(c.obj, 'issue_type', { labelPrefix: c.prefix });
     if (issueTypeRead.conflict) {
@@ -1385,16 +1447,19 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
       };
     }
 
-    for (const discKey of discriminatorKeys) {
+    for (const discKey of PR_DISCRIMINATOR_KEYS) {
       const discRead = readStrictScalarValues(c.obj, discKey, { labelPrefix: c.prefix });
       if (discRead.conflict) {
         return { hasAuthoritativeNonUrlId: false, conflict: discRead.conflict };
       }
       for (const entry of discRead.values) {
-        const norm = normalizeKind(entry.value);
-        if (allowedPrMrKinds.has(norm)) {
+        const norm = normalizePrKind(entry.value);
+        if (PR_MR_ALLOWED_KINDS.has(norm)) {
           hasExplicitPrOrMrKind = true;
-        } else if (isWrapper && isAllowedWrapperKind(norm)) {
+          if (!isWrapper) {
+            hasEntityExplicitPrOrMrKind = true;
+          }
+        } else if (isWrapper && isAllowedPrWrapperKind(norm)) {
           usedWrapperLeniency = true;
         } else {
           return {
@@ -1432,10 +1497,10 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   ]);
 
   // R4-08: Collect EVERY populated project-local PR/MR number alias across outer AND nested containers
-  // (`data`, `pull_request`, `merge_request`), tracking wrapper vs entity origin so a wrapper envelope
-  // can NEVER supply an IID/number for a nested `pull_request`/`merge_request` entity that lacks one!
+  // (`data`, `pull_request`, `merge_request`), tracking wrapper vs entity origin so a wrapper/sibling
+  // container can NEVER supply an IID/number on behalf of a different entity object!
   for (const c of containers) {
-    const fromWrapper = isPrWrapperContainer(c);
+    const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
     for (const k of strictNumericKeys) {
       const read = readStrictScalarValues(c.obj, k, {
         allowNumber: true,
@@ -1456,8 +1521,9 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
           hasIidField = true;
         }
         if (
-          authoritativeKeys.has(k) ||
-          /(?:^|\.)(?:merge_request|pull_request)\./.test(entry.label)
+          (!fromWrapper || !hasNestedEntity) &&
+          (authoritativeKeys.has(k) ||
+            /(?:^|\.)(?:merge_request|pull_request)\./.test(entry.label))
         ) {
           hasAuthoritativeNonUrlId = true;
         }
@@ -1470,22 +1536,29 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   // containers, NEVER compare it against project-local numbers, and NEVER use it alone as a PR selector!
   let agreedMergeRequestId: string | undefined;
   let agreedMergeRequestIdKey = '';
-  const mrIdRead = readStrictScalarValues(obj, 'merge_request_id', {
-    allowNumber: true,
-    allowNestedContainers: true,
-  });
-  if (mrIdRead.conflict) {
-    return { hasAuthoritativeNonUrlId: false, conflict: mrIdRead.conflict };
-  }
-  for (const entry of mrIdRead.values) {
-    if (agreedMergeRequestId !== undefined && agreedMergeRequestId !== entry.value) {
-      return {
-        hasAuthoritativeNonUrlId: false,
-        conflict: `conflicting merge_request_id values (${agreedMergeRequestIdKey}=${agreedMergeRequestId} vs ${entry.label}=${entry.value})`,
-      };
+  let hasEntityMergeRequestId = false;
+  for (const c of containers) {
+    const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
+    const mrIdRead = readStrictScalarValues(c.obj, 'merge_request_id', {
+      allowNumber: true,
+      labelPrefix: c.prefix,
+    });
+    if (mrIdRead.conflict) {
+      return { hasAuthoritativeNonUrlId: false, conflict: mrIdRead.conflict };
     }
-    agreedMergeRequestId = agreedMergeRequestId ?? entry.value;
-    agreedMergeRequestIdKey = agreedMergeRequestIdKey || entry.label;
+    for (const entry of mrIdRead.values) {
+      if (agreedMergeRequestId !== undefined && agreedMergeRequestId !== entry.value) {
+        return {
+          hasAuthoritativeNonUrlId: false,
+          conflict: `conflicting merge_request_id values (${agreedMergeRequestIdKey}=${agreedMergeRequestId} vs ${entry.label}=${entry.value})`,
+        };
+      }
+      agreedMergeRequestId = agreedMergeRequestId ?? entry.value;
+      agreedMergeRequestIdKey = agreedMergeRequestIdKey || entry.label;
+      if (!fromWrapper) {
+        hasEntityMergeRequestId = true;
+      }
+    }
   }
 
   const providerIdByBaseKey = new Map<string, { key: string; value: string }>();
@@ -1521,7 +1594,7 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
   }> = [];
   const prIdValuesByKey = new Map<string, { key: string; value: string }>();
   for (const c of containers) {
-    const fromWrapper = isPrWrapperContainer(c);
+    const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
     for (const k of ['pr_id', 'pull_request_id']) {
       const read = readStrictScalarValues(c.obj, k, {
         allowNumber: true,
@@ -1531,7 +1604,9 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
         return { hasAuthoritativeNonUrlId: false, conflict: read.conflict };
       }
       for (const entry of read.values) {
-        hasAuthoritativeNonUrlId = true;
+        if (!fromWrapper || !hasNestedEntity) {
+          hasAuthoritativeNonUrlId = true;
+        }
         const prevSameKey = prIdValuesByKey.get(k);
         if (prevSameKey && prevSameKey.value !== entry.value) {
           return {
@@ -1580,9 +1655,8 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     agreedOpaqueKey = agreedOpaqueKey || c.key;
   }
 
-  // R4-08: When a nested `pull_request`/`merge_request` entity (or wrapper envelope leniency) is
-  // present, a wrapper container MUST NOT supply a PR number or opaque PR ID that is absent on
-  // the nested PR/MR entity itself!
+  // R4-08: When a dedicated PR/MR entity (or wrapper envelope leniency) is present,
+  // a wrapper/sibling container MUST NOT supply a PR number or opaque PR ID missing on the entity!
   if (hasNestedEntity || usedWrapperLeniency) {
     if (numericCandidates.length > 0 && !numericCandidates.some((c) => !c.fromWrapper)) {
       return {
@@ -1600,19 +1674,31 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
     }
   }
 
-  // R4-08: When `merge_request_id` or an explicit PR/MR discriminator (`object_kind`, `__typename`,
-  // etc.) unambiguously identifies a PR/MR (or BOTH GitLab MR branch fields `source_branch` AND
-  // `target_branch` accompany `iid`), treat a verified project-local `agreedNum` (`iid`/`number`)
+  // R4-08: When `merge_request_id` or an explicit PR/MR discriminator on the entity container
+  // unambiguously identifies a PR/MR (or BOTH GitLab MR branch fields `source_branch` AND
+  // `target_branch` accompany `iid` on the entity), treat verified project-local `agreedNum`
   // as authoritative WITHOUT ever using global `merge_request_id`/`id` alone as a PR selector!
-  if ((agreedMergeRequestId !== undefined || hasExplicitPrOrMrKind) && agreedNum !== undefined) {
+  const qualifyingMrId = hasNestedEntity ? hasEntityMergeRequestId : agreedMergeRequestId !== undefined;
+  const qualifyingPrMrKind = hasNestedEntity ? hasEntityExplicitPrOrMrKind : hasExplicitPrOrMrKind;
+  if ((qualifyingMrId || qualifyingPrMrKind) && agreedNum !== undefined) {
     hasAuthoritativeNonUrlId = true;
   }
   if (!hasAuthoritativeNonUrlId && hasIidField && agreedNum !== undefined) {
-    const srcBranch = readStrictScalarValues(obj, 'source_branch', { allowNestedContainers: true });
+    const entityContainer =
+      containers.find((c) => c.prefix === entityOrigin.entityPrefix) ?? containers[0]!;
+    const srcBranch = hasNestedEntity
+      ? readStrictScalarValues(entityContainer.obj, 'source_branch', {
+          labelPrefix: entityContainer.prefix,
+        })
+      : readStrictScalarValues(obj, 'source_branch', { allowNestedContainers: true });
     if (srcBranch.conflict) {
       return { hasAuthoritativeNonUrlId: false, conflict: srcBranch.conflict };
     }
-    const tgtBranch = readStrictScalarValues(obj, 'target_branch', { allowNestedContainers: true });
+    const tgtBranch = hasNestedEntity
+      ? readStrictScalarValues(entityContainer.obj, 'target_branch', {
+          labelPrefix: entityContainer.prefix,
+        })
+      : readStrictScalarValues(obj, 'target_branch', { allowNestedContainers: true });
     if (tgtBranch.conflict) {
       return { hasAuthoritativeNonUrlId: false, conflict: tgtBranch.conflict };
     }
@@ -1683,13 +1769,13 @@ function extractPrMetaFromJson(
   metaConflict?: string;
 } {
   const containers = collectPrContainers(jsonObj);
-  const nestedEntities = getNestedPrMrEntities(containers);
-  if (nestedEntities.length > 1) {
+  const entityOrigin = resolvePrEntityOrigin(jsonObj, containers);
+  if (entityOrigin.conflict) {
     return {
-      metaConflict: 'ambiguous payload contains multiple nested pull_request/merge_request objects',
+      metaConflict: entityOrigin.conflict,
     };
   }
-  const enforceEntityOrigin = hasDedicatedNestedPrEntity(jsonObj, containers);
+  const enforceEntityOrigin = entityOrigin.enforceEntityOrigin;
   let earlyConflict: string | undefined;
 
   const headObjs: Array<{ prefix: string; obj: Record<string, unknown>; fromWrapper: boolean }> = [];
@@ -1716,7 +1802,7 @@ function extractPrMetaFromJson(
   };
 
   for (const c of containers) {
-    const fromWrapper = isPrWrapperContainer(c);
+    const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
     const hObj = checkObjField(c, 'head');
     if (hObj) headObjs.push({ prefix: `${c.prefix}head.`, obj: hObj, fromWrapper });
     const bObj = checkObjField(c, 'base');
@@ -1856,7 +1942,7 @@ function extractPrMetaFromJson(
   ): { items: Array<{ label: string; value?: string }>; conflict?: string } => {
     const items: Array<{ label: string; value?: string; fromWrapper: boolean }> = [];
     for (const c of containers) {
-      const fromWrapper = isPrWrapperContainer(c);
+      const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
       for (const key of topKeys) {
         const read = readStrictScalarValues(c.obj, key, { labelPrefix: c.prefix });
         if (read.conflict) return { items: [], conflict: read.conflict };
