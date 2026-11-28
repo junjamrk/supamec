@@ -833,33 +833,43 @@ function shellSingleQuote(raw: string): string {
   return `'${raw.replace(/'/g, "'\\''")}'`;
 }
 
+/**
+ * R4-02 (P0 #5): Native Node 24 exits 1 (`ERR_INVALID_ARG_VALUE`) unless `(reporterCount, destinationCount)`
+ * is one of the 3 valid native pairings: `(0, 0)`, `(1, 0)`, or `(N, N)` for `N >= 1`.
+ * Never inject flags to "repair" an invalid configured command!
+ */
+function isValidNativeNodeReporterPairing(
+  reporterCount: number,
+  destinationCount: number,
+): boolean {
+  return (
+    (reporterCount === 0 && destinationCount === 0) ||
+    (reporterCount === 1 && destinationCount === 0) ||
+    (reporterCount >= 1 && destinationCount === reporterCount)
+  );
+}
+
 function buildExtraIsolatedTapFlags(
   reporterCount: number,
   destinationCount: number,
   destExpr: string,
 ): string[] {
-  const extra: string[] = [];
   if (reporterCount === 0 && destinationCount === 0) {
-    extra.push(
+    return [
       '--test-reporter=tap',
       '--test-reporter-destination=stdout',
       '--test-reporter=tap',
       `--test-reporter-destination=${destExpr}`,
-    );
-  } else if (reporterCount > destinationCount) {
-    for (let p = 0; p < reporterCount - destinationCount; p++) {
-      extra.push('--test-reporter-destination=stdout');
-    }
-    extra.push('--test-reporter=tap', `--test-reporter-destination=${destExpr}`);
-  } else if (destinationCount > reporterCount) {
-    for (let p = 0; p < destinationCount - reporterCount; p++) {
-      extra.push('--test-reporter=tap');
-    }
-    extra.push('--test-reporter=tap', `--test-reporter-destination=${destExpr}`);
-  } else {
-    extra.push('--test-reporter=tap', `--test-reporter-destination=${destExpr}`);
+    ];
   }
-  return extra;
+  if (reporterCount === 1 && destinationCount === 0) {
+    return [
+      '--test-reporter-destination=stdout',
+      '--test-reporter=tap',
+      `--test-reporter-destination=${destExpr}`,
+    ];
+  }
+  return ['--test-reporter=tap', `--test-reporter-destination=${destExpr}`];
 }
 
 function maybeInjectNodeTapReporter(
@@ -916,7 +926,7 @@ function maybeInjectNodeTapReporter(
       i++;
     }
   }
-  if (nodeTestIdx < 0) {
+  if (nodeTestIdx < 0 || !isValidNativeNodeReporterPairing(reporterCount, destinationCount)) {
     return args;
   }
   const insertAt = Math.max(nodeTestIdx, lastOptIdx) + 1;
@@ -1342,7 +1352,7 @@ function maybeInjectNodeTapReporterInShellScript(
       }
     }
 
-    if (!nodeTestWord) {
+    if (!nodeTestWord || !isValidNativeNodeReporterPairing(reporterCount, destinationCount)) {
       continue;
     }
     const anchorWord =
@@ -1742,11 +1752,11 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     (/^\s*ℹ\s+tests\s+\d+\s*$/m.test(nonDiagText) &&
       /^\s*(?:▶|[✔✖⚠﹣−])\s+\S/m.test(nonDiagText));
 
-  // R4-02 (P0 #1 / P0 #3 / P1 #3): Reject raw streams mixing ANY full 8-key Node `spec` footer,
-  // `✖ failing tests:`, `dot` reporter (`Failed tests:` or `[.X]+` before `TAP version`), `junit`,
-  // or `lcov` markers with `TAP version 13/14`, while allowing 1-2 stray logged `ℹ` counters
-  // (`!isFullNodeFooter`) before genuine raw TAP! Also recognize banner-stripped (`sed 1d`) TAP
-  // streams via `# Subtest:` or TAP YAML blocks so interrupted runs hit `tapIncompleteSegment`!
+  // R4-02 (P0 #1 / P0 #3 / P1 #3 / P1 #4): Reject raw streams mixing ANY full 8-key Node `spec`
+  // footer, `✖ failing tests:`, `dot` failure (`Failed tests:`), `junit`, or `lcov` markers with
+  // `TAP version 13/14`, while allowing a genuine progress dot `.` or 1–2 stray logged `ℹ` counters
+  // before genuine raw TAP! Also recognize banner-stripped (`sed 1d`) TAP streams via `# Subtest:`
+  // or TAP YAML blocks so interrupted runs hit `tapIncompleteSegment`!
   const firstTapHeaderLine = nonDiagLines.find((l) => /^TAP version 1[34]\s*$/.test(l.trimmed));
   const firstTapHeaderIdx = firstTapHeaderLine ? firstTapHeaderLine.index : -1;
   const hasNonTapReporterBeforeTap =
@@ -1754,9 +1764,7 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     nonDiagLines.some(
       (l) =>
         l.index < firstTapHeaderIdx &&
-        (/^[.X]+$/.test(l.trimmed) ||
-          /^<\?xml\b|^<testsuites\b/i.test(l.trimmed) ||
-          /^end_of_record$/.test(l.trimmed)),
+        (/^<\?xml\b|^<testsuites\b/i.test(l.trimmed) || /^end_of_record$/.test(l.trimmed)),
     );
   const hasAnyNonTapNodeReporterMarker =
     specSummaryBlocks.some((b) => b.isFullNodeFooter) ||
@@ -2600,12 +2608,22 @@ function selectAuthoritativeTestStream(
   const stdoutIsNode = stdoutScanned.hasTapStream || stdoutScanned.isNodeSpecStream;
   const stderrIsNode = stderrScanned.hasTapStream || stderrScanned.isNodeSpecStream;
 
-  // R4-02 (P0 #3): Unconditionally fail closed whenever BOTH `stdout` and `stderr` contain Node
-  // test output (e.g. configured `--test-reporter=spec` on stdout + logged TAP report on stderr)!
+  // R4-02 (P0 #1 / P0 #3): Unconditionally fail closed whenever BOTH `stdout` and `stderr` contain
+  // Node test output OR one stream is Node TAP/spec while the other stream contains `dot`/`junit`/
+  // `lcov`/non-Node runner output (blocking cross-stream `dot` green & `junit` red exit-hook TAP)!
   if (stdoutIsNode && stderrIsNode) {
     return {
       ok: false,
       reason: 'stdout 与 stderr 同时包含 Node 测试输出，无法确定权威测试报告',
+    };
+  }
+  if (
+    (stdoutIsNode && !stderrIsNode && hasNonTapRunnerOrDotStream(cleanStderr, stderrScanned)) ||
+    (stderrIsNode && !stdoutIsNode && hasNonTapRunnerOrDotStream(cleanStdout, stdoutScanned))
+  ) {
+    return {
+      ok: false,
+      reason: 'stdout 与 stderr 同时包含测试报告器输出，无法信任另一流上的 TAP 输出',
     };
   }
 
@@ -2678,31 +2696,86 @@ const NON_NODE_FAIL_PATTERNS: RegExp[] = [
 ];
 
 const RUNNER_STARTUP_FAILURE_PATTERNS: RegExp[] = [
-  /^\s*Could not find\s+['"].+['"]\s*$/m,
+  /^\s*(?:npm\s+(?:ERR!|error)\s+)?Missing script:\s*"[^"]+"(?:\s+for\s+\S+)?\s*$/im,
+  /^\s*Can't (?:find|read) package\.json\b/im,
+  /^\s*ERR_PNPM_NO_SCRIPT\b/m,
+  /^\s*error\s+Command\s+"[^"]+"\s+not found\.?\s*$/im,
+  /^\s*error:\s+Script not found\s+"[^"]+"/im,
   /^\s*ERROR:\s+file or directory not found:/im,
   /^\s*ERROR\s+collecting\s+/im,
+  /^\s*ModuleNotFoundError:\s+No module named\b/m,
   /^\s*FAIL\s+\S+\s+\[(?:build|setup) failed\]\s*$/m,
+  /^\s*cannot find package\s+["'][^"']+["']/im,
   /^\s*error\[E\d+\]:/m,
+  /^\s*(?:sh|bash|zsh|dash|env):\s+(?:line\s+\d+:\s+)?[^:\n]+:\s+(?:command )?not found\s*$/im,
 ];
+
+const NODE_STDERR_MISSING_TEST_FILE_PATTERN =
+  /^\s*Could not find\s+['"][^'"]+\.(?:[cm]?[jt]sx?)['"]\s*$/im;
 
 function hasNonNodeRunnerFailure(nonDiagText: string): boolean {
   return NON_NODE_FAIL_PATTERNS.some((pat) => pat.test(nonDiagText));
 }
 
-function hasRunnerStartupFailure(text: string): boolean {
-  return RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text));
+function hasJunitXmlFailure(text: string): boolean {
+  const isJunit = /<testsuites?\b/i.test(text) || /<testcase\b/i.test(text);
+  if (!isJunit) return false;
+  return (
+    /<failure(?:\s|>)/i.test(text) ||
+    /<error(?:\s|>)/i.test(text) ||
+    /\b(?:failures|errors)="[1-9]\d*"/i.test(text) ||
+    /<!--\s*(?:fail|cancelled)\s+[1-9]\d*\s*-->/i.test(text)
+  );
+}
+
+function hasNonTapRunnerOrDotStream(text: string, scanned: ScannedTestStream): boolean {
+  if (!text) return false;
+  if (scanned.isNodeSpecStream) return true;
+  if (
+    scanned.nonDiagLines.length > 0 &&
+    scanned.nonDiagLines.every((l) => /^[.X]+$/.test(l.trimmed))
+  ) {
+    return true;
+  }
+  if (/^\s*Failed tests:\s*$/m.test(scanned.nonDiagText)) return true;
+  if (/<testsuites?\b/i.test(scanned.nonDiagText) || /<testcase\b/i.test(scanned.nonDiagText)) {
+    return true;
+  }
+  if (/^end_of_record$/m.test(scanned.nonDiagText)) return true;
+  if (hasNonNodeRunnerFailure(scanned.nonDiagText) || hasJunitXmlFailure(scanned.nonDiagText)) {
+    return true;
+  }
+  return false;
+}
+
+function hasRunnerStartupFailure(text: string, streamKind?: 'stdout' | 'stderr'): boolean {
+  if (RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text))) {
+    return true;
+  }
+  if (streamKind === 'stderr' && NODE_STDERR_MISSING_TEST_FILE_PATTERN.test(text)) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * R4-02 (P0 #2 / P0 #3 / P0 #4 / P0 #5): Shared companion-stream failure detector run on BOTH
- * `cleanStdout` AND `cleanStderr` across BOTH `structuredTapReports` AND raw green paths!
- * Also inspects `preTap` lines for Go JSON/Pytest/runner failures without allowing `preTap` to
- * supply positive passes or red identities.
+ * R4-02 (P0 #2 / P0 #3 / P0 #4 / P0 #5 / P1 #3): Shared companion-stream failure detector run on
+ * BOTH `cleanStdout` AND `cleanStderr` across BOTH `structuredTapReports` AND raw green paths!
+ * - Recursively validates any pre-banner slice (`rawLines.slice(0, firstBanner.index)`) so an
+ *   earlier `sed 1d` interrupted/failing TAP run, Go JSON failure, Pytest ERROR, Vitest summary,
+ *   or JUnit `<failure>` can NEVER be hidden by a later `TAP version 13` banner!
+ * - Checks `RUNNER_STARTUP_FAILURE_PATTERNS` strictly on `outsideNodeText` (and Node missing-file
+ *   `Could not find '*.mjs'` strictly on `stderr`), preserving app logs like
+ *   `Could not find 'optional.json'` and `{"Action":"fail","component":"cache"}`!
  */
 function detectGreenStreamFailure(
   streamText: string,
   expectedTestName?: string,
-  opts?: { ignoreTapIntegrity?: boolean },
+  opts?: {
+    ignoreTapIntegrity?: boolean;
+    streamKind?: 'stdout' | 'stderr';
+    allowPreTapRecursion?: boolean;
+  },
 ): { ok: true; hasGoPass: boolean } | { ok: false; reason: string } {
   if (!streamText) {
     return { ok: true, hasGoPass: false };
@@ -2713,6 +2786,48 @@ function detectGreenStreamFailure(
       ok: false,
       reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
+  }
+  if (hasJunitXmlFailure(sScanned.nonDiagText)) {
+    return {
+      ok: false,
+      reason: `绿测伴随输出包含 JUnit XML 失败记录${expectedTestName ? ` (${expectedTestName})` : ''}`,
+    };
+  }
+  // R4-02 (P0 #3): Recursively check any text BEFORE the first `TAP version` banner, BETWEEN TAP
+  // segments, or AFTER the last segment's authoritative footer so a `sed 1d` interrupted/failing
+  // TAP report (or Go/Pytest/JUnit/Vitest failure) can NEVER be masked by an adjacent passing banner!
+  if (opts?.allowPreTapRecursion !== false) {
+    const bannerIndices = sScanned.nonDiagLines
+      .filter((l) => /^TAP version 1[34]\s*$/.test(l.trimmed))
+      .map((l) => l.index);
+    if (bannerIndices.length > 0) {
+      const gapSlices: Array<[number, number]> = [];
+      if (bannerIndices[0]! > 0) {
+        gapSlices.push([0, bannerIndices[0]!]);
+      }
+      for (let s = 0; s < bannerIndices.length; s++) {
+        const segAuth = sScanned.tapSegmentAuthBlocks[s];
+        if (!segAuth) continue;
+        const nextBoundary =
+          s + 1 < bannerIndices.length ? bannerIndices[s + 1]! : sScanned.rawLines.length;
+        if (segAuth.endLineIdx + 1 < nextBoundary) {
+          gapSlices.push([segAuth.endLineIdx + 1, nextBoundary]);
+        }
+      }
+      for (const [startIdx, endIdx] of gapSlices) {
+        const gapText = sScanned.rawLines.slice(startIdx, endIdx).join('\n').trim();
+        if (gapText.length > 0 && gapText.length < streamText.length) {
+          const gapCheck = detectGreenStreamFailure(gapText, expectedTestName, {
+            ignoreTapIntegrity: false,
+            streamKind: opts?.streamKind,
+            allowPreTapRecursion: false,
+          });
+          if (!gapCheck.ok) {
+            return gapCheck;
+          }
+        }
+      }
+    }
   }
   const sParsed = parseExecutedTestOutcomes(streamText, sScanned);
   if (sParsed.tapIncompleteSegment) {
@@ -2741,7 +2856,7 @@ function detectGreenStreamFailure(
       reason: `绿测输出包含失败或被取消的测试用例${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
-  // Scan `preTap` lines (before first `TAP version`) for Go JSON / Pytest failures
+  // Scan `preTap` lines for Go JSON (requiring non-empty `Package` or `FailedBuild`) / Pytest failures
   for (const l of sScanned.nonDiagLines) {
     if (!l.preTap) continue;
     const t = l.trimmed;
@@ -2749,9 +2864,10 @@ function detectGreenStreamFailure(
       try {
         const ev = JSON.parse(t) as Record<string, unknown>;
         const action = typeof ev.Action === 'string' ? ev.Action.toLowerCase() : '';
+        const pkg = typeof ev.Package === 'string' ? ev.Package.trim() : '';
         const hasFailedBuild =
           typeof ev.FailedBuild === 'string' && ev.FailedBuild.trim().length > 0;
-        if (action === 'fail' || hasFailedBuild) {
+        if ((action === 'fail' && pkg.length > 0) || hasFailedBuild) {
           return {
             ok: false,
             reason: `绿测伴随输出包含 Go JSON 失败或构建失败事件${expectedTestName ? ` (${expectedTestName})` : ''}`,
@@ -2776,9 +2892,9 @@ function detectGreenStreamFailure(
           .map((l) => l.raw)
           .join('\n');
   if (
-    (outsideNodeText.length > 0 &&
-      (hasNonNodeRunnerFailure(outsideNodeText) || hasRunnerStartupFailure(outsideNodeText))) ||
-    hasRunnerStartupFailure(sScanned.nonDiagText)
+    outsideNodeText.length > 0 &&
+    (hasNonNodeRunnerFailure(outsideNodeText) ||
+      hasRunnerStartupFailure(outsideNodeText, opts?.streamKind))
   ) {
     return {
       ok: false,
@@ -3093,12 +3209,14 @@ export function validateGreenTestExecution(
 
     const stdoutCheck = detectGreenStreamFailure(cleanStdout, expectedTestName, {
       ignoreTapIntegrity: true,
+      streamKind: 'stdout',
     });
     if (!stdoutCheck.ok) {
       return stdoutCheck;
     }
     const stderrCheck = detectGreenStreamFailure(cleanStderr, expectedTestName, {
       ignoreTapIntegrity: true,
+      streamKind: 'stderr',
     });
     if (!stderrCheck.ok) {
       return stderrCheck;
@@ -3155,11 +3273,15 @@ export function validateGreenTestExecution(
   // R4-02 (P0 #2 / P0 #3 / P0 #4): Scan BOTH `cleanStdout` AND `cleanStderr` unconditionally on
   // raw green paths so a failure on the unselected stream (e.g. pytest ERROR on stderr or Go JSON
   // FailedBuild on stderr alongside a stdout pass) can NEVER be discarded!
-  const rawStdoutCheck = detectGreenStreamFailure(cleanStdout, expectedTestName);
+  const rawStdoutCheck = detectGreenStreamFailure(cleanStdout, expectedTestName, {
+    streamKind: 'stdout',
+  });
   if (!rawStdoutCheck.ok) {
     return rawStdoutCheck;
   }
-  const rawStderrCheck = detectGreenStreamFailure(cleanStderr, expectedTestName);
+  const rawStderrCheck = detectGreenStreamFailure(cleanStderr, expectedTestName, {
+    streamKind: 'stderr',
+  });
   if (!rawStderrCheck.ok) {
     return rawStderrCheck;
   }

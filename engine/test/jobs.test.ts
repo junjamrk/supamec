@@ -13946,14 +13946,20 @@ test('Round 22 R4-02: blocks explicit dot exit-hook TAP, missing test file besid
         `import { test } from "node:test";\nprocess.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });\ntest.todo("other");\n`,
         'utf8',
       );
+      const dotGreenCrossStreamFile = join(tmp, 'r22-dot-green-stderr.test.mjs');
+      writeFileSync(
+        dotGreenCrossStreamFile,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.error(${JSON.stringify(capturedPassTap)}); });\ntest.todo("other");\n`,
+        'utf8',
+      );
       const rDotGreenRaw = await cmd.run(
         process.execPath,
-        ['--test', '--test-isolation=none', '--test-reporter=dot', dotGreenFile],
+        ['--test', '--test-isolation=none', '--test-reporter=dot', dotGreenCrossStreamFile],
         { cwd: tmp },
       );
       assert.equal(rDotGreenRaw.code, 0);
-      assert.equal(validateGreenTestExecution(rDotGreenRaw, 'checkout').ok, false, 'raw dot + exit-hook passing TAP MUST fail focused green');
-      assert.equal(validateGreenTestExecution(rDotGreenRaw, undefined, { mode: 'full' }).ok, false, 'raw dot + exit-hook passing TAP MUST fail full green');
+      assert.equal(validateGreenTestExecution(rDotGreenRaw, 'checkout').ok, false, 'raw dot + stderr exit-hook passing TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rDotGreenRaw, undefined, { mode: 'full' }).ok, false, 'raw dot + stderr exit-hook passing TAP MUST fail full green');
 
       const rDotGreenIso = await executeParameterizedCommand(
         cmd,
@@ -14133,6 +14139,271 @@ test('Round 22 R4-02: blocks explicit dot exit-hook TAP, missing test file besid
         bareMultiline,
         'R4-02 P2 #1: bare multiline template MUST preserve trailing body spaces and blank here-doc terminator verbatim',
       );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 56. Round 23 R4-02 (P0 x5, P1 x2): Cross-stream dot/junit exit-hook TAP, `node --run integration | cat` missing script, `sed 1d` interrupted/failing TAP before passing `TAP version 13`, JUnit `<failure>` on stderr, invalid native `(0,1)`/`(2,0)` reporter flags stay exit 1, app logs (`Could not find 'optional.json'` & `{"Action":"fail","component":"cache"}`) accepted, and progress dot `.` before raw TAP accepted ───
+
+test('Round 23 R4-02: blocks cross-stream dot/junit exit-hook TAP, node --run missing script, pre-banner sed 1d interrupted/failing TAP, JUnit stderr failure, & preserves invalid native reporter errors; accepts app logs & progress dot before raw TAP', async () => {
+  const tmp = createTempDir('r23-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    const capturedPassTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 1',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+    const capturedFailTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'not ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      "  failureType: 'testCodeFailure'",
+      "  error: 'fake'",
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 0',
+      '# fail 1',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+
+    // 56a. R4-02 P0 #1: Cross-stream raw `dot` green + stderr TAP AND raw `junit` red + stderr TAP -> REJECTED!
+    {
+      const dotStderrGreen = join(tmp, 'r23-dot-stderr-green.test.mjs');
+      writeFileSync(
+        dotStderrGreen,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.error(${JSON.stringify(capturedPassTap)}); });\ntest.todo("other");\n`,
+        'utf8',
+      );
+      const rDot = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=dot', dotStderrGreen],
+        { cwd: tmp },
+      );
+      assert.equal(rDot.code, 0);
+      assert.equal(validateGreenTestExecution(rDot, 'checkout').ok, false, 'R4-02 P0 #1: cross-stream raw dot + stderr TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rDot, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #1: cross-stream raw dot + stderr TAP MUST fail full green');
+
+      const junitStderrRed = join(tmp, 'r23-junit-stderr-red.test.mjs');
+      writeFileSync(
+        junitStderrRed,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.error(${JSON.stringify(capturedFailTap)}); });\ntest("other", () => { throw new Error("other broke"); });\n`,
+        'utf8',
+      );
+      const rJunit = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=junit', junitStderrRed],
+        { cwd: tmp },
+      );
+      assert.notEqual(rJunit.code, 0);
+      assert.equal(validateRedTestFailure(rJunit, 'checkout').ok, false, 'R4-02 P0 #1: cross-stream raw junit + stderr failing TAP MUST fail red');
+    }
+
+    // 56b. R4-02 P0 #2: Isolated passing command + `node --run integration | cat` (`Missing script: "integration"`) MUST fail BOTH green gates!
+    {
+      const pkgDir = join(tmp, 'r23-pkg');
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: 'r23-pkg', scripts: {} }), 'utf8');
+      const passFile = join(pkgDir, 'pass.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rMissingScript = await executeParameterizedCommand(
+        cmd,
+        'node --test {{passFile}} && node --run integration | cat',
+        { passFile },
+        pkgDir,
+      );
+      assert.equal(rMissingScript.code, 0);
+      assert.equal(validateGreenTestExecution(rMissingScript, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: `node --run integration | cat` missing script MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rMissingScript, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: `node --run integration | cat` missing script MUST fail full green');
+    }
+
+    // 56c. R4-02 P0 #3: Pre-banner `sed 1d` interrupted OR failing TAP followed by complete passing `TAP version 13` MUST fail BOTH green gates (raw AND isolated)!
+    {
+      const exitMidFile = join(tmp, 'r23-exit-mid.test.mjs');
+      const failFile = join(tmp, 'r23-fail.test.mjs');
+      const passFile = join(tmp, 'r23-pass.test.mjs');
+      writeFileSync(
+        exitMidFile,
+        'import { test } from "node:test";\ntest("checkout", () => {});\ntest("crashes", async () => { await new Promise((r) => setTimeout(r, 30)); process.exit(3); });\n',
+        'utf8',
+      );
+      writeFileSync(failFile, 'import { test } from "node:test";\ntest("other", () => { throw new Error("boom"); });\n', 'utf8');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      // 1. Interrupted `sed 1d` followed by isolated passing `checkout`
+      const rIntThenPass = await executeParameterizedCommand(
+        cmd,
+        '(node --test --test-isolation=none --test-reporter=tap --test-reporter-destination=stdout {{exitMidFile}} | sed 1d); node --test {{passFile}}',
+        { exitMidFile, passFile },
+        tmp,
+      );
+      assert.equal(rIntThenPass.code, 0);
+      assert.ok(
+        rIntThenPass.stdout.indexOf('# Subtest: checkout') >= 0 &&
+          rIntThenPass.stdout.indexOf('# Subtest: checkout') < rIntThenPass.stdout.indexOf('TAP version 13'),
+        'fixture MUST emit pre-banner `# Subtest: checkout` before the later `TAP version 13` banner',
+      );
+      assert.equal(validateGreenTestExecution(rIntThenPass, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: isolated pre-banner sed 1d interrupted TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rIntThenPass, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: isolated pre-banner sed 1d interrupted TAP MUST fail full green');
+      const rIntThenPassRaw: CommandResult = { code: 0, stdout: rIntThenPass.stdout, stderr: rIntThenPass.stderr };
+      assert.equal(validateGreenTestExecution(rIntThenPassRaw, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: raw pre-banner sed 1d interrupted TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rIntThenPassRaw, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: raw pre-banner sed 1d interrupted TAP MUST fail full green');
+
+      // 2. Complete failing TAP with `sed 1d` followed by passing `checkout`
+      const rFailSed = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', failFile],
+        { cwd: tmp },
+      );
+      const strippedFailTap = rFailSed.stdout.split(/\r?\n/).slice(1).join('\n');
+      const failThenPassRaw: CommandResult = { code: 0, stdout: `${strippedFailTap}\n${capturedPassTap}\n`, stderr: '' };
+      assert.equal(validateGreenTestExecution(failThenPassRaw, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: raw pre-banner sed 1d failing TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(failThenPassRaw, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: raw pre-banner sed 1d failing TAP MUST fail full green');
+      const failThenPassIso: CommandResult = { ...failThenPassRaw, structuredTapReports: [capturedPassTap] };
+      assert.equal(validateGreenTestExecution(failThenPassIso, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: isolated pre-banner sed 1d failing TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(failThenPassIso, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: isolated pre-banner sed 1d failing TAP MUST fail full green');
+
+      // 3. Post-banner `sed 1d` interrupted TAP appended AFTER a complete passing `TAP version 13` (even with 1 isolated report)
+      const interruptedBody = [
+        '# Subtest: other',
+        'ok 1 - other',
+        '  ---',
+        '  duration_ms: 0.2',
+        "  type: 'test'",
+        '  ...',
+      ].join('\n');
+      const passThenIntIso: CommandResult = {
+        code: 0,
+        stdout: `${capturedPassTap}\n${interruptedBody}\n`,
+        stderr: '',
+        structuredTapReports: [capturedPassTap],
+      };
+      assert.equal(validateGreenTestExecution(passThenIntIso, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: isolated post-banner sed 1d interrupted TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(passThenIntIso, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: isolated post-banner sed 1d interrupted TAP MUST fail full green');
+    }
+
+    // 56d. R4-02 P0 #4: Genuine Node JUnit `<failure>` on stderr beside passing Node command MUST fail BOTH green gates (raw AND isolated)!
+    {
+      const failFile = join(tmp, 'r23-junit-fail.test.mjs');
+      const passFile = join(tmp, 'r23-junit-pass.test.mjs');
+      writeFileSync(failFile, 'import { test } from "node:test";\ntest("other", () => { throw new Error("junit boom"); });\n', 'utf8');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rJunitFail = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=junit', '--test-reporter-destination=stderr', failFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(rJunitFail.code, 0);
+      assert.match(rJunitFail.stderr, /<failure\b/i);
+
+      const rawCombined: CommandResult = { code: 0, stdout: `${capturedPassTap}\n`, stderr: rJunitFail.stderr };
+      assert.equal(validateGreenTestExecution(rawCombined, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: raw JUnit <failure> on stderr MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rawCombined, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: raw JUnit <failure> on stderr MUST fail full green');
+
+      const isoCombined: CommandResult = { ...rawCombined, structuredTapReports: [capturedPassTap] };
+      assert.equal(validateGreenTestExecution(isoCombined, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: isolated JUnit <failure> on stderr MUST fail focused green');
+      assert.equal(validateGreenTestExecution(isoCombined, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: isolated JUnit <failure> on stderr MUST fail full green');
+    }
+
+    // 56e. R4-02 P0 #5: Invalid native Node reporter flag pairings (`(0,1)` and `(2,0)`) MUST NOT be repaired by `executeParameterizedCommand` (must exit 1 with `ERR_INVALID_ARG_VALUE`)!
+    {
+      const passFile = join(tmp, 'r23-invalid-flags.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rDestOnly = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter-destination=stdout {{file}}',
+        { file: passFile },
+        tmp,
+      );
+      assert.notEqual(rDestOnly.code, 0, 'R4-02 P0 #5: destination without reporter MUST stay invalid (exit != 0)');
+      assert.match(rDestOnly.stderr, /ERR_INVALID_ARG_VALUE/);
+      assert.equal(validateGreenTestExecution(rDestOnly, 'checkout').ok, false);
+
+      const rTwoReportersNoDest = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap --test-reporter=spec {{file}}',
+        { file: passFile },
+        tmp,
+      );
+      assert.notEqual(rTwoReportersNoDest.code, 0, 'R4-02 P0 #5: two reporters without destinations MUST stay invalid (exit != 0)');
+      assert.match(rTwoReportersNoDest.stderr, /ERR_INVALID_ARG_VALUE/);
+      assert.equal(validateGreenTestExecution(rTwoReportersNoDest, 'checkout').ok, false);
+
+      const rShellInvalid = await executeParameterizedCommand(
+        cmd,
+        "sh -c 'node --test --test-reporter-destination=stdout {{file}}'",
+        { file: passFile },
+        tmp,
+      );
+      assert.notEqual(rShellInvalid.code, 0, 'R4-02 P0 #5: shell invalid reporter flags MUST stay invalid (exit != 0)');
+      assert.match(rShellInvalid.stderr, /ERR_INVALID_ARG_VALUE/);
+    }
+
+    // 56f. R4-02 P1 #3 & P1 #4: App logs (`Could not find 'optional.json'` and `{"Action":"fail","component":"cache"}`) in isolated pass AND progress dot `.` before genuine raw TAP MUST PASS both green gates!
+    {
+      const appLogFile = join(tmp, 'r23-app-logs.test.mjs');
+      writeFileSync(
+        appLogFile,
+        [
+          'import { test } from "node:test";',
+          'console.log("Could not find \'optional.json\'");',
+          'console.log(JSON.stringify({ Action: "fail", component: "cache" }));',
+          'test("checkout", () => {});',
+        ].join('\n'),
+        'utf8',
+      );
+      const rAppLog = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none {{file}}',
+        { file: appLogFile },
+        tmp,
+      );
+      assert.equal(rAppLog.code, 0);
+      assert.equal(validateGreenTestExecution(rAppLog, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: benign app logs MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rAppLog, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: benign app logs MUST pass full green');
+
+      const progressDotFile = join(tmp, 'r23-progress-dot.test.mjs');
+      writeFileSync(
+        progressDotFile,
+        'import { test } from "node:test";\nconsole.log(".");\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rDotTap = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', progressDotFile],
+        { cwd: tmp },
+      );
+      assert.equal(rDotTap.code, 0);
+      assert.equal(validateGreenTestExecution(rDotTap, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #4: progress dot `.` before genuine raw TAP MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rDotTap, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #4: progress dot `.` before genuine raw TAP MUST pass full green');
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

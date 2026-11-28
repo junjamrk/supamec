@@ -885,18 +885,11 @@ function resolvePrEntityOrigin(
 
   const dataHasHints = hasNonWrapperPrEntityHints(root.data);
   const rootHasHints = hasNonWrapperPrEntityHints(root);
-  if (dataHasHints && !rootHasHints) {
+  if (dataHasHints) {
     return { entityPrefix: 'data.', enforceEntityOrigin: true };
   }
-  if (rootHasHints && !dataHasHints) {
+  if (rootHasHints) {
     return { entityPrefix: '', enforceEntityOrigin: true };
-  }
-  if (dataHasHints && rootHasHints) {
-    return {
-      entityPrefix: '',
-      enforceEntityOrigin: true,
-      conflict: 'ambiguous payload contains PR/MR entity fields on both root and data objects',
-    };
   }
 
   const dataHasSel = hasPrSelectorFields(root.data);
@@ -1563,24 +1556,31 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
 
   const providerIdByBaseKey = new Map<string, { key: string; value: string }>();
   let firstProviderId: string | undefined;
-  for (const k of ['node_id', 'provider_id']) {
-    const read = readStrictScalarValues(obj, k, {
-      allowNumber: true,
-      allowNestedContainers: true,
-    });
-    if (read.conflict) {
-      return { hasAuthoritativeNonUrlId: false, conflict: read.conflict };
-    }
-    for (const entry of read.values) {
-      const prev = providerIdByBaseKey.get(k);
-      if (prev && prev.value !== entry.value) {
-        return {
-          hasAuthoritativeNonUrlId: false,
-          conflict: `conflicting provider IDs (${prev.key}=${prev.value} vs ${entry.label}=${entry.value})`,
-        };
+  let entityProviderId: string | undefined;
+  for (const c of containers) {
+    const fromWrapper = c.prefix !== entityOrigin.entityPrefix;
+    for (const k of ['node_id', 'provider_id']) {
+      const read = readStrictScalarValues(c.obj, k, {
+        allowNumber: true,
+        labelPrefix: c.prefix,
+      });
+      if (read.conflict) {
+        return { hasAuthoritativeNonUrlId: false, conflict: read.conflict };
       }
-      providerIdByBaseKey.set(k, { key: entry.label, value: entry.value });
-      firstProviderId = firstProviderId ?? entry.value;
+      for (const entry of read.values) {
+        const prev = providerIdByBaseKey.get(k);
+        if (prev && prev.value !== entry.value) {
+          return {
+            hasAuthoritativeNonUrlId: false,
+            conflict: `conflicting provider IDs (${prev.key}=${prev.value} vs ${entry.label}=${entry.value})`,
+          };
+        }
+        providerIdByBaseKey.set(k, { key: entry.label, value: entry.value });
+        firstProviderId = firstProviderId ?? entry.value;
+        if (!fromWrapper) {
+          entityProviderId = entityProviderId ?? entry.value;
+        }
+      }
     }
   }
 
@@ -1714,11 +1714,13 @@ function extractConsistentPrNumbers(obj: Record<string, unknown>): {
       numericCandidates.every((c) => c.baseKey === 'iid'),
   );
 
+  const resolvedProviderId = hasNestedEntity ? entityProviderId : firstProviderId;
+
   return {
     number: agreedNum,
     opaquePrId: agreedOpaquePrId,
     mergeRequestId: agreedMergeRequestId,
-    opaqueProviderId: agreedOpaquePrId ?? firstProviderId,
+    opaqueProviderId: agreedOpaquePrId ?? resolvedProviderId,
     hasAuthoritativeNonUrlId,
     onlyUnqualifiedIid,
   };

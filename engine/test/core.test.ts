@@ -9161,3 +9161,285 @@ describe('Round 22 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 23 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 entity-origin provider ID binding (sibling data.node_id rejected, entity merge_request.node_id accepted) AND corroborating Query wrapper repo alongside complete data MR (matching repo accepted, conflicting repo rejected)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r23-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T09:00:00+08:00').getTime();
+
+    const originUrl = 'https://gitlab.example/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    try {
+
+      const mrCoreFields = {
+        url: 'https://gitlab.example/acme/shop/-/merge_requests/7',
+        repo: 'acme/shop',
+        head_repo: 'acme/shop',
+        head_ref: 'fix/1',
+        base_ref: 'main',
+        head_sha: 'aabbccdd1122',
+      };
+
+      // 1. P1 #1 negative probes: supplied opaque `pr_id: "PR-A"` MUST NEVER be satisfied by a
+      // sibling/wrapper `data.node_id: "PR-A"` when `merge_request` (or root MR) lacks `node_id`!
+      const siblingNodeIdProbes: Array<[string, Record<string, unknown>]> = [
+        [
+          'sibling_data_node_id',
+          {
+            data: { node_id: 'PR-A' },
+            merge_request: {
+              __typename: 'MergeRequest',
+              ...mrCoreFields,
+            },
+          },
+        ],
+        [
+          'reverse_split_data_node_id',
+          {
+            __typename: 'MergeRequest',
+            ...mrCoreFields,
+            data: { node_id: 'PR-A' },
+          },
+        ],
+      ];
+
+      for (const [label, payload] of siblingNodeIdProbes) {
+        readbackPayload = payload;
+        const cNeg = await cards.upsert({
+          thread_key: `meego:r23_${label}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`拦截 sibling node_id (${label})`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: 'PR-A',
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const resNeg = await executor.execute({
+          thread_key: cNeg.thread_key,
+          choice: 'pr',
+          payload_sha: cNeg.payload_sha,
+        });
+        assert.equal(resNeg.outcome, 'unknown', `${label} readback MUST fail closed!`);
+      }
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // 2. P1 #1 positive control: supplied `pr_id: "PR-A"` when `node_id: "PR-A"` IS on
+      // `merge_request` itself -> succeeds and calls `ready --url` with MR 7!
+      readbackPayload = {
+        data: { __typename: 'Query' },
+        merge_request: {
+          __typename: 'MergeRequest',
+          node_id: 'PR-A',
+          ...mrCoreFields,
+        },
+      };
+      const cEntityNodeId = await cards.upsert({
+        thread_key: 'meego:r23_entity_node_id_ok',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['正例 merge_request.node_id 放行'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: 'PR-A',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const rEntityNodeId = await executor.execute({
+        thread_key: cEntityNodeId.thread_key,
+        choice: 'pr',
+        payload_sha: cEntityNodeId.payload_sha,
+      });
+      assert.equal(rEntityNodeId.outcome, 'ok');
+      assert.deepEqual(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+        ['ready', '--url', 'https://gitlab.example/acme/shop/-/merge_requests/7'],
+      );
+
+      // 3. P1 #2 positive control: explicit `Query` wrapper carrying corroborating `repo: "acme/shop"`
+      // alongside a complete `data` MR -> succeeds on BOTH creation AND supplied-ID readback!
+      const corroboratingWrapperPayload = {
+        __typename: 'Query',
+        repo: 'acme/shop',
+        data: {
+          __typename: 'MergeRequest',
+          ...mrCoreFields,
+        },
+      };
+      adapterCreateStdout = JSON.stringify(corroboratingWrapperPayload);
+      readbackPayload = corroboratingWrapperPayload;
+      for (const [mode, extraParams] of [
+        ['create', {}],
+        ['readback', { pr_id: '7' }],
+      ] as const) {
+        const cCorrob = await cards.upsert({
+          thread_key: `meego:r23_corrob_wrapper_${mode}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`正例 Query 包装 repo 一致放行 (${mode})`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    ...extraParams,
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const rCorrob = await executor.execute({
+          thread_key: cCorrob.thread_key,
+          choice: 'pr',
+          payload_sha: cCorrob.payload_sha,
+        });
+        assert.equal(rCorrob.outcome, 'ok', `Corroborating Query wrapper ${mode} MUST succeed!`);
+        assert.deepEqual(
+          calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+          ['ready', '--url', 'https://gitlab.example/acme/shop/-/merge_requests/7'],
+        );
+      }
+
+      // 4. P1 #2 negative guard: conflicting `root.repo: "other/repo"` on Query wrapper STILL fails
+      // closed on BOTH creation AND readback with zero new `ready` calls!
+      const readyCountBeforeConflict = calls.filter(
+        (c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready',
+      ).length;
+      const conflictingWrapperPayload = {
+        __typename: 'Query',
+        repo: 'other/repo',
+        data: {
+          __typename: 'MergeRequest',
+          ...mrCoreFields,
+        },
+      };
+      adapterCreateStdout = JSON.stringify(conflictingWrapperPayload);
+      readbackPayload = conflictingWrapperPayload;
+      for (const [mode, extraParams] of [
+        ['create', {}],
+        ['readback', { pr_id: '7' }],
+      ] as const) {
+        const cConflict = await cards.upsert({
+          thread_key: `meego:r23_conflict_wrapper_${mode}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`拦截 Query 包装 repo 冲突 (${mode})`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    ...extraParams,
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const rConflict = await executor.execute({
+          thread_key: cConflict.thread_key,
+          choice: 'pr',
+          payload_sha: cConflict.payload_sha,
+        });
+        assert.equal(rConflict.outcome, 'unknown', `Conflicting Query wrapper ${mode} MUST fail closed!`);
+      }
+      assert.equal(
+        calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length,
+        readyCountBeforeConflict,
+      );
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
