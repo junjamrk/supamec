@@ -62,7 +62,8 @@ export interface ReplyCardUpsertInput {
 
 export interface ReplyJobPorts {
   upsertCard(input: ReplyCardUpsertInput): Card;
-  collapseCard(threadKey: string, reason: string): void;
+  collapseCard(threadKey: string, reason: string, opts?: { expectedJobId?: string; maxSourceMsgTs?: number }): void;
+  isSupersededByNewerCard?(threadKey: string, jobId: string, sourceMsgTs: number): boolean;
   getCard?(threadKey: string): Card | null;
   createJob?(job: JobRecord): void;
   updateJob?(id: string, patch: Partial<JobRecord>): void;
@@ -309,12 +310,32 @@ export class ReplyJobRunner {
       stallTimeoutMs: 90_000,
     });
 
+    const isSuperseded = (): boolean => {
+      if (this.ports.isSupersededByNewerCard) {
+        return this.ports.isSupersededByNewerCard(threadKey, jobId, event.received_at);
+      }
+      const existing = this.ports.getCard?.(threadKey) ?? null;
+      if (existing && existing.state === 'open' && existing.job_id && existing.job_id !== jobId) {
+        const existingTs = existing.detail.source_msg_ts ?? 0;
+        if (event.received_at > 0 && existingTs > event.received_at) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     let freshnessUnavailable = false;
     if (this.ports.freshness?.hasHumanReply) {
       const rawFreshness = await this.ports.freshness.hasHumanReply(event.chat_id, event.message_id);
       const check = normalizeFreshnessResult(rawFreshness);
       if (check.status === 'stale') {
-        this.ports.collapseCard(threadKey, check.reason || '你已在飞书手动回复');
+        // R40 P1-13: Never let an older concurrent reply worker collapse a newer worker's card!
+        if (!isSuperseded()) {
+          this.ports.collapseCard(threadKey, check.reason || '你已在飞书手动回复', {
+            expectedJobId: jobId,
+            maxSourceMsgTs: event.received_at,
+          });
+        }
         this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
         return {
           status: 'collapsed',
@@ -340,6 +361,22 @@ export class ReplyJobRunner {
         job_id: jobId,
         thread_key: threadKey,
         reason: codexRes.error ?? 'codex_reply_failed',
+      };
+    }
+
+    // R40 P1-13: Do NOT overwrite an open card already published by a newer message in the same chat!
+    if (isSuperseded()) {
+      this.ports.updateJob?.(jobId, {
+        state: 'cancelled',
+        codex_thread: codexRes.threadId,
+        heartbeat_at: this.now(),
+        result: { superseded: true },
+      });
+      return {
+        status: 'collapsed',
+        job_id: jobId,
+        thread_key: threadKey,
+        reason: 'superseded_by_newer_reply',
       };
     }
 
@@ -391,6 +428,7 @@ export class ReplyJobRunner {
     opts?: {
       isRevisionCurrent?: () => boolean;
       runAtomicPublish?: <T>(fn: () => T) => T;
+      replyCreateTime?: number;
     },
   ): Promise<ReplyJobRunResult> {
     const schemaPath = join(this.schemasDir, 'reply.json');
@@ -440,7 +478,8 @@ export class ReplyJobRunner {
       is_vip: false,
       is_boss: false,
       is_starred: false,
-      received_at: this.now(),
+      received_at:
+        opts?.replyCreateTime && opts.replyCreateTime > 0 ? opts.replyCreateTime : this.now(),
     };
 
     const runPublish = opts?.runAtomicPublish ?? (<T>(fn: () => T) => fn());
@@ -633,6 +672,7 @@ export class ReplyJobRunner {
         scenario: 's1_reply',
         chat_id: event.chat_id,
         message_id: event.message_id,
+        source_msg_ts: event.received_at > 0 ? event.received_at : undefined,
         sender_id: event.sender_id,
         sender_name: event.sender_name,
         draft,

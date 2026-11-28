@@ -217,6 +217,9 @@ type PendingJobWork =
       wait: WaitRecord;
       replyText: string;
       replyMsgId: string;
+      replyCreateTime?: number;
+      latestReplyMsgId?: string;
+      latestReplyCreateTime?: number;
       replyRev?: number;
     }
   | {
@@ -421,8 +424,22 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const scheduledBudgetedJobIds = new Set<string>();
   const inFlightSpecJobIds = new Set<string>();
 
-  const isDailyBudgetedWork = (work?: PendingJobWork): boolean =>
-    Boolean(work && (work.kind === 's1_reply' || work.kind === 's3_meego'));
+  const isDailyBudgetedWork = (work?: PendingJobWork): boolean => {
+    if (!work) return false;
+    if (work.kind === 's1_reply' || work.kind === 's3_meego' || work.kind === 'wait_reply') {
+      return true;
+    }
+    if (work.kind === 's2_soc') {
+      const isP0 =
+        Boolean(work.alert.is_p0) ||
+        gate.isP0Alert({
+          rule_id: work.alert.rule_id,
+          rate_per_min: work.alert.rate_per_min ?? undefined,
+        });
+      return !isP0;
+    }
+    return false;
+  };
 
   const canReserveDailyCodexSlot = (ts: number = now()): boolean =>
     db.countCodexRunsToday(ts) + scheduledBudgetedJobIds.size <
@@ -966,7 +983,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     wait: WaitRecord,
     replyText: string,
     replyMsgId: string,
-    opts?: { continuationJobId?: string; snapshotRev?: number },
+    opts?: { continuationJobId?: string; snapshotRev?: number; replyCreateTime?: number },
   ): Promise<'ok' | 'superseded'> => {
     const job = db.getJob(wait.job_id);
     const card =
@@ -994,8 +1011,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               return latestRev === opts.snapshotRev;
             },
             runAtomicPublish: <T>(fn: () => T): T => db.transaction(fn),
+            replyCreateTime: opts.replyCreateTime,
           }
-        : undefined;
+        : opts?.replyCreateTime !== undefined
+          ? { replyCreateTime: opts.replyCreateTime }
+          : undefined;
 
     if (job?.scenario === 's3_meego' && card.detail.meego_url) {
       const push: ParsedMeegoPush = {
@@ -1095,6 +1115,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 's2_soc': {
+        scheduledBudgetedJobIds.delete(jobId);
+        // If this non-P0 `s2_soc` job was deferred across a daily-cap boundary, ensure single-flight ownership!
+        if (!gate.verifyOwner(work.fp, jobId, work.episodeGen)) {
+          const fpRec = db.getFingerprint(work.fp);
+          if (fpRec && fpRec.recovered_at === null && fpRec.inflight_job === null) {
+            gate.claimSingleFlight(work.fp, jobId, 's2_soc', now(), undefined, work.episodeGen);
+          }
+        }
         await runClaimedSocAlert(
           work.fp,
           jobId,
@@ -1151,11 +1179,25 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           const latestPending = latestJob?.result?.pending_work as PendingJobWork | undefined;
           const activeWork =
             latestPending && latestPending.kind === 'wait_reply' ? latestPending : work;
+          // R40 P1-11: Enforce & record `codex_runs_per_day` on EVERY `wait_reply` turn (including merged reruns)!
+          if (db.countCodexRunsToday(now()) >= triggers.budget.codex_runs_per_day) {
+            scheduledBudgetedJobIds.delete(jobId);
+            db.mergeJobResult(jobId, { checkpoint: 'deferred_daily_cap', checkpoint_at: now() }, now());
+            db.updateJob(jobId, { state: 'queued', heartbeat_at: now() });
+            return;
+          }
+          scheduledBudgetedJobIds.delete(jobId);
+          gate.consumeCodexRun(latestJob?.thread_key ?? `feishu:${work.wait.chat_id}`, now());
+
           const snapshotRev =
             typeof activeWork.replyRev === 'number' && Number.isFinite(activeWork.replyRev)
               ? activeWork.replyRev
               : 1;
           const effectiveReplyText = activeWork.replyText;
+          // R40 P1-19: Anchor the regenerated draft on the LATEST merged reply ID & creation timestamp!
+          const publishReplyMsgId = activeWork.latestReplyMsgId ?? activeWork.replyMsgId;
+          const publishReplyCreateTime =
+            activeWork.latestReplyCreateTime ?? activeWork.replyCreateTime;
           const claimedWait: WaitRecord = {
             ...liveWait,
             claim_job_id: jobId,
@@ -1167,8 +1209,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             turnStatus = await executeWaitReplyTurn(
               claimedWait,
               effectiveReplyText,
-              activeWork.replyMsgId,
-              { continuationJobId: jobId, snapshotRev },
+              publishReplyMsgId,
+              {
+                continuationJobId: jobId,
+                snapshotRev,
+                replyCreateTime: publishReplyCreateTime,
+              },
             );
           } catch (err) {
             db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
@@ -1409,6 +1455,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
   };
 
+  let drainDeferredBudgetedQueue: (ts?: number, excludeJobId?: string) => void = () => {};
+
   const persistAndEnqueueJob = (opts: {
     id: string;
     lane: BudgetLane;
@@ -1418,6 +1466,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     episodeGen?: number;
     work: PendingJobWork;
     skipCreate?: boolean;
+    fromDeferredSweep?: boolean;
   }): 'running' | 'queued' | 'skipped' => {
     if (!opts.skipCreate) {
       db.createJob({
@@ -1436,6 +1485,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       });
     }
     if (isDailyBudgetedWork(opts.work)) {
+      // R40 P1-12: Always admit older FIFO backlog jobs (`rowid ASC`) BEFORE letting a newer arrival claim today's slot!
+      if (!opts.fromDeferredSweep) {
+        drainDeferredBudgetedQueue(now(), opts.id);
+      }
       if (!scheduledBudgetedJobIds.has(opts.id) && !canReserveDailyCodexSlot(now())) {
         return 'queued';
       }
@@ -1742,6 +1795,40 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     now,
   });
 
+  const getJobRowId = (jobId: string): number => {
+    const row = db
+      .raw()
+      .prepare('SELECT rowid AS rid FROM jobs WHERE id = ?')
+      .get(jobId) as { rid?: number } | undefined;
+    return Number(row?.rid ?? 0) || 0;
+  };
+
+  const isCardNewerThanReplyJob = (
+    threadKey: string,
+    myJobId: string,
+    mySourceMsgTs: number,
+  ): boolean => {
+    const cur = db.getCard(threadKey);
+    if (!cur || cur.state !== 'open' || !cur.job_id || cur.job_id === myJobId) {
+      return false;
+    }
+    const curAnchorId = cur.detail.freshness?.after_msg_id ?? cur.detail.message_id;
+    const curTs =
+      cur.detail.source_msg_ts ??
+      (curAnchorId
+        ? db.findAnchorMessageTimestamp(cur.detail.chat_id ?? '', curAnchorId, cur.job_id)
+        : 0);
+    if (mySourceMsgTs > 0 && curTs > mySourceMsgTs) {
+      return true;
+    }
+    const curRid = getJobRowId(cur.job_id);
+    const myRid = getJobRowId(myJobId);
+    if (curRid > 0 && myRid > 0 && curRid > myRid && !(mySourceMsgTs > 0 && curTs > 0 && mySourceMsgTs > curTs)) {
+      return true;
+    }
+    return false;
+  };
+
   replyRunner = new ReplyJobRunner({
     triggers,
     codex,
@@ -1752,9 +1839,37 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     schemasDir,
     now,
     ports: {
-      upsertCard: (input) => cards.upsertSync(input),
-      collapseCard: (threadKey, reason) => {
-        track(cards.collapse(threadKey, reason));
+      isSupersededByNewerCard: (threadKey, jobId, sourceMsgTs) =>
+        isCardNewerThanReplyJob(threadKey, jobId, sourceMsgTs),
+      upsertCard: (input) =>
+        db.transaction(() => {
+          if (
+            input.job_id &&
+            isCardNewerThanReplyJob(
+              input.thread_key,
+              input.job_id,
+              input.detail?.source_msg_ts ?? 0,
+            )
+          ) {
+            return db.getCard(input.thread_key)!;
+          }
+          return cards.upsertSync(input);
+        }),
+      collapseCard: (threadKey, reason, opts) => {
+        const cur = db.getCard(threadKey);
+        if (!cur || cur.state !== 'open') return;
+        if (
+          opts?.expectedJobId &&
+          isCardNewerThanReplyJob(threadKey, opts.expectedJobId, opts.maxSourceMsgTs ?? 0)
+        ) {
+          return;
+        }
+        track(
+          cards.collapse(threadKey, reason, {
+            expectedPayloadSha: cur.payload_sha,
+            requireOpen: true,
+          }),
+        );
       },
       getCard: (threadKey) => cards.get(threadKey),
       createJob: (job) => {
@@ -1959,11 +2074,43 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     } as MeetingJobPorts & { getCard?: (threadKey: string) => Card | null },
   });
 
-  const remoteInterruptKey = (card: Card): string =>
-    `${card.thread_key}:g${typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : 0}`;
+  interface PersistedInterruptInflight {
+    threadKey: string;
+    uuid: string;
+    firstRenderSig: string;
+    bindingEpoch: number;
+    episodeGen?: number;
+    uncertain: boolean;
+    snapshotCard: Card;
+  }
+
+  const readInterruptInflightMap = (): Record<string, PersistedInterruptInflight> => {
+    const raw = db.getCursor('feishu:interrupt_inflight');
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, PersistedInterruptInflight>;
+      }
+    } catch {
+      // ignore malformed cursor
+    }
+    return {};
+  };
+
+  const writeInterruptInflightMap = (map: Record<string, PersistedInterruptInflight>): void => {
+    const keys = Object.keys(map);
+    db.setCursor('feishu:interrupt_inflight', keys.length > 0 ? JSON.stringify(map) : '', now());
+  };
+
+  const remoteInterruptKey = (card: Card): string => {
+    const ep = cards.getRemoteBindingEpoch(card.thread_key);
+    const gen = typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : 0;
+    return `${card.thread_key}:ep${ep}:g${gen}`;
+  };
 
   const clearRemoteInterruptKeysForThread = (threadKey: string): void => {
-    const prefix = `${threadKey}:g`;
+    const prefix = `${threadKey}:`;
     for (const k of [...remoteInterruptSent]) {
       if (k === threadKey || k.startsWith(prefix)) {
         remoteInterruptSent.delete(k);
@@ -1971,7 +2118,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
   };
 
-  // EventBus listener #1 & R35 P0-4/P0-5: Single-Device Interrupt Delivery with per-episode key & tick retry!
+  // EventBus listener #1 & R35/R39/R40: Single-Device Interrupt Delivery with durable epoch UUID & uncertain-send reconciliation!
   const tryDeliverRemoteInterrupt = (card: Card): void => {
     if (card.state !== 'open' || card.channel !== 'interrupt' || card.detail.alert_recovered) return;
     const dedupKey = remoteInterruptKey(card);
@@ -1981,26 +2128,48 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (target !== 'remote') return;
 
     remoteInterruptSent.add(dedupKey);
-    // R4-21 & R39 P1-16: Capture initial remote render signature AND deterministic idempotency UUID
-    // per `(thread_key, bindingEpoch, episode_gen)` so lost-response retries never create duplicate remote interrupts!
     const sentRenderSig = computeFeishuRenderSignature(card);
-    if (!interruptInitialAttemptSig.has(dedupKey)) {
-      interruptInitialAttemptSig.set(dedupKey, sentRenderSig);
-    }
     const sentEpisodeGen =
       typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : undefined;
     const sentBindingEpoch = cards.getRemoteBindingEpoch(card.thread_key);
-    const interruptUuid = buildDeterministicInterruptUuid(
-      card.thread_key,
-      sentBindingEpoch,
-      sentEpisodeGen ?? 0,
-    );
+
+    const inflightMap = readInterruptInflightMap();
+    const existingInf = inflightMap[dedupKey];
+    const firstRenderSig =
+      existingInf?.firstRenderSig ??
+      interruptInitialAttemptSig.get(dedupKey) ??
+      sentRenderSig;
+    interruptInitialAttemptSig.set(dedupKey, firstRenderSig);
+    const interruptUuid =
+      existingInf?.uuid ??
+      buildDeterministicInterruptUuid(
+        card.thread_key,
+        sentBindingEpoch,
+        sentEpisodeGen ?? 0,
+      );
+    inflightMap[dedupKey] = {
+      threadKey: card.thread_key,
+      uuid: interruptUuid,
+      firstRenderSig,
+      bindingEpoch: sentBindingEpoch,
+      episodeGen: sentEpisodeGen,
+      uncertain: existingInf?.uncertain ?? false,
+      snapshotCard: existingInf?.snapshotCard ?? card,
+    };
+    writeInterruptInflightMap(inflightMap);
+
     track(
       (async () => {
         try {
           const sent = await notifier.sendInterruptCard(card, { uuid: interruptUuid });
           if (sent?.messageId) {
-            const baselineSig = interruptInitialAttemptSig.get(dedupKey) ?? sentRenderSig;
+            const latestInf = readInterruptInflightMap();
+            const baselineSig =
+              latestInf[dedupKey]?.firstRenderSig ??
+              interruptInitialAttemptSig.get(dedupKey) ??
+              firstRenderSig;
+            delete latestInf[dedupKey];
+            writeInterruptInflightMap(latestInf);
             interruptInitialAttemptSig.delete(dedupKey);
             cards.attachFeishuMessage(
               card.thread_key,
@@ -2010,13 +2179,72 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               sentBindingEpoch,
             );
           } else {
+            const latestInf = readInterruptInflightMap();
+            if (!latestInf[dedupKey]?.uncertain) {
+              delete latestInf[dedupKey];
+              writeInterruptInflightMap(latestInf);
+            }
             remoteInterruptSent.delete(dedupKey);
           }
         } catch {
+          const latestInf = readInterruptInflightMap();
+          if (latestInf[dedupKey]) {
+            latestInf[dedupKey] = { ...latestInf[dedupKey]!, uncertain: true };
+            writeInterruptInflightMap(latestInf);
+          }
           remoteInterruptSent.delete(dedupKey);
         }
       })(),
     );
+  };
+
+  const reconcileUncertainClosedInterruptSends = async (): Promise<void> => {
+    const inflightMap = readInterruptInflightMap();
+    const entries = Object.entries(inflightMap);
+    if (entries.length === 0) return;
+    for (const [dKey, inf] of entries) {
+      if (!inf.uncertain || remoteInterruptSent.has(dKey)) continue;
+      const curCard = db.getCard(inf.threadKey);
+      const curEpoch = cards.getRemoteBindingEpoch(inf.threadKey);
+      const isSupersededOrClosed =
+        !curCard ||
+        curCard.state !== 'open' ||
+        curCard.detail.alert_recovered === true ||
+        curEpoch !== inf.bindingEpoch ||
+        (inf.episodeGen !== undefined && (curCard.detail.episode_gen ?? null) !== inf.episodeGen);
+      if (!isSupersededOrClosed) continue;
+
+      const compCard =
+        cards.buildSupersededCompensatingCard(
+          inf.threadKey,
+          '',
+          inf.bindingEpoch,
+          inf.episodeGen,
+        ) ?? {
+          ...inf.snapshotCard,
+          state: 'collapsed' as const,
+          buttons: [],
+          detail: {
+            ...inf.snapshotCard.detail,
+            collapse_reason: inf.snapshotCard.detail.collapse_reason ?? '已自动折叠',
+          },
+        };
+      try {
+        const res = await notifier.sendInterruptCard(compCard, { uuid: inf.uuid });
+        if (res?.messageId) {
+          const latest = readInterruptInflightMap();
+          delete latest[dKey];
+          writeInterruptInflightMap(latest);
+          cards.enqueueCompensatingPatch(res.messageId, {
+            ...compCard,
+            feishu_msg_id: res.messageId,
+          });
+          await cards.retryPendingCompensatingPatches();
+        }
+      } catch {
+        // Keep persisted in `feishu:interrupt_inflight` for next tick!
+      }
+    }
   };
 
   bus.subscribeType('card.upsert', (ev) => {
@@ -2058,40 +2286,42 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       onSelfReply: async (chatId, selfMsgId, selfCreateTime, selfParentId) => {
         const openCards = db.findOpenCardsByChatId(chatId);
         for (const c of openCards) {
-          // R38 P1-11 & R39 P1-17/P1-18/P1-19:
-          // - Resolve anchor timestamp across BOTH regular events and `wait_reply:<jobId>:<anchorMsgId>` (P1-17).
-          // - Handle boolean `false` AND `{ status }` from `hasHumanReply` (P1-19).
-          // - Bind collapse to `{ expectedPayloadSha: c.payload_sha, requireOpen: true }` so an in-flight probe
-          //   for card A can NEVER collapse replacement card B (P1-18)!
+          // R40 P1-21: `onSelfReply` ONLY collapses S1 Feishu reply cards anchored on a chat message —
+          // NEVER S4 meeting digests, S2 SOC cards, S3 Meego cards, or S5 spec cards!
+          if (c.detail.scenario && c.detail.scenario !== 's1_reply') {
+            continue;
+          }
           const anchorMsgId = c.detail.freshness?.after_msg_id ?? c.detail.message_id;
-          if (anchorMsgId) {
-            if (selfMsgId === anchorMsgId) continue;
-            const anchorTs = db.findAnchorMessageTimestamp(chatId, anchorMsgId, c.job_id);
-            if (
-              selfCreateTime !== undefined &&
-              selfCreateTime > 0 &&
-              anchorTs > 0 &&
-              selfCreateTime < anchorTs
-            ) {
+          if (!anchorMsgId) {
+            continue;
+          }
+          if (selfMsgId === anchorMsgId) continue;
+
+          const isDirectChildOfAnchor = Boolean(selfParentId && selfParentId === anchorMsgId);
+          const hasValidSelfTs = selfCreateTime !== undefined && selfCreateTime > 0;
+          const anchorTs =
+            c.detail.source_msg_ts ??
+            db.findAnchorMessageTimestamp(chatId, anchorMsgId, c.job_id);
+
+          // R38 P1-11 & R40 P1-18: Skip strictly older self-messages ONLY when NOT an explicit child reply of `anchorMsgId`!
+          if (!isDirectChildOfAnchor && hasValidSelfTs && anchorTs > 0 && selfCreateTime < anchorTs) {
+            continue;
+          }
+          // R40 P1-18 & P1-20: Probe `hasHumanReply` whenever `selfCreateTime` is missing (`<= 0`),
+          // `anchorTs === 0` (legacy `wait_reply` without `msg_create_time`), OR `selfCreateTime === anchorTs`!
+          const needsDisambiguationProbe =
+            !isDirectChildOfAnchor &&
+            (!hasValidSelfTs || anchorTs === 0 || selfCreateTime === anchorTs);
+          if (needsDisambiguationProbe) {
+            if (!freshnessProbe?.hasHumanReply) {
               continue;
             }
-            const needsDisambiguationProbe =
-              selfParentId !== anchorMsgId &&
-              selfCreateTime !== undefined &&
-              selfCreateTime > 0 &&
-              (anchorTs === 0 || selfCreateTime === anchorTs);
-            if (needsDisambiguationProbe) {
-              if (!freshnessProbe?.hasHumanReply) {
-                if (anchorTs === 0) continue;
-              } else {
-                const check = await freshnessProbe.hasHumanReply(chatId, anchorMsgId);
-                const isConfirmedStale =
-                  check === true ||
-                  (typeof check === 'object' && check !== null && check.status === 'stale');
-                if (!isConfirmedStale) {
-                  continue;
-                }
-              }
+            const check = await freshnessProbe.hasHumanReply(chatId, anchorMsgId);
+            const isConfirmedStale =
+              check === true ||
+              (typeof check === 'object' && check !== null && check.status === 'stale');
+            if (!isConfirmedStale) {
+              continue;
             }
           }
           await cards.collapse(c.thread_key, '你已在飞书手动回复', {
@@ -2106,9 +2336,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         const lane: BudgetLane = origJob?.scenario === 's3_meego' ? 'fix' : 'reply';
         const scenario: JobScenario = origJob?.scenario ?? 's1_reply';
         const waitJobId = `wait_${wait.job_id}_${replyMsgId}`;
-        const work: PendingJobWork = { kind: 'wait_reply', wait, replyText, replyMsgId, replyRev: 1 };
-        const effectiveEventTs =
-          typeof replyCreateTime === 'number' && replyCreateTime > 0 ? replyCreateTime : now();
+        const hasValidReplyTs = typeof replyCreateTime === 'number' && replyCreateTime > 0;
+        const effectiveEventTs = hasValidReplyTs ? replyCreateTime : now();
+        const work: PendingJobWork = {
+          kind: 'wait_reply',
+          wait,
+          replyText,
+          replyMsgId,
+          ...(hasValidReplyTs ? { replyCreateTime } : {}),
+          replyRev: 1,
+        };
 
         let collapsedSupersededCard: Card | null = null;
         const collapseReason = '收到补充回复，正在重新生成草稿';
@@ -2130,7 +2367,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               payload: {
                 wait_job_id: wait.job_id,
                 reply_msg_id: replyMsgId,
-                msg_create_time: effectiveEventTs,
+                ...(hasValidReplyTs ? { msg_create_time: replyCreateTime } : {}),
                 text: replyText,
                 combined_into_job_id: existingCont.id,
               },
@@ -2158,6 +2395,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                     ...prevWork,
                     replyText: combinedText,
                     extraReplyMsgIds: extraIds,
+                    latestReplyMsgId: replyMsgId,
+                    ...(hasValidReplyTs ? { latestReplyCreateTime: replyCreateTime } : {}),
                     replyRev: nextRev,
                   },
                 },
@@ -2204,7 +2443,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             payload: {
               wait_job_id: wait.job_id,
               reply_msg_id: replyMsgId,
-              msg_create_time: effectiveEventTs,
+              ...(hasValidReplyTs ? { msg_create_time: replyCreateTime } : {}),
               text: replyText,
             },
             received_at: effectiveEventTs,
@@ -2333,13 +2572,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               const preRec = db.getFingerprint(targetFp);
               const firingReceivedAt =
                 Number(preRec?.max_firing_at || 0) || Number(preRec?.payload?.received_at || 0) || 0;
-              // R31 P0-5, R32 P0-4 & R33 P0-2: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
-              // to cancel or collapse a newer active firing episode!
+              // R31 P0-5, R32 P0-4, R33 P0-2 & R40 P0-09: Never allow an out-of-order OLDER OR undated (`<= 0`)
+              // recovery message to cancel or collapse a dated active firing episode!
               if (
                 preRec &&
-                alert.received_at > 0 &&
                 firingReceivedAt > 0 &&
-                alert.received_at < firingReceivedAt
+                (alert.received_at <= 0 || alert.received_at < firingReceivedAt)
               ) {
                 continue;
               }
@@ -2406,29 +2644,25 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               recoveryJobs.push({ jobId: recJobId, fp: targetFp, work });
             }
 
-            // R39 P0-06 & P0-07: ONLY advance `(rule_id, service)` recovery watermark AFTER verifying the
-            // error-less recovery is unambiguous (`preActiveRuleSvcCount <= 1`) AND NOT older than an existing firing!
+            // R39 P0-06/P0-07 & R40 P0-05/P0-06/P0-09: ONLY advance `(rule_id, service)` recovery watermark AFTER
+            // verifying positive `received_at`, valid `(rule_id, service)` (`recordRuleServiceRecoveryWatermark` -> `true`),
+            // and NO newer known firing across BOTH `fingerprints` AND `events`!
             let recordedPreArrivalWatermark = false;
-            if (isErrorlessRecovery) {
+            if (isErrorlessRecovery && alert.received_at > 0) {
               if (preActiveRuleSvcCount === 1 && appliedFps.length > 0) {
                 db.recordRuleServiceRecoveryWatermark(alert.rule_id, alert.service, alert.received_at, ts);
               } else if (preActiveRuleSvcCount === 0) {
-                const normRule = alert.rule_id.trim().toLowerCase();
-                const normSvc = alert.service.trim().toLowerCase();
-                const hasNewerKnownFiring = db.listFingerprints().some((f) => {
-                  const p = f.payload;
-                  const fRule = typeof p?.rule_id === 'string' ? p.rule_id.trim().toLowerCase() : '';
-                  const fSvc = typeof p?.service === 'string' ? p.service.trim().toLowerCase() : '';
-                  return (
-                    fRule === normRule &&
-                    fSvc === normSvc &&
-                    alert.received_at > 0 &&
-                    (f.max_firing_at ?? 0) > alert.received_at
+                const maxKnownFiring = db.getMaxFiringTimestampForRuleService(
+                  alert.rule_id,
+                  alert.service,
+                );
+                if (maxKnownFiring <= alert.received_at) {
+                  recordedPreArrivalWatermark = db.recordRuleServiceRecoveryWatermark(
+                    alert.rule_id,
+                    alert.service,
+                    alert.received_at,
+                    ts,
                   );
-                });
-                if (!hasNewerKnownFiring) {
-                  db.recordRuleServiceRecoveryWatermark(alert.rule_id, alert.service, alert.received_at, ts);
-                  recordedPreArrivalWatermark = true;
                 }
               }
             }
@@ -2537,6 +2771,39 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                 rate_per_min: txOutcome.effectiveAlert.rate_per_min ?? undefined,
               }),
           );
+          if (mergedIsP0) {
+            const fpOwner = db.getFingerprint(rawFp)?.inflight_job ?? null;
+            if (fpOwner && !scheduledJobIds.has(fpOwner)) {
+              const deferredOwnerJob = db.getJob(fpOwner);
+              const deferredPw = deferredOwnerJob?.result?.pending_work as PendingJobWork | undefined;
+              if (
+                deferredOwnerJob?.state === 'queued' &&
+                deferredPw?.kind === 's2_soc' &&
+                gate.verifyOwner(rawFp, fpOwner, deferredPw.episodeGen)
+              ) {
+                const promotedWork: PendingJobWork = {
+                  ...deferredPw,
+                  mergedHits: txOutcome.hits,
+                  alert: { ...txOutcome.effectiveAlert, is_p0: true },
+                };
+                db.mergeJobResult(
+                  fpOwner,
+                  { pending_work: promotedWork, checkpoint: 'promoted_p0_immediate' },
+                  now(),
+                );
+                persistAndEnqueueJob({
+                  id: fpOwner,
+                  lane: 'fix',
+                  scenario: 's2_soc',
+                  threadKey: deferredOwnerJob.thread_key,
+                  fp: rawFp,
+                  episodeGen: deferredPw.episodeGen,
+                  work: promotedWork,
+                  skipCreate: true,
+                });
+              }
+            }
+          }
           const openSocCards = db.findOpenCardsByAlertFp(rawFp);
           for (const card of openSocCards) {
             // R38 P1-9: Never merge Generation 2's hit count or P0 channel onto Generation 1's open diagnosis card!
@@ -3339,6 +3606,91 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     return scheduled;
   };
 
+  drainDeferredBudgetedQueue = (ts: number = now(), excludeJobId?: string): void => {
+    if (stopping) return;
+    for (const qJob of db.listAllJobsByStates(['queued'])) {
+      if (qJob.id === excludeJobId || scheduledJobIds.has(qJob.id)) continue;
+      const pw = qJob.result?.pending_work as PendingJobWork | undefined;
+      if (!pw || !isDailyBudgetedWork(pw)) continue;
+      if (!canReserveDailyCodexSlot(ts)) break;
+
+      if (pw.kind === 's1_reply') {
+        persistAndEnqueueJob({
+          id: qJob.id,
+          lane: 'reply',
+          scenario: 's1_reply',
+          threadKey: qJob.thread_key,
+          work: pw,
+          skipCreate: true,
+          fromDeferredSweep: true,
+        });
+      } else if (pw.kind === 's3_meego') {
+        persistAndEnqueueJob({
+          id: qJob.id,
+          lane: 'fix',
+          scenario: 's3_meego',
+          threadKey: qJob.thread_key,
+          work: pw,
+          skipCreate: true,
+          fromDeferredSweep: true,
+        });
+      } else if (pw.kind === 'wait_reply') {
+        const nextRetryAt = Number(qJob.result?.next_retry_at ?? 0) || 0;
+        if (nextRetryAt > ts) continue;
+        const liveWait = db.getWait(pw.wait.job_id);
+        if (!liveWait || liveWait.after_msg_id !== pw.wait.after_msg_id) {
+          db.mergeJobResult(qJob.id, { checkpoint: 'wait_anchor_gone' }, ts);
+          db.updateJob(qJob.id, { state: 'cancelled', heartbeat_at: ts });
+          continue;
+        }
+        const alreadyOwned =
+          liveWait.claim_job_id === qJob.id &&
+          liveWait.claim_reply_msg_id === pw.replyMsgId;
+        const claimed =
+          alreadyOwned ||
+          db.claimWaitContinuation(
+            liveWait.job_id,
+            liveWait.after_msg_id,
+            qJob.id,
+            pw.replyMsgId,
+            ts,
+          );
+        if (!claimed) continue;
+        const lane: BudgetLane =
+          qJob.result?.lane === 'reply' || qJob.result?.lane === 'fix' || qJob.result?.lane === 'grill'
+            ? qJob.result.lane
+            : qJob.scenario === 's3_meego'
+              ? 'fix'
+              : 'reply';
+        persistAndEnqueueJob({
+          id: qJob.id,
+          lane,
+          scenario: qJob.scenario,
+          threadKey: qJob.thread_key,
+          work: { ...pw, wait: liveWait },
+          skipCreate: true,
+          fromDeferredSweep: true,
+        });
+      } else if (pw.kind === 's2_soc') {
+        if (!gate.verifyOwner(pw.fp, qJob.id, pw.episodeGen)) {
+          db.updateJob(qJob.id, { state: 'cancelled', heartbeat_at: ts });
+          continue;
+        }
+        persistAndEnqueueJob({
+          id: qJob.id,
+          lane: 'fix',
+          scenario: 's2_soc',
+          threadKey: qJob.thread_key,
+          fp: pw.fp,
+          episodeGen: pw.episodeGen,
+          work: pw,
+          skipCreate: true,
+          fromDeferredSweep: true,
+        });
+      }
+    }
+  };
+
   let tickTimer: NodeJS.Timeout | null = null;
   let tickInFlight = false;
   let startedHttp = false;
@@ -3347,6 +3699,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     const runPromise = (async (): Promise<RuntimeTickResult> => {
       if (stopping) {
         return { feishu: null, claimedSocFps: [], clock: null };
+      }
+
+      // R40 P1-12: Drain existing FIFO backlog (`rowid ASC`) BEFORE polling fresh traffic so yesterday's
+      // deferred work can NEVER be starved by new arrivals at the day boundary!
+      try {
+        drainDeferredBudgetedQueue(now());
+      } catch {
+        // Best-effort FIFO drain.
       }
 
       // R4-13: Re-claim & retry any due saved `wait_reply` continuations BEFORE polling & deadline sweeps!
@@ -3400,41 +3760,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         // Never let due-wait flushing prevent clock ticks.
       }
 
-      // R38 P0-7 & R39 P1-12/P1-13: Sweep durable `queued` S1/S3 jobs in chronological FIFO order (`rowid ASC`),
-      // reserving daily Codex budget per admitted job so deferred drains NEVER exceed `codex_runs_per_day`!
       try {
-        for (const qJob of db.listAllJobsByStates(['queued'])) {
-          if (scheduledJobIds.has(qJob.id)) continue;
-          const pw = qJob.result?.pending_work as PendingJobWork | undefined;
-          if (!pw) continue;
-          if (pw.kind === 's1_reply') {
-            if (!canReserveDailyCodexSlot(now())) break;
-            persistAndEnqueueJob({
-              id: qJob.id,
-              lane: 'reply',
-              scenario: 's1_reply',
-              threadKey: qJob.thread_key,
-              work: pw,
-              skipCreate: true,
-            });
-          } else if (pw.kind === 's3_meego') {
-            if (!canReserveDailyCodexSlot(now())) break;
-            persistAndEnqueueJob({
-              id: qJob.id,
-              lane: 'fix',
-              scenario: 's3_meego',
-              threadKey: qJob.thread_key,
-              work: pw,
-              skipCreate: true,
-            });
-          }
-        }
+        drainDeferredBudgetedQueue(now());
       } catch {
         // Best-effort deferred queue sweep.
       }
 
-      // R35 P0-5, R36 P1-5 & R39 P1-15: Retry remote Feishu interrupt delivery AND failed compensating patches!
+      // R35 P0-5, R36 P1-5, R39 P1-15 & R40 P1-17: Retry remote Feishu interrupt delivery,
+      // failed compensating patches, AND uncertain closed/superseded interrupt sends!
       try {
+        await reconcileUncertainClosedInterruptSends();
         await cards.retryPendingCompensatingPatches();
         for (const openIntCard of db.listUnsentOpenInterruptCards()) {
           tryDeliverRemoteInterrupt(openIntCard);
@@ -3479,6 +3814,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const flushPending = async (): Promise<void> => {
     await larkWsSensor.flushPending();
     await cards.flushPatches();
+    await reconcileUncertainClosedInterruptSends();
     await cards.retryPendingCompensatingPatches();
     while (
       activeTickPromises.size > 0 ||
@@ -3494,6 +3830,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       await Promise.allSettled([...activeTickPromises, ...activeJobPromises, ...pendingAsync]);
       await larkWsSensor.flushPending();
       await cards.flushPatches();
+      await reconcileUncertainClosedInterruptSends();
       await cards.retryPendingCompensatingPatches();
     }
   };

@@ -305,7 +305,13 @@ export class CardStore {
   }
 
   getRemoteBindingEpoch(threadKey: string): number {
-    return this.remoteBindingEpoch.get(threadKey) ?? 0;
+    const cached = this.remoteBindingEpoch.get(threadKey);
+    if (cached !== undefined) return cached;
+    const persisted = Number(this.db.getCursor(`feishu:binding_epoch:${threadKey}`) ?? '0') || 0;
+    if (persisted > 0) {
+      this.remoteBindingEpoch.set(threadKey, persisted);
+    }
+    return persisted;
   }
 
   /**
@@ -443,7 +449,10 @@ export class CardStore {
     return next;
   }
 
-  private performUpsertInTx(input: CardUpsertInput, now: number): Card {
+  private performUpsertInTx(
+    input: CardUpsertInput,
+    now: number,
+  ): { saved: Card; detachedPriorRemote: { mid: string; card: Card } | null } {
     const existing = this.db.getCard(input.thread_key);
     const lines = normalizeCardLines(input.lines);
     const buttons = normalizeCardButtons(input.buttons);
@@ -539,25 +548,56 @@ export class CardStore {
       updated_at: now,
     };
 
+    let detachedPriorRemote: { mid: string; card: Card } | null = null;
     if (isNewEpisodeOrReopen) {
       const prevEpoch = this.getRemoteBindingEpoch(input.thread_key);
+      const nextEpoch = prevEpoch + 1;
       if (existing) {
         this.supersededSnapshots.set(`${input.thread_key}:${prevEpoch}`, existing);
         if (existingExplicitGen !== undefined) {
           this.supersededSnapshots.set(`${input.thread_key}:gen:${existingExplicitGen}`, existing);
         }
+        // R40 P1-17: If the superseded episode ALREADY had an attached `feishu_msg_id` (`m1`) and is being
+        // detached (`feishuMsgId === null` or a different ID), enqueue a compensating collapsed patch on `m1`
+        // immediately so `m1` NEVER stays open on Feishu when Generation 2 rolls over!
+        if (existing.feishu_msg_id && existing.feishu_msg_id !== feishuMsgId) {
+          const priorRecovered = existing.detail.alert_recovered === true;
+          const compCard: Card = {
+            ...existing,
+            state: 'collapsed',
+            buttons: [],
+            detail: {
+              ...existing.detail,
+              alert_recovered: priorRecovered,
+              collapse_reason: priorRecovered
+                ? existing.detail.collapse_reason ?? '告警已自动恢复'
+                : existing.state === 'collapsed' && existing.detail.collapse_reason
+                  ? existing.detail.collapse_reason
+                  : '已更新至新一轮告警卡片',
+            },
+          };
+          detachedPriorRemote = { mid: existing.feishu_msg_id, card: compCard };
+        }
       }
-      this.remoteBindingEpoch.set(input.thread_key, prevEpoch + 1);
+      this.remoteBindingEpoch.set(input.thread_key, nextEpoch);
+      // R40 P1-15: Persist `remoteBindingEpoch` in SQLite so restarts never reset epoch `1 -> 0` or change UUIDs!
+      this.db.setCursor(`feishu:binding_epoch:${input.thread_key}`, String(nextEpoch), now);
     }
 
-    return this.db.upsertCard(card, { resetRemoteBindings: isNewEpisodeOrReopen });
+    const saved = this.db.upsertCard(card, { resetRemoteBindings: isNewEpisodeOrReopen });
+    return { saved, detachedPriorRemote };
   }
 
   private upsertInternal(input: CardUpsertInput): Card {
     const now = input.updated_at ?? this.now();
-    const saved = this.db.transaction(() => this.performUpsertInTx(input, now));
+    const { saved, detachedPriorRemote } = this.db.transaction(() =>
+      this.performUpsertInTx(input, now),
+    );
     this.bus.emit({ type: 'card.upsert', card: saved });
     this.emitBadge();
+    if (detachedPriorRemote && this.notifier) {
+      this.enqueueCompensatingPatch(detachedPriorRemote.mid, detachedPriorRemote.card);
+    }
     return saved;
   }
 
@@ -570,7 +610,7 @@ export class CardStore {
     ownership: { fp: string; jobId: string; episodeGen?: number },
   ): Card | null {
     const now = input.updated_at ?? this.now();
-    const saved = this.db.transaction(() => {
+    const txRes = this.db.transaction(() => {
       if (ownership.episodeGen !== undefined) {
         if (!this.db.verifyFingerprintOwner(ownership.fp, ownership.jobId, ownership.episodeGen)) {
           return null;
@@ -584,9 +624,13 @@ export class CardStore {
       return this.performUpsertInTx(input, now);
     });
 
-    if (!saved) return null;
+    if (!txRes) return null;
+    const { saved, detachedPriorRemote } = txRes;
     this.bus.emit({ type: 'card.upsert', card: saved });
     this.emitBadge();
+    if (detachedPriorRemote && this.notifier) {
+      this.enqueueCompensatingPatch(detachedPriorRemote.mid, detachedPriorRemote.card);
+    }
     if (saved.feishu_msg_id && this.notifier) {
       void this.scheduleFeishuPatch(saved.feishu_msg_id, saved.thread_key);
     }
@@ -603,16 +647,20 @@ export class CardStore {
     recovery: { fp: string; episodeGen?: number; recoveredAt?: number },
   ): Card | null {
     const now = input.updated_at ?? this.now();
-    const saved = this.db.transaction(() => {
+    const txRes = this.db.transaction(() => {
       if (!this.db.verifyRecoveryCurrent(recovery.fp, recovery)) {
         return null;
       }
       return this.performUpsertInTx(input, now);
     });
 
-    if (!saved) return null;
+    if (!txRes) return null;
+    const { saved, detachedPriorRemote } = txRes;
     this.bus.emit({ type: 'card.upsert', card: saved });
     this.emitBadge();
+    if (detachedPriorRemote && this.notifier) {
+      this.enqueueCompensatingPatch(detachedPriorRemote.mid, detachedPriorRemote.card);
+    }
     if (saved.feishu_msg_id && this.notifier) {
       void this.scheduleFeishuPatch(saved.feishu_msg_id, saved.thread_key);
     }
@@ -997,11 +1045,79 @@ export class CardStore {
     );
   }
 
-  private enqueueCompensatingPatch(feishuMsgId: string, card: Card): void {
+  enqueueCompensatingPatch(feishuMsgId: string, card: Card): void {
     const current = this.readPendingCompensatingPatches();
     current[feishuMsgId] = card;
     this.writePendingCompensatingPatches(current);
     void this.retryPendingCompensatingPatches();
+  }
+
+  buildSupersededCompensatingCard(
+    threadKey: string,
+    feishuMsgId: string,
+    expectedBindingEpoch?: number,
+    expectedEpisodeGen?: number,
+  ): Card | null {
+    const priorSnap =
+      (expectedBindingEpoch !== undefined
+        ? this.supersededSnapshots.get(`${threadKey}:${expectedBindingEpoch}`)
+        : undefined) ??
+      (expectedEpisodeGen !== undefined
+        ? this.supersededSnapshots.get(`${threadKey}:gen:${expectedEpisodeGen}`)
+        : undefined);
+    const curCard = this.db.getCard(threadKey);
+    const snap =
+      priorSnap ??
+      (curCard &&
+      (expectedEpisodeGen === undefined ||
+        (curCard.detail.episode_gen ?? null) === expectedEpisodeGen)
+        ? curCard
+        : undefined);
+    if (snap) {
+      const priorWasRecovered = snap.detail.alert_recovered === true;
+      return priorWasRecovered
+        ? snap.state !== 'open'
+          ? snap
+          : {
+              ...snap,
+              state: 'collapsed',
+              buttons: [],
+              detail: {
+                ...snap.detail,
+                alert_recovered: true,
+                collapse_reason: snap.detail.collapse_reason ?? '告警已自动恢复',
+              },
+            }
+        : {
+            ...snap,
+            state: 'collapsed',
+            buttons: [],
+            detail: {
+              ...snap.detail,
+              alert_recovered: false,
+              collapse_reason:
+                snap.state === 'collapsed' && snap.detail.collapse_reason
+                  ? snap.detail.collapse_reason
+                  : '已更新至新一轮告警卡片',
+            },
+          };
+    }
+    if (!curCard) return null;
+    return {
+      ...curCard,
+      type: 'report',
+      channel: 'digest',
+      lines: [curCard.lines[0] ?? threadKey],
+      buttons: [],
+      state: 'collapsed',
+      feishu_msg_id: feishuMsgId,
+      detail: {
+        scenario: curCard.detail.scenario,
+        episode_gen: expectedEpisodeGen,
+        alert_recovered: false,
+        collapse_reason: '已更新至新一轮告警卡片',
+      },
+    };
   }
 
   async retryPendingCompensatingPatches(): Promise<number> {

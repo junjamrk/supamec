@@ -93,6 +93,7 @@ export interface CardDetail {
   scenario?: JobScenario;
   chat_id?: string;
   message_id?: string;
+  source_msg_ts?: number;
   sender_id?: string;
   sender_name?: string;
   draft?: string;

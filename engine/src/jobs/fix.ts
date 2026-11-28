@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
@@ -7046,7 +7047,10 @@ export class FixJobRunner {
         : savedBaseSha;
 
     let worktreePath = savedWorktree || join(worktreeRoot, jobId);
-    let branchName = savedBranch || `spy/meego-${sanitizeId(itemId)}-${nowMs % 10000}`;
+    // R40 P1-14: Derive branch suffix deterministically from `jobId` (instead of `nowMs % 10000`)
+    // so two same-millisecond pushes for the same Meego item NEVER collide on Git branch checkout!
+    const jobBranchTag = createHash('sha256').update(jobId).digest('hex').slice(0, 8);
+    let branchName = savedBranch || `spy/meego-${sanitizeId(itemId)}-${jobBranchTag}`;
     let mainHeadSha = savedBaseSha ?? '';
 
     // R4-14: Compare saved canonical `repo_root` BEFORE restoring/reusing OR updating `repo_root`!

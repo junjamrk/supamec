@@ -380,13 +380,35 @@ export class Gate {
     error_class?: string;
     top_frame?: string;
   }): string[] {
-    // R31 P0-3 & R39 P0-07:
-    // - When the recovery message explicitly names an `error`, target ONLY `exactFp` (never collapse a different error).
-    // - When the recovery message omits `error`, NEVER probe empty-error `exactFp` (which would falsely match an
-    //   error-less / frameless active candidate when `soc.fingerprint` uses `top_frame` while a second framed candidate
-    //   is also active, OR synthesize a phantom recovery digest when `>1` errors are active)!
+    // R31 P0-3, R39 P0-07 & R40 P1-10:
+    // - When `alert.error` is present, target `exactFp`, AND if `alert.error` has multiline stack frames
+    //   while `exactFp` is not active, also check the single-line `firstLineFp` (`top_frame: ''`) so
+    //   fingerprints ingested under older single-line error parsing still close cleanly across upgrade!
+    // - When `alert.error` is omitted, resolve strictly via `findActiveSocFingerprintsByRuleAndService`.
     if (alert.error && alert.error.trim()) {
-      return [this.computeSocFingerprint(alert)];
+      const exactFp = this.computeSocFingerprint(alert);
+      const exactRec = this.db.getFingerprint(exactFp);
+      if (exactRec && exactRec.recovered_at === null) {
+        return [exactFp];
+      }
+      if (alert.error.includes('\n')) {
+        const firstLine = alert.error.split(/\r?\n/)[0]?.trim() ?? '';
+        if (firstLine) {
+          const legacySingleLineFp = this.computeSocFingerprint({
+            rule_id: alert.rule_id,
+            service: alert.service,
+            error: firstLine,
+            top_frame: '',
+          });
+          if (legacySingleLineFp !== exactFp) {
+            const legacyRec = this.db.getFingerprint(legacySingleLineFp);
+            if (legacyRec && legacyRec.recovered_at === null) {
+              return [legacySingleLineFp];
+            }
+          }
+        }
+      }
+      return [exactFp];
     }
     return this.db.findActiveSocFingerprintsByRuleAndService(
       alert.rule_id ?? '',
