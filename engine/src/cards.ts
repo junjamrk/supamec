@@ -449,19 +449,56 @@ export class CardStore {
       );
     }
 
+    // R35 P0-4: For SOC episodes (`s2_soc`), only carry forward `feishu_msg_id` within the SAME active episode!
+    // Reopening a closed/recovered SOC card OR starting a new `episode_gen` MUST send a fresh Feishu interrupt card!
+    const isSocThread =
+      detail.scenario === 's2_soc' ||
+      existing?.detail.scenario === 's2_soc' ||
+      input.thread_key.startsWith('soc:');
+    const isNewEpisodeOrReopen =
+      isSocThread &&
+      Boolean(existing) &&
+      (((existing!.state !== 'open' || existing!.detail.alert_recovered === true) &&
+        (input.state ?? 'open') === 'open' &&
+        !detail.alert_recovered) ||
+        (typeof existing!.detail.episode_gen === 'number' &&
+          typeof detail.episode_gen === 'number' &&
+          detail.episode_gen !== existing!.detail.episode_gen));
+
     const feishuMsgId =
-      input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
+      input.feishu_msg_id !== undefined
+        ? input.feishu_msg_id
+        : isNewEpisodeOrReopen
+          ? null
+          : (existing?.feishu_msg_id ?? null);
+
+    // R35 P0-3: Within the same open unrecovered SOC episode, once promoted to `interrupt`, never downgrade back to `decide`/`digest`!
+    const effectiveChannel: CardChannel =
+      isSocThread &&
+      existing &&
+      existing.state === 'open' &&
+      existing.channel === 'interrupt' &&
+      !existing.detail.alert_recovered &&
+      !detail.alert_recovered &&
+      (input.state ?? 'open') === 'open' &&
+      !isNewEpisodeOrReopen
+        ? 'interrupt'
+        : input.channel;
 
     const card: Card = {
       thread_key: input.thread_key,
       job_id: input.job_id !== undefined ? input.job_id : (existing?.job_id ?? null),
       type: input.type,
-      channel: input.channel,
+      channel: effectiveChannel,
       lines,
       buttons,
       links: input.links ?? existing?.links ?? {},
       codex_thread:
-        input.codex_thread !== undefined ? input.codex_thread : (existing?.codex_thread ?? null),
+        input.codex_thread !== undefined
+          ? input.codex_thread
+          : isNewEpisodeOrReopen
+            ? null
+            : (existing?.codex_thread ?? null),
       payload_sha: payloadSha,
       state: input.state ?? 'open',
       feishu_msg_id: feishuMsgId,
@@ -470,7 +507,7 @@ export class CardStore {
       updated_at: now,
     };
 
-    return this.db.upsertCard(card);
+    return this.db.upsertCard(card, { resetRemoteBindings: isNewEpisodeOrReopen });
   }
 
   private upsertInternal(input: CardUpsertInput): Card {

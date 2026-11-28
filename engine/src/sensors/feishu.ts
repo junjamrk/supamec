@@ -738,10 +738,10 @@ export function parseSocAlertMessage(
     /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    // R33 P0-1 & R34 P0-1: Catch `<No|None|0|Zero> <intra-clause subject including prepositional/hyphenated phrases> <resolved|recovered|ok|normal>`
-    // (e.g. `No active incidents in us-east-1 have been resolved`) while STILL allowing `RESOLVED (no active alerts)`,
-    // `No active alerts; RESOLVED`, `No active alerts (RESOLVED)`, and `No active alerts - RESOLVED`!
-    /\b(?:no|none|0|zero)\s+(?:(?!(?:and|or|but|so|status|state)\b|\s[-—–]\s)[^,，;；。.!！?？()（）|:：\r\n]){0,120}\b(?:resolved|recovered|ok|normal)\b/i.test(
+    // R33 P0-1, R34 P0-1 & R35 P0-1: Catch `<No|None|0|Zero> <intra-clause subject including or/and & dotted hostnames> <resolved|recovered|ok|normal>`
+    // (e.g. `No active incidents in us-east-1 or eu-west-1 have been resolved`, `prod.example.com`) while STILL allowing
+    // `RESOLVED (no active alerts)`, `No active alerts; RESOLVED`, `No active alerts. RESOLVED`, `No active alerts (RESOLVED)`, and `No active alerts - RESOLVED`!
+    /\b(?:no|none|0|zero)\s+(?:(?!(?:but|however|status|state)\b|\.(?:\s|$)|\s[-—–]\s)[^,，;；。!！?？()（）|:：\r\n]){0,160}\b(?:resolved|recovered|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
     /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
@@ -1022,9 +1022,13 @@ export class FeishuSensor implements FreshnessProbe {
         '--types=p2p,group',
         '--sort-type',
         'ByActiveTimeDesc',
-        '--exclude-muted',
-        '--json',
       ];
+      // R35 P1-3: Omit `--exclude-muted` whenever `feishu.ignore.muted === false` OR explicit `soc.chats`
+      // are configured (so muted SOC alert groups are still discovered and polled)!
+      if (this.triggers.feishu.ignore.muted && this.triggers.soc.chats.length === 0) {
+        args.push('--exclude-muted');
+      }
+      args.push('--json');
       if (pageToken) {
         args.push('--page-token', pageToken);
       }
@@ -1036,7 +1040,9 @@ export class FeishuSensor implements FreshnessProbe {
         const chatId = String(c.chat_id ?? c.id ?? '').trim();
         if (!chatId) continue;
         const isMuted = Boolean(c.is_muted ?? c.muted);
-        if (this.triggers.feishu.ignore.muted && isMuted) continue;
+        if (this.triggers.feishu.ignore.muted && isMuted && !this.triggers.soc.chats.includes(chatId)) {
+          continue;
+        }
         const rawTime = c.last_message_time ?? c.updated_at ?? c.last_active_time;
         const parsedTime = rawTime !== undefined && rawTime !== null && rawTime !== '' ? toTimestampMs(rawTime) : 0;
         const chatType = String(c.chat_type ?? c.chat_mode ?? 'group').trim() || 'group';
@@ -1109,6 +1115,22 @@ export class FeishuSensor implements FreshnessProbe {
     const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
     let pendingPageToken: string | undefined;
     let resetExpiredToken = false;
+
+    // R35 P1-4: When draining a multi-page historical backlog (`savedResumeToken` present), ALWAYS probe
+    // Page 1 (`--page-token` omitted) FIRST so newly-arrived live P0 alerts at the head of the chat are
+    // ingested on the VERY NEXT poll instead of starving behind dozens of historical pages!
+    if (savedResumeToken) {
+      const headRaw = await this.runLarkCli(['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json']);
+      if (!isRecognizedLarkListEnvelope(headRaw)) {
+        throw new Error(`unrecognized_lark_messages_envelope:${chat.chat_id}`);
+      }
+      for (const row of extractLarkItems(headRaw)) {
+        const msg = normalizeLarkMessage(row, chat.chat_id, chat.chat_type);
+        if (!msg) continue;
+        if (prevCursor && isAtOrBeforeCursor(msg, prevCursor)) continue;
+        collected.push(msg);
+      }
+    }
 
     for (let page = 0; page < MAX_CHAT_PAGES; page++) {
       const args = ['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json'];
@@ -1416,7 +1438,23 @@ export class FeishuSensor implements FreshnessProbe {
       const collectedAtMe = new Map<string, FeishuRawMessage>();
       let pagesClean = true;
 
-      for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+      // R35 P1-4: When draining a multi-page `@me` search backlog (`savedAtMeResume` present), probe Page 1
+      // (`--page-token` omitted) FIRST so newly-arrived live mentions are delivered on the very next sweep!
+      if (savedAtMeResume) {
+        const headAtMeRaw = await this.runLarkCli(['im', '+messages-search', '--is-at-me', '--json']);
+        if (!isRecognizedLarkListEnvelope(headAtMeRaw)) {
+          pagesClean = false;
+        } else {
+          for (const row of extractLarkItems(headAtMeRaw)) {
+            const msg = normalizeLarkMessage(row);
+            if (!msg) continue;
+            if (prevAtMeCursor && isAtOrBeforeCursor(msg, prevAtMeCursor)) continue;
+            collectedAtMe.set(msg.message_id, msg);
+          }
+        }
+      }
+
+      for (let page = 0; pagesClean && page < MAX_CHAT_PAGES; page++) {
         const args = ['im', '+messages-search', '--is-at-me', '--json'];
         if (pageToken) {
           args.push('--page-token', pageToken);

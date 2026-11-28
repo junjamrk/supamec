@@ -702,6 +702,7 @@ class MicrophoneCapture:
         self.sample_rate = sample_rate
         self.blocksize = int(sample_rate * (chunk_ms / 1000.0))
         self._stop_event = threading.Event()
+        self.overflow_count = 0
 
     def frames(self) -> Iterator[bytes]:
         import sounddevice as sd  # type: ignore[import-not-found]
@@ -713,7 +714,9 @@ class MicrophoneCapture:
             blocksize=self.blocksize,
         ) as stream:
             while not self._stop_event.is_set():
-                data, _overflowed = stream.read(self.blocksize)
+                data, overflowed = stream.read(self.blocksize)
+                if overflowed:
+                    self.overflow_count += 1
                 yield bytes(data)
 
     def stop(self) -> None:
@@ -851,6 +854,7 @@ class DualTrackPipeline:
         self._unsent_transcripts: deque[dict[str, Any]] = deque()
         self._had_partial_write = False
         self._rollback_size: Optional[int] = None
+        self._clean_prefix_snapshot: Optional[bytes] = None
         self._had_uncleaned_corrupt_line = False
         self._dropped_asr_utterances = 0
         self._saw_speech = False
@@ -1069,14 +1073,23 @@ class DualTrackPipeline:
                                 open_mode = "w"
                         else:
                             try:
-                                if self.transcript_path.is_file():
-                                    rewrite_prefix_bytes = self.transcript_path.read_bytes()[: self._rollback_size]
+                                if (
+                                    self._clean_prefix_snapshot is None
+                                    and self.transcript_path.is_file()
+                                    and self.transcript_path.stat().st_size >= self._rollback_size
+                                ):
+                                    self._clean_prefix_snapshot = self.transcript_path.read_bytes()[
+                                        : self._rollback_size
+                                    ]
+                                if self._clean_prefix_snapshot is not None:
+                                    rewrite_prefix_bytes = self._clean_prefix_snapshot
                                     open_mode = "w"
                             except Exception:
                                 pass
                     if rolled_back:
                         self._had_partial_write = False
                         self._rollback_size = None
+                        self._clean_prefix_snapshot = None
                 if is_real_path and open_mode == "a":
                     if self.transcript_path.is_file():
                         orig_size = self.transcript_path.stat().st_size
@@ -1086,16 +1099,28 @@ class DualTrackPipeline:
                 elif is_real_path and open_mode == "w":
                     orig_size = self._rollback_size if self._rollback_size is not None else 0
 
-                if open_mode == "w" and rewrite_prefix_bytes is not None:
+                if open_mode == "w" and rewrite_prefix_bytes is not None and is_real_path:
+                    # R35 P1-5: NEVER open `self.transcript_path` directly with `"wb"` when preserving a committed
+                    # prefix (`_rollback_size > 0`), because `"wb"` truncates the existing file to 0 BEFORE writing!
+                    # Write `clean_prefix + batch` to a sibling temp file and atomically swap via `os.replace`!
                     payload_bytes = rewrite_prefix_bytes + "".join(
                         json.dumps(pending, ensure_ascii=False) + "\n" for pending in batch
                     ).encode("utf-8")
-                    with self.transcript_path.open("wb") as bfh:
-                        wrote_any = True
-                        bfh.write(payload_bytes)
-                        bfh.flush()
+                    tmp_rewrite_path = self.transcript_path.with_name(self.transcript_path.name + ".tmp")
+                    try:
+                        with tmp_rewrite_path.open("wb") as bfh:
+                            bfh.write(payload_bytes)
+                            bfh.flush()
+                        os.replace(tmp_rewrite_path, self.transcript_path)
+                    except Exception:
+                        try:
+                            tmp_rewrite_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        raise
                     self._had_partial_write = False
                     self._rollback_size = None
+                    self._clean_prefix_snapshot = None
                 else:
                     try:
                         with self.transcript_path.open(open_mode, encoding="utf-8") as fh:
@@ -1488,8 +1513,13 @@ class CapturePipelineRunner:
                 self.dropped_frames += 1
 
     def _capture_loop(self, track: str, source: Any) -> None:
+        last_overflow = int(getattr(source, "overflow_count", 0) or 0)
         try:
             for chunk in source.frames():
+                cur_overflow = int(getattr(source, "overflow_count", 0) or 0)
+                if cur_overflow > last_overflow:
+                    self.dropped_frames += cur_overflow - last_overflow
+                    last_overflow = cur_overflow
                 if self.stop_event.is_set():
                     break
                 ts = self.clock()
@@ -1511,6 +1541,10 @@ class CapturePipelineRunner:
                         failed_at_s=fail_ts,
                         terminal=True,
                     )
+        finally:
+            final_overflow = int(getattr(source, "overflow_count", 0) or 0)
+            if final_overflow > last_overflow:
+                self.dropped_frames += final_overflow - last_overflow
 
     def _worker_loop(self) -> None:
         while True:

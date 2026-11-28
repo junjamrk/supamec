@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -179,6 +179,7 @@ export interface FixJobPorts {
   listServices(): ServiceConfig[];
   fetchMeegoContext?(url: string): Promise<MeegoContextData>;
   isAlertRecovered?(fp: string): boolean;
+  isEpisodeP0?(fp: string): boolean;
   isEpisodeStillOwned?(fp: string, jobId: string, episodeGen?: number): boolean;
   consumeFixAttempt?(episodeKey: string, maxAttempts: number): { allowed: boolean; attempts: number };
   saveEpisodeState?(episodeKey: string, state: { base_sha: string; red_locks: FileLockEntry[] }): void;
@@ -6226,9 +6227,16 @@ export class FixJobRunner {
       return this.ports.upsertCard(input);
     };
 
+    const checkEffectiveP0 = (): boolean =>
+      Boolean(alert.is_p0 || opts.channel === 'interrupt' || this.ports.isEpisodeP0?.(opts.fp));
+
     const publishSocCard = (input: FixCardUpsertInput): Card | null => {
+      const normalizedInput: FixCardUpsertInput =
+        checkEffectiveP0() && !input.detail?.alert_recovered
+          ? { ...input, channel: 'interrupt' }
+          : input;
       if (this.ports.upsertIfFingerprintOwned) {
-        const res = this.ports.upsertIfFingerprintOwned(input, {
+        const res = this.ports.upsertIfFingerprintOwned(normalizedInput, {
           fp: opts.fp,
           jobId,
           episodeGen: opts.episodeGen,
@@ -6240,7 +6248,7 @@ export class FixJobRunner {
         return res;
       }
       if (!checkOwned()) return null;
-      return this.ports.upsertCard(input);
+      return this.ports.upsertCard(normalizedInput);
     };
 
     if (alert.recovered) {
@@ -6297,7 +6305,7 @@ export class FixJobRunner {
       created_at: nowMs,
     });
 
-    const isEffectiveP0 = Boolean(alert.is_p0 || opts.channel === 'interrupt');
+    const isEffectiveP0 = checkEffectiveP0();
     const actionableSocChannel: CardChannel = isEffectiveP0 ? 'interrupt' : 'decide';
     const readySocChannel: CardChannel = isEffectiveP0 ? 'interrupt' : (opts.channel ?? 'decide');
 
@@ -6400,8 +6408,12 @@ export class FixJobRunner {
     let runbookText = '';
     if (service.runbook) {
       const rbPath = expandHomePath(service.runbook);
-      if (existsSync(rbPath)) {
-        runbookText = readFileSync(rbPath, 'utf8').slice(0, 4000);
+      try {
+        if (existsSync(rbPath) && statSync(rbPath).isFile()) {
+          runbookText = readFileSync(rbPath, 'utf8').slice(0, 4000);
+        }
+      } catch {
+        runbookText = '';
       }
     }
 
@@ -6496,7 +6508,7 @@ export class FixJobRunner {
     const diag = diagRes.output;
     let rcaCard: Card | undefined;
 
-    if (isEffectiveP0) {
+    if (checkEffectiveP0()) {
       const verifiedCommit = await this.verifyGitCommit(worktreePath, diag.suspect_commit ?? '');
       // R3-04: Verify ownership ATOMICALLY at publication AFTER async `verifyGitCommit`!
       const mitigationButtons = this.buildMitigationButtons(

@@ -2160,6 +2160,129 @@ class TestGrillEngine(unittest.TestCase):
                 "R34 P1-5: dropped capture frames MUST mark partial_shutdown = True (exit code 2)",
             )
 
+    def test_r35_prefix_rewrite_partial_failure_preserves_committed_row_and_mic_overflow_sets_partial_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R35 P1-5: Start with 1 committed valid JSONL row -> fail append #2 after 8 bytes -> reject both truncations
+            # -> fail `wb` temp rewrite after 8 bytes -> allow next retry to succeed!
+            # Original row MUST stay intact, new row MUST be valid JSONL, and `partial_shutdown` MUST be False!
+            p15_dir = Path(tmpdir) / "r35_p15"
+            p15_dir.mkdir(parents=True, exist_ok=True)
+            p15_jsonl = p15_dir / "transcript.jsonl"
+            p15_pipe = DualTrackPipeline(
+                meeting_id="mtg-r35-p15",
+                meeting_dir=p15_dir,
+                asr=StubASR([]),
+            )
+            p15_pipe.commit_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-r35-p15",
+                    track="them",
+                    text="row1_committed",
+                    confidence=0.95,
+                    started_at=1000,
+                    ended_at=2000,
+                    speaker="Them",
+                )
+            )
+            self.assertEqual(len(p15_pipe._unwritten_transcripts), 0)
+
+            fault_state = {"fail_append": True, "fail_wb": True}
+            real_open = Path.open
+
+            class FaultyWriter:
+                def __init__(self, fh, is_wb: bool):
+                    self._fh = fh
+                    self._is_wb = is_wb
+
+                def __enter__(self):
+                    self._fh.__enter__()
+                    return self
+
+                def write(self, data):
+                    if not self._is_wb and fault_state["fail_append"]:
+                        fault_state["fail_append"] = False
+                        self._fh.write(data[:8])
+                        self._fh.flush()
+                        raise OSError(28, "ENOSPC on append")
+                    if self._is_wb and fault_state["fail_wb"]:
+                        fault_state["fail_wb"] = False
+                        self._fh.write(data[:8])
+                        self._fh.flush()
+                        raise OSError(28, "ENOSPC on wb rewrite")
+                    return self._fh.write(data)
+
+                def flush(self) -> None:
+                    self._fh.flush()
+
+                def __exit__(self, exc_type, exc, tb) -> bool:
+                    return self._fh.__exit__(exc_type, exc, tb)
+
+            def patched_open_r35(self_path, mode="r", *args, **kwargs):
+                fh = real_open(self_path, mode, *args, **kwargs)
+                if self_path.parent == p15_dir and ("a" in mode or "wb" in mode):
+                    return FaultyWriter(fh, is_wb=("wb" in mode))
+                return fh
+
+            with (
+                unittest.mock.patch.object(Path, "open", patched_open_r35),
+                unittest.mock.patch("os.truncate", side_effect=OSError(28, "truncate blocked")),
+            ):
+                p15_pipe.commit_turn(
+                    TranscriptTurn(
+                        meeting_id="mtg-r35-p15",
+                        track="them",
+                        text="row2_recovered",
+                        confidence=0.95,
+                        started_at=3000,
+                        ended_at=4000,
+                        speaker="Them",
+                    )
+                )
+                # Retry 1: `wb` temp rewrite fails after 8 bytes (without destroying row1 in transcript.jsonl!)
+                p15_pipe.flush_unsent_transcripts()
+                self.assertEqual(len(p15_pipe._unwritten_transcripts), 1)
+                # Retry 2: succeeds via atomic temp rewrite + os.replace!
+                p15_pipe.flush_unsent_transcripts()
+                self.assertEqual(len(p15_pipe._unwritten_transcripts), 0)
+
+            rows_after = [json.loads(ln)["text"] for ln in p15_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(rows_after, ["row1_committed", "row2_recovered"], f"R35 P1-5: both committed and retried rows MUST survive intact, got {rows_after!r}")
+            self.assertFalse(p15_pipe.has_unpersisted_data())
+
+            # 2) R35 P1-7: Feed real `MicrophoneCapture` 40 `RawInputStream.read()` results with `overflowed=True`
+            # -> `dropped_frames == 40` and `partial_shutdown == True`!
+            from ear import MicrophoneCapture
+
+            mic_cap = MicrophoneCapture()
+
+            class FakeRawInputStream:
+                def __init__(self, **kwargs):
+                    self._reads = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+                def read(self, blocksize: int):
+                    self._reads += 1
+                    if self._reads >= 40:
+                        mic_cap.stop()
+                    return (b"\x00\x00" * blocksize, True)
+
+            fake_sd = type("FakeSoundDevice", (), {"RawInputStream": FakeRawInputStream})()
+            p17_pipe = DualTrackPipeline(
+                meeting_id="mtg-r35-p17",
+                meeting_dir=Path(tmpdir) / "r35_p17",
+                asr=StubASR([]),
+            )
+            p17_runner = CapturePipelineRunner(pipeline=p17_pipe, them_source=None, me_source=mic_cap)
+            with unittest.mock.patch.dict(sys.modules, {"sounddevice": fake_sd}):
+                p17_runner.run_until_stopped(poll_interval_s=0.02)
+            self.assertEqual(p17_runner.dropped_frames, 40, "R35 P1-7: driver overflow MUST increment dropped_frames")
+            self.assertTrue(p17_runner.partial_shutdown, "R35 P1-7: driver overflow MUST set partial_shutdown = True")
+
 
 if __name__ == "__main__":
     unittest.main()

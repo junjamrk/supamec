@@ -344,7 +344,7 @@ export class SpyDb {
     // where an out-of-order older alert (`@100`) overwrote a newer P0 alert (`@300`)!
     const candidates = this.db
       .prepare(
-        `SELECT fp, payload, recovered_at, max_firing_at, max_recovered_at
+        `SELECT fp, payload, group_until, inflight_job, first_seen, last_seen, recovered_at, max_firing_at, max_recovered_at
          FROM fingerprints
          WHERE scenario = 's2_soc'
             OR group_until IS NOT NULL
@@ -383,8 +383,20 @@ export class SpyDb {
            max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
        WHERE fp = ?`,
     );
+    const reopenFpStmt = this.db.prepare(
+      `UPDATE fingerprints
+       SET payload = COALESCE(?, payload),
+           recovered_at = NULL,
+           group_until = COALESCE(group_until, CASE WHEN inflight_job IS NULL THEN ? ELSE NULL END),
+           max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
+           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
+       WHERE fp = ?`,
+    );
     const updateQueuedJobResultStmt = this.db.prepare(
       `UPDATE jobs SET result = ? WHERE id = ? AND state = 'queued'`,
+    );
+    const cancelStaleRecJobStmt = this.db.prepare(
+      `UPDATE jobs SET state = 'cancelled' WHERE id = ? AND state = 'queued'`,
     );
 
     let cachedRecEvents: SqlRow[] | null = null;
@@ -401,9 +413,20 @@ export class SpyDb {
 
       const alertEvRows = alertEvsByFpStmt.all(fp) as SqlRow[];
       let alertEvMax = 0;
+      let inferredRuleId = typeof payloadObj?.rule_id === 'string' ? payloadObj.rule_id.trim().toLowerCase() : '';
+      let inferredSvc = typeof payloadObj?.service === 'string' ? payloadObj.service.trim().toLowerCase() : '';
       for (const evRow of alertEvRows) {
         const ts = Number(evRow.received_at ?? 0) || 0;
         if (ts > alertEvMax) alertEvMax = ts;
+        if (!inferredRuleId || !inferredSvc) {
+          const evObj = safeJsonParse<Record<string, unknown> | null>(evRow.payload, null);
+          if (!inferredRuleId && typeof evObj?.rule_id === 'string') {
+            inferredRuleId = evObj.rule_id.trim().toLowerCase();
+          }
+          if (!inferredSvc && typeof evObj?.service === 'string') {
+            inferredSvc = evObj.service.trim().toLowerCase();
+          }
+        }
       }
 
       const jobRows = jobsByFpStmt.all(fp) as SqlRow[];
@@ -429,14 +452,14 @@ export class SpyDb {
       let nextMaxRecovered = prevMaxRecCol;
       const recEvRow = maxRecEvStmt.get(fp) as SqlRow | undefined;
       const recEvMax = Number(recEvRow?.max_ts ?? 0) || 0;
+      const ruleSvcWm =
+        inferredRuleId && inferredSvc
+          ? this.getRuleServiceRecoveryWatermark(inferredRuleId, inferredSvc)
+          : 0;
       nextMaxRecovered = Math.max(nextMaxRecovered, recEvMax, jobRecMax);
 
       if (nextMaxRecovered === 0 && row.recovered_at !== null && row.recovered_at !== undefined) {
-        const ruleId =
-          typeof payloadObj?.rule_id === 'string' ? payloadObj.rule_id.trim().toLowerCase() : '';
-        const svc =
-          typeof payloadObj?.service === 'string' ? payloadObj.service.trim().toLowerCase() : '';
-        if (ruleId && svc) {
+        if (inferredRuleId && inferredSvc) {
           if (cachedRecEvents === null) {
             cachedRecEvents = recEvByRuleSvcStmt.all() as SqlRow[];
           }
@@ -445,7 +468,7 @@ export class SpyDb {
             const evRule = typeof evP?.rule_id === 'string' ? evP.rule_id.trim().toLowerCase() : '';
             const evSvc = typeof evP?.service === 'string' ? evP.service.trim().toLowerCase() : '';
             const evTs = Number(ev.received_at ?? evP?.received_at ?? 0) || 0;
-            if (evRule === ruleId && evSvc === svc && evTs > nextMaxRecovered) {
+            if (evRule === inferredRuleId && evSvc === inferredSvc && evTs > nextMaxRecovered) {
               nextMaxRecovered = evTs;
             }
           }
@@ -461,14 +484,29 @@ export class SpyDb {
         }
       }
 
-      // R34 P0-3: Reconstruct active episode payload if an out-of-order pre-R32 merge overwrote newer/P0 fields!
+      // R35 P1-1: Effective causal recovery floor includes `(rule_id, service)` error-less recovery watermark
+      // so rejected stale firing events (`@200 < RESOLVED@300`) are NEVER imported into a later `@400` episode!
+      const effectiveRecFloor = Math.max(nextMaxRecovered, ruleSvcWm);
+
+      // R35 P0-2: If a buggy intermediate version (e.g. R32) set `recovered_at` on `RESOLVED@200` even though
+      // `events` proves a newer unrecovered `FIRING@300` (`nextMaxFiring > effectiveRecFloor`), reopen the live episode!
+      const reopenFalseRecovery =
+        row.recovered_at !== null &&
+        row.recovered_at !== undefined &&
+        nextMaxFiring > 0 &&
+        effectiveRecFloor > 0 &&
+        nextMaxFiring > effectiveRecFloor;
+
+      // R34 P0-3 & R35 P0-2/P1-1: Reconstruct active episode payload from post-recovery `soc_alert` events!
       let repairedPayloadJson: string | null = null;
       let repairedPayloadObj: Record<string, unknown> | null = null;
-      if ((row.recovered_at === null || row.recovered_at === undefined) && alertEvRows.length > 0) {
+      const shouldStayActive =
+        row.recovered_at === null || row.recovered_at === undefined || reopenFalseRecovery;
+      if (shouldStayActive && alertEvRows.length > 0) {
         const episodeAlertObjs: Record<string, unknown>[] = [];
         for (const evRow of alertEvRows) {
           const evTs = Number(evRow.received_at ?? 0) || 0;
-          if (nextMaxRecovered > 0 && evTs > 0 && evTs < nextMaxRecovered) {
+          if (effectiveRecFloor > 0 && evTs > 0 && evTs < effectiveRecFloor) {
             continue;
           }
           const evObj = safeJsonParse<Record<string, unknown> | null>(evRow.payload, null);
@@ -477,7 +515,11 @@ export class SpyDb {
           }
         }
         if (episodeAlertObjs.length > 0) {
-          let best = payloadObj && typeof payloadObj.rule_id === 'string' ? { ...payloadObj } : { ...episodeAlertObjs[0]! };
+          const payloadStillCurrent =
+            payloadObj &&
+            typeof payloadObj.rule_id === 'string' &&
+            (effectiveRecFloor === 0 || payloadReceivedAt === 0 || payloadReceivedAt >= effectiveRecFloor);
+          let best = payloadStillCurrent ? { ...payloadObj! } : { ...episodeAlertObjs[0]! };
           for (const cand of episodeAlertObjs) {
             const bestAt = typeof best.received_at === 'number' ? best.received_at : 0;
             const candAt = typeof cand.received_at === 'number' ? cand.received_at : 0;
@@ -493,14 +535,35 @@ export class SpyDb {
             best = nextBase;
           }
           const candidateJson = JSON.stringify(best);
-          if (candidateJson !== row.payload) {
+          if (candidateJson !== row.payload || reopenFalseRecovery) {
             repairedPayloadJson = candidateJson;
             repairedPayloadObj = best;
           }
         }
       }
 
-      if (repairedPayloadJson !== null) {
+      if (reopenFalseRecovery) {
+        const dueAnchor = Number(row.last_seen ?? row.first_seen ?? 1) || 1;
+        reopenFpStmt.run(repairedPayloadJson, dueAnchor, nextMaxFiring, nextMaxRecovered, fp);
+        for (const jRow of jobRows) {
+          if (String(jRow.state) !== 'queued') continue;
+          const resObj = safeJsonParse<Record<string, unknown> | null>(jRow.result, null);
+          const pw = resObj?.pending_work as Record<string, unknown> | undefined;
+          const pwAlert = pw?.alert as Record<string, unknown> | undefined;
+          const pwAt =
+            pwAlert && typeof pwAlert.received_at === 'number' && Number.isFinite(pwAlert.received_at)
+              ? pwAlert.received_at
+              : 0;
+          if (pw?.kind === 's2_soc_recovered' && pwAt < nextMaxFiring) {
+            cancelStaleRecJobStmt.run(String(jRow.id));
+          } else if (pw?.kind === 's2_soc' && repairedPayloadObj) {
+            updateQueuedJobResultStmt.run(
+              JSON.stringify({ ...resObj, pending_work: { ...pw, alert: repairedPayloadObj } }),
+              String(jRow.id),
+            );
+          }
+        }
+      } else if (repairedPayloadJson !== null) {
         updateFpWithPayloadStmt.run(repairedPayloadJson, nextMaxFiring, nextMaxRecovered, fp);
         if (repairedPayloadObj) {
           for (const jRow of jobRows) {
@@ -1595,7 +1658,8 @@ export class SpyDb {
 
   // ==================== cards ====================
 
-  upsertCard(card: Card): Card {
+  upsertCard(card: Card, opts?: { resetRemoteBindings?: boolean }): Card {
+    const resetRemote = Boolean(opts?.resetRemoteBindings);
     this.db
       .prepare(
         `INSERT INTO cards
@@ -1608,10 +1672,10 @@ export class SpyDb {
            lines = excluded.lines,
            buttons = excluded.buttons,
            links = excluded.links,
-           codex_thread = COALESCE(excluded.codex_thread, cards.codex_thread),
+           codex_thread = CASE WHEN ? = 1 THEN excluded.codex_thread ELSE COALESCE(excluded.codex_thread, cards.codex_thread) END,
            payload_sha = excluded.payload_sha,
            state = excluded.state,
-           feishu_msg_id = COALESCE(excluded.feishu_msg_id, cards.feishu_msg_id),
+           feishu_msg_id = CASE WHEN ? = 1 THEN excluded.feishu_msg_id ELSE COALESCE(excluded.feishu_msg_id, cards.feishu_msg_id) END,
            grant_offer = excluded.grant_offer,
            detail = excluded.detail,
            updated_at = excluded.updated_at`,
@@ -1631,6 +1695,8 @@ export class SpyDb {
         card.grant_offer ? 1 : 0,
         JSON.stringify(card.detail ?? {}),
         card.updated_at,
+        resetRemote ? 1 : 0,
+        resetRemote ? 1 : 0,
       );
     return this.getCard(card.thread_key)!;
   }

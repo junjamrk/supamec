@@ -1786,6 +1786,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       const rec = db.getFingerprint(fp);
       return rec?.recovered_at !== null && rec?.recovered_at !== undefined;
     },
+    isEpisodeP0: (fp) => {
+      const mem = pendingSocAlerts.get(fp);
+      const fpPayload = db.getFingerprint(fp)?.payload;
+      const checkObj = (p: Record<string, unknown> | undefined | null): boolean => {
+        if (!p) return false;
+        if (p.is_p0 === true) return true;
+        return gate.isP0Alert({
+          rule_id: typeof p.rule_id === 'string' ? p.rule_id : undefined,
+          rate_per_min: typeof p.rate_per_min === 'number' ? p.rate_per_min : undefined,
+        });
+      };
+      return checkObj(fpPayload) || checkObj(mem as unknown as Record<string, unknown> | undefined);
+    },
     isEpisodeStillOwned: (fp, jobId, episodeGen) => {
       if (episodeGen !== undefined) {
         return gate.verifyOwner(fp, jobId, episodeGen);
@@ -1921,16 +1934,28 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     } as MeetingJobPorts & { getCard?: (threadKey: string) => Card | null },
   });
 
-  // EventBus listener #1: Single-Device Interrupt Delivery (§4.1 & P1-19)
-  bus.subscribeType('card.upsert', (ev) => {
-    const card = ev.card;
-    if (card.state !== 'open' || card.channel !== 'interrupt') return;
-    if (card.feishu_msg_id || remoteInterruptSent.has(card.thread_key)) return;
+  const remoteInterruptKey = (card: Card): string =>
+    `${card.thread_key}:g${typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : 0}`;
+
+  const clearRemoteInterruptKeysForThread = (threadKey: string): void => {
+    const prefix = `${threadKey}:g`;
+    for (const k of [...remoteInterruptSent]) {
+      if (k === threadKey || k.startsWith(prefix)) {
+        remoteInterruptSent.delete(k);
+      }
+    }
+  };
+
+  // EventBus listener #1 & R35 P0-4/P0-5: Single-Device Interrupt Delivery with per-episode key & tick retry!
+  const tryDeliverRemoteInterrupt = (card: Card): void => {
+    if (card.state !== 'open' || card.channel !== 'interrupt' || card.detail.alert_recovered) return;
+    const dedupKey = remoteInterruptKey(card);
+    if (card.feishu_msg_id || remoteInterruptSent.has(dedupKey)) return;
 
     const target = attention.selectDeliveryTarget(undefined, now());
     if (target !== 'remote') return;
 
-    remoteInterruptSent.add(card.thread_key);
+    remoteInterruptSent.add(dedupKey);
     // R4-21: Capture full remote render signature (state + lines + buttons + open_url + payload_sha)
     // so attachFeishuMessage reconciles ANY concurrent remote-visible change including `detail.open_url`!
     const sentRenderSig = computeFeishuRenderSignature(card);
@@ -1941,18 +1966,26 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           if (sent?.messageId) {
             cards.attachFeishuMessage(card.thread_key, sent.messageId, sentRenderSig);
           } else {
-            remoteInterruptSent.delete(card.thread_key);
+            remoteInterruptSent.delete(dedupKey);
           }
         } catch {
-          remoteInterruptSent.delete(card.thread_key);
+          remoteInterruptSent.delete(dedupKey);
         }
       })(),
     );
+  };
+
+  bus.subscribeType('card.upsert', (ev) => {
+    if (ev.card.state !== 'open' || ev.card.detail.alert_recovered) {
+      clearRemoteInterruptKeysForThread(ev.card.thread_key);
+      return;
+    }
+    tryDeliverRemoteInterrupt(ev.card);
   });
 
   bus.subscribeType('card.state', (ev) => {
     if (ev.state !== 'open') {
-      remoteInterruptSent.delete(ev.thread_key);
+      clearRemoteInterruptKeysForThread(ev.thread_key);
     }
   });
 
@@ -2173,19 +2206,32 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             : [rawFp];
           const primaryFp = targetFps[0] ?? rawFp;
 
+          // R35 P1-1: Check causal staleness BEFORE inserting into `events` so rejected out-of-order
+          // alerts are stored as `soc_alert_stale` / `soc_recovered_stale` (preserving `ext_id` dedup
+          // without polluting `kind = 'soc_alert'` / `'soc_recovered'`)!
+          let isStaleFiring = false;
+          if (!alert.recovered) {
+            const preFiringRec = db.getFingerprint(rawFp);
+            const ruleSvcRecWm = db.getRuleServiceRecoveryWatermark(alert.rule_id, alert.service);
+            const lastRecoveredAt = Math.max(Number(preFiringRec?.max_recovered_at ?? 0) || 0, ruleSvcRecWm);
+            if (alert.received_at > 0 && lastRecoveredAt > 0 && alert.received_at < lastRecoveredAt) {
+              isStaleFiring = true;
+            }
+          }
+
           const evRes = db.insertEvent({
             source: 'soc',
             ext_id: alert.message_id,
             chat_id: alert.chat_id,
             sender_id: 'soc',
-            kind: alert.recovered ? 'soc_recovered' : 'soc_alert',
+            kind: alert.recovered ? 'soc_recovered' : isStaleFiring ? 'soc_alert_stale' : 'soc_alert',
             fp: primaryFp,
             score: alert.is_p0 ? 18 : 6,
             channel: alert.is_p0 ? 'interrupt' : 'decide',
             payload: alert as unknown as Record<string, unknown>,
             received_at: alert.received_at,
           });
-          if (!evRes.inserted) {
+          if (!evRes.inserted || isStaleFiring) {
             return { kind: 'duplicate' };
           }
 
@@ -3216,6 +3262,18 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
       } catch {
         // Never let due-wait flushing prevent clock ticks.
+      }
+
+      // R35 P0-5: Retry remote Feishu interrupt delivery for any open `interrupt` card whose initial send failed
+      // (or whose user transitioned from active Mac to remote while the P0 card remained open)!
+      try {
+        for (const openIntCard of cards.list({ channel: ['interrupt'], state: ['open'] })) {
+          if (!openIntCard.feishu_msg_id) {
+            tryDeliverRemoteInterrupt(openIntCard);
+          }
+        }
+      } catch {
+        // Best-effort interrupt retry.
       }
 
       let clock: ClockTickSummary | null = null;
