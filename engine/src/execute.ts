@@ -784,54 +784,86 @@ function getNestedPrMrEntities(
   );
 }
 
-function hasNonWrapperPrEntityHints(o: Record<string, unknown>): boolean {
-  const metadataHintKeys = [
-    'head',
-    'base',
-    'headRepository',
-    'baseRepository',
-    'headRepositoryOwner',
-    'baseRepositoryOwner',
-    'head_repo',
-    'head_repository',
-    'head_repo_slug',
-    'base_repo',
-    'base_repository',
-    'base_repo_slug',
-    'repo',
-    'repository',
-    'repo_slug',
-    'headRefName',
-    'head_ref',
-    'head_branch',
-    'source_branch',
-    'headRefOid',
-    'head_sha',
-    'headOid',
-    'baseRefName',
-    'base_ref',
-    'base_branch',
-    'target_branch',
-    'head_label',
-    'headLabel',
-    'base_label',
-    'baseLabel',
-  ];
-  if (
-    metadataHintKeys.some(
-      (k) => Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined && o[k] !== null,
-    )
-  ) {
-    return true;
-  }
+const PR_METADATA_HINT_KEYS = [
+  'head',
+  'base',
+  'headRepository',
+  'baseRepository',
+  'headRepositoryOwner',
+  'baseRepositoryOwner',
+  'head_repo',
+  'head_repository',
+  'head_repo_slug',
+  'base_repo',
+  'base_repository',
+  'base_repo_slug',
+  'repo',
+  'repository',
+  'repo_slug',
+  'headRefName',
+  'head_ref',
+  'head_branch',
+  'source_branch',
+  'headRefOid',
+  'head_sha',
+  'headOid',
+  'baseRefName',
+  'base_ref',
+  'base_branch',
+  'target_branch',
+  'head_label',
+  'headLabel',
+  'base_label',
+  'baseLabel',
+] as const;
+
+function hasPrMetadataFields(o: Record<string, unknown>): boolean {
+  return PR_METADATA_HINT_KEYS.some(
+    (k) => Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined && o[k] !== null,
+  );
+}
+
+function hasExplicitPrMrKind(o: Record<string, unknown>): boolean {
   for (const k of PR_DISCRIMINATOR_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
     const val = o[k];
-    if (typeof val === 'string' && val.trim().length > 0 && PR_MR_ALLOWED_KINDS.has(normalizePrKind(val))) {
+    if (
+      typeof val === 'string' &&
+      val.trim().length > 0 &&
+      PR_MR_ALLOWED_KINDS.has(normalizePrKind(val))
+    ) {
       return true;
     }
   }
   return false;
+}
+
+function hasExplicitWrapperOnlyKind(o: Record<string, unknown>): boolean {
+  for (const k of PR_DISCRIMINATOR_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+    const val = o[k];
+    if (typeof val !== 'string' || val.trim().length === 0) continue;
+    const norm = normalizePrKind(val);
+    if (!PR_MR_ALLOWED_KINDS.has(norm) && isAllowedPrWrapperKind(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDistinctScalarIds(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const aId = a.id;
+  const bId = b.id;
+  if (aId === undefined || aId === null || bId === undefined || bId === null) return false;
+  if (
+    (typeof aId !== 'string' && typeof aId !== 'number') ||
+    (typeof bId !== 'string' && typeof bId !== 'number')
+  ) {
+    return false;
+  }
+  const aStr = String(aId).trim();
+  const bStr = String(bId).trim();
+  return aStr.length > 0 && bStr.length > 0 && aStr !== bStr;
 }
 
 function hasPrSelectorFields(o: Record<string, unknown>): boolean {
@@ -858,8 +890,9 @@ function hasPrSelectorFields(o: Record<string, unknown>): boolean {
 /**
  * R4-08: Resolves THE unique authoritative PR/MR entity container (`entityPrefix`) for a payload.
  * Every container with `c.prefix !== entityPrefix` is treated uniformly as a wrapper/sibling
- * container — so sibling `data.url` when `merge_request` exists, split `root`+`data` entity
- * fields, or multiple nested `pull_request`/`merge_request` objects ALL fail closed!
+ * container — so sibling `data.url` when `merge_request` exists, two explicitly typed PR/MR
+ * entities on `root` & `data`/`merge_request`, split `root`+`data` entity fields, or multiple
+ * nested `pull_request`/`merge_request` objects ALL fail closed!
  */
 function resolvePrEntityOrigin(
   root: Record<string, unknown>,
@@ -874,8 +907,32 @@ function resolvePrEntityOrigin(
     };
   }
   if (nestedEntities.length === 1) {
+    const entity = nestedEntities[0]!;
+    const entityExplicitPr = hasExplicitPrMrKind(entity.obj);
+    for (const c of containers) {
+      if (c.prefix === entity.prefix) continue;
+      const otherExplicitPr = hasExplicitPrMrKind(c.obj);
+      if (otherExplicitPr && (entityExplicitPr || hasDistinctScalarIds(c.obj, entity.obj))) {
+        return {
+          entityPrefix: '',
+          enforceEntityOrigin: true,
+          conflict: 'ambiguous payload contains multiple explicit PR/MR entities',
+        };
+      }
+      if (
+        !hasExplicitWrapperOnlyKind(c.obj) &&
+        hasDistinctScalarIds(c.obj, entity.obj) &&
+        (hasPrMetadataFields(c.obj) || hasPrSelectorFields(c.obj))
+      ) {
+        return {
+          entityPrefix: '',
+          enforceEntityOrigin: true,
+          conflict: 'ambiguous payload contains distinct PR/MR entity IDs across containers',
+        };
+      }
+    }
     return {
-      entityPrefix: nestedEntities[0]!.prefix,
+      entityPrefix: entity.prefix,
       enforceEntityOrigin: true,
     };
   }
@@ -883,13 +940,48 @@ function resolvePrEntityOrigin(
     return { entityPrefix: '', enforceEntityOrigin: false };
   }
 
-  const dataHasHints = hasNonWrapperPrEntityHints(root.data);
-  const rootHasHints = hasNonWrapperPrEntityHints(root);
-  if (dataHasHints) {
+  const rootExplicitPr = hasExplicitPrMrKind(root);
+  const dataExplicitPr = hasExplicitPrMrKind(root.data);
+  if (rootExplicitPr && dataExplicitPr) {
+    return {
+      entityPrefix: '',
+      enforceEntityOrigin: true,
+      conflict: 'ambiguous payload contains explicit PR/MR entities on both root and data objects',
+    };
+  }
+  if (rootExplicitPr && !dataExplicitPr) {
+    return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  if (dataExplicitPr && !rootExplicitPr) {
     return { entityPrefix: 'data.', enforceEntityOrigin: true };
   }
-  if (rootHasHints) {
+
+  const rootExplicitWrapper = hasExplicitWrapperOnlyKind(root);
+  const dataExplicitWrapper = hasExplicitWrapperOnlyKind(root.data);
+  if (dataExplicitWrapper && !rootExplicitWrapper) {
     return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  if (rootExplicitWrapper && !dataExplicitWrapper) {
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
+  }
+
+  const dataHasMeta = hasPrMetadataFields(root.data);
+  const rootHasMeta = hasPrMetadataFields(root);
+  if (dataHasMeta && !rootHasMeta) {
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
+  }
+  if (rootHasMeta && !dataHasMeta) {
+    return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  if (dataHasMeta && rootHasMeta) {
+    if (hasDistinctScalarIds(root, root.data)) {
+      return {
+        entityPrefix: '',
+        enforceEntityOrigin: true,
+        conflict: 'ambiguous payload contains distinct entity IDs on root and data objects',
+      };
+    }
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
   }
 
   const dataHasSel = hasPrSelectorFields(root.data);

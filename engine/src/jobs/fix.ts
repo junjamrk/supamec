@@ -872,20 +872,184 @@ function buildExtraIsolatedTapFlags(
   return ['--test-reporter=tap', `--test-reporter-destination=${destExpr}`];
 }
 
+function countNodeOptionsReporters(raw: string | undefined): {
+  reporters: number;
+  destinations: number;
+} {
+  if (!raw || !raw.trim()) {
+    return { reporters: 0, destinations: 0 };
+  }
+  // Tokenize like Node's `ParseNodeOptionsEnvVar`: ASCII whitespace separated, `"..."` with `\` escapes
+  const tokens: string[] = [];
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && /\s/.test(raw[i]!)) i++;
+    if (i >= len) break;
+    let tok = '';
+    while (i < len && !/\s/.test(raw[i]!)) {
+      const ch = raw[i]!;
+      if (ch === '"') {
+        i++;
+        while (i < len && raw[i] !== '"') {
+          if (raw[i] === '\\' && i + 1 < len) {
+            tok += raw[i + 1]!;
+            i += 2;
+            continue;
+          }
+          tok += raw[i]!;
+          i++;
+        }
+        if (i < len) i++;
+        continue;
+      }
+      tok += ch;
+      i++;
+    }
+    tokens.push(tok);
+  }
+
+  let reporters = 0;
+  let destinations = 0;
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t]!;
+    if (tok === '--') break;
+    if (tok === '--test-reporter-destination') {
+      destinations++;
+      if (t + 1 < tokens.length) t++;
+      continue;
+    }
+    if (tok.startsWith('--test-reporter-destination=')) {
+      destinations++;
+      continue;
+    }
+    if (tok === '--test-reporter') {
+      reporters++;
+      if (t + 1 < tokens.length) t++;
+      continue;
+    }
+    if (tok.startsWith('--test-reporter=')) {
+      reporters++;
+      continue;
+    }
+    if (!tok.includes('=') && NODE_OPTIONS_TAKING_VALUE.has(tok)) {
+      t++;
+    }
+  }
+  return { reporters, destinations };
+}
+
 function maybeInjectNodeTapReporter(
   bin: string,
   args: string[],
   allocateTapPath?: () => string,
 ): string[] {
-  const binBase = basename(bin).toLowerCase();
+  let effectiveNodeOptions: string | undefined = process.env.NODE_OPTIONS;
+  let targetBin = bin;
+  let scanStart = 0;
+
+  // R4-02 (P0 #2 / P0 #4): Unwrap `env` (and nested `env`) wrappers while tracking
+  // `-i`/`--ignore-environment`/`-`, `-u`/`--unset`, and `NODE_OPTIONS=...` overrides!
+  while (basename(targetBin).toLowerCase() === 'env') {
+    let k = scanStart;
+    let endOfEnvOpts = false;
+    while (k < args.length) {
+      const a = args[k]!;
+      if (!endOfEnvOpts) {
+        if (a === '--') {
+          endOfEnvOpts = true;
+          k++;
+          continue;
+        }
+        if (a === '-' || a === '-i' || a === '--ignore-environment') {
+          effectiveNodeOptions = undefined;
+          k++;
+          continue;
+        }
+        if (a === '-0' || a === '--null' || a === '-v' || a === '--debug') {
+          k++;
+          continue;
+        }
+        if (
+          a === '-S' ||
+          a === '--split-string' ||
+          a.startsWith('--split-string=') ||
+          (a.startsWith('-S') && a.length > 2)
+        ) {
+          return args;
+        }
+        if (a === '-u' || a === '--unset') {
+          if (args[k + 1] === 'NODE_OPTIONS') {
+            effectiveNodeOptions = undefined;
+          }
+          k += 2;
+          continue;
+        }
+        if (a.startsWith('--unset=')) {
+          if (a.slice('--unset='.length) === 'NODE_OPTIONS') {
+            effectiveNodeOptions = undefined;
+          }
+          k++;
+          continue;
+        }
+        if (a.startsWith('-u') && a.length > 2) {
+          if (a.slice(2) === 'NODE_OPTIONS') {
+            effectiveNodeOptions = undefined;
+          }
+          k++;
+          continue;
+        }
+        if (a === '-C' || a === '--chdir' || a === '-P' || a === '-a' || a === '--argv0') {
+          k += 2;
+          continue;
+        }
+        if (
+          a.startsWith('--chdir=') ||
+          a.startsWith('--argv0=') ||
+          a.startsWith('--block-signal') ||
+          a.startsWith('--default-signal') ||
+          a.startsWith('--ignore-signal') ||
+          /^-[CPa].+/.test(a)
+        ) {
+          k++;
+          continue;
+        }
+        if (/^-[iv0]+$/.test(a)) {
+          if (a.includes('i')) {
+            effectiveNodeOptions = undefined;
+          }
+          k++;
+          continue;
+        }
+        if (a.startsWith('-')) {
+          return args;
+        }
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+        if (a.startsWith('NODE_OPTIONS=')) {
+          effectiveNodeOptions = a.slice('NODE_OPTIONS='.length);
+        }
+        k++;
+        continue;
+      }
+      break;
+    }
+    if (k >= args.length) {
+      return args;
+    }
+    targetBin = args[k]!;
+    scanStart = k + 1;
+  }
+
+  const binBase = basename(targetBin).toLowerCase();
   if (binBase !== 'node' && binBase !== 'node.exe') {
     return args;
   }
   let nodeTestIdx = -1;
-  let reporterCount = 0;
-  let destinationCount = 0;
+  let cliReporters = 0;
+  let cliDestinations = 0;
   let lastOptIdx = -1;
-  for (let i = 0; i < args.length; i++) {
+  for (let i = scanStart; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--') break;
     // First non-option positional argument is the script entry point (e.g. `scripts/qa.mjs`);
@@ -907,7 +1071,7 @@ function maybeInjectNodeTapReporter(
       continue;
     }
     if (arg === '--test-reporter-destination' || arg.startsWith('--test-reporter-destination=')) {
-      destinationCount++;
+      cliDestinations++;
       if (arg === '--test-reporter-destination' && i + 1 < args.length) {
         i++;
       }
@@ -915,7 +1079,7 @@ function maybeInjectNodeTapReporter(
       continue;
     }
     if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
-      reporterCount++;
+      cliReporters++;
       if (arg === '--test-reporter' && i + 1 < args.length) {
         i++;
       }
@@ -926,17 +1090,20 @@ function maybeInjectNodeTapReporter(
       i++;
     }
   }
-  if (nodeTestIdx < 0 || !isValidNativeNodeReporterPairing(reporterCount, destinationCount)) {
+  const envCounts = countNodeOptionsReporters(effectiveNodeOptions);
+  const totalReporters = envCounts.reporters + cliReporters;
+  const totalDestinations = envCounts.destinations + cliDestinations;
+  if (nodeTestIdx < 0 || !isValidNativeNodeReporterPairing(totalReporters, totalDestinations)) {
     return args;
   }
   const insertAt = Math.max(nodeTestIdx, lastOptIdx) + 1;
   if (allocateTapPath) {
     const tapPath = allocateTapPath();
     const out = [...args];
-    out.splice(insertAt, 0, ...buildExtraIsolatedTapFlags(reporterCount, destinationCount, tapPath));
+    out.splice(insertAt, 0, ...buildExtraIsolatedTapFlags(totalReporters, totalDestinations, tapPath));
     return out;
   }
-  if (reporterCount === 0 && destinationCount === 0) {
+  if (totalReporters === 0 && totalDestinations === 0) {
     const out = [...args];
     out.splice(nodeTestIdx + 1, 0, '--test-reporter=tap');
     return out;
@@ -1266,9 +1433,14 @@ function maybeInjectNodeTapReporterInShellScript(
     /^(?:\d*(?:>>?|<<<|<<?-?|<>|>&|<&)|&>>?)\S+$/.test(w.text);
 
   const insertions: Array<{ pos: number; text: string }> = [];
+  let scriptNodeOptions: string | undefined = process.env.NODE_OPTIONS;
+  let shellLocalNodeOptions: string | undefined = process.env.NODE_OPTIONS;
+  let nodeOptionsExported = process.env.NODE_OPTIONS !== undefined;
 
   for (const words of segments) {
     let idx = 0;
+    let cmdNodeOptions: string | undefined = scriptNodeOptions;
+    let sawInlineNodeOptions = false;
     while (idx < words.length) {
       const w = words[idx]!;
       if (!w.hasQuotesOrEscapes && SHELL_COMMAND_PREFIX_KEYWORDS.has(w.text)) {
@@ -1276,6 +1448,10 @@ function maybeInjectNodeTapReporterInShellScript(
         continue;
       }
       if (w.hasUnquotedEq && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w.text)) {
+        if (w.text.startsWith('NODE_OPTIONS=')) {
+          cmdNodeOptions = w.text.slice('NODE_OPTIONS='.length);
+          sawInlineNodeOptions = true;
+        }
         idx++;
         continue;
       }
@@ -1290,7 +1466,159 @@ function maybeInjectNodeTapReporterInShellScript(
       break;
     }
 
-    if (idx >= words.length) continue;
+    if (idx >= words.length) {
+      if (sawInlineNodeOptions) {
+        shellLocalNodeOptions = cmdNodeOptions;
+        if (nodeOptionsExported) {
+          scriptNodeOptions = cmdNodeOptions;
+        }
+      }
+      continue;
+    }
+
+    // Track `export NODE_OPTIONS=...` and `unset NODE_OPTIONS` across shell segments
+    const firstCmd = words[idx]!;
+    if (!firstCmd.hasQuotesOrEscapes && firstCmd.text === 'export') {
+      for (let e = idx + 1; e < words.length; e++) {
+        const ew = words[e]!;
+        if (isRedirOperatorOnly(ew)) {
+          e++;
+          continue;
+        }
+        if (isRedirWithTarget(ew)) continue;
+        if (ew.text === '--' || ew.text.startsWith('-')) continue;
+        if (ew.text.startsWith('NODE_OPTIONS=')) {
+          scriptNodeOptions = ew.text.slice('NODE_OPTIONS='.length);
+          shellLocalNodeOptions = scriptNodeOptions;
+          nodeOptionsExported = true;
+        } else if (ew.text === 'NODE_OPTIONS') {
+          nodeOptionsExported = true;
+          if (shellLocalNodeOptions !== undefined) {
+            scriptNodeOptions = shellLocalNodeOptions;
+          }
+        }
+      }
+      continue;
+    }
+    if (!firstCmd.hasQuotesOrEscapes && firstCmd.text === 'unset') {
+      for (let u = idx + 1; u < words.length; u++) {
+        const uw = words[u]!;
+        if (isRedirOperatorOnly(uw)) {
+          u++;
+          continue;
+        }
+        if (isRedirWithTarget(uw)) continue;
+        if (uw.text === 'NODE_OPTIONS') {
+          scriptNodeOptions = undefined;
+          shellLocalNodeOptions = undefined;
+          nodeOptionsExported = false;
+        }
+      }
+      continue;
+    }
+
+    // R4-02 (P0 #2 / P0 #4): Unwrap `env` (and nested `env`) wrappers while tracking
+    // `-i`/`--ignore-environment`/`-`, `-u`/`--unset`, and `NODE_OPTIONS=...`!
+    let envBailOut = false;
+    while (idx < words.length && basename(words[idx]!.text).toLowerCase() === 'env') {
+      idx++;
+      let endOfEnvOpts = false;
+      while (idx < words.length) {
+        const ew = words[idx]!;
+        if (isRedirOperatorOnly(ew)) {
+          idx += 2;
+          continue;
+        }
+        if (isRedirWithTarget(ew)) {
+          idx++;
+          continue;
+        }
+        const a = ew.text;
+        if (!endOfEnvOpts) {
+          if (a === '--') {
+            endOfEnvOpts = true;
+            idx++;
+            continue;
+          }
+          if (a === '-' || a === '-i' || a === '--ignore-environment') {
+            cmdNodeOptions = undefined;
+            idx++;
+            continue;
+          }
+          if (a === '-0' || a === '--null' || a === '-v' || a === '--debug') {
+            idx++;
+            continue;
+          }
+          if (
+            a === '-S' ||
+            a === '--split-string' ||
+            a.startsWith('--split-string=') ||
+            (a.startsWith('-S') && a.length > 2)
+          ) {
+            envBailOut = true;
+            break;
+          }
+          if (a === '-u' || a === '--unset') {
+            if (words[idx + 1]?.text === 'NODE_OPTIONS') {
+              cmdNodeOptions = undefined;
+            }
+            idx += 2;
+            continue;
+          }
+          if (a.startsWith('--unset=')) {
+            if (a.slice('--unset='.length) === 'NODE_OPTIONS') {
+              cmdNodeOptions = undefined;
+            }
+            idx++;
+            continue;
+          }
+          if (a.startsWith('-u') && a.length > 2) {
+            if (a.slice(2) === 'NODE_OPTIONS') {
+              cmdNodeOptions = undefined;
+            }
+            idx++;
+            continue;
+          }
+          if (a === '-C' || a === '--chdir' || a === '-P' || a === '-a' || a === '--argv0') {
+            idx += 2;
+            continue;
+          }
+          if (
+            a.startsWith('--chdir=') ||
+            a.startsWith('--argv0=') ||
+            a.startsWith('--block-signal') ||
+            a.startsWith('--default-signal') ||
+            a.startsWith('--ignore-signal') ||
+            /^-[CPa].+/.test(a)
+          ) {
+            idx++;
+            continue;
+          }
+          if (/^-[iv0]+$/.test(a)) {
+            if (a.includes('i')) {
+              cmdNodeOptions = undefined;
+            }
+            idx++;
+            continue;
+          }
+          if (a.startsWith('-')) {
+            envBailOut = true;
+            break;
+          }
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+          if (a.startsWith('NODE_OPTIONS=')) {
+            cmdNodeOptions = a.slice('NODE_OPTIONS='.length);
+          }
+          idx++;
+          continue;
+        }
+        break;
+      }
+      if (envBailOut) break;
+    }
+
+    if (envBailOut || idx >= words.length) continue;
     const binWord = words[idx]!;
     const binBase = basename(binWord.text).toLowerCase();
     if (binBase !== 'node' && binBase !== 'node.exe') {
@@ -1298,8 +1626,8 @@ function maybeInjectNodeTapReporterInShellScript(
     }
 
     let nodeTestWord: ShellWord | null = null;
-    let reporterCount = 0;
-    let destinationCount = 0;
+    let cliReporters = 0;
+    let cliDestinations = 0;
     let lastOptWord: ShellWord | null = null;
     for (let j = idx + 1; j < words.length; j++) {
       const w = words[j]!;
@@ -1328,7 +1656,7 @@ function maybeInjectNodeTapReporterInShellScript(
         continue;
       }
       if (arg === '--test-reporter-destination' || arg.startsWith('--test-reporter-destination=')) {
-        destinationCount++;
+        cliDestinations++;
         let endWord: ShellWord = w;
         if (arg === '--test-reporter-destination' && j + 1 < words.length) {
           endWord = words[j + 1]!;
@@ -1338,7 +1666,7 @@ function maybeInjectNodeTapReporterInShellScript(
         continue;
       }
       if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
-        reporterCount++;
+        cliReporters++;
         let endWord: ShellWord = w;
         if (arg === '--test-reporter' && j + 1 < words.length) {
           endWord = words[j + 1]!;
@@ -1352,24 +1680,27 @@ function maybeInjectNodeTapReporterInShellScript(
       }
     }
 
-    if (!nodeTestWord || !isValidNativeNodeReporterPairing(reporterCount, destinationCount)) {
+    const envCounts = countNodeOptionsReporters(cmdNodeOptions);
+    const totalReporters = envCounts.reporters + cliReporters;
+    const totalDestinations = envCounts.destinations + cliDestinations;
+    if (!nodeTestWord || !isValidNativeNodeReporterPairing(totalReporters, totalDestinations)) {
       continue;
     }
     const anchorWord =
       lastOptWord && lastOptWord.rawEnd > nodeTestWord.rawEnd ? lastOptWord : nodeTestWord;
-    // R4-02 (P0 #1 / P0 #2): Universally inject a per-execution kernel-isolated TAP destination
+    // R4-02 (P0 #1 / P0 #2 / P0 #4): Universally inject a per-execution kernel-isolated TAP destination
     // `"$(mktemp '<tapDir>/rep.XXXXXX')"` for ALL `node --test` reporters (`spec`, `dot`, `tap`,
-    // `junit`, `lcov`, explicit destinations) so shell loops and exit hooks can NEVER spoof or
-    // overwrite TAP reports!
+    // `junit`, `lcov`, explicit destinations) when `(totalReporters, totalDestinations)` (including
+    // `NODE_OPTIONS`!) is natively valid, so shell loops and exit hooks can NEVER spoof or overwrite TAP!
     if (allocateTapDir) {
       const dir = allocateTapDir();
       const destExpr = `"$(mktemp ${shellSingleQuote(`${dir}/rep.XXXXXX`)})"`;
-      const extraFlags = buildExtraIsolatedTapFlags(reporterCount, destinationCount, destExpr);
+      const extraFlags = buildExtraIsolatedTapFlags(totalReporters, totalDestinations, destExpr);
       insertions.push({
         pos: anchorWord.rawEnd,
         text: ` ${extraFlags.join(' ')}`,
       });
-    } else if (reporterCount === 0 && destinationCount === 0) {
+    } else if (totalReporters === 0 && totalDestinations === 0) {
       insertions.push({ pos: nodeTestWord.rawEnd, text: ' --test-reporter=tap' });
     }
   }
@@ -1491,6 +1822,7 @@ interface ScannedTestStream {
   hadTruncatedYaml: boolean;
   hasNodeSpecFooter: boolean;
   hasTapStream: boolean;
+  hasPreBannerOutput: boolean;
   isNodeSpecStream: boolean;
   tapSummaryBlocks: NodeSummaryBlock[];
   specSummaryBlocks: NodeSummaryBlock[];
@@ -1789,6 +2121,36 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
   const hasTapStream =
     !hasAnyNonTapNodeReporterMarker &&
     (hasExplicitBanneredTap || (!hasNodeSpecFooter && hasBannerlessTap));
+  const firstTapStartIdx =
+    firstTapHeaderIdx >= 0
+      ? firstTapHeaderIdx
+      : (nonDiagLines.find((l) =>
+          /^(?:#\s*Subtest:|(?:not )?ok\s+\d+(?:\s|$)|1\.\.\d+\s*$)/.test(l.trimmed),
+        )?.index ?? -1);
+  const isPackageManagerScriptBannerLine = (trimmed: string): boolean => {
+    if (
+      /^>\s+(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+@\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\s+[A-Za-z0-9:_-]+$/.test(
+        trimmed,
+      ) &&
+      !trimmed.endsWith('X')
+    ) {
+      return true;
+    }
+    if (
+      /^>\s+(?:node|env|npx|npm|pnpm|yarn|bun|tsx|ts-node|sh|bash)\s+\S/.test(trimmed) &&
+      !trimmed.endsWith('.') &&
+      !trimmed.endsWith('X')
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const hasPreBannerOutput =
+    hasTapStream &&
+    firstTapStartIdx > 0 &&
+    nonDiagLines.some(
+      (l) => l.index < firstTapStartIdx && !isPackageManagerScriptBannerLine(l.trimmed),
+    );
   const isNodeSpecStream =
     hasAnyNonTapNodeReporterMarker ||
     (!hasExplicitBanneredTap &&
@@ -1928,6 +2290,7 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     hadTruncatedYaml,
     hasNodeSpecFooter,
     hasTapStream,
+    hasPreBannerOutput,
     isNodeSpecStream,
     tapSummaryBlocks,
     specSummaryBlocks,
@@ -2696,7 +3059,7 @@ const NON_NODE_FAIL_PATTERNS: RegExp[] = [
 ];
 
 const RUNNER_STARTUP_FAILURE_PATTERNS: RegExp[] = [
-  /^\s*(?:npm\s+(?:ERR!|error)\s+)?Missing script:\s*"[^"]+"(?:\s+for\s+\S+)?\s*$/im,
+  /^\s*(?:npm\s+(?:ERR!|error)\s+)?Missing script:\s*"[^"]+"(?:\s+for\s+.+)?\s*$/im,
   /^\s*Can't (?:find|read) package\.json\b/im,
   /^\s*ERR_PNPM_NO_SCRIPT\b/m,
   /^\s*error\s+Command\s+"[^"]+"\s+not found\.?\s*$/im,
@@ -2708,39 +3071,49 @@ const RUNNER_STARTUP_FAILURE_PATTERNS: RegExp[] = [
   /^\s*cannot find package\s+["'][^"']+["']/im,
   /^\s*error\[E\d+\]:/m,
   /^\s*(?:sh|bash|zsh|dash|env):\s+(?:line\s+\d+:\s+)?[^:\n]+:\s+(?:command )?not found\s*$/im,
+  /^\s*(?:TypeError|RangeError|Error)\s+\[ERR_INVALID_ARG_VALUE\]:/m,
+  /^\s*node:\s*bad option:/im,
+  /^\s*node:\s+\S+\s+is not allowed in NODE_OPTIONS\s*$/im,
+  /^\s*Could not find\s+['"][^'"]+\.(?:[cm]?[jt]sx?)['"]\s*$/im,
 ];
 
-const NODE_STDERR_MISSING_TEST_FILE_PATTERN =
-  /^\s*Could not find\s+['"][^'"]+\.(?:[cm]?[jt]sx?)['"]\s*$/im;
+function stripTapCommentLines(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
 
 function hasNonNodeRunnerFailure(nonDiagText: string): boolean {
   return NON_NODE_FAIL_PATTERNS.some((pat) => pat.test(nonDiagText));
 }
 
-function hasJunitXmlFailure(text: string): boolean {
-  const isJunit = /<testsuites?\b/i.test(text) || /<testcase\b/i.test(text);
-  if (!isJunit) return false;
+function hasJunitXmlOutput(text: string): boolean {
+  const stripped = stripTapCommentLines(text);
   return (
-    /<failure(?:\s|>)/i.test(text) ||
-    /<error(?:\s|>)/i.test(text) ||
-    /\b(?:failures|errors)="[1-9]\d*"/i.test(text) ||
-    /<!--\s*(?:fail|cancelled)\s+[1-9]\d*\s*-->/i.test(text)
+    /^\s*<testsuites?(?:\s|>)/im.test(stripped) ||
+    /^\s*<testcase\s+[^>]*\bname=/im.test(stripped)
+  );
+}
+
+function hasJunitXmlFailure(text: string): boolean {
+  const stripped = stripTapCommentLines(text);
+  const hasContainer =
+    /^\s*<testsuites?(?:\s|>)/im.test(stripped) ||
+    /^\s*<testcase\s+[^>]*\bname=/im.test(stripped);
+  if (!hasContainer) return false;
+  return (
+    /^\s*<(?:failure|error)(?:\s|>)/im.test(stripped) ||
+    /\b(?:failures|errors)="[1-9]\d*"/i.test(stripped) ||
+    /^\s*<!--\s*(?:fail|cancelled)\s+[1-9]\d*\s*-->\s*$/im.test(stripped)
   );
 }
 
 function hasNonTapRunnerOrDotStream(text: string, scanned: ScannedTestStream): boolean {
   if (!text) return false;
   if (scanned.isNodeSpecStream) return true;
-  if (
-    scanned.nonDiagLines.length > 0 &&
-    scanned.nonDiagLines.every((l) => /^[.X]+$/.test(l.trimmed))
-  ) {
-    return true;
-  }
   if (/^\s*Failed tests:\s*$/m.test(scanned.nonDiagText)) return true;
-  if (/<testsuites?\b/i.test(scanned.nonDiagText) || /<testcase\b/i.test(scanned.nonDiagText)) {
-    return true;
-  }
+  if (hasJunitXmlOutput(scanned.nonDiagText)) return true;
   if (/^end_of_record$/m.test(scanned.nonDiagText)) return true;
   if (hasNonNodeRunnerFailure(scanned.nonDiagText) || hasJunitXmlFailure(scanned.nonDiagText)) {
     return true;
@@ -2748,25 +3121,20 @@ function hasNonTapRunnerOrDotStream(text: string, scanned: ScannedTestStream): b
   return false;
 }
 
-function hasRunnerStartupFailure(text: string, streamKind?: 'stdout' | 'stderr'): boolean {
-  if (RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text))) {
-    return true;
-  }
-  if (streamKind === 'stderr' && NODE_STDERR_MISSING_TEST_FILE_PATTERN.test(text)) {
-    return true;
-  }
-  return false;
+function hasRunnerStartupFailure(text: string): boolean {
+  return RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text));
 }
 
 /**
- * R4-02 (P0 #2 / P0 #3 / P0 #4 / P0 #5 / P1 #3): Shared companion-stream failure detector run on
+ * R4-02 (P0 #2 / P0 #3 / P0 #4 / P0 #5 / P1 #2 / P1 #3): Shared companion-stream failure detector run on
  * BOTH `cleanStdout` AND `cleanStderr` across BOTH `structuredTapReports` AND raw green paths!
- * - Recursively validates any pre-banner slice (`rawLines.slice(0, firstBanner.index)`) so an
- *   earlier `sed 1d` interrupted/failing TAP run, Go JSON failure, Pytest ERROR, Vitest summary,
- *   or JUnit `<failure>` can NEVER be hidden by a later `TAP version 13` banner!
- * - Checks `RUNNER_STARTUP_FAILURE_PATTERNS` strictly on `outsideNodeText` (and Node missing-file
- *   `Could not find '*.mjs'` strictly on `stderr`), preserving app logs like
- *   `Could not find 'optional.json'` and `{"Action":"fail","component":"cache"}`!
+ * - Recursively validates any pre-banner slice (`rawLines.slice(0, firstBanner.index)`) AND every
+ *   post-footer gap starting from the FIRST real `1..N`-preceded full footer in each segment so
+ *   adjacent `sed 1d` interrupted/failing TAP runs (even two in a row!) can NEVER be hidden!
+ * - Checks `hasJunitXmlFailure` and `RUNNER_STARTUP_FAILURE_PATTERNS` strictly on `outsideNodeText`
+ *   (NEVER on TAP `# ...` comment lines inside an active TAP segment!), preserving benign app logs
+ *   like `Could not find 'optional.json'`, `{"Action":"fail","component":"cache"}`, and logged XML
+ *   snippets like `<testcase><failure>example</failure></testcase>`!
  */
 function detectGreenStreamFailure(
   streamText: string,
@@ -2787,15 +3155,9 @@ function detectGreenStreamFailure(
       reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
-  if (hasJunitXmlFailure(sScanned.nonDiagText)) {
-    return {
-      ok: false,
-      reason: `绿测伴随输出包含 JUnit XML 失败记录${expectedTestName ? ` (${expectedTestName})` : ''}`,
-    };
-  }
   // R4-02 (P0 #3): Recursively check any text BEFORE the first `TAP version` banner, BETWEEN TAP
-  // segments, or AFTER the last segment's authoritative footer so a `sed 1d` interrupted/failing
-  // TAP report (or Go/Pytest/JUnit/Vitest failure) can NEVER be masked by an adjacent passing banner!
+  // segments, or AFTER each segment's FIRST real `1..N`-preceded full footer so two consecutive
+  // `sed 1d` reports (interrupted + complete) after an isolated pass can NEVER hide each other!
   if (opts?.allowPreTapRecursion !== false) {
     const bannerIndices = sScanned.nonDiagLines
       .filter((l) => /^TAP version 1[34]\s*$/.test(l.trimmed))
@@ -2806,12 +3168,33 @@ function detectGreenStreamFailure(
         gapSlices.push([0, bannerIndices[0]!]);
       }
       for (let s = 0; s < bannerIndices.length; s++) {
-        const segAuth = sScanned.tapSegmentAuthBlocks[s];
-        if (!segAuth) continue;
+        const segStart = bannerIndices[s]!;
         const nextBoundary =
           s + 1 < bannerIndices.length ? bannerIndices[s + 1]! : sScanned.rawLines.length;
-        if (segAuth.endLineIdx + 1 < nextBoundary) {
-          gapSlices.push([segAuth.endLineIdx + 1, nextBoundary]);
+        const segFullBlocks = sScanned.tapSummaryBlocks.filter(
+          (b) => b.isFullNodeFooter && b.startLineIdx >= segStart && b.endLineIdx < nextBoundary,
+        );
+        const firstPlanPrecededBlock = segFullBlocks.find((b) => {
+          for (let p = b.startLineIdx - 1; p >= segStart; p--) {
+            const rawLine = sScanned.rawLines[p] ?? '';
+            if (!rawLine.trim()) continue;
+            return /^1\.\.\d+\s*$/.test(rawLine);
+          }
+          return false;
+        });
+        const firstSegAuth = firstPlanPrecededBlock ?? sScanned.tapSegmentAuthBlocks[s];
+        if (!firstSegAuth) continue;
+        if (
+          firstPlanPrecededBlock &&
+          ((firstPlanPrecededBlock.fail ?? 0) > 0 || (firstPlanPrecededBlock.cancelled ?? 0) > 0)
+        ) {
+          return {
+            ok: false,
+            reason: `绿测输出包含失败或被取消的测试用例${expectedTestName ? ` (${expectedTestName})` : ''}`,
+          };
+        }
+        if (firstSegAuth.endLineIdx + 1 < nextBoundary) {
+          gapSlices.push([firstSegAuth.endLineIdx + 1, nextBoundary]);
         }
       }
       for (const [startIdx, endIdx] of gapSlices) {
@@ -2894,11 +3277,12 @@ function detectGreenStreamFailure(
   if (
     outsideNodeText.length > 0 &&
     (hasNonNodeRunnerFailure(outsideNodeText) ||
-      hasRunnerStartupFailure(outsideNodeText, opts?.streamKind))
+      hasJunitXmlFailure(outsideNodeText) ||
+      hasRunnerStartupFailure(outsideNodeText))
   ) {
     return {
       ok: false,
-      reason: `绿测伴随输出包含测试失败或运行器启动错误${expectedTestName ? ` (${expectedTestName})` : ''}`,
+      reason: `绿测伴随输出包含测试失败、JUnit XML 失败或运行器启动错误${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
   const hasGoPass =
@@ -3033,8 +3417,23 @@ export function validateRedTestFailure(
     return selected;
   }
   const { activeText, activeScanned, activeParsed, stdoutScanned, stderrScanned } = selected;
-  const { nonDiagText, hasTapStream, isNodeSpecStream, tapSegmentCount } = activeScanned;
+  const { nonDiagText, hasTapStream, hasPreBannerOutput, isNodeSpecStream, tapSegmentCount } = activeScanned;
   const { outcomes } = activeParsed;
+
+  // R4-02 (P0 #1): Mathematically sound raw-TAP boundary — fail closed on pre-banner output OR
+  // stderr raw TAP accompanied by non-empty stdout (defeating same-stream & cross-stream exit hooks!).
+  if (hasTapStream && hasPreBannerOutput) {
+    return {
+      ok: false,
+      reason: `raw TAP 报告前存在前置输出，无法排除非 TAP 报告器退出钩子伪造，请通过 executeParameterizedCommand 使用隔离 TAP 目标文件 (${target})`,
+    };
+  }
+  if (selected.useStderrStream && hasTapStream && cleanStdout.length > 0) {
+    return {
+      ok: false,
+      reason: `stderr 上的 raw TAP 伴随非空 stdout，无法排除 stdout 报告器 + stderr 退出钩子伪造 (${target})`,
+    };
+  }
 
   // R4-02 (P0 #1): On raw untrusted `stdout`/`stderr` without kernel-isolated TAP files, reject
   // multiple independent `TAP version` segments outright (defeating both pre-header and `process.on("exit")` red spoofs!).
@@ -3286,7 +3685,7 @@ export function validateGreenTestExecution(
     return rawStderrCheck;
   }
   const { activeText, activeScanned, activeParsed } = selected;
-  const { nonDiagText, hasTapStream, isNodeSpecStream, tapSegmentCount } = activeScanned;
+  const { nonDiagText, hasTapStream, hasPreBannerOutput, isNodeSpecStream, tapSegmentCount } = activeScanned;
   const {
     outcomes,
     goJsonPackagePasses,
@@ -3294,6 +3693,21 @@ export function validateGreenTestExecution(
     tapIncompleteSegment,
     segLeafPassCounts,
   } = activeParsed;
+
+  // R4-02 (P0 #1): Mathematically sound raw-TAP boundary — fail closed on pre-banner output OR
+  // stderr raw TAP accompanied by non-empty stdout (defeating same-stream & cross-stream exit hooks!).
+  if (hasTapStream && hasPreBannerOutput) {
+    return {
+      ok: false,
+      reason: `raw TAP 报告前存在前置输出，无法排除非 TAP 报告器退出钩子伪造，请通过 executeParameterizedCommand 使用隔离 TAP 目标文件${expectedTestName ? ` (${expectedTestName})` : ''}`,
+    };
+  }
+  if (selected.useStderrStream && hasTapStream && cleanStdout.length > 0) {
+    return {
+      ok: false,
+      reason: `stderr 上的 raw TAP 伴随非空 stdout，无法排除 stdout 报告器 + stderr 退出钩子伪造${expectedTestName ? ` (${expectedTestName})` : ''}`,
+    };
+  }
 
   // R4-02 (P0 #3): Unconditionally fail closed on interrupted TAP runs lacking a root `1..N` plan or summary!
   if (tapIncompleteSegment) {
