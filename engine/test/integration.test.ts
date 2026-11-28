@@ -560,12 +560,14 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         const joined = `${cmd} ${args.join(' ')}`;
         if (joined.includes('fake-test-focused')) {
           focusedCalls += 1;
+          const tap = 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n';
           return focusedCalls === 1
             ? { code: 1, stdout: '✖ gray flag\nFAIL test/feature.test.ts', stderr: 'AssertionError: expected gray flag to work' }
-            : { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
+            : { code: 0, stdout: tap, stderr: '', structuredTapReports: [tap] };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
+          const tap = 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n';
+          return { code: 0, stdout: tap, stderr: '', structuredTapReports: [tap] };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'LINT OK', stderr: '' };
@@ -1311,12 +1313,14 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         const joined = `${cmd} ${args.join(' ')}`;
         if (joined.includes('fake-test-focused')) {
           focusedCalls += 1;
+          const tap = 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n';
           return focusedCalls === 1
             ? { code: 1, stdout: '✖ gray flag\nFAIL test/feature.test.ts', stderr: 'AssertionError: expected x' }
-            : { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
+            : { code: 0, stdout: tap, stderr: '', structuredTapReports: [tap] };
         }
         if (joined.includes('fake-test-all')) {
-          return { code: 0, stdout: 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n', stderr: '' };
+          const tap = 'TAP version 13\nok 1 - gray flag\n1..1\n# tests 1\n# pass 1\n# fail 0\n';
+          return { code: 0, stdout: tap, stderr: '', structuredTapReports: [tap] };
         }
         if (joined.includes('fake-lint')) {
           return { code: 0, stdout: 'OK', stderr: '' };
@@ -3912,10 +3916,12 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
         const joined = `${cmd} ${args.join(' ')}`;
         if (joined.includes('test:shared-a') || joined.includes('test:shared-b')) {
           seenGateCommands.push(joined);
+          const tap = 'TAP version 13\nok 1 - shared gate pass\n1..1\n# tests 1\n# pass 1\n# fail 0\n';
           return {
             code: 0,
-            stdout: 'TAP version 13\nok 1 - shared gate pass\n1..1\n# tests 1\n# pass 1\n# fail 0\n',
+            stdout: tap,
             stderr: '',
+            structuredTapReports: [tap],
           };
         }
         if (joined.includes('lint:shared-a') || joined.includes('lint:shared-b')) {

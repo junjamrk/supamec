@@ -2369,12 +2369,15 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
       false,
       '0 passed 0 failed must be rejected',
     );
+    const r2FailTap =
+      "TAP version 13\nnot ok 1 - null sku\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n1..1\n# tests 1\n# fail 1\n";
     assert.equal(
       validateRedTestFailure(
         {
           code: 1,
-          stdout: "TAP version 13\nnot ok 1 - null sku\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n# tests 1\n# fail 1\n",
+          stdout: r2FailTap,
           stderr: '',
+          structuredTapReports: [r2FailTap],
         },
         'null sku',
       ).ok,
@@ -2391,8 +2394,12 @@ test('Round 2 FixJobRunner enforces shell -c safety, strict red/green/review gat
       validateGreenTestExecution({ code: 0, stdout: '?   example/pkg [no test files]\n', stderr: '' }, 'handles null sku').ok,
       false,
     );
+    const r2PassTap = 'TAP version 13\nok 1 - handles null sku\n1..1\n# tests 1\n# pass 1\n';
     assert.equal(
-      validateGreenTestExecution({ code: 0, stdout: 'ok 1 - handles null sku\n# tests 1\n# pass 1\n', stderr: '' }, 'handles null sku').ok,
+      validateGreenTestExecution(
+        { code: 0, stdout: r2PassTap, stderr: '', structuredTapReports: [r2PassTap] },
+        'handles null sku',
+      ).ok,
       true,
     );
 
@@ -3561,12 +3568,15 @@ test('Round 3 R3-01/R3-02/R3-33: diffTrees/commitTree preserve modes & exact tre
       false,
       'R4-02: prefix-only match `targetTest handles null` must be rejected for exact target `targetTest`',
     );
+    const r3FailTap =
+      "TAP version 13\nnot ok 1 - targetTest\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n1..1\n# tests 1\n# fail 1\n";
     assert.equal(
       validateRedTestFailure(
         {
           code: 1,
-          stdout: "TAP version 13\nnot ok 1 - targetTest\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n# tests 1\n# fail 1\n",
+          stdout: r3FailTap,
           stderr: '',
+          structuredTapReports: [r3FailTap],
         },
         'targetTest',
       ).ok,
@@ -5920,7 +5930,12 @@ test('Round 5 R4-02: real Node TAP output rejects suite summaries, skipped-only 
       ].join('\n'),
       'utf8',
     );
-    const suiteFailRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', suiteFailFile], { cwd: tmp });
+    const suiteFailRun = await executeParameterizedCommand(
+      cmd,
+      'node --test --test-reporter=tap {{file}}',
+      { file: suiteFailFile },
+      tmp,
+    );
     assert.notEqual(suiteFailRun.code, 0);
     assert.equal(
       validateRedTestFailure(suiteFailRun, 'checkout').ok,
@@ -5947,7 +5962,12 @@ test('Round 5 R4-02: real Node TAP output rejects suite summaries, skipped-only 
       ].join('\n'),
       'utf8',
     );
-    const suiteSkipRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', suiteSkipFile], { cwd: tmp });
+    const suiteSkipRun = await executeParameterizedCommand(
+      cmd,
+      'node --test --test-reporter=tap {{file}}',
+      { file: suiteSkipFile },
+      tmp,
+    );
     assert.equal(suiteSkipRun.code, 0);
     assert.equal(
       validateGreenTestExecution(suiteSkipRun, 'checkout', { mode: 'focused' }).ok,
@@ -5962,7 +5982,12 @@ test('Round 5 R4-02: real Node TAP output rejects suite summaries, skipped-only 
     // Probe 3: Top-level plain `Error: kaboom` (NOT SyntaxError/TypeError) failing a test file -> REJECTED as focused red!
     const fileErrorFile = join(tmp, 'kaboom.test.mjs');
     writeFileSync(fileErrorFile, 'throw new Error("kaboom");\n', 'utf8');
-    const fileErrorRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', fileErrorFile], { cwd: tmp });
+    const fileErrorRun = await executeParameterizedCommand(
+      cmd,
+      'node --test --test-reporter=tap {{file}}',
+      { file: fileErrorFile },
+      tmp,
+    );
     assert.notEqual(fileErrorRun.code, 0);
     assert.equal(
       validateRedTestFailure(fileErrorRun, 'kaboom.test.mjs').ok,
@@ -5982,14 +6007,24 @@ test('Round 5 R4-02: real Node TAP output rejects suite summaries, skipped-only 
       'import test from "node:test"; import assert from "node:assert/strict"; test("checkout leaf", () => { assert.equal(1, 2); });\n',
       'utf8',
     );
-    const leafRed = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', leafFile], { cwd: tmp });
+    const leafRed = await executeParameterizedCommand(
+      cmd,
+      'node --test --test-reporter=tap {{file}}',
+      { file: leafFile },
+      tmp,
+    );
     assert.equal(validateRedTestFailure(leafRed, 'checkout leaf').ok, true);
     writeFileSync(
       leafFile,
       'import test from "node:test"; import assert from "node:assert/strict"; test("checkout leaf", () => { assert.equal(1, 1); });\n',
       'utf8',
     );
-    const leafGreen = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', leafFile], { cwd: tmp });
+    const leafGreen = await executeParameterizedCommand(
+      cmd,
+      'node --test --test-reporter=tap {{file}}',
+      { file: leafFile },
+      tmp,
+    );
     assert.equal(validateGreenTestExecution(leafGreen, 'checkout leaf', { mode: 'focused' }).ok, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -6087,7 +6122,7 @@ test('Round 5 R4-03/R4-05/R4-08/R4-14: S2 bind pins episode_gen, full-test mutat
     {
       const mutRepos = makeReposConfig(repoDir, wtRoot);
       mutRepos.services[0]!.test_cmd =
-        `node -e 'const fs=require("node:fs"); fs.appendFileSync("src/sku.mjs", "// mutated-" + Date.now() + Math.random() + "\\n"); console.log("ok 1 - base\\n# tests 1\\n# pass 1\\n");'`;
+        `node -e 'const fs=require("node:fs"); fs.appendFileSync("src/sku.mjs", "// mutated-" + Date.now() + Math.random() + "\\n"); const r = require("node:child_process").spawnSync("node", ["--test", "test/base.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`;
       const store = new InMemoryCardStore();
       let reviewCalled = false;
       const runner = new FixJobRunner({
@@ -7132,7 +7167,7 @@ test('Round 6 R4-02/R4-05: real Node 24 beforeEach hookFailed is rejected as red
     const repos = makeReposConfig(repoDir, wtRoot);
     // When `docs-upstream-r6.md` exists (i.e. AFTER rebase!), focused_test_cmd mutates `src/sku.mjs` non-idempotently before passing!
     repos.services[0]!.focused_test_cmd =
-      `node -e 'const fs=require("node:fs"); if (fs.existsSync("docs-upstream-r6.md")) { fs.appendFileSync("src/sku.mjs", "// post-rebase-mut-" + Date.now() + Math.random() + "\\n"); } const { spawnSync } = require("node:child_process"); const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", process.argv[1]], { stdio: "inherit" }); process.exit(r.status ?? 1);' {{file}}`;
+      `node -e 'const fs=require("node:fs"); if (fs.existsSync("docs-upstream-r6.md")) { fs.appendFileSync("src/sku.mjs", "// post-rebase-mut-" + Date.now() + Math.random() + "\\n"); } const { spawnSync } = require("node:child_process"); const r = spawnSync("node", ["--test", "--test-reporter=tap", process.argv[1]], { stdio: "inherit" }); process.exit(r.status ?? 1);' {{file}}`;
     const triggers = makeBaseTriggers();
     const mgr = new GitWorktreeManager(cmd);
     const store = new InMemoryCardStore();
@@ -7836,7 +7871,12 @@ test('Round 7 R4-02: real Node 24 spec & TAP reporters reject beforeEach/before/
       ].join('\n'),
       'utf8',
     );
-    const tapBeforeRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', bodyWordBeforeFile], { cwd: tmp });
+    const tapBeforeRun = await executeParameterizedCommand(
+      cmd,
+      'node --test --test-reporter=tap {{file}}',
+      { file: bodyWordBeforeFile },
+      tmp,
+    );
     assert.notEqual(tapBeforeRun.code, 0);
     assert.equal(
       validateRedTestFailure(tapBeforeRun, 'checkout').ok,
@@ -8381,7 +8421,7 @@ test('Round 7 R4-17/R4-19/S5-drift: shared-repo Round 4 revalidation runs ALL se
         id: 'svc-a',
         repo: sharedRepo,
         match: { keywords: ['svc-a'] },
-        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:a\\n"); const r = require("node:child_process").spawnSync(process.execPath, ["--test", "--test-reporter=tap", "test/a.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
+        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:a\\n"); const r = require("node:child_process").spawnSync("node", ["--test", "--test-reporter=tap", "test/a.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
         focused_test_cmd: 'node --test --test-reporter=tap {{file}}',
         lint_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "lint:a\\n"); process.exit(0);'`,
       };
@@ -8389,7 +8429,7 @@ test('Round 7 R4-17/R4-19/S5-drift: shared-repo Round 4 revalidation runs ALL se
         id: 'svc-b',
         repo: sharedRepo,
         match: { keywords: ['svc-b'] },
-        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:b\\n"); const r = require("node:child_process").spawnSync(process.execPath, ["--test", "--test-reporter=tap", "test/b.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
+        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:b\\n"); const r = require("node:child_process").spawnSync("node", ["--test", "--test-reporter=tap", "test/b.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
         focused_test_cmd: 'node --test --test-reporter=tap {{file}}',
         lint_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "lint:b\\n"); process.exit(0);'`,
       };
@@ -8894,7 +8934,7 @@ test('Round 8 R4-02/R4-10/R4-17/R4-22: setImmediate beforeEach fails red in spec
         id: 'svc-a',
         repo: sharedRepo,
         match: { keywords: ['svc-a'] },
-        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:a\\n"); const r = require("node:child_process").spawnSync(process.execPath, ["--test", "--test-reporter=tap", "test/a.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
+        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:a\\n"); const r = require("node:child_process").spawnSync("node", ["--test", "--test-reporter=tap", "test/a.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
         focused_test_cmd: 'node --test --test-reporter=tap {{file}}',
         lint_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "lint:a\\n"); process.exit(0);'`,
       };
@@ -8902,7 +8942,7 @@ test('Round 8 R4-02/R4-10/R4-17/R4-22: setImmediate beforeEach fails red in spec
         id: 'svc-b',
         repo: sharedRepo,
         match: { keywords: ['svc-b'] },
-        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:b\\n"); const r = require("node:child_process").spawnSync(process.execPath, ["--test", "--test-reporter=tap", "test/b.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
+        test_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "test:b\\n"); const r = require("node:child_process").spawnSync("node", ["--test", "--test-reporter=tap", "test/b.test.mjs"], { stdio: "inherit" }); process.exit(r.status ?? 1);'`,
         focused_test_cmd: 'node --test --test-reporter=tap {{file}}',
         lint_cmd: `node -e 'require("node:fs").appendFileSync(${JSON.stringify(ranLog)}, "lint:b\\n"); process.exit(0);'`,
       };
@@ -10440,7 +10480,7 @@ test('Round 13 R4-02/R4-10/R4-22: strips YAML in banner-less TAP (rejects skippe
       const bannerlessRed = redRun.stdout.replace(/^TAP version 1[34]\r?\n/m, '');
       assert.equal(bannerlessRed.includes('TAP version'), false);
       assert.equal(
-        validateRedTestFailure({ ...redRun, stdout: bannerlessRed }, 'checkout').ok,
+        validateRedTestFailure({ ...redRun, stdout: bannerlessRed, structuredTapReports: [bannerlessRed] }, 'checkout').ok,
         true,
         'R4-02 (P0): genuine banner-less TAP testCodeFailure quoting ℹ tests 1 + # fail 0 inside YAML MUST be accepted',
       );
@@ -10746,7 +10786,12 @@ test('Round 14 R4-02/R4-10: rejects truncated TAP YAML and spec TODO-quoted ✔ 
         ].join('\n'),
         'utf8',
       );
-      const redRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', syntaxAssertFile], { cwd: tmp });
+      const redRun = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: syntaxAssertFile },
+        tmp,
+      );
       assert.notEqual(redRun.code, 0);
       assert.equal(
         validateRedTestFailure(redRun, 'checkout').ok,
@@ -10766,7 +10811,12 @@ test('Round 14 R4-02/R4-10: rejects truncated TAP YAML and spec TODO-quoted ✔ 
         ].join('\n'),
         'utf8',
       );
-      const greenRun = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', noTestsDiagFile], { cwd: tmp });
+      const greenRun = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: noTestsDiagFile },
+        tmp,
+      );
       assert.equal(greenRun.code, 0);
       assert.equal(
         validateGreenTestExecution(greenRun, 'checkout', { mode: 'focused' }).ok,
@@ -11065,7 +11115,12 @@ test('Round 15 R4-02/R4-10: blocks spec+truncated TAP, MODULE_NOT_FOUND YAML, an
         false,
         'R4-02 (Round 18): unstructured Node spec reporter fails closed on full green (use TAP)',
       );
-      const runTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', quotedZeroFile], { cwd: tmp });
+      const runTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: quotedZeroFile },
+        tmp,
+      );
       assert.equal(runTap.code, 0);
       assert.equal(
         validateGreenTestExecution(runTap, 'checkout', { mode: 'focused' }).ok,
@@ -11153,7 +11208,11 @@ test('Round 15 R4-02/R4-10: blocks spec+truncated TAP, MODULE_NOT_FOUND YAML, an
         '# todo 1',
       ].join('\n');
       const t0 = performance.now();
-      const res = validateGreenTestExecution({ code: 0, stdout: bigTap, stderr: '' }, 'checkout', { mode: 'focused' });
+      const res = validateGreenTestExecution(
+        { code: 0, stdout: bigTap, stderr: '', structuredTapReports: [bigTap] },
+        'checkout',
+        { mode: 'focused' },
+      );
       const elapsedMs = performance.now() - t0;
       assert.equal(res.ok, true);
       assert.ok(elapsedMs < 200, `R4-02 P2: 16,000 blank lines in TAP YAML took ${elapsedMs.toFixed(1)}ms (expected O(n) < 200ms)`);
@@ -11313,7 +11372,12 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         'import { test } from "node:test";\ntest("checkout", () => import("#no-such-setup-helper"));\n',
         'utf8',
       );
-      const rPkg = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', pkgImportFile], { cwd: tmp });
+      const rPkg = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: pkgImportFile },
+        tmp,
+      );
       assert.notEqual(rPkg.code, 0);
       assert.equal(
         validateRedTestFailure(rPkg, 'checkout').ok,
@@ -11328,7 +11392,12 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         'import { test } from "node:test";\ntest("checkout", () => import("./r16-bad-mod.mjs"));\n',
         'utf8',
       );
-      const rBad = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', badImportFile], { cwd: tmp });
+      const rBad = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: badImportFile },
+        tmp,
+      );
       assert.notEqual(rBad.code, 0);
       assert.equal(
         validateRedTestFailure(rBad, 'checkout').ok,
@@ -11342,7 +11411,12 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         'import { test } from "node:test";\ntest("checkout", () => { JSON.parse("{"); });\n',
         'utf8',
       );
-      const rJson = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', jsonParseFile], { cwd: tmp });
+      const rJson = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: jsonParseFile },
+        tmp,
+      );
       assert.notEqual(rJson.code, 0);
       assert.equal(
         validateRedTestFailure(rJson, 'checkout').ok,
@@ -11361,7 +11435,12 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         'import { test } from "node:test";\nconsole.log("pass 1");\ntest("checkout", { skip: true }, () => {});\n',
         'utf8',
       );
-      const rLogTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', logTapFile], { cwd: tmp });
+      const rLogTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: logTapFile },
+        tmp,
+      );
       assert.equal(rLogTap.code, 0);
       assert.equal(
         validateGreenTestExecution(rLogTap, 'checkout', { mode: 'focused' }).ok,
@@ -11437,10 +11516,11 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
       assert.equal(rEmptyOtherSpec.code, 0);
       assert.equal(validateGreenTestExecution(rEmptyOtherSpec, 'checkout', { mode: 'focused' }).ok, false);
       assert.equal(validateGreenTestExecution(rEmptyOtherSpec, undefined, { mode: 'full' }).ok, false);
-      const rEmptyOtherTap = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', emptyPlusOther],
-        { cwd: tmp },
+      const rEmptyOtherTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: emptyPlusOther },
+        tmp,
       );
       assert.equal(rEmptyOtherTap.code, 0);
       assert.equal(
@@ -11467,10 +11547,11 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
       );
       assert.equal(validateGreenTestExecution(rRealSuiteSpec, 'checkout', { mode: 'focused' }).ok, false);
       assert.equal(validateGreenTestExecution(rRealSuiteSpec, undefined, { mode: 'full' }).ok, false);
-      const rRealSuiteTap = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', realSuiteFile],
-        { cwd: tmp },
+      const rRealSuiteTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: realSuiteFile },
+        tmp,
       );
       assert.equal(rRealSuiteTap.code, 0);
       assert.equal(validateGreenTestExecution(rRealSuiteTap, 'checkout', { mode: 'focused' }).ok, true);
@@ -11515,10 +11596,11 @@ test('Round 16 R4-02/R4-10: blocks setup imports/compile errors, logged pass 1 s
         { cwd: tmp },
       );
       assert.equal(validateGreenTestExecution(rQuotedTapSpec, 'checkout', { mode: 'focused' }).ok, false);
-      const rQuotedTapTap = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', quotedTapSpec],
-        { cwd: tmp },
+      const rQuotedTapTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: quotedTapSpec },
+        tmp,
       );
       assert.equal(rQuotedTapTap.code, 0);
       assert.equal(
@@ -11772,7 +11854,12 @@ test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field
         'import { test } from "node:test";\nimport { fileURLToPath } from "node:url";\ntest("checkout", () => { fileURLToPath("file://remotehost/tmp/a"); });\n',
         'utf8',
       );
-      const rUserUrl = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', userUrlFile], { cwd: tmp });
+      const rUserUrl = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: userUrlFile },
+        tmp,
+      );
       assert.notEqual(rUserUrl.code, 0);
       assert.equal(
         validateRedTestFailure(rUserUrl, 'checkout').ok,
@@ -11845,7 +11932,12 @@ test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field
       );
       const rDescSkipSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descSkipFile], { cwd: tmp });
       assert.equal(validateGreenTestExecution(rDescSkipSpec, 'checkout', { mode: 'focused' }).ok, false);
-      const rDescSkipTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', descSkipFile], { cwd: tmp });
+      const rDescSkipTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: descSkipFile },
+        tmp,
+      );
       assert.equal(rDescSkipTap.code, 0);
       assert.equal(
         validateGreenTestExecution(rDescSkipTap, 'checkout', { mode: 'focused' }).ok,
@@ -11866,7 +11958,12 @@ test('Round 17 R4-02/R4-10: rejects file:// import URL resolution error, 4-field
       );
       const rDescTodoSpec = await cmd.run(process.execPath, ['--test', '--test-reporter=spec', descTodoFile], { cwd: tmp });
       assert.equal(validateGreenTestExecution(rDescTodoSpec, 'checkout', { mode: 'focused' }).ok, false);
-      const rDescTodoTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', descTodoFile], { cwd: tmp });
+      const rDescTodoTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: descTodoFile },
+        tmp,
+      );
       assert.equal(rDescTodoTap.code, 0);
       assert.equal(
         validateGreenTestExecution(rDescTodoTap, 'checkout', { mode: 'focused' }).ok,
@@ -11998,7 +12095,12 @@ test('Round 18 R4-02/R4-10: blocks %zz setup URL, unstructured spec green (8-fie
         'import { test } from "node:test";\ntest("checkout", () => { decodeURIComponent("%zz"); });\n',
         'utf8',
       );
-      const rUserDec = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', userDecodeFile], { cwd: tmp });
+      const rUserDec = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: userDecodeFile },
+        tmp,
+      );
       assert.notEqual(rUserDec.code, 0);
       assert.equal(
         validateRedTestFailure(rUserDec, 'checkout').ok,
@@ -12048,7 +12150,12 @@ test('Round 18 R4-02/R4-10: blocks %zz setup URL, unstructured spec green (8-fie
         'import { describe, test } from "node:test";\ndescribe("unused", () => test.skip("child", () => {}));\ntest("checkout", () => {});\n',
         'utf8',
       );
-      const rScTap = await cmd.run(process.execPath, ['--test', '--test-reporter=tap', skipChildFile], { cwd: tmp });
+      const rScTap = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: skipChildFile },
+        tmp,
+      );
       assert.equal(rScTap.code, 0);
       assert.equal(
         validateGreenTestExecution(rScTap, 'checkout', { mode: 'focused' }).ok,
@@ -12186,7 +12293,12 @@ test('Round 18 R4-02/R4-10: blocks %zz setup URL, unstructured spec green (8-fie
       );
       assert.equal(
         validateGreenTestExecution(
-          { code: 0, stdout: `${rTapZero.stdout}\nok  \texample/pkg\t0.012s\n${rTapZero.stdout}`, stderr: '' },
+          {
+            code: 0,
+            stdout: `${rTapZero.stdout}\nok  \texample/pkg\t0.012s\n${rTapZero.stdout}`,
+            stderr: '',
+            structuredTapReports: [rTapZero.stdout, rTapZero.stdout],
+          },
           undefined,
           { mode: 'full' },
         ).ok,
@@ -12792,13 +12904,14 @@ test('Round 19 R4-02/R4-10: enforces TAP scope-stack & final-segment authority, 
         'R4-02 P0 #3: stdout `--- FAIL: checkout` MUST NOT override real TAP (`other` failed) on stderr',
       );
 
-      // Positive control: genuine passing `checkout` on stderr passes BOTH focused & full green!
+      // Positive control: genuine passing `checkout` on stderr passes BOTH focused & full green via `executeParameterizedCommand`!
       const stderrTapValid = join(tmp, 'r19-stderr-tap-valid.test.mjs');
       writeFileSync(stderrTapValid, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
-      const rStv = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', '--test-reporter-destination=stderr', stderrTapValid],
-        { cwd: tmp },
+      const rStv = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap --test-reporter-destination=stderr {{file}}',
+        { file: stderrTapValid },
+        tmp,
       );
       assert.equal(rStv.code, 0);
       assert.equal(validateGreenTestExecution(rStv, 'checkout').ok, true, 'valid TAP on stderr MUST pass focused green');
@@ -13473,7 +13586,10 @@ test('Round 20 R4-02/R4-10: enforces kernel-isolated TAP destinations & raw exit
         '# duration_ms 5.0',
       ].join('\n');
       assert.equal(
-        validateRedTestFailure({ code: 1, stdout: abortedBesideRed, stderr: '' }, 'checkout').ok,
+        validateRedTestFailure(
+          { code: 1, stdout: abortedBesideRed, stderr: '', structuredTapReports: [abortedBesideRed] },
+          'checkout',
+        ).ok,
         true,
         'R4-02 P1 #1: unrelated `testAborted` (`cancelled 1`) MUST NOT invalidate genuine failing `checkout` (`fail 1`)',
       );
@@ -13812,10 +13928,11 @@ test('Round 21 R4-02: blocks spec+exit-hook TAP, raw 2-positive multi-TAP, shell
         ].join('\n'),
         'utf8',
       );
-      const rTimeoutRed = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', timeoutBesideRed],
-        { cwd: tmp },
+      const rTimeoutRed = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap {{file}}',
+        { file: timeoutBesideRed },
+        tmp,
       );
       assert.notEqual(rTimeoutRed.code, 0);
       assert.match(rTimeoutRed.stdout, /testTimeoutFailure/);
@@ -14474,7 +14591,7 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
       assert.equal(validateGreenTestExecution(rCrossDotLog, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #1: raw cross-stream dot + ordinary stdout log + stderr exit-hook TAP MUST fail focused green');
       assert.equal(validateGreenTestExecution(rCrossDotLog, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #1: raw cross-stream dot + ordinary stdout log + stderr exit-hook TAP MUST fail full green');
 
-      // P1 #3: Passing `checkout` logging progress dot `.` to stderr -> ACCEPTED raw (both --test-isolation=none where stderr === "." AND default isolation) AND isolated!
+      // P1 #3: Passing `checkout` logging progress dot `.` to stderr -> ACCEPTED via `executeParameterizedCommand` (both --test-isolation=none where stderr === "." AND default isolation), while raw unisolated TAP without `structuredTapReports` fails closed (Round 26 P0 #1)!
       const stderrDotPass = join(tmp, 'r24-stderr-dot-pass.test.mjs');
       writeFileSync(
         stderrDotPass,
@@ -14488,17 +14605,18 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
       );
       assert.equal(rStderrDotRaw.code, 0);
       assert.equal(rStderrDotRaw.stderr.trim(), '.');
-      assert.equal(validateGreenTestExecution(rStderrDotRaw, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: passing checkout with stderr "." MUST pass raw focused green');
-      assert.equal(validateGreenTestExecution(rStderrDotRaw, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: passing checkout with stderr "." MUST pass raw full green');
+      assert.equal(validateGreenTestExecution(rStderrDotRaw, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 Round 26 P0 #1: raw unisolated Node TAP without structuredTapReports MUST fail closed');
+      assert.equal(validateGreenTestExecution(rStderrDotRaw, undefined, { mode: 'full' }).ok, false, 'R4-02 Round 26 P0 #1: raw unisolated Node TAP without structuredTapReports MUST fail closed');
 
-      const rStderrDotDefaultRaw = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', stderrDotPass],
-        { cwd: tmp },
+      const rStderrDotDefaultIso = await executeParameterizedCommand(
+        cmd,
+        'node --test {{file}}',
+        { file: stderrDotPass },
+        tmp,
       );
-      assert.equal(rStderrDotDefaultRaw.code, 0);
-      assert.equal(validateGreenTestExecution(rStderrDotDefaultRaw, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: default-isolation checkout with console.error(".") MUST pass raw focused green');
-      assert.equal(validateGreenTestExecution(rStderrDotDefaultRaw, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: default-isolation checkout with console.error(".") MUST pass raw full green');
+      assert.equal(rStderrDotDefaultIso.code, 0);
+      assert.equal(validateGreenTestExecution(rStderrDotDefaultIso, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: default-isolation checkout with console.error(".") MUST pass isolated focused green');
+      assert.equal(validateGreenTestExecution(rStderrDotDefaultIso, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: default-isolation checkout with console.error(".") MUST pass isolated full green');
 
       const rStderrDotIso = await executeParameterizedCommand(
         cmd,
@@ -14705,7 +14823,7 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
       }
     }
 
-    // 57e. R4-02 P1 #2: Passing `checkout` logging `<testcase><failure>example</failure></testcase>` MUST pass BOTH raw & isolated green gates (stdout AND stderr), while real JUnit `<failure>` STILL fails!
+    // 57e. R4-02 P1 #2: Passing `checkout` logging `<testcase><failure>example</failure></testcase>` MUST pass isolated green gates (stdout AND stderr), while raw unisolated TAP fails closed (Round 26 P0 #1) and real JUnit `<failure>` STILL fails!
     {
       const xmlLogStdoutFile = join(tmp, 'r24-xml-log-stdout.test.mjs');
       writeFileSync(
@@ -14713,15 +14831,6 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
         'import { test } from "node:test";\ntest("checkout", () => { console.log("<testcase><failure>example</failure></testcase>"); });\n',
         'utf8',
       );
-      const rXmlRaw = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', xmlLogStdoutFile],
-        { cwd: tmp },
-      );
-      assert.equal(rXmlRaw.code, 0);
-      assert.equal(validateGreenTestExecution(rXmlRaw, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: logged XML snippet MUST pass raw focused green');
-      assert.equal(validateGreenTestExecution(rXmlRaw, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: logged XML snippet MUST pass raw full green');
-
       const rXmlIso = await executeParameterizedCommand(
         cmd,
         'node --test {{file}}',
@@ -14732,22 +14841,13 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
       assert.equal(validateGreenTestExecution(rXmlIso, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: logged XML snippet MUST pass isolated focused green');
       assert.equal(validateGreenTestExecution(rXmlIso, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: logged XML snippet MUST pass isolated full green');
 
-      // Also verify `console.error("<testcase><failure>example</failure></testcase>")` passes raw & isolated!
+      // Also verify `console.error("<testcase><failure>example</failure></testcase>")` passes isolated!
       const xmlLogStderrFile = join(tmp, 'r24-xml-log-stderr.test.mjs');
       writeFileSync(
         xmlLogStderrFile,
         'import { test } from "node:test";\ntest("checkout", () => { console.error("<testcase><failure>example</failure></testcase>"); });\n',
         'utf8',
       );
-      const rXmlErrRaw = await cmd.run(
-        process.execPath,
-        ['--test', '--test-reporter=tap', xmlLogStderrFile],
-        { cwd: tmp },
-      );
-      assert.equal(rXmlErrRaw.code, 0);
-      assert.equal(validateGreenTestExecution(rXmlErrRaw, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: stderr logged XML snippet MUST pass raw focused green');
-      assert.equal(validateGreenTestExecution(rXmlErrRaw, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: stderr logged XML snippet MUST pass raw full green');
-
       const rXmlErrIso = await executeParameterizedCommand(
         cmd,
         'node --test {{file}}',
@@ -15017,6 +15117,337 @@ test('Round 25 R4-02: enforces zero raw pre-banner exemptions, runtime PATH node
       assert.equal(rNodeRun.structuredTapReports?.length, 1, 'real `node --run test` MUST capture isolated TAP via runtime node shim');
       assert.equal(validateGreenTestExecution(rNodeRun, 'checkout', { mode: 'focused' }).ok, true, 'real `node --run test` MUST pass focused green');
       assert.equal(validateGreenTestExecution(rNodeRun, undefined, { mode: 'full' }).ok, true, 'real `node --run test` MUST pass full green');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 59. Round 26 R4-02 (P0 x6, P1 x5): Unconditional raw-TAP fail-closed (lcov + stderr `> node --test ...` + stdout exit-hook TAP rejected), post-footer `"$NODE" --test missing.test.mjs 2>&1 | cat` rejected vs stderr `'optional-feature'` accepted, bannerless completed + trailing interrupted rejected, underscore `NODE_OPTIONS="--test_reporter=tap --test_reporter_destination=stderr"` + standalone `NODE_OPTIONS="$NODE_OPTIONS"` stays exit 1 `ERR_INVALID_ARG_VALUE`, single-line JUnit `<failure/>` rejected vs `example: <testcase name="demo"><failure>...</failure></testcase>` accepted, shim resolves user PATH `node` instead of hardcoded `process.execPath`, Conservation-of-Tests allows 3 concurrent interleaved passing `sed 1d` reports, and 160ms timeout kills shim + child `node` cleanly with zero post-deadline output ───
+
+test('Round 26 R4-02: fails closed on raw unisolated TAP, respects user PATH node & underscore options & standalone env assignments, enforces process-group + shim signal timeout, catches post-footer missing.test.mjs / trailing bannerless interruption / self-closing JUnit <failure/>, and accepts concurrent interleaved passes, logged XML example, & optional-feature stderr', async () => {
+  const tmp = createTempDir('r26-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    const makeTap = (names: string[]): string => {
+      const lines = ['TAP version 13'];
+      names.forEach((name, idx) => {
+        lines.push(`# Subtest: ${name}`, `ok ${idx + 1} - ${name}`, '  ---', '  duration_ms: 0.2', "  type: 'test'", '  ...');
+      });
+      lines.push(
+        `1..${names.length}`,
+        `# tests ${names.length}`,
+        '# suites 0',
+        `# pass ${names.length}`,
+        '# fail 0',
+        '# cancelled 0',
+        '# skipped 0',
+        '# todo 0',
+        '# duration_ms 1.0',
+      );
+      return lines.join('\n');
+    };
+    const capturedPassTap = makeTap(['checkout']);
+
+    // 59a. R4-02 P0 #1: Raw `lcov` + stderr `> node --test checkout.test.mjs` + stdout exit-hook TAP -> REJECTED; raw clean Node TAP without `structuredTapReports` -> REJECTED on red & green!
+    {
+      const lcovStderrSpoof = join(tmp, 'r26-lcov-stderr-spoof.test.mjs');
+      writeFileSync(
+        lcovStderrSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.error("> node --test checkout.test.mjs");',
+          `process.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });`,
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rLcovRaw = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=lcov', lcovStderrSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rLcovRaw.code, 0);
+      assert.equal(validateGreenTestExecution(rLcovRaw, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #1: raw lcov + stderr line + stdout exit-hook TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rLcovRaw, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #1: raw lcov + stderr line + stdout exit-hook TAP MUST fail full green');
+
+      const rawFailTap = "TAP version 13\nnot ok 1 - checkout\n  ---\n  type: 'test'\n  failureType: 'testCodeFailure'\n  ...\n1..1\n# tests 1\n# fail 1\n";
+      assert.equal(validateRedTestFailure({ code: 1, stdout: rawFailTap, stderr: '' }, 'checkout').ok, false, 'R4-02 P0 #1: raw unisolated Node TAP red without structuredTapReports MUST fail closed');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: capturedPassTap, stderr: '' }, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #1: raw unisolated Node TAP focused green without structuredTapReports MUST fail closed');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: capturedPassTap, stderr: '' }, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #1: raw unisolated Node TAP full green without structuredTapReports MUST fail closed');
+    }
+
+    // 59b. R4-02 P0 #2 & P1 #4: Post-footer `"$NODE" --test missing.test.mjs 2>&1 | cat` after isolated pass -> REJECTED; stderr `Could not find 'optional-feature'` -> ACCEPTED!
+    {
+      const passFile = join(tmp, 'r26-pass.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rDirectNodeMissing = await executeParameterizedCommand(
+        cmd,
+        `NODE=${JSON.stringify(process.execPath)} sh -c 'node --test "$1" && "$NODE" --test missing.test.mjs 2>&1 | cat' _ {{passFile}}`,
+        { passFile },
+        tmp,
+      );
+      assert.equal(rDirectNodeMissing.code, 0);
+      assert.match(rDirectNodeMissing.stdout, /Could not find 'missing\.test\.mjs'/);
+      assert.equal(validateGreenTestExecution(rDirectNodeMissing, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: post-footer `$NODE --test missing.test.mjs 2>&1 | cat` MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rDirectNodeMissing, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: post-footer `$NODE --test missing.test.mjs 2>&1 | cat` MUST fail full green');
+
+      const optFeatureFile = join(tmp, 'r26-opt-feature.test.mjs');
+      writeFileSync(
+        optFeatureFile,
+        'import { test } from "node:test";\ntest("checkout", () => { console.error("Could not find \'optional-feature\'"); });\n',
+        'utf8',
+      );
+      const rOptFeature = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none {{file}}',
+        { file: optFeatureFile },
+        tmp,
+      );
+      assert.equal(rOptFeature.code, 0);
+      assert.match(rOptFeature.stderr, /Could not find 'optional-feature'/);
+      assert.equal(validateGreenTestExecution(rOptFeature, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #4: extensionless stderr `Could not find \'optional-feature\'` MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rOptFeature, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #4: extensionless stderr `Could not find \'optional-feature\'` MUST pass full green');
+    }
+
+    // 59c. R4-02 P0 #3: Completed bannerless `sed 1d` report + trailing interrupted bannerless `sed 1d` report -> REJECTED!
+    {
+      const passA = makeTap(['checkout']).split('\n').slice(1).join('\n');
+      const interruptedB = ['# Subtest: trailing', 'ok 1 - trailing', '  ---', '  duration_ms: 0.2', "  type: 'test'", '  ...'].join('\n');
+
+      const bannerlessCompletedPlusTrailingInt: CommandResult = {
+        code: 0,
+        stdout: `${passA}\n${interruptedB}\n`,
+        stderr: '',
+        structuredTapReports: [capturedPassTap],
+      };
+      assert.equal(validateGreenTestExecution(bannerlessCompletedPlusTrailingInt, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: bannerless completed + trailing interrupted MUST fail focused green');
+      assert.equal(validateGreenTestExecution(bannerlessCompletedPlusTrailingInt, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: bannerless completed + trailing interrupted MUST fail full green');
+
+      const rawBannerless: CommandResult = { code: 0, stdout: `${passA}\n${interruptedB}\n`, stderr: '' };
+      assert.equal(validateGreenTestExecution(rawBannerless, 'checkout', { mode: 'focused' }).ok, false);
+      assert.equal(validateGreenTestExecution(rawBannerless, undefined, { mode: 'full' }).ok, false);
+    }
+
+    // 59d. R4-02 P0 #4 & P1 #1: Underscore `NODE_OPTIONS="--test_reporter=tap --test_reporter_destination=stderr"` + standalone `NODE_OPTIONS="$NODE_OPTIONS" node --test --test-reporter=dot {{file}}` (NO `&& true`!) -> native exit 1 `ERR_INVALID_ARG_VALUE` (NOT exit 127 ENOENT)!
+    {
+      const passFile = join(tmp, 'r26-underscore-opts.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const prevNodeOpts = process.env.NODE_OPTIONS;
+      process.env.NODE_OPTIONS = '--test_reporter=tap --test_reporter_destination=stderr';
+      try {
+        // 1. Direct command with inherited underscore NODE_OPTIONS + CLI dot
+        const rUnderscoreDirect = await executeParameterizedCommand(
+          cmd,
+          'node --test --test-reporter=dot {{file}}',
+          { file: passFile },
+          tmp,
+        );
+        assert.notEqual(rUnderscoreDirect.code, 0, 'R4-02 P0 #4: underscore NODE_OPTIONS (1,1) + CLI dot (1,0) MUST stay exit != 0');
+        assert.notEqual(rUnderscoreDirect.code, 127);
+        assert.match(rUnderscoreDirect.stderr, /ERR_INVALID_ARG_VALUE/);
+        assert.equal(validateGreenTestExecution(rUnderscoreDirect, 'checkout', { mode: 'focused' }).ok, false);
+        assert.equal(validateGreenTestExecution(rUnderscoreDirect, undefined, { mode: 'full' }).ok, false);
+
+        // 2. Standalone `NODE_OPTIONS="$NODE_OPTIONS" node --test --test-reporter=dot {{file}}` (NO trailing shell operator!)
+        const rStandalone = await executeParameterizedCommand(
+          cmd,
+          'NODE_OPTIONS="$NODE_OPTIONS" node --test --test-reporter=dot {{file}}',
+          { file: passFile },
+          tmp,
+        );
+        assert.equal(rStandalone.code, 1, `R4-02 P1 #1: standalone NODE_OPTIONS="$NODE_OPTIONS" MUST exit 1 ERR_INVALID_ARG_VALUE, got ${rStandalone.code}: ${rStandalone.stderr}`);
+        assert.match(rStandalone.stderr, /ERR_INVALID_ARG_VALUE/);
+        assert.equal(validateGreenTestExecution(rStandalone, 'checkout', { mode: 'focused' }).ok, false);
+        assert.equal(validateGreenTestExecution(rStandalone, undefined, { mode: 'full' }).ok, false);
+      } finally {
+        if (prevNodeOpts === undefined) {
+          delete process.env.NODE_OPTIONS;
+        } else {
+          process.env.NODE_OPTIONS = prevNodeOpts;
+        }
+      }
+    }
+
+    // 59e. R4-02 P0 #5 & P1 #3: Single-line JUnit self-closing `<failure/>` -> REJECTED; logged `example: <testcase name="demo"><failure>example</failure></testcase>` on stderr -> ACCEPTED!
+    {
+      const selfClosingJunit = '<?xml version="1.0" encoding="utf-8"?><testsuites><testcase name="other"><failure/></testcase></testsuites>';
+      const isoSelfClosing: CommandResult = {
+        code: 0,
+        stdout: `${capturedPassTap}\n`,
+        stderr: selfClosingJunit,
+        structuredTapReports: [capturedPassTap],
+      };
+      assert.equal(validateGreenTestExecution(isoSelfClosing, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #5: single-line JUnit <failure/> MUST fail focused green');
+      assert.equal(validateGreenTestExecution(isoSelfClosing, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #5: single-line JUnit <failure/> MUST fail full green');
+
+      const xmlExampleFile = join(tmp, 'r26-xml-example.test.mjs');
+      writeFileSync(
+        xmlExampleFile,
+        'import { test } from "node:test";\ntest("checkout", () => { console.error(\'example: <testcase name="demo"><failure>example</failure></testcase>\'); });\n',
+        'utf8',
+      );
+      const rXmlExIsoNone = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none {{file}}',
+        { file: xmlExampleFile },
+        tmp,
+      );
+      assert.equal(rXmlExIsoNone.code, 0);
+      assert.match(rXmlExIsoNone.stderr, /example: <testcase name="demo">/);
+      assert.equal(validateGreenTestExecution(rXmlExIsoNone, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: logged `example: <testcase name="demo"><failure>...</failure></testcase>` MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rXmlExIsoNone, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: logged `example: <testcase name="demo"><failure>...</failure></testcase>` MUST pass full green');
+    }
+
+    // 59f. R4-02 P0 #6: Runtime shim MUST resolve the user's FIRST `node` on `PATH` instead of hardcoded engine `process.execPath`!
+    {
+      const customBinDir = join(tmp, 'custom-node-bin');
+      mkdirSync(customBinDir, { recursive: true });
+      const fakeNodePath = join(customBinDir, 'node');
+      writeFileSync(
+        fakeNodePath,
+        [
+          '#!/bin/sh',
+          'echo "CUSTOM_PATH_NODE_26_5_0_MARKER" >&2',
+          'exit 42',
+          '',
+        ].join('\n'),
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      chmodSync(fakeNodePath, 0o755);
+
+      const passFile = join(tmp, 'r26-path-node.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const prevPath = process.env.PATH;
+      process.env.PATH = `${customBinDir}:${prevPath ?? ''}`;
+      try {
+        const rCustomNode = await executeParameterizedCommand(
+          cmd,
+          'node --test {{file}}',
+          { file: passFile },
+          tmp,
+        );
+        assert.equal(rCustomNode.code, 42, `R4-02 P0 #6: shim MUST execute custom PATH node (exit 42), got ${rCustomNode.code}`);
+        assert.match(rCustomNode.stderr, /CUSTOM_PATH_NODE_26_5_0_MARKER/);
+        assert.equal(validateGreenTestExecution(rCustomNode, 'checkout', { mode: 'focused' }).ok, false);
+        assert.equal(validateGreenTestExecution(rCustomNode, undefined, { mode: 'full' }).ok, false);
+      } finally {
+        process.env.PATH = prevPath;
+      }
+    }
+
+    // 59g. R4-02 P1 #2: Conservation-of-Tests Invariant accepts 3 concurrent passing interleaved `sed 1d` TAP reports backed by 3 passing private reports, while rejecting interrupted interleaved reports!
+    {
+      const priv1 = makeTap(['checkout']);
+      const priv2 = makeTap(['a1', 'a2']);
+      const priv3 = makeTap(['b1', 'b2']);
+      const interleavedStdout = [
+        'TAP version 13',
+        '# Subtest: checkout',
+        'ok 1 - checkout',
+        '  ---',
+        '  duration_ms: 0.2',
+        "  type: 'test'",
+        '  ...',
+        '# Subtest: a1',
+        'ok 1 - a1',
+        '  ---',
+        '  duration_ms: 0.2',
+        "  type: 'test'",
+        '  ...',
+        '# Subtest: b1',
+        'ok 1 - b1',
+        '  ---',
+        '  duration_ms: 0.2',
+        "  type: 'test'",
+        '  ...',
+        '1..1',
+        '# tests 1',
+        '# suites 0',
+        '# pass 1',
+        '# fail 0',
+        '# cancelled 0',
+        '# skipped 0',
+        '# todo 0',
+        '# duration_ms 1.0',
+        '# Subtest: a2',
+        'ok 2 - a2',
+        '  ---',
+        '  duration_ms: 0.2',
+        "  type: 'test'",
+        '  ...',
+        '# Subtest: b2',
+        'ok 2 - b2',
+        '  ---',
+        '  duration_ms: 0.2',
+        "  type: 'test'",
+        '  ...',
+        '1..2',
+        '# tests 2',
+        '# suites 0',
+        '# pass 2',
+        '# fail 0',
+        '# cancelled 0',
+        '# skipped 0',
+        '# todo 0',
+        '# duration_ms 1.0',
+        '1..2',
+        '# tests 2',
+        '# suites 0',
+        '# pass 2',
+        '# fail 0',
+        '# cancelled 0',
+        '# skipped 0',
+        '# todo 0',
+        '# duration_ms 1.0',
+      ].join('\n');
+
+      const concurrentPassing: CommandResult = {
+        code: 0,
+        stdout: interleavedStdout,
+        stderr: '',
+        structuredTapReports: [priv1, priv2, priv3],
+      };
+      assert.equal(validateGreenTestExecution(concurrentPassing, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: 3 concurrent interleaved passing reports MUST pass focused green');
+      assert.equal(validateGreenTestExecution(concurrentPassing, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: 3 concurrent interleaved passing reports MUST pass full green');
+
+      // Negative control: adding ONE unmatched interrupted row breaks Conservation-of-Tests (`sumRootPlans !== totalTapRootRows`) -> REJECTED!
+      const extraInterruptedRow = ['# Subtest: crashed', 'ok 1 - crashed', '  ---', '  duration_ms: 0.1', "  type: 'test'", '  ...'].join('\n');
+      const brokenConservation: CommandResult = {
+        code: 0,
+        stdout: `${interleavedStdout}\n${extraInterruptedRow}\n`,
+        stderr: '',
+        structuredTapReports: [priv1, priv2, priv3],
+      };
+      assert.equal(validateGreenTestExecution(brokenConservation, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P1 #2: extra unmatched interrupted row MUST break Conservation-of-Tests on focused green');
+      assert.equal(validateGreenTestExecution(brokenConservation, undefined, { mode: 'full' }).ok, false, 'R4-02 P1 #2: extra unmatched interrupted row MUST break Conservation-of-Tests on full green');
+    }
+
+    // 59h. R4-02 P1 #5: 160ms timeout stops BOTH the runtime shim AND its child `node` process promptly (< 450ms) with ZERO post-deadline output!
+    {
+      const slowFile = join(tmp, 'r26-slow.test.mjs');
+      writeFileSync(
+        slowFile,
+        'import { test } from "node:test";\ntest("slow", async () => { await new Promise((r) => setTimeout(r, 650)); console.log("LATE_AFTER_DEADLINE"); });\n',
+        'utf8',
+      );
+      const t0 = performance.now();
+      const rTimeout = await executeParameterizedCommand(
+        cmd,
+        'node --test {{file}}',
+        { file: slowFile },
+        tmp,
+        160,
+      );
+      const elapsedMs = performance.now() - t0;
+      assert.equal(rTimeout.timedOut, true, 'R4-02 P1 #5: 160ms timeout MUST set timedOut=true');
+      assert.ok(elapsedMs < 450, `R4-02 P1 #5: timeout MUST stop shim + child node promptly (<450ms), took ${elapsedMs.toFixed(0)}ms`);
+      assert.equal(rTimeout.stdout.includes('LATE_AFTER_DEADLINE'), false, 'R4-02 P1 #5: child node MUST NOT print after deadline');
+      assert.equal(validateGreenTestExecution(rTimeout, 'slow', { mode: 'focused' }).ok, false);
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

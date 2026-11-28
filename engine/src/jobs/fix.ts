@@ -502,6 +502,11 @@ export function parseMeegoContextOutput(rawStdout: string, fallbackId = ''): Mee
 }
 
 function hasUnquotedShellOperators(template: string): boolean {
+  // R4-02 (P1 #1): Leading POSIX env assignment (`NODE_OPTIONS="..." node ...`) OR unquoted /
+  // double-quoted shell variable/command expansion (`$`, `` ` ``) MUST route through `sh -c`!
+  if (/^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(template)) {
+    return true;
+  }
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < template.length; i++) {
     const ch = template[i]!;
@@ -510,6 +515,8 @@ function hasUnquotedShellOperators(template: string): boolean {
         i++;
       } else if (ch === quote) {
         quote = null;
+      } else if (quote === '"' && (ch === '$' || ch === '`')) {
+        return true;
       }
       continue;
     }
@@ -521,7 +528,16 @@ function hasUnquotedShellOperators(template: string): boolean {
       i++;
       continue;
     }
-    if (ch === '|' || ch === ';' || ch === '&' || ch === '>' || ch === '<' || ch === '\n') {
+    if (
+      ch === '|' ||
+      ch === ';' ||
+      ch === '&' ||
+      ch === '>' ||
+      ch === '<' ||
+      ch === '\n' ||
+      ch === '$' ||
+      ch === '`'
+    ) {
       return true;
     }
   }
@@ -612,14 +628,26 @@ function rewritePlaceholdersToPositional(
  */
 function buildNodeShimScript(realNode: string, reportsDir: string, binDir: string): string {
   return [
-    "import { spawnSync } from 'node:child_process';",
+    "import { spawn } from 'node:child_process';",
     "import { randomBytes } from 'node:crypto';",
-    "import { writeFileSync } from 'node:fs';",
-    "import { delimiter, join } from 'node:path';",
+    "import { accessSync, constants, realpathSync, statSync, writeFileSync } from 'node:fs';",
+    "import { delimiter, dirname, join, resolve, sep } from 'node:path';",
     `const REAL_NODE = ${JSON.stringify(realNode)};`,
     `const REPORTS_DIR = ${JSON.stringify(reportsDir)};`,
     `const BIN_DIR = ${JSON.stringify(binDir)};`,
+    'function safeRealpath(p) { try { return realpathSync(p); } catch { return resolve(p); } }',
+    'const BIN_DIR_RESOLVED = resolve(BIN_DIR);',
+    'const BIN_DIR_REAL = safeRealpath(BIN_DIR);',
+    'const REPORTS_DIR_RESOLVED = resolve(REPORTS_DIR);',
+    'const REPORTS_DIR_REAL = safeRealpath(REPORTS_DIR);',
+    'const SHIM_NODE_REAL = safeRealpath(join(BIN_DIR, "node"));',
     `const NODE_OPTIONS_TAKING_VALUE = new Set(${JSON.stringify(Array.from(NODE_OPTIONS_TAKING_VALUE))});`,
+    'function normalizeNodeOption(arg) {',
+    '  const eqIdx = arg.indexOf("=");',
+    '  const rawName = eqIdx >= 0 ? arg.slice(0, eqIdx) : arg;',
+    '  const name = rawName.startsWith("--") ? `--${rawName.slice(2).replace(/_/g, "-")}` : rawName;',
+    '  return eqIdx >= 0 ? { name, hasEq: true, value: arg.slice(eqIdx + 1) } : { name, hasEq: false, value: undefined };',
+    '}',
     'function countNodeOptionsReporters(raw) {',
     '  if (!raw || !raw.trim()) return { reporters: 0, destinations: 0 };',
     '  const tokens = [];',
@@ -655,25 +683,18 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '  for (let t = 0; t < tokens.length; t++) {',
     '    const tok = tokens[t];',
     '    if (tok === "--") break;',
-    '    if (tok === "--test-reporter-destination") {',
+    '    const opt = normalizeNodeOption(tok);',
+    '    if (opt.name === "--test-reporter-destination") {',
     '      destinations++;',
-    '      if (t + 1 < tokens.length) t++;',
+    '      if (!opt.hasEq && t + 1 < tokens.length) t++;',
     '      continue;',
     '    }',
-    '    if (tok.startsWith("--test-reporter-destination=")) {',
-    '      destinations++;',
-    '      continue;',
-    '    }',
-    '    if (tok === "--test-reporter") {',
+    '    if (opt.name === "--test-reporter") {',
     '      reporters++;',
-    '      if (t + 1 < tokens.length) t++;',
+    '      if (!opt.hasEq && t + 1 < tokens.length) t++;',
     '      continue;',
     '    }',
-    '    if (tok.startsWith("--test-reporter=")) {',
-    '      reporters++;',
-    '      continue;',
-    '    }',
-    '    if (!tok.includes("=") && NODE_OPTIONS_TAKING_VALUE.has(tok)) {',
+    '    if (!opt.hasEq && NODE_OPTIONS_TAKING_VALUE.has(opt.name)) {',
     '      t++;',
     '    }',
     '  }',
@@ -691,9 +712,30 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '  }',
     '  return ["--test-reporter=tap", `--test-reporter-destination=${dest}`];',
     '}',
+    'function isBinDirEntry(entry) {',
+    '  if (!entry) return false;',
+    '  if (resolve(entry) === BIN_DIR_RESOLVED) return true;',
+    '  return safeRealpath(entry) === BIN_DIR_REAL;',
+    '}',
     'function stripBinDir(pathVal) {',
     '  if (!pathVal) return pathVal;',
-    '  return pathVal.split(delimiter).filter((entry) => entry !== BIN_DIR).join(delimiter);',
+    '  return pathVal.split(delimiter).filter((entry) => entry && !isBinDirEntry(entry)).join(delimiter);',
+    '}',
+    'function resolveTargetNode(pathVal) {',
+    '  const cleaned = stripBinDir(pathVal);',
+    '  if (cleaned) {',
+    '    for (const dir of cleaned.split(delimiter)) {',
+    '      if (!dir) continue;',
+    '      const cand = join(dir, "node");',
+    '      try {',
+    '        if (statSync(cand).isFile() && safeRealpath(cand) !== SHIM_NODE_REAL) {',
+    '          accessSync(cand, constants.X_OK);',
+    '          return cand;',
+    '        }',
+    '      } catch {}',
+    '    }',
+    '  }',
+    '  return REAL_NODE;',
     '}',
     'const childEnv = { ...process.env };',
     'const savedNodeOpts = childEnv.AIU_SPY_SAVED_NODE_OPTIONS;',
@@ -705,6 +747,7 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '} else {',
     '  delete childEnv.NODE_OPTIONS;',
     '}',
+    'const targetNode = resolveTargetNode(childEnv.PATH);',
     'const argv = process.argv.slice(2);',
     'let nodeTestIdx = -1;',
     'let isNodeRun = false;',
@@ -716,47 +759,77 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '  const arg = argv[i];',
     '  if (arg === "--") break;',
     '  if (!arg.startsWith("-") || arg === "-") break;',
-    '  if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print" || arg.startsWith("--eval=") || arg.startsWith("--print=")) {',
+    '  const opt = normalizeNodeOption(arg);',
+    '  if (opt.name === "-e" || opt.name === "--eval" || opt.name === "-p" || opt.name === "--print") {',
     '    break;',
     '  }',
-    '  if (arg === "--run" || arg.startsWith("--run=")) {',
+    '  if (opt.name === "--run") {',
     '    isNodeRun = true;',
     '    break;',
     '  }',
-    '  if (arg === "--test") {',
+    '  if (opt.name === "--test" && !opt.hasEq) {',
     '    if (nodeTestIdx < 0) nodeTestIdx = i;',
     '    continue;',
     '  }',
-    '  if (arg === "--test-reporter-destination" || arg.startsWith("--test-reporter-destination=")) {',
+    '  if (opt.name === "--test-reporter-destination") {',
     '    cliDestinations++;',
-    '    let destVal = "";',
-    '    if (arg === "--test-reporter-destination" && i + 1 < argv.length) {',
+    '    let destVal = opt.value ?? "";',
+    '    if (!opt.hasEq && i + 1 < argv.length) {',
     '      destVal = argv[i + 1];',
     '      i++;',
-    '    } else if (arg.startsWith("--test-reporter-destination=")) {',
-    '      destVal = arg.slice("--test-reporter-destination=".length);',
     '    }',
-    '    if (destVal.startsWith(REPORTS_DIR)) {',
+    '    if (',
+    '      destVal.startsWith(REPORTS_DIR) ||',
+    '      resolve(destVal).startsWith(REPORTS_DIR_RESOLVED + sep) ||',
+    '      safeRealpath(dirname(destVal)) === REPORTS_DIR_REAL',
+    '    ) {',
     '      alreadyIsolated = true;',
     '    }',
     '    lastOptIdx = Math.max(lastOptIdx, i);',
     '    continue;',
     '  }',
-    '  if (arg === "--test-reporter" || arg.startsWith("--test-reporter=")) {',
+    '  if (opt.name === "--test-reporter") {',
     '    cliReporters++;',
-    '    if (arg === "--test-reporter" && i + 1 < argv.length) i++;',
+    '    if (!opt.hasEq && i + 1 < argv.length) i++;',
     '    lastOptIdx = Math.max(lastOptIdx, i);',
     '    continue;',
     '  }',
-    '  if (!arg.includes("=") && NODE_OPTIONS_TAKING_VALUE.has(arg)) i++;',
+    '  if (!opt.hasEq && NODE_OPTIONS_TAKING_VALUE.has(opt.name)) i++;',
     '}',
     'const uid = () => `${String(Date.now()).padStart(15, "0")}-${String(process.pid).padStart(7, "0")}-${randomBytes(4).toString("hex")}`;',
-    'const exitFrom = (res) => {',
-    '  if (res.signal) {',
-    '    try { process.kill(process.pid, res.signal); } catch {}',
-    '    process.exit(128);',
-    '  }',
-    '  process.exit(res.status ?? 1);',
+    'const runTarget = (args, env, failureKind) => {',
+    '  const child = spawn(targetNode, args, { stdio: "inherit", env });',
+    '  let forwardedSignal = null;',
+    '  const forward = (sig) => {',
+    '    forwardedSignal = sig;',
+    '    try { child.kill(sig); } catch {}',
+    '  };',
+    '  process.on("SIGTERM", () => forward("SIGTERM"));',
+    '  process.on("SIGINT", () => forward("SIGINT"));',
+    '  process.on("SIGHUP", () => forward("SIGHUP"));',
+    '  let finished = false;',
+    '  const done = (code, signal, errMsg) => {',
+    '    if (finished) return;',
+    '    finished = true;',
+    '    if (failureKind && (errMsg || code !== 0 || signal || forwardedSignal)) {',
+    '      try {',
+    '        writeFileSync(',
+    '          join(REPORTS_DIR, `fail-${uid()}.json`),',
+    '          JSON.stringify({ kind: failureKind, code: code ?? null, signal: signal ?? forwardedSignal, ...(errMsg ? { error: errMsg } : {}) }),',
+    '          "utf8",',
+    '        );',
+    '      } catch {}',
+    '    }',
+    '    const finalSig = signal ?? forwardedSignal;',
+    '    if (finalSig) {',
+    '      process.removeAllListeners(finalSig);',
+    '      try { process.kill(process.pid, finalSig); } catch {}',
+    '      process.exit(128);',
+    '    }',
+    '    process.exit(code ?? 1);',
+    '  };',
+    '  child.on("error", (err) => done(127, null, err.message));',
+    '  child.on("close", (code, signal) => done(code, signal, undefined));',
     '};',
     'if (nodeTestIdx >= 0) {',
     '  const envCounts = countNodeOptionsReporters(childEnv.NODE_OPTIONS);',
@@ -771,21 +844,12 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '  }',
     '  const testEnv = { ...childEnv };',
     '  if (testEnv.PATH) testEnv.PATH = stripBinDir(testEnv.PATH);',
-    '  const res = spawnSync(REAL_NODE, finalArgs, { stdio: "inherit", env: testEnv });',
-    '  if (res.error || res.status !== 0 || res.signal) {',
-    '    writeFileSync(join(REPORTS_DIR, `fail-${uid()}.json`), JSON.stringify({ kind: "node_test", code: res.status, signal: res.signal, error: res.error?.message }), "utf8");',
-    '  }',
-    '  exitFrom(res);',
+    '  runTarget(finalArgs, testEnv, "node_test");',
+    '} else if (isNodeRun) {',
+    '  runTarget(argv, childEnv, "node_run");',
+    '} else {',
+    '  runTarget(argv, childEnv, null);',
     '}',
-    'if (isNodeRun) {',
-    '  const res = spawnSync(REAL_NODE, argv, { stdio: "inherit", env: childEnv });',
-    '  if (res.error || res.status !== 0 || res.signal) {',
-    '    writeFileSync(join(REPORTS_DIR, `fail-${uid()}.json`), JSON.stringify({ kind: "node_run", code: res.status, signal: res.signal, error: res.error?.message }), "utf8");',
-    '  }',
-    '  exitFrom(res);',
-    '}',
-    'const res = spawnSync(REAL_NODE, argv, { stdio: "inherit", env: childEnv });',
-    'exitFrom(res);',
     '',
   ].join('\n');
 }
@@ -833,13 +897,19 @@ export async function executeParameterizedCommand(
     chmodSync(nodeShimBin, 0o755);
 
     const ensureReportsDir = (): string => reportsDir;
-    const allocateTapPath = (): string => join(reportsDir, `tap-${tapFileCounter++}.tap`);
+    const allocateTapPath = (): string => {
+      const p = join(reportsDir, `tap-${tapFileCounter++}.tap`);
+      writeFileSync(p, '', 'utf8');
+      return p;
+    };
 
     const runWithStructuredTap = async (
       bin: string,
       args: string[],
     ): Promise<CommandResult> => {
-      const shimPathEnv = [binDir, dirname(process.execPath), process.env.PATH ?? '']
+      // R4-02 (P0 #6): NEVER prepend `dirname(process.execPath)` ahead of the user's `PATH` —
+      // let `shim.mjs` resolve the user's FIRST executable `node` on `PATH`!
+      const shimPathEnv = [binDir, process.env.PATH ?? '']
         .filter((p) => p.length > 0)
         .join(delimiter);
       const res = await cmdRunner.run(bin, args, {
@@ -1082,6 +1152,20 @@ function buildExtraIsolatedTapFlags(
   return ['--test-reporter=tap', `--test-reporter-destination=${destExpr}`];
 }
 
+/**
+ * R4-02 (P0 #4): Node accepts underscores interchangeably with hyphens in `--long_option` names
+ * (both CLI and `NODE_OPTIONS`, e.g. `--test_reporter=tap`, `--test_reporter_destination=stderr`).
+ */
+function normalizeNodeOption(arg: string): { name: string; hasEq: boolean; value?: string } {
+  const eqIdx = arg.indexOf('=');
+  const rawName = eqIdx >= 0 ? arg.slice(0, eqIdx) : arg;
+  const name = rawName.startsWith('--') ? `--${rawName.slice(2).replace(/_/g, '-')}` : rawName;
+  if (eqIdx >= 0) {
+    return { name, hasEq: true, value: arg.slice(eqIdx + 1) };
+  }
+  return { name, hasEq: false };
+}
+
 function countNodeOptionsReporters(raw: string | undefined): {
   reporters: number;
   destinations: number;
@@ -1124,25 +1208,18 @@ function countNodeOptionsReporters(raw: string | undefined): {
   for (let t = 0; t < tokens.length; t++) {
     const tok = tokens[t]!;
     if (tok === '--') break;
-    if (tok === '--test-reporter-destination') {
+    const opt = normalizeNodeOption(tok);
+    if (opt.name === '--test-reporter-destination') {
       destinations++;
-      if (t + 1 < tokens.length) t++;
+      if (!opt.hasEq && t + 1 < tokens.length) t++;
       continue;
     }
-    if (tok.startsWith('--test-reporter-destination=')) {
-      destinations++;
-      continue;
-    }
-    if (tok === '--test-reporter') {
+    if (opt.name === '--test-reporter') {
       reporters++;
-      if (t + 1 < tokens.length) t++;
+      if (!opt.hasEq && t + 1 < tokens.length) t++;
       continue;
     }
-    if (tok.startsWith('--test-reporter=')) {
-      reporters++;
-      continue;
-    }
-    if (!tok.includes('=') && NODE_OPTIONS_TAKING_VALUE.has(tok)) {
+    if (!opt.hasEq && NODE_OPTIONS_TAKING_VALUE.has(opt.name)) {
       t++;
     }
   }
@@ -1265,38 +1342,38 @@ function maybeInjectNodeTapReporter(
     // First non-option positional argument is the script entry point (e.g. `scripts/qa.mjs`);
     // stop immediately so script flags like `--test` are NEVER rewritten!
     if (!arg.startsWith('-') || arg === '-') break;
-    // Inline eval/print flags end Node's test-runner mode (remaining args belong to eval script)
+    const opt = normalizeNodeOption(arg);
+    // Inline eval/print/run flags end Node's test-runner mode (remaining args belong to script)
     if (
-      arg === '-e' ||
-      arg === '--eval' ||
-      arg === '-p' ||
-      arg === '--print' ||
-      arg.startsWith('--eval=') ||
-      arg.startsWith('--print=')
+      opt.name === '-e' ||
+      opt.name === '--eval' ||
+      opt.name === '-p' ||
+      opt.name === '--print' ||
+      opt.name === '--run'
     ) {
       break;
     }
-    if (arg === '--test') {
+    if (opt.name === '--test' && !opt.hasEq) {
       if (nodeTestIdx < 0) nodeTestIdx = i;
       continue;
     }
-    if (arg === '--test-reporter-destination' || arg.startsWith('--test-reporter-destination=')) {
+    if (opt.name === '--test-reporter-destination') {
       cliDestinations++;
-      if (arg === '--test-reporter-destination' && i + 1 < args.length) {
+      if (!opt.hasEq && i + 1 < args.length) {
         i++;
       }
       lastOptIdx = Math.max(lastOptIdx, i);
       continue;
     }
-    if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
+    if (opt.name === '--test-reporter') {
       cliReporters++;
-      if (arg === '--test-reporter' && i + 1 < args.length) {
+      if (!opt.hasEq && i + 1 < args.length) {
         i++;
       }
       lastOptIdx = Math.max(lastOptIdx, i);
       continue;
     }
-    if (!arg.includes('=') && NODE_OPTIONS_TAKING_VALUE.has(arg)) {
+    if (!opt.hasEq && NODE_OPTIONS_TAKING_VALUE.has(opt.name)) {
       i++;
     }
   }
@@ -1859,41 +1936,41 @@ function maybeInjectNodeTapReporterInShellScript(
       const arg = w.text;
       if (arg === '--') break;
       if (!arg.startsWith('-') || arg === '-') break;
+      const opt = normalizeNodeOption(arg);
       if (
-        arg === '-e' ||
-        arg === '--eval' ||
-        arg === '-p' ||
-        arg === '--print' ||
-        arg.startsWith('--eval=') ||
-        arg.startsWith('--print=')
+        opt.name === '-e' ||
+        opt.name === '--eval' ||
+        opt.name === '-p' ||
+        opt.name === '--print' ||
+        opt.name === '--run'
       ) {
         break;
       }
-      if (arg === '--test') {
+      if (opt.name === '--test' && !opt.hasEq) {
         if (!nodeTestWord) nodeTestWord = w;
         continue;
       }
-      if (arg === '--test-reporter-destination' || arg.startsWith('--test-reporter-destination=')) {
+      if (opt.name === '--test-reporter-destination') {
         cliDestinations++;
         let endWord: ShellWord = w;
-        if (arg === '--test-reporter-destination' && j + 1 < words.length) {
+        if (!opt.hasEq && j + 1 < words.length) {
           endWord = words[j + 1]!;
           j++;
         }
         if (!lastOptWord || endWord.rawEnd > lastOptWord.rawEnd) lastOptWord = endWord;
         continue;
       }
-      if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
+      if (opt.name === '--test-reporter') {
         cliReporters++;
         let endWord: ShellWord = w;
-        if (arg === '--test-reporter' && j + 1 < words.length) {
+        if (!opt.hasEq && j + 1 < words.length) {
           endWord = words[j + 1]!;
           j++;
         }
         if (!lastOptWord || endWord.rawEnd > lastOptWord.rawEnd) lastOptWord = endWord;
         continue;
       }
-      if (!arg.includes('=') && NODE_OPTIONS_TAKING_VALUE.has(arg)) {
+      if (!opt.hasEq && NODE_OPTIONS_TAKING_VALUE.has(opt.name)) {
         j++;
       }
     }
@@ -2510,6 +2587,10 @@ function parseExecutedTestOutcomes(
   tapIntegrityViolation: boolean;
   tapIncompleteSegment: boolean;
   segLeafPassCounts: number[];
+  totalTapRootRows: number;
+  totalTapNonSuiteRows: number;
+  rootPlanCount: number;
+  sumRootPlans: number;
   scanned: ScannedTestStream;
 } {
   const outcomes: ParsedTestOutcome[] = [];
@@ -2571,6 +2652,11 @@ function parseExecutedTestOutcomes(
   }
   let hasPendingTapRecords = false;
   let finalizedAnyReportInCurrentSeg = false;
+  let totalTapRootRows = 0;
+  let totalTapNonSuiteRows = 0;
+  let rootPlanCount = 0;
+  let sumRootPlans = 0;
+  const consumedBannerlessFooters = new Set<NodeSummaryBlock>();
 
   const finalizeScopesDeeperThan = (minIndent: number): void => {
     for (const [ind, scope] of Array.from(tapScopes.entries())) {
@@ -2585,13 +2671,22 @@ function parseExecutedTestOutcomes(
 
   const finalizeTapSegment = (segIdx: number, explicitFooter?: NodeSummaryBlock): void => {
     finalizeScopesDeeperThan(-1);
-    const segAuth =
-      explicitFooter ??
-      (segIdx >= 0
-        ? scanned.tapSegmentAuthBlocks[segIdx]
-        : scanned.authoritativeTapBlocks.length === 1
-          ? scanned.authoritativeTapBlocks[0]
-          : undefined);
+    let segAuth: NodeSummaryBlock | undefined = explicitFooter;
+    if (!segAuth) {
+      if (segIdx >= 0) {
+        segAuth = scanned.tapSegmentAuthBlocks[segIdx];
+      } else {
+        // R4-02 (P0 #3): NEVER reuse an already-consumed bannerless footer for a trailing
+        // interrupted bannerless report!
+        const unconsumed = scanned.authoritativeTapBlocks.filter(
+          (b) => !consumedBannerlessFooters.has(b),
+        );
+        segAuth = unconsumed.length === 1 ? unconsumed[0] : undefined;
+      }
+    }
+    if (segAuth && segIdx < 0) {
+      consumedBannerlessFooters.add(segAuth);
+    }
     if (segAuth) {
       if (segAuth.pass !== undefined && segNonSuitePassCount > segAuth.pass) {
         tapIntegrityViolation = true;
@@ -2610,7 +2705,11 @@ function parseExecutedTestOutcomes(
         tapIncompleteSegment = true;
       }
     } else if (hasTapStream) {
-      if (!segHasRootPlan && !segAuth) {
+      if (
+        consumedBannerlessFooters.size > 0
+          ? !segHasRootPlan || !segAuth
+          : !segHasRootPlan && !segAuth
+      ) {
         tapIncompleteSegment = true;
       }
     }
@@ -2728,10 +2827,14 @@ function parseExecutedTestOutcomes(
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
         }
         if (hasTapStream) {
+          const planned = Number(planMatch[1]!);
           if (indent === segRootIndent) {
             segHasRootPlan = true;
           }
-          const planned = Number(planMatch[1]!);
+          if (indent === 0) {
+            rootPlanCount++;
+            sumRootPlans += planned;
+          }
           finalizeScopesDeeperThan(indent);
           let scope = tapScopes.get(indent);
           if (!scope) {
@@ -2862,6 +2965,12 @@ function parseExecutedTestOutcomes(
           !isOk && isNodeLoaderOrCompileError(yamlCode, yamlName, yamlStackLines);
         const isSkip = Boolean(directiveMatch) || yamlSkip || yamlTodo;
 
+        if (hasTapStream && indent === 0) {
+          totalTapRootRows++;
+        }
+        if (hasTapStream && yamlType !== 'suite' && yamlType !== 'file') {
+          totalTapNonSuiteRows++;
+        }
         if (hasTapStream && !isSkip && yamlType !== 'suite' && yamlType !== 'file') {
           if (isOk) {
             segNonSuitePassCount++;
@@ -3118,6 +3227,10 @@ function parseExecutedTestOutcomes(
     tapIntegrityViolation,
     tapIncompleteSegment,
     segLeafPassCounts,
+    totalTapRootRows,
+    totalTapNonSuiteRows,
+    rootPlanCount,
+    sumRootPlans,
     scanned,
   };
 }
@@ -3307,8 +3420,8 @@ const RUNNER_STARTUP_FAILURE_PATTERNS: RegExp[] = [
   /^\s*node:\s+\S+\s+is not allowed in NODE_OPTIONS\s*$/im,
 ];
 
-const NODE_STDERR_MISSING_TEST_FILE_PATTERN =
-  /^\s*Could not find\s+['"](?!.*\.(?:json|ya?ml|toml|ini|env|txt|md|cfg|conf|xml|csv)['"]$)[^'"]+['"]\s*$/im;
+const NODE_MISSING_TEST_FILE_PATTERN =
+  /^\s*Could not find\s+['"][^'"]+\.(?:[cm]?[jt]sx?)['"]\s*$/im;
 
 function stripTapCommentLines(text: string): string {
   return text
@@ -3323,20 +3436,16 @@ function hasNonNodeRunnerFailure(nonDiagText: string): boolean {
 
 function hasJunitXmlOutput(text: string): boolean {
   const stripped = stripTapCommentLines(text);
-  return (
-    /<testsuites?(?:\s|>)/i.test(stripped) ||
-    /<testcase\s+[^>]*\bname=/i.test(stripped)
-  );
+  // R4-02 (P0 #5 / P1 #3): Anchor to genuine JUnit XML root/suite start (multiline OR single-line
+  // after `<?xml ...?>`) so `example: <testcase name="demo"><failure>...</failure></testcase>` is ignored!
+  return /^\s*(?:<\?xml\b[^>]*\?>\s*)?<testsuites?(?:\s|>)/im.test(stripped);
 }
 
 function hasJunitXmlFailure(text: string): boolean {
   const stripped = stripTapCommentLines(text);
-  const hasContainer =
-    /<testsuites?(?:\s|>)/i.test(stripped) ||
-    /<testcase\s+[^>]*\bname=/i.test(stripped);
-  if (!hasContainer) return false;
+  if (!hasJunitXmlOutput(stripped)) return false;
   return (
-    /<(?:failure|error)(?:\s|>)/i.test(stripped) ||
+    /<(?:failure|error)(?:\s|\/|>)/i.test(stripped) ||
     /\b(?:failures|errors)="[1-9]\d*"/i.test(stripped) ||
     /<!--\s*(?:fail|cancelled)\s+[1-9]\d*\s*-->/i.test(stripped)
   );
@@ -3354,34 +3463,81 @@ function hasNonTapRunnerOrDotStream(text: string, scanned: ScannedTestStream): b
   return false;
 }
 
-function hasRunnerStartupFailure(text: string, streamKind?: 'stdout' | 'stderr'): boolean {
-  if (RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text))) {
+function hasRunnerStartupFailure(
+  outsideNodeText: string,
+  postFooterText: string,
+  streamKind?: 'stdout' | 'stderr',
+  gapPosition?: 'pre_banner' | 'post_footer',
+): boolean {
+  if (RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(outsideNodeText))) {
     return true;
   }
-  if (streamKind === 'stderr' && NODE_STDERR_MISSING_TEST_FILE_PATTERN.test(text)) {
+  // R4-02 (P0 #2 / P1 #3 / P1 #4): Match Node's `Could not find '*.[cm]?[jt]sx?'` on `stderr`
+  // `outsideNodeText` OR on `stdout` STRICTLY in post-footer `goEligible` text (NEVER `preTap`!),
+  // preserving BOTH stdout `Could not find 'optional.mjs'` logs AND stderr `Could not find 'optional-feature'`!
+  if (streamKind === 'stderr' && NODE_MISSING_TEST_FILE_PATTERN.test(outsideNodeText)) {
     return true;
+  }
+  if (streamKind === 'stdout' && gapPosition !== 'pre_banner') {
+    const stdoutTarget = gapPosition === 'post_footer' ? outsideNodeText : postFooterText;
+    if (stdoutTarget.length > 0 && NODE_MISSING_TEST_FILE_PATTERN.test(stdoutTarget)) {
+      return true;
+    }
   }
   return false;
 }
 
 /**
- * R4-02 (P0 #2 / P0 #3 / P0 #4 / P0 #5 / P1 #2 / P1 #3): Shared companion-stream failure detector run on
- * BOTH `cleanStdout` AND `cleanStderr` across BOTH `structuredTapReports` AND raw green paths!
- * - Recursively validates any pre-banner slice (`rawLines.slice(0, firstBanner.index)`) AND every
- *   post-footer gap starting from the FIRST real `1..N`-preceded full footer in each segment so
- *   adjacent `sed 1d` interrupted/failing TAP runs (even two in a row!) can NEVER be hidden!
- * - Checks `hasJunitXmlFailure` and `RUNNER_STARTUP_FAILURE_PATTERNS` strictly on `outsideNodeText`
- *   (NEVER on TAP `# ...` comment lines inside an active TAP segment!), preserving benign app logs
- *   like `Could not find 'optional.json'`, `{"Action":"fail","component":"cache"}`, and logged XML
- *   snippets like `<testcase><failure>example</failure></testcase>`!
+ * R4-02 (P1 #2): Conservation-of-Tests Invariant for concurrent passing Node TAP runners whose
+ * public stdout lines interleave (e.g. concurrent `| sed 1d` emitting `ok 1` / `ok 1` / `ok 2` / `ok 2`):
+ * allows interleaved numbering ONLY when EVERY public footer is backed by its own independently
+ * confirmed passing private report, 0 failures/cancellations/truncations occurred, and exact
+ * plan/row/footer counts conserve across the entire stream!
+ */
+function satisfiesConcurrentTapConservation(
+  sScanned: ScannedTestStream,
+  sParsed: ReturnType<typeof parseExecutedTestOutcomes>,
+  ctx?: { structuredReportCount: number; structuredNodeFailureCount: number },
+): boolean {
+  if (!ctx || ctx.structuredNodeFailureCount > 0 || ctx.structuredReportCount < 2) {
+    return false;
+  }
+  if (sScanned.hadTruncatedYaml || !sScanned.hasTapStream || sScanned.isNodeSpecStream) {
+    return false;
+  }
+  const fullFooters = sScanned.tapSummaryBlocks.filter((b) => b.isFullNodeFooter);
+  if (fullFooters.length < 2) return false;
+  if (ctx.structuredReportCount < fullFooters.length) return false;
+  if (sScanned.tapSegmentCount > fullFooters.length) return false;
+  if (
+    fullFooters.some((b) => (b.fail ?? 0) > 0 || (b.cancelled ?? 0) > 0) ||
+    sParsed.outcomes.some((o) => o.status === 'fail') ||
+    sParsed.goJsonPackageFails > 0 ||
+    sScanned.nonDiagLines.some((l) => !l.preTap && /^not ok\s+\d+(?:\s|$)/.test(l.trimmed))
+  ) {
+    return false;
+  }
+  if (sParsed.rootPlanCount !== fullFooters.length) return false;
+  if (sParsed.sumRootPlans !== sParsed.totalTapRootRows) return false;
+  const sumFooterTests = fullFooters.reduce((acc, b) => acc + (b.tests ?? 0), 0);
+  if (sumFooterTests !== sParsed.totalTapNonSuiteRows) return false;
+  return true;
+}
+
+/**
+ * R4-02 (P0 #2 / P0 #3 / P0 #4 / P0 #5 / P1 #2 / P1 #3 / P1 #4): Shared companion-stream failure
+ * detector run on BOTH `cleanStdout` AND `cleanStderr` across BOTH `structuredTapReports` AND raw green paths!
  */
 function detectGreenStreamFailure(
   streamText: string,
   expectedTestName?: string,
   opts?: {
     ignoreTapIntegrity?: boolean;
+    ignoreTapIncomplete?: boolean;
     streamKind?: 'stdout' | 'stderr';
     allowPreTapRecursion?: boolean;
+    gapPosition?: 'pre_banner' | 'post_footer';
+    concurrentTapContext?: { structuredReportCount: number; structuredNodeFailureCount: number };
   },
 ): { ok: true; hasGoPass: boolean } | { ok: false; reason: string } {
   if (!streamText) {
@@ -3394,6 +3550,12 @@ function detectGreenStreamFailure(
       reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
+  const sParsed = parseExecutedTestOutcomes(streamText, sScanned);
+  const concurrentConserved = satisfiesConcurrentTapConservation(
+    sScanned,
+    sParsed,
+    opts?.concurrentTapContext,
+  );
   // R4-02 (P0 #3): Recursively check any text BEFORE the first `TAP version` banner, BETWEEN TAP
   // segments, or AFTER each segment's FIRST real `1..N`-preceded full footer so two consecutive
   // `sed 1d` reports (interrupted + complete) after an isolated pass can NEVER hide each other!
@@ -3402,9 +3564,9 @@ function detectGreenStreamFailure(
       .filter((l) => /^TAP version 1[34]\s*$/.test(l.trimmed))
       .map((l) => l.index);
     if (bannerIndices.length > 0) {
-      const gapSlices: Array<[number, number]> = [];
+      const gapSlices: Array<{ startIdx: number; endIdx: number; pos: 'pre_banner' | 'post_footer' }> = [];
       if (bannerIndices[0]! > 0) {
-        gapSlices.push([0, bannerIndices[0]!]);
+        gapSlices.push({ startIdx: 0, endIdx: bannerIndices[0]!, pos: 'pre_banner' });
       }
       for (let s = 0; s < bannerIndices.length; s++) {
         const segStart = bannerIndices[s]!;
@@ -3433,16 +3595,22 @@ function detectGreenStreamFailure(
           };
         }
         if (firstSegAuth.endLineIdx + 1 < nextBoundary) {
-          gapSlices.push([firstSegAuth.endLineIdx + 1, nextBoundary]);
+          gapSlices.push({
+            startIdx: firstSegAuth.endLineIdx + 1,
+            endIdx: nextBoundary,
+            pos: 'post_footer',
+          });
         }
       }
-      for (const [startIdx, endIdx] of gapSlices) {
+      for (const { startIdx, endIdx, pos } of gapSlices) {
         const gapText = sScanned.rawLines.slice(startIdx, endIdx).join('\n').trim();
         if (gapText.length > 0 && gapText.length < streamText.length) {
           const gapCheck = detectGreenStreamFailure(gapText, expectedTestName, {
-            ignoreTapIntegrity: false,
+            ignoreTapIntegrity: pos === 'post_footer' && concurrentConserved,
+            ignoreTapIncomplete: pos === 'post_footer' && concurrentConserved,
             streamKind: opts?.streamKind,
             allowPreTapRecursion: false,
+            gapPosition: pos,
           });
           if (!gapCheck.ok) {
             return gapCheck;
@@ -3451,14 +3619,13 @@ function detectGreenStreamFailure(
       }
     }
   }
-  const sParsed = parseExecutedTestOutcomes(streamText, sScanned);
-  if (sParsed.tapIncompleteSegment) {
+  if (!opts?.ignoreTapIncomplete && !concurrentConserved && sParsed.tapIncompleteSegment) {
     return {
       ok: false,
       reason: `TAP 输出未完成（缺少根级 1..N 计划或汇总块），疑似进程异常中止${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
-  if (!opts?.ignoreTapIntegrity && sParsed.tapIntegrityViolation) {
+  if (!opts?.ignoreTapIntegrity && !concurrentConserved && sParsed.tapIntegrityViolation) {
     return {
       ok: false,
       reason: `TAP 测试编号、计划数或汇总数不一致，疑似日志污染或输出损坏${expectedTestName ? ` (${expectedTestName})` : ''}`,
@@ -3513,11 +3680,18 @@ function detectGreenStreamFailure(
           .filter((l) => l.preTap || l.goEligible)
           .map((l) => l.raw)
           .join('\n');
+  const postFooterText =
+    !sScanned.isNodeSpecStream && !sScanned.hasTapStream
+      ? sScanned.nonDiagText
+      : sScanned.nonDiagLines
+          .filter((l) => l.goEligible)
+          .map((l) => l.raw)
+          .join('\n');
   if (
     outsideNodeText.length > 0 &&
     (hasNonNodeRunnerFailure(outsideNodeText) ||
       hasJunitXmlFailure(outsideNodeText) ||
-      hasRunnerStartupFailure(outsideNodeText, opts?.streamKind))
+      hasRunnerStartupFailure(outsideNodeText, postFooterText, opts?.streamKind, opts?.gapPosition))
   ) {
     return {
       ok: false,
@@ -3656,30 +3830,17 @@ export function validateRedTestFailure(
     return selected;
   }
   const { activeText, activeScanned, activeParsed, stdoutScanned, stderrScanned } = selected;
-  const { nonDiagText, hasTapStream, hasPreBannerOutput, isNodeSpecStream, tapSegmentCount } = activeScanned;
+  const { nonDiagText, hasTapStream, isNodeSpecStream } = activeScanned;
   const { outcomes } = activeParsed;
 
-  // R4-02 (P0 #1): Mathematically sound raw-TAP boundary — fail closed on pre-banner output OR
-  // stderr raw TAP accompanied by non-empty stdout (defeating same-stream & cross-stream exit hooks!).
-  if (hasTapStream && hasPreBannerOutput) {
+  // R4-02 (P0 #1): Unconditionally fail closed on raw unisolated Node TAP whenever
+  // `structuredTapReports` is absent (because `lcov` emits 0 bytes for `test.todo`, making ANY
+  // raw stdout/stderr TAP indistinguishable from an exit-hook spoof). Always execute Node tests
+  // through `executeParameterizedCommand` to capture kernel-isolated `structuredTapReports`!
+  if (hasTapStream) {
     return {
       ok: false,
-      reason: `raw TAP 报告前存在前置输出，无法排除非 TAP 报告器退出钩子伪造，请通过 executeParameterizedCommand 使用隔离 TAP 目标文件 (${target})`,
-    };
-  }
-  if (selected.useStderrStream && hasTapStream && cleanStdout.length > 0) {
-    return {
-      ok: false,
-      reason: `stderr 上的 raw TAP 伴随非空 stdout，无法排除 stdout 报告器 + stderr 退出钩子伪造 (${target})`,
-    };
-  }
-
-  // R4-02 (P0 #1): On raw untrusted `stdout`/`stderr` without kernel-isolated TAP files, reject
-  // multiple independent `TAP version` segments outright (defeating both pre-header and `process.on("exit")` red spoofs!).
-  if (hasTapStream && tapSegmentCount > 1) {
-    return {
-      ok: false,
-      reason: `raw 输出包含多个独立 TAP 报告，无法排除退出钩子或日志伪造 (${target})`,
+      reason: `未捕获隔离 TAP 报告（structuredTapReports 为空），禁止信任 raw stdout/stderr 上的 Node TAP，请通过 executeParameterizedCommand 执行测试 (${target})`,
     };
   }
 
@@ -3853,8 +4014,13 @@ export function validateGreenTestExecution(
       }
     }
 
+    const concurrentTapContext = {
+      structuredReportCount: structuredReports.length,
+      structuredNodeFailureCount: run.structuredNodeFailures?.length ?? 0,
+    };
     const stdoutCheck = detectGreenStreamFailure(cleanStdout, expectedTestName, {
       streamKind: 'stdout',
+      concurrentTapContext,
     });
     if (!stdoutCheck.ok) {
       return stdoutCheck;
@@ -3930,7 +4096,7 @@ export function validateGreenTestExecution(
     return rawStderrCheck;
   }
   const { activeText, activeScanned, activeParsed } = selected;
-  const { nonDiagText, hasTapStream, hasPreBannerOutput, isNodeSpecStream, tapSegmentCount } = activeScanned;
+  const { nonDiagText, hasTapStream, isNodeSpecStream, tapSegmentCount } = activeScanned;
   const {
     outcomes,
     goJsonPackagePasses,
@@ -3939,18 +4105,13 @@ export function validateGreenTestExecution(
     segLeafPassCounts,
   } = activeParsed;
 
-  // R4-02 (P0 #1): Mathematically sound raw-TAP boundary — fail closed on pre-banner output OR
-  // stderr raw TAP accompanied by non-empty stdout (defeating same-stream & cross-stream exit hooks!).
-  if (hasTapStream && hasPreBannerOutput) {
+  // R4-02 (P0 #1): Unconditionally fail closed on raw unisolated Node TAP whenever
+  // `structuredTapReports` is absent (matching unstructured Node `spec` fail-closed!). Non-Node
+  // runners (Pytest, Go, Jest, Vitest, Cargo, Mocha) do not set `hasTapStream` and remain supported raw.
+  if (hasTapStream) {
     return {
       ok: false,
-      reason: `raw TAP 报告前存在前置输出，无法排除非 TAP 报告器退出钩子伪造，请通过 executeParameterizedCommand 使用隔离 TAP 目标文件${expectedTestName ? ` (${expectedTestName})` : ''}`,
-    };
-  }
-  if (selected.useStderrStream && hasTapStream && cleanStdout.length > 0) {
-    return {
-      ok: false,
-      reason: `stderr 上的 raw TAP 伴随非空 stdout，无法排除 stdout 报告器 + stderr 退出钩子伪造${expectedTestName ? ` (${expectedTestName})` : ''}`,
+      reason: `未捕获隔离 TAP 报告（structuredTapReports 为空），禁止信任 raw stdout/stderr 上的 Node TAP，请通过 executeParameterizedCommand 执行测试${expectedTestName ? ` (${expectedTestName})` : ''}`,
     };
   }
 

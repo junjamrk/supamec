@@ -55,10 +55,12 @@ export function createDefaultCommandRunner(): CommandRunner {
             }
           }
         }
+        const useProcessGroup = process.platform !== 'win32';
         const child = spawn(cmd, args, {
           cwd: opts.cwd,
           env: spawnEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
+          detached: useProcessGroup,
         });
 
         const stdoutDecoder = new StringDecoder('utf8');
@@ -69,6 +71,22 @@ export function createDefaultCommandRunner(): CommandRunner {
         let settled = false;
         let timer: NodeJS.Timeout | undefined;
         let killTimer: NodeJS.Timeout | undefined;
+
+        const killTree = (sig: NodeJS.Signals) => {
+          if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+            try {
+              process.kill(-child.pid, sig);
+              return;
+            } catch {
+              // fall back to direct child signal
+            }
+          }
+          try {
+            child.kill(sig);
+          } catch {
+            // ignore
+          }
+        };
 
         const cleanup = () => {
           if (timer) clearTimeout(timer);
@@ -87,17 +105,9 @@ export function createDefaultCommandRunner(): CommandRunner {
         if (opts.timeoutMs && opts.timeoutMs > 0) {
           timer = setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
+            killTree('SIGTERM');
             killTimer = setTimeout(() => {
-              try {
-                child.kill('SIGKILL');
-              } catch {
-                // ignore
-              }
+              killTree('SIGKILL');
             }, KILL_GRACE_MS);
             killTimer.unref?.();
           }, opts.timeoutMs);
