@@ -217,9 +217,14 @@ export class ClockSensor {
       const cursorKey = `clock:preload:${ev.id}`;
       if (this.ports.getCursor(cursorKey)) continue;
 
-      this.ports.setCursor(cursorKey, String(nowMs), nowMs);
-      await this.ports.onMeetingPreload(ev);
-      summary.preloadedMeetings.push(ev.id);
+      try {
+        await this.ports.onMeetingPreload(ev);
+        this.ports.setCursor(cursorKey, String(nowMs), nowMs);
+        summary.preloadedMeetings.push(ev.id);
+      } catch {
+        // R27 P1-12: Leave preload cursor unset when `onMeetingPreload` throws so the next tick
+        // within the preload window retries instead of permanently dropping the meeting preload!
+      }
     }
   }
 
@@ -444,10 +449,7 @@ export class ClockSensor {
     if (this.triggers.meego.requester_email) {
       args.push('--requester-email', this.triggers.meego.requester_email);
     }
-    if (
-      this.triggers.meego.allow_local_caller ||
-      (!this.triggers.meego.user_key && !this.triggers.meego.requester_email)
-    ) {
+    if (this.triggers.meego.allow_local_caller === true) {
       args.push('--allow-local-caller');
     }
 

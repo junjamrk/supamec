@@ -441,10 +441,7 @@ export class SpecJobRunner {
       if (this.triggers.meego.requester_email) {
         fetchArgs.push('--requester-email', this.triggers.meego.requester_email);
       }
-      if (
-        this.triggers.meego.allow_local_caller ||
-        (!this.triggers.meego.user_key && !this.triggers.meego.requester_email)
-      ) {
+      if (this.triggers.meego.allow_local_caller === true) {
         fetchArgs.push('--allow-local-caller');
       }
       const fetchRes = await this.cmd.run('python3', fetchArgs, { timeoutMs: 30_000 }).catch(() => null);

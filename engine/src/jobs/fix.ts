@@ -602,20 +602,90 @@ function rewritePlaceholdersToPositional(
   vars: Record<string, string>,
   startIndex = 1,
 ): { script: string; positionalArgs: string[] } {
+  // R27 P1-3: Context-aware placeholder rewriting across unquoted, `'...'` single-quoted, and
+  // `"..."` double-quoted shell contexts!
+  // - Standalone `'{{var}}'` or `"{{var}}"` or bare `{{var}}` -> `"${N}"`
+  // - Embedded inside `'...'` (e.g. `-run '^{{test_name}}$'`) -> `'^'"${N}"'$'`
+  // - Embedded inside `"..."` (e.g. `"prefix {{test_name}} suffix"`) -> `"prefix ${N} suffix"`
   const positionalArgs: string[] = [];
-  const placeholderRegex =
-    /'\{\{\s*([a-zA-Z0-9_]+)\s*\}\}'|"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}"|\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
-  const rewritten = script.replace(
-    placeholderRegex,
-    (_match, k1?: string, k2?: string, k3?: string) => {
-      const key = k1 ?? k2 ?? k3 ?? '';
-      positionalArgs.push(vars[key] ?? '');
-      const pos = startIndex + positionalArgs.length - 1;
-      // R3-24: Always emit braced `"${N}"` so double-digit indices (`"${10}"`) never parse as `$1` + `0`!
-      return `"\${${pos}}"`;
-    },
-  );
-  return { script: rewritten, positionalArgs };
+  const allocateRef = (key: string): number => {
+    positionalArgs.push(vars[key] ?? '');
+    return startIndex + positionalArgs.length - 1;
+  };
+  let out = '';
+  let quote: "'" | '"' | null = null;
+  let i = 0;
+  while (i < script.length) {
+    const ch = script[i]!;
+    if (quote === null) {
+      if (ch === '\\' && i + 1 < script.length) {
+        out += ch + script[i + 1]!;
+        i += 2;
+        continue;
+      }
+      const standaloneMatch = script
+        .slice(i)
+        .match(/^(?:'\{\{\s*([a-zA-Z0-9_]+)\s*\}\}'|"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}"|\{\{\s*([a-zA-Z0-9_]+)\s*\}\})/);
+      if (standaloneMatch) {
+        const key = standaloneMatch[1] ?? standaloneMatch[2] ?? standaloneMatch[3] ?? '';
+        const pos = allocateRef(key);
+        out += `"\${${pos}}"`;
+        i += standaloneMatch[0].length;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        out += ch;
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        out += ch;
+        i++;
+        continue;
+      }
+      const singleInnerMatch = script.slice(i).match(/^\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/);
+      if (singleInnerMatch) {
+        const pos = allocateRef(singleInnerMatch[1]!);
+        out += `'"\${${pos}}"'`;
+        i += singleInnerMatch[0].length;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // quote === '"'
+    if (ch === '\\' && i + 1 < script.length) {
+      out += ch + script[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      quote = null;
+      out += ch;
+      i++;
+      continue;
+    }
+    const doubleInnerMatch = script.slice(i).match(/^\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/);
+    if (doubleInnerMatch) {
+      const pos = allocateRef(doubleInnerMatch[1]!);
+      out += `\${${pos}}`;
+      i += doubleInnerMatch[0].length;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return { script: out, positionalArgs };
 }
 
 /**
@@ -626,7 +696,70 @@ function rewritePlaceholdersToPositional(
  * - Shell-operator templates (`&&`, `|`, `;`): rewrites `{{var}}` to positional `"${1}"`, `"${2}"` via `sh -c <script> _ <args...>`.
  * - Simple direct commands: tokenizes first and substitutes inside individual argv elements without a shell.
  */
-function buildNodeShimScript(realNode: string, reportsDir: string, binDir: string): string {
+function buildNodePreloadHookScript(nodeShimBin: string, preloadPath: string): string {
+  return [
+    "'use strict';",
+    "const cp = require('node:child_process');",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    `const SHIM_BIN = ${JSON.stringify(nodeShimBin)};`,
+    `const HOOK_FILE = ${JSON.stringify(preloadPath)};`,
+    'for (let i = process.execArgv.length - 1; i >= 0; i--) {',
+    '  if (process.execArgv[i] === HOOK_FILE) {',
+    '    if (i > 0 && (process.execArgv[i - 1] === "--require" || process.execArgv[i - 1] === "-r")) {',
+    '      process.execArgv.splice(i - 1, 2);',
+    '      i--;',
+    '    } else {',
+    '      process.execArgv.splice(i, 1);',
+    '    }',
+    '  } else if (process.execArgv[i] === `--require=${HOOK_FILE}`) {',
+    '    process.execArgv.splice(i, 1);',
+    '  }',
+    '}',
+    'function safeReal(p) { try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); } }',
+    'const EXEC_REAL = safeReal(process.execPath);',
+    'function shouldRedirect(file) {',
+    '  if (typeof file !== "string" || !file) return false;',
+    '  if (!fs.existsSync(SHIM_BIN)) return false;',
+    '  if (file === process.execPath) return true;',
+    '  const base = path.basename(file).toLowerCase();',
+    '  if ((base === "node" || base === "node.exe") && (file.includes("/") || file.includes("\\\\"))) {',
+    '    return safeReal(file) === EXEC_REAL;',
+    '  }',
+    '  return false;',
+    '}',
+    'const origSpawn = cp.spawn;',
+    'const origSpawnSync = cp.spawnSync;',
+    'const origExecFile = cp.execFile;',
+    'const origExecFileSync = cp.execFileSync;',
+    'cp.spawn = function(file, ...rest) { return origSpawn.call(this, shouldRedirect(file) ? SHIM_BIN : file, ...rest); };',
+    'cp.spawnSync = function(file, ...rest) { return origSpawnSync.call(this, shouldRedirect(file) ? SHIM_BIN : file, ...rest); };',
+    'cp.execFile = function(file, ...rest) { return origExecFile.call(this, shouldRedirect(file) ? SHIM_BIN : file, ...rest); };',
+    'cp.execFileSync = function(file, ...rest) { return origExecFileSync.call(this, shouldRedirect(file) ? SHIM_BIN : file, ...rest); };',
+    'if (cp.ChildProcess && cp.ChildProcess.prototype && typeof cp.ChildProcess.prototype.spawn === "function") {',
+    '  const origProtoSpawn = cp.ChildProcess.prototype.spawn;',
+    '  cp.ChildProcess.prototype.spawn = function(options) {',
+    '    if (options && shouldRedirect(options.file)) {',
+    '      const patched = { ...options, file: SHIM_BIN };',
+    '      if (Array.isArray(options.args) && options.args.length > 0 && shouldRedirect(options.args[0])) {',
+    '        patched.args = [SHIM_BIN, ...options.args.slice(1)];',
+    '      }',
+    '      return origProtoSpawn.call(this, patched);',
+    '    }',
+    '    return origProtoSpawn.call(this, options);',
+    '  };',
+    '}',
+    'try { require("node:module").syncBuiltinESMExports?.(); } catch {}',
+    '',
+  ].join('\n');
+}
+
+function buildNodeShimScript(
+  realNode: string,
+  reportsDir: string,
+  binDir: string,
+  preloadPath: string,
+): string {
   return [
     "import { spawn } from 'node:child_process';",
     "import { randomBytes } from 'node:crypto';",
@@ -635,6 +768,7 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     `const REAL_NODE = ${JSON.stringify(realNode)};`,
     `const REPORTS_DIR = ${JSON.stringify(reportsDir)};`,
     `const BIN_DIR = ${JSON.stringify(binDir)};`,
+    `const PRELOAD_PATH = ${JSON.stringify(preloadPath)};`,
     'function safeRealpath(p) { try { return realpathSync(p); } catch { return resolve(p); } }',
     'const BIN_DIR_RESOLVED = resolve(BIN_DIR);',
     'const BIN_DIR_REAL = safeRealpath(BIN_DIR);',
@@ -751,6 +885,7 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     'const argv = process.argv.slice(2);',
     'let nodeTestIdx = -1;',
     'let isNodeRun = false;',
+    'let isInfoOrCheckOnly = argv.length === 0;',
     'let cliReporters = 0;',
     'let cliDestinations = 0;',
     'let lastOptIdx = -1;',
@@ -760,6 +895,10 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '  if (arg === "--") break;',
     '  if (!arg.startsWith("-") || arg === "-") break;',
     '  const opt = normalizeNodeOption(arg);',
+    '  if (opt.name === "-v" || opt.name === "--version" || opt.name === "-h" || opt.name === "--help" || opt.name === "-c" || opt.name === "--check" || opt.name === "--v8-options" || opt.name === "--completion-bash") {',
+    '    isInfoOrCheckOnly = true;',
+    '    break;',
+    '  }',
     '  if (opt.name === "-e" || opt.name === "--eval" || opt.name === "-p" || opt.name === "--print") {',
     '    break;',
     '  }',
@@ -848,10 +987,53 @@ function buildNodeShimScript(realNode: string, reportsDir: string, binDir: strin
     '} else if (isNodeRun) {',
     '  runTarget(argv, childEnv, "node_run");',
     '} else {',
-    '  runTarget(argv, childEnv, null);',
+    '  const launcherArgs = isInfoOrCheckOnly ? argv : ["--require", PRELOAD_PATH, ...argv];',
+    '  runTarget(launcherArgs, childEnv, null);',
     '}',
     '',
   ].join('\n');
+}
+
+function maybeInjectVitestVerboseReporter(bin: string, args: string[]): string[] {
+  const base = basename(bin).toLowerCase();
+  const isDirectVitest = base === 'vitest' || base === 'vitest.cmd' || base === 'vitest.exe';
+  const isPkgRunner =
+    base === 'pnpm' ||
+    base === 'npx' ||
+    base === 'yarn' ||
+    base === 'bunx' ||
+    base === 'pnpm.cmd' ||
+    base === 'npx.cmd';
+  if (!isDirectVitest && !isPkgRunner) return args;
+
+  let vitestAnchorIdx = isDirectVitest ? -1 : -999;
+  if (!isDirectVitest) {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === '--') break;
+      const b = basename(a).toLowerCase();
+      if (b === 'vitest' || b === 'vitest.mjs') {
+        vitestAnchorIdx = i;
+        break;
+      }
+    }
+    if (vitestAnchorIdx < 0) return args;
+  }
+
+  for (let i = Math.max(0, vitestAnchorIdx + 1); i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--reporter' || a.startsWith('--reporter=')) {
+      return args;
+    }
+  }
+
+  const out = [...args];
+  let insertAt = isDirectVitest ? 0 : vitestAnchorIdx + 1;
+  if (out[insertAt] === 'run') {
+    insertAt += 1;
+  }
+  out.splice(insertAt, 0, '--reporter=verbose');
+  return out;
 }
 
 export async function executeParameterizedCommand(
@@ -879,8 +1061,14 @@ export async function executeParameterizedCommand(
     mkdirSync(reportsDir, { recursive: true });
     mkdirSync(binDir, { recursive: true });
     const shimPath = join(tapDir, 'shim.mjs');
-    writeFileSync(shimPath, buildNodeShimScript(process.execPath, reportsDir, binDir), 'utf8');
+    const preloadPath = join(tapDir, 'preload.cjs');
     const nodeShimBin = join(binDir, 'node');
+    writeFileSync(preloadPath, buildNodePreloadHookScript(nodeShimBin, preloadPath), 'utf8');
+    writeFileSync(
+      shimPath,
+      buildNodeShimScript(process.execPath, reportsDir, binDir, preloadPath),
+      'utf8',
+    );
     writeFileSync(
       nodeShimBin,
       [
@@ -993,7 +1181,8 @@ export async function executeParameterizedCommand(
       if (!bin) {
         return { code: 127, stdout: '', stderr: 'empty command binary' };
       }
-      const execArgs = maybeInjectNodeTapReporter(bin, argv.slice(1), allocateTapPath);
+      const tapInjectedArgs = maybeInjectNodeTapReporter(bin, argv.slice(1), allocateTapPath);
+      const execArgs = maybeInjectVitestVerboseReporter(bin, tapInjectedArgs);
       return await runWithStructuredTap(bin, execArgs);
     }
 
@@ -1053,7 +1242,13 @@ interface ParsedTestOutcome {
 }
 
 function stripTrailingTiming(raw: string): string {
-  return raw.replace(/\s*\(\s*\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)\s*$/i, '').trim();
+  // R27 P1-5: Strip BOTH parenthesized `(2 ms)` (Jest/Mocha) AND unparenthesized `3ms` / `< 1ms` (Vitest)!
+  return raw
+    .replace(
+      /(?:\s*\(\s*(?:<\s*)?\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns)\s*\)|\s+(?:<\s*)?\d+(?:\.\d+)?\s*(?:ms|s|µs|us|ns))\s*$/i,
+      '',
+    )
+    .trim();
 }
 
 function isLikelyTestFileName(name: string): boolean {
@@ -1908,6 +2103,54 @@ function maybeInjectNodeTapReporterInShellScript(
     if (envBailOut || idx >= words.length) continue;
     const binWord = words[idx]!;
     const binBase = basename(binWord.text).toLowerCase();
+
+    // R27 P1-5: Auto-inject `--reporter=verbose` for `vitest` / `pnpm vitest` / `npx vitest` in
+    // shell scripts (e.g. `cd web && pnpm vitest run {{file}} -t '{{test_name}}'`) when no explicit
+    // `--reporter` flag is present so named leaf test rows are always emitted!
+    const isDirectVitest = binBase === 'vitest' || binBase === 'vitest.cmd' || binBase === 'vitest.exe';
+    const isPkgRunner =
+      binBase === 'pnpm' ||
+      binBase === 'npx' ||
+      binBase === 'yarn' ||
+      binBase === 'bunx' ||
+      binBase === 'pnpm.cmd' ||
+      binBase === 'npx.cmd';
+    if (isDirectVitest || isPkgRunner) {
+      let vitestWordIdx = isDirectVitest ? idx : -1;
+      if (!isDirectVitest) {
+        for (let m = idx + 1; m < words.length; m++) {
+          const wt = words[m]!.text;
+          if (wt === '--') break;
+          const wb = basename(wt).toLowerCase();
+          if (wb === 'vitest' || wb === 'vitest.mjs') {
+            vitestWordIdx = m;
+            break;
+          }
+        }
+      }
+      if (vitestWordIdx >= idx) {
+        let hasReporter = false;
+        for (let m = vitestWordIdx + 1; m < words.length; m++) {
+          const wt = words[m]!.text;
+          if (wt === '--reporter' || wt.startsWith('--reporter=')) {
+            hasReporter = true;
+            break;
+          }
+        }
+        if (!hasReporter) {
+          const anchorIdx =
+            vitestWordIdx + 1 < words.length && words[vitestWordIdx + 1]!.text === 'run'
+              ? vitestWordIdx + 1
+              : vitestWordIdx;
+          insertions.push({
+            pos: words[anchorIdx]!.rawEnd,
+            text: ' --reporter=verbose',
+          });
+        }
+      }
+      continue;
+    }
+
     if (binBase !== 'node' && binBase !== 'node.exe') {
       continue;
     }
@@ -3177,18 +3420,35 @@ function parseExecutedTestOutcomes(
       continue;
     }
 
-    // 7. Jest / Vitest / Mocha symbols: `✓ title (2 ms)`, `✕ title`, `× title`, `● title`, `○ skipped`
-    const jestMatch = trimmed.match(/^([✓√✕×●○↓])\s+(.+)$/);
+    // 7. Jest / Vitest / Mocha symbols: `✓ title (2 ms)`, `✓ file > title 3ms`, `✕ title`, `× title 3ms`, `● title`, `○ skipped`, `↓ skipped`
+    const jestMatch = trimmed.match(/^([✓√✕×●○↓✎])\s+(.+)$/);
     if (jestMatch) {
       const sym = jestMatch[1]!;
       const rest = jestMatch[2]!.trim();
-      if (sym === '○' || sym === '↓' || /\b(?:skipped|todo|pending)\b/i.test(rest)) {
-        outcomes.push({ runner: 'jest_mocha', name: stripTrailingTiming(rest), status: 'skip' });
+      const cleaned = stripTrailingTiming(rest);
+      const isVitestFileRollup =
+        !cleaned.includes(' > ') &&
+        (/\(\s*\d+\s+tests?(?:\s*\|[^)]*)?\)\s*$/i.test(cleaned) || isLikelyTestFileName(cleaned));
+      const leafName = cleaned.includes(' > ')
+        ? cleaned.slice(cleaned.lastIndexOf(' > ') + 3).trim()
+        : cleaned;
+      // R27 P1-6: ONLY explicit skip/todo symbols (`○`, `↓`, `✎`) mark a row as `'skip'` — NEVER
+      // misclassify an executed `✓`/`✕`/`×` test whose business title contains "pending" or "todo"!
+      if (sym === '○' || sym === '↓' || sym === '✎') {
+        outcomes.push({
+          runner: 'jest_mocha',
+          name: leafName,
+          ...(cleaned.includes(' > ') ? { fullId: cleaned } : {}),
+          status: 'skip',
+          ...(isVitestFileRollup ? { isFileLevel: true } : {}),
+        });
       } else {
         outcomes.push({
           runner: 'jest_mocha',
-          name: stripTrailingTiming(rest),
+          name: leafName,
+          ...(cleaned.includes(' > ') ? { fullId: cleaned } : {}),
           status: sym === '✓' || sym === '√' ? 'pass' : 'fail',
+          ...(isVitestFileRollup ? { isFileLevel: true } : {}),
         });
       }
       continue;
@@ -3255,10 +3515,15 @@ function matchesExactTestIdentity(outcome: ParsedTestOutcome, expectedTestName: 
     return false;
   }
 
-  // Node TAP / spec / Jest / Vitest / Mocha: exact test title equality (normalized whitespace)
+  // Node TAP / spec / Jest / Vitest / Mocha: exact test title equality (or full Vitest breadcrumb match)
   const normOutcome = outcome.name.replace(/\s+/g, ' ').trim();
   const normTarget = target.replace(/\s+/g, ' ').trim();
-  return normOutcome === normTarget;
+  if (normOutcome === normTarget) return true;
+  if (outcome.runner === 'jest_mocha' && outcome.fullId) {
+    const normFull = outcome.fullId.replace(/\s+/g, ' ').trim();
+    if (normFull === normTarget) return true;
+  }
+  return false;
 }
 
 const LOADER_OR_FILE_FAILURE_PATTERN =
@@ -3782,6 +4047,13 @@ export function validateRedTestFailure(
         return {
           ok: false,
           reason: `TAP 测试编号、计划数或汇总数不一致，疑似日志污染或输出损坏 (${target})`,
+        };
+      }
+      // R27 P1-7: Reject interrupted private TAP reports lacking a root `1..N` plan or summary block!
+      if (repParsed.tapIncompleteSegment) {
+        return {
+          ok: false,
+          reason: `TAP 输出未完成（缺少根级 1..N 计划或汇总块），疑似进程异常中止 (${target})`,
         };
       }
       allAuthBlocks.push(...repScanned.authoritativeTapBlocks);
@@ -7324,10 +7596,7 @@ export class FixJobRunner {
     if (this.triggers.meego.requester_email) {
       args.push('--requester-email', this.triggers.meego.requester_email);
     }
-    if (
-      this.triggers.meego.allow_local_caller ||
-      (!this.triggers.meego.user_key && !this.triggers.meego.requester_email)
-    ) {
+    if (this.triggers.meego.allow_local_caller === true) {
       args.push('--allow-local-caller');
     }
 

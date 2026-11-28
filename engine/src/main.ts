@@ -516,10 +516,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (triggers.meego.requester_email) {
       args.push('--requester-email', triggers.meego.requester_email);
     }
-    if (
-      triggers.meego.allow_local_caller ||
-      (!triggers.meego.user_key && !triggers.meego.requester_email)
-    ) {
+    if (triggers.meego.allow_local_caller === true) {
       args.push('--allow-local-caller');
     }
     let res;
@@ -2596,8 +2593,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       },
       formatEveningLedger: (dayKey) => attention.formatEveningLedger(dayKey).text,
       onMeetingPreload: async (meeting) => {
-        activeMeetingIds.add(meeting.id);
         await meetingRunner.preloadMeeting(meeting);
+        activeMeetingIds.add(meeting.id);
         const tsNow = now();
         if (hasFreshInMeetingEvidence(db.getUserState(), tsNow)) {
           maybeStartPendingMeetingCapture(tsNow);
@@ -2632,6 +2629,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     attention,
     executor,
     webDir,
+    meetingApps: triggers.meeting.apps,
     continuation,
     onMeetingEnded: (meetingId) => handleMeetingEndedIdempotent(meetingId),
     onUserStateChanged: (_prev, _next) => {
@@ -2655,6 +2653,24 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       };
     },
   });
+
+  // R27 P1-8: Reconcile any Undo descriptors stranded in `status: 'undoing'` across an engine crash
+  // so uncertainty about whether the external reversal committed is preserved (`outcome: 'unknown'`)
+  // AND subsequent Undo attempts are never permanently blocked by `'undo_in_progress'`.
+  const recoveredUndoLedgers = db.recoverOrphanedUndoDescriptors();
+  for (const recLedger of recoveredUndoLedgers) {
+    const card = db.getCard(recLedger.thread_key);
+    if (card && card.state === 'done' && card.payload_sha === recLedger.payload_sha) {
+      void cards.markDone(recLedger.thread_key, {
+        outcome: 'unknown',
+        ledgerId: recLedger.id,
+        summaryLine: '⚠️ 撤销结果不确定，请核对或重试撤销核验',
+        expectedPayloadSha: recLedger.payload_sha,
+        requireOpen: false,
+      });
+    }
+    bus.emit({ type: 'ledger.update', ledger: recLedger });
+  }
 
   // R3-14, R4-13, R4-17 & R5/R8/R9 S5 restart recovery:
   // 1. Reconcile stranded Round 7 bind-card parents in `awaiting_decision` + `spec_review` carrying

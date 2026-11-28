@@ -119,7 +119,7 @@ export const TriggersConfigSchema = z.object({
           rule_id: z.string().default('规则[:：]\\s*(\\S+)'),
           service: z.string().default('服务[:：]\\s*(\\S+)'),
           error: z.string().default('错误[:：]\\s*(.+)'),
-          recovered: z.string().default('已恢复|RESOLVED'),
+          recovered: z.string().default('已恢复|恢复正常|\\bRESOLVED\\b'),
         })
         .default({}),
       fingerprint: z.array(z.string()).default(['rule_id', 'service', 'error_class', 'top_frame']),

@@ -110,6 +110,7 @@ class GrillConfig:
     my_names: tuple[str, ...] = ("我",)
     prefilter_p50_threshold_s: float = 2.5
     reasoning_effort: str = "low"
+    model: Optional[str] = None
 
 
 class GrillBackend(Protocol):
@@ -327,13 +328,18 @@ class CodexAppServerClient:
         self,
         command: Optional[list[str]] = None,
         reasoning_effort: str = "low",
+        model: Optional[str] = None,
         system_instructions: Optional[str] = None,
         stdin_stream: Optional[IO[str]] = None,
         stdout_stream: Optional[IO[str]] = None,
         read_timeout_s: float = 4.5,
         monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._command = command or ["codex", "app-server"]
+        cleaned_model = str(model).strip() if model and str(model).strip() else None
+        self._model = cleaned_model
+        self._command = command or (
+            ["codex", "-m", cleaned_model, "app-server"] if cleaned_model else ["codex", "app-server"]
+        )
         self._reasoning_effort = reasoning_effort
         self._system_instructions = system_instructions or DEFAULT_GRILL_INSTRUCTIONS
         self._injected_streams = stdin_stream is not None and stdout_stream is not None
@@ -401,13 +407,16 @@ class CodexAppServerClient:
             self._initialized = True
 
         if not self._thread_id:
+            thread_params: dict[str, Any] = {
+                "sandbox": "read-only",
+                "instructions": self._system_instructions,
+                "developerInstructions": self._system_instructions,
+            }
+            if self._model:
+                thread_params["model"] = self._model
             thread_req_id = self._send_frame(
                 "thread/start",
-                {
-                    "sandbox": "read-only",
-                    "instructions": self._system_instructions,
-                    "developerInstructions": self._system_instructions,
-                },
+                thread_params,
                 expect_id=True,
             )
             res, _ = self._wait_for_response(thread_req_id, effective_deadline)

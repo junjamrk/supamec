@@ -1186,6 +1186,105 @@ class TestGrillEngine(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_r27_p0_2_me_presentation_keeps_meeting_alive_across_120s_remote_silence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ended_ids: list[str] = []
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-r27-p0-2",
+                meeting_dir=Path(tmpdir),
+                asr=StubASR([]),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=1.0),
+                on_meeting_ended=ended_ids.append,
+                silence_end_s=120.0,
+            )
+            me_speech = make_pcm16(7000, 0.2)
+            them_silence = make_pcm16(0, 0.2)
+
+            # 150 seconds of continuous local `Me` speech while `Them` is completely silent MUST NOT end meeting!
+            for sec in range(0, 150):
+                t = float(sec)
+                pipeline.process_frame("them", them_silence, t)
+                pipeline.process_frame("me", me_speech, t + 0.05)
+            self.assertEqual(ended_ids, [], "Continuous Me speech MUST NOT trigger 120s meeting end")
+
+            # Once BOTH tracks go silent for >= 120s after t=150, meeting ends cleanly!
+            pipeline.process_frame("them", them_silence, 151.0)
+            pipeline.process_frame("me", them_silence, 151.05)
+            pipeline.process_frame("them", them_silence, 272.0)
+            self.assertEqual(ended_ids, ["mtg-r27-p0-2"])
+
+    def test_r27_p1_10_p1_11_and_model_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            statuses: list[dict[str, Any]] = []
+            calls = {"asr": 0, "post": 0}
+
+            class FlakyASR:
+                def transcribe(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> ASRResult:
+                    calls["asr"] += 1
+                    if calls["asr"] == 1:
+                        raise RuntimeError("No module named 'sherpa_onnx'")
+                    return ASRResult(text=f"第{calls['asr']}句有效发言", confidence=0.95)
+
+            class FlakyEngineClient:
+                def __init__(self) -> None:
+                    self.received: list[dict[str, Any]] = []
+
+                def post_ear_status(
+                    self,
+                    meeting_id: str,
+                    ok: bool,
+                    alert: str | None = None,
+                    ended: bool = False,
+                ) -> dict[str, Any] | None:
+                    return {}
+
+                def post_transcript(self, meeting_id: str, entry: dict[str, Any]) -> dict[str, Any] | None:
+                    calls["post"] += 1
+                    # Fail the first POST, succeed afterwards!
+                    if calls["post"] == 1:
+                        return None
+                    self.received.append(entry)
+                    return {"ok": True}
+
+            flaky_client = FlakyEngineClient()
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-r27-asr",
+                meeting_dir=Path(tmpdir),
+                asr=FlakyASR(),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=0.5),
+                engine_client=flaky_client,
+                on_ear_status=statuses.append,
+            )
+            speech = make_pcm16(8000, 0.2)
+            silence = make_pcm16(200, 0.2)
+
+            # Turn 1: ASR raises -> emits ok=False ear_alert!
+            pipeline.process_frame("them", speech, 1.0)
+            out1 = pipeline.process_frame("them", silence, 2.0)
+            self.assertIsNone(out1)
+            self.assertTrue(any(not s.get("ok") and "sherpa_onnx" in str(s.get("alert")) for s in statuses))
+
+            # Turn 2: ASR succeeds (clears alert -> ok=True), first HTTP POST fails (queued in _unsent_transcripts)
+            pipeline.process_frame("them", speech, 3.0)
+            out2 = pipeline.process_frame("them", silence, 4.0)
+            self.assertIsNotNone(out2)
+            self.assertTrue(any(s.get("ok") is True for s in statuses))
+            self.assertEqual(len(flaky_client.received), 0)
+
+            # Turn 3: Retries Turn 2 AND posts Turn 3 -> BOTH delivered!
+            pipeline.process_frame("them", speech, 5.0)
+            out3 = pipeline.process_frame("them", silence, 6.0)
+            self.assertIsNotNone(out3)
+            self.assertEqual([t["text"] for t in flaky_client.received], ["第2句有效发言", "第3句有效发言"])
+
+            # Verify codex.model propagation in load_ear_config & CodexAppServerClient
+            cfg = load_ear_config(json.dumps({"codex": {"model": "gpt-6.2-astra", "grill_reasoning_effort": "low"}}))
+            self.assertEqual(cfg.grill_config.model, "gpt-6.2-astra")
+            app_client = CodexAppServerClient(model=cfg.grill_config.model)
+            self.assertEqual(app_client._command, ["codex", "-m", "gpt-6.2-astra", "app-server"])
+
 
 if __name__ == "__main__":
     unittest.main()

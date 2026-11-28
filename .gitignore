@@ -2,6 +2,8 @@ node_modules/
 engine/dist/
 mac/.build/
 mac/.swiftpm/
+mac/dist/
+launchd/com.aiu-spy.engine.plist
 ear/.venv/
 ear/__pycache__/
 ear/tests/__pycache__/

@@ -27,8 +27,8 @@ cp config/triggers.example.yaml ~/.aiu-spy/triggers.yaml
 # 3. Start spy-engine interactively (listens on 127.0.0.1:7788)
 npm start
 
-# 3b. Or register as a persistent macOS LaunchAgent (ensure ~/.aiu-spy/logs exists first!)
-mkdir -p ~/.aiu-spy/logs
+# 3b. Or render LaunchAgent plist for your current Mac user/checkout & register it
+npm run launchd:render
 launchctl bootstrap gui/$(id -u) launchd/com.aiu-spy.engine.plist
 
 # 4. Build macOS menu bar & HUD helper (or bundle SpyMac.app for desktop notifications)

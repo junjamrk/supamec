@@ -268,6 +268,10 @@ struct EarStatusSnapshot: Codable, Sendable {
     }
 }
 
+struct MeetingSettings: Codable, Sendable {
+    let apps: [String]?
+}
+
 struct HealthSnapshot: Codable, Sendable {
     let ok: Bool?
     let earAlert: Bool?
@@ -276,6 +280,7 @@ struct HealthSnapshot: Codable, Sendable {
     let earStatusByMeeting: [String: EarStatusSnapshot]?
     let badge: BadgeCounts?
     let delivery: DeliverySettings?
+    let meeting: MeetingSettings?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -285,6 +290,7 @@ struct HealthSnapshot: Codable, Sendable {
         case earStatusByMeeting = "ear_status_by_meeting"
         case badge
         case delivery
+        case meeting
     }
 }
 

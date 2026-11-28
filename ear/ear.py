@@ -136,6 +136,9 @@ def load_ear_config(
         or defaults.reasoning_effort
     )
 
+    model_raw = codex_sec.get("model") or raw_obj.get("model")
+    model = str(model_raw).strip() if isinstance(model_raw, str) and model_raw.strip() else None
+
     grill_cfg = GrillConfig(
         cadence_s=float(grill_sec.get("cadence_s", defaults.cadence_s)),
         max_per_min=int(grill_sec.get("max_per_min", defaults.max_per_min)),
@@ -145,6 +148,7 @@ def load_ear_config(
         max_latency_s=float(grill_sec.get("max_latency_s", defaults.max_latency_s)),
         my_names=my_names or ("我",),
         reasoning_effort=reasoning_effort,
+        model=model,
     )
     return EarRuntimeConfig(apps=apps, grill_config=grill_cfg)
 
@@ -824,6 +828,9 @@ class DualTrackPipeline:
         self._them_started_at_s: Optional[float] = started_monitoring_at_s
         self._last_them_frame_at_s: Optional[float] = None
         self._them_health_alerted = False
+        self._asr_error_alerted = False
+        self._processing_error_alerted = False
+        self._unsent_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
 
     def _emit_ear_status(self, ok: bool, alert: Optional[str] = None, ended: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
@@ -844,6 +851,24 @@ class DualTrackPipeline:
                 return None
             self._them_health_alerted = True
         return self._emit_ear_status(ok=False, alert=alert)
+
+    def report_processing_failure(self, alert: str) -> Optional[dict[str, Any]]:
+        """Report VAD/EOU/ASR worker processing failure via `ear_alert` instead of failing silently (R27 P1-10)."""
+        with self._lock:
+            if self._processing_error_alerted:
+                return None
+            self._processing_error_alerted = True
+        return self._emit_ear_status(ok=False, alert=alert)
+
+    def flush_unsent_transcripts(self) -> None:
+        """Retry any transcript turns whose earlier HTTP POSTs to `spy-engine` failed (R27 P1-11)."""
+        if self.engine_client is None:
+            return
+        while self._unsent_transcripts:
+            pending = self._unsent_transcripts[0]
+            if self.engine_client.post_transcript(self.meeting_id, pending) is None:
+                break
+            self._unsent_transcripts.popleft()
 
     @property
     def last_them_frame_at_s(self) -> Optional[float]:
@@ -893,8 +918,12 @@ class DualTrackPipeline:
                     recovered_them_health = True
 
                 status_to_emit = self.zero_rms_monitor.observe(rms, timestamp_s)
-                if self.silence_monitor.observe(rms, timestamp_s):
-                    silence_ended = True
+
+            # R27 P0-2: Observe BOTH `them` AND `me` tracks in `silence_monitor` so a continuous
+            # local presentation (`me` speaking while remote participants listen silently) NEVER
+            # terminates live meeting capture after 120s!
+            if self.silence_monitor.observe(rms, timestamp_s):
+                silence_ended = True
 
             buf = self._buffers[track]
             is_speech = self.vad.is_speech(pcm16, SAMPLE_RATE)
@@ -925,9 +954,10 @@ class DualTrackPipeline:
             committed = self._transcribe_and_commit(track, *commit_args)
 
         if silence_ended:
-            # P1-14: Flush ALL uncommitted buffered speech BEFORE posting `ended: true`
+            # P1-14: Flush ALL uncommitted buffered speech & unsent turns BEFORE posting `ended: true`
             self.flush("them", timestamp_s)
             self.flush("me", timestamp_s)
+            self.flush_unsent_transcripts()
             self._emit_ear_status(ok=True, ended=True)
             if self.on_meeting_ended is not None:
                 self.on_meeting_ended(self.meeting_id)
@@ -953,7 +983,23 @@ class DualTrackPipeline:
         started_s: float,
         ended_s: float,
     ) -> Optional[TranscriptTurn]:
-        asr_result = self.asr.transcribe(audio_bytes, SAMPLE_RATE)
+        try:
+            asr_result = self.asr.transcribe(audio_bytes, SAMPLE_RATE)
+        except Exception as exc:
+            # R27 P1-10: Surface ASR dependency/model/runtime failures via `ear_alert` instead of discarding speech silently!
+            with self._lock:
+                self._asr_error_alerted = True
+            self._emit_ear_status(ok=False, alert=f"本地语音识别(ASR)异常：{exc}")
+            return None
+
+        with self._lock:
+            had_asr_err = self._asr_error_alerted or self._processing_error_alerted
+            self._asr_error_alerted = False
+            self._processing_error_alerted = False
+            still_unhealthy = self._them_health_alerted or self.zero_rms_monitor.is_alerted
+        if had_asr_err and not still_unhealthy:
+            self._emit_ear_status(ok=True)
+
         # Drop low-confidence segments silently (§9)
         if not asr_result.text or not asr_result.text.strip():
             return None
@@ -978,7 +1024,9 @@ class DualTrackPipeline:
             fh.write(json.dumps(entry_dict, ensure_ascii=False) + "\n")
 
         if self.engine_client is not None:
-            self.engine_client.post_transcript(self.meeting_id, entry_dict)
+            self.flush_unsent_transcripts()
+            if self.engine_client.post_transcript(self.meeting_id, entry_dict) is None:
+                self._unsent_transcripts.append(entry_dict)
         if self.on_transcript is not None:
             self.on_transcript(entry_dict)
 
@@ -1083,8 +1131,9 @@ class CapturePipelineRunner:
             track, chunk, ts = item
             try:
                 self.pipeline.process_frame(track, chunk, ts)
-            except Exception:
-                pass
+            except Exception as exc:
+                if not self.stop_event.is_set():
+                    self.pipeline.report_processing_failure(f"音频处理管线异常：{exc}")
 
     def start(self) -> None:
         self._t_worker = threading.Thread(target=self._worker_loop, name="spy-ear-worker", daemon=True)
@@ -1155,10 +1204,11 @@ class CapturePipelineRunner:
                 self._queue.put(None)
             self._t_worker.join(timeout=drain_timeout_s)
 
-        # Flush ALL buffered uncommitted speech turns to transcript.jsonl & engine before exiting
+        # Flush ALL buffered uncommitted speech turns & unsent HTTP turns to transcript.jsonl & engine before exiting
         now_s = self.clock()
         self.pipeline.flush("them", now_s)
         self.pipeline.flush("me", now_s)
+        self.pipeline.flush_unsent_transcripts()
 
         if self.app_server is not None:
             self.app_server.close()
@@ -1218,6 +1268,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.no_grill:
         app_server = CodexAppServerClient(
             reasoning_effort=runtime_cfg.grill_config.reasoning_effort,
+            model=runtime_cfg.grill_config.model,
             system_instructions=grill_prompt,
             read_timeout_s=max(0.5, runtime_cfg.grill_config.max_latency_s - 0.3),
         )

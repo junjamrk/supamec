@@ -89,10 +89,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let health = await client.fetchHealth() {
                 await MainActor.run {
                     guard let self else { return }
-                    // P1-19: Sync configured `delivery.mac_idle_s` from engine /api/health
+                    // P1-19: Sync configured `delivery.mac_idle_s` and `meeting.apps` from engine /api/health
                     if let configuredIdle = health.delivery?.macIdleS, configuredIdle > 0 {
                         self.macIdleThresholdS = configuredIdle
                         self.stateProbe?.macIdleThresholdS = configuredIdle
+                    }
+                    if let configuredApps = health.meeting?.apps, !configuredApps.isEmpty {
+                        self.stateProbe?.meetingApps = configuredApps
                     }
                     if let badge = health.badge {
                         self.store.badge = badge

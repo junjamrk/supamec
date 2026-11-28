@@ -6356,7 +6356,18 @@ export class ActionExecutor {
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
         }
-        const res = await this.runCommandStrict('lark-cli', args);
+        const res = await this.runCommandRaw('lark-cli', args);
+        if (res.timedOut) {
+          throw new UnknownOutcomeError(`${desc.op} undo timed out`, {
+            message_id: messageId,
+            timedOut: true,
+          });
+        }
+        if (res.code !== 0) {
+          throw new Error(
+            `${desc.op} undo failed (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+          );
+        }
         return { deleted_message_id: messageId, raw: parseJsonOrText(res.stdout) };
       }
 
@@ -6367,9 +6378,20 @@ export class ActionExecutor {
         const parts = interpolateTemplateToArgv(closeTpl, { pr_id: prId });
         const bin = parts[0];
         if (!bin) throw new Error('Invalid pr_close template');
-        const res = await this.runCommandStrict(bin, parts.slice(1), {
+        const res = await this.runCommandRaw(bin, parts.slice(1), {
           cwd: typeof p.worktree_path === 'string' && p.worktree_path ? p.worktree_path : undefined,
         });
+        if (res.timedOut) {
+          throw new UnknownOutcomeError('git.draft_pr undo timed out', {
+            pr_id: prId,
+            timedOut: true,
+          });
+        }
+        if (res.code !== 0) {
+          throw new Error(
+            `git.draft_pr undo failed (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+          );
+        }
         return { closed_pr_id: prId, raw: parseJsonOrText(res.stdout) };
       }
 
@@ -6502,7 +6524,18 @@ export class ActionExecutor {
         if (this.triggers.feishu.app_profile) {
           args.push('--profile', this.triggers.feishu.app_profile);
         }
-        const res = await this.runCommandStrict('lark-cli', args);
+        const res = await this.runCommandRaw('lark-cli', args);
+        if (res.timedOut) {
+          throw new UnknownOutcomeError('todo.create undo timed out', {
+            task_guid: taskGuid,
+            timedOut: true,
+          });
+        }
+        if (res.code !== 0) {
+          throw new Error(
+            `todo.create undo failed (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+          );
+        }
         return { deleted_task_guid: taskGuid, raw: parseJsonOrText(res.stdout) };
       }
 

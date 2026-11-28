@@ -19,7 +19,7 @@ soc:
     rule_id: "规则[:：]\\s*(\\S+)"
     service: "服务[:：]\\s*(\\S+)"
     error: "错误[:：]\\s*(.+)"
-    recovered: "已恢复|RESOLVED"
+    recovered: "已恢复|恢复正常|\\bRESOLVED\\b"
   fingerprint: [rule_id, service, error_class, top_frame]
   group_wait_s: 45
   cooldown_min: 60

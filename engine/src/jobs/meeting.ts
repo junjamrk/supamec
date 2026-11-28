@@ -559,7 +559,15 @@ export class MeetingJobRunner {
       return { started: false, configPath, promptPath, cliArgs };
     }
 
-    const child: ChildProcess = spawn('python3', cliArgs, { stdio: 'ignore' });
+    const earDir = dirname(this.earScriptPath);
+    const candidatePythons = [
+      process.env.AIU_SPY_EAR_PYTHON?.trim(),
+      join(earDir, '.venv', 'bin', 'python3'),
+      expandHomePath('~/.aiu-spy/venv/bin/python3'),
+    ].filter((p): p is string => Boolean(p));
+    const earPython = candidatePythons.find((p) => existsSync(p)) ?? 'python3';
+
+    const child: ChildProcess = spawn(earPython, cliArgs, { stdio: 'ignore' });
     const waitForExit = new Promise<void>((resolveExit) => {
       child.once('exit', (code, signal) => {
         handleChildExit(code, signal);
@@ -873,11 +881,12 @@ export class MeetingJobRunner {
     const contextPath = join(meetingDir, 'context.md');
     const contextText = existsSync(contextPath) ? readFileSync(contextPath, 'utf8') : '';
 
-    let transcripts: TranscriptEntry[] = this.ports.getTranscripts?.(canonicalId) ?? [];
-    if (transcripts.length === 0) {
-      const jsonlPath = join(meetingDir, 'transcript.jsonl');
-      if (existsSync(jsonlPath)) {
-        transcripts = readFileSync(jsonlPath, 'utf8')
+    // R27 P1-11: Always merge SQLite transcripts with local `transcript.jsonl` on disk so a single
+    // successful HTTP POST can NEVER mask other turns whose transient HTTP POSTs failed!
+    const dbTranscripts: TranscriptEntry[] = this.ports.getTranscripts?.(canonicalId) ?? [];
+    const jsonlPath = join(meetingDir, 'transcript.jsonl');
+    const diskTranscripts: TranscriptEntry[] = existsSync(jsonlPath)
+      ? readFileSync(jsonlPath, 'utf8')
           .split('\n')
           .map((l) => l.trim())
           .filter(Boolean)
@@ -888,9 +897,21 @@ export class MeetingJobRunner {
               return null;
             }
           })
-          .filter((x): x is TranscriptEntry => x !== null);
+          .filter((x): x is TranscriptEntry => x !== null)
+      : [];
+    const mergedByKey = new Map<string, TranscriptEntry>();
+    for (const t of [...dbTranscripts, ...diskTranscripts]) {
+      if (!t || typeof t.text !== 'string' || !t.text.trim()) continue;
+      const key = `${t.track ?? 'them'}|${t.started_at ?? 0}|${t.ended_at ?? 0}|${t.text.trim()}`;
+      if (!mergedByKey.has(key)) {
+        mergedByKey.set(key, t);
       }
     }
+    const transcripts: TranscriptEntry[] = Array.from(mergedByKey.values()).sort((a, b) => {
+      const startDiff = (a.started_at ?? 0) - (b.started_at ?? 0);
+      if (startDiff !== 0) return startDiff;
+      return (a.ended_at ?? 0) - (b.ended_at ?? 0);
+    });
 
     const bookmarkedWhispers = this.ports.getBookmarkedWhispers?.(canonicalId) ?? [];
 

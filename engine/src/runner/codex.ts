@@ -14,7 +14,27 @@ import type {
 
 const DEFAULT_STALL_TIMEOUT_MS = 300_000; // 5 minutes
 const DEFAULT_SKILLS_DIR = '~/.gemini/config/plugins/mattpocock-skills/skills';
+const FALLBACK_SKILLS_DIRS = [
+  '~/.agents/skills',
+  '~/.claude/skills',
+  '~/.codex/skills',
+];
+const SKILL_NAME_ALIASES: Record<string, string[]> = {
+  'grill-with-docs': ['grilling'],
+};
 const KILL_GRACE_MS = 5_000;
+
+function isProcessGroupAlive(pid: number | undefined): boolean {
+  if (typeof pid !== 'number' || pid <= 0 || process.platform === 'win32') {
+    return false;
+  }
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
 
 export function expandHomePath(p: string): string {
   if (p === '~') return homedir();
@@ -88,15 +108,22 @@ export function createDefaultCommandRunner(): CommandRunner {
           }
         };
 
-        const cleanup = () => {
+        const cleanup = (preserveGroupKillEscalation = false) => {
           if (timer) clearTimeout(timer);
-          if (killTimer) clearTimeout(killTimer);
+          if (killTimer && !preserveGroupKillEscalation) {
+            clearTimeout(killTimer);
+          }
         };
 
         const finish = (code: number) => {
           if (settled) return;
           settled = true;
-          cleanup();
+          // R27 P1-1: If timeout fired and the group leader exited while a TERM-ignoring child
+          // with redirected stdio is STILL alive in `-child.pid`, keep `killTimer` armed so
+          // `SIGKILL` escalates across the entire process group at `KILL_GRACE_MS`!
+          const keepKillEscalation =
+            timedOut && useProcessGroup && isProcessGroupAlive(child.pid);
+          cleanup(keepKillEscalation);
           stdout += stdoutDecoder.end();
           stderr += stderrDecoder.end();
           resolvePromise({ code, stdout, stderr, timedOut });
@@ -293,14 +320,29 @@ export class CodexRunner implements CodexRunnerPort {
   inlineSkills(prompt: string, skills?: string[]): string {
     if (!skills || skills.length === 0) return prompt;
 
+    const searchDirs = [
+      this.skillsDir,
+      ...FALLBACK_SKILLS_DIRS.map((d) => expandHomePath(d)),
+    ];
     const blocks: string[] = [];
     for (const rawName of skills) {
       const skill = rawName.trim();
       if (!skill) continue;
-      const skillPath = join(this.skillsDir, skill, 'SKILL.md');
-      if (!existsSync(skillPath)) continue;
+      const candidateNames = [skill, ...(SKILL_NAME_ALIASES[skill] ?? [])];
+      let resolvedSkillPath: string | null = null;
+      for (const dir of searchDirs) {
+        for (const cand of candidateNames) {
+          const p = join(dir, cand, 'SKILL.md');
+          if (existsSync(p)) {
+            resolvedSkillPath = p;
+            break;
+          }
+        }
+        if (resolvedSkillPath) break;
+      }
+      if (!resolvedSkillPath) continue;
       try {
-        const content = readFileSync(skillPath, 'utf8');
+        const content = readFileSync(resolvedSkillPath, 'utf8');
         blocks.push(`<inlined_skill name="${skill}">\n${content.trim()}\n</inlined_skill>`);
       } catch {
         // skip unreadable skill file
@@ -429,11 +471,13 @@ export class CodexRunner implements CodexRunnerPort {
     onEvent?: (ev: Record<string, unknown>) => void;
   }): Promise<CodexExecResult<T>> {
     return new Promise((resolvePromise) => {
+      const useProcessGroup = process.platform !== 'win32';
       let child: ChildProcess;
       try {
         child = this.spawnFn(this.codexBin, params.args, {
           cwd: params.cwd,
           stdio: ['pipe', 'pipe', 'pipe'],
+          detached: useProcessGroup,
         });
       } catch (err) {
         resolvePromise({
@@ -458,9 +502,27 @@ export class CodexRunner implements CodexRunnerPort {
       let stallTimer: NodeJS.Timeout | undefined;
       let killTimer: NodeJS.Timeout | undefined;
 
-      const clearTimers = () => {
+      const killCodexTree = (sig: NodeJS.Signals) => {
+        if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // fall back to direct child signal
+          }
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+      };
+
+      const clearTimers = (preserveGroupKillEscalation = false) => {
         if (stallTimer) clearTimeout(stallTimer);
-        if (killTimer) clearTimeout(killTimer);
+        if (killTimer && !preserveGroupKillEscalation) {
+          clearTimeout(killTimer);
+        }
       };
 
       const resetStallTimer = () => {
@@ -468,17 +530,9 @@ export class CodexRunner implements CodexRunnerPort {
         if (params.stallTimeoutMs <= 0) return;
         stallTimer = setTimeout(() => {
           stalled = true;
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
+          killCodexTree('SIGTERM');
           killTimer = setTimeout(() => {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
+            killCodexTree('SIGKILL');
           }, KILL_GRACE_MS);
           killTimer.unref?.();
         }, params.stallTimeoutMs);
@@ -541,7 +595,8 @@ export class CodexRunner implements CodexRunnerPort {
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
-        clearTimers();
+        const keepKillEscalation = stalled && useProcessGroup && isProcessGroupAlive(child.pid);
+        clearTimers(keepKillEscalation);
 
         stdoutBuf += stdoutDecoder.end();
         stderrText += stderrDecoder.end();

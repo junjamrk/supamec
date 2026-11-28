@@ -43,6 +43,7 @@ export interface SpyServerDeps {
   executor: ActionExecutor;
   webDir?: string;
   notifier?: NotifierPort;
+  meetingApps?: string[];
   continuation?: ExtendedContinuationHandler;
   handoffStreamer?: HandoffStreamer;
   onMeetingEnded?: (meetingId: string) => Promise<boolean | void> | boolean | void;
@@ -293,6 +294,9 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
           ear_status: derived.activeAlert ?? latestEarStatus,
           ear_status_by_meeting: Object.fromEntries(earStatusByMeeting.entries()),
           delivery: deps.attention.getDeliveryConfig(),
+          meeting: {
+            apps: deps.meetingApps ?? ['Lark', 'Feishu', 'zoom.us'],
+          },
         });
         return;
       }

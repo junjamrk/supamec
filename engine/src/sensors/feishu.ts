@@ -621,12 +621,32 @@ export function parseSocAlertMessage(
 
   const rule_id = extract(socConfig.parser.rule_id) || 'UNKNOWN_RULE';
   const service = extract(socConfig.parser.service) || 'unknown-service';
-  const error = extract(socConfig.parser.error) || text.slice(0, 120).trim();
+  const extractedError = extract(socConfig.parser.error);
+  const error = extractedError || text.slice(0, 120).trim();
+
+  // R27 P0-1: Strip error/detail payload lines BEFORE checking recovery status so substrings like
+  // `错误：unresolved dependency` NEVER misclassify a firing P0 alert as `recovered: true`, and
+  // enforce word boundaries on bare `RESOLVED` plus explicit firing-status precedence!
+  const nonErrorLines = text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/错误[:：].*$/i, '').trim())
+    .filter((line) => line.length > 0 && !/^(?:error|detail|message|stack|详情|原因|堆栈)[:：]/i.test(line));
+  const statusSurface = nonErrorLines.join('\n');
+  const hasExplicitFiringStatus =
+    /(?:状态|status)[:：]\s*(?:FIRING|ALERTING|TRIGGERED|OPEN|告警中|触发中|未恢复)\b/i.test(statusSurface) ||
+    /^\s*\[?\s*(?:FIRING|ALERTING|TRIGGERED|告警中|触发中)\s*\]/im.test(statusSurface);
+
+  const normalizedRecoveredPattern = socConfig.parser.recovered.replace(
+    /(^|\|)\s*RESOLVED\s*(?=$|\|)/gi,
+    '$1\\bRESOLVED\\b',
+  );
   let recovered = false;
-  try {
-    recovered = new RegExp(socConfig.parser.recovered, 'i').test(text);
-  } catch {
-    recovered = /已恢复|RESOLVED/i.test(text);
+  if (!hasExplicitFiringStatus && statusSurface.length > 0) {
+    try {
+      recovered = new RegExp(normalizedRecoveredPattern, 'i').test(statusSurface);
+    } catch {
+      recovered = /(?:已恢复|恢复正常|\bRESOLVED\b)/i.test(statusSurface);
+    }
   }
 
   let rate_per_min: number | null = null;

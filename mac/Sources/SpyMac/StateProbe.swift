@@ -6,7 +6,7 @@ import Foundation
 @MainActor
 final class StateProbe {
     private let client: EngineClient
-    private let meetingApps: [String]
+    var meetingApps: [String]
     private let canNotifyProvider: @MainActor () -> Bool
     var macIdleThresholdS: Double = 60.0
     private var isLocked: Bool = false

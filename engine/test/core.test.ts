@@ -9942,3 +9942,191 @@ describe('Round 25 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 27 Codex Review Regression Suite (Core, DB, Server & LaunchAgent)', () => {
+  it('enforces R27 P1-8 (startup recovery reconciles stranded undoing descriptors to uncertain/unknown and unblocks subsequent undo), P1-13 (/api/health exposes configured meeting.apps), P1-14 (listCards keeps open decision cards ahead of >200 done cards), and P1-15 (renderLaunchAgentPlist generates portable paths)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r27-core-'));
+    const db = new SpyDb(join(tmpDir, 'state.db'));
+    try {
+      const bus = new EventBus();
+      const triggers = defaultTriggersConfig();
+      triggers.meeting.apps = ['Microsoft Teams', 'Lark'];
+      const repos = makeSampleRepos();
+      const attention = new AttentionEngine(db, triggers);
+      const cards = new CardStore(db, bus, { triggers });
+
+      // 1. P1-14: Insert 1 older `open` card + 205 newer `done` cards; default `list()` (limit 200) MUST still include the open card!
+      const openCard = cards.upsertSync({
+        thread_key: 'feishu:oc_old_open',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['待拍板老卡片'],
+        buttons: [{ id: 'ok', label: '发送', primary: true, action: 'dismiss' }],
+      });
+      db.updateCardState(openCard.thread_key, 'open', undefined, 1_000);
+
+      for (let i = 0; i < 205; i++) {
+        const doneKey = `feishu:oc_done_${i}`;
+        cards.upsertSync({
+          thread_key: doneKey,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`已完成卡片 ${i}`],
+          buttons: [{ id: 'ok', label: '发送', primary: true, action: 'dismiss' }],
+        });
+        db.updateCardState(doneKey, 'done', { last_outcome: 'ok' }, 10_000 + i);
+      }
+
+      const defaultHydrated = cards.list({ limit: 200 });
+      assert.equal(defaultHydrated.length, 200);
+      assert.equal(
+        defaultHydrated[0]?.thread_key,
+        'feishu:oc_old_open',
+        'R27 P1-14: open decision card MUST sort ahead of 205 newer done cards in default hydration window',
+      );
+
+      // 2. P1-8: Execute a real `meego.comment` write, simulate crash mid-Undo (`status: 'undoing'`), recover on startup, and verify reconciliation!
+      let checkCommentCalled = 0;
+      let deleteCommentCalled = 0;
+      const { runner } = makeMockRunner((_cmd, args) => {
+        if (args.includes('comment') && !args.includes('check-comment') && !args.includes('delete-comment')) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, comment_id: 'c_99' }),
+            stderr: '',
+          };
+        }
+        if (args.includes('check-comment')) {
+          checkCommentCalled += 1;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, exists: false, comment_id: 'c_99' }),
+            stderr: '',
+          };
+        }
+        if (args.includes('delete-comment')) {
+          deleteCommentCalled += 1;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, deleted: true, comment_id: 'c_99' }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: '{}', stderr: '' };
+      });
+      const executor = new ActionExecutor({
+        db,
+        cards,
+        bus,
+        repos,
+        triggers,
+        runner,
+      });
+
+      const commentCard = await cards.upsert({
+        thread_key: 'meego:issue:99',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['评论 Meego'],
+        buttons: [
+          {
+            id: 'comment',
+            label: '发评论',
+            primary: true,
+            ops: [
+              {
+                op: 'meego.comment',
+                params: { url: 'https://meego.feishu.cn/p/issue/detail/99', text: '根因已确认' },
+              },
+            ],
+          },
+        ],
+      });
+      const execRes = await executor.execute({
+        thread_key: commentCard.thread_key,
+        choice: 'comment',
+        payload_sha: commentCard.payload_sha,
+      });
+      assert.equal(execRes.ok, true);
+      const ledgerId = execRes.ledger_id!;
+      const savedLedger = db.getLedger(ledgerId)!;
+      const descId = savedLedger.undo?.[0]?.id ?? 'undo_0_meego.comment';
+
+      const claimedBeforeCrash = db.claimUndoDescriptor(ledgerId, descId);
+      assert.equal(claimedBeforeCrash.claimed, true);
+
+      // Recover on startup!
+      const recovered = db.recoverOrphanedUndoDescriptors();
+      assert.equal(recovered.length, 1);
+      assert.equal(
+        recovered[0]?.outcome,
+        'unknown',
+        'R27 P1-8: recovered stranded undo MUST preserve uncertainty (outcome=unknown)',
+      );
+      assert.equal(recovered[0]?.receipt?.undo_uncertain, true);
+
+      // Retrying `executor.undo(ledgerId)` after restart MUST NOT return `undo_in_progress` — it reconciles via `check-comment`!
+      const undoAfterRestart = await executor.undo(ledgerId);
+      assert.notEqual(undoAfterRestart.error, 'undo_in_progress');
+      assert.equal(undoAfterRestart.ok, true);
+      assert.equal(checkCommentCalled, 1, 'R27 P1-8: recovered uncertain Meego undo MUST run check-comment first');
+      assert.equal(deleteCommentCalled, 0, 'already-deleted remote comment MUST reconcile cleanly without duplicate delete');
+      assert.equal(db.getLedger(ledgerId)?.outcome, 'undone');
+
+      // 3. P1-13: Verify `/api/health` includes configured `meeting.apps` without requiring TCP socket bind
+      const srv = createSpyServer({
+        db,
+        bus,
+        cards,
+        attention,
+        executor,
+        meetingApps: triggers.meeting.apps,
+      });
+      let capturedBody = '';
+      let capturedStatus = 0;
+      const fakeReq = Object.assign(new EventEmitter(), {
+        method: 'GET',
+        url: '/api/health',
+        headers: {},
+      });
+      const fakeRes = Object.assign(new EventEmitter(), {
+        writableEnded: false,
+        destroyed: false,
+        writeHead(status: number) {
+          capturedStatus = status;
+        },
+        end(body?: string) {
+          capturedBody = body ?? '';
+          this.writableEnded = true;
+        },
+      });
+      srv.server.emit('request', fakeReq, fakeRes);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(capturedStatus, 200);
+      const healthJson = JSON.parse(capturedBody) as { meeting?: { apps?: string[] } };
+      assert.deepEqual(healthJson.meeting?.apps, ['Microsoft Teams', 'Lark']);
+
+      // 4. P1-15: Verify `renderLaunchAgentPlist` generates portable checkout/home/node paths!
+      const scriptUrl = new URL('../../scripts/render-launchagent.mjs', import.meta.url).href;
+      const { renderLaunchAgentPlist } = (await import(scriptUrl)) as {
+        renderLaunchAgentPlist: (opts: {
+          repoRoot: string;
+          stateDir: string;
+          nodeBin: string;
+        }) => { xml: string };
+      };
+      const rendered = renderLaunchAgentPlist({
+        repoRoot: '/opt/alice/aiu-spy-checkout',
+        stateDir: '/Users/alice/.aiu-spy',
+        nodeBin: '/Users/alice/.fnm/node-v24/bin/node',
+      });
+      assert.equal(rendered.xml.includes('/Users/bytedance'), false, 'R27 P1-15: rendered plist MUST NOT contain hardcoded author paths');
+      assert.match(rendered.xml, /\/opt\/alice\/aiu-spy-checkout\/engine\/dist\/src\/main\.js/);
+      assert.match(rendered.xml, /\/Users\/alice\/\.aiu-spy\/logs\/engine\.stdout\.log/);
+      assert.match(rendered.xml, /\/Users\/alice\/\.fnm\/node-v24\/bin\/node/);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

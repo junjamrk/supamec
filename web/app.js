@@ -1427,7 +1427,7 @@ async function refreshHealth() {
 }
 
 async function refreshCards() {
-  const data = await apiJson('/api/cards');
+  const data = await apiJson('/api/cards?limit=500');
   const list = Array.isArray(data) ? data : data?.cards || [];
   if (data?.badge) {
     state.badge = { ...state.badge, ...data.badge };

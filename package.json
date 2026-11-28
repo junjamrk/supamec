@@ -9,9 +9,10 @@
   },
   "main": "engine/dist/src/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node engine/scripts/render-launchagent.mjs --no-mkdir",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node engine/dist/src/main.js",
+    "launchd:render": "node engine/scripts/render-launchagent.mjs",
     "test": "npm run build && node --test engine/dist/test/*.test.js",
     "test:ear": "python3 -m unittest discover -s ear/tests -v",
     "test:scripts": "python3 -m unittest discover -s engine/scripts -v",

@@ -39,7 +39,7 @@ services:
       meego_modules: ["下单页"]
       keywords: ["白屏", "sku"]
     test_cmd: "pnpm test"
-    focused_test_cmd: "pnpm vitest run {{file}} -t '{{test_name}}'"
+    focused_test_cmd: "pnpm vitest run --reporter=verbose {{file}} -t '{{test_name}}'"
     lint_cmd: "pnpm lint && pnpm typecheck"
     skills: [diagnosing-bugs, tdd, code-review, pr]
     meego:

@@ -1277,8 +1277,12 @@ export class SpyDb {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = filter?.limit ?? 200;
     params.push(limit);
+    // R27 P1-14: Always prioritize `state = 'open'` cards ahead of completed/collapsed history so
+    // an older open decision is NEVER evicted from the default `/api/cards` hydration window!
     const rows = this.db
-      .prepare(`SELECT * FROM cards ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .prepare(
+        `SELECT * FROM cards ${where} ORDER BY CASE WHEN state = 'open' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT ?`,
+      )
       .all(...params) as SqlRow[];
     return rows.map((r) => this.mapCard(r));
   }
@@ -1881,12 +1885,65 @@ export class SpyDb {
         if (result.receipt) target.undo_receipt = result.receipt;
       } else {
         target.undone = false;
-        target.status = 'pending';
+        // R27 P1-8: Never regress a previously uncertain undo descriptor back to `'pending'`!
+        target.status = target.undo_state === 'uncertain' ? 'uncertain' : 'pending';
       }
       this.db
         .prepare('UPDATE ledger SET undo = ? WHERE id = ?')
         .run(JSON.stringify(list), ledgerId);
       return list;
+    });
+  }
+
+  /**
+   * R27 P1-8: Reconciles any `status: 'undoing'` descriptors stranded by a mid-I/O engine crash/restart!
+   * Converts orphaned `'undoing'` descriptors to `'uncertain'` (`undo_state = 'uncertain'`) and elevates
+   * the parent ledger entry to `outcome = 'unknown'` (`receipt.undo_uncertain = true`) so uncertainty
+   * about whether the external reversal committed is preserved AND future Undo attempts are not stuck
+   * behind `'undo_in_progress'`.
+   */
+  recoverOrphanedUndoDescriptors(): LedgerRecord[] {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare("SELECT * FROM ledger WHERE undo IS NOT NULL AND undo LIKE '%\"undoing\"%'")
+        .all() as SqlRow[];
+      const recovered: LedgerRecord[] = [];
+      for (const row of rows) {
+        const ledger = this.mapLedger(row);
+        if (!ledger.undo || ledger.undo.length === 0) continue;
+        let touched = false;
+        const nextList = ledger.undo.map((d, idx) => {
+          const item: StatefulUndoDescriptor = {
+            ...(d as StatefulUndoDescriptor),
+            id: d.id ?? `undo_${idx}_${d.op}`,
+          };
+          if (item.status === 'undoing' && !item.undone && !item.irreversible) {
+            touched = true;
+            item.status = 'uncertain';
+            item.undo_state = 'uncertain';
+            item.undo_receipt = {
+              ...(item.undo_receipt ?? {}),
+              interrupted_on_restart: true,
+            };
+          }
+          return item;
+        });
+        if (!touched) continue;
+        const prevReceipt = ledger.receipt ?? {};
+        const forwardWasUnknown =
+          ledger.outcome === 'unknown' && prevReceipt.undo_only_unknown !== true;
+        const nextReceipt: Record<string, unknown> = {
+          ...prevReceipt,
+          undo_uncertain: true,
+          ...(forwardWasUnknown ? {} : { undo_only_unknown: true }),
+        };
+        this.db
+          .prepare('UPDATE ledger SET outcome = ?, receipt = ?, undo = ? WHERE id = ?')
+          .run('unknown', JSON.stringify(nextReceipt), JSON.stringify(nextList), ledger.id);
+        const updated = this.getLedger(ledger.id);
+        if (updated) recovered.push(updated);
+      }
+      return recovered;
     });
   }
 

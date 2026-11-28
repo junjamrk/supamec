@@ -43,6 +43,7 @@ import {
 import {
   FeishuSensor,
   extractLarkPagination,
+  parseSocAlertMessage,
   type IncomingReplyEvent,
   type ParsedMeegoPush,
   type ParsedSocAlert,
@@ -15448,6 +15449,426 @@ test('Round 26 R4-02: fails closed on raw unisolated TAP, respects user PATH nod
       assert.ok(elapsedMs < 450, `R4-02 P1 #5: timeout MUST stop shim + child node promptly (<450ms), took ${elapsedMs.toFixed(0)}ms`);
       assert.equal(rTimeout.stdout.includes('LATE_AFTER_DEADLINE'), false, 'R4-02 P1 #5: child node MUST NOT print after deadline');
       assert.equal(validateGreenTestExecution(rTimeout, 'slow', { mode: 'focused' }).ok, false);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 60. Round 27 Full-Repo Review Regression Suite (P0-1, P1-1..P1-7, P1-9, P1-11, P1-12 & skill alias) ───
+
+test('Round 27: blocks firing SOC unresolved false-recovery, escalates SIGKILL to surviving TERM-ignoring grandchildren, handles single/double-quoted shell placeholders, captures process.execPath Node test-driver TAP, supports Vitest unparenthesized timing & pending-order titles, rejects interrupted red TAP, respects allow_local_caller:false, merges DB+JSONL transcripts, retries failed clock preload, and inlines grilling alias', async () => {
+  const tmp = createTempDir('r27-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 60a. P0-1: Firing SOC alert with `错误：unresolved dependency` MUST stay `recovered: false, is_p0: true`!
+    {
+      const firingUnresolved = parseSocAlertMessage(
+        {
+          message_id: 'om_soc_r27_1',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n状态：FIRING\n错误：unresolved dependency in auth upstream',
+          create_time: 1_764_210_000_000,
+        },
+        triggers.soc,
+      );
+      assert.equal(firingUnresolved.recovered, false, 'R27 P0-1: `unresolved dependency` MUST NOT classify firing alert as recovered');
+      assert.equal(firingUnresolved.is_p0, true, 'R27 P0-1: firing RC_BLOCK_LOGIN_1 alert MUST remain P0');
+
+      // Even with legacy `recovered: "已恢复|RESOLVED"` config, `unresolved` + `FIRING` stays firing, while real `[RESOLVED]` recovers!
+      const legacySocCfg = {
+        ...triggers.soc,
+        parser: { ...triggers.soc.parser, recovered: '已恢复|RESOLVED' },
+      };
+      const legacyCheck = parseSocAlertMessage(
+        {
+          message_id: 'om_soc_r27_2',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n错误：unresolved dependency',
+          create_time: 1_764_210_001_000,
+        },
+        legacySocCfg,
+      );
+      assert.equal(legacyCheck.recovered, false);
+      assert.equal(legacyCheck.is_p0, true);
+
+      const genuineResolved = parseSocAlertMessage(
+        {
+          message_id: 'om_soc_r27_3',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: '[RESOLVED] 规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n错误：unresolved dependency',
+          create_time: 1_764_210_002_000,
+        },
+        legacySocCfg,
+      );
+      assert.equal(genuineResolved.recovered, true);
+      assert.equal(genuineResolved.is_p0, false);
+    }
+
+    // 60b. P1-3: Shell prefix + single-quoted `'^{{test_name}}$'` AND double-quoted `"^{{test_name}}$"` preserve exact regex!
+    {
+      const subDir = join(tmp, 'backend');
+      mkdirSync(subDir, { recursive: true });
+      const dumpScript = join(subDir, 'dump-args.mjs');
+      writeFileSync(dumpScript, 'console.log(JSON.stringify(process.argv.slice(2)));\n', 'utf8');
+
+      const rSingle = await executeParameterizedCommand(
+        cmd,
+        "cd backend && node dump-args.mjs ./{{pkg}} -run '^{{test_name}}$' -count=1",
+        { pkg: 'cart', test_name: 'TestCart' },
+        tmp,
+      );
+      assert.equal(rSingle.code, 0);
+      assert.deepEqual(JSON.parse(rSingle.stdout.trim()), ['./cart', '-run', '^TestCart$', '-count=1']);
+
+      const rDouble = await executeParameterizedCommand(
+        cmd,
+        'cd backend && node dump-args.mjs "./{{pkg}}" -run "^{{test_name}}$"',
+        { pkg: 'cart', test_name: 'TestCart $(not_run)' },
+        tmp,
+      );
+      assert.equal(rDouble.code, 0);
+      assert.deepEqual(JSON.parse(rDouble.stdout.trim()), ['./cart', '-run', '^TestCart $(not_run)$']);
+    }
+
+    // 60c. P1-4: `node test-driver.mjs {{file}}` spawning `process.execPath` with `--test` captures private TAP on BOTH Red and Green!
+    {
+      const driverPath = join(tmp, 'test-driver.mjs');
+      writeFileSync(
+        driverPath,
+        [
+          'import { spawnSync } from "node:child_process";',
+          'const target = process.argv[2];',
+          'const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", target], { stdio: "inherit" });',
+          'process.exit(r.status ?? 1);',
+        ].join('\n'),
+        'utf8',
+      );
+      const redTarget = join(tmp, 'r27-driver-red.test.mjs');
+      writeFileSync(
+        redTarget,
+        'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("checkout", () => { assert.equal(1, 2); });\n',
+        'utf8',
+      );
+      const rDriverRed = await executeParameterizedCommand(
+        cmd,
+        'node test-driver.mjs {{file}}',
+        { file: redTarget },
+        tmp,
+      );
+      assert.notEqual(rDriverRed.code, 0);
+      assert.equal((rDriverRed.structuredTapReports?.length ?? 0) >= 1, true, 'R27 P1-4: process.execPath driver MUST capture structuredTapReports on red');
+      assert.equal(validateRedTestFailure(rDriverRed, 'checkout').ok, true, 'R27 P1-4: process.execPath driver red failure MUST pass validateRedTestFailure');
+
+      const greenTarget = join(tmp, 'r27-driver-green.test.mjs');
+      writeFileSync(
+        greenTarget,
+        'import { test } from "node:test";\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rDriverGreen = await executeParameterizedCommand(
+        cmd,
+        'node test-driver.mjs {{file}}',
+        { file: greenTarget },
+        tmp,
+      );
+      assert.equal(rDriverGreen.code, 0);
+      assert.equal((rDriverGreen.structuredTapReports?.length ?? 0) >= 1, true, 'R27 P1-4: process.execPath driver MUST capture structuredTapReports on green');
+      assert.equal(validateGreenTestExecution(rDriverGreen, 'checkout', { mode: 'focused' }).ok, true);
+      assert.equal(validateGreenTestExecution(rDriverGreen, undefined, { mode: 'full' }).ok, true);
+    }
+
+    // 60d. P1-5, P1-6 & P1-7: Vitest unparenthesized `3ms` + breadcrumb `>` + auto `--reporter=verbose`, `"creates a pending order"` title, and interrupted private TAP red rejection!
+    {
+      // P1-5: Vitest red `× target 3ms` & green `✓ src/cart.test.ts > target 2ms`
+      const vitestRedOut = ' FAIL  src/cart.test.ts > target\n   × target 3ms\n Tests  1 failed (1)\n';
+      assert.equal(validateRedTestFailure({ code: 1, stdout: vitestRedOut, stderr: '' }, 'target').ok, true, 'R27 P1-5: Vitest `× target 3ms` MUST pass red gate');
+
+      const vitestGreenVerbose = ' ✓ src/cart.test.ts > checkout > target 4ms\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n';
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: vitestGreenVerbose, stderr: '' }, 'target', { mode: 'focused' }).ok, true, 'R27 P1-5: Vitest verbose breadcrumb `✓ ... > target 4ms` MUST pass focused green');
+
+      // Verify `pnpm vitest run {{file}} -t '{{test_name}}'` auto-injects `--reporter=verbose`
+      const seenVitestArgs: string[][] = [];
+      const mockVitestCmd: CommandRunner = {
+        async run(_c, args) {
+          seenVitestArgs.push(args);
+          return { code: 0, stdout: vitestGreenVerbose, stderr: '' };
+        },
+      };
+      await executeParameterizedCommand(
+        mockVitestCmd,
+        "pnpm vitest run {{file}} -t '{{test_name}}'",
+        { file: 'src/cart.test.ts', test_name: 'target' },
+        tmp,
+      );
+      assert.ok(seenVitestArgs[0]?.includes('--reporter=verbose'), 'R27 P1-5: pnpm vitest run without --reporter MUST auto-inject --reporter=verbose');
+
+      // P1-6: Test title containing `"pending"` / `"todo"` (`creates a pending order`) MUST NOT be misclassified as skipped!
+      const pendingTitleRed = '  ✕ creates a pending order (3 ms)\nTests: 1 failed, 1 total\n';
+      const pendingTitleGreen = '  ✓ creates a pending order (2 ms)\nTests: 1 passed, 1 total\n';
+      assert.equal(validateRedTestFailure({ code: 1, stdout: pendingTitleRed, stderr: '' }, 'creates a pending order').ok, true, 'R27 P1-6: `✕ creates a pending order` MUST pass red gate');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pendingTitleGreen, stderr: '' }, 'creates a pending order', { mode: 'focused' }).ok, true, 'R27 P1-6: `✓ creates a pending order` MUST pass focused green gate');
+      // Genuine `○` / `↓` skipped row STILL rejected!
+      const genuineSkipped = '  ○ creates a pending order\nTests: 1 skipped, 1 total\n';
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: genuineSkipped, stderr: '' }, 'creates a pending order', { mode: 'focused' }).ok, false);
+
+      // P1-7: Interrupted private TAP report (ending before root `1..N` plan and summary) MUST be rejected on Red!
+      const interruptedPrivateRedTap = [
+        'TAP version 13',
+        '# Subtest: checkout',
+        'not ok 1 - checkout',
+        '  ---',
+        '  duration_ms: 1.1',
+        "  type: 'test'",
+        "  failureType: 'testCodeFailure'",
+        '  ...',
+      ].join('\n');
+      assert.equal(
+        validateRedTestFailure(
+          { code: 1, stdout: '', stderr: '', structuredTapReports: [interruptedPrivateRedTap] },
+          'checkout',
+        ).ok,
+        false,
+        'R27 P1-7: interrupted private TAP report lacking root plan & summary MUST fail red gate',
+      );
+    }
+
+    // 60e. P1-9, P1-11, P1-12 & `grilling` skill alias:
+    {
+      // P1-9: `allow_local_caller: false` with empty `user_key` & `requester_email` MUST NOT pass `--allow-local-caller`!
+      const seenMeegoCalls: string[][] = [];
+      const meegoCmd: CommandRunner = {
+        async run(_c, args) {
+          seenMeegoCalls.push(args);
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, id: '101', title: 'Bug', status: 'OPEN', assignees: ['ou_me'] }),
+            stderr: '',
+          };
+        },
+      };
+      const strictTriggers = makeBaseTriggers();
+      strictTriggers.meego.allow_local_caller = false;
+      delete strictTriggers.meego.user_key;
+      delete strictTriggers.meego.requester_email;
+
+      const fakeVendor = join(tmp, 'vendor-r27');
+      mkdirSync(join(fakeVendor, 'meego'), { recursive: true });
+      writeFileSync(join(fakeVendor, 'meego', 'fetch_meego_context.py'), '# stub\n', 'utf8');
+
+      const clockStrict = new ClockSensor({
+        triggers: strictTriggers,
+        cmd: meegoCmd,
+        vendorDir: fakeVendor,
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          listOpenMeegoCards: () => [
+            {
+              thread_key: 'meego:issue:101',
+              job_id: 'j_101',
+              type: 'ready',
+              channel: 'decide',
+              lines: ['Bug'],
+              buttons: [],
+              links: {},
+              codex_thread: null,
+              payload_sha: 'sha_101',
+              state: 'open',
+              feishu_msg_id: null,
+              grant_offer: false,
+              detail: { scenario: 's3_meego', meego_url: 'https://meego.feishu.cn/p/issue/detail/101' },
+              updated_at: 1_000,
+            },
+          ],
+          collapseCard: () => {},
+          listWaits: () => [],
+          updateWaitNudged: () => {},
+          deleteWait: () => {},
+          getCardByJobId: () => null,
+          upsertCard: (c) => c as unknown as Card,
+        },
+      });
+      await clockStrict.tick();
+      assert.equal(seenMeegoCalls.length, 1);
+      assert.equal(
+        seenMeegoCalls[0]!.includes('--allow-local-caller'),
+        false,
+        'R27 P1-9: allow_local_caller:false MUST NOT append --allow-local-caller',
+      );
+
+      // P1-12: Transient `onMeetingPreload` failure leaves cursor unset so next tick retries and succeeds!
+      const cursors = new Map<string, string>();
+      let preloadAttempts = 0;
+      const nowPreload = 1_764_210_000_000;
+      const clockRetry = new ClockSensor({
+        triggers,
+        now: () => nowPreload,
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => {
+            cursors.set(k, v);
+          },
+          fetchUpcomingMeetings: async () => [
+            {
+              id: 'mtg_retry_1',
+              title: '架构评审',
+              start_time: nowPreload + 5 * 60_000,
+            },
+          ],
+          onMeetingPreload: async () => {
+            preloadAttempts += 1;
+            if (preloadAttempts === 1) {
+              throw new Error('transient disk/network error');
+            }
+          },
+          listOpenMeegoCards: () => [],
+          collapseCard: () => {},
+          listWaits: () => [],
+          updateWaitNudged: () => {},
+          deleteWait: () => {},
+          getCardByJobId: () => null,
+          upsertCard: (c) => c as unknown as Card,
+        },
+      });
+      const tick1 = await clockRetry.tick();
+      assert.deepEqual(tick1.preloadedMeetings, []);
+      assert.equal(cursors.has('clock:preload:mtg_retry_1'), false, 'R27 P1-12: failed preload MUST NOT persist cursor');
+      const tick2 = await clockRetry.tick();
+      assert.deepEqual(tick2.preloadedMeetings, ['mtg_retry_1'], 'R27 P1-12: second tick MUST retry and preload meeting');
+
+      // P1-11: `MeetingJobRunner.generatePostMeetingDigest` merges 1 SQLite turn + 2 `transcript.jsonl` turns!
+      const mtgRoot = join(tmp, 'meetings');
+      const mtgDir = join(mtgRoot, 'mtg_merge_1');
+      mkdirSync(mtgDir, { recursive: true });
+      writeFileSync(
+        join(mtgDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ meeting_id: 'mtg_merge_1', track: 'them', text: '第一句已入库', confidence: 0.95, started_at: 1000, ended_at: 2000 }),
+          JSON.stringify({ meeting_id: 'mtg_merge_1', track: 'me', text: '第二句仅在本地JSONL', confidence: 0.96, started_at: 3000, ended_at: 4000 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      let digestPromptSeen = '';
+      const mtgRunner = new MeetingJobRunner({
+        triggers,
+        meetingsDir: mtgRoot,
+        notifier: {
+          sendInterruptCard: async () => null,
+          patchCard: async () => true,
+          sendWatchNudge: async () => true,
+          sendDigestMessage: async () => true,
+        },
+        codex: {
+          exec: async <T>(opts: CodexExecOptions): Promise<CodexExecResult<T>> => {
+            digestPromptSeen = opts.prompt;
+            return {
+              ok: true,
+              threadId: 'th_mtg_r27',
+              rawText: '{}',
+              output: {
+                title: '架构评审',
+                summary: '结论明确',
+                decisions: ['采用方案A'],
+                action_items: [],
+                open_questions: [],
+                group_message_draft: '纪要草稿',
+              } as unknown as T,
+            };
+          },
+          resume: async () => ({ ok: false, threadId: null, output: null, rawText: '' }),
+        },
+        ports: {
+          upsertCard: (input) =>
+            ({
+              ...input,
+              links: input.links ?? {},
+              codex_thread: input.codex_thread ?? null,
+              payload_sha: 'sha_mtg',
+              state: 'open',
+              feishu_msg_id: null,
+              grant_offer: false,
+              detail: input.detail ?? {},
+              updated_at: Date.now(),
+            }) as Card,
+          getTranscripts: () => [
+            {
+              meeting_id: 'mtg_merge_1',
+              track: 'them',
+              text: '第一句已入库',
+              confidence: 0.95,
+              started_at: 1000,
+              ended_at: 2000,
+            },
+          ],
+        },
+      });
+      await mtgRunner.generatePostMeetingDigest('mtg_merge_1');
+      assert.match(digestPromptSeen, /第一句已入库/);
+      assert.match(digestPromptSeen, /第二句仅在本地JSONL/, 'R27 P1-11: digest MUST include turns from transcript.jsonl even when SQLite has 1 turn');
+
+      // Skill alias `grill-with-docs` -> `grilling`:
+      const aliasSkillsDir = join(tmp, 'skills-alias');
+      mkdirSync(join(aliasSkillsDir, 'grilling'), { recursive: true });
+      writeFileSync(join(aliasSkillsDir, 'grilling', 'SKILL.md'), 'Walk the design tree in rounds.', 'utf8');
+      const aliasCodex = new CodexRunner({ skillsDir: aliasSkillsDir });
+      const inlinedAlias = aliasCodex.inlineSkills('Start spec grill', ['grill-with-docs']);
+      assert.match(inlinedAlias, /Walk the design tree in rounds\./);
+    }
+
+    // 60f. P1-1 & P1-2: `createDefaultCommandRunner` AND `CodexRunner` keep `SIGKILL` group escalation armed when leader exits early leaving a TERM-ignoring child!
+    {
+      const pidFile = join(tmp, 'term-ignoring-child.pid');
+      const realRunner = createDefaultCommandRunner();
+      const res = await realRunner.run(
+        'sh',
+        [
+          '-c',
+          [
+            `${JSON.stringify(process.execPath)} -e '`,
+            'const fs = require("node:fs");',
+            'process.on("SIGTERM", () => {});',
+            `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+            'setInterval(() => {}, 1000);',
+            "' </dev/null >/dev/null 2>&1 &",
+            'while [ ! -f ' + JSON.stringify(pidFile) + ' ]; do sleep 0.02; done',
+            'sleep 10',
+          ].join('\n'),
+        ],
+        { cwd: tmp, timeoutMs: 200 },
+      );
+      assert.equal(res.timedOut, true);
+      const survivorPid = Number(readFileSync(pidFile, 'utf8').trim());
+      assert.ok(survivorPid > 0);
+      try {
+        // Wait up to 5.4s for the 5.0s `KILL_GRACE_MS` group `SIGKILL` escalation to reap the TERM-ignoring child!
+        const deadline = Date.now() + 5_500;
+        let alive = true;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(survivorPid, 0);
+          } catch {
+            alive = false;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(alive, false, `R27 P1-1: TERM-ignoring child (pid=${survivorPid}) MUST be killed by group SIGKILL escalation after leader closes`);
+      } finally {
+        try {
+          process.kill(survivorPid, 'SIGKILL');
+        } catch {
+          // already dead
+        }
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
