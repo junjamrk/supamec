@@ -379,18 +379,56 @@ export class CardStore {
       } catch {
         patchOk = false;
       }
+      // R42 P1-12: Re-read canonical card, epoch, and pending compensating map AFTER `await this.notifier.patchCard`
+      // so an already-running Gen-1 `open` patch that resolves AFTER rollover to Gen-2 NEVER deletes or overwrites
+      // the newer `collapsed` rollover patch!
+      const postCanonical = this.db.getCard(threadKey);
+      const postEpochMatches = this.getRemoteBindingEpoch(threadKey) === queuedEpoch;
+      const postGenMatches =
+        !snapshotAtQueue ||
+        (snapshotAtQueue.detail.episode_gen ?? null) === (postCanonical?.detail.episode_gen ?? null);
+      const stillBoundToSameGeneration =
+        Boolean(postCanonical) &&
+        postEpochMatches &&
+        postGenMatches &&
+        postCanonical!.feishu_msg_id === feishuMsgId;
+
       if (patchOk) {
         const latest = this.readPendingCompensatingPatches();
-        if (latest[feishuMsgId] && (isCompensatingTarget || latest[feishuMsgId]?.payload_sha === targetCard.payload_sha)) {
+        const latestEntry = latest[feishuMsgId];
+        if (
+          latestEntry &&
+          latestEntry.state === targetCard.state &&
+          computeFeishuRenderSignature(latestEntry) === computeFeishuRenderSignature(targetCard)
+        ) {
           delete latest[feishuMsgId];
           this.writePendingCompensatingPatches(latest);
         }
       } else {
-        // R41 P1-14: Persist failed patch target for retry on future ticks!
+        // R41 P1-14 & R42 P1-12: Persist failed patch target for retry on future ticks WITHOUT clobbering
+        // a `collapsed` rollover compensating entry with a stale `open` target!
         const latest = this.readPendingCompensatingPatches();
-        if (!latest[feishuMsgId] || isCompensatingTarget || canonical?.feishu_msg_id === feishuMsgId) {
+        const existingPending = latest[feishuMsgId];
+        if (stillBoundToSameGeneration && postCanonical) {
+          latest[feishuMsgId] = postCanonical;
+          this.writePendingCompensatingPatches(latest);
+        } else if (isCompensatingTarget && targetCard.state !== 'open') {
           latest[feishuMsgId] = targetCard;
           this.writePendingCompensatingPatches(latest);
+        } else if (!existingPending) {
+          const fallbackComp =
+            targetCard.state !== 'open'
+              ? targetCard
+              : this.buildSupersededCompensatingCard(
+                  threadKey,
+                  feishuMsgId,
+                  queuedEpoch,
+                  snapshotAtQueue?.detail.episode_gen ?? targetCard.detail.episode_gen,
+                );
+          if (fallbackComp) {
+            latest[feishuMsgId] = fallbackComp;
+            this.writePendingCompensatingPatches(latest);
+          }
         }
       }
     });
@@ -815,7 +853,21 @@ export class CardStore {
         return { attached: false, superseded: false, card: current };
       }
       this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
-      return { attached: true, superseded: false, card: this.db.getCard(threadKey) };
+      const attachedCard = this.db.getCard(threadKey);
+      if (attachedCard && this.notifier) {
+        const currentRenderSig = computeFeishuRenderSignature(attachedCard);
+        const needsDurablePatch =
+          !sentPayloadShaOrSig ||
+          (sentPayloadShaOrSig.startsWith('sig:')
+            ? currentRenderSig !== sentPayloadShaOrSig
+            : attachedCard.state !== 'open' || attachedCard.payload_sha !== sentPayloadShaOrSig);
+        if (needsDurablePatch) {
+          const latest = this.readPendingCompensatingPatches();
+          latest[feishuMsgId] = attachedCard;
+          this.writePendingCompensatingPatches(latest);
+        }
+      }
+      return { attached: true, superseded: false, card: attachedCard };
     });
     if (!attachOutcome.attached) {
       if (attachOutcome.superseded && this.notifier) {
@@ -1117,13 +1169,14 @@ export class CardStore {
         : undefined);
     if (snap) {
       const priorWasRecovered = snap.detail.alert_recovered === true;
-      return priorWasRecovered
+      const built: Card = priorWasRecovered
         ? snap.state !== 'open'
-          ? snap
+          ? { ...snap, feishu_msg_id: feishuMsgId || snap.feishu_msg_id }
           : {
               ...snap,
               state: 'collapsed',
               buttons: [],
+              feishu_msg_id: feishuMsgId || snap.feishu_msg_id,
               detail: {
                 ...snap.detail,
                 alert_recovered: true,
@@ -1134,6 +1187,7 @@ export class CardStore {
             ...snap,
             state: 'collapsed',
             buttons: [],
+            feishu_msg_id: feishuMsgId || snap.feishu_msg_id,
             detail: {
               ...snap.detail,
               alert_recovered: false,
@@ -1143,9 +1197,13 @@ export class CardStore {
                   : '已更新至新一轮告警卡片',
             },
           };
+      return {
+        ...built,
+        payload_sha: computeFeishuRenderSignature(built),
+      };
     }
     if (!curCard) return null;
-    return {
+    const fallbackBuilt: Card = {
       ...curCard,
       type: 'report',
       channel: 'digest',
@@ -1159,6 +1217,10 @@ export class CardStore {
         alert_recovered: false,
         collapse_reason: '已更新至新一轮告警卡片',
       },
+    };
+    return {
+      ...fallbackBuilt,
+      payload_sha: computeFeishuRenderSignature(fallbackBuilt),
     };
   }
 

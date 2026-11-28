@@ -5068,19 +5068,39 @@ export class FixJobRunner {
     bypassCap: boolean,
     opts: CodexExecOptions,
   ): Promise<CodexExecResult<T>> {
-    if (this.ports.tryConsumeCodexRun) {
-      const claim = this.ports.tryConsumeCodexRun(jobId, threadKey, { bypassCap });
-      if (!claim.allowed) {
-        return {
-          ok: false,
-          threadId: null,
-          output: null,
-          rawText: '',
-          error: `daily_codex_cap_reached:${claim.used}/${claim.cap}`,
-        };
+    // R42 P1-04: Charge EVERY Codex invocation attempt (including timeout retries) against `tryConsumeCodexRun`!
+    const maxRetries = opts.disableRetry ? 0 : (opts.maxRetries ?? 1);
+    let lastRes: CodexExecResult<T> | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (this.ports.tryConsumeCodexRun) {
+        const claim = this.ports.tryConsumeCodexRun(jobId, threadKey, { bypassCap });
+        if (!claim.allowed) {
+          return {
+            ok: false,
+            threadId: lastRes?.threadId ?? null,
+            output: null,
+            rawText: lastRes?.rawText ?? '',
+            timedOut: lastRes?.timedOut,
+            error: `daily_codex_cap_reached:${claim.used}/${claim.cap}`,
+          };
+        }
+      }
+      const res = await this.codex.exec<T>({ ...opts, disableRetry: true, maxRetries: 0 });
+      lastRes = res;
+      if (res.ok || !res.timedOut) {
+        return res;
       }
     }
-    return this.codex.exec<T>(opts);
+    return (
+      lastRes ?? {
+        ok: false,
+        threadId: null,
+        output: null,
+        rawText: '',
+        timedOut: true,
+        error: 'codex exec stalled after retry',
+      }
+    );
   }
 
   private async resumeBudgetedCodex<T = unknown>(
@@ -5089,19 +5109,38 @@ export class FixJobRunner {
     bypassCap: boolean,
     opts: CodexResumeOptions,
   ): Promise<CodexExecResult<T>> {
-    if (this.ports.tryConsumeCodexRun) {
-      const claim = this.ports.tryConsumeCodexRun(jobId, threadKey, { bypassCap });
-      if (!claim.allowed) {
-        return {
-          ok: false,
-          threadId: opts.threadId,
-          output: null,
-          rawText: '',
-          error: `daily_codex_cap_reached:${claim.used}/${claim.cap}`,
-        };
+    const maxRetries = opts.disableRetry ? 0 : 1;
+    let lastRes: CodexExecResult<T> | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (this.ports.tryConsumeCodexRun) {
+        const claim = this.ports.tryConsumeCodexRun(jobId, threadKey, { bypassCap });
+        if (!claim.allowed) {
+          return {
+            ok: false,
+            threadId: lastRes?.threadId ?? opts.threadId,
+            output: null,
+            rawText: lastRes?.rawText ?? '',
+            timedOut: lastRes?.timedOut,
+            error: `daily_codex_cap_reached:${claim.used}/${claim.cap}`,
+          };
+        }
+      }
+      const res = await this.codex.resume<T>({ ...opts, disableRetry: true });
+      lastRes = res;
+      if (res.ok || !res.timedOut) {
+        return res;
       }
     }
-    return this.codex.resume<T>(opts);
+    return (
+      lastRes ?? {
+        ok: false,
+        threadId: opts.threadId,
+        output: null,
+        rawText: '',
+        timedOut: true,
+        error: 'codex resume stalled after retry',
+      }
+    );
   }
 
   private async verifyRedLocks(
@@ -5191,7 +5230,8 @@ export class FixJobRunner {
         currentDiff.diff,
       ].join('\n');
 
-      const bypassCap = Boolean(input.bypassDailyCap?.() ?? (input.scenario === 's5_spec'));
+      // R42 P1-05: Only P0 alerts (`input.bypassDailyCap?.() === true`) bypass `codex_runs_per_day`!
+      const bypassCap = Boolean(input.bypassDailyCap?.());
       const [stdReview, specReview] = await Promise.all([
         this.execBudgetedCodex<ReviewAxisOutput>(input.jobId, input.threadKey, bypassCap, {
           cwd: input.worktreePath,
@@ -5390,8 +5430,8 @@ export class FixJobRunner {
     ].join('\n');
 
     const redSkills = ['tdd', ...(input.extraSkills ?? [])];
-    const isExemptFromCap = (): boolean =>
-      Boolean(input.bypassDailyCap?.() ?? (input.scenario === 's5_spec'));
+    // R42 P1-05: `s5_spec` MUST honor `codex_runs_per_day` inside `FixJobRunner` unless explicitly exempted!
+    const isExemptFromCap = (): boolean => Boolean(input.bypassDailyCap?.());
     const redRes = await this.execBudgetedCodex<RedTestOutput>(input.jobId, input.threadKey, isExemptFromCap(), {
       cwd: input.worktreePath,
       sandbox: 'workspace-write',
@@ -6251,6 +6291,7 @@ export class FixJobRunner {
       recoveredAt?: number;
       mergedHits?: number;
       channel?: CardChannel;
+      preferredServiceId?: string;
     },
   ): Promise<FixJobOutcome> {
     const nowMs = this.now();
@@ -6344,30 +6385,43 @@ export class FixJobRunner {
       return { status: 'superseded', job_id: jobId, thread_key: threadKey };
     }
 
-    this.ports.createJob?.({
-      id: jobId,
-      scenario: 's2_soc',
-      fp: opts.fp,
-      thread_key: threadKey,
-      service: null,
-      worktree: null,
-      state: 'running',
-      round: 0,
-      codex_thread: null,
-      heartbeat_at: nowMs,
-      result: null,
-      created_at: nowMs,
-    });
+    const existingSocJob = opts.jobId ? (this.ports.getJob?.(opts.jobId) ?? null) : null;
+    if (existingSocJob) {
+      this.ports.updateJob?.(jobId, {
+        state: 'running',
+        heartbeat_at: nowMs,
+      });
+    } else {
+      this.ports.createJob?.({
+        id: jobId,
+        scenario: 's2_soc',
+        fp: opts.fp,
+        thread_key: threadKey,
+        service: opts.preferredServiceId ?? null,
+        worktree: null,
+        state: 'running',
+        round: 0,
+        codex_thread: null,
+        heartbeat_at: nowMs,
+        result: null,
+        created_at: nowMs,
+      });
+    }
 
     const isEffectiveP0 = checkEffectiveP0();
     const actionableSocChannel: CardChannel = isEffectiveP0 ? 'interrupt' : 'decide';
     const readySocChannel: CardChannel = isEffectiveP0 ? 'interrupt' : (opts.channel ?? 'decide');
 
-    const service = this.ports.routeService({
-      socRule: alert.rule_id,
-      alertService: alert.service,
-      text: `${alert.rule_id} ${alert.service} ${alert.error}`,
-    });
+    const pinnedServiceId = opts.preferredServiceId ?? existingSocJob?.service ?? undefined;
+    const service =
+      (pinnedServiceId
+        ? this.ports.listServices().find((s) => s.id === pinnedServiceId) ?? null
+        : null) ??
+      this.ports.routeService({
+        socRule: alert.rule_id,
+        alertService: alert.service,
+        text: `${alert.rule_id} ${alert.service} ${alert.error}`,
+      });
 
     if (!service) {
       if (!checkOwned()) return { status: 'superseded', job_id: jobId, thread_key: threadKey };
@@ -6969,6 +7023,7 @@ export class FixJobRunner {
       channel?: CardChannel;
       resumeAnswer?: string;
       existingThread?: string | null;
+      preferredServiceId?: string;
       isRevisionCurrent?: () => boolean;
       runAtomicPublish?: <T>(fn: () => T) => T;
     } = {},
@@ -7043,9 +7098,10 @@ export class FixJobRunner {
       };
     }
 
+    const pinnedMeegoServiceId = opts.preferredServiceId ?? existingJob?.service ?? undefined;
     const service =
-      (existingJob?.service
-        ? this.ports.listServices().find((s) => s.id === existingJob.service) ?? null
+      (pinnedMeegoServiceId
+        ? this.ports.listServices().find((s) => s.id === pinnedMeegoServiceId) ?? null
         : null) ??
       this.ports.routeService({
         meegoModule: moduleName || undefined,

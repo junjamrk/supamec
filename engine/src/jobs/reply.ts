@@ -478,8 +478,9 @@ export class ReplyJobRunner {
       is_vip: false,
       is_boss: false,
       is_starred: false,
-      received_at:
-        opts?.replyCreateTime && opts.replyCreateTime > 0 ? opts.replyCreateTime : this.now(),
+      // R42 P1-08: Never substitute wall-clock `this.now()` when `replyCreateTime` is missing (`<= 0`),
+      // which would fabricate a future `source_msg_ts` and suppress freshness probing on subsequent self-replies!
+      received_at: opts?.replyCreateTime && opts.replyCreateTime > 0 ? opts.replyCreateTime : 0,
     };
 
     const runPublish = opts?.runAtomicPublish ?? (<T>(fn: () => T) => fn());
@@ -505,6 +506,7 @@ export class ReplyJobRunner {
 
       this.ports.updateJob?.(wait.job_id, {
         state: codexRes.output!.kind === 'ask' ? 'waiting_reply' : 'awaiting_decision',
+        codex_thread: codexRes.threadId ?? existingCard.codex_thread,
         heartbeat_at: this.now(),
       });
 

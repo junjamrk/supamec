@@ -92,8 +92,12 @@ export class Gate {
     fields: Record<string, string | undefined | null>,
     keys: string[] = ['rule_id', 'service', 'error_class', 'top_frame'],
   ): string {
+    const escapeKey = (s: string): string =>
+      s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/=/g, '\\=');
+    const escapeVal = (s: string): string =>
+      s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
     const canonical = keys
-      .map((k) => `${k}=${(fields[k] ?? '').trim().toLowerCase()}`)
+      .map((k) => `${escapeKey(k)}=${escapeVal((fields[k] ?? '').trim().toLowerCase())}`)
       .join('|');
     return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
   }
@@ -255,6 +259,10 @@ export class Gate {
           };
         }
         this.db.startFingerprintEpisode(opts.fp, scenario, null, now, opts.payload);
+      } else {
+        // R42 P0-07: An incoming firing that directly claims an expired `group_wait` episode IS an additional
+        // hit on that episode (`hits` >= 1 for a 2-firing episode) so restart floor inference never loses its peak!
+        this.db.incrementFingerprintHits(opts.fp, now, opts.payload);
       }
 
       const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario, opts.payload);
@@ -407,7 +415,22 @@ export class Gate {
             const legacyRec = this.db.getFingerprint(legacySingleLineFp);
             const legacyErr =
               typeof legacyRec?.payload?.error === 'string' ? legacyRec.payload.error : '';
-            if (legacyRec && legacyRec.recovered_at === null && !legacyErr.includes('\n')) {
+            const legacyRawText =
+              typeof legacyRec?.payload?.raw_text === 'string'
+                ? legacyRec.payload.raw_text
+                : undefined;
+            const alertTopFrame = extractTopFrame(alert.error).trim().toLowerCase();
+            // R42 P0-01: When `legacyRec` has `raw_text`, ONLY fall back if `raw_text` actually came from the
+            // same multiline stack frame (parent single-line truncation) — NEVER close a genuinely frameless live P0!
+            const rawTextMatchesStack =
+              legacyRawText === undefined ||
+              extractTopFrame(legacyRawText).trim().toLowerCase() === alertTopFrame;
+            if (
+              legacyRec &&
+              legacyRec.recovered_at === null &&
+              !legacyErr.includes('\n') &&
+              rawTextMatchesStack
+            ) {
               return [legacySingleLineFp];
             }
           }

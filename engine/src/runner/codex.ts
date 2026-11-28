@@ -299,6 +299,8 @@ export interface CodexRunnerOptions {
   defaultModel?: string;
   defaultStallTimeoutMs?: number;
   spawnFn?: SpawnFn;
+  /** R42 P1-04: Optional budget gate consulted before any automatic timeout retry (`attempt > 0`). */
+  beforeRetryAttempt?: (info: { cwd: string }) => { allowed: boolean; error?: string };
 }
 
 export class CodexRunner implements CodexRunnerPort {
@@ -307,6 +309,7 @@ export class CodexRunner implements CodexRunnerPort {
   private readonly defaultModel?: string;
   private readonly defaultStallTimeoutMs: number;
   private readonly spawnFn: SpawnFn;
+  private readonly beforeRetryAttempt?: (info: { cwd: string }) => { allowed: boolean; error?: string };
 
   constructor(opts: CodexRunnerOptions = {}) {
     this.codexBin = opts.codexBin ?? process.env.CODEX_BIN ?? 'codex';
@@ -314,6 +317,7 @@ export class CodexRunner implements CodexRunnerPort {
     this.defaultModel = opts.defaultModel;
     this.defaultStallTimeoutMs = opts.defaultStallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options));
+    this.beforeRetryAttempt = opts.beforeRetryAttempt;
   }
 
   /**
@@ -392,6 +396,19 @@ export class CodexRunner implements CodexRunnerPort {
 
     let lastResult: CodexExecResult<T> | null = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0 && this.beforeRetryAttempt) {
+        const retryGate = this.beforeRetryAttempt({ cwd: opts.cwd });
+        if (!retryGate.allowed) {
+          return {
+            ok: false,
+            threadId: lastResult?.threadId ?? null,
+            output: null,
+            rawText: lastResult?.rawText ?? '',
+            timedOut: true,
+            error: retryGate.error ?? lastResult?.error ?? 'daily_codex_cap_reached_on_retry',
+          };
+        }
+      }
       const result = await this.runOnce<T>({
         args,
         cwd: opts.cwd,
@@ -448,8 +465,17 @@ export class CodexRunner implements CodexRunnerPort {
       onEvent: opts.onEvent,
     });
 
-    // P0-05: honor disableRetry on workspace-write green resume calls
+    // P0-05 & R42 P1-04: honor disableRetry AND consult beforeRetryAttempt before any timeout retry
     if (!result.ok && result.timedOut && !opts.disableRetry) {
+      if (this.beforeRetryAttempt) {
+        const retryGate = this.beforeRetryAttempt({ cwd: opts.cwd });
+        if (!retryGate.allowed) {
+          return {
+            ...result,
+            error: retryGate.error ?? result.error ?? 'daily_codex_cap_reached_on_retry',
+          };
+        }
+      }
       result = await this.runOnce<T>({
         args,
         cwd: opts.cwd,

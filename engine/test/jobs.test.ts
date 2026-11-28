@@ -21957,3 +21957,1279 @@ test('Round 41: resolves all 9 P0 and 15 P1 findings (cross-SOC-chat causal merg
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Round 42: all 22 P0/P1 adversarial review findings (42-P0-01..09 & 42-P1-01..13)', async () => {
+  const { SpyDb } = await import('../src/db.js');
+  const { Gate } = await import('../src/gate.js');
+  const { EventBus } = await import('../src/bus.js');
+  const { CardStore, computeFeishuRenderSignature } = await import('../src/cards.js');
+  const { TriggersConfigSchema, ReposConfigSchema } = await import('../src/config.js');
+  const { createSpyRuntime } = await import('../src/main.js');
+  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r42-'));
+  try {
+    const defaultTriggers = TriggersConfigSchema.parse({});
+    // 1. 42-P0-03, 42-P1-01 & 42-P0-06: SOC grammar (infinitival `yet to be resolved` vs `with no customer impact`) + delimiter-escaped fingerprint!
+    {
+      const pUnresolved1 = parseSocAlertMessage(
+        {
+          message_id: 'om_r42_p03_a',
+          chat_id: 'oc_soc',
+          sender_id: 'soc',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_1\nService: checkout\nError: Timeout\nStatus: No active alerts, the incident has yet to be resolved',
+          create_time: 1000,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(pUnresolved1.recovered, false, '42-P0-03: "has yet to be resolved" MUST NEVER parse as recovered');
+
+      const pUnresolved2 = parseSocAlertMessage(
+        {
+          message_id: 'om_r42_p03_b',
+          chat_id: 'oc_soc',
+          sender_id: 'soc',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_1\nService: checkout\nError: Timeout\nStatus: The incident remains to be resolved',
+          create_time: 1000,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(pUnresolved2.recovered, false, '42-P0-03b: "remains to be resolved" MUST NEVER parse as recovered');
+
+      const pImpactOk = parseSocAlertMessage(
+        {
+          message_id: 'om_r42_p101',
+          chat_id: 'oc_soc',
+          sender_id: 'soc',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_1\nService: checkout\nStatus: No active alerts, checkout and billing incidents have both been resolved with no customer impact',
+          create_time: 1000,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(pImpactOk.recovered, true, '42-P1-01: "with no customer impact" qualifier MUST preserve affirmative recovery');
+
+      const fpPipe1 = Gate.computeFingerprint({
+        rule_id: 'RC_BLOCK_X|service=a',
+        service: 'b',
+        error_class: 'Timeout',
+        top_frame: '',
+      });
+      const fpPipe2 = Gate.computeFingerprint({
+        rule_id: 'RC_BLOCK_X',
+        service: 'a|service=b',
+        error_class: 'Timeout',
+        top_frame: '',
+      });
+      assert.notEqual(fpPipe1, fpPipe2, '42-P0-06: pipe/equals in rule_id vs service MUST NEVER collide on episode fingerprint');
+    }
+
+    // 2. 42-P0-01 & 42-P0-02: Unread SOC chat stack-recovery barrier + persisted gap `rank_offset` & `headGapSeq < headBatchSeq`!
+    {
+      let curNow42 = 1_720_000_000_000;
+      let failChat2 = true;
+      const rtP01Dir = join(tmp, 'rt-p01');
+      const rtP01 = createSpyRuntime({
+        stateDir: rtP01Dir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow42,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({
+          soc: {
+            chats: ['oc_c1', 'oc_c2'],
+            fingerprint: ['rule_id', 'service', 'error_class', 'top_frame'],
+            group_wait_s: 0,
+            cooldown_min: 60,
+          },
+        }),
+        commandRunner: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      { chat_id: 'oc_c1', chat_type: 'group', last_message_time: '400' },
+                      { chat_id: 'oc_c2', chat_type: 'group', last_message_time: '400' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages-list')) {
+              const cid = args[args.indexOf('--chat-id') + 1];
+              if (cid === 'oc_c2') {
+                if (failChat2) return { code: 1, stdout: '', stderr: 'HTTP 503 chat 2' };
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [
+                        {
+                          message_id: 'om_stack_fire_200',
+                          chat_id: 'oc_c2',
+                          sender: { id: 's', sender_type: 'bot' },
+                          create_time: '200',
+                          body: {
+                            content: JSON.stringify({
+                              text: 'Rule: RC_BLOCK_ST\nService: auth\nError: Timeout\n  at auth.ts:42\nStatus: FIRING',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+              if (cid === 'oc_c1') {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [
+                        {
+                          message_id: 'om_stack_rec_300',
+                          chat_id: 'oc_c1',
+                          sender: { id: 's', sender_type: 'bot' },
+                          create_time: '300',
+                          body: {
+                            content: JSON.stringify({
+                              text: 'Rule: RC_BLOCK_ST\nService: auth\nError: Timeout\n  at auth.ts:42\nStatus: RESOLVED',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+      });
+      // Seed active frameless `Timeout@100`
+      await rtP01.feishuSensor.processMessage({
+        message_id: 'om_frameless_100',
+        chat_id: 'oc_c1',
+        sender_id: 's',
+        sender_type: 'bot',
+        text: 'Rule: RC_BLOCK_ST\nService: auth\nError: Timeout\nStatus: FIRING',
+        create_time: 100_000,
+      });
+      const fpFrameless42 = rtP01.gate.computeSocFingerprint({
+        rule_id: 'RC_BLOCK_ST',
+        service: 'auth',
+        error: 'Timeout',
+      });
+      const fpStacked42 = rtP01.gate.computeSocFingerprint({
+        rule_id: 'RC_BLOCK_ST',
+        service: 'auth',
+        error: 'Timeout\n  at auth.ts:42',
+      });
+      await rtP01.feishuSensor.pollChats();
+      assert.equal(rtP01.db.getCursor('feishu:soc_hist_err:oc_c2'), '1');
+      assert.equal(
+        rtP01.db.getFingerprint(fpFrameless42)?.recovered_at,
+        null,
+        '42-P0-01: unread Chat 2 MUST NOT allow stacked recovery in Chat 1 to close independent frameless P0',
+      );
+      failChat2 = false;
+      await rtP01.feishuSensor.pollChats();
+      await rtP01.flushPending();
+      assert.equal(rtP01.db.getFingerprint(fpFrameless42)?.recovered_at, null, '42-P0-01: frameless P0 MUST stay active');
+      assert.equal(rtP01.db.getFingerprint(fpStacked42)?.recovered_at, curNow42, '42-P0-01: stacked P0 closes');
+      assert.equal(rtP01.db.getFingerprint(fpStacked42)?.max_recovered_at, 300_000, '42-P0-01: stacked P0 records max_recovered_at=300s');
+      await rtP01.stop();
+
+      // 42-P0-02: Page 1 returns `[H@300, R@200]` (`has_more: true, page_token: 'cont_b'`), `cont_b` fails once, then returns `[B@200]`!
+      let failContOnce = true;
+      const deliveredP02: string[] = [];
+      const curP02 = new Map<string, string>();
+      const sP02 = new FeishuSensor({
+        triggers: { ...defaultTriggers, soc: { ...defaultTriggers.soc, chats: ['oc_p02'] } },
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: { has_more: false, items: [{ chat_id: 'oc_p02', chat_type: 'group', last_message_time: '400' }] },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages-list')) {
+              const ptIdx = args.indexOf('--page-token');
+              const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+              if (!pt) {
+                if (!failContOnce) {
+                  return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+                }
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: true,
+                      page_token: 'cont_b',
+                      items: [
+                        {
+                          message_id: 'om_H_300',
+                          chat_id: 'oc_p02',
+                          sender: { id: 's', sender_type: 'bot' },
+                          create_time: '300',
+                          body: { content: JSON.stringify({ text: 'Rule: R_OTHER\nService: svc\nError: E1\nStatus: FIRING' }) },
+                        },
+                        {
+                          message_id: 'om_R_200',
+                          chat_id: 'oc_p02',
+                          sender: { id: 's', sender_type: 'bot' },
+                          create_time: '200',
+                          body: { content: JSON.stringify({ text: 'Rule: R_MAIN\nService: auth\nStatus: RESOLVED' }) },
+                        },
+                      ],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+              if (pt === 'cont_b') {
+                if (failContOnce) return { code: 1, stdout: '', stderr: 'HTTP 503 cont_b' };
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [
+                        {
+                          message_id: 'om_B_200',
+                          chat_id: 'oc_p02',
+                          sender: { id: 's', sender_type: 'bot' },
+                          create_time: '200',
+                          body: { content: JSON.stringify({ text: 'Rule: R_MAIN\nService: auth\nError: ErrB\nStatus: FIRING' }) },
+                        },
+                      ],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => curP02.get(k) ?? null,
+          setCursor: (k, v) => { curP02.set(k, v); },
+          getWaitByChat: () => null,
+          hasProcessedEvent: (id) => deliveredP02.includes(id),
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: (al) => { deliveredP02.push(al.message_id); },
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sP02.pollChats();
+      assert.deepEqual(deliveredP02, ['om_H_300'], '42-P0-02: Poll 1 delivers H@300 and holds R@200 behind cont_b');
+      failContOnce = false;
+      await sP02.pollChats();
+      assert.deepEqual(
+        deliveredP02,
+        ['om_H_300', 'om_B_200', 'om_R_200'],
+        '42-P0-02: Poll 2 MUST deliver older continuation B@200 BEFORE held R@200',
+      );
+    }
+
+    // 3. 42-P0-04, 42-P0-05, 42-P0-07, 42-P0-08, 42-P1-02 & 42-P1-03: SpyDb startup & replay verification!
+    {
+      const dbPath42 = join(tmp, 'r42-db.sqlite');
+      const baseNow = 90_000_000;
+
+      // 42-P0-08: Configure `CLEAR` as recovery marker -> switch to defaults -> ingest `RC_BLOCK_X` firing with `Status: CLEAR` -> restart under defaults!
+      const clearMarkerSoc: TriggersConfig['soc'] = {
+        ...defaultTriggers.soc,
+        parser: { ...defaultTriggers.soc.parser, recovered: '\\bCLEAR\\b' },
+      };
+      let db = new SpyDb(dbPath42, { socConfig: clearMarkerSoc });
+      db.close();
+      db = new SpyDb(dbPath42, { socConfig: defaultTriggers.soc });
+      const gate = new Gate(db, defaultTriggers);
+      const parsedClearAfterSwitch = parseSocAlertMessage(
+        {
+          message_id: 'om_clear_after',
+          chat_id: 'oc',
+          sender_id: 'soc',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_P08\nService: checkout\nError: Timeout\nStatus: CLEAR',
+          create_time: 400,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(parsedClearAfterSwitch.recovered, false);
+      const fpP08_42 = gate.computeSocFingerprint(parsedClearAfterSwitch);
+      db.insertEvent({
+        source: 'soc',
+        ext_id: 'om_clear_after',
+        chat_id: 'oc',
+        sender_id: 'soc',
+        kind: 'soc_alert',
+        fp: fpP08_42,
+        score: 18,
+        channel: 'interrupt',
+        payload: parsedClearAfterSwitch as unknown as Record<string, unknown>,
+        received_at: 400,
+      });
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+           VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, 400, 0)`,
+        )
+        .run(fpP08_42, baseNow + 5000, baseNow, baseNow, JSON.stringify(parsedClearAfterSwitch));
+
+      // 42-P0-04: Parent-closed undated P0 (`max_firing_at=0, recovered_at=1000`) from undated firing + undated errorless recovery!
+      const fpUndatedP0 = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_U0', service: 'auth', error: 'Fatal' });
+      const fpUndatedEmpty = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_U0', service: 'auth', error: '' });
+      db.insertEvent({
+        source: 'soc',
+        ext_id: 'u0_fire',
+        chat_id: 'oc',
+        sender_id: 'soc',
+        kind: 'soc_alert',
+        fp: fpUndatedP0,
+        score: 18,
+        channel: 'interrupt',
+        payload: { rule_id: 'RC_BLOCK_U0', service: 'auth', error: 'Fatal', is_p0: true, received_at: 0 },
+        received_at: 0,
+      });
+      db.insertEvent({
+        source: 'soc',
+        ext_id: 'u0_rec',
+        chat_id: 'oc',
+        sender_id: 'soc',
+        kind: 'soc_recovered',
+        fp: fpUndatedEmpty,
+        score: 6,
+        channel: 'digest',
+        payload: { rule_id: 'RC_BLOCK_U0', service: 'auth', error: '', recovered: true, received_at: 0 },
+        received_at: 0,
+      });
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+           VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, ?, 1000, 1, 0, 0, 1000)`,
+        )
+        .run(fpUndatedP0, baseNow, baseNow, JSON.stringify({ rule_id: 'RC_BLOCK_U0', service: 'auth', error: 'Fatal', is_p0: true, received_at: 0 }));
+
+      // 42-P0-05: Active `A` (`A@100`, `payload=NULL`, `max_firing_at=400`, `recovered_at=NULL`), rejected `R@300`, accepted P0 `B@250`!
+      const fpActNullA = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_P05', service: 'pay', error: 'ErrA' });
+      const fpActLiveB = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_P05', service: 'pay', error: 'ErrB' });
+      const fpActEmpty = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_P05', service: 'pay', error: '' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p05_a100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpActNullA, score: 18, channel: 'interrupt',
+        payload: { rule_id: 'RC_BLOCK_P05', service: 'pay', error: 'ErrA', is_p0: true, received_at: 100 }, received_at: 100,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p05_r300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered_stale', fp: fpActEmpty, score: 6, channel: 'digest',
+        payload: { rule_id: 'RC_BLOCK_P05', service: 'pay', error: '', recovered: true, received_at: 300 }, received_at: 300,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p05_b250', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpActLiveB, score: 18, channel: 'interrupt',
+        payload: { rule_id: 'RC_BLOCK_P05', service: 'pay', error: 'ErrB', is_p0: true, received_at: 250 }, received_at: 250,
+      });
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+           VALUES (?, 's2_soc', ?, NULL, NULL, 1, ?, ?, NULL, NULL, 1, 0, 400, 0)`,
+        )
+        .run(fpActNullA, baseNow + 5000, baseNow, baseNow);
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+           VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, 250, 0)`,
+        )
+        .run(fpActLiveB, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'RC_BLOCK_P05', service: 'pay', error: 'ErrB', is_p0: true, received_at: 250 }));
+
+      // 42-P0-07: Gen 1 closes at 200, Gen 2 fires at 300, Gen 3 starts at 310 (rate 150 P0) and is claimed at 900 (rate 1) with `hits=0, floor=0`!
+      const fpG3ZeroHit = gate.computeSocFingerprint({ rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH' });
+      db.insertEvent({ source: 'soc', ext_id: 'zh_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpG3ZeroHit, score: 6, channel: 'decide', payload: { rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH', is_p0: false, rate_per_min: 1, received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'zh_r200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpG3ZeroHit, score: 6, channel: 'digest', payload: { rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH', recovered: true, received_at: 200 }, received_at: 200 });
+      db.insertEvent({ source: 'soc', ext_id: 'zh_300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpG3ZeroHit, score: 6, channel: 'decide', payload: { rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH', is_p0: false, rate_per_min: 1, received_at: 300 }, received_at: 300 });
+      db.insertEvent({ source: 'soc', ext_id: 'zh_310', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpG3ZeroHit, score: 18, channel: 'interrupt', payload: { rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH', is_p0: true, rate_per_min: 150, received_at: 310 }, received_at: 310 });
+      db.insertEvent({ source: 'soc', ext_id: 'zh_900', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpG3ZeroHit, score: 6, channel: 'decide', payload: { rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH', is_p0: false, rate_per_min: 1, received_at: 900 }, received_at: 900 });
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+           VALUES (?, 's2_soc', NULL, 'job_zh_g3', NULL, 0, ?, ?, ?, NULL, 3, 0, 900, 200, 0)`,
+        )
+        .run(fpG3ZeroHit, baseNow, baseNow, JSON.stringify({ rule_id: 'R_G3_ZH', service: 'svc', error: 'ErrZH', is_p0: true, rate_per_min: 150, received_at: 900 }));
+
+      // 42-P1-02: `A@100 -> exact A rec@150 -> valid errorless rec@200 -> delayed stale B@180 -> A@300`!
+      const fpFutA = gate.computeSocFingerprint({ rule_id: 'R_FUT42', service: 'auth', error: 'ErrA' });
+      const fpFutB = gate.computeSocFingerprint({ rule_id: 'R_FUT42', service: 'auth', error: 'ErrB' });
+      const fpFutEmpty = gate.computeSocFingerprint({ rule_id: 'R_FUT42', service: 'auth', error: '' });
+      db.insertEvent({ source: 'soc', ext_id: 'fut_a100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpFutA, score: 6, channel: 'decide', payload: { rule_id: 'R_FUT42', service: 'auth', error: 'ErrA', received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'fut_ra150', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpFutA, score: 6, channel: 'digest', payload: { rule_id: 'R_FUT42', service: 'auth', error: 'ErrA', recovered: true, received_at: 150 }, received_at: 150 });
+      db.insertEvent({ source: 'soc', ext_id: 'fut_r200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpFutEmpty, score: 6, channel: 'digest', payload: { rule_id: 'R_FUT42', service: 'auth', error: '', recovered: true, received_at: 200 }, received_at: 200 });
+      db.insertEvent({ source: 'soc', ext_id: 'fut_b180', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert_stale', fp: fpFutB, score: 18, channel: 'interrupt', payload: { rule_id: 'R_FUT42', service: 'auth', error: 'ErrB', is_p0: true, received_at: 180 }, received_at: 180 });
+      db.insertEvent({ source: 'soc', ext_id: 'fut_a300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpFutA, score: 6, channel: 'decide', payload: { rule_id: 'R_FUT42', service: 'auth', error: 'ErrA', received_at: 300 }, received_at: 300 });
+      db.recordRuleServiceRecoveryWatermark('R_FUT42', 'auth', 200, 200);
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+           VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 2, 0, 300, 150)`,
+        )
+        .run(fpFutA, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_FUT42', service: 'auth', error: 'ErrA', received_at: 300 }));
+
+      // 42-P1-03: Closed fingerprint (`max_firing_at=400`) + genuine tuple watermark `600` + ZERO retained events!
+      const fpEmptyHist = gate.computeSocFingerprint({ rule_id: 'R_PRUNED42', service: 'billing', error: 'ErrP' });
+      db.raw()
+        .prepare(
+          `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+           VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, ?, 600, 1, 0, 400, 600)`,
+        )
+        .run(fpEmptyHist, baseNow, baseNow, JSON.stringify({ rule_id: 'R_PRUNED42', service: 'billing', error: 'ErrP', received_at: 400 }));
+      db.recordRuleServiceRecoveryWatermark('R_PRUNED42', 'billing', 600, 600);
+
+      db.close();
+      db = new SpyDb(dbPath42, { socConfig: defaultTriggers.soc });
+
+      assert.equal(db.getEventByExtId('om_clear_after')?.kind, 'soc_alert', '42-P0-08: retired CLEAR parser MUST NOT reclassify post-switch firing');
+      assert.equal(db.getFingerprint(fpP08_42)?.recovered_at, null, '42-P0-08: post-switch P0 MUST remain active');
+      assert.equal(db.getEventByExtId('u0_rec')?.kind, 'soc_recovered_stale', '42-P0-04: undated errorless recovery MUST become soc_recovered_stale');
+      assert.equal(db.getFingerprint(fpUndatedP0)?.recovered_at, null, '42-P0-04: parent-closed undated P0 MUST reopen on upgrade');
+      assert.equal(db.getEventByExtId('p05_r300')?.kind, 'soc_recovered_stale', '42-P0-05: R@300 MUST stay soc_recovered_stale');
+      assert.equal(db.getFingerprint(fpActNullA)?.recovered_at, null, '42-P0-05: active A MUST stay active');
+      assert.equal(db.getFingerprint(fpActLiveB)?.recovered_at, null, '42-P0-05: active B MUST stay active');
+      assert.equal(db.getEventByExtId('p05_b250')?.kind, 'soc_alert', '42-P0-05: B@250 MUST remain soc_alert');
+      assert.equal(db.getFingerprint(fpG3ZeroHit)?.payload?.is_p0, true, '42-P0-07: zero-hit group-claimed Gen 3 MUST retain is_p0=true');
+      assert.equal(db.getFingerprint(fpG3ZeroHit)?.payload?.rate_per_min, 150);
+      assert.equal(db.getEventByExtId('fut_r200')?.kind, 'soc_recovered', '42-P1-02: valid recovery@200 MUST NOT be invalidated by future A@300');
+      assert.equal(db.getRuleServiceRecoveryWatermark('R_FUT42', 'auth'), 200, '42-P1-02: watermark 200 MUST survive');
+      assert.equal(db.getEventByExtId('fut_b180')?.kind, 'soc_alert_stale', '42-P1-02: stale B@180 MUST NOT resurrect');
+      assert.equal(db.getRuleServiceRecoveryWatermark('R_PRUNED42', 'billing'), 600, '42-P1-03: empty-history durable watermark 600 MUST survive startup');
+      db.close();
+    }
+
+    // 4. 42-P1-04 & 42-P1-05: Per-invocation Codex timeout retry cap & S5 `FixJobRunner` cap enforcement!
+    {
+      let tryConsumeCalls = 0;
+      let codexExecRuns = 0;
+      let usedLedger = 0;
+      const cap = 1;
+      const repoP104 = join(tmp, 'repo-p104');
+      mkdirSync(repoP104, { recursive: true });
+      const fr = new FixJobRunner({
+        repos: ReposConfigSchema.parse({
+          defaults: { worktree_root: join(tmp, 'wt-p104'), base_branch: 'main' },
+          services: [
+            {
+              id: 'svc-cap',
+              repo: repoP104,
+              match: { soc_rules: ['R_NONP0'] },
+              test_cmd: 'true',
+              focused_test_cmd: 'false',
+            },
+          ],
+        }),
+        triggers: TriggersConfigSchema.parse({ budget: { codex_runs_per_day: cap } }),
+        codex: {
+          async exec<T = unknown>() {
+            codexExecRuns++;
+            return { ok: false, threadId: null, output: null as T | null, rawText: '', timedOut: true, error: 'stalled' };
+          },
+          async resume<T = unknown>() {
+            codexExecRuns++;
+            return { ok: false, threadId: 't', output: null as T | null, rawText: '', timedOut: true, error: 'stalled' };
+          },
+        },
+          worktree: {
+            async fetch() {},
+            async create(_r, wt) { mkdirSync(wt, { recursive: true }); },
+            async remove() {},
+            async headSha() { return 'aaaa1111'; },
+            async snapshotCandidateTree() { return 'bbbb2222'; },
+            async lockFileInTree() { return { path: 'a.test.ts', mode: '100644', blobSha: 'cccc3333' }; },
+            async diffTrees() { return { files: 1, insertions: 1, deletions: 0, changedFiles: ['a.ts'], diff: '' }; },
+            async diffStat() { return { files: 1, insertions: 1, deletions: 0, changedFiles: ['a.ts'], diff: '' }; },
+            async fileSha() { return 'eeee5555'; },
+            async commitAll() { return 'ffff6666'; },
+            async commitTree() { return 'dddd4444'; },
+            async rebaseDryRun() { return { ok: true, conflicts: [] }; },
+            async rebase() { return { ok: true }; },
+            async push() {},
+            async changedFiles() { return ['a.test.ts']; },
+          },
+        cmd: { async run() { return { code: 0, stdout: '', stderr: '' }; } },
+        ports: {
+          upsertCard: (i) => ({ ...i, payload_sha: 's', state: 'open', feishu_msg_id: null, grant_offer: false, links: i.links ?? {}, codex_thread: i.codex_thread ?? null, detail: i.detail ?? {}, job_id: i.job_id ?? null, updated_at: 1 }),
+          collapseCard: () => {},
+          routeService: () => ({
+            id: 'svc-cap',
+            repo: repoP104,
+            match: { soc_rules: ['R_NONP0'], alert_services: [], meego_modules: [], keywords: [] },
+            test_cmd: 'true',
+            focused_test_cmd: 'false',
+          }),
+          listServices: () => [],
+          tryConsumeCodexRun: (_j, _tk, opts) => {
+            tryConsumeCalls++;
+            if (!opts?.bypassCap && usedLedger >= cap) {
+              return { allowed: false, used: usedLedger, cap };
+            }
+            usedLedger++;
+            return { allowed: true, used: usedLedger, cap };
+          },
+        },
+      });
+      await fr.runSocAlert(
+        {
+          chat_id: 'oc',
+          message_id: 'om_diag_to',
+          rule_id: 'R_NONP0',
+          service: 'svc-cap',
+          error: 'MinorErr',
+          recovered: false,
+          is_p0: false,
+          rate_per_min: 1,
+          raw_text: 'MinorErr',
+          received_at: 1000,
+        },
+        { fp: 'fp_nonp0_to', jobId: 'j_nonp0_to' },
+      );
+      assert.equal(codexExecRuns, 1, '42-P1-04: timed-out non-P0 diagnose MUST NOT get an uncharged 2nd retry');
+      assert.equal(tryConsumeCalls, 2, '42-P1-04: retry attempt MUST consult tryConsumeCodexRun');
+      assert.equal(usedLedger, 1);
+
+      // 42-P1-05: With `usedLedger === 1 === cap`, `s5_spec` `runTddRepairSteps` MUST NOT bypass cap!
+      const s5Bp = await fr.runTddRepairSteps({
+        jobId: 'spec_j1',
+        scenario: 's5_spec',
+        threadKey: 'spec:j1',
+        service: {
+          id: 'svc-cap',
+          repo: repoP104,
+          match: { soc_rules: [], alert_services: [], meego_modules: [], keywords: [] },
+          test_cmd: 'true',
+          focused_test_cmd: 'false',
+        },
+        worktreePath: repoP104,
+        branchName: 'spy/spec_j1',
+        baseBranch: 'main',
+        specContext: 'Approved Spec',
+        diagnose: {
+          reproducible: true,
+          summary: 't',
+          root_cause: 'r',
+          hypotheses: ['h'],
+          evidence: ['e'],
+          seam: 's',
+          test_plan: 'p',
+          recommended_mitigation: 'none',
+          suspect_commit: '',
+          minimal_ask: '',
+          ambiguity_kind: 'none',
+          ambiguity_question: '',
+          design_options: [],
+        },
+        initialCodexThread: null,
+      });
+      assert.equal(s5Bp.ok, false, '42-P1-05: S5 red invocation MUST fail when daily cap 1 is already consumed');
+      assert.equal(codexExecRuns, 1, '42-P1-05: S5 red invocation MUST NOT execute past daily cap');
+      assert.equal(usedLedger, 1);
+    }
+
+    // 5. 42-P0-09 & 42-P1-06: Cap-deferred SOC `repo_bound` P0 escalation AND restart FIFO preservation!
+    {
+      let curNow = Date.parse('2026-11-28T11:00:00+08:00');
+      const rtBindDir = join(tmp, 'rt-bind-r42');
+      const repoBindDir = join(tmp, 'repo-bind-r42');
+      mkdirSync(repoBindDir, { recursive: true });
+      const execOrder: string[] = [];
+
+      const makeBindRt = (cap: number) =>
+        createSpyRuntime({
+          stateDir: rtBindDir,
+          acquireLock: false,
+          selfUserId: 'ou_me',
+          now: () => curNow,
+          repos: ReposConfigSchema.parse({
+            defaults: { worktree_root: join(tmp, 'wt-bind-r42'), base_branch: 'main' },
+            services: [
+              {
+                id: 'checkout-svc',
+                repo: repoBindDir,
+                match: { soc_rules: ['R_ALREADY_MATCHED'] },
+                test_cmd: 'true',
+                focused_test_cmd: 'false',
+              },
+            ],
+          }),
+          triggers: TriggersConfigSchema.parse({
+            budget: { codex_runs_per_day: cap, lanes: { reply: 1, fix: 1, grill: 1 } },
+            soc: {
+              chats: ['oc_soc_42'],
+              fingerprint: ['rule_id', 'service', 'error_class'],
+              p0: { rule_prefix: ['RC_P0_'], rate_per_min_gte: 100 },
+              group_wait_s: 0,
+              cooldown_min: 60,
+            },
+            feishu: { boss: ['ou_boss'] },
+          }),
+          commandRunner: { async run() { return { code: 0, stdout: '{"data":{"items":[]}}', stderr: '' }; } },
+          worktree: {
+            async fetch() {},
+            async create(_r, wt) { mkdirSync(wt, { recursive: true }); },
+            async remove() {},
+            async headSha() { return '1111aaaa'; },
+            async snapshotCandidateTree() { return '2222bbbb'; },
+            async lockFileInTree() { return { path: 'x.test.ts', mode: '100644', blobSha: '3333cccc' }; },
+            async diffTrees() { return { files: 1, insertions: 1, deletions: 0, changedFiles: ['x.ts'], diff: '' }; },
+            async diffStat() { return { files: 1, insertions: 1, deletions: 0, changedFiles: ['x.ts'], diff: '' }; },
+            async fileSha() { return '5555eeee'; },
+            async commitAll() { return '6666ffff'; },
+            async commitTree() { return '4444dddd'; },
+            async rebaseDryRun() { return { ok: true, conflicts: [] }; },
+            async rebase() { return { ok: true }; },
+            async push() {},
+            async changedFiles() { return []; },
+          },
+          codexRunner: {
+            async exec<T = unknown>(opts: CodexExecOptions) {
+              if (opts.prompt.includes('R_ESC_BIND') || opts.prompt.includes('R_FIFO_BIND')) {
+                execOrder.push(opts.prompt.includes('R_ESC_BIND') ? 'soc_esc_bind' : 'soc_fifo_bind');
+                return {
+                  ok: true,
+                  threadId: 'th_diag',
+                  output: {
+                    reproducible: false,
+                    summary: '定位根因',
+                    root_cause: 'timeout',
+                    hypotheses: ['h1'],
+                    evidence: ['e1'],
+                    seam: 's1',
+                    test_plan: 'tp',
+                    recommended_mitigation: 'rollback',
+                    suspect_commit: '',
+                    minimal_ask: '确认回滚',
+                    ambiguity_kind: 'none',
+                    ambiguity_question: '',
+                    design_options: [],
+                  } as unknown as T,
+                  rawText: '{}',
+                };
+              }
+              execOrder.push('dm_after_bind');
+              return {
+                ok: true,
+                threadId: 'th_dm',
+                output: { kind: 'ready', conclusion: 'c', draft: 'd', evidence: ['e'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+                rawText: '{}',
+              };
+            },
+            async resume<T = unknown>() {
+              return { ok: true, threadId: 'th', output: null as T | null, rawText: '{}' };
+            },
+          },
+        });
+
+      let rtB = makeBindRt(1);
+      // Unmatched non-P0 SOC alert -> surfaces `choose` repo card without consuming daily cap
+      await rtB.feishuSensor.processMessage({
+        message_id: 'om_esc_1',
+        chat_id: 'oc_soc_42',
+        sender_id: 'soc',
+        sender_type: 'bot',
+        text: 'Rule: R_ESC_BIND\nService: unmatched-a\nError: Timeout\nRate: 5/min\nStatus: FIRING',
+        create_time: curNow,
+      });
+      await rtB.flushPending();
+      const fpEsc = rtB.gate.computeSocFingerprint({ rule_id: 'R_ESC_BIND', service: 'unmatched-a', error: 'Timeout' });
+      const chooseEscCard = rtB.cards.get(`soc:${fpEsc}`)!;
+      assert.equal(chooseEscCard.type, 'choose');
+
+      // Exhaust daily cap 1/1, then bind repo -> `repo_bound` job is queued & deferred by cap
+      rtB.gate.consumeCodexRun('seed_cap_1', curNow);
+      const bindDec = await rtB.executor.execute({
+        thread_key: chooseEscCard.thread_key,
+        choice: 'bind_checkout-svc',
+        payload_sha: chooseEscCard.payload_sha,
+        via: 'web',
+      });
+      assert.equal(bindDec.ok, true);
+      await rtB.flushPending();
+      assert.equal(execOrder.length, 0, 'non-P0 repo_bound is initially deferred by exhausted cap 1/1');
+
+      // 42-P0-09: Escalate `R_ESC_BIND` to `150/min` P0 -> MUST promote & run `repo_bound` immediately!
+      curNow += 1000;
+      await rtB.feishuSensor.processMessage({
+        message_id: 'om_esc_p0',
+        chat_id: 'oc_soc_42',
+        sender_id: 'soc',
+        sender_type: 'bot',
+        text: 'Rule: R_ESC_BIND\nService: unmatched-a\nError: Timeout\nRate: 150/min\nStatus: FIRING',
+        create_time: curNow,
+      });
+      await rtB.flushPending();
+      assert.deepEqual(execOrder, ['soc_esc_bind'], '42-P0-09: P0 escalation MUST immediately promote cap-deferred repo_bound owner');
+      assert.equal(rtB.cards.get(`soc:${fpEsc}`)?.state, 'open', '42-P0-09: promoted P0 report card MUST surface open');
+      assert.equal(rtB.cards.get(`soc:${fpEsc}`)?.channel, 'interrupt');
+
+      // 42-P1-06: On a fresh day (`cap = 1`), surface unmatched non-P0 `choose` card (0 Codex calls), exhaust cap 1/1,
+      // click `bind` (queuing cap-deferred `repo_bound` owner), arrive a boss DM after it, then restart next day with cap=1!
+      execOrder.length = 0;
+      curNow += 24 * 3600 * 1000;
+      await rtB.feishuSensor.processMessage({
+        message_id: 'om_fifo_soc',
+        chat_id: 'oc_soc_42',
+        sender_id: 'soc',
+        sender_type: 'bot',
+        text: 'Rule: R_FIFO_BIND\nService: unmatched-b\nError: ConnReset\nRate: 3/min\nStatus: FIRING',
+        create_time: curNow,
+      });
+      await rtB.flushPending();
+      const fpFifo = rtB.gate.computeSocFingerprint({ rule_id: 'R_FIFO_BIND', service: 'unmatched-b', error: 'ConnReset' });
+      const chooseFifo = rtB.cards.get(`soc:${fpFifo}`)!;
+      assert.equal(chooseFifo.type, 'choose');
+      rtB.gate.consumeCodexRun('seed_fifo_day', curNow);
+      await rtB.executor.execute({
+        thread_key: chooseFifo.thread_key,
+        choice: 'bind_checkout-svc',
+        payload_sha: chooseFifo.payload_sha,
+        via: 'web',
+      });
+      curNow += 1000;
+      await rtB.feishuSensor.processMessage({
+        message_id: 'om_fifo_dm',
+        chat_id: 'oc_dm_42',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: '请确认上线计划？',
+        create_time: curNow,
+      });
+      await rtB.flushPending();
+      assert.equal(execOrder.length, 0);
+      await rtB.stop();
+
+      // Advance to next day with `cap = 1` and restart!
+      curNow += 24 * 3600 * 1000;
+      rtB = makeBindRt(1);
+      await rtB.flushPending();
+      assert.deepEqual(
+        execOrder,
+        ['soc_fifo_bind'],
+        '42-P1-06: older SOC repo_bound continuation MUST survive restart and beat newer DM for Day-2 slot',
+      );
+      await rtB.stop();
+    }
+
+    // 6. 42-P1-07, 42-P1-08 & 42-P1-09: Clarification ownership isolation, undated probe timestamp & parent-queued anchor!
+    {
+      let curNow = 10_000;
+      const rtClarDir = join(tmp, 'rt-clar-r42');
+      let holdTurnA: (() => void) | null = null;
+      let shouldHoldTurnA = false;
+      const resumedThreads: string[] = [];
+      let probeCalls42 = 0;
+
+      const rtC = createSpyRuntime({
+        stateDir: rtClarDir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({
+          feishu: { boss: ['ou_boss'] },
+          budget: { codex_runs_per_day: 20, lanes: { reply: 2, fix: 1, grill: 1 } },
+        }),
+        freshness: {
+          async hasHumanReply(_chatId, afterMsgId) {
+            if (afterMsgId === 'om_undated_clar') {
+              probeCalls42++;
+              return { status: 'stale', reason: 'replied' };
+            }
+            return { status: 'fresh' };
+          },
+        },
+        commandRunner: { async run() { return { code: 0, stdout: '{"data":{"items":[]}}', stderr: '' }; } },
+        codexRunner: {
+          async exec<T = unknown>(opts: CodexExecOptions) {
+            if (opts.prompt.includes('ask_first')) {
+              return {
+                ok: true,
+                threadId: 'thread-A',
+                output: { kind: 'ask', conclusion: '需确认', draft: '请问具体环境？', evidence: ['e'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+                rawText: '{}',
+              };
+            }
+            return {
+              ok: true,
+              threadId: 'thread-B',
+              output: { kind: 'ready', conclusion: '独立结论B', draft: '独立草稿B', evidence: ['e'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+              rawText: '{}',
+            };
+          },
+          async resume<T = unknown>(opts: CodexResumeOptions) {
+            resumedThreads.push(opts.threadId);
+            if (shouldHoldTurnA) {
+              shouldHoldTurnA = false;
+              await new Promise<void>((r) => { holdTurnA = r; });
+            }
+            return {
+              ok: true,
+              threadId: opts.threadId,
+              output: { kind: 'ready', conclusion: '澄清后结论', draft: '澄清后草稿', evidence: ['e'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+              rawText: '{}',
+            };
+          },
+        },
+      });
+
+      // Surface `ask` card for A -> register wait on `jobA`
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_A_init',
+        chat_id: 'oc_clar',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: 'ask_first 请帮我看下这个问题？',
+        create_time: 200,
+      });
+      await rtC.flushPending();
+      const askCardA = rtC.cards.get('feishu:oc_clar')!;
+      const jobAId = askCardA.job_id!;
+      rtC.db.upsertWait({
+        job_id: jobAId,
+        chat_id: 'oc_clar',
+        target_user: 'ou_boss',
+        after_msg_id: 'om_ask_sent_A',
+        sent_at: 250,
+        deadline: 999_999,
+        nudged: 0,
+      });
+
+      // Hold A's first clarification turn `@300`
+      shouldHoldTurnA = true;
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_A_clar_300',
+        chat_id: 'oc_clar',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: '是预发环境',
+        create_time: 300,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Publish independent newer draft `B@700` in the same chat (passing a non-target sender or direct replyRunner run)
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_B_700',
+        chat_id: 'oc_clar',
+        chat_type: 'p2p',
+        sender_id: 'ou_other_vip',
+        sender_name: 'VIP',
+        sender_type: 'user',
+        text: '请问周四评审几点开始？',
+        create_time: 700,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(rtC.cards.get('feishu:oc_clar')?.state, 'open');
+      assert.equal(rtC.cards.get('feishu:oc_clar')?.codex_thread, 'thread-B');
+
+      // Merge A's second clarification at `@400` -> MUST NOT collapse B AND MUST NOT resume `thread-B`!
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_A_clar_400',
+        chat_id: 'oc_clar',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: '补充日志链接',
+        create_time: 400,
+      });
+      assert.equal(rtC.cards.get('feishu:oc_clar')?.state, 'open', '42-P1-07: merging A@400 MUST NOT collapse newer card B@700');
+      (holdTurnA as (() => void) | null)?.();
+      await rtC.flushPending();
+      assert.equal(rtC.cards.get('feishu:oc_clar')?.state, 'open', '42-P1-07: B@700 MUST remain open');
+      assert.equal(rtC.cards.get('feishu:oc_clar')?.codex_thread, 'thread-B');
+      assert.deepEqual(resumedThreads, ['thread-A', 'thread-A'], '42-P1-07: A turns MUST NEVER resume thread-B');
+
+      // 42-P1-08: Undated clarification (`create_time: 0`) at wall time `10000`, followed by self-message at `9999`!
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_U_init',
+        chat_id: 'oc_undated',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: 'ask_first 另一个问题？',
+        create_time: 100,
+      });
+      await rtC.flushPending();
+      const jobUId = rtC.cards.get('feishu:oc_undated')!.job_id!;
+      rtC.db.upsertWait({
+        job_id: jobUId,
+        chat_id: 'oc_undated',
+        target_user: 'ou_boss',
+        after_msg_id: 'om_ask_sent_U',
+        sent_at: 150,
+        deadline: 999_999,
+        nudged: 0,
+      });
+      curNow = 10_000;
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_undated_clar',
+        chat_id: 'oc_undated',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: '无时间戳补充回复',
+        create_time: 0,
+      });
+      await rtC.flushPending();
+      assert.equal(
+        rtC.cards.get('feishu:oc_undated')?.detail.source_msg_ts ?? 0,
+        0,
+        '42-P1-08: undated clarification MUST NOT fabricate wall-clock source_msg_ts=10000',
+      );
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_self_9999',
+        chat_id: 'oc_undated',
+        chat_type: 'p2p',
+        sender_id: 'ou_me',
+        sender_name: 'Me',
+        sender_type: 'user',
+        text: '我手动回了',
+        create_time: 9999,
+      });
+      await rtC.flushPending();
+      assert.equal(probeCalls42 > 0, true, '42-P1-08: self-message at 9999 MUST invoke freshness probe');
+      assert.equal(rtC.cards.get('feishu:oc_undated')?.state, 'collapsed', '42-P1-08: confirmed self-reply MUST collapse draft');
+
+      // 42-P1-09: Seed parent-written queued `wait_reply` (`A/500` + `latest: B/300`) -> upgrade/tick publishes `A/500`, so self-msg at `400` does NOT collapse!
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_P_init',
+        chat_id: 'oc_parent_w',
+        chat_type: 'p2p',
+        sender_id: 'ou_boss',
+        sender_name: 'Boss',
+        sender_type: 'user',
+        text: 'ask_first 历史排队的澄清？',
+        create_time: 100,
+      });
+      await rtC.flushPending();
+      const jobPId = rtC.cards.get('feishu:oc_parent_w')!.job_id!;
+      rtC.db.upsertWait({
+        job_id: jobPId,
+        chat_id: 'oc_parent_w',
+        target_user: 'ou_boss',
+        after_msg_id: 'om_ask_sent_P',
+        sent_at: 150,
+        deadline: 999_999,
+        nudged: 0,
+        claim_job_id: 'wait_parent_legacy',
+        claim_reply_msg_id: 'om_P_A500',
+        claimed_at: 200,
+      });
+      rtC.db.insertEvent({
+        source: 'feishu',
+        ext_id: `wait_reply:${jobPId}:om_P_A500`,
+        chat_id: 'oc_parent_w',
+        sender_id: 'ou_boss',
+        kind: 'wait_reply',
+        fp: null,
+        score: 0,
+        channel: 'decide',
+        payload: { wait_job_id: jobPId, reply_msg_id: 'om_P_A500', msg_create_time: 500, text: 'A500' },
+        received_at: 500,
+      });
+      rtC.db.insertEvent({
+        source: 'feishu',
+        ext_id: `wait_reply:${jobPId}:om_P_B300`,
+        chat_id: 'oc_parent_w',
+        sender_id: 'ou_boss',
+        kind: 'wait_reply',
+        fp: null,
+        score: 0,
+        channel: 'decide',
+        payload: { wait_job_id: jobPId, reply_msg_id: 'om_P_B300', msg_create_time: 300, text: 'B300' },
+        received_at: 300,
+      });
+      rtC.db.createJob({
+        id: 'wait_parent_legacy',
+        scenario: 's1_reply',
+        fp: null,
+        thread_key: 'feishu:oc_parent_w',
+        service: null,
+        worktree: null,
+        state: 'queued',
+        round: 0,
+        codex_thread: 'thread-A',
+        heartbeat_at: 200,
+        result: {
+          lane: 'reply',
+          pending_work: {
+            kind: 'wait_reply',
+            wait: { job_id: jobPId, chat_id: 'oc_parent_w', target_user: 'ou_boss', after_msg_id: 'om_ask_sent_P', sent_at: 150 },
+            replyText: 'A500\nB300',
+            replyMsgId: 'om_P_A500',
+            replyCreateTime: 500,
+            extraReplyMsgIds: ['om_P_B300'],
+            latestReplyMsgId: 'om_P_B300',
+            latestReplyCreateTime: 300,
+            replyRev: 2,
+          },
+        },
+        created_at: 200,
+      });
+      await rtC.tick();
+      await rtC.flushPending();
+      assert.equal(rtC.cards.get('feishu:oc_parent_w')?.detail.message_id, 'om_P_A500', '42-P1-09: upgraded wait_reply MUST publish max-ts anchor A500');
+      assert.equal(rtC.cards.get('feishu:oc_parent_w')?.detail.source_msg_ts, 500);
+      await rtC.feishuSensor.processMessage({
+        message_id: 'om_self_400',
+        chat_id: 'oc_parent_w',
+        chat_type: 'p2p',
+        sender_id: 'ou_me',
+        sender_name: 'Me',
+        sender_type: 'user',
+        text: '较早的手动消息',
+        create_time: 400,
+      });
+      await rtC.flushPending();
+      assert.equal(rtC.cards.get('feishu:oc_parent_w')?.state, 'open', '42-P1-09: older self-message @400 MUST NOT collapse A@500 draft');
+      await rtC.stop();
+    }
+
+    // 7. 42-P1-10, 42-P1-11, 42-P1-12 & 42-P1-13: Remote Feishu interrupt durability & active-patch rollover serialization!
+    {
+      let curNow = 1_730_000_000_000;
+      const rtIntDir = join(tmp, 'rt-int-r42');
+      const patchLog: Array<{ mid: string; state: string; lines: string[] }> = [];
+      let sendCount = 0;
+      let holdSendResolve: ((v: { messageId: string }) => void) | null = null;
+      let holdNextSend = false;
+
+      // First test 42-P1-12 directly on `CardStore`: hold Gen 1's `open` patch for `m1` while rolling over to Gen 2!
+      const dbRoll = new SpyDb(':memory:');
+      let holdPatchResolve: ((ok: boolean) => void) | null = null;
+      let holdNextPatch = false;
+      const rollLog: Array<{ mid: string; state: string }> = [];
+      const csRoll = new CardStore(dbRoll, new EventBus(), {
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'm_unused' }; },
+          async patchCard(mid, c) {
+            if (holdNextPatch) {
+              holdNextPatch = false;
+              const ok = await new Promise<boolean>((r) => { holdPatchResolve = r; });
+              rollLog.push({ mid, state: c.state });
+              return ok;
+            }
+            rollLog.push({ mid, state: c.state });
+            return true;
+          },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      // Case A: Held `open` patch SUCCEEDS after rollover -> observed MUST be `[open, collapsed]` and pending map empty!
+      csRoll.upsertSync({
+        thread_key: 'soc:r42_p112_ok', type: 'report', channel: 'interrupt', lines: ['Gen1'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      csRoll.attachFeishuMessage('soc:r42_p112_ok', 'm1_ok', undefined, 1, 0);
+      await csRoll.flushPatches();
+      rollLog.length = 0;
+      holdNextPatch = true;
+      csRoll.upsertSync({
+        thread_key: 'soc:r42_p112_ok', type: 'report', channel: 'interrupt', lines: ['Gen1 Updated'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      // Roll over to Gen 2 while `m1_ok`'s `open` patch is mid-flight!
+      csRoll.upsertSync({
+        thread_key: 'soc:r42_p112_ok', type: 'report', channel: 'interrupt', lines: ['Gen2 Fresh'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: false },
+      });
+      (holdPatchResolve as ((ok: boolean) => void) | null)?.(true);
+      await csRoll.flushPatches();
+      assert.deepEqual(
+        rollLog.filter((x) => x.mid === 'm1_ok').map((x) => x.state),
+        ['open', 'collapsed'],
+        '42-P1-12a: succeeding held Gen-1 open patch MUST be followed by Gen-2 rollover collapsed patch',
+      );
+
+      // Case B: Held `open` patch FAILS after rollover -> MUST NOT enqueue a 2nd `open` patch, MUST send `collapsed`!
+      csRoll.upsertSync({
+        thread_key: 'soc:r42_p112_fail', type: 'report', channel: 'interrupt', lines: ['Gen1'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      csRoll.attachFeishuMessage('soc:r42_p112_fail', 'm1_fail', undefined, 1, 0);
+      await csRoll.flushPatches();
+      rollLog.length = 0;
+      holdNextPatch = true;
+      csRoll.upsertSync({
+        thread_key: 'soc:r42_p112_fail', type: 'report', channel: 'interrupt', lines: ['Gen1 Updated'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      csRoll.upsertSync({
+        thread_key: 'soc:r42_p112_fail', type: 'report', channel: 'interrupt', lines: ['Gen2 Fresh'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: false },
+      });
+      (holdPatchResolve as ((ok: boolean) => void) | null)?.(false);
+      await csRoll.flushPatches();
+      assert.deepEqual(
+        rollLog.filter((x) => x.mid === 'm1_fail').map((x) => x.state),
+        ['open', 'collapsed'],
+        '42-P1-12b: failing held Gen-1 open patch MUST NEVER overwrite pending rollover target back to open',
+      );
+      dbRoll.close();
+
+      const byUuid = new Map<string, string>();
+      // Now test 42-P1-10, 42-P1-11 & 42-P1-13 on `createSpyRuntime`!
+      const rtI = createSpyRuntime({
+        stateDir: rtIntDir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({ delivery: { interrupt_remote: 'feishu', mac_idle_s: 1 } }),
+        commandRunner: { async run() { return { code: 0, stdout: '{"data":{"items":[]}}', stderr: '' }; } },
+        notifier: {
+          async sendInterruptCard(_c, opts) {
+            sendCount++;
+            if (holdNextSend) {
+              holdNextSend = false;
+              const heldRes = await new Promise<{ messageId: string }>((r) => { holdSendResolve = r; });
+              if (opts?.uuid) byUuid.set(opts.uuid, heldRes.messageId);
+              return heldRes;
+            }
+            if (opts?.uuid && byUuid.has(opts.uuid)) {
+              return { messageId: byUuid.get(opts.uuid)! };
+            }
+            const mid = `om_r42_${sendCount}`;
+            if (opts?.uuid) byUuid.set(opts.uuid, mid);
+            return { messageId: mid };
+          },
+          async patchCard(mid, c) {
+            patchLog.push({ mid, state: c.state, lines: [...c.lines] });
+            return true;
+          },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+
+      // 42-P1-13: Inject one-shot SQLite error on `feishu:interrupt_inflight` write -> next `tick()` MUST still deliver!
+      const origSetCursor = rtI.db.setCursor.bind(rtI.db);
+      let failInflightWriteOnce = true;
+      rtI.db.setCursor = (source: string, cursor: string, updatedAt?: number) => {
+        if (source === 'feishu:interrupt_inflight' && failInflightWriteOnce) {
+          failInflightWriteOnce = false;
+          throw new Error('injected_sqlite_busy_on_inflight_intent');
+        }
+        return origSetCursor(source, cursor, updatedAt);
+      };
+      rtI.cards.upsertSync({
+        thread_key: 'soc:r42_p113', type: 'report', channel: 'interrupt', lines: ['Retry After Intent Error'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await rtI.flushPending();
+      assert.equal(sendCount, 0, '42-P1-13: initial send aborted when intent write failed');
+      assert.equal(rtI.cards.get('soc:r42_p113')?.feishu_msg_id, null);
+      await rtI.tick();
+      await rtI.flushPending();
+      assert.equal(sendCount, 1, '42-P1-13: subsequent tick MUST retry send after transient intent write failure');
+      assert.equal(rtI.cards.get('soc:r42_p113')?.feishu_msg_id, 'om_r42_1');
+
+      // 42-P1-10: Seed legacy parent `feishu:interrupt_inflight` WITHOUT `attemptedRenderSigs` (`firstRenderSig = sig(A)`)!
+      const legCard = rtI.cards.upsertSync({
+        thread_key: 'soc:r42_p110_leg', type: 'ready', channel: 'silent', lines: ['Render A'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      // Promote to `interrupt` AFTER seeding legacy inflight cursor so `tryDeliverRemoteInterrupt` sees `existingInf` without `attemptedRenderSigs`!
+      const targetACard: Card = { ...legCard, channel: 'interrupt' };
+      const sigA = computeFeishuRenderSignature(targetACard);
+      origSetCursor(
+        'feishu:interrupt_inflight',
+        JSON.stringify({
+          'soc:r42_p110_leg:ep0:g1': {
+            threadKey: 'soc:r42_p110_leg',
+            uuid: 'legacy-uuid-p110',
+            firstRenderSig: sigA,
+            bindingEpoch: 0,
+            episodeGen: 1,
+            uncertain: true,
+            snapshotCard: targetACard,
+          },
+        }),
+        curNow,
+      );
+      patchLog.length = 0;
+      rtI.cards.upsertSync({
+        thread_key: 'soc:r42_p110_leg', type: 'ready', channel: 'interrupt', lines: ['Render A'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await rtI.flushPending();
+      assert.equal(rtI.cards.get('soc:r42_p110_leg')?.feishu_msg_id, 'om_r42_2');
+      assert.equal(
+        patchLog.some((p) => p.mid === 'om_r42_2' && p.lines[0] === 'Render A'),
+        true,
+        '42-P1-10: legacy inflight without attemptedRenderSigs MUST unconditionally patch remote card to canonical Render A',
+      );
+
+      // 42-P1-11: Hold open-card send, collapse local card, inject one SQLite failure on `setCardFeishuMsgId`, then resolve `m1` -> tick MUST bind & collapse `m1`!
+      patchLog.length = 0;
+      holdNextSend = true;
+      rtI.cards.upsertSync({
+        thread_key: 'soc:r42_p111', type: 'report', channel: 'interrupt', lines: ['Hold Receipt Fail'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await rtI.cards.collapse('soc:r42_p111', '告警已自动恢复');
+      const origSetMsgId = rtI.db.setCardFeishuMsgId.bind(rtI.db);
+      let failAttach = true;
+      rtI.db.setCardFeishuMsgId = (tk: string, mid: string | null) => {
+        if (tk === 'soc:r42_p111' && failAttach) {
+          throw new Error('injected_sqlite_error_on_attach');
+        }
+        return origSetMsgId(tk, mid);
+      };
+      (holdSendResolve as ((v: { messageId: string }) => void) | null)?.({ messageId: 'om_r42_m1_atomic' });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(
+        Boolean(rtI.db.getCursor('feishu:interrupt_inflight')),
+        true,
+        '42-P1-11: atomic tx rollback MUST preserve feishu:interrupt_inflight when setCardFeishuMsgId throws',
+      );
+      assert.equal(rtI.cards.get('soc:r42_p111')?.feishu_msg_id, null);
+      failAttach = false;
+      await rtI.tick();
+      await rtI.flushPending();
+      assert.equal(rtI.cards.get('soc:r42_p111')?.feishu_msg_id, 'om_r42_m1_atomic', '42-P1-11: tick MUST bind om_r42_m1_atomic');
+      assert.equal(
+        patchLog.some((p) => p.mid === 'om_r42_m1_atomic' && p.state === 'collapsed'),
+        true,
+        '42-P1-11: tick MUST patch remote om_r42_m1_atomic to collapsed',
+      );
+      await rtI.stop();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

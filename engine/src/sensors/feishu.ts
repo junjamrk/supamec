@@ -164,6 +164,8 @@ interface PaginationGap {
   floor_ids?: string[];
   /** R41 P0-02: Monotonic gap interval sequence (`smaller` = older history interval). */
   seq?: number;
+  /** R42 P0-02: Monotonic newest-first rank offset across resumed pages of the same gap (`larger` = older). */
+  rank_offset?: number;
 }
 
 interface ChatCursorState {
@@ -521,11 +523,16 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
             typeof gObj.seq === 'number' && Number.isFinite(gObj.seq) && gObj.seq > 0
               ? gObj.seq
               : undefined;
+          const gRankOffset =
+            typeof gObj.rank_offset === 'number' && Number.isFinite(gObj.rank_offset) && gObj.rank_offset > 0
+              ? gObj.rank_offset
+              : undefined;
           parsedGaps.push({
             token: gToken,
             floor_ts: floorTs,
             floor_ids: floorIds && floorIds.length > 0 ? floorIds : undefined,
             ...(gSeq !== undefined ? { seq: gSeq } : {}),
+            ...(gRankOffset !== undefined ? { rank_offset: gRankOffset } : {}),
           });
         }
         return {
@@ -775,56 +782,70 @@ function extractParentheticalAndOuterSurfaces(
   return surfaces;
 }
 
+function stripBenignImpactQualifiers(s: string): string {
+  // R42 P1-01: Strip affirmative impact qualifiers such as `with no customer impact` or `with zero data loss`
+  // so `no` in `no customer impact` never negates an affirmative `resolved` clause or subsequent `normal` clause!
+  return s.replace(
+    /\bwith\s+(?:no|zero|0)\s+(?:(?!(?:resolved|recovered|cleared|recovery|ok|normal)\b)[a-z0-9_.-]+\s+){0,3}(?:impact|loss|downtime|side[- ]effects?|regressions?|casualties)\b/gi,
+    ' ',
+  );
+}
+
+const INFINITIVAL_UNRESOLVED_NEGATORS =
+  '(?:yet\\s+to(?:\\s+be)?|not\\s+yet|remains?\\s+to\\s+be|still\\s+to\\s+be|needs?\\s+to\\s+be|waiting\\s+to\\s+be|expected\\s+to\\s+be|due\\s+to\\s+be|unable\\s+to(?:\\s+be)?|fail(?:ed|s|ing)?\\s+to(?:\\s+be)?|unlikely\\s+to(?:\\s+be)?|far\\s+from(?:\\s+being)?|short\\s+of(?:\\s+being)?)';
+
 function splitStatusClauses(
   candidateSurface: string,
   customRecoveredRe: RegExp | null = null,
 ): string[] {
   const baseSplitter =
-    /\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[,，;；|]\s*)(?:当前)?(?:状态|status|state)\s*[:=：]|\b(?:and|but|however|yet|so)\s+(?=(?:(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:(?!or\b|nor\b)[a-z0-9_.-]+\s+){0,3}?|(?:status|state|health|system|systems|service|services)\s+)(?:(?:is|are|was|were|remains?|looks?)\s+|(?:has|have)\s+(?:[a-z]+\s+){0,2}been\s+)?(?:(?:now|currently|already|fully|completely|all|both|back\s+to)\s+)*|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|cleared|ok|normal)\b)/i;
+    /\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[,，;；|]\s*)(?:当前)?(?:状态|status|state)\s*[:=：]|\b(?:and|but|however|yet|so)\s+(?=(?:(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:(?!or\b|nor\b)[a-z0-9_.-]+\s+){0,3}?|(?:status|state|health|system|systems|service|services)\s+)(?:(?:is|are|was|were|remains?|looks?)\s+|(?:has|have)\s+(?:(?:now|currently|already|fully|completely|all|both|just|finally|officially|successfully)\s+){0,2}been\s+)?(?:(?:now|currently|already|fully|completely|all|both|back\s+to)\s+)*|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|cleared|ok|normal)\b)/i;
 
   const hasRecWord = (s: string): boolean =>
     /\b(?:resolved|recovered|cleared|ok|normal)\b/i.test(s) || Boolean(customRecoveredRe?.test(s));
+
+  const negativeTailRe = new RegExp(
+    `\\b(?:no|none|0|zero|not|never|without|neither|pending|awaiting|hardly|scarcely|barely|partial|partially|(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|${INFINITIVAL_UNRESOLVED_NEGATORS})\\b`,
+    'i',
+  );
 
   const out: string[] = [];
   for (const rawSeg of candidateSurface.split(baseSplitter)) {
     const seg = rawSeg.trim();
     if (!seg) continue;
 
-    // R38 P1-1, R40 P0-03/P1-04 & R41 P0-03/P1-01:
+    // R38 P1-1, R40 P0-03/P1-04, R41 P0-03/P1-01 & R42 P0-03/P1-01:
     // After a standalone negated-firing header (`No active alerts, <tail>`), split `<tail>` ONLY when `<tail>`
     // is a genuine affirmative status clause (`resolved`, `checkout incident resolved`,
-    // `checkout and billing incidents have both been resolved`, `checkout and billing incidents have been CLEARED`),
-    // and NEVER when `<tail>` is an appositive/disjunctive modifier (`resolved or otherwise, are ...`,
-    // `including incidents resolved by automation, are ...`, `incidents, or outages resolved`)!
+    // `checkout and billing incidents have both been resolved with no customer impact`, `... have been CLEARED`),
+    // and NEVER when `<tail>` is unresolved (`the incident has yet to be resolved`) or appositive/disjunctive!
     const negFireCommaMatch = seg.match(
       /^((?:(?:\[[^\]]*\]|[a-z0-9_./:-]+\])\s*)*(?:no|none|0|zero)\s+(?:longer\s+)?(?:active|open|firing|alerting|triggered|unresolved|unrecovered)(?:\s+(?!in\b|on\b|at\b|for\b|with\b|from\b|under\b)[a-z0-9_.-]+){0,2})\s*,\s*(.+)$/i,
     );
     if (negFireCommaMatch) {
       const headPart = negFireCommaMatch[1]!.trim();
       const tailPart = negFireCommaMatch[2]!.trim();
+      const cleanedTail = stripBenignImpactQualifiers(tailPart).trim();
       const startsWithModifierOrNegator =
         /^(?:or|nor|including|excluding|like|such\s+as|especially|particularly|namely|whether|either|neither|no|none|not|never|without|pending|awaiting|0|zero)\b/i.test(
-          tailPart,
-        ) || /^(?:resolved|recovered|cleared|ok|normal)\s+(?:or|nor)\b/i.test(tailPart);
+          cleanedTail,
+        ) || /^(?:resolved|recovered|cleared|ok|normal)\s+(?:or|nor)\b/i.test(cleanedTail);
       const hasAppositiveMainClauseContinuation =
         /,\s*(?:are|is|were|was|have|has|had|remain|remains|stay|stays|can|cannot|could|should|would|will|may|might|must|need|needs)\b/i.test(
-          tailPart,
+          cleanedTail,
         );
-      const hasDisjunctiveOr = /\b(?:or|nor)\b/i.test(tailPart);
-      const isNegativeTail =
-        /\b(?:no|none|0|zero|not|never|without|neither|pending|awaiting|hardly|scarcely|barely|partial|partially|(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot)\b/i.test(
-          tailPart,
-        );
+      const hasDisjunctiveOr = /\b(?:or|nor)\b/i.test(cleanedTail);
+      const isNegativeTail = negativeTailRe.test(cleanedTail);
 
       const isStandaloneStatusTail =
-        /^(?:(?:now|currently|already|fully|completely|all|both)\s+)*(?:resolved|recovered|cleared|ok|normal)\b\s*$/i.test(
-          tailPart,
+        /^(?:(?:now|currently|already|fully|completely|all|both)\s+)*(?:resolved|recovered|cleared|ok|normal)\b/i.test(
+          cleanedTail,
         );
       const isAffirmativeClauseTail =
-        hasRecWord(tailPart) &&
+        hasRecWord(cleanedTail) &&
         !isStandaloneStatusTail &&
-        /^[a-z0-9_.-]+(?:\s+[a-z0-9_.,-]+)*\s+(?:(?:is|are|was|were|remains?|looks?|has|have|had)\b[\s\S]*|(?:resolved|recovered|cleared|ok|normal)\b)/i.test(
-          tailPart,
+        /^[a-z0-9_.-]+(?:\s+[a-z0-9_.,-]+)*\s+(?:(?:(?:is|are|was|were|remains?|looks?)\s+|(?:has|have|had)\s+(?:(?:now|currently|already|fully|completely|all|both|just|finally|officially|successfully)\s+)*been\s+)(?:(?:now|currently|already|fully|completely|all|both|back\s+to|successfully|finally)\s+)*)?(?:(?:resolved|recovered|cleared|ok|normal)\b|[a-z0-9_.-]+)/i.test(
+          cleanedTail,
         );
 
       if (
@@ -834,7 +855,7 @@ function splitStatusClauses(
         !isNegativeTail &&
         (isStandaloneStatusTail || isAffirmativeClauseTail)
       ) {
-        out.push(headPart, tailPart);
+        out.push(headPart, cleanedTail);
         continue;
       }
     }
@@ -847,23 +868,29 @@ function hasNegatedQuantifierRecovery(
   surface: string,
   customRecoveredRe: RegExp | null = null,
 ): boolean {
-  for (const candidateSurface of extractParentheticalAndOuterSurfaces(surface, customRecoveredRe)) {
+  const clauseNegRe = new RegExp(
+    `\\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|${INFINITIVAL_UNRESOLVED_NEGATORS}|no\\s+longer|no\\s+recovery|partial|partially|hardly|scarcely|barely)\\b[^,，;；。!！?？\\r\\n]{0,140}\\b(?:resolved|recovered|cleared|recovery|ok|normal)\\b`,
+    'i',
+  );
+  const customNegRe = new RegExp(
+    `\\b(?:no|none|0|zero|(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|${INFINITIVAL_UNRESOLVED_NEGATORS}|no\\s+longer|no\\s+recovery|partial|partially|hardly|scarcely|barely)\\b([\\s\\S]{0,180})$`,
+    'i',
+  );
+  for (const candidateSurface of extractParentheticalAndOuterSurfaces(
+    stripBenignImpactQualifiers(surface),
+    customRecoveredRe,
+  )) {
     const clauses = splitStatusClauses(candidateSurface, customRecoveredRe);
-    for (const clause of clauses) {
+    for (const rawClause of clauses) {
+      const clause = stripBenignImpactQualifiers(rawClause);
       if (/\b(?:no|none|0|zero)\b[\s\S]{0,180}\b(?:resolved|recovered|cleared|ok|normal)\b/i.test(clause)) {
         return true;
       }
-      if (
-        /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|partial|partially|hardly|scarcely|barely)\b[^,，;；。!！?？\r\n]{0,140}\b(?:resolved|recovered|cleared|recovery|ok|normal)\b/i.test(
-          clause,
-        )
-      ) {
+      if (clauseNegRe.test(clause)) {
         return true;
       }
       if (customRecoveredRe) {
-        const negMatch = clause.match(
-          /\b(?:no|none|0|zero|(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|partial|partially|hardly|scarcely|barely)\b([\s\S]{0,180})$/i,
-        );
+        const negMatch = clause.match(customNegRe);
         if (negMatch?.[1] && customRecoveredRe.test(negMatch[1])) {
           return true;
         }
@@ -1043,15 +1070,18 @@ export function parseSocAlertMessage(
   } catch {
     customRecoveredRe = null;
   }
+  const cleanedDecisionSurface = stripBenignImpactQualifiers(decisionSurface);
+  const surfaceNegRe = new RegExp(
+    `\\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|${INFINITIVAL_UNRESOLVED_NEGATORS}|no\\s+longer|no\\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\\b))\\b[^,，;；。.!！?？\\r\\n]{0,120}\\b(?:resolved|recovered|cleared|recovery|ok|normal)\\b`,
+    'i',
+  );
   const hasNegatedRecovery =
     /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
-      decisionSurface,
+      cleanedDecisionSurface,
     ) ||
-    hasNegatedQuantifierRecovery(decisionSurface, customRecoveredRe) ||
-    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|cleared|recovery|ok|normal)\b/i.test(
-      decisionSurface,
-    ) ||
-    /\b(?:resolved|recovered|cleared)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
+    hasNegatedQuantifierRecovery(cleanedDecisionSurface, customRecoveredRe) ||
+    surfaceNegRe.test(cleanedDecisionSurface) ||
+    /\b(?:resolved|recovered|cleared)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(cleanedDecisionSurface);
 
   let recovered = false;
   if (
@@ -1547,12 +1577,15 @@ export class FeishuSensor implements FreshnessProbe {
     headFailedAtPage0: boolean;
     headInvalidWithoutToken: boolean;
     headGapToken?: string;
+    headGapSeq: number;
+    headRankOffset: number;
     headBatchSeq: number;
     nextGapSeq: number;
     gapOutcomes: Array<{
       originalGap: PaginationGap;
       status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1';
       nextToken?: string;
+      nextRankOffset?: number;
       resetToPage1: boolean;
     }>;
   }> {
@@ -1607,10 +1640,10 @@ export class FeishuSensor implements FreshnessProbe {
       last_ts_ids: prevCursor?.last_ts_ids,
     };
 
-    let nextRankCounter = 0;
     const appendOrderedPageMessages = (
       pageMsgs: FeishuRawMessage[],
       dest: Array<{ msg: FeishuRawMessage; newestRank: number }>,
+      allocRank: () => number,
     ): void => {
       if (pageMsgs.length === 0) return;
       // Detect whether a synthetic test returned the page in strictly ascending order (`first < last`);
@@ -1620,12 +1653,13 @@ export class FeishuSensor implements FreshnessProbe {
       const isAscendingMockPage = pageMsgs.length > 1 && firstTs > 0 && lastTs > 0 && firstTs < lastTs;
       const newestFirstList = isAscendingMockPage ? [...pageMsgs].reverse() : pageMsgs;
       for (const m of newestFirstList) {
-        dest.push({ msg: m, newestRank: nextRankCounter++ });
+        dest.push({ msg: m, newestRank: allocRank() });
       }
     };
 
     // Step 1: Head Scan (always starts at Page 1 `null`, paging up to `MAX_CHAT_PAGES` down toward `headAnchor`)
     const headCollected: Array<{ msg: FeishuRawMessage; newestRank: number }> = [];
+    let headRankCounter = 0;
     let headPageToken: string | null = null;
     const seenHeadTokens = new Set<string>();
     let headGapToken: string | undefined;
@@ -1673,7 +1707,7 @@ export class FeishuSensor implements FreshnessProbe {
         sawAtOrAfter = true;
         pageAccepted.push(msg);
       }
-      appendOrderedPageMessages(pageAccepted, headCollected);
+      appendOrderedPageMessages(pageAccepted, headCollected, () => headRankCounter++);
 
       if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
         headGapToken = undefined;
@@ -1712,6 +1746,7 @@ export class FeishuSensor implements FreshnessProbe {
       originalGap: PaginationGap;
       status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1';
       nextToken?: string;
+      nextRankOffset?: number;
       resetToPage1: boolean;
     }> = [];
 
@@ -1719,9 +1754,15 @@ export class FeishuSensor implements FreshnessProbe {
       const gap = openGaps[gapIdx]!;
       const gItems: Array<{ msg: FeishuRawMessage; newestRank: number }> = [];
       gapCollectedByIdx.set(gapIdx, gItems);
+      let gapRankCounter = gap.rank_offset ?? 0;
 
       if (remainingTotalGapBudget <= 0) {
-        gapOutcomes.push({ originalGap: gap, status: 'unvisited', resetToPage1: false });
+        gapOutcomes.push({
+          originalGap: gap,
+          status: 'unvisited',
+          nextRankOffset: gapRankCounter,
+          resetToPage1: false,
+        });
         continue;
       }
       const remainingGapsCount = openGaps.length - gapIdx;
@@ -1822,7 +1863,7 @@ export class FeishuSensor implements FreshnessProbe {
           sawAtOrAfter = true;
           pageAccepted.push(msg);
         }
-        appendOrderedPageMessages(pageAccepted, gItems);
+        appendOrderedPageMessages(pageAccepted, gItems, () => gapRankCounter++);
 
         if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
           status = 'closed';
@@ -1855,16 +1896,24 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      gapOutcomes.push({ originalGap: gap, status, nextToken, resetToPage1 });
+      gapOutcomes.push({
+        originalGap: gap,
+        status,
+        nextToken,
+        nextRankOffset: gapRankCounter,
+        resetToPage1,
+      });
     }
 
     if ((headFailedAtPage0 || headInvalidWithoutToken) && openGaps.length === 0 && savedRetryMsgs.length === 0) {
       throw new Error(`gap_aware_head_fetch_failed:${errorLabel}`);
     }
 
-    // R38 P0-2, R39 P0-03, R40 P0-02 & R41 P0-02: Exact provenance tie-ordering for equal `create_time`:
-    //   - Smaller `srcSeq` = OLDER history interval (e.g. older gap #1 `seq=1` < newer gap #0 `seq=2` < brand-new head `headBatchSeq`) -> runs FIRST!
-    //   - Within the same `srcSeq`, larger `pageRank` = appeared LATER on newest-first page = OLDER message -> runs FIRST!
+    // R38 P0-2, R39 P0-03, R40 P0-02, R41 P0-02 & R42 P0-02: Exact provenance tie-ordering for equal `create_time`:
+    //   - Smaller `srcSeq` = OLDER history interval (`openGaps` < `headGapSeq` < `headBatchSeq`) -> runs FIRST!
+    //   - Within the same `srcSeq`, larger `pageRank` = appeared LATER on newest-first pages (including resumed
+    //     continuation pages via persisted `rank_offset`!) = OLDER message -> runs FIRST!
+    const headGapSeq = nextAllocSeq++;
     const headBatchSeq = nextAllocSeq++;
     const byId = new Map<
       string,
@@ -1955,6 +2004,8 @@ export class FeishuSensor implements FreshnessProbe {
       headFailedAtPage0,
       headInvalidWithoutToken,
       headGapToken,
+      headGapSeq,
+      headRankOffset: headRankCounter,
       headBatchSeq,
       nextGapSeq: nextAllocSeq,
       gapOutcomes,
@@ -1967,12 +2018,15 @@ export class FeishuSensor implements FreshnessProbe {
     headFailedAtPage0: boolean;
     headInvalidWithoutToken: boolean;
     headGapToken?: string;
+    headGapSeq?: number;
+    headRankOffset?: number;
     headBatchSeq?: number;
     nextGapSeq?: number;
     gapOutcomes: Array<{
       originalGap: PaginationGap;
       status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1';
       nextToken?: string;
+      nextRankOffset?: number;
       resetToPage1: boolean;
     }>;
     entries: Array<{
@@ -1987,6 +2041,8 @@ export class FeishuSensor implements FreshnessProbe {
       headFailedAtPage0,
       headInvalidWithoutToken,
       headGapToken,
+      headGapSeq,
+      headRankOffset,
       headBatchSeq,
       nextGapSeq,
       gapOutcomes,
@@ -2012,6 +2068,7 @@ export class FeishuSensor implements FreshnessProbe {
       const canParkInRetryMsgs =
         failedGapEntries.length > 0 &&
         retryById.size + failedGapEntries.length <= MAX_CURSOR_RETRY_MSGS;
+      const effectiveRankOffset = outcome.nextRankOffset ?? outcome.originalGap.rank_offset;
 
       if (failedGapEntries.length > 0 && !canParkInRetryMsgs) {
         rotatedFailedGaps.push({
@@ -2019,6 +2076,7 @@ export class FeishuSensor implements FreshnessProbe {
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
           ...(outcome.originalGap.seq !== undefined ? { seq: outcome.originalGap.seq } : {}),
+          ...(effectiveRankOffset && effectiveRankOffset > 0 ? { rank_offset: effectiveRankOffset } : {}),
         });
         continue;
       }
@@ -2042,6 +2100,7 @@ export class FeishuSensor implements FreshnessProbe {
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
           ...(outcome.originalGap.seq !== undefined ? { seq: outcome.originalGap.seq } : {}),
+          ...(effectiveRankOffset && effectiveRankOffset > 0 ? { rank_offset: effectiveRankOffset } : {}),
         });
         continue;
       }
@@ -2051,12 +2110,16 @@ export class FeishuSensor implements FreshnessProbe {
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
           ...(outcome.originalGap.seq !== undefined ? { seq: outcome.originalGap.seq } : {}),
+          ...(effectiveRankOffset && effectiveRankOffset > 0 ? { rank_offset: effectiveRankOffset } : {}),
         });
         continue;
       }
       if (outcome.status === 'failed_keep') {
         // R38 P1-7: Rotate failing gaps behind healthy gaps so healthy history is never starved!
-        rotatedFailedGaps.push(outcome.originalGap);
+        rotatedFailedGaps.push({
+          ...outcome.originalGap,
+          ...(effectiveRankOffset && effectiveRankOffset > 0 ? { rank_offset: effectiveRankOffset } : {}),
+        });
         continue;
       }
       advancedGaps.push(outcome.originalGap);
@@ -2099,15 +2162,18 @@ export class FeishuSensor implements FreshnessProbe {
               nextMsgId = msgId;
             }
           }
-          const newHeadGapSeq = headBatchSeq ?? (allocSeq ?? 2);
-          if (allocSeq === undefined || allocSeq <= newHeadGapSeq) {
-            allocSeq = newHeadGapSeq + 1;
+          // R42 P0-02: `headGapSeq` is strictly smaller (older!) than `headBatchSeq` (assigned to `headCollected`),
+          // AND `headRankOffset` records how many newest-first items preceded `headGapToken` on earlier pages!
+          const newHeadGapSeq = headGapSeq ?? ((headBatchSeq ?? 3) - 1);
+          if (allocSeq === undefined || allocSeq <= Math.max(newHeadGapSeq, headBatchSeq ?? 0)) {
+            allocSeq = Math.max(newHeadGapSeq, headBatchSeq ?? 0) + 1;
           }
           nextGaps.unshift({
             token: headGapToken,
             floor_ts: prevAnchorTs,
             floor_ids: prevAnchorIds.length > 0 ? prevAnchorIds.slice(-MAX_BOUNDARY_TS_IDS) : undefined,
             seq: newHeadGapSeq,
+            ...(headRankOffset && headRankOffset > 0 ? { rank_offset: headRankOffset } : {}),
           });
         }
       } else {
@@ -2220,6 +2286,8 @@ export class FeishuSensor implements FreshnessProbe {
       headFailedAtPage0: boolean;
       headInvalidWithoutToken: boolean;
       headGapToken?: string;
+      headGapSeq?: number;
+      headRankOffset?: number;
       headBatchSeq?: number;
       nextGapSeq?: number;
       gapOutcomes: Awaited<ReturnType<FeishuSensor['fetchGapAwareIncremental']>>['gapOutcomes'];
@@ -2327,6 +2395,8 @@ export class FeishuSensor implements FreshnessProbe {
         headFailedAtPage0: fetched.headFailedAtPage0,
         headInvalidWithoutToken: fetched.headInvalidWithoutToken,
         headGapToken: fetched.headGapToken,
+        headGapSeq: fetched.headGapSeq,
+        headRankOffset: fetched.headRankOffset,
         headBatchSeq: fetched.headBatchSeq,
         nextGapSeq: fetched.nextGapSeq,
         gapOutcomes: fetched.gapOutcomes,
@@ -2444,8 +2514,18 @@ export class FeishuSensor implements FreshnessProbe {
             hasUnreadableSocChat ||
             (globalSocMinOpenGapFloor !== Infinity &&
               (msg.create_time <= 0 || globalSocMinOpenGapFloor <= msg.create_time));
-          const isAmbiguousWithOpenGap = !parsedSocForGuard.error.trim() && hasOlderUnreadGap;
-          if (hasMatchingFailedFiring || hasMatchingFailedRecovery || isAmbiguousWithOpenGap) {
+          // R42 P0-01: Hold back ANY recovery while a SOC chat is unreadable (`hasUnreadableSocChat`), AND hold back
+          // error-less OR multiline-stack recoveries across ANY older unread gap so a missing stacked firing never
+          // falls through onto an independent frameless P0!
+          const isAmbiguousWithOpenGap =
+            hasOlderUnreadGap &&
+            (!parsedSocForGuard.error.trim() || parsedSocForGuard.error.includes('\n'));
+          if (
+            hasUnreadableSocChat ||
+            hasMatchingFailedFiring ||
+            hasMatchingFailedRecovery ||
+            isAmbiguousWithOpenGap
+          ) {
             entry.status = 'failed';
             pushSocFailedRecovery(tracker.chatId, myRef);
             continue;
@@ -2625,7 +2705,9 @@ export class FeishuSensor implements FreshnessProbe {
             const hasOlderUnreadGap =
               anySocUnreadable ||
               (globalGapFloor !== Infinity && (msg.create_time <= 0 || globalGapFloor <= msg.create_time));
-            const isAmbiguousWithOpenGap = !parsedSocForGuard.error.trim() && hasOlderUnreadGap;
+            const isAmbiguousWithOpenGap =
+              hasOlderUnreadGap &&
+              (!parsedSocForGuard.error.trim() || parsedSocForGuard.error.includes('\n'));
             if (
               anySocUnreadable ||
               hasMatchingFailedFiring ||
