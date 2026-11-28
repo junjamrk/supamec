@@ -1343,6 +1343,29 @@ class TestGrillEngine(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 cap_empty.resolve_command()
 
+            # 4) R29 #3: `zero_rms_monitor` recovery on `them` MUST NOT emit `ok=True` when `me` mic
+            # (or ASR) still has an active failure — it MUST re-surface the remaining active alert!
+            multi_statuses: list[dict[str, Any]] = []
+            pipeline3 = DualTrackPipeline(
+                meeting_id="mtg-r29-multi-alert",
+                meeting_dir=Path(tmpdir) / "m3",
+                asr=StubASR([]),
+                on_ear_status=multi_statuses.append,
+            )
+            pipeline3.report_me_failure("麦克风采集异常：input device unavailable")
+            silent_them = make_pcm16(0, 0.2)
+            active_them = make_pcm16(3000, 0.2)
+            pipeline3.process_frame("them", silent_them, 0.0)
+            pipeline3.process_frame("them", silent_them, 10.2)
+            # Now zero_rms_monitor recovers on nonzero `them` frame while `me` mic is STILL broken:
+            pipeline3.process_frame("them", active_them, 10.5)
+            self.assertFalse(
+                any(s.get("ok") is True for s in multi_statuses),
+                f"R29 #3: zero_rms_monitor recovery MUST NOT emit ok=True while me mic is broken: {multi_statuses}",
+            )
+            self.assertEqual(multi_statuses[-1]["ok"], False)
+            self.assertIn("input device unavailable", str(multi_statuses[-1].get("alert")))
+
 
 if __name__ == "__main__":
     unittest.main()

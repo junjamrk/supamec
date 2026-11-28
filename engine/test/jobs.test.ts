@@ -16001,3 +16001,166 @@ test('Round 28: blocks CJK negated recovery `状态：未恢复正常`, preserve
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+// ─── 62. Round 29 Verification Regression Suite (P0 negated recovery `尚未完全恢复正常` / `NOT RESOLVED`, P1 `【告警中心】` recovery title, P1 bare `spawn('node', ..., { stdio: [..., 'ipc'] })` IPC forwarding) ───
+
+test('Round 29: blocks clause-negated recovery (`尚未完全恢复正常`, `NOT RESOLVED`), accepts `【告警中心】` recovery cards, and preserves IPC `process.send` across `spawn("node", ..., { stdio: [..., "ipc"] })`', async () => {
+  const tmp = createTempDir('r29-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const { defaultTriggersConfig } = await import('../src/config.js');
+    const defaultSoc = defaultTriggersConfig().soc;
+
+    // 62a. R29 #1 (P0): Clause-level CJK & English negated recovery (`状态：尚未完全恢复正常`, `Status: NOT RESOLVED`, etc.)
+    // MUST return `recovered: false, is_p0: true`!
+    for (const text of [
+      '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n状态：尚未完全恢复正常\n错误：connection refused',
+      '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\nStatus: NOT RESOLVED\n错误：timeout',
+      '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n状态：还未彻底恢复正常',
+      '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\nStatus: still not resolved',
+      '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n状态：恢复失败',
+      '规则：RC_BLOCK-RESOLVED\n服务：resolved-gateway\n频率：200/min\n错误：timeout',
+    ]) {
+      const parsed = parseSocAlertMessage(
+        {
+          message_id: 'om_soc_r29_neg',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text,
+          create_time: 1_764_225_000_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(parsed.recovered, false, `R29 #1: "${text}" MUST NOT be classified as recovered`);
+      assert.equal(parsed.is_p0, true, `R29 #1: "${text}" MUST stay P0`);
+    }
+
+    // 62b. R29 #2 (P1): `【告警中心】` platform header MUST NOT block `状态：已恢复` / `已恢复`,
+    // while `【告警中心】\n...\n告警中` MUST STILL be classified as firing!
+    for (const recText of [
+      '【告警中心】\n规则：RC_BLOCK_LOGIN_1\n状态：已恢复',
+      '【告警中心】\n规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n已恢复',
+      '【告警中心】\n规则：RC_BLOCK_LOGIN_1\nStatus: RESOLVED',
+    ]) {
+      const parsedRec = parseSocAlertMessage(
+        {
+          message_id: 'om_soc_r29_center_rec',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: recText,
+          create_time: 1_764_225_001_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(parsedRec.recovered, true, `R29 #2: "${recText}" MUST be classified as recovered`);
+      assert.equal(parsedRec.is_p0, false);
+    }
+
+    const parsedFiringCenter = parseSocAlertMessage(
+      {
+        message_id: 'om_soc_r29_center_fire',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '【告警中心】\n规则：RC_BLOCK_LOGIN_1\n状态：告警中',
+        create_time: 1_764_225_002_000,
+      },
+      defaultSoc,
+    );
+    assert.equal(parsedFiringCenter.recovered, false);
+    assert.equal(parsedFiringCenter.is_p0, true);
+
+    // 62c. R29 #4 (P1): `spawn('node', [worker], { stdio: ['pipe', 'pipe', 'pipe', 'ipc'] })` (plus fd 4 IPC + `--test` IPC)
+    // MUST preserve bidirectional `process.send` / `message` AND capture isolated child TAP reports!
+    {
+      const workerFile = join(tmp, 'spawn-ipc-worker.mjs');
+      const workerFd4File = join(tmp, 'spawn-ipc-worker-fd4.mjs');
+      const leafTestFile = join(tmp, 'spawn-ipc-leaf.test.mjs');
+      const launcherFile = join(tmp, 'spawn-ipc-launcher.mjs');
+      writeFileSync(
+        leafTestFile,
+        'import { test } from "node:test";\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      writeFileSync(
+        workerFd4File,
+        [
+          'import { spawn } from "node:child_process";',
+          'if (typeof process.send !== "function") {',
+          '  console.error("FD4_WORKER_MISSING_PROCESS_SEND");',
+          '  process.exit(94);',
+          '}',
+          'process.send({ fd4Ready: true });',
+          'const child = spawn("node", ["--test", process.argv[2]], { stdio: ["inherit", "inherit", "inherit", "ipc"] });',
+          'child.on("exit", (code) => process.exit(code ?? 1));',
+        ].join('\n'),
+        'utf8',
+      );
+      writeFileSync(
+        workerFile,
+        [
+          'import { spawn } from "node:child_process";',
+          'if (typeof process.send !== "function") {',
+          '  console.error("WORKER_MISSING_PROCESS_SEND");',
+          '  process.exit(93);',
+          '}',
+          'process.on("message", (m) => {',
+          '  if (m && m.ping === 1) {',
+          '    process.send({ pong: 2 });',
+          '    const child = spawn("node", [process.argv[2], process.argv[3]], { stdio: ["inherit", "inherit", "inherit", "ignore", "ipc"] });',
+          '    let fd4Ok = false;',
+          '    child.on("message", (lm) => { if (lm && lm.fd4Ready === true) fd4Ok = true; });',
+          '    child.on("exit", (code) => {',
+          '      if (!fd4Ok) { console.error("FD4_MISSING_IPC"); process.exit(96); }',
+          '      process.exit(code ?? 1);',
+          '    });',
+          '  }',
+          '});',
+          'process.send({ ready: true });',
+        ].join('\n'),
+        'utf8',
+      );
+      writeFileSync(
+        launcherFile,
+        [
+          'import { spawn } from "node:child_process";',
+          'const child = spawn("node", [process.argv[2], process.argv[3], process.argv[4]], { stdio: ["pipe", "pipe", "pipe", "ipc"] });',
+          'let gotPong = false;',
+          'child.stderr.on("data", (d) => process.stderr.write(d));',
+          'child.on("message", (msg) => {',
+          '  if (msg && msg.ready) child.send({ ping: 1 });',
+          '  if (msg && msg.pong === 2) gotPong = true;',
+          '});',
+          'child.on("exit", (code) => {',
+          '  if (!gotPong) { console.error("LAUNCHER_NO_PONG"); process.exit(95); }',
+          '  process.exit(code ?? 1);',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const rSpawnIpc = await executeParameterizedCommand(
+        cmd,
+        'node {{launcher}} {{worker}} {{workerFd4}} {{testFile}}',
+        { launcher: launcherFile, worker: workerFile, workerFd4: workerFd4File, testFile: leafTestFile },
+        tmp,
+      );
+      assert.equal(
+        rSpawnIpc.code,
+        0,
+        `R29 #4: spawn('node', ..., { stdio: [..., 'ipc'] }) MUST exit 0 with bidirectional IPC intact, got ${rSpawnIpc.code}: ${rSpawnIpc.stderr}`,
+      );
+      assert.equal(
+        (rSpawnIpc.structuredTapReports?.length ?? 0) >= 1,
+        true,
+        'R29 #4: nested spawn("node", ["--test", ...], { stdio: [..., "ipc"] }) MUST still capture isolated TAP',
+      );
+      assert.equal(validateGreenTestExecution(rSpawnIpc, 'checkout', { mode: 'focused' }).ok, true);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

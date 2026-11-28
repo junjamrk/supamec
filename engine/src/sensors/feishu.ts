@@ -624,32 +624,67 @@ export function parseSocAlertMessage(
   const extractedError = extract(socConfig.parser.error);
   const error = extractedError || text.slice(0, 120).trim();
 
-  // R27 P0-1: Strip error/detail payload lines BEFORE checking recovery status so substrings like
-  // `错误：unresolved dependency` NEVER misclassify a firing P0 alert as `recovered: true`, and
-  // enforce word boundaries on bare `RESOLVED` plus explicit firing-status precedence!
+  // R27 P0-1 & R29 #1/#2: Strip error/detail payload lines AND rule/service identifier tokens BEFORE
+  // evaluating recovery status, prefer explicit `状态:` / `Status:` lines over card titles like `【告警中心】`,
+  // distinguish `告警中(?!心)` from the noun `告警中心`, and block clause-level CJK/English negated recovery!
   const nonErrorLines = text
     .split(/\r?\n/)
-    .map((line) => line.replace(/错误[:：].*$/i, '').trim())
-    .filter((line) => line.length > 0 && !/^(?:error|detail|message|stack|详情|原因|堆栈)[:：]/i.test(line));
+    .map((line) =>
+      line
+        .replace(/错误[:：].*$/i, '')
+        .replace(/(?:规则|rule(?:_id)?|服务|service)[:：]\s*\S+/gi, ' ')
+        .trim(),
+    )
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^(?:error|detail|details|message|stack|详情|原因|堆栈)[:：]/i.test(line),
+    );
   const statusSurface = nonErrorLines.join('\n');
-  const hasExplicitFiringStatus =
-    /(?:状态|status)[:：]\s*(?:(?:FIRING|ALERTING|TRIGGERED|OPEN|UNRESOLVED)\b|告警中|触发中|未恢复|尚未恢复|未能恢复|没有恢复|异常中|持续告警)/i.test(
+  const statusLineMatches = Array.from(
+    statusSurface.matchAll(/^\s*(?:当前)?(?:状态|status)\s*[:：]\s*(.+)$/gim),
+  )
+    .map((m) => m[1]!.trim())
+    .filter((s) => s.length > 0);
+  const decisionSurface =
+    statusLineMatches.length > 0 ? statusLineMatches.join('\n') : statusSurface;
+
+  const hasHeaderFiringTag =
+    /^\s*\[?\s*(?:FIRING|ALERTING|TRIGGERED|UNRESOLVED|UNRECOVERED)\s*\]?(?:\s|$)/im.test(
       statusSurface,
+    );
+  const hasFiringKeyword =
+    /\b(?:FIRING|ALERTING|TRIGGERED|OPEN|ACTIVE|UNRESOLVED|UNRECOVERED)\b/i.test(
+      decisionSurface,
     ) ||
-    /^\s*\[?\s*(?:(?:FIRING|ALERTING|TRIGGERED|UNRESOLVED)\b|告警中|触发中|未恢复|尚未恢复|未能恢复|没有恢复)\s*\]?/im.test(
-      statusSurface,
+    /(?:告警中(?!心)|触发中|异常中(?!心)|故障中(?!心)|持续告警|恢复中|恢复失败|恢复异常|恢复超时)/.test(
+      decisionSurface,
+    );
+  const hasNegatedRecovery =
+    /(?:不|未|没|无法|难以|待|非)[^,，;；。.!！?？\r\n]{0,16}(?:恢复|正常)/.test(
+      decisionSurface,
     ) ||
-    /(?:未恢复|尚未恢复|未能恢复|没有恢复|告警中|触发中)/.test(statusSurface);
+    /\b(?:not|no|never|non|neither|without|pending|awaiting|still)\b[^,，;；。.!！?？\r\n]{0,24}\b(?:resolved|recovered|ok|normal)\b/i.test(
+      decisionSurface,
+    ) ||
+    /\b(?:resolved|recovered)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
 
   const normalizedRecoveredPattern = socConfig.parser.recovered
     .replace(/(^|\|)\s*RESOLVED\s*(?=$|\|)/gi, '$1\\bRESOLVED\\b')
     .replace(/(?<!\(\?<!未\|尚未\|未能\|没有\|不\))(已恢复|恢复正常)/g, '(?<!未|尚未|未能|没有|不)$1');
   let recovered = false;
-  if (!hasExplicitFiringStatus && statusSurface.length > 0) {
+  if (
+    !hasHeaderFiringTag &&
+    !hasFiringKeyword &&
+    !hasNegatedRecovery &&
+    decisionSurface.length > 0
+  ) {
     try {
-      recovered = new RegExp(normalizedRecoveredPattern, 'i').test(statusSurface);
+      recovered = new RegExp(normalizedRecoveredPattern, 'i').test(decisionSurface);
     } catch {
-      recovered = /(?:(?<!未|尚未|未能|没有|不)(?:已恢复|恢复正常)|\bRESOLVED\b)/i.test(statusSurface);
+      recovered = /(?:(?<!未|尚未|未能|没有|不)(?:已恢复|恢复正常)|\bRESOLVED\b)/i.test(
+        decisionSurface,
+      );
     }
   }
 

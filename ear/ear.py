@@ -828,11 +828,25 @@ class DualTrackPipeline:
         self._lock = threading.Lock()
         self._them_started_at_s: Optional[float] = started_monitoring_at_s
         self._last_them_frame_at_s: Optional[float] = None
-        self._them_health_alerted = False
-        self._me_health_alerted = False
-        self._asr_error_alerted = False
-        self._processing_error_alerted = False
+        self._them_health_error: Optional[str] = None
+        self._me_health_error: Optional[str] = None
+        self._asr_error: Optional[str] = None
+        self._processing_error: Optional[str] = None
         self._unsent_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
+
+    def _active_alert_locked(self) -> Optional[str]:
+        """Return the highest-priority active health alert while holding `self._lock` (R29 #3)."""
+        if self._me_health_error:
+            return self._me_health_error
+        if self._them_health_error:
+            return self._them_health_error
+        if self.zero_rms_monitor.is_alerted:
+            return self.zero_rms_monitor.alert_message
+        if self._asr_error:
+            return self._asr_error
+        if self._processing_error:
+            return self._processing_error
+        return None
 
     def _emit_ear_status(self, ok: bool, alert: Optional[str] = None, ended: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
@@ -849,25 +863,25 @@ class DualTrackPipeline:
     def report_them_failure(self, alert: str) -> Optional[dict[str, Any]]:
         """Immediately report `Them` capture startup failure / unexpected exit while keeping `Me` alive (P0-11)."""
         with self._lock:
-            if self._them_health_alerted:
+            if self._them_health_error is not None:
                 return None
-            self._them_health_alerted = True
+            self._them_health_error = alert
         return self._emit_ear_status(ok=False, alert=alert)
 
     def report_me_failure(self, alert: str) -> Optional[dict[str, Any]]:
         """Immediately report `Me` microphone capture failure via `ear_alert` while keeping `Them` alive (R28 P1-4)."""
         with self._lock:
-            if self._me_health_alerted:
+            if self._me_health_error is not None:
                 return None
-            self._me_health_alerted = True
+            self._me_health_error = alert
         return self._emit_ear_status(ok=False, alert=alert)
 
     def report_processing_failure(self, alert: str) -> Optional[dict[str, Any]]:
         """Report VAD/EOU/ASR worker processing failure via `ear_alert` instead of failing silently (R27 P1-10)."""
         with self._lock:
-            if self._processing_error_alerted:
+            if self._processing_error is not None:
                 return None
-            self._processing_error_alerted = True
+            self._processing_error = alert
         return self._emit_ear_status(ok=False, alert=alert)
 
     def flush_unsent_transcripts(self) -> None:
@@ -901,8 +915,8 @@ class DualTrackPipeline:
                 self._them_started_at_s = now_s
                 return None
             anchor = self._last_them_frame_at_s if self._last_them_frame_at_s is not None else self._them_started_at_s
-            if not self._them_health_alerted and (now_s - anchor) >= self.zero_rms_window_s:
-                self._them_health_alerted = True
+            if self._them_health_error is None and (now_s - anchor) >= self.zero_rms_window_s:
+                self._them_health_error = THEM_NO_FRAME_ALERT_MESSAGE
                 should_alert = True
         if should_alert:
             return self._emit_ear_status(ok=False, alert=THEM_NO_FRAME_ALERT_MESSAGE)
@@ -914,22 +928,30 @@ class DualTrackPipeline:
             raise ValueError(f"Unsupported track: {track}")
 
         status_to_emit: Optional[dict[str, Any]] = None
-        recovered_them_health = False
-        me_unhealthy = False
+        recovered_subsystem = False
+        remaining_alert: Optional[str] = None
         silence_ended = False
         commit_args: Optional[tuple[bytes, float, float]] = None
 
         with self._lock:
             rms = compute_pcm16_rms(pcm16)
             is_speech = self.vad.is_speech(pcm16, SAMPLE_RATE)
+            if self._processing_error is not None:
+                self._processing_error = None
+                recovered_subsystem = True
+
             if track == "them":
                 # R3-27: Never overwrite `_last_them_frame_at_s` on the worker thread;
                 # `record_them_frame_arrival()` on the capture reader owns arrival timestamps.
-                if self._them_health_alerted and rms >= ZERO_RMS_THRESHOLD:
-                    self._them_health_alerted = False
-                    recovered_them_health = True
+                if self._them_health_error is not None and rms >= ZERO_RMS_THRESHOLD:
+                    self._them_health_error = None
+                    recovered_subsystem = True
 
                 status_to_emit = self.zero_rms_monitor.observe(rms, timestamp_s)
+            elif track == "me":
+                if self._me_health_error is not None and rms >= ZERO_RMS_THRESHOLD:
+                    self._me_health_error = None
+                    recovered_subsystem = True
 
             # R27 P0-2 & R28 P1-3: Observe BOTH `them` and `me` tracks in `silence_monitor`,
             # gating `me` on VAD `is_speech` so continuous local speech keeps the meeting alive
@@ -939,7 +961,7 @@ class DualTrackPipeline:
             if self.silence_monitor.observe(effective_silence_rms, timestamp_s):
                 silence_ended = True
 
-            me_unhealthy = self._me_health_alerted
+            remaining_alert = self._active_alert_locked()
             buf = self._buffers[track]
 
             if is_speech:
@@ -955,13 +977,16 @@ class DualTrackPipeline:
                 else:
                     buf.pcm.extend(pcm16)
 
-        if recovered_them_health and not me_unhealthy and (status_to_emit is None or status_to_emit.get("ok")):
-            self._emit_ear_status(ok=True)
-        if status_to_emit is not None:
-            self._emit_ear_status(
-                ok=bool(status_to_emit["ok"]),
-                alert=status_to_emit.get("alert"),
-            )
+        # R29 #3: Never emit `ok=True` while another subsystem (e.g., failed `me` mic or ASR)
+        # still holds an active error; re-assert `remaining_alert` instead so `spy-engine` keeps
+        # the still-active degradation warning visible!
+        if status_to_emit is not None and not status_to_emit.get("ok"):
+            self._emit_ear_status(ok=False, alert=status_to_emit.get("alert"))
+        elif (status_to_emit is not None and status_to_emit.get("ok")) or recovered_subsystem:
+            if remaining_alert is not None:
+                self._emit_ear_status(ok=False, alert=remaining_alert)
+            else:
+                self._emit_ear_status(ok=True)
 
         committed: Optional[TranscriptTurn] = None
         if commit_args is not None:
@@ -972,7 +997,12 @@ class DualTrackPipeline:
             self.flush("them", timestamp_s)
             self.flush("me", timestamp_s)
             self.flush_unsent_transcripts()
-            self._emit_ear_status(ok=True, ended=True)
+            with self._lock:
+                end_alert = self._active_alert_locked()
+            if end_alert is not None:
+                self._emit_ear_status(ok=False, alert=end_alert, ended=True)
+            else:
+                self._emit_ear_status(ok=True, ended=True)
             if self.on_meeting_ended is not None:
                 self.on_meeting_ended(self.meeting_id)
 
@@ -1001,20 +1031,21 @@ class DualTrackPipeline:
             asr_result = self.asr.transcribe(audio_bytes, SAMPLE_RATE)
         except Exception as exc:
             # R27 P1-10: Surface ASR dependency/model/runtime failures via `ear_alert` instead of discarding speech silently!
+            alert_msg = f"本地语音识别(ASR)异常：{exc}"
             with self._lock:
-                self._asr_error_alerted = True
-            self._emit_ear_status(ok=False, alert=f"本地语音识别(ASR)异常：{exc}")
+                self._asr_error = alert_msg
+            self._emit_ear_status(ok=False, alert=alert_msg)
             return None
 
         with self._lock:
-            had_asr_err = self._asr_error_alerted or self._processing_error_alerted
-            self._asr_error_alerted = False
-            self._processing_error_alerted = False
-            still_unhealthy = (
-                self._them_health_alerted or self._me_health_alerted or self.zero_rms_monitor.is_alerted
-            )
-        if had_asr_err and not still_unhealthy:
-            self._emit_ear_status(ok=True)
+            had_asr_err = self._asr_error is not None
+            self._asr_error = None
+            remaining_after_asr = self._active_alert_locked()
+        if had_asr_err:
+            if remaining_after_asr is not None:
+                self._emit_ear_status(ok=False, alert=remaining_after_asr)
+            else:
+                self._emit_ear_status(ok=True)
 
         # Drop low-confidence segments silently (§9)
         if not asr_result.text or not asr_result.text.strip():
