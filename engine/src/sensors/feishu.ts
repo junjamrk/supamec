@@ -65,6 +65,10 @@ export interface FeishuRawMessage {
   is_at_me?: boolean;
   is_starred?: boolean;
   mentions?: string[];
+  /** R41 P0-02: Monotonic interval provenance sequence (`smaller` = older history interval, `Infinity` = brand-new head). */
+  _src_seq?: number;
+  /** R41 P0-02: Descending-page rank within `_src_seq` (`larger` = older message on newest-first page). */
+  _page_rank?: number;
 }
 
 export interface ParsedSocAlert {
@@ -158,6 +162,8 @@ interface PaginationGap {
   token: string;
   floor_ts: number;
   floor_ids?: string[];
+  /** R41 P0-02: Monotonic gap interval sequence (`smaller` = older history interval). */
+  seq?: number;
 }
 
 interface ChatCursorState {
@@ -169,6 +175,8 @@ interface ChatCursorState {
   gaps?: PaginationGap[];
   /** R38 P1-7: Bounded failed items queued for retry without blocking pagination progress across multi-page bursts! */
   retry_msgs?: FeishuRawMessage[];
+  /** R41 P0-02: Next monotonic provenance sequence to allocate for newly pushed head gaps / head retries. */
+  next_gap_seq?: number;
 }
 
 class BoundedSeenCache {
@@ -490,6 +498,10 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
           )
         : undefined;
       const validRetryMsgs = retryMsgs && retryMsgs.length > 0 ? retryMsgs : undefined;
+      const nextGapSeq =
+        typeof obj.next_gap_seq === 'number' && Number.isFinite(obj.next_gap_seq) && obj.next_gap_seq > 0
+          ? obj.next_gap_seq
+          : undefined;
 
       if (Array.isArray(obj.gaps)) {
         const parsedGaps: PaginationGap[] = [];
@@ -505,10 +517,15 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
                 .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
                 .map((x) => x.trim())
             : undefined;
+          const gSeq =
+            typeof gObj.seq === 'number' && Number.isFinite(gObj.seq) && gObj.seq > 0
+              ? gObj.seq
+              : undefined;
           parsedGaps.push({
             token: gToken,
             floor_ts: floorTs,
             floor_ids: floorIds && floorIds.length > 0 ? floorIds : undefined,
+            ...(gSeq !== undefined ? { seq: gSeq } : {}),
           });
         }
         return {
@@ -517,6 +534,7 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
           last_ts_ids: mergedIds,
           gaps: parsedGaps.length > 0 ? parsedGaps : undefined,
           retry_msgs: validRetryMsgs,
+          ...(nextGapSeq !== undefined ? { next_gap_seq: nextGapSeq } : {}),
         };
       }
 
@@ -571,6 +589,7 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
         msg_id: msgId,
         last_ts_ids: mergedIds,
         retry_msgs: validRetryMsgs,
+        ...(nextGapSeq !== undefined ? { next_gap_seq: nextGapSeq } : {}),
       };
     }
   }
@@ -756,21 +775,80 @@ function extractParentheticalAndOuterSurfaces(
   return surfaces;
 }
 
+function splitStatusClauses(
+  candidateSurface: string,
+  customRecoveredRe: RegExp | null = null,
+): string[] {
+  const baseSplitter =
+    /\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[,，;；|]\s*)(?:当前)?(?:状态|status|state)\s*[:=：]|\b(?:and|but|however|yet|so)\s+(?=(?:(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:(?!or\b|nor\b)[a-z0-9_.-]+\s+){0,3}?|(?:status|state|health|system|systems|service|services)\s+)(?:(?:is|are|was|were|remains?|looks?)\s+|(?:has|have)\s+(?:[a-z]+\s+){0,2}been\s+)?(?:(?:now|currently|already|fully|completely|all|both|back\s+to)\s+)*|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|cleared|ok|normal)\b)/i;
+
+  const hasRecWord = (s: string): boolean =>
+    /\b(?:resolved|recovered|cleared|ok|normal)\b/i.test(s) || Boolean(customRecoveredRe?.test(s));
+
+  const out: string[] = [];
+  for (const rawSeg of candidateSurface.split(baseSplitter)) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+
+    // R38 P1-1, R40 P0-03/P1-04 & R41 P0-03/P1-01:
+    // After a standalone negated-firing header (`No active alerts, <tail>`), split `<tail>` ONLY when `<tail>`
+    // is a genuine affirmative status clause (`resolved`, `checkout incident resolved`,
+    // `checkout and billing incidents have both been resolved`, `checkout and billing incidents have been CLEARED`),
+    // and NEVER when `<tail>` is an appositive/disjunctive modifier (`resolved or otherwise, are ...`,
+    // `including incidents resolved by automation, are ...`, `incidents, or outages resolved`)!
+    const negFireCommaMatch = seg.match(
+      /^((?:(?:\[[^\]]*\]|[a-z0-9_./:-]+\])\s*)*(?:no|none|0|zero)\s+(?:longer\s+)?(?:active|open|firing|alerting|triggered|unresolved|unrecovered)(?:\s+(?!in\b|on\b|at\b|for\b|with\b|from\b|under\b)[a-z0-9_.-]+){0,2})\s*,\s*(.+)$/i,
+    );
+    if (negFireCommaMatch) {
+      const headPart = negFireCommaMatch[1]!.trim();
+      const tailPart = negFireCommaMatch[2]!.trim();
+      const startsWithModifierOrNegator =
+        /^(?:or|nor|including|excluding|like|such\s+as|especially|particularly|namely|whether|either|neither|no|none|not|never|without|pending|awaiting|0|zero)\b/i.test(
+          tailPart,
+        ) || /^(?:resolved|recovered|cleared|ok|normal)\s+(?:or|nor)\b/i.test(tailPart);
+      const hasAppositiveMainClauseContinuation =
+        /,\s*(?:are|is|were|was|have|has|had|remain|remains|stay|stays|can|cannot|could|should|would|will|may|might|must|need|needs)\b/i.test(
+          tailPart,
+        );
+      const hasDisjunctiveOr = /\b(?:or|nor)\b/i.test(tailPart);
+      const isNegativeTail =
+        /\b(?:no|none|0|zero|not|never|without|neither|pending|awaiting|hardly|scarcely|barely|partial|partially|(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot)\b/i.test(
+          tailPart,
+        );
+
+      const isStandaloneStatusTail =
+        /^(?:(?:now|currently|already|fully|completely|all|both)\s+)*(?:resolved|recovered|cleared|ok|normal)\b\s*$/i.test(
+          tailPart,
+        );
+      const isAffirmativeClauseTail =
+        hasRecWord(tailPart) &&
+        !isStandaloneStatusTail &&
+        /^[a-z0-9_.-]+(?:\s+[a-z0-9_.,-]+)*\s+(?:(?:is|are|was|were|remains?|looks?|has|have|had)\b[\s\S]*|(?:resolved|recovered|cleared|ok|normal)\b)/i.test(
+          tailPart,
+        );
+
+      if (
+        !startsWithModifierOrNegator &&
+        !hasAppositiveMainClauseContinuation &&
+        !hasDisjunctiveOr &&
+        !isNegativeTail &&
+        (isStandaloneStatusTail || isAffirmativeClauseTail)
+      ) {
+        out.push(headPart, tailPart);
+        continue;
+      }
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
 function hasNegatedQuantifierRecovery(
   surface: string,
   customRecoveredRe: RegExp | null = null,
 ): boolean {
-  // R36 P0-1/P1-1, R37 P0-1/P1-1 & R38 P0-6/P1-1:
-  // - Preserves parenthetical status complements inside negated clauses (`No active incidents have reached the terminal state (RESOLVED)`)
-  //   while stripping non-status modifiers (`No active incidents (including checkout) have been resolved`) and keeping
-  //   `RESOLVED (no active alerts)` / `No active alerts (RESOLVED)` affirmative!
-  // - Recognizes service/component-prefixed affirmative comma clauses (`No active alerts, checkout incident resolved`)
-  //   without splitting comma/or region or subject lists (`in us-east-1, us-west-2, or eu-west-1` / `alerts, incidents, or outages`)!
-  const clauseSplitter =
-    /\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[,，;；|]\s*)(?:当前)?(?:状态|status|state)\s*[:=：]|,\s*(?=(?:(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:(?!or\b|nor\b|including\b|excluding\b)[a-z0-9_.-]+\s+){0,3}?|(?:status|state|health|system|service|cluster|traffic|latency|incident|outage|alert|issue|alarm|problem)\s+|(?:(?!or\b|nor\b|and\b|neither\b|either\b|no\b|none\b|not\b|active\b|open\b|firing\b|alerting\b|triggered\b|unresolved\b|unrecovered\b|including\b|excluding\b|like\b|such\b|especially\b|particularly\b|namely\b|with\b|without\b|from\b|for\b|in\b|on\b|at\b|by\b|of\b|to\b|into\b|over\b|under\b|among\b|between\b|where\b|when\b|while\b|whose\b|which\b)[a-z0-9_.-]+\s+){1,2}(?:and\s+(?:(?!or\b|nor\b|and\b|neither\b|either\b|no\b|none\b|not\b|active\b|open\b|firing\b|alerting\b|triggered\b|unresolved\b|unrecovered\b|including\b|excluding\b)[a-z0-9_.-]+\s+){1,2})?(?:incident|incidents|alert|alerts|issue|issues|outage|outages|alarm|alarms|problem|problems|error|errors|failure|failures|service|services|system|systems|cluster|clusters|node|nodes|check|checks|status|state|health|traffic|latency)\s+)(?:(?:is|are|was|were|remains?|looks?)\s+|(?:has|have)\s+(?:(?:now|currently|already|fully|completely)\s+)?been\s+)?(?:(?:now|currently|already|fully|completely|back\s+to)\s+)*(?:resolved|recovered|cleared|ok|normal)\b(?!\s+by\b[^,.\r\n]*,\s*(?:are|is|were|was|have|has|remain)\b)|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?(?:resolved|recovered|cleared|ok|normal)\b(?!\s+by\b[^,.\r\n]*,\s*(?:are|is|were|was|have|has|remain)\b)))|\b(?:and|but|however|yet|so)\s+(?=(?:(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:(?!or\b|nor\b)[a-z0-9_.-]+\s+){0,3}?|(?:status|state|health|system|systems|service|services)\s+)(?:(?:is|are|was|were|remains?|looks?)\s+|(?:has|have)\s+(?:(?:now|currently|already|fully|completely)\s+)?been\s+)?(?:(?:now|currently|already|fully|completely|back\s+to)\s+)*|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|cleared|ok|normal)\b)/i;
-
   for (const candidateSurface of extractParentheticalAndOuterSurfaces(surface, customRecoveredRe)) {
-    const clauses = candidateSurface.split(clauseSplitter);
+    const clauses = splitStatusClauses(candidateSurface, customRecoveredRe);
     for (const clause of clauses) {
       if (/\b(?:no|none|0|zero)\b[\s\S]{0,180}\b(?:resolved|recovered|cleared|ok|normal)\b/i.test(clause)) {
         return true;
@@ -892,7 +970,9 @@ export function parseSocAlertMessage(
     })
     .filter((s) => s.length > 0);
 
-  let scrubbed = text;
+  // Match all 3 parser patterns against original `text` so overlapping header patterns (`\[([^/\]]+)/` + `\[[^/\]]+/([^\]]+)\]`)
+  // blank out the ENTIRE `[RULE/svc]` span instead of leaving a partial `svc]` fragment!
+  const blankSpans: Array<[number, number]> = [];
   for (const pat of [
     socConfig.parser.error,
     socConfig.parser.rule_id,
@@ -900,10 +980,27 @@ export function parseSocAlertMessage(
   ]) {
     if (!pat || !pat.trim()) continue;
     try {
-      scrubbed = scrubbed.replace(new RegExp(pat, 'gi'), ' ');
+      const re = new RegExp(pat, 'gi');
+      for (const m of text.matchAll(re)) {
+        if (m.index !== undefined && m[0].length > 0) {
+          blankSpans.push([m.index, m.index + m[0].length]);
+        }
+      }
     } catch {
       // ignore invalid user regex
     }
+  }
+  let scrubbed = text;
+  if (blankSpans.length > 0) {
+    const chars = text.split('');
+    for (const [s, e] of blankSpans) {
+      for (let idx = s; idx < e && idx < chars.length; idx++) {
+        if (chars[idx] !== '\n' && chars[idx] !== '\r') {
+          chars[idx] = ' ';
+        }
+      }
+    }
+    scrubbed = chars.join('');
   }
   const nonErrorLines = scrubbed
     .split(/\r?\n/)
@@ -1439,11 +1536,19 @@ export class FeishuSensor implements FreshnessProbe {
     stopOnlyWhenPurelyOlder?: boolean;
     errorLabel: string;
   }): Promise<{
-    items: Array<{ msg: FeishuRawMessage; sources: Set<'head' | 'retry' | number>; newestRank: number }>;
+    items: Array<{
+      msg: FeishuRawMessage;
+      sources: Set<'head' | 'retry' | number>;
+      srcSeq: number;
+      pageRank: number;
+      newestRank: number;
+    }>;
     openGaps: PaginationGap[];
     headFailedAtPage0: boolean;
     headInvalidWithoutToken: boolean;
     headGapToken?: string;
+    headBatchSeq: number;
+    nextGapSeq: number;
     gapOutcomes: Array<{
       originalGap: PaginationGap;
       status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1';
@@ -1460,7 +1565,31 @@ export class FeishuSensor implements FreshnessProbe {
       stopOnlyWhenPurelyOlder,
       errorLabel,
     } = opts;
-    const openGaps: PaginationGap[] = prevCursor?.gaps ? [...prevCursor.gaps] : [];
+    const rawGaps: PaginationGap[] = prevCursor?.gaps ? [...prevCursor.gaps] : [];
+    // R41 P0-02: Assign deterministic interval provenance `seq` (`smaller` = older history interval!).
+    // In `prevCursor.gaps`, index `0` is the newest unshifted head gap and index `N - 1` is older unless
+    // explicit `seq` was already persisted!
+    let maxExistingSeq = prevCursor?.next_gap_seq ? prevCursor.next_gap_seq - 1 : 0;
+    for (const g of rawGaps) {
+      if (typeof g.seq === 'number' && g.seq > maxExistingSeq) maxExistingSeq = g.seq;
+    }
+    for (const m of prevCursor?.retry_msgs ?? []) {
+      if (typeof m._src_seq === 'number' && Number.isFinite(m._src_seq) && m._src_seq > maxExistingSeq) {
+        maxExistingSeq = m._src_seq;
+      }
+    }
+    const openGaps: PaginationGap[] = rawGaps.map((g, idx) => {
+      if (typeof g.seq === 'number' && Number.isFinite(g.seq) && g.seq > 0) {
+        return g;
+      }
+      // Unannotated legacy gaps: earlier index is newer (`rawGaps.length - idx`), while `floor_ts < prevCursor.ts` stays <= unannotated retry_msgs!
+      const fallbackSeq = Math.max(1, rawGaps.length - idx);
+      if (fallbackSeq > maxExistingSeq) maxExistingSeq = fallbackSeq;
+      return { ...g, seq: fallbackSeq };
+    });
+    const defaultLegacyRetrySeq = maxExistingSeq + 1;
+    let nextAllocSeq = defaultLegacyRetrySeq + 1;
+
     const retryDedup = new Map<string, FeishuRawMessage>();
     for (const m of prevCursor?.retry_msgs ?? []) {
       retryDedup.set(m.message_id, m);
@@ -1733,56 +1862,87 @@ export class FeishuSensor implements FreshnessProbe {
       throw new Error(`gap_aware_head_fetch_failed:${errorLabel}`);
     }
 
-    // R38 P0-2, R39 P0-03 & R40 P0-02: Causal tie-rank ordering for equal `create_time`:
-    //   1. `gapCollectedByIdx` (OLDER unread history pages!) -> HIGHEST `newestRank` -> runs FIRST!
-    //   2. `savedRetryMsgs` (persisted oldest-first `[B, R]`) -> middle `newestRank` (in reverse index order) -> runs AFTER older gap pages & BEFORE new head!
-    //   3. `headCollected` (brand-new Page 1..5 arrivals) -> lowest `newestRank` -> runs LAST!
-    const byId = new Map<string, { msg: FeishuRawMessage; sources: Set<'head' | 'retry' | number>; newestRank: number }>();
-    let rankCursor = 0;
-    for (const { msg, newestRank } of headCollected) {
-      let rec = byId.get(msg.message_id);
-      if (!rec) {
-        rec = { msg, sources: new Set(), newestRank };
-        byId.set(msg.message_id, rec);
+    // R38 P0-2, R39 P0-03, R40 P0-02 & R41 P0-02: Exact provenance tie-ordering for equal `create_time`:
+    //   - Smaller `srcSeq` = OLDER history interval (e.g. older gap #1 `seq=1` < newer gap #0 `seq=2` < brand-new head `headBatchSeq`) -> runs FIRST!
+    //   - Within the same `srcSeq`, larger `pageRank` = appeared LATER on newest-first page = OLDER message -> runs FIRST!
+    const headBatchSeq = nextAllocSeq++;
+    const byId = new Map<
+      string,
+      {
+        msg: FeishuRawMessage;
+        sources: Set<'head' | 'retry' | number>;
+        srcSeq: number;
+        pageRank: number;
+        newestRank: number;
       }
-      rec.sources.add('head');
-      if (newestRank + 1 > rankCursor) rankCursor = newestRank + 1;
-    }
-    for (let i = savedRetryMsgs.length - 1; i >= 0; i--) {
+    >();
+
+    for (let i = 0; i < savedRetryMsgs.length; i++) {
       const rm = savedRetryMsgs[i]!;
-      const retryRank = rankCursor++;
-      let rec = byId.get(rm.message_id);
-      if (!rec) {
-        rec = { msg: rm, sources: new Set(), newestRank: retryRank };
-        byId.set(rm.message_id, rec);
-      } else if (!rec.sources.has('head')) {
-        rec.newestRank = Math.max(rec.newestRank, retryRank);
-      }
-      rec.sources.add('retry');
+      const rmSeq =
+        typeof rm._src_seq === 'number' && Number.isFinite(rm._src_seq) && rm._src_seq > 0
+          ? rm._src_seq
+          : defaultLegacyRetrySeq;
+      const rmPageRank =
+        typeof rm._page_rank === 'number' && Number.isFinite(rm._page_rank)
+          ? rm._page_rank
+          : savedRetryMsgs.length - 1 - i;
+      byId.set(rm.message_id, {
+        msg: { ...rm, _src_seq: rmSeq, _page_rank: rmPageRank },
+        sources: new Set(['retry']),
+        srcSeq: rmSeq,
+        pageRank: rmPageRank,
+        newestRank: rmPageRank,
+      });
     }
-    const gapRankOffset = rankCursor;
+
     for (const [gIdx, gList] of gapCollectedByIdx) {
+      const gSeq = openGaps[gIdx]?.seq ?? Math.max(1, openGaps.length - gIdx);
       for (const { msg, newestRank } of gList) {
-        const elevatedGapRank = gapRankOffset + newestRank;
-        let rec = byId.get(msg.message_id);
-        if (!rec) {
-          rec = { msg, sources: new Set(), newestRank: elevatedGapRank };
-          byId.set(msg.message_id, rec);
+        const existing = byId.get(msg.message_id);
+        if (!existing) {
+          byId.set(msg.message_id, {
+            msg: { ...msg, _src_seq: gSeq, _page_rank: newestRank },
+            sources: new Set([gIdx]),
+            srcSeq: gSeq,
+            pageRank: newestRank,
+            newestRank,
+          });
         } else {
-          rec.newestRank = Math.max(rec.newestRank, elevatedGapRank);
+          existing.sources.add(gIdx);
+          if (gSeq < existing.srcSeq || (gSeq === existing.srcSeq && newestRank > existing.pageRank)) {
+            existing.srcSeq = gSeq;
+            existing.pageRank = newestRank;
+            existing.msg = { ...existing.msg, _src_seq: gSeq, _page_rank: newestRank };
+          }
         }
-        rec.sources.add(gIdx);
       }
     }
 
-    // R38 P0-2: Break equal-`create_time` ties using `b.newestRank - a.newestRank` (descending page order:
-    // higher `newestRank` = appeared LATER on the newest-first page = OLDER message => runs FIRST!)
+    for (const { msg, newestRank } of headCollected) {
+      const existing = byId.get(msg.message_id);
+      if (!existing) {
+        byId.set(msg.message_id, {
+          msg: { ...msg, _src_seq: headBatchSeq, _page_rank: newestRank },
+          sources: new Set(['head']),
+          srcSeq: headBatchSeq,
+          pageRank: newestRank,
+          newestRank,
+        });
+      } else {
+        existing.sources.add('head');
+      }
+    }
+
     const items = [...byId.values()].sort((a, b) => {
       if (a.msg.create_time !== b.msg.create_time) {
         return a.msg.create_time - b.msg.create_time;
       }
-      if (a.newestRank !== b.newestRank) {
-        return b.newestRank - a.newestRank;
+      if (a.srcSeq !== b.srcSeq) {
+        return a.srcSeq - b.srcSeq;
+      }
+      if (a.pageRank !== b.pageRank) {
+        return b.pageRank - a.pageRank;
       }
       return compareMessageTuple(
         { ts: a.msg.create_time, msgId: a.msg.message_id },
@@ -1795,6 +1955,8 @@ export class FeishuSensor implements FreshnessProbe {
       headFailedAtPage0,
       headInvalidWithoutToken,
       headGapToken,
+      headBatchSeq,
+      nextGapSeq: nextAllocSeq,
       gapOutcomes,
     };
   }
@@ -1805,6 +1967,8 @@ export class FeishuSensor implements FreshnessProbe {
     headFailedAtPage0: boolean;
     headInvalidWithoutToken: boolean;
     headGapToken?: string;
+    headBatchSeq?: number;
+    nextGapSeq?: number;
     gapOutcomes: Array<{
       originalGap: PaginationGap;
       status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1';
@@ -1823,6 +1987,8 @@ export class FeishuSensor implements FreshnessProbe {
       headFailedAtPage0,
       headInvalidWithoutToken,
       headGapToken,
+      headBatchSeq,
+      nextGapSeq,
       gapOutcomes,
       entries,
     } = opts;
@@ -1852,6 +2018,7 @@ export class FeishuSensor implements FreshnessProbe {
           token: outcome.resetToPage1 ? '' : outcome.originalGap.token,
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
+          ...(outcome.originalGap.seq !== undefined ? { seq: outcome.originalGap.seq } : {}),
         });
         continue;
       }
@@ -1874,6 +2041,7 @@ export class FeishuSensor implements FreshnessProbe {
           token: outcome.nextToken,
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
+          ...(outcome.originalGap.seq !== undefined ? { seq: outcome.originalGap.seq } : {}),
         });
         continue;
       }
@@ -1882,6 +2050,7 @@ export class FeishuSensor implements FreshnessProbe {
           token: '',
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
+          ...(outcome.originalGap.seq !== undefined ? { seq: outcome.originalGap.seq } : {}),
         });
         continue;
       }
@@ -1900,6 +2069,7 @@ export class FeishuSensor implements FreshnessProbe {
     let nextIds = new Set<string>(
       prevCursor?.last_ts_ids ?? (prevCursor?.msg_id ? [prevCursor.msg_id] : []),
     );
+    let allocSeq = nextGapSeq ?? prevCursor?.next_gap_seq;
 
     if (!headFailedAtPage0 && !headInvalidWithoutToken) {
       const headEntries = entries.filter((e) => e.sources.has('head'));
@@ -1929,10 +2099,15 @@ export class FeishuSensor implements FreshnessProbe {
               nextMsgId = msgId;
             }
           }
+          const newHeadGapSeq = headBatchSeq ?? (allocSeq ?? 2);
+          if (allocSeq === undefined || allocSeq <= newHeadGapSeq) {
+            allocSeq = newHeadGapSeq + 1;
+          }
           nextGaps.unshift({
             token: headGapToken,
             floor_ts: prevAnchorTs,
             floor_ids: prevAnchorIds.length > 0 ? prevAnchorIds.slice(-MAX_BOUNDARY_TS_IDS) : undefined,
+            seq: newHeadGapSeq,
           });
         }
       } else {
@@ -1980,12 +2155,14 @@ export class FeishuSensor implements FreshnessProbe {
 
     const trimmedIds = [...nextIds].slice(-MAX_BOUNDARY_TS_IDS);
     const nextRetryMsgs = [...retryById.values()];
+    const hasPendingProvenance = dedupedGaps.length > 0 || nextRetryMsgs.length > 0;
     const nextState: ChatCursorState = {
       ts: nextTs,
       msg_id: nextMsgId ?? trimmedIds[trimmedIds.length - 1],
       last_ts_ids: trimmedIds.length > 0 ? trimmedIds : undefined,
       ...(dedupedGaps.length > 0 ? { gaps: dedupedGaps } : {}),
       ...(nextRetryMsgs.length > 0 ? { retry_msgs: nextRetryMsgs } : {}),
+      ...(hasPendingProvenance && allocSeq !== undefined ? { next_gap_seq: allocSeq } : {}),
     };
     const nextSerialized = formatChatCursor(nextState);
     if (!prevCursor) {
@@ -2036,13 +2213,18 @@ export class FeishuSensor implements FreshnessProbe {
 
     interface ChatCommitTracker {
       chatId: string;
+      chatType?: FeishuChatSummary['chat_type'];
       isSocChat: boolean;
       cursorKey: string;
       prevCursor: ChatCursorState | null;
       headFailedAtPage0: boolean;
       headInvalidWithoutToken: boolean;
       headGapToken?: string;
+      headBatchSeq?: number;
+      nextGapSeq?: number;
       gapOutcomes: Awaited<ReturnType<FeishuSensor['fetchGapAwareIncremental']>>['gapOutcomes'];
+      fetchedItems: Awaited<ReturnType<FeishuSensor['fetchGapAwareIncremental']>>['items'];
+      minOpenGapFloor: number;
       entries: Array<{
         msg: FeishuRawMessage;
         sources: Set<'head' | 'retry' | number>;
@@ -2050,7 +2232,11 @@ export class FeishuSensor implements FreshnessProbe {
       }>;
     }
     const trackers: ChatCommitTracker[] = [];
+    let globalSocMinOpenGapFloor = Infinity;
+    let hasUnreadableSocChat = false;
 
+    // Phase 1 (R41 P0-01): Fetch ALL chats FIRST so multi-chat SOC alerts (`R@300` in chat 1 vs `B@200` in chat 2,
+    // or page-1 503 / open gap in chat 2!) establish global causal order & barriers BEFORE any SOC recovery runs!
     for (const chat of chats) {
       const isSocChat = this.triggers.soc.chats.includes(chat.chat_id);
       const cursorKey = `feishu:chat:${chat.chat_id}`;
@@ -2089,9 +2275,10 @@ export class FeishuSensor implements FreshnessProbe {
           errorLabel: chat.chat_id,
         });
       } catch {
-        // R40 P0-01: First-page history failure on a SOC chat MUST record an unread barrier so `@me`
-        // NEVER applies an error-less recovery ahead of unreadable `B@200`!
+        // R40 P0-01 & R41 P0-01: First-page history failure on ANY SOC chat records a global SOC unread barrier!
         if (isSocChat) {
+          hasUnreadableSocChat = true;
+          globalSocMinOpenGapFloor = 0;
           causalState?.unreadableSocChats.add(chat.chat_id);
           causalState?.minOpenGapFloorByChat.set(chat.chat_id, 0);
           this.ports.setCursor(`feishu:soc_hist_err:${chat.chat_id}`, '1', this.now());
@@ -2102,30 +2289,6 @@ export class FeishuSensor implements FreshnessProbe {
         chatsChecked++;
       }
 
-      if (isSocChat) {
-        if (fetched.headFailedAtPage0 || fetched.headInvalidWithoutToken) {
-          causalState?.unreadableSocChats.add(chat.chat_id);
-          this.ports.setCursor(`feishu:soc_hist_err:${chat.chat_id}`, '1', this.now());
-        } else if (this.ports.getCursor(`feishu:soc_hist_err:${chat.chat_id}`)) {
-          this.ports.setCursor(`feishu:soc_hist_err:${chat.chat_id}`, '', this.now());
-        }
-      }
-
-      const tracker: ChatCommitTracker = {
-        chatId: chat.chat_id,
-        isSocChat,
-        cursorKey,
-        prevCursor,
-        headFailedAtPage0: fetched.headFailedAtPage0,
-        headInvalidWithoutToken: fetched.headInvalidWithoutToken,
-        headGapToken: fetched.headGapToken,
-        gapOutcomes: fetched.gapOutcomes,
-        entries: [],
-      };
-      trackers.push(tracker);
-
-      // R40 P1-02: Compute the minimum `floor_ts` across open unread intervals in this chat so a strictly
-      // NEWER open gap (`floor_ts = 500 > R@200`) NEVER blocks an older recovery `R@200`!
       let minOpenGapFloor = Infinity;
       if (fetched.headFailedAtPage0 || fetched.headInvalidWithoutToken) {
         minOpenGapFloor = 0;
@@ -2139,28 +2302,46 @@ export class FeishuSensor implements FreshnessProbe {
           }
         }
       }
-      if (isSocChat && minOpenGapFloor !== Infinity) {
-        causalState?.minOpenGapFloorByChat.set(chat.chat_id, minOpenGapFloor);
+
+      if (isSocChat) {
+        if (fetched.headFailedAtPage0 || fetched.headInvalidWithoutToken) {
+          hasUnreadableSocChat = true;
+          globalSocMinOpenGapFloor = 0;
+          causalState?.unreadableSocChats.add(chat.chat_id);
+          this.ports.setCursor(`feishu:soc_hist_err:${chat.chat_id}`, '1', this.now());
+        } else if (this.ports.getCursor(`feishu:soc_hist_err:${chat.chat_id}`)) {
+          this.ports.setCursor(`feishu:soc_hist_err:${chat.chat_id}`, '', this.now());
+        }
+        if (minOpenGapFloor !== Infinity) {
+          globalSocMinOpenGapFloor = Math.min(globalSocMinOpenGapFloor, minOpenGapFloor);
+          causalState?.minOpenGapFloorByChat.set(chat.chat_id, minOpenGapFloor);
+        }
       }
 
-      const chatFailedFirings: SocCausalRef[] = [
-        ...(causalState?.failedFiringsByChat.get(chat.chat_id) ?? []),
-      ];
-      const chatFailedRecoveries: SocCausalRef[] = [
-        ...(causalState?.failedRecoveriesByChat.get(chat.chat_id) ?? []),
-      ];
-      const pushFailedFiring = (ref: SocCausalRef): void => {
-        chatFailedFirings.push(ref);
-        causalState?.failedFiringsByChat.set(chat.chat_id, chatFailedFirings);
-      };
-      const pushFailedRecovery = (ref: SocCausalRef): void => {
-        chatFailedRecoveries.push(ref);
-        causalState?.failedRecoveriesByChat.set(chat.chat_id, chatFailedRecoveries);
-      };
+      trackers.push({
+        chatId: chat.chat_id,
+        chatType: chat.chat_type,
+        isSocChat,
+        cursorKey,
+        prevCursor,
+        headFailedAtPage0: fetched.headFailedAtPage0,
+        headInvalidWithoutToken: fetched.headInvalidWithoutToken,
+        headGapToken: fetched.headGapToken,
+        headBatchSeq: fetched.headBatchSeq,
+        nextGapSeq: fetched.nextGapSeq,
+        gapOutcomes: fetched.gapOutcomes,
+        fetchedItems: fetched.items,
+        minOpenGapFloor,
+        entries: [],
+      });
+    }
 
-      for (const { msg, sources } of fetched.items) {
-        if (!msg.chat_type && chat.chat_type) {
-          msg.chat_type = chat.chat_type;
+    // Phase 2a: Dispatch non-SOC chats in normal chat order
+    for (const tracker of trackers) {
+      if (tracker.isSocChat) continue;
+      for (const { msg, sources } of tracker.fetchedItems) {
+        if (!msg.chat_type && tracker.chatType) {
+          msg.chat_type = tracker.chatType;
         }
         const entry: {
           msg: FeishuRawMessage;
@@ -2172,32 +2353,6 @@ export class FeishuSensor implements FreshnessProbe {
           status: 'ok',
         };
         tracker.entries.push(entry);
-
-        let parsedSocForGuard: ParsedSocAlert | null = null;
-        if (isSocChat && !this.isAlreadyProcessed(msg.message_id)) {
-          parsedSocForGuard = parseSocAlertMessage(msg, this.triggers.soc);
-          const myRef: SocCausalRef = {
-            rule_id: parsedSocForGuard.rule_id,
-            service: parsedSocForGuard.service,
-          };
-          const hasMatchingFailedFiring = chatFailedFirings.some((f) => socCausalRefsOverlap(f, myRef));
-          const hasMatchingFailedRecovery = chatFailedRecoveries.some((r) => socCausalRefsOverlap(r, myRef));
-          if (parsedSocForGuard.recovered) {
-            const hasOlderUnreadGap =
-              minOpenGapFloor !== Infinity && (msg.create_time <= 0 || minOpenGapFloor <= msg.create_time);
-            const isAmbiguousWithOpenGap = !parsedSocForGuard.error.trim() && hasOlderUnreadGap;
-            if (hasMatchingFailedFiring || hasMatchingFailedRecovery || isAmbiguousWithOpenGap) {
-              entry.status = 'failed';
-              pushFailedRecovery(myRef);
-              continue;
-            }
-          } else if (hasMatchingFailedRecovery) {
-            entry.status = 'failed';
-            pushFailedFiring(myRef);
-            continue;
-          }
-        }
-
         const pendingBefore = ambiguousBatch.length;
         try {
           const processed = await this.processMessage(msg, ambiguousBatch, (ok) => {
@@ -2209,16 +2364,119 @@ export class FeishuSensor implements FreshnessProbe {
           }
         } catch {
           entry.status = 'failed';
-          if (parsedSocForGuard) {
-            const myRef: SocCausalRef = {
-              rule_id: parsedSocForGuard.rule_id,
-              service: parsedSocForGuard.service,
-            };
-            if (parsedSocForGuard.recovered) {
-              pushFailedRecovery(myRef);
-            } else {
-              pushFailedFiring(myRef);
-            }
+        }
+      }
+    }
+
+    // Phase 2b (R41 P0-01): Merge & dispatch ALL configured SOC chats in ONE global causal timeline!
+    const globalSocFailedFirings: SocCausalRef[] = [];
+    const globalSocFailedRecoveries: SocCausalRef[] = [];
+    if (causalState) {
+      for (const list of causalState.failedFiringsByChat.values()) {
+        globalSocFailedFirings.push(...list);
+      }
+      for (const list of causalState.failedRecoveriesByChat.values()) {
+        globalSocFailedRecoveries.push(...list);
+      }
+    }
+    const pushSocFailedFiring = (chatId: string, ref: SocCausalRef): void => {
+      globalSocFailedFirings.push(ref);
+      const list = causalState?.failedFiringsByChat.get(chatId) ?? [];
+      list.push(ref);
+      causalState?.failedFiringsByChat.set(chatId, list);
+    };
+    const pushSocFailedRecovery = (chatId: string, ref: SocCausalRef): void => {
+      globalSocFailedRecoveries.push(ref);
+      const list = causalState?.failedRecoveriesByChat.get(chatId) ?? [];
+      list.push(ref);
+      causalState?.failedRecoveriesByChat.set(chatId, list);
+    };
+
+    const mergedSocWork: Array<{
+      tracker: ChatCommitTracker;
+      item: ChatCommitTracker['fetchedItems'][number];
+      entry: ChatCommitTracker['entries'][number];
+    }> = [];
+    for (const tracker of trackers) {
+      if (!tracker.isSocChat) continue;
+      for (const item of tracker.fetchedItems) {
+        if (!item.msg.chat_type && tracker.chatType) {
+          item.msg.chat_type = tracker.chatType;
+        }
+        const entry: ChatCommitTracker['entries'][number] = {
+          msg: item.msg,
+          sources: item.sources,
+          status: 'ok',
+        };
+        tracker.entries.push(entry);
+        mergedSocWork.push({ tracker, item, entry });
+      }
+    }
+    mergedSocWork.sort((a, b) => {
+      if (a.item.msg.create_time !== b.item.msg.create_time) {
+        return a.item.msg.create_time - b.item.msg.create_time;
+      }
+      if (a.item.srcSeq !== b.item.srcSeq) {
+        return a.item.srcSeq - b.item.srcSeq;
+      }
+      if (a.item.pageRank !== b.item.pageRank) {
+        return b.item.pageRank - a.item.pageRank;
+      }
+      return compareMessageTuple(
+        { ts: a.item.msg.create_time, msgId: a.item.msg.message_id },
+        { ts: b.item.msg.create_time, msgId: b.item.msg.message_id },
+      );
+    });
+
+    for (const { tracker, entry } of mergedSocWork) {
+      const msg = entry.msg;
+      let parsedSocForGuard: ParsedSocAlert | null = null;
+      if (!this.isAlreadyProcessed(msg.message_id)) {
+        parsedSocForGuard = parseSocAlertMessage(msg, this.triggers.soc);
+        const myRef: SocCausalRef = {
+          rule_id: parsedSocForGuard.rule_id,
+          service: parsedSocForGuard.service,
+        };
+        const hasMatchingFailedFiring = globalSocFailedFirings.some((f) => socCausalRefsOverlap(f, myRef));
+        const hasMatchingFailedRecovery = globalSocFailedRecoveries.some((r) => socCausalRefsOverlap(r, myRef));
+        if (parsedSocForGuard.recovered) {
+          const hasOlderUnreadGap =
+            hasUnreadableSocChat ||
+            (globalSocMinOpenGapFloor !== Infinity &&
+              (msg.create_time <= 0 || globalSocMinOpenGapFloor <= msg.create_time));
+          const isAmbiguousWithOpenGap = !parsedSocForGuard.error.trim() && hasOlderUnreadGap;
+          if (hasMatchingFailedFiring || hasMatchingFailedRecovery || isAmbiguousWithOpenGap) {
+            entry.status = 'failed';
+            pushSocFailedRecovery(tracker.chatId, myRef);
+            continue;
+          }
+        } else if (hasMatchingFailedRecovery) {
+          entry.status = 'failed';
+          pushSocFailedFiring(tracker.chatId, myRef);
+          continue;
+        }
+      }
+
+      const pendingBefore = ambiguousBatch.length;
+      try {
+        const processed = await this.processMessage(msg, ambiguousBatch, (ok) => {
+          entry.status = ok ? 'ok' : 'failed';
+        });
+        if (processed) messagesProcessed++;
+        if (ambiguousBatch.length > pendingBefore) {
+          entry.status = 'deferred';
+        }
+      } catch {
+        entry.status = 'failed';
+        if (parsedSocForGuard) {
+          const myRef: SocCausalRef = {
+            rule_id: parsedSocForGuard.rule_id,
+            service: parsedSocForGuard.service,
+          };
+          if (parsedSocForGuard.recovered) {
+            pushSocFailedRecovery(tracker.chatId, myRef);
+          } else {
+            pushSocFailedFiring(tracker.chatId, myRef);
           }
         }
       }
@@ -2318,60 +2576,71 @@ export class FeishuSensor implements FreshnessProbe {
             rule_id: parsedSocForGuard.rule_id,
             service: parsedSocForGuard.service,
           };
-          if (this.ports.getCursor(`feishu:soc_hist_err:${msg.chat_id}`) === '1') {
-            unreadableSocChats.add(msg.chat_id);
-          }
-          const persistedChatCur = parseChatCursor(this.ports.getCursor(`feishu:chat:${msg.chat_id}`));
-          if (persistedChatCur?.gaps && persistedChatCur.gaps.length > 0) {
-            const curMin = minOpenGapFloorByChat.get(msg.chat_id) ?? Infinity;
-            const gapMin = Math.min(...persistedChatCur.gaps.map((g) => g.floor_ts));
-            minOpenGapFloorByChat.set(msg.chat_id, Math.min(curMin, gapMin));
-          }
-          const extraPending = [
-            ...(persistedChatCur?.retry_msgs ?? []),
-            ...this.readSocPendingMsgs(msg.chat_id),
-          ];
-          for (const rm of extraPending) {
-            if (this.isAlreadyProcessed(rm.message_id)) continue;
-            const pRm = parseSocAlertMessage(rm, this.triggers.soc);
-            const rRef: SocCausalRef = { rule_id: pRm.rule_id, service: pRm.service };
-            if (pRm.recovered) {
-              const list = failedRecoveriesByChat.get(msg.chat_id) ?? [];
-              list.push(rRef);
-              failedRecoveriesByChat.set(msg.chat_id, list);
-            } else {
-              const list = failedFiringsByChat.get(msg.chat_id) ?? [];
-              list.push(rRef);
-              failedFiringsByChat.set(msg.chat_id, list);
+          // R41 P0-01: Aggregate unread/error/pending barriers across ALL configured SOC chats so `@me`
+          // NEVER applies an error-less recovery in chat 1 while chat 2 has an unreadable gap or pending `B@200`!
+          const allSocChats = new Set<string>([...this.triggers.soc.chats, msg.chat_id]);
+          const allSocFirings: SocCausalRef[] = [];
+          const allSocRecoveries: SocCausalRef[] = [];
+          let globalGapFloor = atMeMinOpenGapFloor;
+          let anySocUnreadable = false;
+
+          for (const socChatId of allSocChats) {
+            if (
+              unreadableSocChats.has(socChatId) ||
+              this.ports.getCursor(`feishu:soc_hist_err:${socChatId}`) === '1'
+            ) {
+              unreadableSocChats.add(socChatId);
+              anySocUnreadable = true;
+              globalGapFloor = 0;
+            }
+            const persistedChatCur = parseChatCursor(this.ports.getCursor(`feishu:chat:${socChatId}`));
+            if (persistedChatCur?.gaps && persistedChatCur.gaps.length > 0) {
+              const curMin = minOpenGapFloorByChat.get(socChatId) ?? Infinity;
+              const gapMin = Math.min(...persistedChatCur.gaps.map((g) => g.floor_ts));
+              minOpenGapFloorByChat.set(socChatId, Math.min(curMin, gapMin));
+            }
+            globalGapFloor = Math.min(globalGapFloor, minOpenGapFloorByChat.get(socChatId) ?? Infinity);
+            allSocFirings.push(...(failedFiringsByChat.get(socChatId) ?? []));
+            allSocRecoveries.push(...(failedRecoveriesByChat.get(socChatId) ?? []));
+
+            const extraPending = [
+              ...(persistedChatCur?.retry_msgs ?? []),
+              ...this.readSocPendingMsgs(socChatId),
+            ];
+            for (const rm of extraPending) {
+              if (this.isAlreadyProcessed(rm.message_id)) continue;
+              const pRm = parseSocAlertMessage(rm, this.triggers.soc);
+              const rRef: SocCausalRef = { rule_id: pRm.rule_id, service: pRm.service };
+              if (pRm.recovered) {
+                allSocRecoveries.push(rRef);
+              } else {
+                allSocFirings.push(rRef);
+              }
             }
           }
 
-          const chatFirings = failedFiringsByChat.get(msg.chat_id) ?? [];
-          const chatRecoveries = failedRecoveriesByChat.get(msg.chat_id) ?? [];
-          const hasMatchingFailedFiring = chatFirings.some((f) => socCausalRefsOverlap(f, myRef));
-          const hasMatchingFailedRecovery = chatRecoveries.some((r) => socCausalRefsOverlap(r, myRef));
-          const chatGapFloor = Math.min(
-            minOpenGapFloorByChat.get(msg.chat_id) ?? Infinity,
-            atMeMinOpenGapFloor,
-            unreadableSocChats.has(msg.chat_id) ? 0 : Infinity,
-          );
+          const hasMatchingFailedFiring = allSocFirings.some((f) => socCausalRefsOverlap(f, myRef));
+          const hasMatchingFailedRecovery = allSocRecoveries.some((r) => socCausalRefsOverlap(r, myRef));
           if (parsedSocForGuard.recovered) {
             const hasOlderUnreadGap =
-              chatGapFloor !== Infinity && (msg.create_time <= 0 || chatGapFloor <= msg.create_time);
+              anySocUnreadable ||
+              (globalGapFloor !== Infinity && (msg.create_time <= 0 || globalGapFloor <= msg.create_time));
             const isAmbiguousWithOpenGap = !parsedSocForGuard.error.trim() && hasOlderUnreadGap;
             if (
-              unreadableSocChats.has(msg.chat_id) ||
+              anySocUnreadable ||
               hasMatchingFailedFiring ||
               hasMatchingFailedRecovery ||
               isAmbiguousWithOpenGap
             ) {
               entry.status = 'failed';
+              const chatRecoveries = failedRecoveriesByChat.get(msg.chat_id) ?? [];
               chatRecoveries.push(myRef);
               failedRecoveriesByChat.set(msg.chat_id, chatRecoveries);
               continue;
             }
           } else if (hasMatchingFailedRecovery) {
             entry.status = 'failed';
+            const chatFirings = failedFiringsByChat.get(msg.chat_id) ?? [];
             chatFirings.push(myRef);
             failedFiringsByChat.set(msg.chat_id, chatFirings);
             continue;

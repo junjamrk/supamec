@@ -314,41 +314,13 @@ export class CardStore {
     return persisted;
   }
 
-  /**
-   * R3-32: Serializes Feishu card patches per `feishu_msg_id` AND re-reads the latest
-   * canonical persisted card from SQLite immediately before calling `notifier.patchCard`.
-   */
-  scheduleFeishuPatch(feishuMsgId: string, threadKey: string): Promise<void> {
-    if (!this.notifier || !feishuMsgId) return Promise.resolve();
-    const queuedEpoch = this.getRemoteBindingEpoch(threadKey);
-    const snapshotAtQueue = this.db.getCard(threadKey);
+  private enqueueSerializedPatchOp(feishuMsgId: string, op: () => Promise<void>): Promise<void> {
+    if (!feishuMsgId) return Promise.resolve();
     const prev = this.patchQueues.get(feishuMsgId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
-      .then(async () => {
-        if (!this.notifier) return;
-        const canonical = this.db.getCard(threadKey);
-        const epochStillMatches = this.getRemoteBindingEpoch(threadKey) === queuedEpoch;
-        const genStillMatches =
-          !snapshotAtQueue ||
-          (snapshotAtQueue.detail.episode_gen ?? null) === (canonical?.detail.episode_gen ?? null);
-        // R36 P0-3 & R37 P1-3: Only patch `feishuMsgId` from live `canonical` when `canonical` is STILL bound
-        // to `feishuMsgId` in the SAME remote binding epoch & episode generation! If the thread already reopened
-        // into Generation 2 (even if Generation 2 also recovered with `feishu_msg_id === null`!), NEVER leak
-        // Generation 2's card onto Generation 1's `feishuMsgId` — fall back strictly to `snapshotAtQueue`!
-        const targetCard =
-          canonical && epochStillMatches && genStillMatches && canonical.feishu_msg_id === feishuMsgId
-            ? canonical
-            : snapshotAtQueue && snapshotAtQueue.feishu_msg_id === feishuMsgId
-              ? snapshotAtQueue
-              : null;
-        if (!targetCard) return;
-        try {
-          await this.notifier.patchCard(feishuMsgId, targetCard);
-        } catch {
-          // Never fail local persistence on transient Feishu patch error.
-        }
-      });
+      .then(op)
+      .catch(() => {});
     const tracked = next.finally(() => {
       if (this.patchQueues.get(feishuMsgId) === tracked) {
         this.patchQueues.delete(feishuMsgId);
@@ -356,6 +328,72 @@ export class CardStore {
     });
     this.patchQueues.set(feishuMsgId, tracked);
     return tracked;
+  }
+
+  /**
+   * R3-32, R41 P1-13 & R41 P1-14:
+   * - Serializes ALL Feishu patches (both ordinary & compensating!) per `feishu_msg_id`.
+   * - Never overwrites a detached/rolled-over message with an old `open` `snapshotAtQueue`.
+   * - Persists failed/false patch attempts into `feishu:pending_comp_patches` so subsequent ticks retry!
+   */
+  scheduleFeishuPatch(feishuMsgId: string, threadKey: string): Promise<void> {
+    if (!this.notifier || !feishuMsgId) return Promise.resolve();
+    const queuedEpoch = this.getRemoteBindingEpoch(threadKey);
+    const snapshotAtQueue = this.db.getCard(threadKey);
+    return this.enqueueSerializedPatchOp(feishuMsgId, async () => {
+      if (!this.notifier) return;
+      const canonical = this.db.getCard(threadKey);
+      const pendingComp = this.readPendingCompensatingPatches();
+      const epochStillMatches = this.getRemoteBindingEpoch(threadKey) === queuedEpoch;
+      const genStillMatches =
+        !snapshotAtQueue ||
+        (snapshotAtQueue.detail.episode_gen ?? null) === (canonical?.detail.episode_gen ?? null);
+
+      let targetCard: Card | null = null;
+      let isCompensatingTarget = false;
+      if (canonical && epochStillMatches && genStillMatches && canonical.feishu_msg_id === feishuMsgId) {
+        targetCard = canonical;
+      } else if (pendingComp[feishuMsgId]) {
+        // R41 P1-13: Message already detached/superseded and has a compensating collapsed target — NEVER send `open`!
+        targetCard = pendingComp[feishuMsgId]!;
+        isCompensatingTarget = true;
+      } else if (snapshotAtQueue && snapshotAtQueue.feishu_msg_id === feishuMsgId) {
+        if (snapshotAtQueue.state !== 'open') {
+          targetCard = snapshotAtQueue;
+        } else {
+          // Detached after an `open` snapshot was queued: synthesize collapsed compensating card, NEVER `open`!
+          targetCard = this.buildSupersededCompensatingCard(
+            threadKey,
+            feishuMsgId,
+            queuedEpoch,
+            snapshotAtQueue.detail.episode_gen,
+          );
+          isCompensatingTarget = Boolean(targetCard);
+        }
+      }
+      if (!targetCard) return;
+
+      let patchOk = false;
+      try {
+        patchOk = Boolean(await this.notifier.patchCard(feishuMsgId, targetCard));
+      } catch {
+        patchOk = false;
+      }
+      if (patchOk) {
+        const latest = this.readPendingCompensatingPatches();
+        if (latest[feishuMsgId] && (isCompensatingTarget || latest[feishuMsgId]?.payload_sha === targetCard.payload_sha)) {
+          delete latest[feishuMsgId];
+          this.writePendingCompensatingPatches(latest);
+        }
+      } else {
+        // R41 P1-14: Persist failed patch target for retry on future ticks!
+        const latest = this.readPendingCompensatingPatches();
+        if (!latest[feishuMsgId] || isCompensatingTarget || canonical?.feishu_msg_id === feishuMsgId) {
+          latest[feishuMsgId] = targetCard;
+          this.writePendingCompensatingPatches(latest);
+        }
+      }
+    });
   }
 
   /**
@@ -1023,33 +1061,37 @@ export class CardStore {
   }
 
   private readPendingCompensatingPatches(): Record<string, Card> {
-    const raw = this.db.getCursor('feishu:pending_comp_patches');
-    if (!raw) return {};
     try {
+      const raw = this.db.getCursor('feishu:pending_comp_patches');
+      if (!raw) return {};
       const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return parsed as Record<string, Card>;
       }
     } catch {
-      // ignore malformed cursor
+      // ignore malformed cursor or closed DB during teardown
     }
     return {};
   }
 
   private writePendingCompensatingPatches(map: Record<string, Card>): void {
-    const keys = Object.keys(map);
-    this.db.setCursor(
-      'feishu:pending_comp_patches',
-      keys.length > 0 ? JSON.stringify(map) : '',
-      this.now(),
-    );
+    try {
+      const keys = Object.keys(map);
+      this.db.setCursor(
+        'feishu:pending_comp_patches',
+        keys.length > 0 ? JSON.stringify(map) : '',
+        this.now(),
+      );
+    } catch {
+      // ignore closed DB during teardown
+    }
   }
 
   enqueueCompensatingPatch(feishuMsgId: string, card: Card): void {
     const current = this.readPendingCompensatingPatches();
     current[feishuMsgId] = card;
     this.writePendingCompensatingPatches(current);
-    void this.retryPendingCompensatingPatches();
+    void this.retryPendingCompensatingPatches().catch(() => {});
   }
 
   buildSupersededCompensatingCard(
@@ -1126,18 +1168,27 @@ export class CardStore {
     const entries = Object.entries(pending);
     if (entries.length === 0) return 0;
     let succeeded = 0;
-    for (const [mid, card] of entries) {
-      try {
-        const ok = await this.notifier.patchCard(mid, card);
-        if (ok) {
-          const latest = this.readPendingCompensatingPatches();
-          delete latest[mid];
-          this.writePendingCompensatingPatches(latest);
-          succeeded++;
+    for (const [mid, fallbackCard] of entries) {
+      await this.enqueueSerializedPatchOp(mid, async () => {
+        if (!this.notifier) return;
+        const currentPending = this.readPendingCompensatingPatches();
+        const card = currentPending[mid] ?? fallbackCard;
+        if (!currentPending[mid]) {
+          // Already satisfied & cleared by an earlier op in the serialized queue!
+          return;
         }
-      } catch {
-        // Leave persisted in `feishu:pending_comp_patches` for next tick/flush retry!
-      }
+        try {
+          const ok = await this.notifier.patchCard(mid, card);
+          if (ok) {
+            const latest = this.readPendingCompensatingPatches();
+            delete latest[mid];
+            this.writePendingCompensatingPatches(latest);
+            succeeded++;
+          }
+        } catch {
+          // Leave persisted in `feishu:pending_comp_patches` for next tick/flush retry!
+        }
+      });
     }
     return succeeded;
   }

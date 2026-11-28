@@ -388,7 +388,10 @@ export class Gate {
     if (alert.error && alert.error.trim()) {
       const exactFp = this.computeSocFingerprint(alert);
       const exactRec = this.db.getFingerprint(exactFp);
-      if (exactRec && exactRec.recovered_at === null) {
+      // R41 P0-07: If `exactFp` ALREADY exists in `fingerprints` (whether active OR already closed by an earlier
+      // stack-specific recovery), NEVER fall through to `legacySingleLineFp` (which could falsely close an
+      // independent frameless P0 sharing `(rule_id, service)`!).
+      if (exactRec) {
         return [exactFp];
       }
       if (alert.error.includes('\n')) {
@@ -402,7 +405,9 @@ export class Gate {
           });
           if (legacySingleLineFp !== exactFp) {
             const legacyRec = this.db.getFingerprint(legacySingleLineFp);
-            if (legacyRec && legacyRec.recovered_at === null) {
+            const legacyErr =
+              typeof legacyRec?.payload?.error === 'string' ? legacyRec.payload.error : '';
+            if (legacyRec && legacyRec.recovered_at === null && !legacyErr.includes('\n')) {
               return [legacySingleLineFp];
             }
           }

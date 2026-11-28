@@ -548,6 +548,7 @@ export class SpyDb {
           const normRule = mergedAlert.rule_id.trim().toLowerCase();
           const normSvc = mergedAlert.service.trim().toLowerCase();
           if (normRule && normRule !== 'unknown_rule' && normSvc && normSvc !== 'unknown-service') {
+            reclassifiedRulesToResetWm.add(`soc:rec_wm:${JSON.stringify([normRule, normSvc])}`);
             reclassifiedRulesToResetWm.add(`soc:rec_wm:${normRule}:${normSvc}`);
           }
           ensureReclassifiedFpStmt.run(
@@ -559,27 +560,31 @@ export class SpyDb {
             evTs,
           );
         } else if (curKind === 'soc_alert' || curKind === 'soc_alert_stale') {
-          // R39 P1-07 & R40 P1-08: Repair structured OR single-line custom (`[RC_BLOCK_1/checkout] ...`) messages
-          // previously misclassified as firings (`checkout incident resolved` / `CLEARED`)!
+          // R39 P1-07, R40 P1-08 & R41 P1-03: Repair structured OR single-line custom (`[RC_BLOCK_1/checkout] ...`)
+          // messages previously misclassified as firings across BOTH active AND historical parser configs!
+          const storedRuleOk =
+            typeof pObj?.rule_id === 'string' && pObj.rule_id.trim().length > 0 && pObj.rule_id !== 'UNKNOWN_RULE';
+          const storedSvcOk =
+            typeof pObj?.service === 'string' && pObj.service.trim().length > 0 && pObj.service !== 'unknown-service';
+          const matchingRecParsed = [
+            reparsed,
+            ...historicalSocCfgs.map((hCfg) => parseSocAlertMessage(rawMsg, hCfg)),
+          ].find((r) => r.recovered);
+          if (!matchingRecParsed) continue;
           const hasRealMessageShape =
             trimmedRaw.includes('\n') ||
             /(?:status|状态|rule|规则|service|服务)\s*[:：]/i.test(trimmedRaw) ||
-            (reparsed.rule_id !== 'UNKNOWN_RULE' && reparsed.service !== 'unknown-service') ||
+            (matchingRecParsed.rule_id !== 'UNKNOWN_RULE' && matchingRecParsed.service !== 'unknown-service') ||
+            (storedRuleOk && storedSvcOk) ||
             trimmedRaw.length >= 16;
-          if (!hasRealMessageShape || !reparsed.recovered) continue;
+          if (!hasRealMessageShape) continue;
 
           const mergedRec = {
-            ...reparsed,
-            rule_id:
-              typeof pObj?.rule_id === 'string' && pObj.rule_id.trim() && pObj.rule_id !== 'UNKNOWN_RULE'
-                ? pObj.rule_id
-                : reparsed.rule_id,
-            service:
-              typeof pObj?.service === 'string' && pObj.service.trim() && pObj.service !== 'unknown-service'
-                ? pObj.service
-                : reparsed.service,
-            error: reparsed.error,
-            received_at: evTs || reparsed.received_at,
+            ...matchingRecParsed,
+            rule_id: storedRuleOk ? String(pObj!.rule_id) : matchingRecParsed.rule_id,
+            service: storedSvcOk ? String(pObj!.service) : matchingRecParsed.service,
+            error: matchingRecParsed.error,
+            received_at: evTs || matchingRecParsed.received_at,
           };
           const newRecFp = gateHelper.computeSocFingerprint(mergedRec);
           const oldFp = typeof sRow.fp === 'string' ? sRow.fp : '';
@@ -599,6 +604,40 @@ export class SpyDb {
     // - Revives `soc_alert_stale` victims whose suppressing false recovery or erroneous parent watermark was removed (R38 P0-4)!
     // - Marks rejected older/ambiguous recoveries as `soc_recovered_stale` so restart NEVER treats them as authoritative (R38 P0-5)!
     // - Clears erroneous parent `soc:rec_wm:*` cursors when replay yields `0` (R38 P0-3)!
+    // R41 P0-06: Migrate legacy `soc:rec_wm:<rule>:<svc>` cursors to unambiguous JSON-tuple keys
+    // (`soc:rec_wm:["<rule>","<svc>"]`), deleting ambiguous multi-colon legacy keys!
+    const legacyWmRows = this.db
+      .prepare("SELECT source, cursor, updated_at FROM cursors WHERE source LIKE 'soc:rec_wm:%'")
+      .all() as SqlRow[];
+    for (const lRow of legacyWmRows) {
+      const src = String(lRow.source ?? '');
+      const suffix = src.slice('soc:rec_wm:'.length);
+      if (suffix.startsWith('[')) continue;
+      this.db.prepare('DELETE FROM cursors WHERE source = ?').run(src);
+      const parts = suffix.split(':');
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        const tupleKey = `soc:rec_wm:${JSON.stringify([parts[0], parts[1]])}`;
+        const curVal = Number(lRow.cursor ?? '0') || 0;
+        const existingTupleVal = Number(this.getCursor(tupleKey) ?? '0') || 0;
+        if (curVal > existingTupleVal) {
+          this.setCursor(tupleKey, String(curVal), Number(lRow.updated_at ?? curVal) || curVal);
+        }
+      }
+    }
+
+    // R41 P0-05: Pre-load `fingerprints.max_firing_at` for `s2_soc` rows without `soc_alert_stale` contamination
+    // so legacy `payload = NULL` rows (or pruned-event rows) preserve their full firing ceiling (`400`) during replay!
+    const fpMaxFiringColByFp = new Map<string, number>();
+    const preReplayFpRows = this.db
+      .prepare("SELECT fp, payload, max_firing_at FROM fingerprints WHERE scenario = 's2_soc'")
+      .all() as SqlRow[];
+    const staleAlertCheckStmt = this.db.prepare(
+      "SELECT 1 FROM events WHERE source = 'soc' AND kind = 'soc_alert_stale' AND fp = ? LIMIT 1",
+    );
+    const hasAlertEvCheckStmt = this.db.prepare(
+      "SELECT 1 FROM events WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ? LIMIT 1",
+    );
+
     const orderedSocEvents = this.db
       .prepare(
         `SELECT id, kind, fp, payload, received_at FROM events
@@ -617,8 +656,23 @@ export class SpyDb {
     const staleReclassifiedFps = new Set<string>();
     const currentEpisodeAlertsByFp = new Map<string, Array<{ id: number; ts: number }>>();
     const lastClosingRecByFp = new Map<string, { id: number; ts: number }>();
-    const genuineRecCountByFp = new Map<string, number>();
+    const closedEpisodeCountByFp = new Map<string, number>();
     const revivedIdsByFp = new Map<string, number[]>();
+
+    for (const pfRow of preReplayFpRows) {
+      const pFp = String(pfRow.fp ?? '');
+      const fMax = Number(pfRow.max_firing_at ?? 0) || 0;
+      if (!pFp || fMax <= 0 || staleAlertCheckStmt.get(pFp)) continue;
+      fpMaxFiringColByFp.set(pFp, fMax);
+      const pObj = safeJsonParse<Record<string, unknown> | null>(pfRow.payload, null);
+      const pr = typeof pObj?.rule_id === 'string' ? pObj.rule_id.trim().toLowerCase() : '';
+      const ps = typeof pObj?.service === 'string' ? pObj.service.trim().toLowerCase() : '';
+      if (pr && pr !== 'unknown_rule' && ps && ps !== 'unknown-service' && !hasAlertEvCheckStmt.get(pFp)) {
+        const rsTuple = JSON.stringify([pr, ps]);
+        seenRuleSvcKeys.add(rsTuple);
+        maxSeenFiringByRuleSvc.set(rsTuple, Math.max(maxSeenFiringByRuleSvc.get(rsTuple) ?? 0, fMax));
+      }
+    }
 
     for (const ev of orderedSocEvents) {
       const evId = Number(ev.id ?? 0) || 0;
@@ -635,7 +689,7 @@ export class SpyDb {
         normRule !== 'unknown_rule' &&
         Boolean(normSvc) &&
         normSvc !== 'unknown-service';
-      const rsKey = hasValidRuleSvc ? `${normRule}:${normSvc}` : '';
+      const rsKey = hasValidRuleSvc ? JSON.stringify([normRule, normSvc]) : '';
       if (rsKey) seenRuleSvcKeys.add(rsKey);
 
       if (evKind === 'soc_alert' || evKind === 'soc_alert_stale') {
@@ -674,7 +728,11 @@ export class SpyDb {
           currentEpisodeAlertsByFp.set(evFp, curEp);
         }
         if (rsKey) {
-          maxSeenFiringByRuleSvc.set(rsKey, Math.max(maxSeenFiringByRuleSvc.get(rsKey) ?? 0, evTs));
+          const histColMax = evFp ? (fpMaxFiringColByFp.get(evFp) ?? 0) : 0;
+          maxSeenFiringByRuleSvc.set(
+            rsKey,
+            Math.max(maxSeenFiringByRuleSvc.get(rsKey) ?? 0, evTs, histColMax),
+          );
           if (evFp) {
             let fpMap = activeByRuleSvc.get(rsKey);
             if (!fpMap) {
@@ -699,12 +757,15 @@ export class SpyDb {
             setEvKindStmt.run('soc_recovered', evId);
           }
           if (evFp) {
+            const wasActive = activeMaxByFp.has(evFp);
             activeMaxByFp.delete(evFp);
             fpRecoveredMaxAt.set(evFp, Math.max(fpRecoveredMaxAt.get(evFp) ?? 0, evTs));
             activeByRuleSvc.get(rsKey)?.delete(evFp);
             currentEpisodeAlertsByFp.delete(evFp);
             lastClosingRecByFp.set(evFp, { id: evId, ts: evTs });
-            genuineRecCountByFp.set(evFp, (genuineRecCountByFp.get(evFp) ?? 0) + 1);
+            if (wasActive) {
+              closedEpisodeCountByFp.set(evFp, (closedEpisodeCountByFp.get(evFp) ?? 0) + 1);
+            }
             revivedIdsByFp.delete(evFp);
           }
         } else if (rsKey && evTs > 0) {
@@ -727,12 +788,15 @@ export class SpyDb {
               }
               continue;
             }
+            const wasActive = activeMaxByFp.has(onlyFp);
             fpMap.delete(onlyFp);
             activeMaxByFp.delete(onlyFp);
             fpRecoveredMaxAt.set(onlyFp, Math.max(fpRecoveredMaxAt.get(onlyFp) ?? 0, evTs));
             currentEpisodeAlertsByFp.delete(onlyFp);
             lastClosingRecByFp.set(onlyFp, { id: evId, ts: evTs });
-            genuineRecCountByFp.set(onlyFp, (genuineRecCountByFp.get(onlyFp) ?? 0) + 1);
+            if (wasActive) {
+              closedEpisodeCountByFp.set(onlyFp, (closedEpisodeCountByFp.get(onlyFp) ?? 0) + 1);
+            }
             revivedIdsByFp.delete(onlyFp);
           }
           if (evKind !== 'soc_recovered') {
@@ -754,22 +818,16 @@ export class SpyDb {
       }
     }
 
-    // R38 P0-3: Clear ALL seen `(rule_id, service)` watermarks BEFORE recording positive simulated watermarks
-    // so an erroneous `300` watermark left by a parent version is wiped to `0` when replay produces `0`!
+    // R38 P0-3 & R41 P0-06: Clear ALL seen `(rule_id, service)` watermarks BEFORE recording positive simulated watermarks!
     for (const rsKey of seenRuleSvcKeys) {
-      const sep = rsKey.indexOf(':');
-      if (sep > 0) {
-        const r = rsKey.slice(0, sep);
-        const s = rsKey.slice(sep + 1);
-        this.db.prepare('DELETE FROM cursors WHERE source = ?').run(`soc:rec_wm:${r}:${s}`);
-      }
+      this.db.prepare('DELETE FROM cursors WHERE source = ?').run(`soc:rec_wm:${rsKey}`);
     }
     for (const [rsKey, wmTs] of simulatedWmByRuleSvc) {
-      const sep = rsKey.indexOf(':');
-      if (sep > 0 && wmTs > 0) {
-        const r = rsKey.slice(0, sep);
-        const s = rsKey.slice(sep + 1);
-        this.recordRuleServiceRecoveryWatermark(r, s, wmTs, wmTs);
+      if (wmTs > 0) {
+        const parsedPair = safeJsonParse<[string, string] | null>(rsKey, null);
+        if (Array.isArray(parsedPair) && parsedPair[0] && parsedPair[1]) {
+          this.recordRuleServiceRecoveryWatermark(parsedPair[0], parsedPair[1], wmTs, wmTs);
+        }
       }
     }
 
@@ -935,7 +993,8 @@ export class SpyDb {
       let nextMaxRecovered = prevMaxRecCol;
       const recEvRow = maxRecEvStmt.get(fp) as SqlRow | undefined;
       const recEvMax = Number(recEvRow?.max_ts ?? 0) || 0;
-      const rsLookupKey = inferredRuleId && inferredSvc ? `${inferredRuleId}:${inferredSvc}` : '';
+      const rsLookupKey =
+        inferredRuleId && inferredSvc ? JSON.stringify([inferredRuleId, inferredSvc]) : '';
       const maxGenuineRecId = Math.max(
         Number(recEvRow?.max_id ?? 0) || 0,
         rsLookupKey ? (simulatedWmMaxIdByRuleSvc.get(rsLookupKey) ?? 0) : 0,
@@ -1016,7 +1075,7 @@ export class SpyDb {
           rawCardDetail?.alert_recovered !== true
         ) {
           this.cancelPendingDecisions(`soc:${fp}`, '告警已自动恢复');
-          this.updateCardState(
+          const updRet = this.updateCardState(
             `soc:${fp}`,
             'collapsed',
             {
@@ -1026,6 +1085,9 @@ export class SpyDb {
             },
             retireTs,
           );
+          if (updRet.updated && updRet.card?.feishu_msg_id) {
+            this.enqueueStartupCompensatingPatchInTx(updRet.card.feishu_msg_id, updRet.card, retireTs);
+          }
         }
         continue;
       }
@@ -1108,8 +1170,8 @@ export class SpyDb {
               (nextMaxFiring > effectiveRecFloor ||
                 (nextMaxFiring === effectiveRecFloor && maxAlertEventId > maxGenuineRecId)))));
 
-      // R40 P1-05: If `fp` was ALREADY retired (`isCurrentlyClosed && !reopenFalseRecovery`), still collapse any
-      // stranded open unrecovered alert card left by a parent version so `listUnsentOpenInterruptCards()` never sends it!
+      // R40 P1-05 & R41 P1-04: If `fp` was ALREADY retired (`isCurrentlyClosed && !reopenFalseRecovery`), still collapse
+      // any stranded open unrecovered alert card AND enqueue a remote Feishu compensating patch if already attached!
       if (
         isCurrentlyClosed &&
         !reopenFalseRecovery &&
@@ -1119,7 +1181,7 @@ export class SpyDb {
       ) {
         const recTs = Number(row.recovered_at ?? effectiveRecFloor ?? 1) || 1;
         this.cancelPendingDecisions(`soc:${fp}`, '告警已自动恢复');
-        this.updateCardState(
+        const updClosed = this.updateCardState(
           `soc:${fp}`,
           'collapsed',
           {
@@ -1129,20 +1191,22 @@ export class SpyDb {
           },
           recTs,
         );
+        if (updClosed.updated && updClosed.card?.feishu_msg_id) {
+          this.enqueueStartupCompensatingPatchInTx(updClosed.card.feishu_msg_id, updClosed.card, recTs);
+        }
       }
 
-      // R34 P0-3, R35 P0-2/P1-1, R36 P1-2/P1-4, R37 P0-5, R38 P1-5, R39 P0-10/P1-06 & R40 P0-07/P1-07:
+      // R34 P0-3, R35 P0-2/P1-1, R36 P1-2/P1-4, R37 P0-5, R38 P1-5, R39 P0-10/P1-06, R40 P0-07/P1-07 & R41 P0-08/P1-02:
       let repairedPayloadJson: string | null = null;
       let repairedPayloadObj: Record<string, unknown> | null = null;
       let inferredFloorId = storedFloorId;
-      const recCountForClamp = genuineRecCountByFp.get(fp) ?? (effectiveRecFloor > 0 ? 1 : 0);
+      const recCountForClamp = closedEpisodeCountByFp.get(fp) ?? (effectiveRecFloor > 0 ? 1 : 0);
       if (inferredFloorId > 0 && activeRevivedIds.length > 0) {
         inferredFloorId = Math.min(inferredFloorId, ...activeRevivedIds);
       }
-      // R40 P0-07: Even if parent `dcb53b9` ALREADY converted `soc_alert_stale -> soc_alert` while leaving
-      // `storedFloorId` above the revived victim, whenever ZERO cooldown-separated generations occurred since
-      // the last recovery (`repairedCurrentEpisodeGen <= recCountForClamp + 1`), every alert in `activeReplayAlerts`
-      // belongs to the CURRENT episode!
+      // R40 P0-07 & R41 P1-02: `closedEpisodeCountByFp` counts ONLY actual active->closed episode transitions
+      // (duplicate recoveries at `@200` and `@201` NEVER inflate `recCountForClamp`!). Lower `inferredFloorId`
+      // ONLY when ZERO post-recovery cooldown generations exist (`repairedCurrentEpisodeGen <= recCountForClamp + 1`).
       if (
         inferredFloorId > 0 &&
         repairedCurrentEpisodeGen <= recCountForClamp + 1 &&
@@ -1151,34 +1215,39 @@ export class SpyDb {
         inferredFloorId = Math.min(inferredFloorId, activeReplayAlerts[0]!.id);
       }
 
-      // R39 P1-06 & R40 P1-07: On legacy `storedFloorId === 0`, cluster `postFloorAlertRows` across the `k`
-      // largest chronological inter-event time gaps so multi-event completed generations (`@300` + `@320` in Gen 2
-      // before `@500` in Gen 3) are completely excluded from Gen 3!
+      // R37 P0-5, R39 P1-06, R40 P1-07 & R41 P0-08:
+      // - `minCurrentEpCount = hits + 1 + activeRevivedIds.length` is a HARD lower bound on how many tail events
+      //   (in ingestion order `id ASC`) belong to the current episode, so `310->900` inside a 2-hit Gen 3 (`hits = 1`)
+      //   can NEVER be chosen as a generation split (`41-P0-08`)!
+      // - Among legal split indices `1 <= i <= postFloorAlertRows.length - minCurrentEpCount`, choose the
+      //   `priorPostRecCooldownGens` largest inter-event time gaps so `R37 P0-5` (`100 -> 500+560` claimed after
+      //   `group_wait` with `hits = 0`) keeps `[500, 560]` while `40-P1-07` (`300+320 -> 500`) keeps `[500]`!
       const priorPostRecCooldownGens =
         storedFloorId === 0
           ? Math.max(0, repairedCurrentEpisodeGen - (recCountForClamp + 1))
           : 0;
       if (priorPostRecCooldownGens > 0 && postFloorAlertRows.length > priorPostRecCooldownGens) {
-        const chronRows = [...postFloorAlertRows].sort((a, b) => {
-          const tA = Number(a.received_at ?? 0) || 0;
-          const tB = Number(b.received_at ?? 0) || 0;
-          if (tA !== tB) return tA - tB;
-          return (Number(a.id ?? 0) || 0) - (Number(b.id ?? 0) || 0);
-        });
+        const minCurrentEpCount = Math.max(1, Number(row.hits ?? 0) + 1 + activeRevivedIds.length);
+        const maxSplitIdx = Math.max(
+          priorPostRecCooldownGens,
+          postFloorAlertRows.length - minCurrentEpCount,
+        );
         const gapsBetween: Array<{ nextIdx: number; delta: number }> = [];
-        for (let i = 1; i < chronRows.length; i++) {
-          const prevT = Number(chronRows[i - 1]!.received_at ?? 0) || 0;
-          const curT = Number(chronRows[i]!.received_at ?? 0) || 0;
+        for (let i = 1; i <= maxSplitIdx && i < postFloorAlertRows.length; i++) {
+          const prevT = Number(postFloorAlertRows[i - 1]!.received_at ?? 0) || 0;
+          const curT = Number(postFloorAlertRows[i]!.received_at ?? 0) || 0;
           gapsBetween.push({ nextIdx: i, delta: Math.max(0, curT - prevT) });
         }
-        gapsBetween.sort((a, b) => b.delta - a.delta || b.nextIdx - a.nextIdx);
-        const chosenSplits = gapsBetween
-          .slice(0, priorPostRecCooldownGens)
-          .map((g) => g.nextIdx);
-        const lastGenStartIdx = Math.max(...chosenSplits);
-        const currentGenRows = chronRows.slice(lastGenStartIdx);
-        if (currentGenRows.length > 0) {
-          inferredFloorId = Math.min(...currentGenRows.map((r) => Number(r.id ?? 0) || 0));
+        if (gapsBetween.length > 0) {
+          gapsBetween.sort((a, b) => b.delta - a.delta || b.nextIdx - a.nextIdx);
+          const chosenSplits = gapsBetween
+            .slice(0, priorPostRecCooldownGens)
+            .map((g) => g.nextIdx);
+          const lastGenStartIdx = Math.max(...chosenSplits);
+          const currentGenRows = postFloorAlertRows.slice(lastGenStartIdx);
+          if (currentGenRows.length > 0) {
+            inferredFloorId = Math.min(...currentGenRows.map((r) => Number(r.id ?? 0) || 0));
+          }
         }
       }
 
@@ -2149,6 +2218,19 @@ export class SpyDb {
     return this.scanMatchingActiveSocFingerprints(ruleId, service).length;
   }
 
+  private enqueueStartupCompensatingPatchInTx(
+    feishuMsgId: string,
+    card: Card,
+    updatedAt: number,
+  ): void {
+    const mid = feishuMsgId.trim();
+    if (!mid) return;
+    const raw = this.getCursor('feishu:pending_comp_patches');
+    const current = raw ? safeJsonParse<Record<string, Card>>(raw, {}) : {};
+    current[mid] = card;
+    this.setCursor('feishu:pending_comp_patches', JSON.stringify(current), updatedAt);
+  }
+
   recordRuleServiceRecoveryWatermark(
     ruleId: string,
     service: string | undefined,
@@ -2161,7 +2243,7 @@ export class SpyDb {
         ? service.trim().toLowerCase()
         : '';
     if (!normRule || normRule === 'unknown_rule' || !normSvc || !(recReceivedAt > 0)) return false;
-    const key = `soc:rec_wm:${normRule}:${normSvc}`;
+    const key = `soc:rec_wm:${JSON.stringify([normRule, normSvc])}`;
     const prev = Number(this.getCursor(key) ?? '0') || 0;
     if (recReceivedAt > prev) {
       this.setCursor(key, String(recReceivedAt), updatedAt);
@@ -2225,7 +2307,13 @@ export class SpyDb {
         ? service.trim().toLowerCase()
         : '';
     if (!normRule || normRule === 'unknown_rule' || !normSvc) return 0;
-    return Number(this.getCursor(`soc:rec_wm:${normRule}:${normSvc}`) ?? '0') || 0;
+    const tupleVal =
+      Number(this.getCursor(`soc:rec_wm:${JSON.stringify([normRule, normSvc])}`) ?? '0') || 0;
+    if (tupleVal > 0) return tupleVal;
+    if (!normRule.includes(':') && !normSvc.includes(':')) {
+      return Number(this.getCursor(`soc:rec_wm:${normRule}:${normSvc}`) ?? '0') || 0;
+    }
+    return 0;
   }
 
   /**

@@ -1834,7 +1834,8 @@ export class SpecJobRunner {
         const repoPath = repoKey;
         const repoTag = sanitizeId(service.id);
         const wtPath = join(worktreeRoot, `${jobId}-${repoTag}`);
-        const branch = `spy/spec-${repoTag}-${sanitizeId(jobId).slice(-8)}-${this.now() % 10000}`;
+        const specBranchHash = createHash('sha256').update(`${jobId}:${repoTag}`).digest('hex').slice(0, 8);
+        const branch = `spy/spec-${repoTag}-${specBranchHash}`;
 
         await this.worktree.fetch(repoPath);
         await this.worktree.create(repoPath, wtPath, baseBranch, branch);

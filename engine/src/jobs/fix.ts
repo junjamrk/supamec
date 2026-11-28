@@ -9,7 +9,9 @@ import type {
   CardChannel,
   CardDetail,
   CardType,
+  CodexExecOptions,
   CodexExecResult,
+  CodexResumeOptions,
   CodexRunnerPort,
   CommandResult,
   CommandRunner,
@@ -183,6 +185,11 @@ export interface FixJobPorts {
   isEpisodeP0?(fp: string): boolean;
   isEpisodeStillOwned?(fp: string, jobId: string, episodeGen?: number): boolean;
   consumeFixAttempt?(episodeKey: string, maxAttempts: number): { allowed: boolean; attempts: number };
+  tryConsumeCodexRun?(
+    jobId: string,
+    threadKey: string,
+    opts?: { bypassCap?: boolean },
+  ): { allowed: boolean; used: number; cap: number };
   saveEpisodeState?(episodeKey: string, state: { base_sha: string; red_locks: FileLockEntry[] }): void;
   onP0RcaCard?(card: Card): Promise<void> | void;
   tryAutoExecuteWithGrant?(card: Card): Promise<ExecuteResponse | null>;
@@ -216,6 +223,7 @@ export interface TddBlueprintInput {
   initialCodexThread: string | null;
   extraSkills?: string[];
   isCancelled?: () => boolean;
+  bypassDailyCap?: () => boolean;
 }
 
 export interface ReviewAuditRecord {
@@ -5054,6 +5062,48 @@ export class FixJobRunner {
     return this.worktree.snapshotCandidateTree(worktreePath);
   }
 
+  private async execBudgetedCodex<T = unknown>(
+    jobId: string,
+    threadKey: string,
+    bypassCap: boolean,
+    opts: CodexExecOptions,
+  ): Promise<CodexExecResult<T>> {
+    if (this.ports.tryConsumeCodexRun) {
+      const claim = this.ports.tryConsumeCodexRun(jobId, threadKey, { bypassCap });
+      if (!claim.allowed) {
+        return {
+          ok: false,
+          threadId: null,
+          output: null,
+          rawText: '',
+          error: `daily_codex_cap_reached:${claim.used}/${claim.cap}`,
+        };
+      }
+    }
+    return this.codex.exec<T>(opts);
+  }
+
+  private async resumeBudgetedCodex<T = unknown>(
+    jobId: string,
+    threadKey: string,
+    bypassCap: boolean,
+    opts: CodexResumeOptions,
+  ): Promise<CodexExecResult<T>> {
+    if (this.ports.tryConsumeCodexRun) {
+      const claim = this.ports.tryConsumeCodexRun(jobId, threadKey, { bypassCap });
+      if (!claim.allowed) {
+        return {
+          ok: false,
+          threadId: opts.threadId,
+          output: null,
+          rawText: '',
+          error: `daily_codex_cap_reached:${claim.used}/${claim.cap}`,
+        };
+      }
+    }
+    return this.codex.resume<T>(opts);
+  }
+
   private async verifyRedLocks(
     worktreePath: string,
     locks: FileLockEntry[],
@@ -5141,8 +5191,9 @@ export class FixJobRunner {
         currentDiff.diff,
       ].join('\n');
 
+      const bypassCap = Boolean(input.bypassDailyCap?.() ?? (input.scenario === 's5_spec'));
       const [stdReview, specReview] = await Promise.all([
-        this.codex.exec<ReviewAxisOutput>({
+        this.execBudgetedCodex<ReviewAxisOutput>(input.jobId, input.threadKey, bypassCap, {
           cwd: input.worktreePath,
           sandbox: 'read-only',
           ephemeral: true,
@@ -5152,7 +5203,7 @@ export class FixJobRunner {
           model: this.triggers.codex?.model,
           stallTimeoutMs,
         }),
-        this.codex.exec<ReviewAxisOutput>({
+        this.execBudgetedCodex<ReviewAxisOutput>(input.jobId, input.threadKey, bypassCap, {
           cwd: input.worktreePath,
           sandbox: 'read-only',
           ephemeral: true,
@@ -5339,7 +5390,9 @@ export class FixJobRunner {
     ].join('\n');
 
     const redSkills = ['tdd', ...(input.extraSkills ?? [])];
-    const redRes = await this.codex.exec<RedTestOutput>({
+    const isExemptFromCap = (): boolean =>
+      Boolean(input.bypassDailyCap?.() ?? (input.scenario === 's5_spec'));
+    const redRes = await this.execBudgetedCodex<RedTestOutput>(input.jobId, input.threadKey, isExemptFromCap(), {
       cwd: input.worktreePath,
       sandbox: 'workspace-write',
       prompt: redPrompt,
@@ -5505,7 +5558,7 @@ export class FixJobRunner {
       ].join('\n');
 
       const greenRes = activeThread
-        ? await this.codex.resume<GreenFixOutput>({
+        ? await this.resumeBudgetedCodex<GreenFixOutput>(input.jobId, input.threadKey, isExemptFromCap(), {
             threadId: activeThread,
             cwd: input.worktreePath,
             prompt: greenPrompt,
@@ -5515,7 +5568,7 @@ export class FixJobRunner {
             stallTimeoutMs,
             disableRetry: true,
           })
-        : await this.codex.exec<GreenFixOutput>({
+        : await this.execBudgetedCodex<GreenFixOutput>(input.jobId, input.threadKey, isExemptFromCap(), {
             cwd: input.worktreePath,
             sandbox: 'workspace-write',
             prompt: greenPrompt,
@@ -5957,7 +6010,7 @@ export class FixJobRunner {
       diffStat.diff,
     ].join('\n');
 
-    const prRes = await this.codex.exec<PrPackageOutput>({
+    const prRes = await this.execBudgetedCodex<PrPackageOutput>(input.jobId, input.threadKey, isExemptFromCap(), {
       cwd: input.worktreePath,
       sandbox: 'read-only',
       ephemeral: true,
@@ -6355,7 +6408,10 @@ export class FixJobRunner {
     const baseBranch = this.repos.defaults.base_branch || 'main';
     const worktreeRoot = expandHomePath(this.repos.defaults.worktree_root);
     const worktreePath = join(worktreeRoot, jobId);
-    const branchName = `spy/soc-${sanitizeId(alert.rule_id)}-${nowMs % 10000}`;
+    // R41 P1-15: Derive S2 branch suffix deterministically from `(jobId, fp)` so two concurrent alerts
+    // sharing `(rule_id, repo)` with distinct errors/fingerprints NEVER collide on Git branch checkout!
+    const socBranchTag = createHash('sha256').update(`${jobId}:${opts.fp}`).digest('hex').slice(0, 8);
+    const branchName = `spy/soc-${sanitizeId(alert.rule_id)}-${socBranchTag}`;
 
     let mainHeadSha: string;
     try {
@@ -6460,7 +6516,7 @@ export class FixJobRunner {
       specContext,
     ].join('\n');
 
-    const diagRes = await this.codex.exec<DiagnoseOutput>({
+    const diagRes = await this.execBudgetedCodex<DiagnoseOutput>(jobId, threadKey, checkEffectiveP0(), {
       cwd: worktreePath,
       sandbox: 'read-only',
       prompt: diagPrompt,
@@ -6625,6 +6681,7 @@ export class FixJobRunner {
       diagnose: diag,
       initialCodexThread: diagRes.threadId,
       isCancelled: () => !checkOwned() || Boolean(this.ports.isAlertRecovered?.(opts.fp)),
+      bypassDailyCap: () => checkEffectiveP0(),
     });
 
     // P0-06 / R3-04 Pre-card-publication ownership check: NEVER overwrite a newer episode's card!
@@ -7365,7 +7422,7 @@ export class FixJobRunner {
       specContext,
     ].join('\n');
 
-    const diagRes = await this.codex.exec<DiagnoseOutput>({
+    const diagRes = await this.execBudgetedCodex<DiagnoseOutput>(jobId, threadKey, false, {
       cwd: worktreePath,
       sandbox: 'read-only',
       prompt: diagPrompt,

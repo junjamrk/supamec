@@ -394,8 +394,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const cancelledStalePendingDecisions = db.cancelStalePendingDecisions('runtime_restart_stale_pending');
   // 2. Reconcile orphaned `digest_state = 'pending'` meetings against persisted digest cards
   const reconciledPendingDigests = db.reconcileOrphanedPendingDigests();
-  // 3. Recover orphaned `inflight_job` SOC fingerprint claims
-  const recoveredOrphanFps = gate.recoverOrphanedClaims(new Set(), now());
+  // 3. Recover orphaned `inflight_job` SOC fingerprint claims while PRESERVING valid queued cap-deferred
+  //    `s2_soc` owners so restart never forfeits their `rowid` FIFO position (`41-P1-07`)!
+  const preservedSocOwnerIds = new Set<string>();
+  for (const qj of db.listAllJobsByStates(['queued'])) {
+    if (qj.scenario !== 's2_soc') continue;
+    const pw = qj.result?.pending_work as PendingJobWork | undefined;
+    if (pw?.kind === 's2_soc' && gate.verifyOwner(pw.fp, qj.id, pw.episodeGen)) {
+      preservedSocOwnerIds.add(qj.id);
+    }
+  }
+  const recoveredOrphanFps = gate.recoverOrphanedClaims(preservedSocOwnerIds, now());
 
   const pendingAsync = new Set<Promise<unknown>>();
   const activeTickPromises = new Set<Promise<unknown>>();
@@ -422,7 +431,28 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const activeJobPromises = new Set<Promise<void>>();
   const scheduledJobIds = new Set<string>();
   const scheduledBudgetedJobIds = new Set<string>();
+  const budgetReservationAlias = new Map<string, string>();
   const inFlightSpecJobIds = new Set<string>();
+
+  const isAlertObjectP0 = (p: Record<string, unknown> | undefined | null): boolean => {
+    if (!p) return false;
+    if (p.is_p0 === true) return true;
+    return gate.isP0Alert({
+      rule_id: typeof p.rule_id === 'string' ? p.rule_id : undefined,
+      rate_per_min: typeof p.rate_per_min === 'number' ? p.rate_per_min : undefined,
+    });
+  };
+
+  const isSocFpEffectivelyP0 = (
+    fp: string,
+    fallbackAlert?: Record<string, unknown> | null,
+  ): boolean => {
+    if (isAlertObjectP0(fallbackAlert)) return true;
+    const fpPayload = db.getFingerprint(fp)?.payload;
+    if (isAlertObjectP0(fpPayload)) return true;
+    const mem = pendingSocAlerts.get(fp);
+    return isAlertObjectP0(mem as unknown as Record<string, unknown> | undefined);
+  };
 
   const isDailyBudgetedWork = (work?: PendingJobWork): boolean => {
     if (!work) return false;
@@ -430,13 +460,27 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       return true;
     }
     if (work.kind === 's2_soc') {
-      const isP0 =
-        Boolean(work.alert.is_p0) ||
-        gate.isP0Alert({
-          rule_id: work.alert.rule_id,
-          rate_per_min: work.alert.rate_per_min ?? undefined,
-        });
-      return !isP0;
+      // R41 P0-09: Consult live authoritative fingerprint & pending escalation state so a queued non-P0 job
+      // that escalated to P0 while scheduled NEVER gets trapped behind `codex_runs_per_day`!
+      return !isSocFpEffectivelyP0(
+        work.fp,
+        work.alert as unknown as Record<string, unknown>,
+      );
+    }
+    if (work.kind === 'repo_bound') {
+      // R41 P1-05: Cover non-P0 `s2_soc` and `s3_meego` `repo_bound` continuations under `codex_runs_per_day`!
+      if (work.resume.scenario === 's3_meego') {
+        return true;
+      }
+      if (work.resume.scenario === 's2_soc') {
+        const rawPayload = work.resume.payload ?? {};
+        const fp = String(rawPayload.fp ?? rawPayload.alert_fp ?? '');
+        const rawAlert =
+          rawPayload.alert && typeof rawPayload.alert === 'object'
+            ? (rawPayload.alert as Record<string, unknown>)
+            : rawPayload;
+        return !isSocFpEffectivelyP0(fp, rawAlert);
+      }
     }
     return false;
   };
@@ -478,8 +522,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
         } finally {
           scheduledJobIds.delete(item.id);
-          scheduledBudgetedJobIds.delete(item.id);
+          const releasedUnusedBudgetSlot = scheduledBudgetedJobIds.delete(item.id);
           laneActiveCount[lane] = Math.max(0, laneActiveCount[lane] - 1);
+          if (releasedUnusedBudgetSlot && !stopping) {
+            drainDeferredBudgetedQueue(now());
+          }
           drainLane(lane);
         }
       })();
@@ -888,7 +935,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     }
 
     attention.recordChannelEvent(decision.channel, { isP0, now: now() });
-    gate.consumeCodexRun(`soc:${fp}`, now());
 
     try {
       const outcome = await fixRunner.runSocAlert(alert, {
@@ -1115,20 +1161,43 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 's2_soc': {
-        scheduledBudgetedJobIds.delete(jobId);
-        // If this non-P0 `s2_soc` job was deferred across a daily-cap boundary, ensure single-flight ownership!
-        if (!gate.verifyOwner(work.fp, jobId, work.episodeGen)) {
-          const fpRec = db.getFingerprint(work.fp);
+        // Keep `scheduledBudgetedJobIds` held across async worktree prep until `tryConsumeCodexRun`
+        // atomically swaps the reservation into `db.recordCodexRun` (or `finally` releases it on unmatched_repo)!
+        // R41 P0-09: Reload latest persisted `pending_work` & authoritative fingerprint severity before running!
+        const latestSocJob = db.getJob(jobId);
+        const latestSocWork = latestSocJob?.result?.pending_work as PendingJobWork | undefined;
+        const effectiveSocWork =
+          latestSocWork && latestSocWork.kind === 's2_soc' ? latestSocWork : work;
+        const isNowP0 = isSocFpEffectivelyP0(
+          effectiveSocWork.fp,
+          effectiveSocWork.alert as unknown as Record<string, unknown>,
+        );
+        if (isNowP0) {
+          scheduledBudgetedJobIds.delete(jobId);
+        }
+        const effectiveAlertPayload: Record<string, unknown> = {
+          ...(effectiveSocWork.alert as unknown as Record<string, unknown>),
+          ...(isNowP0 ? { is_p0: true } : {}),
+        };
+        if (!gate.verifyOwner(effectiveSocWork.fp, jobId, effectiveSocWork.episodeGen)) {
+          const fpRec = db.getFingerprint(effectiveSocWork.fp);
           if (fpRec && fpRec.recovered_at === null && fpRec.inflight_job === null) {
-            gate.claimSingleFlight(work.fp, jobId, 's2_soc', now(), undefined, work.episodeGen);
+            gate.claimSingleFlight(
+              effectiveSocWork.fp,
+              jobId,
+              's2_soc',
+              now(),
+              undefined,
+              effectiveSocWork.episodeGen,
+            );
           }
         }
         await runClaimedSocAlert(
-          work.fp,
+          effectiveSocWork.fp,
           jobId,
-          work.episodeGen,
-          work.mergedHits,
-          work.alert as unknown as Record<string, unknown>,
+          effectiveSocWork.episodeGen,
+          effectiveSocWork.mergedHits,
+          effectiveAlertPayload,
         );
         return;
       }
@@ -1151,8 +1220,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 's3_meego': {
-        scheduledBudgetedJobIds.delete(jobId);
-        gate.consumeCodexRun(`meego:${work.push.item_id}`, now());
         await fixRunner.runMeegoBug(work.push, {
           jobId,
           channel: work.channel,
@@ -1163,11 +1230,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 'wait_reply': {
-        // R3-16 & R4-13: Run wait continuation under exact claim `(wait.job_id, wait.after_msg_id, jobId)`.
-        // Snapshot `replyRev` before each model turn and atomically compare against the latest persisted
-        // `replyRev` after the turn finishes: if a follow-up reply merged into `pending_work.replyText`
-        // WHILE the model call was in flight, DO NOT delete the wait or mark `done` — immediately re-run
-        // with the combined text until the latest merged revision has been processed!
         while (true) {
           const liveWait = db.getWait(work.wait.job_id);
           if (!liveWait || liveWait.after_msg_id !== work.wait.after_msg_id) {
@@ -1179,15 +1241,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           const latestPending = latestJob?.result?.pending_work as PendingJobWork | undefined;
           const activeWork =
             latestPending && latestPending.kind === 'wait_reply' ? latestPending : work;
-          // R40 P1-11: Enforce & record `codex_runs_per_day` on EVERY `wait_reply` turn (including merged reruns)!
+          // R40 P1-11 & R41 P1-06: Enforce & record `codex_runs_per_day` on EVERY `wait_reply` turn!
           if (db.countCodexRunsToday(now()) >= triggers.budget.codex_runs_per_day) {
             scheduledBudgetedJobIds.delete(jobId);
             db.mergeJobResult(jobId, { checkpoint: 'deferred_daily_cap', checkpoint_at: now() }, now());
             db.updateJob(jobId, { state: 'queued', heartbeat_at: now() });
             return;
           }
-          scheduledBudgetedJobIds.delete(jobId);
-          gate.consumeCodexRun(latestJob?.thread_key ?? `feishu:${work.wait.chat_id}`, now());
+          const origWaitJob = db.getJob(work.wait.job_id);
+          if (origWaitJob?.scenario !== 's3_meego') {
+            scheduledBudgetedJobIds.delete(jobId);
+            gate.consumeCodexRun(latestJob?.thread_key ?? `feishu:${work.wait.chat_id}`, now());
+          } else {
+            budgetReservationAlias.set(work.wait.job_id, jobId);
+          }
 
           const snapshotRev =
             typeof activeWork.replyRev === 'number' && Number.isFinite(activeWork.replyRev)
@@ -1217,6 +1284,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               },
             );
           } catch (err) {
+            budgetReservationAlias.delete(work.wait.job_id);
             db.releaseWaitContinuation(work.wait.job_id, work.wait.after_msg_id, jobId);
             const ts = now();
             const existingJob = db.getJob(jobId);
@@ -1330,6 +1398,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
       case 'repo_bound': {
         const { resume, serviceId } = work;
+        if (resume.scenario === 's5_spec') {
+          scheduledBudgetedJobIds.delete(jobId);
+        }
         if (resume.scenario === 's2_soc') {
           const rawPayload = resume.payload;
           const alert = (
@@ -1809,7 +1880,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     mySourceMsgTs: number,
   ): boolean => {
     const cur = db.getCard(threadKey);
-    if (!cur || cur.state !== 'open' || !cur.job_id || cur.job_id === myJobId) {
+    // R41 P1-08: Preserve ordering evidence on `cur` even after `cur` leaves `'open'` (`done` or `collapsed`
+    // via dismiss/manual reply) so an older slower worker NEVER resurrects its superseded draft!
+    if (!cur || !cur.job_id || cur.job_id === myJobId) {
       return false;
     }
     const curAnchorId = cur.detail.freshness?.after_msg_id ?? cur.detail.message_id;
@@ -1949,6 +2022,24 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
     consumeFixAttempt: (episodeKey, maxAttempts) =>
       db.consumeFixAttempt(episodeKey, maxAttempts, now()),
+    tryConsumeCodexRun: (ownerJobId, threadKey, opts) =>
+      db.transaction(() => {
+        const ts = now();
+        const resKey = budgetReservationAlias.get(ownerJobId) ?? ownerJobId;
+        // Atomically transition any held initial reservation (`resKey`) into `countCodexRunsToday`!
+        const hadOwnReservation = scheduledBudgetedJobIds.delete(resKey);
+        const used = db.countCodexRunsToday(ts);
+        const cap = triggers.budget.codex_runs_per_day;
+        if (!opts?.bypassCap && used + scheduledBudgetedJobIds.size >= cap) {
+          if (hadOwnReservation) {
+            scheduledBudgetedJobIds.add(resKey);
+          }
+          return { allowed: false, used, cap };
+        }
+        budgetReservationAlias.delete(ownerJobId);
+        const nextUsed = gate.consumeCodexRun(threadKey, ts);
+        return { allowed: true, used: nextUsed, cap };
+      }),
     saveEpisodeState: (episodeKey, state) => {
       db.saveEpisodeRedState(
         episodeKey,
@@ -2078,6 +2169,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     threadKey: string;
     uuid: string;
     firstRenderSig: string;
+    attemptedRenderSigs?: string[];
     bindingEpoch: number;
     episodeGen?: number;
     uncertain: boolean;
@@ -2135,10 +2227,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
     const inflightMap = readInterruptInflightMap();
     const existingInf = inflightMap[dedupKey];
+    const hadPriorUncertainAttempt = Boolean(existingInf?.uncertain);
     const firstRenderSig =
       existingInf?.firstRenderSig ??
       interruptInitialAttemptSig.get(dedupKey) ??
       sentRenderSig;
+    const attemptedSigs = new Set<string>(existingInf?.attemptedRenderSigs ?? []);
+    if (existingInf?.firstRenderSig) attemptedSigs.add(existingInf.firstRenderSig);
+    attemptedSigs.add(sentRenderSig);
     interruptInitialAttemptSig.set(dedupKey, firstRenderSig);
     const interruptUuid =
       existingInf?.uuid ??
@@ -2147,13 +2243,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         sentBindingEpoch,
         sentEpisodeGen ?? 0,
       );
+    // R41 P1-12: Persist `uncertain: true` BEFORE dispatching the network request so process termination
+    // before the promise settles still reconciles & collapses superseded/closed remote cards on restart!
     inflightMap[dedupKey] = {
       threadKey: card.thread_key,
       uuid: interruptUuid,
       firstRenderSig,
+      attemptedRenderSigs: [...attemptedSigs],
       bindingEpoch: sentBindingEpoch,
       episodeGen: sentEpisodeGen,
-      uncertain: existingInf?.uncertain ?? false,
+      uncertain: true,
       snapshotCard: existingInf?.snapshotCard ?? card,
     };
     writeInterruptInflightMap(inflightMap);
@@ -2164,23 +2263,25 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           const sent = await notifier.sendInterruptCard(card, { uuid: interruptUuid });
           if (sent?.messageId) {
             const latestInf = readInterruptInflightMap();
-            const baselineSig =
-              latestInf[dedupKey]?.firstRenderSig ??
-              interruptInitialAttemptSig.get(dedupKey) ??
-              firstRenderSig;
+            const allAttempted = new Set<string>(latestInf[dedupKey]?.attemptedRenderSigs ?? [...attemptedSigs]);
+            // R41 P1-11: Whenever >1 distinct render signature was attempted across retries (`allAttempted.size > 1`),
+            // NEITHER `firstRenderSig` NOR `sentRenderSig` is guaranteed to match Feishu's stored state -> pass `undefined`
+            // so `attachFeishuMessage` unconditionally reconciles remote Feishu with the canonical local card!
+            const unambiguousBaselineSig =
+              allAttempted.size <= 1 ? sentRenderSig : undefined;
             delete latestInf[dedupKey];
             writeInterruptInflightMap(latestInf);
             interruptInitialAttemptSig.delete(dedupKey);
             cards.attachFeishuMessage(
               card.thread_key,
               sent.messageId,
-              baselineSig,
+              unambiguousBaselineSig,
               sentEpisodeGen,
               sentBindingEpoch,
             );
           } else {
             const latestInf = readInterruptInflightMap();
-            if (!latestInf[dedupKey]?.uncertain) {
+            if (!hadPriorUncertainAttempt) {
               delete latestInf[dedupKey];
               writeInterruptInflightMap(latestInf);
             }
@@ -2285,6 +2386,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       hasProcessedEvent: (extId) => db.getEventByExtId(extId) !== null,
       onSelfReply: async (chatId, selfMsgId, selfCreateTime, selfParentId) => {
         const openCards = db.findOpenCardsByChatId(chatId);
+        let transientProbeError: Error | null = null;
         for (const c of openCards) {
           // R40 P1-21: `onSelfReply` ONLY collapses S1 Feishu reply cards anchored on a chat message —
           // NEVER S4 meeting digests, S2 SOC cards, S3 Meego cards, or S5 spec cards!
@@ -2307,16 +2409,23 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           if (!isDirectChildOfAnchor && hasValidSelfTs && anchorTs > 0 && selfCreateTime < anchorTs) {
             continue;
           }
-          // R40 P1-18 & P1-20: Probe `hasHumanReply` whenever `selfCreateTime` is missing (`<= 0`),
+          // R40 P1-18, P1-20 & R41 P1-10: Probe `hasHumanReply` whenever `selfCreateTime` is missing (`<= 0`),
           // `anchorTs === 0` (legacy `wait_reply` without `msg_create_time`), OR `selfCreateTime === anchorTs`!
+          // If the probe reports `unavailable`, throw after the loop so `FeishuSensor` does NOT mark the
+          // self-message processed or commit the cursor past it!
           const needsDisambiguationProbe =
             !isDirectChildOfAnchor &&
             (!hasValidSelfTs || anchorTs === 0 || selfCreateTime === anchorTs);
           if (needsDisambiguationProbe) {
             if (!freshnessProbe?.hasHumanReply) {
+              transientProbeError = new Error('self_reply_freshness_probe_missing');
               continue;
             }
             const check = await freshnessProbe.hasHumanReply(chatId, anchorMsgId);
+            if (typeof check === 'object' && check !== null && check.status === 'unavailable') {
+              transientProbeError = new Error(check.reason ?? 'self_reply_freshness_unavailable');
+              continue;
+            }
             const isConfirmedStale =
               check === true ||
               (typeof check === 'object' && check !== null && check.status === 'stale');
@@ -2328,6 +2437,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             expectedPayloadSha: c.payload_sha,
             requireOpen: true,
           });
+        }
+        if (transientProbeError) {
+          throw transientProbeError;
         }
       },
       // R3-16 & R4-13: Atomically claim wait `(job_id, after_msg_id)` + record event + durable job in ONE tx!
@@ -2388,17 +2500,39 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                 (typeof prevWork.replyRev === 'number' && Number.isFinite(prevWork.replyRev)
                   ? prevWork.replyRev
                   : 1) + 1;
+              // R41 P1-09: Keep `(latestReplyMsgId, latestReplyCreateTime)` coupled to the reply with the
+              // MAXIMUM causal timestamp so a delayed older clarification (`B@300` merged after `A@500`) or
+              // an undated reply NEVER moves the anchor backwards or inherits another message's timestamp!
+              const prevAnchorId = prevWork.latestReplyMsgId ?? prevWork.replyMsgId;
+              const prevAnchorTs = prevWork.latestReplyCreateTime ?? prevWork.replyCreateTime ?? 0;
+              let nextAnchorId = prevAnchorId;
+              let nextAnchorTs: number | undefined = prevAnchorTs > 0 ? prevAnchorTs : undefined;
+              if (hasValidReplyTs) {
+                if (replyCreateTime >= prevAnchorTs) {
+                  nextAnchorId = replyMsgId;
+                  nextAnchorTs = replyCreateTime;
+                }
+              } else if (prevAnchorTs <= 0) {
+                nextAnchorId = replyMsgId;
+                nextAnchorTs = undefined;
+              }
+              const nextPendingWork: Extract<PendingJobWork, { kind: 'wait_reply' }> & {
+                extraReplyMsgIds?: string[];
+              } = {
+                ...prevWork,
+                replyText: combinedText,
+                extraReplyMsgIds: extraIds,
+                latestReplyMsgId: nextAnchorId,
+                latestReplyCreateTime: nextAnchorTs,
+                replyRev: nextRev,
+              };
+              if (nextAnchorTs === undefined) {
+                delete nextPendingWork.latestReplyCreateTime;
+              }
               db.mergeJobResult(
                 existingCont.id,
                 {
-                  pending_work: {
-                    ...prevWork,
-                    replyText: combinedText,
-                    extraReplyMsgIds: extraIds,
-                    latestReplyMsgId: replyMsgId,
-                    ...(hasValidReplyTs ? { latestReplyCreateTime: replyCreateTime } : {}),
-                    replyRev: nextRev,
-                  },
+                  pending_work: nextPendingWork,
                 },
                 now(),
               );
@@ -2572,12 +2706,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               const preRec = db.getFingerprint(targetFp);
               const firingReceivedAt =
                 Number(preRec?.max_firing_at || 0) || Number(preRec?.payload?.received_at || 0) || 0;
-              // R31 P0-5, R32 P0-4, R33 P0-2 & R40 P0-09: Never allow an out-of-order OLDER OR undated (`<= 0`)
-              // recovery message to cancel or collapse a dated active firing episode!
+              // R31 P0-5, R32 P0-4, R33 P0-2, R40 P0-09 & R41 P0-04:
+              // - An undated (`<= 0`) error-less recovery has ZERO causal evidence and MUST NEVER cancel ANY
+              //   active episode (dated OR undated)!
+              // - On a dated active episode (`firingReceivedAt > 0`), NEVER allow an undated or older recovery!
               if (
-                preRec &&
-                firingReceivedAt > 0 &&
-                (alert.received_at <= 0 || alert.received_at < firingReceivedAt)
+                (isErrorlessRecovery && alert.received_at <= 0) ||
+                (preRec &&
+                  firingReceivedAt > 0 &&
+                  (alert.received_at <= 0 || alert.received_at < firingReceivedAt))
               ) {
                 continue;
               }
@@ -2773,11 +2910,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           );
           if (mergedIsP0) {
             const fpOwner = db.getFingerprint(rawFp)?.inflight_job ?? null;
-            if (fpOwner && !scheduledJobIds.has(fpOwner)) {
+            if (fpOwner) {
               const deferredOwnerJob = db.getJob(fpOwner);
               const deferredPw = deferredOwnerJob?.result?.pending_work as PendingJobWork | undefined;
               if (
-                deferredOwnerJob?.state === 'queued' &&
+                (deferredOwnerJob?.state === 'queued' || deferredOwnerJob?.state === 'running') &&
                 deferredPw?.kind === 's2_soc' &&
                 gate.verifyOwner(rawFp, fpOwner, deferredPw.episodeGen)
               ) {
@@ -2791,16 +2928,22 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
                   { pending_work: promotedWork, checkpoint: 'promoted_p0_immediate' },
                   now(),
                 );
-                persistAndEnqueueJob({
-                  id: fpOwner,
-                  lane: 'fix',
-                  scenario: 's2_soc',
-                  threadKey: deferredOwnerJob.thread_key,
-                  fp: rawFp,
-                  episodeGen: deferredPw.episodeGen,
-                  work: promotedWork,
-                  skipCreate: true,
-                });
+                // R41 P0-09: Release any reserved non-P0 budget slot even if ALREADY in `scheduledJobIds`!
+                const freedSlot = scheduledBudgetedJobIds.delete(fpOwner);
+                if (!scheduledJobIds.has(fpOwner)) {
+                  persistAndEnqueueJob({
+                    id: fpOwner,
+                    lane: 'fix',
+                    scenario: 's2_soc',
+                    threadKey: deferredOwnerJob.thread_key,
+                    fp: rawFp,
+                    episodeGen: deferredPw.episodeGen,
+                    work: promotedWork,
+                    skipCreate: true,
+                  });
+                } else if (freedSlot) {
+                  drainDeferredBudgetedQueue(now(), fpOwner);
+                }
               }
             }
           }
@@ -3538,6 +3681,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           : job.scenario === 's5_spec'
             ? 'grill'
             : 'fix';
+    if (work.kind === 's2_soc') {
+      pendingSocAlerts.set(work.fp, work.alert);
+    }
     resumedQueuedJobIds.push(job.id);
     persistAndEnqueueJob({
       id: job.id,
@@ -3687,6 +3833,43 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           skipCreate: true,
           fromDeferredSweep: true,
         });
+      } else if (pw.kind === 'repo_bound') {
+        // R41 P1-05: Drain deferred non-P0 `s2_soc` and `s3_meego` `repo_bound` continuations in FIFO order!
+        if (pw.resume.scenario === 's2_soc') {
+          const rawP = pw.resume.payload ?? {};
+          const fp = String(rawP.fp ?? rawP.alert_fp ?? '');
+          const expectedGen = extractExpectedEpisodeGen(rawP);
+          const fpRow = fp ? db.getFingerprint(fp) : null;
+          if (
+            !fpRow ||
+            fpRow.recovered_at !== null ||
+            (expectedGen !== undefined && fpRow.episode_gen !== expectedGen)
+          ) {
+            db.updateJob(qJob.id, { state: 'cancelled', heartbeat_at: ts });
+            continue;
+          }
+          persistAndEnqueueJob({
+            id: qJob.id,
+            lane: 'fix',
+            scenario: 's2_soc',
+            threadKey: qJob.thread_key,
+            fp,
+            episodeGen: expectedGen,
+            work: pw,
+            skipCreate: true,
+            fromDeferredSweep: true,
+          });
+        } else if (pw.resume.scenario === 's3_meego') {
+          persistAndEnqueueJob({
+            id: qJob.id,
+            lane: 'fix',
+            scenario: 's3_meego',
+            threadKey: qJob.thread_key,
+            work: pw,
+            skipCreate: true,
+            fromDeferredSweep: true,
+          });
+        }
       }
     }
   };

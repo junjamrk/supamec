@@ -21116,3 +21116,844 @@ test('Round 40: resolves all 9 P0 and 21 P1 findings (page-1 503 @me barrier, ga
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Round 41: resolves all 9 P0 and 15 P1 findings (cross-SOC-chat causal merge & barriers, older retry vs newer gap provenance, resolved or otherwise negation & both been resolved recovery, undated error-less recovery guard, restart null-payload max_firing_at, colon rule/service tuple watermark, repeated stack recovery isolation, hits-based multi-event legacy floor & duplicate-recovery count, scheduled P0 escalation bypass, first-boot historical parser alert->rec repair, startup retired remote card patch, repo_bound & per-invocation Codex cap, restart S2 FIFO preservation, dismissed newer S1 supersession, coupled max-ts wait_reply anchor, unavailable self-reply retry, multi-sig/mid-flight-crash/serialized-rollover/failed-reattach remote patches, and concurrent S2 Git branch hash)', async () => {
+  const { SpyDb } = await import('../src/db.js');
+  const { Gate } = await import('../src/gate.js');
+  const { EventBus } = await import('../src/bus.js');
+  const { CardStore } = await import('../src/cards.js');
+  const { TriggersConfigSchema, ReposConfigSchema } = await import('../src/config.js');
+  const { createSpyRuntime } = await import('../src/main.js');
+  const tmp = mkdtempSync(join(tmpdir(), 'spy-r41-'));
+  try {
+    const defaultTriggers = TriggersConfigSchema.parse({});
+
+    // 1. 41-P0-03 & 41-P1-01: Negated appositive vs coordinated adverbial affirmative recovery!
+    {
+      const mk = (text: string) =>
+        parseSocAlertMessage(
+          { message_id: 'm41', chat_id: 'oc', sender_id: 'soc', sender_name: 'SOC', sender_type: 'bot', text, create_time: 1000 },
+          defaultTriggers.soc,
+        );
+      assert.equal(
+        mk('Rule: RC_BLOCK_1\nService: checkout\nError: E\nStatus: No active alerts, resolved or otherwise, are eligible for closure').recovered,
+        false,
+        '41-P0-03: No active alerts, resolved or otherwise, are eligible for closure MUST stay firing',
+      );
+      assert.equal(
+        mk('Rule: RC_BLOCK_1\nService: checkout\nStatus: No active alerts, checkout and billing incidents have both been resolved').recovered,
+        true,
+        '41-P1-01: No active alerts, checkout and billing incidents have both been resolved MUST parse as recovered',
+      );
+    }
+
+    // 2. 41-P0-01 & 41-P0-02: Multi-chat SOC causal timeline (`R@300` in chat 1 + `B@200` in chat 2) AND older gap retry vs newer 503 gap!
+    {
+      const deliveredCross: string[] = [];
+      const curCross = new Map<string, string>();
+      const sCross = new FeishuSensor({
+        triggers: { ...defaultTriggers, soc: { ...defaultTriggers.soc, chats: ['oc_soc_c1', 'oc_soc_c2'] } },
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      { chat_id: 'oc_soc_c1', chat_type: 'group', last_message_time: '300' },
+                      { chat_id: 'oc_soc_c2', chat_type: 'group', last_message_time: '200' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages-list')) {
+              const cid = args[args.indexOf('--chat-id') + 1];
+              if (cid === 'oc_soc_c1') {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [{ message_id: 'om_c1_R300', chat_id: 'oc_soc_c1', sender: { id: 's', sender_type: 'bot' }, create_time: '300', body: { content: JSON.stringify({ text: 'Rule: R_CROSS\nService: auth\nStatus: RESOLVED' }) } }],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+              if (cid === 'oc_soc_c2') {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [{ message_id: 'om_c2_B200', chat_id: 'oc_soc_c2', sender: { id: 's', sender_type: 'bot' }, create_time: '200', body: { content: JSON.stringify({ text: 'Rule: R_CROSS\nService: auth\nError: ErrB\nStatus: FIRING' }) } }],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => curCross.get(k) ?? null,
+          setCursor: (k, v) => { curCross.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: (al) => { deliveredCross.push(al.message_id); },
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sCross.pollChats();
+      assert.deepEqual(deliveredCross, ['om_c2_B200', 'om_c1_R300'], '41-P0-01: B@200 in SOC chat 2 MUST run before R@300 in SOC chat 1');
+
+      // 41-P0-02: Newer gap #0 (`R@200`) returns 503 on Poll 1 while older gap #1 (`B@200`) throws once -> parks `B@200` in `retry_msgs`.
+      // On Poll 2, newer gap #0 returns `R@200` -> older `B@200` in `retry_msgs` MUST still run BEFORE `R@200`!
+      let failNewerGap = true;
+      let failBOnce = true;
+      const order41P02: string[] = [];
+      const cur41P02 = new Map<string, string>([
+        [
+          'feishu:chat:oc_prov',
+          JSON.stringify({
+            ts: 300_000,
+            gaps: [
+              { token: 'gap_newer_R', floor_ts: 100_000 },
+              { token: 'gap_older_B', floor_ts: 0 },
+            ],
+          }),
+        ],
+      ]);
+      const sProv = new FeishuSensor({
+        triggers: { ...defaultTriggers, soc: { ...defaultTriggers.soc, chats: ['oc_prov'] } },
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+            if (args.includes('+chat-messages-list')) {
+              const ptIdx = args.indexOf('--page-token');
+              const pt = ptIdx >= 0 ? args[ptIdx + 1] : null;
+              if (pt === 'gap_newer_R') {
+                if (failNewerGap) return { code: 1, stdout: '', stderr: 'HTTP 503 newer gap' };
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [{ message_id: 'om_prov_R200', chat_id: 'oc_prov', sender: { id: 's', sender_type: 'bot' }, create_time: '200', body: { content: JSON.stringify({ text: 'Rule: R_PROV\nService: auth\nStatus: RESOLVED' }) } }],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+              if (pt === 'gap_older_B') {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: false,
+                      items: [{ message_id: 'om_prov_B200', chat_id: 'oc_prov', sender: { id: 's', sender_type: 'bot' }, create_time: '200', body: { content: JSON.stringify({ text: 'Rule: R_PROV\nService: auth\nError: ErrB\nStatus: FIRING' }) } }],
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => cur41P02.get(k) ?? null,
+          setCursor: (k, v) => { cur41P02.set(k, v); },
+          getWaitByChat: () => null,
+          hasProcessedEvent: (id) => order41P02.includes(id),
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: (al) => {
+            if (al.message_id === 'om_prov_B200' && failBOnce) {
+              failBOnce = false;
+              throw new Error('transient_fail_on_older_B');
+            }
+            order41P02.push(al.message_id);
+          },
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await sProv.pollChats();
+      assert.deepEqual(order41P02, []);
+      failNewerGap = false;
+      await sProv.pollChats();
+      assert.deepEqual(order41P02, ['om_prov_B200', 'om_prov_R200'], '41-P0-02: older retry B@200 MUST run before newer gap R@200');
+    }
+
+    // 3. 41-P0-05, 41-P0-06, 41-P0-07, 41-P0-08, 41-P1-02, 41-P1-03, 41-P1-04: SpyDb & Gate repairs!
+    {
+      const dbPath = join(tmp, 'r41-db.sqlite');
+      const bracketClearsSoc: TriggersConfig['soc'] = {
+        ...defaultTriggers.soc,
+        parser: {
+          rule_id: '\\[([^/\\]]+)/',
+          service: '\\[[^/\\]]+/([^\\]]+)\\]',
+          error: 'Diag:\\s*([^\\r\\n]+)',
+          recovered: 'CLEARED',
+        },
+      };
+      let db = new SpyDb(dbPath, { socConfig: bracketClearsSoc });
+      const gate = new Gate(db, defaultTriggers);
+      const baseNow = 70_000_000;
+
+      // 41-P0-05: Closed legacy fingerprint with `payload = NULL, max_firing_at = 400`, event at `100`, explicit rec at `500`,
+      // rejected `R@300`, accepted `B@250` -> restart MUST NOT promote `R@300` or turn `B@250` into `soc_alert_stale`!
+      const fpNullA = gate.computeSocFingerprint({ rule_id: 'R_NP41', service: 'auth', error: 'ErrA' });
+      const fpLiveB = gate.computeSocFingerprint({ rule_id: 'R_NP41', service: 'auth', error: 'ErrB' });
+      db.insertEvent({ source: 'soc', ext_id: 'np41_a100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpNullA, score: 6, channel: 'decide', payload: { rule_id: 'R_NP41', service: 'auth', error: 'ErrA', received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'np41_r500', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpNullA, score: 6, channel: 'digest', payload: { rule_id: 'R_NP41', service: 'auth', error: 'ErrA', recovered: true, raw_text: '[R_NP41/auth] CLEARED\nDiag: ErrA', received_at: 500 }, received_at: 500 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', NULL, NULL, NULL, 1, ?, ?, NULL, 500, 1, 0, 400, 500)`,
+      ).run(fpNullA, baseNow, baseNow);
+      db.insertEvent({ source: 'soc', ext_id: 'np41_r300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered_stale', fp: fpNullA, score: 6, channel: 'digest', payload: { rule_id: 'R_NP41', service: 'auth', recovered: true, raw_text: '[R_NP41/auth] CLEARED', received_at: 300 }, received_at: 300 });
+      db.insertEvent({ source: 'soc', ext_id: 'np41_b250', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpLiveB, score: 18, channel: 'interrupt', payload: { rule_id: 'R_NP41', service: 'auth', error: 'ErrB', is_p0: true, received_at: 250 }, received_at: 250 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, 250, 0)`,
+      ).run(fpLiveB, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_NP41', service: 'auth', error: 'ErrB', is_p0: true, received_at: 250 }));
+
+      // 41-P0-06: Colon-bearing `(RC_BLOCK_X:A, B)` vs `(RC_BLOCK_X, A:B)` MUST NEVER share recovery watermark!
+      db.recordRuleServiceRecoveryWatermark('RC_BLOCK_X:A', 'B', 500, baseNow);
+      assert.equal(db.getRuleServiceRecoveryWatermark('RC_BLOCK_X:A', 'B'), 500);
+      assert.equal(db.getRuleServiceRecoveryWatermark('RC_BLOCK_X', 'A:B'), 0, '41-P0-06: colon rule/service pairs MUST NOT collide');
+
+      // 41-P0-08: Legacy `episode_event_floor_id = 0` on Gen 3 where Gen 2 fired `@300`, Gen 3 fired `@310 (rate 150, P0)` + `@900 (rate 1)` (`hits = 1`)!
+      const fpP08_41 = gate.computeSocFingerprint({ rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41' });
+      db.insertEvent({ source: 'soc', ext_id: 'g3p_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP08_41, score: 6, channel: 'decide', payload: { rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41', is_p0: false, rate_per_min: 1, received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'g3p_r200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP08_41, score: 6, channel: 'digest', payload: { rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41', recovered: true, raw_text: '[R_G3_PEAK/svc] CLEARED\nDiag: ErrPeak41', received_at: 200 }, received_at: 200 });
+      db.insertEvent({ source: 'soc', ext_id: 'g3p_300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP08_41, score: 6, channel: 'decide', payload: { rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41', is_p0: false, rate_per_min: 1, received_at: 300 }, received_at: 300 });
+      db.insertEvent({ source: 'soc', ext_id: 'g3p_310', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP08_41, score: 18, channel: 'interrupt', payload: { rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41', is_p0: true, rate_per_min: 150, received_at: 310 }, received_at: 310 });
+      db.insertEvent({ source: 'soc', ext_id: 'g3p_900', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP08_41, score: 6, channel: 'decide', payload: { rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41', is_p0: false, rate_per_min: 1, received_at: 900 }, received_at: 900 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 1, ?, ?, ?, NULL, 3, 0, 900, 200, 0)`,
+      ).run(fpP08_41, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_G3_PEAK', service: 'svc', error: 'ErrPeak41', is_p0: true, rate_per_min: 150, received_at: 900 }));
+
+      // 41-P1-02: Duplicate recoveries at `@200` and `@201` on closed Gen 1 followed by Gen 2 (`@300` rate 150) & Gen 3 (`@500` rate 1, stored floor at `@500`)!
+      const fpDupRec = gate.computeSocFingerprint({ rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup' });
+      db.insertEvent({ source: 'soc', ext_id: 'dup_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpDupRec, score: 6, channel: 'decide', payload: { rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup', is_p0: false, rate_per_min: 1, received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'dup_r200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpDupRec, score: 6, channel: 'digest', payload: { rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup', recovered: true, raw_text: '[R_DUP_REC/svc] CLEARED\nDiag: ErrDup', received_at: 200 }, received_at: 200 });
+      db.insertEvent({ source: 'soc', ext_id: 'dup_r201', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpDupRec, score: 6, channel: 'digest', payload: { rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup', recovered: true, raw_text: '[R_DUP_REC/svc] CLEARED\nDiag: ErrDup', received_at: 201 }, received_at: 201 });
+      db.insertEvent({ source: 'soc', ext_id: 'dup_300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpDupRec, score: 18, channel: 'interrupt', payload: { rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup', is_p0: true, rate_per_min: 150, received_at: 300 }, received_at: 300 });
+      const evDup500 = db.insertEvent({ source: 'soc', ext_id: 'dup_500', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpDupRec, score: 6, channel: 'decide', payload: { rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup', is_p0: false, rate_per_min: 1, received_at: 500 }, received_at: 500 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 3, 0, 500, 201, ?)`,
+      ).run(fpDupRec, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_DUP_REC', service: 'svc', error: 'ErrDup', is_p0: false, rate_per_min: 1, received_at: 500 }), evDup500.id ?? 0);
+
+      // 41-P1-03: Parent `soc_alert` `[R_HIST/auth] No active alerts, checkout and billing incidents have been CLEARED` repaired on FIRST boot under `defaultTriggers.soc`!
+      const fpHist41 = gate.computeSocFingerprint({ rule_id: 'R_HIST', service: 'auth', error: '[R_HIST/auth] No active alerts, checkout and billing incidents have been CLEARED' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'hist41_1line', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpHist41, score: 18, channel: 'interrupt',
+        payload: { rule_id: 'R_HIST', service: 'auth', recovered: false, is_p0: true, raw_text: '[R_HIST/auth] No active alerts, checkout and billing incidents have been CLEARED', received_at: 300 }, received_at: 300,
+      });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, 300, 0)`,
+      ).run(fpHist41, baseNow - 1000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_HIST', service: 'auth', received_at: 300 }));
+
+      // 41-P1-04: Parent-retired fingerprint with an open card ALREADY bound to Feishu message `om_ret_m1`!
+      const fpRetBound = gate.computeSocFingerprint({ rule_id: 'R_RETB', service: 'svc', error: 'ErrRetB' });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, NULL, 300, 1, 0, 100, 300)`,
+      ).run(fpRetBound, baseNow, baseNow);
+      db.upsertCard({
+        thread_key: `soc:${fpRetBound}`, job_id: null, type: 'report', channel: 'interrupt', lines: ['Bound Old P0'], buttons: [], links: {},
+        codex_thread: null, payload_sha: 'sha_ret_m1', state: 'open', feishu_msg_id: 'om_ret_m1', grant_offer: false,
+        detail: { scenario: 's2_soc', alert_fp: fpRetBound, episode_gen: 1 }, updated_at: baseNow,
+      });
+
+      db.close();
+      // Open IMMEDIATELY under `defaultTriggers.soc` (first-boot config switch)!
+      db = new SpyDb(dbPath, { socConfig: defaultTriggers.soc });
+
+      assert.equal(db.getEventByExtId('np41_r300')?.kind, 'soc_recovered_stale', '41-P0-05: null-payload max_firing_at=400 MUST keep R@300 stale across restart');
+      assert.equal(db.getEventByExtId('np41_b250')?.kind, 'soc_alert', '41-P0-05: B@250 MUST remain live soc_alert across restart');
+      assert.equal(db.getFingerprint(fpP08_41)?.payload?.is_p0, true, '41-P0-08: multi-hit Gen 3 P0 peak MUST NOT be erased on restart');
+      assert.equal(db.getFingerprint(fpP08_41)?.payload?.rate_per_min, 150);
+      assert.equal(db.getFingerprint(fpDupRec)?.payload?.is_p0, false, '41-P1-02: duplicate recoveries MUST NOT lower Gen-3 floor into Gen 2');
+      assert.equal(db.getFingerprint(fpDupRec)?.payload?.rate_per_min, 1);
+      assert.equal(db.getEventByExtId('hist41_1line')?.kind, 'soc_recovered', '41-P1-03: historical parser snapshot MUST repair single-line custom CLEARED on first boot');
+      assert.notEqual(db.getFingerprint(fpHist41)?.recovered_at, null);
+
+      const retPatched: Array<{ mid: string; collapsed: boolean }> = [];
+      const cs41 = new CardStore(db, new EventBus(), {
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'm_unused' }; },
+          async patchCard(mid, card) { retPatched.push({ mid, collapsed: card.state === 'collapsed' }); return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      await cs41.retryPendingCompensatingPatches();
+      assert.equal(retPatched.some((p) => p.mid === 'om_ret_m1' && p.collapsed), true, '41-P1-04: startup retirement MUST patch already-delivered Feishu card om_ret_m1');
+
+      // 41-P1-13: Queued ordinary open patch on `m1_roll` MUST NEVER undo a synchronous rollover collapse!
+      const rollCalls: Array<{ mid: string; state: string }> = [];
+      const csRoll = new CardStore(db, new EventBus(), {
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'm_unused' }; },
+          async patchCard(mid, card) { rollCalls.push({ mid, state: card.state }); return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      const g1Roll = csRoll.upsertSync({
+        thread_key: 'soc:r41_roll', type: 'report', channel: 'interrupt', lines: ['Gen 1 Open'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      const epRoll = csRoll.getRemoteBindingEpoch('soc:r41_roll');
+      csRoll.attachFeishuMessage('soc:r41_roll', 'm1_roll', 'different_sig_force_queue', 1, epRoll);
+      // Synchronously roll over to Gen 2 BEFORE `patchQueues` microtask drains!
+      csRoll.upsertSync({
+        thread_key: 'soc:r41_roll', type: 'report', channel: 'interrupt', lines: ['Gen 2 Open'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: false },
+      });
+      await csRoll.flushPatches();
+      const m1States = rollCalls.filter((c) => c.mid === 'm1_roll').map((c) => c.state);
+      assert.ok(m1States.length >= 1 && m1States.every((s) => s === 'collapsed'), `41-P1-13: m1_roll MUST NEVER receive open after rollover, got ${JSON.stringify(m1States)}`);
+
+      // 41-P0-07: Repeated stack-specific recovery MUST NOT close an independent frameless active P0!
+      const gStack = new Gate(db, {
+        ...defaultTriggers,
+        soc: { ...defaultTriggers.soc, fingerprint: ['rule_id', 'service', 'top_frame'] },
+      });
+      const fpFrameless41 = gStack.computeSocFingerprint({ rule_id: 'R_ST41', service: 'auth', error: 'Timeout' });
+      const fpStacked41 = gStack.computeSocFingerprint({ rule_id: 'R_ST41', service: 'auth', error: 'Timeout\n  at auth.ts:42' });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, 100, 0)`,
+      ).run(fpFrameless41, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_ST41', service: 'auth', error: 'Timeout', is_p0: true, received_at: 100 }));
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, ?, 200, 1, 0, 100, 200)`,
+      ).run(fpStacked41, baseNow, baseNow, JSON.stringify({ rule_id: 'R_ST41', service: 'auth', error: 'Timeout\n  at auth.ts:42', is_p0: true, received_at: 100 }));
+      const secondStackTargets = gStack.resolveSocRecoveryFingerprints({
+        rule_id: 'R_ST41',
+        service: 'auth',
+        error: 'Timeout\n  at auth.ts:42',
+      });
+      assert.deepEqual(secondStackTargets, [fpStacked41], '41-P0-07: duplicate stack recovery MUST NOT fall through to frameless active P0');
+
+      db.close();
+    }
+
+    // 4. Runtime integration for 41-P0-04, 41-P0-09, 41-P1-05..12, 41-P1-14, 41-P1-15!
+    {
+      let curNow = 1_710_000_000_000;
+      const rtDir = join(tmp, 'rt-r41');
+      const repoDir = join(tmp, 'repo-r41');
+      mkdirSync(repoDir, { recursive: true });
+      let holdFixA: (() => void) | null = null;
+      let shouldHoldFixA = false;
+      let holdReplyOld: (() => void) | null = null;
+      let shouldHoldReplyOld = false;
+      let holdWait41: (() => void) | null = null;
+      let shouldHoldWait41 = false;
+      let probeUnavailableOnce = false;
+      let probeReturnStale41 = false;
+      let probeCalls41 = 0;
+      let codexExecCount41 = 0;
+      const createdBranches41: string[] = [];
+      const remotePatches41: Array<{ mid: string; lines: string[]; state: string }> = [];
+      let sendBehavior41: 'ok' | 'fail_once' | 'hang_forever' = 'ok';
+      let failNextPatchOnce = false;
+
+      const makeRt41 = (cap: number, fixLanes: number = 1) =>
+        createSpyRuntime({
+          stateDir: rtDir,
+          acquireLock: false,
+          selfUserId: 'ou_me',
+          now: () => curNow,
+          repos: ReposConfigSchema.parse({
+            defaults: { worktree_root: join(tmp, 'wt-r41'), base_branch: 'main' },
+            services: [
+              {
+                id: 'auth-svc',
+                repo: repoDir,
+                match: { soc_rules: ['R_MATCH_*'], alert_services: ['auth-matched'] },
+                test_cmd: 'true',
+                focused_test_cmd: 'false',
+              },
+            ],
+          }),
+          triggers: TriggersConfigSchema.parse({
+            budget: { codex_runs_per_day: cap, lanes: { reply: 2, fix: fixLanes, grill: 1 } },
+            soc: {
+              chats: ['oc_soc_41'],
+              fingerprint: ['rule_id', 'service', 'error_class'],
+              p0_rules: ['RC_P0_*'],
+              p0_rate_threshold: 100,
+              group_wait_s: 0,
+              cooldown_min: 60,
+            },
+            feishu: { boss: ['ou_boss'] },
+            delivery: { interrupt_remote: 'feishu', mac_idle_s: 1 },
+          }),
+          commandRunner: {
+            async run() {
+              return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+            },
+          },
+          worktree: {
+            async fetch() {},
+            async create(_repo, _wt, _base, branch) {
+              if (createdBranches41.includes(branch)) {
+                throw new Error(`branch_collision:${branch}`);
+              }
+              createdBranches41.push(branch);
+            },
+            async remove() {},
+            async headSha() { return 'sha_base_41'; },
+            async changedFiles() { return ['test/repro.test.ts']; },
+            async changedFilesSince() { return ['test/repro.test.ts']; },
+            async snapshotCandidateTree() { return 'tree_41'; },
+            async diffTrees() { return { files: 1, insertions: 2, deletions: 0, changedFiles: ['src/a.ts'], diff: '+fix' }; },
+            async diffStat() { return { files: 1, insertions: 2, deletions: 0, changedFiles: ['src/a.ts'], diff: '+fix' }; },
+            async fileSha() { return 'fsha_41'; },
+            async commitAll() { return 'commit_all_41'; },
+            async push() {},
+            async lockFileInTree(_wt, _tree, rel) { return { path: rel, blobSha: 'blob_41', mode: '100644' }; },
+            async commitTree() { return 'commit_41'; },
+            async rebaseDryRun() { return { ok: true, conflicts: [] }; },
+            async rebase() { return { ok: true }; },
+          },
+          freshness: {
+            async hasHumanReply() {
+              probeCalls41++;
+              if (probeUnavailableOnce) {
+                probeUnavailableOnce = false;
+                return { status: 'unavailable', reason: 'lark_503' };
+              }
+              return probeReturnStale41 ? { status: 'stale', reason: 'replied' } : false;
+            },
+          },
+          codexRunner: {
+            async exec<T = unknown>(opts: CodexExecOptions) {
+              codexExecCount41++;
+              if (shouldHoldFixA && opts.prompt.includes('RC_P0_HOLD_A')) {
+                shouldHoldFixA = false;
+                await new Promise<void>((r) => { holdFixA = r; });
+              }
+              if (shouldHoldReplyOld && opts.prompt.includes('msg_old_41')) {
+                await new Promise<void>((r) => { holdReplyOld = r; });
+              }
+              if (opts.outputSchemaPath?.endsWith('diagnose.json')) {
+                return {
+                  ok: true,
+                  threadId: 'th_diag_41',
+                  output: {
+                    reproducible: true,
+                    summary: '定位到根因',
+                    root_cause: 'timeout bug',
+                    hypotheses: ['h1'],
+                    evidence: ['ev1'],
+                    seam: 'auth.ts',
+                    test_plan: 'test timeout',
+                    recommended_mitigation: 'rollback',
+                    suspect_commit: '',
+                    minimal_ask: '',
+                    ambiguity_kind: 'none',
+                    ambiguity_question: '',
+                    design_options: [],
+                  } as unknown as T,
+                  rawText: '{}',
+                };
+              }
+              if (opts.outputSchemaPath?.endsWith('red.json')) {
+                return {
+                  ok: true,
+                  threadId: 'th_red_41',
+                  output: {
+                    test_files: ['test/repro.test.ts'],
+                    focused_test_vars: { pkg: '', file: 'test/repro.test.ts', test_name: 'repro' },
+                    expected_failure_reason: 'fail',
+                  } as unknown as T,
+                  rawText: '{}',
+                };
+              }
+              const tag = opts.prompt.match(/msg_\w+/)?.[0] ?? 'draft';
+              return {
+                ok: true,
+                threadId: 'th_41',
+                output: { kind: 'ready', conclusion: `结论:${tag}`, draft: `草稿:${tag}`, evidence: ['e'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+                rawText: '{}',
+              };
+            },
+            async resume<T = unknown>() {
+              codexExecCount41++;
+              if (shouldHoldWait41) {
+                shouldHoldWait41 = false;
+                await new Promise<void>((r) => { holdWait41 = r; });
+              }
+              return {
+                ok: true,
+                threadId: 'th_41',
+                output: { kind: 'ready', conclusion: '澄清结论', draft: '澄清草稿', evidence: ['e'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+                rawText: '{}',
+              };
+            },
+          },
+          notifier: {
+            async sendInterruptCard() {
+              if (sendBehavior41 === 'fail_once') {
+                sendBehavior41 = 'ok';
+                throw new Error('fail_before_remote_create');
+              }
+              if (sendBehavior41 === 'hang_forever') {
+                return await new Promise<{ messageId: string }>(() => {});
+              }
+              return { messageId: 'om_int_41' };
+            },
+            async patchCard(mid, card) {
+              if (failNextPatchOnce) {
+                failNextPatchOnce = false;
+                return false;
+              }
+              remotePatches41.push({ mid, lines: [...card.lines], state: card.state });
+              return true;
+            },
+            async sendWatchNudge() { return true; },
+            async sendDigestMessage() { return true; },
+          },
+        });
+
+      let rt = makeRt41(2, 1);
+
+      // 41-P0-04: Undated firing (`create_time: 0`) + undated error-less recovery (`create_time: 0`) MUST NOT close live P0!
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_undated_p0', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: RC_P0_UNDATED\nService: billing\nError: Crash\nStatus: FIRING', create_time: 0,
+      });
+      await rt.flushPending();
+      const fpUndatedP0 = rt.gate.computeSocFingerprint({ rule_id: 'RC_P0_UNDATED', service: 'billing', error: 'Crash' });
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_undated_rec', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: RC_P0_UNDATED\nService: billing\nStatus: RESOLVED', create_time: 0,
+      });
+      assert.equal(rt.db.getFingerprint(fpUndatedP0)?.recovered_at, null, '41-P0-04: undated error-less recovery MUST NOT close undated live P0');
+      assert.equal(rt.db.getEventByExtId('om_undated_rec')?.kind, 'soc_recovered_stale', '41-P0-04: undated error-less recovery MUST be marked soc_recovered_stale');
+
+      // 41-P0-09: Reset daily count on a new day (`cap = 2`, 1 fix lane): hold P0 A running, queue P0 C, admit ordinary B, escalate B to rate 150 -> ALL 3 MUST publish P0 interrupts!
+      curNow += 24 * 3600 * 1000;
+      shouldHoldFixA = true;
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_p09_A', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: RC_P0_HOLD_A\nService: auth-matched\nError: TimeoutA\nStatus: FIRING', create_time: 100_000,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_p09_C', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: RC_P0_WAIT_C\nService: unmapped-c\nError: TimeoutC\nStatus: FIRING', create_time: 110_000,
+      });
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_p09_B1', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: R_ORD_B\nService: unmapped-b\nError: TimeoutB\nRate: 5/min\nStatus: FIRING', create_time: 120_000,
+      });
+      // Escalate scheduled B to rate 150 (P0!) while A is still running!
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_p09_B2', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: R_ORD_B\nService: unmapped-b\nError: TimeoutB\nRate: 150/min\nStatus: FIRING', create_time: 130_000,
+      });
+      (holdFixA as (() => void) | null)?.();
+      await rt.flushPending();
+      const fpOrdB = rt.gate.computeSocFingerprint({ rule_id: 'R_ORD_B', service: 'unmapped-b', error: 'TimeoutB' });
+      assert.equal(rt.cards.get(`soc:${fpOrdB}`)?.channel, 'interrupt', '41-P0-09: escalated scheduled B MUST run and surface interrupt despite daily cap');
+
+      // 41-P1-06: New day with `cap = 1`: matched non-P0 SOC alert runs `diagnose` (1/1) and MUST stop before `red` (1 total Codex invocation, NOT 2+)!
+      curNow += 24 * 3600 * 1000;
+      await rt.stop();
+      codexExecCount41 = 0;
+      rt = makeRt41(1, 2);
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_cap1_soc', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: R_MATCH_CAP1\nService: auth-matched\nError: MinorErr\nStatus: FIRING', create_time: 200_000,
+      });
+      await rt.flushPending();
+      assert.equal(codexExecCount41, 1, '41-P1-06: cap=1 MUST allow diagnose (1) and block red/green/review invocations');
+      assert.equal(rt.db.countCodexRunsToday(curNow), 1);
+
+      // 41-P1-15: New day with `cap = 10` and `fixLanes = 2`: two same-ms concurrent SOC alerts sharing `(rule_id, repo)` with distinct errors MUST NOT collide on Git branch!
+      curNow += 24 * 3600 * 1000;
+      await rt.stop();
+      createdBranches41.length = 0;
+      rt = makeRt41(10, 2);
+      await Promise.all([
+        rt.feishuSensor.processMessage({
+          message_id: 'om_br_1', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+          text: 'Rule: R_MATCH_CONC\nService: auth-matched\nError: TypeError: alpha\nStatus: FIRING', create_time: 210_000,
+        }),
+        rt.feishuSensor.processMessage({
+          message_id: 'om_br_2', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+          text: 'Rule: R_MATCH_CONC\nService: auth-matched\nError: ReferenceError: beta\nStatus: FIRING', create_time: 210_000,
+        }),
+      ]);
+      await rt.flushPending();
+      assert.equal(createdBranches41.length, 2, '41-P1-15: concurrent SOC workers MUST create two distinct non-colliding Git branches');
+      assert.notEqual(createdBranches41[0], createdBranches41[1]);
+
+      // 41-P1-05 & 41-P1-07: Exhaust today's cap (`cap = 1`), create an unmatched non-P0 card (0 Codex calls), bind repo at exhausted cap -> MUST defer (`41-P1-05`)!
+      // Also queue a deferred non-P0 S2 job BEFORE restarting on the next day (`1` slot) -> S2 job MUST keep its FIFO slot ahead of a newly polled DM (`41-P1-07`)!
+      curNow += 24 * 3600 * 1000;
+      await rt.stop();
+      rt = makeRt41(1, 1);
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_unmatched_bind', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: R_UNMAPPED_BIND\nService: need-bind\nError: BindErr\nStatus: FIRING', create_time: 220_000,
+      });
+      await rt.flushPending();
+      const fpBind = rt.gate.computeSocFingerprint({ rule_id: 'R_UNMAPPED_BIND', service: 'need-bind', error: 'BindErr' });
+      const bindCard = rt.cards.get(`soc:${fpBind}`)!;
+      assert.equal(bindCard.type, 'choose');
+      // Exhaust today's 1/1 cap
+      rt.gate.consumeCodexRun('exhaust_bind_day', curNow);
+      codexExecCount41 = 0;
+      const bindBtn = bindCard.buttons.find((b) => b.ops?.some((o) => o.op === 'config.bind_repo'))!;
+      await rt.executor.execute({
+        thread_key: bindCard.thread_key,
+        choice: bindBtn.id,
+        payload_sha: bindCard.payload_sha,
+        via: 'mac',
+      });
+      await rt.flushPending();
+      assert.equal(codexExecCount41, 0, '41-P1-05: repo_bound on non-P0 SOC MUST respect exhausted daily cap');
+      // Cancel the repo_bound test job so we test 41-P1-07 cleanly with a cap-deferred S2 owner across restart!
+      for (const qj of rt.db.listAllJobsByStates(['queued'])) {
+        rt.db.updateJob(qj.id, { state: 'cancelled', heartbeat_at: curNow });
+      }
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_s2_fifo_before_restart', chat_id: 'oc_soc_41', sender_id: 'soc', sender_type: 'bot',
+        text: 'Rule: R_MATCH_FIFO\nService: auth-matched\nError: FifoErr\nStatus: FIRING', create_time: 230_000,
+      });
+      assert.equal(rt.db.listAllJobsByStates(['queued']).some((j) => j.scenario === 's2_soc'), true);
+      await rt.stop();
+
+      // Advance to next day (`cap = 1`), restart `rt` -> startup recovery MUST preserve the S2 job's FIFO claim ahead of a new DM!
+      curNow += 24 * 3600 * 1000;
+      codexExecCount41 = 0;
+      rt = makeRt41(1, 1);
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_dm_after_restart', chat_id: 'oc_dm_after', chat_type: 'p2p', sender_id: 'ou_boss', sender_name: 'Boss', sender_type: 'user',
+        text: '请审批 msg_after_restart？', create_time: 240_000,
+      });
+      await rt.flushPending();
+      assert.equal(rt.db.countCodexRunsToday(curNow), 1);
+      assert.equal(rt.cards.get('feishu:oc_dm_after'), null, '41-P1-07: older cap-deferred S2 job MUST keep its FIFO slot across restart ahead of newer DM');
+      for (const qj of rt.db.listAllJobsByStates(['queued'])) {
+        rt.db.updateJob(qj.id, { state: 'cancelled', heartbeat_at: curNow });
+      }
+
+      // 41-P1-08, 41-P1-09 & 41-P1-10: Dismissed newer S1 card blocks older worker; out-of-order older wait_reply keeps max-ts anchor; unavailable probe retries!
+      curNow += 24 * 3600 * 1000;
+      await rt.stop();
+      rt = makeRt41(10, 2);
+      shouldHoldReplyOld = true;
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_old_41', chat_id: 'oc_dismiss_41', chat_type: 'p2p', sender_id: 'ou_boss', sender_name: 'Boss', sender_type: 'user',
+        text: '请确认 msg_old_41？', create_time: 300_000,
+      });
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_new_41', chat_id: 'oc_dismiss_41', chat_type: 'p2p', sender_id: 'ou_boss', sender_name: 'Boss', sender_type: 'user',
+        text: '请确认 msg_new_41？', create_time: 400_000,
+      });
+      for (let i = 0; i < 40 && !rt.cards.get('feishu:oc_dismiss_41'); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(rt.cards.get('feishu:oc_dismiss_41')?.detail.message_id, 'om_new_41');
+      // Dismiss newer card B while older worker A is still in flight!
+      await rt.cards.collapse('feishu:oc_dismiss_41', '用户主动关闭');
+      shouldHoldReplyOld = false;
+      (holdReplyOld as (() => void) | null)?.();
+      await rt.flushPending();
+      assert.equal(rt.cards.get('feishu:oc_dismiss_41')?.state, 'collapsed', '41-P1-08: dismissing newer card MUST NOT let slower older worker resurrect draft');
+      assert.equal(rt.cards.get('feishu:oc_dismiss_41')?.detail.message_id, 'om_new_41');
+
+      // 41-P1-09: Hold wait_reply for `A@500_000`, merge delayed older `B@300_000` -> anchor MUST stay `om_w41_A` (`500_000`), surviving self-message `@400_000`!
+      rt.db.upsertWait({
+        job_id: 'job_w41', chat_id: 'oc_w41', after_msg_id: 'om_w41_q',
+        deadline: curNow + 60_000, nudged: 0, target_user: 'ou_boss', thread_id: null, sent_at: 250_000,
+      });
+      rt.db.createJob({
+        id: 'job_w41', scenario: 's1_reply', fp: null, thread_key: 'feishu:oc_w41', service: null, worktree: null,
+        state: 'waiting_reply', round: 0, codex_thread: 'th_41', heartbeat_at: curNow, result: {}, created_at: curNow,
+      });
+      rt.cards.upsertSync({
+        thread_key: 'feishu:oc_w41', job_id: 'job_w41', type: 'ask', channel: 'decide', lines: ['Ask 41'], buttons: [],
+        codex_thread: 'th_41', detail: { scenario: 's1_reply', chat_id: 'oc_w41', message_id: 'om_w41_q' },
+      });
+      shouldHoldWait41 = true;
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_w41_A', chat_id: 'oc_w41', chat_type: 'p2p', sender_id: 'ou_boss', sender_name: 'Boss', sender_type: 'user',
+        text: '最新澄清 A', create_time: 500_000,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_w41_B_old', chat_id: 'oc_w41', chat_type: 'p2p', sender_id: 'ou_boss', sender_name: 'Boss', sender_type: 'user',
+        text: '延迟到达的旧澄清 B', create_time: 300_000,
+      });
+      (holdWait41 as (() => void) | null)?.();
+      await rt.flushPending();
+      assert.equal(rt.cards.get('feishu:oc_w41')?.detail.message_id, 'om_w41_A', '41-P1-09: delayed older clarification MUST NOT move anchor backwards');
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_self_400_w41', chat_id: 'oc_w41', chat_type: 'p2p', sender_id: 'ou_me', sender_name: 'Me', sender_type: 'user',
+        text: '400时刻的旧回复', create_time: 400_000,
+      });
+      assert.equal(rt.cards.get('feishu:oc_w41')?.state, 'open', '41-P1-09: self-message at 400 MUST NOT collapse draft anchored at 500');
+
+      // 41-P1-10: Undated self-message with `unavailable` probe throws so redelivery retries and collapses!
+      probeUnavailableOnce = true;
+      probeReturnStale41 = true;
+      probeCalls41 = 0;
+      await assert.rejects(
+        rt.feishuSensor.processMessage({
+          message_id: 'om_self_unavail_retry', chat_id: 'oc_w41', chat_type: 'p2p', sender_id: 'ou_me', sender_name: 'Me', sender_type: 'user',
+          text: '手动回复但首次探针503', create_time: 0,
+        }),
+      );
+      assert.equal(probeCalls41, 1);
+      assert.equal(rt.cards.get('feishu:oc_w41')?.state, 'open');
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_self_unavail_retry', chat_id: 'oc_w41', chat_type: 'p2p', sender_id: 'ou_me', sender_name: 'Me', sender_type: 'user',
+        text: '手动回复但首次探针503', create_time: 0,
+      });
+      assert.equal(probeCalls41, 2, '41-P1-10: redelivery after unavailable probe MUST invoke probe again');
+      assert.equal(rt.cards.get('feishu:oc_w41')?.state, 'collapsed', '41-P1-10: second probe returning stale MUST collapse card');
+
+      // 41-P1-11 & 41-P1-14: Fail send Render A before remote creation; edit to Render B & retry (hang receipt briefly while reverting local back to Render A!),
+      // AND fail the reconciliation patch once (`false`) -> next tick MUST retry and patch remote to Render A!
+      remotePatches41.length = 0;
+      sendBehavior41 = 'fail_once';
+      rt.cards.upsertSync({
+        thread_key: 'soc:r41_ab_revert', type: 'report', channel: 'interrupt', lines: ['Render A'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await rt.flushPending();
+      // Edit unbound card to Render B, fail reconciliation patch once, and revert local to Render A before attach!
+      let releaseSendB: ((v: { messageId: string }) => void) | null = null;
+      await rt.stop();
+      rt = createSpyRuntime({
+        stateDir: rtDir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow + 1000,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({ delivery: { interrupt_remote: 'feishu', mac_idle_s: 1 } }),
+        commandRunner: { async run() { return { code: 0, stdout: '{"data":{"items":[]}}', stderr: '' }; } },
+        notifier: {
+          async sendInterruptCard(c) {
+            if (c.lines[0] === 'Render B') {
+              return await new Promise<{ messageId: string }>((r) => { releaseSendB = r; });
+            }
+            return { messageId: 'om_ab_m1' };
+          },
+          async patchCard(mid, card) {
+            if (failNextPatchOnce) {
+              failNextPatchOnce = false;
+              return false;
+            }
+            remotePatches41.push({ mid, lines: [...card.lines], state: card.state });
+            return true;
+          },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      rt.cards.upsertSync({
+        thread_key: 'soc:r41_ab_revert', type: 'report', channel: 'interrupt', lines: ['Render B'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      // Revert local card back to Render A while Render B's send is in flight, AND make the first patch fail (`41-P1-14`)!
+      failNextPatchOnce = true;
+      rt.db.upsertCard({
+        ...rt.cards.get('soc:r41_ab_revert')!,
+        lines: ['Render A'],
+        payload_sha: 'sha_back_to_a',
+        updated_at: curNow + 1500,
+      });
+      (releaseSendB as ((v: { messageId: string }) => void) | null)?.({ messageId: 'om_ab_m1' });
+      await rt.flushPending();
+      // First reconciliation patch returned `false` (`41-P1-14`), so next tick retries and delivers `Render A` (`41-P1-11` + `41-P1-14`)!
+      await rt.tick();
+      await rt.flushPending();
+      assert.equal(
+        remotePatches41.some((p) => p.mid === 'om_ab_m1' && p.lines[0] === 'Render A'),
+        true,
+        '41-P1-11 & 41-P1-14: multi-signature retry + failed first patch MUST reconcile remote Feishu to Render A on tick',
+      );
+
+      // 41-P1-12: Hang `sendInterruptCard` in flight, collapse the local card, and simulate process death before promise settles -> restart MUST reconcile & collapse!
+      remotePatches41.length = 0;
+      await rt.stop();
+      rt = createSpyRuntime({
+        stateDir: rtDir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow + 3000,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({ delivery: { interrupt_remote: 'feishu', mac_idle_s: 1 } }),
+        commandRunner: { async run() { return { code: 0, stdout: '{"data":{"items":[]}}', stderr: '' }; } },
+        notifier: {
+          async sendInterruptCard() { return await new Promise<{ messageId: string }>(() => {}); },
+          async patchCard() { return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      rt.cards.upsertSync({
+        thread_key: 'soc:r41_kill_inflight', type: 'report', channel: 'interrupt', lines: ['Inflight Kill'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: false },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await rt.cards.collapse('soc:r41_kill_inflight', '告警已自动恢复');
+      // Close DB directly without letting the hung send promise resolve (simulating SIGKILL)!
+      rt.db.close();
+
+      const rtAfterKill = createSpyRuntime({
+        stateDir: rtDir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow + 5000,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({ delivery: { interrupt_remote: 'feishu', mac_idle_s: 1 } }),
+        commandRunner: { async run() { return { code: 0, stdout: '{"data":{"items":[]}}', stderr: '' }; } },
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'om_killed_m1' }; },
+          async patchCard(mid, card) {
+            remotePatches41.push({ mid, lines: [...card.lines], state: card.state });
+            return true;
+          },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      await rtAfterKill.tick();
+      await rtAfterKill.flushPending();
+      assert.equal(
+        remotePatches41.some((p) => p.mid === 'om_killed_m1' && p.state === 'collapsed'),
+        true,
+        '41-P1-12: mid-flight process death before send promise settles MUST reconcile & collapse remote interrupt on restart',
+      );
+      await rtAfterKill.stop();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
