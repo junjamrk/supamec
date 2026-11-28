@@ -2115,7 +2115,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       },
       // R3-05 & R4-03: Commit SOC dedup event, fingerprint transition, immediate open-card invalidation + pending cancellation, AND pending work in ONE atomic SQLite transaction!
       onSocAlert: async (alert) => {
-        const fp = gate.computeSocFingerprint({
+        const rawFp = gate.computeSocFingerprint({
           rule_id: alert.rule_id,
           service: alert.service,
           error: alert.error,
@@ -2124,19 +2124,29 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
         type SocTxOutcome =
           | { kind: 'duplicate' }
-          | { kind: 'recovered'; jobId: string; work: PendingJobWork; invalidatedCards: Card[] }
-          | { kind: 'claim'; jobId: string; episodeGen: number; work: PendingJobWork }
+          | {
+              kind: 'recovered';
+              recoveredFps: string[];
+              recoveryJobs: Array<{ jobId: string; fp: string; work: PendingJobWork }>;
+              invalidatedCards: Card[];
+            }
+          | { kind: 'claim'; fp: string; jobId: string; episodeGen: number; work: PendingJobWork }
           | { kind: 'merge'; hits: number }
-          | { kind: 'wait' };
+          | { kind: 'wait'; fp: string };
 
         const txOutcome = db.transaction((): SocTxOutcome => {
+          const targetFps = alert.recovered
+            ? gate.resolveSocRecoveryFingerprints(alert)
+            : [rawFp];
+          const primaryFp = targetFps[0] ?? rawFp;
+
           const evRes = db.insertEvent({
             source: 'soc',
             ext_id: alert.message_id,
             chat_id: alert.chat_id,
             sender_id: 'soc',
             kind: alert.recovered ? 'soc_recovered' : 'soc_alert',
-            fp,
+            fp: primaryFp,
             score: alert.is_p0 ? 18 : 6,
             channel: alert.is_p0 ? 'interrupt' : 'decide',
             payload: alert as unknown as Record<string, unknown>,
@@ -2147,72 +2157,83 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
 
           if (alert.recovered) {
-            gate.cancelFingerprint(fp, ts);
-            const fpRec = db.getFingerprint(fp);
-            const existingHits = fpRec?.hits ?? 0;
-            const recoveryGen = fpRec?.episode_gen;
-            const recoveredAt = fpRec?.recovered_at ?? ts;
-
-            // R4-03: Immediately collapse any open SOC card & cancel pending decisions inside the SAME transaction!
             const candidates = new Map<string, Card>();
-            const directCard = db.getCard(`soc:${fp}`);
-            if (directCard && directCard.state === 'open') {
-              candidates.set(directCard.thread_key, directCard);
-            }
-            for (const c of db.findOpenCardsByAlertFp(fp)) {
-              candidates.set(c.thread_key, c);
-            }
             const invalidatedCards: Card[] = [];
-            for (const c of candidates.values()) {
-              db.cancelPendingDecisions(c.thread_key, '告警已自动恢复');
-              const upd = db.updateCardState(
-                c.thread_key,
-                'collapsed',
-                {
-                  alert_recovered: true,
-                  collapse_reason: '告警已自动恢复',
-                  ...(recoveryGen !== undefined ? { recovery_gen: recoveryGen } : {}),
-                  recovered_at: recoveredAt,
-                },
-                ts,
-                undefined,
-                c.payload_sha,
-                true,
-              );
-              if (upd.updated && upd.card) {
-                invalidatedCards.push(upd.card);
+            const recoveryJobs: Array<{ jobId: string; fp: string; work: PendingJobWork }> = [];
+
+            for (const targetFp of targetFps) {
+              gate.cancelFingerprint(targetFp, ts);
+              const fpRec = db.getFingerprint(targetFp);
+              const existingHits = fpRec?.hits ?? 0;
+              const recoveryGen = fpRec?.episode_gen;
+              const recoveredAt = fpRec?.recovered_at ?? ts;
+
+              candidates.clear();
+              const directCard = db.getCard(`soc:${targetFp}`);
+              if (directCard && directCard.state === 'open') {
+                candidates.set(directCard.thread_key, directCard);
               }
+              for (const c of db.findOpenCardsByAlertFp(targetFp)) {
+                candidates.set(c.thread_key, c);
+              }
+              for (const c of candidates.values()) {
+                db.cancelPendingDecisions(c.thread_key, '告警已自动恢复');
+                const upd = db.updateCardState(
+                  c.thread_key,
+                  'collapsed',
+                  {
+                    alert_recovered: true,
+                    collapse_reason: '告警已自动恢复',
+                    ...(recoveryGen !== undefined ? { recovery_gen: recoveryGen } : {}),
+                    recovered_at: recoveredAt,
+                  },
+                  ts,
+                  undefined,
+                  c.payload_sha,
+                  true,
+                );
+                if (upd.updated && upd.card) {
+                  invalidatedCards.push(upd.card);
+                }
+              }
+
+              const recJobId = `s2_rec_${targetFp}_${ts}`;
+              const work: PendingJobWork = {
+                kind: 's2_soc_recovered',
+                fp: targetFp,
+                mergedHits: existingHits,
+                alert,
+                recoveryGen,
+                recoveredAt,
+              };
+              db.createJob({
+                id: recJobId,
+                scenario: 's2_soc',
+                fp: targetFp,
+                thread_key: `soc:${targetFp}`,
+                service: null,
+                worktree: null,
+                state: 'queued',
+                round: 0,
+                codex_thread: null,
+                heartbeat_at: ts,
+                result: { pending_work: work, lane: 'fix', checkpoint: 'queued' },
+                created_at: ts,
+              });
+              recoveryJobs.push({ jobId: recJobId, fp: targetFp, work });
             }
 
-            const recJobId = `s2_rec_${fp}_${ts}`;
-            const work: PendingJobWork = {
-              kind: 's2_soc_recovered',
-              fp,
-              mergedHits: existingHits,
-              alert,
-              recoveryGen,
-              recoveredAt,
+            return {
+              kind: 'recovered',
+              recoveredFps: targetFps,
+              recoveryJobs,
+              invalidatedCards,
             };
-            db.createJob({
-              id: recJobId,
-              scenario: 's2_soc',
-              fp,
-              thread_key: `soc:${fp}`,
-              service: null,
-              worktree: null,
-              state: 'queued',
-              round: 0,
-              codex_thread: null,
-              heartbeat_at: ts,
-              result: { pending_work: work, lane: 'fix', checkpoint: 'queued' },
-              created_at: ts,
-            });
-            return { kind: 'recovered', jobId: recJobId, work, invalidatedCards };
           }
 
-          const claimedJobId = `s2_${fp}_${ts}`;
+          const claimedJobId = `s2_${rawFp}_${ts}`;
           const decision = gate.ingestAlert({
-            fp,
+            fp: rawFp,
             jobId: claimedJobId,
             scenario: 's2_soc',
             payload: alert as unknown as Record<string, unknown>,
@@ -2222,7 +2243,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           if (decision.action === 'claim') {
             const work: PendingJobWork = {
               kind: 's2_soc',
-              fp,
+              fp: rawFp,
               episodeGen: decision.episodeGen,
               mergedHits: decision.hits,
               alert,
@@ -2230,8 +2251,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             db.createJob({
               id: decision.jobId,
               scenario: 's2_soc',
-              fp,
-              thread_key: `soc:${fp}`,
+              fp: rawFp,
+              thread_key: `soc:${rawFp}`,
               service: null,
               worktree: null,
               state: 'queued',
@@ -2243,6 +2264,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             });
             return {
               kind: 'claim',
+              fp: rawFp,
               jobId: decision.jobId,
               episodeGen: decision.episodeGen,
               work,
@@ -2251,19 +2273,22 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           if (decision.action === 'merge') {
             return { kind: 'merge', hits: decision.hits };
           }
-          return { kind: 'wait' };
+          return { kind: 'wait', fp: rawFp };
         });
 
         if (txOutcome.kind === 'duplicate' || txOutcome.kind === 'wait') {
           if (txOutcome.kind === 'wait') {
-            recoveredAlertFps.delete(fp);
-            pendingSocAlerts.set(fp, alert);
+            recoveredAlertFps.delete(txOutcome.fp);
+            pendingSocAlerts.set(txOutcome.fp, alert);
           }
           return;
         }
 
         if (txOutcome.kind === 'recovered') {
-          recoveredAlertFps.add(fp);
+          for (const recFp of txOutcome.recoveredFps) {
+            recoveredAlertFps.add(recFp);
+            pendingSocAlerts.delete(recFp);
+          }
           for (const inv of txOutcome.invalidatedCards) {
             bus.emit({
               type: 'card.state',
@@ -2276,26 +2301,28 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               void cards.scheduleFeishuPatch(inv.feishu_msg_id, inv.thread_key);
             }
           }
-          persistAndEnqueueJob({
-            id: txOutcome.jobId,
-            lane: 'fix',
-            scenario: 's2_soc',
-            threadKey: `soc:${fp}`,
-            work: txOutcome.work,
-            skipCreate: true,
-          });
+          for (const recJob of txOutcome.recoveryJobs) {
+            persistAndEnqueueJob({
+              id: recJob.jobId,
+              lane: 'fix',
+              scenario: 's2_soc',
+              threadKey: `soc:${recJob.fp}`,
+              work: recJob.work,
+              skipCreate: true,
+            });
+          }
           return;
         }
 
         if (txOutcome.kind === 'claim') {
-          recoveredAlertFps.delete(fp);
-          pendingSocAlerts.set(fp, alert);
+          recoveredAlertFps.delete(txOutcome.fp);
+          pendingSocAlerts.set(txOutcome.fp, alert);
           persistAndEnqueueJob({
             id: txOutcome.jobId,
             lane: 'fix',
             scenario: 's2_soc',
-            threadKey: `soc:${fp}`,
-            fp,
+            threadKey: `soc:${txOutcome.fp}`,
+            fp: txOutcome.fp,
             episodeGen: txOutcome.episodeGen,
             work: txOutcome.work,
             skipCreate: true,
@@ -2304,7 +2331,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
 
         if (txOutcome.kind === 'merge') {
-          const openSocCards = db.findOpenCardsByAlertFp(fp);
+          const openSocCards = db.findOpenCardsByAlertFp(rawFp);
           for (const card of openSocCards) {
             const existingLines = [...card.lines];
             const mergeSuffix = `（+${txOutcome.hits} 已合并）`;

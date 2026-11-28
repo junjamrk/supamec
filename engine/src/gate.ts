@@ -338,6 +338,39 @@ export class Gate {
     return this.db.markFingerprintRecovered(fp, now, expectedJobId);
   }
 
+  /**
+   * R30 P1-3: Resolves all target SOC fingerprints for a recovery alert, falling back to active
+   * `(rule_id, service)` episodes when the recovery notification omits the original `error` field!
+   */
+  resolveSocRecoveryFingerprints(alert: {
+    rule_id?: string;
+    service?: string;
+    error?: string;
+    error_class?: string;
+    top_frame?: string;
+  }): string[] {
+    const exactFp = this.computeSocFingerprint(alert);
+    const out: string[] = [];
+    const exactRec = this.db.getFingerprint(exactFp);
+    if (exactRec && exactRec.recovered_at === null) {
+      out.push(exactFp);
+    }
+    if (!alert.error || !alert.error.trim() || out.length === 0) {
+      for (const matchedFp of this.db.findActiveSocFingerprintsByRuleAndService(
+        alert.rule_id ?? '',
+        alert.service,
+      )) {
+        if (!out.includes(matchedFp)) {
+          out.push(matchedFp);
+        }
+      }
+    }
+    if (out.length === 0) {
+      out.push(exactFp);
+    }
+    return out;
+  }
+
   recoverOrphanedClaims(
     activeJobIds: ReadonlySet<string> = new Set(),
     now: number = this.now(),

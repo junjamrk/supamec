@@ -16164,3 +16164,241 @@ test('Round 29: blocks clause-negated recovery (`尚未完全恢复正常`, `NOT
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 63. Round 30 Verification Regression Suite (P0-1 IPC child `--test` failure detection, P0-2 contractions & long CJK negation, P0-3 inline `Error:` & custom `Service Name:` scrubbing, P1-1 `RESOLVED (no active alerts)`, P1-2 `错误：timeout 状态：已恢复`, P1-3 error-less recovery cancelling active episode, P1-5 side-channel fd 3 pipe + fd 4 IPC, P1-6 fd 257 IPC) ───
+
+test('Round 30: blocks failed IPC process.execPath --test, contraction & long CJK negations, and inline Error/custom-field false recovery; accepts RESOLVED (no active alerts) & inline status; cancels active episode on error-less recovery; preserves fd 3 pipe + fd 4 IPC + fd 257 IPC', async () => {
+  const tmp = createTempDir('r30-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const { defaultTriggersConfig } = await import('../src/config.js');
+    const defaultTriggers = defaultTriggersConfig();
+    const defaultSoc = defaultTriggers.soc;
+
+    // 63a. R30 P0-1: Launcher passing one `node --test` suite AND spawning a failing `process.execPath --test missing-required.test.js`
+    // WITH `{ stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }` and exiting 0 MUST FAIL full green validation!
+    {
+      const passFile = join(tmp, 'r30-pass.test.mjs');
+      const launcherFile = join(tmp, 'r30-ipc-fail-launcher.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("sibling_pass", () => {});\n', 'utf8');
+      writeFileSync(
+        launcherFile,
+        [
+          'import { spawn } from "node:child_process";',
+          'const run = (file, args, stdio) => new Promise((res) => {',
+          '  const c = spawn(file, args, { stdio });',
+          '  c.on("close", (code) => res(code));',
+          '});',
+          'await run("node", ["--test", "--test-isolation=none", process.argv[2]], "inherit");',
+          'const second = await run(process.execPath, ["--test", "--test-isolation=none", "missing-required.test.js"], ["ignore", "ignore", "ignore", "ipc"]);',
+          'if (second === 0) process.exit(91);',
+          'process.exit(0);',
+        ].join('\n'),
+        'utf8',
+      );
+      const rP01 = await executeParameterizedCommand(
+        cmd,
+        'node {{launcher}} {{passFile}}',
+        { launcher: launcherFile, passFile },
+        tmp,
+      );
+      assert.equal(rP01.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rP01, undefined, { mode: 'full' }).ok,
+        false,
+        'R30 P0-1: failing IPC process.execPath --test child MUST fail full green validation even if launcher exits 0',
+      );
+    }
+
+    // 63b. R30 P0-2 & P0-3: Contractions (`hasn't been resolved`), >16-char CJK negations, inline `Error: RESOLVED ...`,
+    // and custom `Service Name: api-RESOLVED-worker` MUST ALL return `recovered: false, is_p0: true`!
+    for (const negText of [
+      "规则：RC_BLOCK_LOGIN_1\nStatus: the incident hasn't been resolved",
+      '规则：RC_BLOCK_LOGIN_1\n状态：尚未在支付、登录及订单查询三个核心业务场景全部恢复正常',
+      '规则：RC_BLOCK_LOGIN_1\n频率：200/min Error: RESOLVED dependency missing',
+    ]) {
+      const parsed = parseSocAlertMessage(
+        {
+          message_id: 'om_r30_neg',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: negText,
+          create_time: 1_764_230_000_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(parsed.recovered, false, `R30 P0-2/P0-3: "${negText}" MUST NOT be recovered`);
+      assert.equal(parsed.is_p0, true);
+    }
+
+    const customSoc = {
+      ...defaultSoc,
+      parser: {
+        ...defaultSoc.parser,
+        service: 'Service Name:\\s*(\\S+)',
+      },
+    };
+    const parsedCustomSvc = parseSocAlertMessage(
+      {
+        message_id: 'om_r30_svc',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '规则：RC_BLOCK_LOGIN_1\nService Name: api-RESOLVED-worker\n频率：200/min',
+        create_time: 1_764_230_001_000,
+      },
+      customSoc,
+    );
+    assert.equal(parsedCustomSvc.service, 'api-RESOLVED-worker');
+    assert.equal(parsedCustomSvc.recovered, false, 'R30 P0-3: custom Service Name containing RESOLVED MUST NOT fake recovery');
+    assert.equal(parsedCustomSvc.is_p0, true);
+
+    // 63c. R30 P1-1 & P1-2: `Status: RESOLVED (no active alerts)` and `错误：timeout 状态：已恢复` MUST return `recovered: true, is_p0: false`!
+    for (const posText of [
+      '规则：RC_BLOCK_LOGIN_1\nStatus: RESOLVED (no active alerts)',
+      '规则：RC_BLOCK_LOGIN_1\n错误：timeout 状态：已恢复',
+    ]) {
+      const parsedPos = parseSocAlertMessage(
+        {
+          message_id: 'om_r30_pos',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: posText,
+          create_time: 1_764_230_002_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(parsedPos.recovered, true, `R30 P1-1/P1-2: "${posText}" MUST be classified as recovered`);
+      assert.equal(parsedPos.is_p0, false);
+    }
+
+    // 63d. R30 P1-3: Recovery card omitting `错误:` MUST resolve and cancel the active `(rule_id, service)` episode!
+    {
+      const { SpyDb } = await import('../src/db.js');
+      const { Gate } = await import('../src/gate.js');
+      const db = new SpyDb(':memory:');
+      try {
+        const gate = new Gate(db, { ...defaultTriggers, soc: { ...defaultSoc, group_wait_s: 0 } });
+        const firing = parseSocAlertMessage(
+          {
+            message_id: 'om_r30_fire_1',
+            chat_id: 'oc_alert_xxx',
+            sender_id: 'bot_soc',
+            sender_name: 'SOC',
+            text: '规则：RC_BLOCK_LOGIN_1\n服务：auth\n状态：告警中\n错误：Timeout: upstream',
+            create_time: 1_764_230_010_000,
+          },
+          defaultSoc,
+        );
+        const firingFp = gate.computeSocFingerprint(firing);
+        const claimDec = gate.ingestAlert({
+          fp: firingFp,
+          jobId: 'fix1',
+          scenario: 's2_soc',
+          payload: firing as unknown as Record<string, unknown>,
+          now: 1_764_230_010_000,
+        });
+        assert.equal(claimDec.action, 'claim');
+        assert.equal(db.getFingerprint(firingFp)?.inflight_job, 'fix1');
+
+        const recovery = parseSocAlertMessage(
+          {
+            message_id: 'om_r30_rec_1',
+            chat_id: 'oc_alert_xxx',
+            sender_id: 'bot_soc',
+            sender_name: 'SOC',
+            text: '【告警中心】\n规则：RC_BLOCK_LOGIN_1\n服务：auth\n状态：已恢复',
+            create_time: 1_764_230_020_000,
+          },
+          defaultSoc,
+        );
+        assert.equal(recovery.recovered, true);
+        assert.equal(recovery.error, '');
+        const resolvedFps = gate.resolveSocRecoveryFingerprints(recovery);
+        assert.deepEqual(resolvedFps, [firingFp]);
+        for (const rfp of resolvedFps) {
+          assert.equal(gate.cancelFingerprint(rfp, 1_764_230_020_000), true);
+        }
+        assert.equal(db.getFingerprint(firingFp)?.inflight_job, null);
+        assert.equal(db.getFingerprint(firingFp)?.recovered_at, 1_764_230_020_000);
+      } finally {
+        db.close();
+      }
+    }
+
+    // 63e. R30 P1-5 & P1-6: Preserve custom side-channel pipe at fd 3 alongside IPC at fd 4, AND preserve IPC at fd 257!
+    {
+      const sideWorker = join(tmp, 'r30-side-worker.mjs');
+      const sideLauncher = join(tmp, 'r30-side-launcher.mjs');
+      writeFileSync(
+        sideWorker,
+        [
+          'import fs from "node:fs";',
+          'if (typeof process.send !== "function") process.exit(81);',
+          'fs.writeSync(3, "side");',
+          'process.on("message", (m) => { process.send({ echoed: m }); process.exit(0); });',
+          'process.send({ ready: true });',
+        ].join('\n'),
+        'utf8',
+      );
+      writeFileSync(
+        sideLauncher,
+        [
+          'import { spawn } from "node:child_process";',
+          'const c1 = spawn("node", [process.argv[2]], { stdio: ["ignore", "inherit", "inherit", "pipe", "ipc"] });',
+          'let sideOut = "";',
+          'let echoed = null;',
+          'c1.stdio[3].on("data", (b) => { sideOut += b.toString("utf8"); });',
+          'c1.on("message", (m) => {',
+          '  if (m && m.ready) c1.send("hello");',
+          '  if (m && m.echoed) echoed = m.echoed;',
+          '});',
+          'const code1 = await new Promise((r) => c1.on("close", r));',
+          'if (code1 !== 0 || sideOut !== "side" || echoed !== "hello") {',
+          '  console.error("P1_5_FAIL", { code1, sideOut, echoed });',
+          '  process.exit(82);',
+          '}',
+          '// Also test open socketpair endpoint at fd 257 with NODE_CHANNEL_FD=257!',
+          'const { spawnSync } = await import("node:child_process");',
+          'const hiWorker = process.argv[3];',
+          'const pyFd257 = [',
+          '  "import os, socket, subprocess, sys",',
+          '  "a, b = socket.socketpair()",',
+          '  "os.dup2(b.fileno(), 257)",',
+          '  "b.close()",',
+          '  "os.set_inheritable(257, True)",',
+          '  "env = dict(os.environ, NODE_CHANNEL_FD=\\"257\\", NODE_CHANNEL_SERIALIZATION_MODE=\\"json\\")",',
+          '  "p = subprocess.Popen([\\"node\\", sys.argv[1]], env=env, pass_fds=(257,))",',
+          '  "os.close(257)",',
+          '  "data = a.recv(4096).decode(\\"utf-8\\")",',
+          '  "rc = p.wait()",',
+          '  "sys.exit(0 if rc == 0 and \\"ready257\\" in data else 83)",',
+          '].join("; ");',
+          'const r257 = spawnSync("python3", ["-c", pyFd257, hiWorker], { stdio: "inherit" });',
+          'if (r257.status !== 0) {',
+          '  console.error("P1_6_FAIL", r257.status);',
+          '  process.exit(83);',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      const hiWorker = join(tmp, 'r30-hi257-worker.mjs');
+      writeFileSync(
+        hiWorker,
+        'if (typeof process.send !== "function") process.exit(84);\nprocess.send({ ready257: true }, () => process.exit(0));\n',
+        'utf8',
+      );
+      const rHi = await executeParameterizedCommand(
+        cmd,
+        'node {{launcher}} {{sideWorker}} {{hiWorker}}',
+        { launcher: sideLauncher, sideWorker, hiWorker },
+        tmp,
+      );
+      assert.equal(rHi.code, 0, `R30 P1-5/P1-6 failed (${rHi.code}): ${rHi.stderr}`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -893,6 +893,70 @@ export class SpyDb {
   }
 
   /**
+   * R30 P1-3: Finds active (unrecovered) `s2_soc` fingerprints matching `(ruleId, service)`
+   * when a SOC recovery card omits the `error` / stack field!
+   */
+  findActiveSocFingerprintsByRuleAndService(ruleId: string, service?: string): string[] {
+    const normRule = ruleId.trim().toLowerCase();
+    if (!normRule || normRule === 'unknown_rule') return [];
+    const normSvc =
+      service && service.trim() && service.trim().toLowerCase() !== 'unknown-service'
+        ? service.trim().toLowerCase()
+        : null;
+
+    const matched = new Set<string>();
+    const activeRows = this.db
+      .prepare(
+        `SELECT fp, payload FROM fingerprints
+         WHERE recovered_at IS NULL AND (scenario = 's2_soc' OR inflight_job IS NOT NULL OR group_until IS NOT NULL)`,
+      )
+      .all() as SqlRow[];
+
+    const payloadMatches = (rawPayload: unknown): boolean => {
+      const obj =
+        typeof rawPayload === 'string'
+          ? safeJsonParse<Record<string, unknown> | null>(rawPayload, null)
+          : (rawPayload as Record<string, unknown> | null);
+      if (!obj || typeof obj !== 'object') return false;
+      const r = typeof obj.rule_id === 'string' ? obj.rule_id.trim().toLowerCase() : '';
+      if (r !== normRule) return false;
+      if (normSvc !== null) {
+        const s = typeof obj.service === 'string' ? obj.service.trim().toLowerCase() : '';
+        if (s !== normSvc) return false;
+      }
+      return true;
+    };
+
+    const unpayloadedActiveFps = new Set<string>();
+    for (const row of activeRows) {
+      const fp = String(row.fp);
+      if (payloadMatches(row.payload)) {
+        matched.add(fp);
+      } else if (row.payload === null || row.payload === undefined) {
+        unpayloadedActiveFps.add(fp);
+      }
+    }
+
+    if (unpayloadedActiveFps.size > 0) {
+      const evRows = this.db
+        .prepare(
+          `SELECT fp, payload FROM events
+           WHERE source = 'soc' AND kind = 'soc_alert' AND fp IS NOT NULL
+           ORDER BY id DESC LIMIT 200`,
+        )
+        .all() as SqlRow[];
+      for (const ev of evRows) {
+        const fp = String(ev.fp);
+        if (unpayloadedActiveFps.has(fp) && payloadMatches(ev.payload)) {
+          matched.add(fp);
+        }
+      }
+    }
+
+    return [...matched];
+  }
+
+  /**
    * P0-06 & P0-05: On startup (ONLY AFTER exclusive runtime ownership is established!),
    * recover orphaned `inflight_job` claims while PRESERVING `episode_gen`, `fix_attempts`, `base_sha`, `red_locks`!
    */

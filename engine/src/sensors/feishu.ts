@@ -622,49 +622,88 @@ export function parseSocAlertMessage(
   const rule_id = extract(socConfig.parser.rule_id) || 'UNKNOWN_RULE';
   const service = extract(socConfig.parser.service) || 'unknown-service';
   const extractedError = extract(socConfig.parser.error);
-  const error = extractedError || text.slice(0, 120).trim();
 
-  // R27 P0-1 & R29 #1/#2: Strip error/detail payload lines AND rule/service identifier tokens BEFORE
-  // evaluating recovery status, prefer explicit `状态:` / `Status:` lines over card titles like `【告警中心】`,
-  // distinguish `告警中(?!心)` from the noun `告警中心`, and block clause-level CJK/English negated recovery!
-  const nonErrorLines = text
+  // R27 P0-1, R29 #1/#2 & R30 P0-2/P0-3/P1-1/P1-2/P1-3:
+  // 1) Extract explicit `状态:` / `Status:` segments FIRST (even when preceded on the same line by
+  //    `错误：timeout 状态：已恢复`, stopping before any trailing error/metadata field label).
+  // 2) For cards without an explicit `状态:` / `Status:` label, strip configured `rule_id`, `service`,
+  //    and `error` matches PLUS inline CJK/English error/detail clauses so payload substrings like
+  //    `Error: RESOLVED dependency missing` or `Service Name: api-RESOLVED-worker` NEVER fake recovery!
+  const trailingFieldBoundary =
+    /\s+(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason|规则|rule|rule_id|服务|service|频率|rate|时间|time|链接|url)\s*[:：]/i;
+  const statusScanText = text
     .split(/\r?\n/)
     .map((line) =>
       line
-        .replace(/错误[:：].*$/i, '')
-        .replace(/(?:规则|rule(?:_id)?|服务|service)[:：]\s*\S+/gi, ' ')
+        // Preserve inline `状态:` when preceded by a single-token CJK `错误：timeout 状态：已恢复` or comma/semicolon/pipe,
+        // while stripping prose `Error: expected Status: RESOLVED`!
+        .replace(/(?:错误|异常)\s*[:：]\s*[^\s,，;；|:：]+(?=\s+(?:当前)?(?:状态|status)\s*[:：])/gi, ' ')
+        .replace(
+          /(?:^|[\s,，;；|])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)\s*[:：][^,，;；|]*/gi,
+          ' ',
+        ),
+    )
+    .join('\n');
+  const statusMatches = Array.from(
+    statusScanText.matchAll(/(?:^|[\s,，;；|])(?:当前)?(?:状态|status)\s*[:：]\s*([^\r\n]+)/gim),
+  )
+    .map((m) => {
+      const rawTail = m[1] ?? '';
+      const cut = rawTail.search(trailingFieldBoundary);
+      return (cut >= 0 ? rawTail.slice(0, cut) : rawTail).trim();
+    })
+    .filter((s) => s.length > 0);
+
+  let scrubbed = text;
+  for (const pat of [
+    socConfig.parser.error,
+    socConfig.parser.rule_id,
+    socConfig.parser.service,
+  ]) {
+    if (!pat || !pat.trim()) continue;
+    try {
+      scrubbed = scrubbed.replace(new RegExp(pat, 'gi'), ' ');
+    } catch {
+      // ignore invalid user regex
+    }
+  }
+  const nonErrorLines = scrubbed
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(
+          /(?:^|[\s,，;；|])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)\s*[:：].*$/i,
+          ' ',
+        )
+        .replace(/(?:规则|rule(?:_id)?|服务|service)\s*[:：]\s*\S+/gi, ' ')
         .trim(),
     )
-    .filter(
-      (line) =>
-        line.length > 0 &&
-        !/^(?:error|detail|details|message|stack|详情|原因|堆栈)[:：]/i.test(line),
-    );
+    .filter((line) => line.length > 0);
   const statusSurface = nonErrorLines.join('\n');
-  const statusLineMatches = Array.from(
-    statusSurface.matchAll(/^\s*(?:当前)?(?:状态|status)\s*[:：]\s*(.+)$/gim),
-  )
-    .map((m) => m[1]!.trim())
-    .filter((s) => s.length > 0);
   const decisionSurface =
-    statusLineMatches.length > 0 ? statusLineMatches.join('\n') : statusSurface;
+    statusMatches.length > 0 ? statusMatches.join('\n') : statusSurface;
 
   const hasHeaderFiringTag =
     /^\s*\[?\s*(?:FIRING|ALERTING|TRIGGERED|UNRESOLVED|UNRECOVERED)\s*\]?(?:\s|$)/im.test(
       statusSurface,
     );
+  // Strip negated-firing explanations like `(no active alerts)` / `0 active` / `not active` before checking `ACTIVE`/`OPEN`
+  const firingCheckSurface = decisionSurface.replace(
+    /\b(?:no|none|0|zero|not|without)\s+(?:active|open|firing|unresolved)\b/gi,
+    ' ',
+  );
   const hasFiringKeyword =
     /\b(?:FIRING|ALERTING|TRIGGERED|OPEN|ACTIVE|UNRESOLVED|UNRECOVERED)\b/i.test(
-      decisionSurface,
+      firingCheckSurface,
     ) ||
     /(?:告警中(?!心)|触发中|异常中(?!心)|故障中(?!心)|持续告警|恢复中|恢复失败|恢复异常|恢复超时)/.test(
       decisionSurface,
     );
   const hasNegatedRecovery =
-    /(?:不|未|没|无法|难以|待|非)[^,，;；。.!！?？\r\n]{0,16}(?:恢复|正常)/.test(
+    /(?:不|未|没|无法|难以|并非|非正常|待)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    /\b(?:not|no|never|non|neither|without|pending|awaiting|still)\b[^,，;；。.!！?？\r\n]{0,24}\b(?:resolved|recovered|ok|normal)\b/i.test(
+    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery)\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
     /\b(?:resolved|recovered)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
@@ -687,6 +726,9 @@ export function parseSocAlertMessage(
       );
     }
   }
+
+  // R30 P1-3: Never substitute card body text for a missing `error` field on a recovery card!
+  const error = extractedError || (recovered ? '' : text.slice(0, 120).trim());
 
   let rate_per_min: number | null = null;
   const rateMatch = text.match(/(?:rate|频率|速率|每分钟)[^\d]{0,8}(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:次)?\s*\/\s*min/i);

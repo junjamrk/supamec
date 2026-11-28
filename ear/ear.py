@@ -826,73 +826,179 @@ class DualTrackPipeline:
         )
         self._buffers: dict[str, _TrackBuffer] = {"them": _TrackBuffer(), "me": _TrackBuffer()}
         self._lock = threading.Lock()
+        self._status_tx_lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._them_started_at_s: Optional[float] = started_monitoring_at_s
         self._last_them_frame_at_s: Optional[float] = None
         self._them_health_error: Optional[str] = None
+        self._them_failed_at_s: Optional[float] = None
+        self._them_terminal = False
         self._me_health_error: Optional[str] = None
+        self._me_failed_at_s: Optional[float] = None
+        self._me_terminal = False
         self._asr_error: Optional[str] = None
+        self._storage_error: Optional[str] = None
         self._processing_error: Optional[str] = None
+        self._ended_latched = False
+        self._last_emitted_local: tuple[bool, Optional[str], bool] = (True, None, False)
+        self._last_delivered_http: tuple[bool, Optional[str], bool] = (True, None, False)
+        self._unwritten_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
         self._unsent_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
 
     def _active_alert_locked(self) -> Optional[str]:
-        """Return the highest-priority active health alert while holding `self._lock` (R29 #3)."""
+        """Return the highest-priority active health alert while holding `self._lock` (R29 #3, R30)."""
         if self._me_health_error:
             return self._me_health_error
         if self._them_health_error:
             return self._them_health_error
         if self.zero_rms_monitor.is_alerted:
             return self.zero_rms_monitor.alert_message
+        if self._storage_error:
+            return self._storage_error
         if self._asr_error:
             return self._asr_error
         if self._processing_error:
             return self._processing_error
         return None
 
-    def _emit_ear_status(self, ok: bool, alert: Optional[str] = None, ended: bool = False) -> dict[str, Any]:
-        payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
-        if alert is not None:
-            payload["alert"] = alert
-        if ended:
-            payload["ended"] = True
-        if self.engine_client is not None:
-            self.engine_client.post_ear_status(self.meeting_id, ok=ok, alert=alert, ended=ended)
-        if self.on_ear_status is not None:
-            self.on_ear_status(payload)
-        return payload
+    def _desired_status_locked(self) -> tuple[bool, Optional[str], bool]:
+        alert = self._active_alert_locked()
+        return (alert is None, alert, self._ended_latched)
 
-    def report_them_failure(self, alert: str) -> Optional[dict[str, Any]]:
-        """Immediately report `Them` capture startup failure / unexpected exit while keeping `Me` alive (P0-11)."""
+    def _needs_status_sync_locked(self) -> bool:
+        desired = self._desired_status_locked()
+        if self.on_ear_status is not None and desired != self._last_emitted_local:
+            return True
+        if self.engine_client is not None and desired != self._last_delivered_http:
+            return True
+        return False
+
+    def _sync_ear_status(self, force_ended: bool = False) -> Optional[dict[str, Any]]:
+        """Serialize status delivery so stale recoveries NEVER overtake newer failures and failed HTTP POSTs retry (R30 P0-5, P1-4)."""
+        if force_ended:
+            with self._lock:
+                self._ended_latched = True
+
+        last_payload: Optional[dict[str, Any]] = None
+        with self._status_tx_lock:
+            while True:
+                with self._lock:
+                    desired = self._desired_status_locked()
+                    need_local = desired != self._last_emitted_local
+                    need_http = self.engine_client is not None and desired != self._last_delivered_http
+                if not need_local and not need_http:
+                    break
+
+                ok, alert, ended = desired
+                payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
+                if alert is not None:
+                    payload["alert"] = alert
+                if ended:
+                    payload["ended"] = True
+
+                http_ok = True
+                if need_http and self.engine_client is not None:
+                    res = self.engine_client.post_ear_status(
+                        self.meeting_id, ok=ok, alert=alert, ended=ended
+                    )
+                    http_ok = res is not None
+
+                with self._lock:
+                    if need_local:
+                        self._last_emitted_local = desired
+                    if need_http and http_ok:
+                        self._last_delivered_http = desired
+                    recheck = self._desired_status_locked() != desired
+
+                if need_local and self.on_ear_status is not None:
+                    self.on_ear_status(payload)
+                last_payload = payload
+
+                if not recheck:
+                    break
+        return last_payload
+
+    def report_them_failure(
+        self,
+        alert: str,
+        *,
+        failed_at_s: Optional[float] = None,
+        terminal: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """Immediately report `Them` capture startup failure / unexpected exit while keeping `Me` alive (P0-11, R30 P0-4)."""
         with self._lock:
-            if self._them_health_error is not None:
-                return None
+            already = self._them_health_error == alert and self._them_terminal == terminal
             self._them_health_error = alert
-        return self._emit_ear_status(ok=False, alert=alert)
-
-    def report_me_failure(self, alert: str) -> Optional[dict[str, Any]]:
-        """Immediately report `Me` microphone capture failure via `ear_alert` while keeping `Them` alive (R28 P1-4)."""
-        with self._lock:
-            if self._me_health_error is not None:
+            self._them_failed_at_s = failed_at_s
+            if terminal:
+                self._them_terminal = True
+            if already and not self._needs_status_sync_locked():
                 return None
+        return self._sync_ear_status()
+
+    def report_me_failure(
+        self,
+        alert: str,
+        *,
+        failed_at_s: Optional[float] = None,
+        terminal: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """Immediately report `Me` microphone capture failure via `ear_alert` while keeping `Them` alive (R28 P1-4, R30 P0-4)."""
+        with self._lock:
+            already = self._me_health_error == alert and self._me_terminal == terminal
             self._me_health_error = alert
-        return self._emit_ear_status(ok=False, alert=alert)
+            self._me_failed_at_s = failed_at_s
+            if terminal:
+                self._me_terminal = True
+            if already and not self._needs_status_sync_locked():
+                return None
+        return self._sync_ear_status()
 
     def report_processing_failure(self, alert: str) -> Optional[dict[str, Any]]:
         """Report VAD/EOU/ASR worker processing failure via `ear_alert` instead of failing silently (R27 P1-10)."""
         with self._lock:
-            if self._processing_error is not None:
-                return None
+            already = self._processing_error == alert
             self._processing_error = alert
-        return self._emit_ear_status(ok=False, alert=alert)
+            if already and not self._needs_status_sync_locked():
+                return None
+        return self._sync_ear_status()
+
+    def _flush_unwritten_transcripts_to_disk(self) -> bool:
+        """Attempt to persist any buffered unwritten turns to `transcript.jsonl` (R30 P0-6)."""
+        with self._io_lock:
+            if not self._unwritten_transcripts:
+                return True
+            try:
+                with self.transcript_path.open("a", encoding="utf-8") as fh:
+                    while self._unwritten_transcripts:
+                        pending = self._unwritten_transcripts[0]
+                        fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
+                        self._unwritten_transcripts.popleft()
+                return True
+            except Exception as exc:
+                with self._lock:
+                    self._storage_error = f"本地转写落盘异常：{exc}"
+                return False
 
     def flush_unsent_transcripts(self) -> None:
-        """Retry any transcript turns whose earlier HTTP POSTs to `spy-engine` failed (R27 P1-11)."""
+        """Retry any transcript turns whose earlier disk writes or HTTP POSTs failed (R27 P1-11, R30 P0-6)."""
+        if self._unwritten_transcripts:
+            if self._flush_unwritten_transcripts_to_disk():
+                with self._lock:
+                    had_storage = self._storage_error is not None
+                    self._storage_error = None
+                if had_storage:
+                    self._sync_ear_status()
+            else:
+                self._sync_ear_status()
         if self.engine_client is None:
             return
-        while self._unsent_transcripts:
-            pending = self._unsent_transcripts[0]
-            if self.engine_client.post_transcript(self.meeting_id, pending) is None:
-                break
-            self._unsent_transcripts.popleft()
+        with self._io_lock:
+            while self._unsent_transcripts:
+                pending = self._unsent_transcripts[0]
+                if self.engine_client.post_transcript(self.meeting_id, pending) is None:
+                    break
+                self._unsent_transcripts.popleft()
 
     @property
     def last_them_frame_at_s(self) -> Optional[float]:
@@ -908,18 +1014,25 @@ class DualTrackPipeline:
                 self._last_them_frame_at_s = timestamp_s
 
     def check_them_health(self, now_s: float) -> Optional[dict[str, Any]]:
-        """Independent frame-gap watchdog: alerts if no `Them` PCM frame arrived for >= 10s (P0-11)."""
-        should_alert = False
+        """Independent frame-gap watchdog: alerts if no `Them` PCM frame arrived for >= 10s AND retries undelivered alerts (P0-11, R30 P1-4)."""
+        should_sync = False
         with self._lock:
             if self._them_started_at_s is None:
                 self._them_started_at_s = now_s
-                return None
-            anchor = self._last_them_frame_at_s if self._last_them_frame_at_s is not None else self._them_started_at_s
-            if self._them_health_error is None and (now_s - anchor) >= self.zero_rms_window_s:
-                self._them_health_error = THEM_NO_FRAME_ALERT_MESSAGE
-                should_alert = True
-        if should_alert:
-            return self._emit_ear_status(ok=False, alert=THEM_NO_FRAME_ALERT_MESSAGE)
+                if not self._needs_status_sync_locked():
+                    return None
+                should_sync = True
+            else:
+                anchor = self._last_them_frame_at_s if self._last_them_frame_at_s is not None else self._them_started_at_s
+                if self._them_health_error is None and (now_s - anchor) >= self.zero_rms_window_s:
+                    self._them_health_error = THEM_NO_FRAME_ALERT_MESSAGE
+                    self._them_failed_at_s = now_s
+                    self._them_terminal = False
+                    should_sync = True
+                elif self._needs_status_sync_locked():
+                    should_sync = True
+        if should_sync:
+            return self._sync_ear_status()
         return None
 
     def process_frame(self, track: str, pcm16: bytes, timestamp_s: float) -> Optional[TranscriptTurn]:
@@ -927,9 +1040,7 @@ class DualTrackPipeline:
         if track not in ("them", "me"):
             raise ValueError(f"Unsupported track: {track}")
 
-        status_to_emit: Optional[dict[str, Any]] = None
-        recovered_subsystem = False
-        remaining_alert: Optional[str] = None
+        should_sync = False
         silence_ended = False
         commit_args: Optional[tuple[bytes, float, float]] = None
 
@@ -938,20 +1049,33 @@ class DualTrackPipeline:
             is_speech = self.vad.is_speech(pcm16, SAMPLE_RATE)
             if self._processing_error is not None:
                 self._processing_error = None
-                recovered_subsystem = True
+                should_sync = True
 
             if track == "them":
-                # R3-27: Never overwrite `_last_them_frame_at_s` on the worker thread;
-                # `record_them_frame_arrival()` on the capture reader owns arrival timestamps.
-                if self._them_health_error is not None and rms >= ZERO_RMS_THRESHOLD:
+                # R3-27 & R30 P0-4: Never clear terminal capture failures or frames queued BEFORE failure!
+                if (
+                    self._them_health_error is not None
+                    and not self._them_terminal
+                    and (self._them_failed_at_s is None or timestamp_s > self._them_failed_at_s)
+                    and rms >= ZERO_RMS_THRESHOLD
+                ):
                     self._them_health_error = None
-                    recovered_subsystem = True
+                    self._them_failed_at_s = None
+                    should_sync = True
 
-                status_to_emit = self.zero_rms_monitor.observe(rms, timestamp_s)
+                z_status = self.zero_rms_monitor.observe(rms, timestamp_s)
+                if z_status is not None:
+                    should_sync = True
             elif track == "me":
-                if self._me_health_error is not None and rms >= ZERO_RMS_THRESHOLD:
+                if (
+                    self._me_health_error is not None
+                    and not self._me_terminal
+                    and (self._me_failed_at_s is None or timestamp_s > self._me_failed_at_s)
+                    and rms >= ZERO_RMS_THRESHOLD
+                ):
                     self._me_health_error = None
-                    recovered_subsystem = True
+                    self._me_failed_at_s = None
+                    should_sync = True
 
             # R27 P0-2 & R28 P1-3: Observe BOTH `them` and `me` tracks in `silence_monitor`,
             # gating `me` on VAD `is_speech` so continuous local speech keeps the meeting alive
@@ -961,7 +1085,9 @@ class DualTrackPipeline:
             if self.silence_monitor.observe(effective_silence_rms, timestamp_s):
                 silence_ended = True
 
-            remaining_alert = self._active_alert_locked()
+            if self._needs_status_sync_locked():
+                should_sync = True
+
             buf = self._buffers[track]
 
             if is_speech:
@@ -977,16 +1103,8 @@ class DualTrackPipeline:
                 else:
                     buf.pcm.extend(pcm16)
 
-        # R29 #3: Never emit `ok=True` while another subsystem (e.g., failed `me` mic or ASR)
-        # still holds an active error; re-assert `remaining_alert` instead so `spy-engine` keeps
-        # the still-active degradation warning visible!
-        if status_to_emit is not None and not status_to_emit.get("ok"):
-            self._emit_ear_status(ok=False, alert=status_to_emit.get("alert"))
-        elif (status_to_emit is not None and status_to_emit.get("ok")) or recovered_subsystem:
-            if remaining_alert is not None:
-                self._emit_ear_status(ok=False, alert=remaining_alert)
-            else:
-                self._emit_ear_status(ok=True)
+        if should_sync:
+            self._sync_ear_status()
 
         committed: Optional[TranscriptTurn] = None
         if commit_args is not None:
@@ -997,12 +1115,7 @@ class DualTrackPipeline:
             self.flush("them", timestamp_s)
             self.flush("me", timestamp_s)
             self.flush_unsent_transcripts()
-            with self._lock:
-                end_alert = self._active_alert_locked()
-            if end_alert is not None:
-                self._emit_ear_status(ok=False, alert=end_alert, ended=True)
-            else:
-                self._emit_ear_status(ok=True, ended=True)
+            self._sync_ear_status(force_ended=True)
             if self.on_meeting_ended is not None:
                 self.on_meeting_ended(self.meeting_id)
 
@@ -1034,18 +1147,14 @@ class DualTrackPipeline:
             alert_msg = f"本地语音识别(ASR)异常：{exc}"
             with self._lock:
                 self._asr_error = alert_msg
-            self._emit_ear_status(ok=False, alert=alert_msg)
+            self._sync_ear_status()
             return None
 
         with self._lock:
             had_asr_err = self._asr_error is not None
             self._asr_error = None
-            remaining_after_asr = self._active_alert_locked()
         if had_asr_err:
-            if remaining_after_asr is not None:
-                self._emit_ear_status(ok=False, alert=remaining_after_asr)
-            else:
-                self._emit_ear_status(ok=True)
+            self._sync_ear_status()
 
         # Drop low-confidence segments silently (§9)
         if not asr_result.text or not asr_result.text.strip():
@@ -1065,13 +1174,26 @@ class DualTrackPipeline:
         return self.commit_turn(turn)
 
     def commit_turn(self, turn: TranscriptTurn) -> TranscriptTurn:
-        """Persist committed turn to transcript.jsonl, POST to engine, and feed Grill."""
+        """Persist committed turn to transcript.jsonl, POST to engine, and feed Grill (R30 P0-6)."""
         entry_dict = turn.to_dict()
-        with self.transcript_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry_dict, ensure_ascii=False) + "\n")
+        self._unwritten_transcripts.append(entry_dict)
+        wrote_ok = self._flush_unwritten_transcripts_to_disk()
+        if wrote_ok:
+            with self._lock:
+                had_storage_err = self._storage_error is not None
+                self._storage_error = None
+            if had_storage_err:
+                self._sync_ear_status()
+        else:
+            self._sync_ear_status()
 
         if self.engine_client is not None:
-            self.flush_unsent_transcripts()
+            if self._unsent_transcripts:
+                while self._unsent_transcripts:
+                    pending = self._unsent_transcripts[0]
+                    if self.engine_client.post_transcript(self.meeting_id, pending) is None:
+                        break
+                    self._unsent_transcripts.popleft()
             if self.engine_client.post_transcript(self.meeting_id, entry_dict) is None:
                 self._unsent_transcripts.append(entry_dict)
         if self.on_transcript is not None:
@@ -1168,10 +1290,19 @@ class CapturePipelineRunner:
                 self._enqueue_frame((track, chunk, ts))
         except Exception as exc:
             if not self.stop_event.is_set():
+                fail_ts = self.clock()
                 if track == "them":
-                    self.pipeline.report_them_failure(f"系统音频采集线程异常：{exc}")
+                    self.pipeline.report_them_failure(
+                        f"系统音频采集线程异常：{exc}",
+                        failed_at_s=fail_ts,
+                        terminal=True,
+                    )
                 else:
-                    self.pipeline.report_me_failure(f"麦克风音频采集异常：{exc}")
+                    self.pipeline.report_me_failure(
+                        f"麦克风音频采集异常：{exc}",
+                        failed_at_s=fail_ts,
+                        terminal=True,
+                    )
 
     def _worker_loop(self) -> None:
         while True:
@@ -1221,7 +1352,11 @@ class CapturePipelineRunner:
         finally:
             self.shutdown()
 
-    def shutdown(self, drain_timeout_s: float = 10.0) -> None:
+    def shutdown(
+        self,
+        drain_timeout_s: float = 10.0,
+        worker_drain_timeout_s: Optional[float] = None,
+    ) -> None:
         if self._shut_down:
             return
         self._shut_down = True
@@ -1244,15 +1379,31 @@ class CapturePipelineRunner:
                 t.join(timeout=drain_timeout_s)
 
         if self._t_worker is not None and self._t_worker.is_alive():
-            try:
-                self._queue.put(None, timeout=1.0)
-            except queue.Full:
+            effective_worker_timeout = (
+                worker_drain_timeout_s
+                if worker_drain_timeout_s is not None
+                else max(drain_timeout_s * 3.0, 30.0)
+            )
+            deadline = time.monotonic() + effective_worker_timeout
+            sentinel_sent = False
+            while time.monotonic() < deadline and self._t_worker.is_alive():
+                try:
+                    self._queue.put(None, timeout=0.1)
+                    sentinel_sent = True
+                    break
+                except queue.Full:
+                    continue
+            if not sentinel_sent and self._t_worker.is_alive():
                 try:
                     self._queue.get_nowait()
                 except queue.Empty:
                     pass
-                self._queue.put(None)
-            self._t_worker.join(timeout=drain_timeout_s)
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass
+            remaining = max(0.1, deadline - time.monotonic())
+            self._t_worker.join(timeout=remaining)
 
         # Flush ALL buffered uncommitted speech turns & unsent HTTP turns to transcript.jsonl & engine before exiting
         now_s = self.clock()

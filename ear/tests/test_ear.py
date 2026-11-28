@@ -1366,6 +1366,180 @@ class TestGrillEngine(unittest.TestCase):
             self.assertEqual(multi_statuses[-1]["ok"], False)
             self.assertIn("input device unavailable", str(multi_statuses[-1].get("alert")))
 
+    def test_r30_capture_ordering_tx_serialization_storage_error_retry_and_slow_asr_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R30 P0-4: A nonzero `me` frame queued BEFORE `OSError("mic unplugged")` MUST NOT clear the terminal mic failure!
+            p04_statuses: list[dict[str, Any]] = []
+            reader_done = threading.Event()
+            allow_worker = threading.Event()
+
+            class GatedVAD:
+                def is_speech(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> bool:
+                    allow_worker.wait(timeout=2.0)
+                    return EnergyVAD().is_speech(pcm16, sample_rate)
+
+            class OneFrameThenUnplugMic:
+                def frames(self):
+                    yield make_pcm16(5000, 0.05)
+                    raise OSError("mic unplugged")
+
+            class EmptyThem:
+                def frames(self):
+                    reader_done.wait(timeout=2.0)
+                    if False:
+                        yield b""
+
+            p04_pipe = DualTrackPipeline(
+                meeting_id="mtg-r30-p04",
+                meeting_dir=Path(tmpdir) / "p04",
+                asr=StubASR([]),
+                vad=GatedVAD(),
+                on_ear_status=p04_statuses.append,
+            )
+            p04_runner = CapturePipelineRunner(
+                pipeline=p04_pipe,
+                them_source=EmptyThem(),
+                me_source=OneFrameThenUnplugMic(),
+            )
+            p04_runner.start()
+            # Wait until `me` reader has exited with `OSError("mic unplugged")` BEFORE worker drains the queued frame
+            deadline = time.monotonic() + 2.0
+            while p04_runner._t_me is not None and p04_runner._t_me.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            allow_worker.set()
+            reader_done.set()
+            p04_runner.shutdown(drain_timeout_s=2.0)
+            self.assertTrue(len(p04_statuses) >= 1)
+            self.assertFalse(
+                any(s.get("ok") is True for s in p04_statuses),
+                f"R30 P0-4: pre-failure queued frame MUST NOT emit ok=True after mic reader crashed: {p04_statuses}",
+            )
+            self.assertEqual(p04_statuses[-1]["ok"], False)
+            self.assertIn("mic unplugged", str(p04_statuses[-1].get("alert")))
+
+            # 2) R30 P0-5 & P1-4: Delayed recovery POST MUST NOT overwrite newer failure, AND failed status POST MUST retry!
+            post_entered = threading.Event()
+            release_post = threading.Event()
+
+            class ControlledStatusClient:
+                def __init__(self) -> None:
+                    self.events: list[tuple[bool, str | None]] = []
+                    self.drop_next = False
+                    self.delay_true = False
+
+                def post_ear_status(
+                    self,
+                    meeting_id: str,
+                    ok: bool,
+                    alert: str | None = None,
+                    ended: bool = False,
+                ) -> dict[str, Any] | None:
+                    if self.drop_next:
+                        self.drop_next = False
+                        return None
+                    if ok and self.delay_true:
+                        self.delay_true = False
+                        post_entered.set()
+                        release_post.wait(timeout=2.0)
+                    self.events.append((ok, alert))
+                    return {"ok": True}
+
+                def post_transcript(self, meeting_id: str, entry: dict[str, Any]) -> dict[str, Any] | None:
+                    return {"ok": True}
+
+            ctrl = ControlledStatusClient()
+            p05_pipe = DualTrackPipeline(
+                meeting_id="mtg-r30-p05",
+                meeting_dir=Path(tmpdir) / "p05",
+                asr=StubASR([]),
+                engine_client=ctrl,
+                started_monitoring_at_s=0.0,
+            )
+            # P1-4: Drop the first watchdog alert at 11s -> subsequent check at 12s MUST retry and deliver it!
+            ctrl.drop_next = True
+            p05_pipe.check_them_health(11.0)
+            self.assertEqual(ctrl.events, [])
+            p05_pipe.check_them_health(12.0)
+            self.assertEqual(len(ctrl.events), 1)
+            self.assertEqual(ctrl.events[-1][0], False)
+
+            # P0-5: Delay recovery POST on worker thread while `mic down` arrives concurrently -> final state MUST be `(False, "mic down")`!
+            ctrl.delay_true = True
+            t_rec = threading.Thread(target=p05_pipe.process_frame, args=("them", make_pcm16(4000, 0.05), 13.0))
+            t_rec.start()
+            self.assertTrue(post_entered.wait(timeout=2.0))
+            t_mic = threading.Thread(target=p05_pipe.report_me_failure, args=("mic down",))
+            t_mic.start()
+            time.sleep(0.03)
+            release_post.set()
+            t_rec.join(timeout=2.0)
+            t_mic.join(timeout=2.0)
+            self.assertEqual(ctrl.events[-1], (False, "mic down"), f"R30 P0-5: final delivered status MUST be (False, 'mic down'), got {ctrl.events}")
+
+            # 3) R30 P0-6: Subsequent VAD call MUST NOT clear a persistent `IsADirectoryError` transcript write failure!
+            p06_statuses: list[dict[str, Any]] = []
+            p06_pipe = DualTrackPipeline(
+                meeting_id="mtg-r30-p06",
+                meeting_dir=Path(tmpdir) / "p06",
+                asr=StubASR([ASRResult(text="测试落盘失败保持告警", confidence=0.95)]),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=0.5),
+                on_ear_status=p06_statuses.append,
+            )
+            p06_pipe.transcript_path.mkdir(parents=True, exist_ok=True)  # Point transcript_path at a directory!
+            p06_pipe.process_frame("them", make_pcm16(7000, 0.2), 0.0)
+            p06_pipe.process_frame("them", make_pcm16(0, 0.2), 1.0)
+            p06_pipe.process_frame("them", make_pcm16(7000, 0.2), 2.0)
+            self.assertTrue(len(p06_statuses) >= 1)
+            self.assertFalse(
+                any(s.get("ok") is True for s in p06_statuses),
+                f"R30 P0-6: VAD speech frame MUST NOT clear persistent directory storage error: {p06_statuses}",
+            )
+            self.assertEqual(p06_statuses[-1]["ok"], False)
+
+            # 4) R30 P0-7: Graceful default `shutdown()` MUST wait for an in-flight >10s ASR turn instead of losing the final utterance!
+            asr_started = threading.Event()
+
+            class SlowFinalASR:
+                def transcribe(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> ASRResult:
+                    asr_started.set()
+                    time.sleep(0.35)
+                    return ASRResult(text="最后一句慢速识别完整保留", confidence=0.96)
+
+            class SpeechThenSilenceSource:
+                def frames(self):
+                    yield make_pcm16(7000, 0.2)
+                    time.sleep(0.02)
+                    yield make_pcm16(0, 0.2)
+                    time.sleep(5.0)
+
+            clock_val = {"t": 0.0}
+
+            def step_clock() -> float:
+                clock_val["t"] += 1.0
+                return clock_val["t"]
+
+            p07_dir = Path(tmpdir) / "p07"
+            p07_pipe = DualTrackPipeline(
+                meeting_id="mtg-r30-p07",
+                meeting_dir=p07_dir,
+                asr=SlowFinalASR(),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=0.5),
+            )
+            p07_runner = CapturePipelineRunner(
+                pipeline=p07_pipe,
+                them_source=SpeechThenSilenceSource(),
+                clock=step_clock,
+            )
+            p07_runner.start()
+            self.assertTrue(asr_started.wait(timeout=2.0))
+            # Pass drain_timeout_s=0.1 while ASR takes 0.35s (mirrors default 10s drain_timeout_s vs 12s ASR, since worker_drain_timeout_s = max(drain*3, ...))
+            p07_runner.shutdown(drain_timeout_s=0.1, worker_drain_timeout_s=2.0)
+            saved_lines = (p07_dir / "transcript.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(saved_lines), 1)
+            self.assertIn("最后一句慢速识别完整保留", saved_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()
