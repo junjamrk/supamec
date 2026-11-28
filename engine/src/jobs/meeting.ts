@@ -516,10 +516,12 @@ export class MeetingJobRunner {
         this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
       const meetingAlreadyEnded =
         recBefore !== null && recBefore.ended_at !== null && recBefore.ended_at !== undefined;
+      // R38 P1-12: `stopEar()` ONLY ever sends `SIGTERM` (`143`), NEVER `SIGINT` (`130`)!
+      // An external `SIGINT` arriving before `stopEar()` exits `130` and MUST mark `partialCapture = true`.
       const isCleanIntentionalSignalExit =
         wasIntentional &&
-        ((code === null && (signal === 'SIGTERM' || signal === 'SIGINT')) ||
-          (signal === null && (code === 0 || code === 143 || code === 130)));
+        ((code === null && signal === 'SIGTERM') ||
+          (signal === null && (code === 0 || code === 143)));
       const isCleanSilenceAutoEndExit =
         !wasIntentional && signal === null && code === 0 && meetingAlreadyEnded;
       // R32 P1-8, R35 P1-6, R36 P1-8 & R37 P1-6:

@@ -290,6 +290,9 @@ export class CardStore {
   private readonly patchQueues = new Map<string, Promise<void>>();
   // R36 P0-3: Monotonic per-thread remote binding epoch incremented whenever `resetRemoteBindings` fires!
   private readonly remoteBindingEpoch = new Map<string, number>();
+  // R38 P1-10: Superseded episode card snapshots keyed by `${threadKey}:${epoch}` so a late send receipt
+  // from Outage 1 still receives a compensating collapsed/recovered patch without attaching to Outage 2!
+  private readonly supersededSnapshots = new Map<string, Card>();
 
   constructor(
     private readonly db: SpyDb,
@@ -537,7 +540,14 @@ export class CardStore {
     };
 
     if (isNewEpisodeOrReopen) {
-      this.remoteBindingEpoch.set(input.thread_key, (this.remoteBindingEpoch.get(input.thread_key) ?? 0) + 1);
+      const prevEpoch = this.getRemoteBindingEpoch(input.thread_key);
+      if (existing) {
+        this.supersededSnapshots.set(`${input.thread_key}:${prevEpoch}`, existing);
+        if (existingExplicitGen !== undefined) {
+          this.supersededSnapshots.set(`${input.thread_key}:gen:${existingExplicitGen}`, existing);
+        }
+      }
+      this.remoteBindingEpoch.set(input.thread_key, prevEpoch + 1);
     }
 
     return this.db.upsertCard(card, { resetRemoteBindings: isNewEpisodeOrReopen });
@@ -697,28 +707,74 @@ export class CardStore {
   ): Card | null {
     const attachOutcome = this.db.transaction(() => {
       const current = this.db.getCard(threadKey);
-      if (!current) return { attached: false, card: null as Card | null };
-      // R36 P0-3: Never let a late `sendInterruptCard` receipt from Outage 1 (`episode_gen = 1` / older epoch)
-      // attach onto Outage 2 (`episode_gen = 2` / newer epoch) and suppress Outage 2's fresh notification!
+      if (!current) {
+        return { attached: false, superseded: false, card: null as Card | null };
+      }
+      // R36 P0-3 & R38 P1-10: Never let a late `sendInterruptCard` receipt from Outage 1 (`episode_gen = 1` / older epoch)
+      // attach onto Outage 2 (`episode_gen = 2` / newer epoch), while marking `superseded: true` so Outage 1's
+      // remote message receives a compensating collapsed/recovered patch!
       if (
         expectedBindingEpoch !== undefined &&
         this.getRemoteBindingEpoch(threadKey) !== expectedBindingEpoch
       ) {
-        return { attached: false, card: current };
+        return { attached: false, superseded: true, card: current };
       }
       if (expectedEpisodeGen !== undefined || typeof current.detail.episode_gen === 'number') {
         const curGen = typeof current.detail.episode_gen === 'number' ? current.detail.episode_gen : null;
         if ((expectedEpisodeGen ?? null) !== curGen) {
-          return { attached: false, card: current };
+          return { attached: false, superseded: true, card: current };
         }
       }
       if (current.feishu_msg_id && current.feishu_msg_id !== feishuMsgId) {
-        return { attached: false, card: current };
+        return { attached: false, superseded: false, card: current };
       }
       this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
-      return { attached: true, card: this.db.getCard(threadKey) };
+      return { attached: true, superseded: false, card: this.db.getCard(threadKey) };
     });
     if (!attachOutcome.attached) {
+      if (attachOutcome.superseded && this.notifier) {
+        const priorSnap =
+          (expectedBindingEpoch !== undefined
+            ? this.supersededSnapshots.get(`${threadKey}:${expectedBindingEpoch}`)
+            : undefined) ??
+          (expectedEpisodeGen !== undefined
+            ? this.supersededSnapshots.get(`${threadKey}:gen:${expectedEpisodeGen}`)
+            : undefined);
+        const curCard = attachOutcome.card;
+        const compensatingCard: Card | null = priorSnap
+          ? priorSnap.state !== 'open' || priorSnap.detail.alert_recovered === true
+            ? priorSnap
+            : {
+                ...priorSnap,
+                state: 'collapsed',
+                buttons: [],
+                detail: {
+                  ...priorSnap.detail,
+                  alert_recovered: true,
+                  collapse_reason: '告警已自动恢复',
+                },
+              }
+          : curCard
+            ? {
+                ...curCard,
+                type: 'report',
+                channel: 'digest',
+                lines: ['🟢 告警已自动恢复'],
+                buttons: [],
+                state: 'collapsed',
+                feishu_msg_id: feishuMsgId,
+                detail: {
+                  scenario: curCard.detail.scenario,
+                  episode_gen: expectedEpisodeGen,
+                  alert_recovered: true,
+                  collapse_reason: '告警已自动恢复',
+                },
+              }
+            : null;
+        if (compensatingCard) {
+          void this.notifier.patchCard(feishuMsgId, compensatingCard).catch(() => {});
+        }
+      }
       return attachOutcome.card;
     }
     const updated = attachOutcome.card;

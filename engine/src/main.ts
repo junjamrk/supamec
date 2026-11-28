@@ -347,11 +347,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const flockHandle = useExclusiveLock ? acquireKernelFlock(lockPath) : null;
   let openedDb: SpyDb | null = null;
   try {
-  const db = new SpyDb(dbPath);
-  openedDb = db;
-
   let repos = options.repos ?? loadReposConfig(reposConfigPath);
   const triggers = options.triggers ?? loadTriggersConfig(triggersConfigPath);
+  const db = new SpyDb(dbPath, { socConfig: triggers.soc });
+  openedDb = db;
   // R3-12: NEVER default selfUserId to bogus `'ou_self'`! Leave empty when unconfigured so freshness
   // checks return `unavailable` and suppress automatic replies until real identity is configured!
   const selfUserId = (
@@ -2020,9 +2019,39 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         db.deleteWait(jobId);
       },
       hasProcessedEvent: (extId) => db.getEventByExtId(extId) !== null,
-      onSelfReply: async (chatId) => {
+      onSelfReply: async (chatId, selfMsgId, selfCreateTime, selfParentId) => {
         const openCards = db.findOpenCardsByChatId(chatId);
         for (const c of openCards) {
+          // R38 P1-11: Never let a historical self-reply drained from an older pagination gap
+          // collapse a newer unanswered reply card!
+          const anchorMsgId = c.detail.freshness?.after_msg_id ?? c.detail.message_id;
+          if (anchorMsgId) {
+            if (selfMsgId === anchorMsgId) continue;
+            const anchorEv = db.getEventByExtId(anchorMsgId);
+            const anchorTs = anchorEv?.received_at ?? 0;
+            if (
+              selfCreateTime !== undefined &&
+              selfCreateTime > 0 &&
+              anchorTs > 0 &&
+              selfCreateTime < anchorTs
+            ) {
+              continue;
+            }
+            if (
+              selfCreateTime !== undefined &&
+              selfCreateTime > 0 &&
+              anchorTs > 0 &&
+              selfCreateTime === anchorTs &&
+              selfParentId !== anchorMsgId
+            ) {
+              const check = freshnessProbe?.hasHumanReply
+                ? await freshnessProbe.hasHumanReply(chatId, anchorMsgId)
+                : null;
+              if (check && typeof check === 'object' && check.status !== 'stale') {
+                continue;
+              }
+            }
+          }
           await cards.collapse(c.thread_key, '你已在飞书手动回复');
         }
       },
@@ -2202,7 +2231,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               work: PendingJobWork;
               effectiveAlert: ParsedSocAlert;
             }
-          | { kind: 'merge'; fp: string; hits: number; effectiveAlert: ParsedSocAlert }
+          | { kind: 'merge'; fp: string; hits: number; episodeGen: number; effectiveAlert: ParsedSocAlert }
           | { kind: 'wait'; fp: string; effectiveAlert: ParsedSocAlert };
 
         const txOutcome = db.transaction((): SocTxOutcome => {
@@ -2333,6 +2362,14 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               recoveryJobs.push({ jobId: recJobId, fp: targetFp, work });
             }
 
+            if (appliedFps.length === 0 && evRes.id !== undefined) {
+              // R38 P0-5: Mark rejected out-of-order / ambiguous recoveries as `soc_recovered_stale`
+              // so restart NEVER treats a rejected recovery as authoritative `max_recovered_at`!
+              db.raw()
+                .prepare("UPDATE events SET kind = 'soc_recovered_stale' WHERE id = ?")
+                .run(evRes.id);
+            }
+
             return {
               kind: 'recovered',
               recoveredFps: appliedFps,
@@ -2401,7 +2438,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             };
           }
           if (decision.action === 'merge') {
-            return { kind: 'merge', fp: rawFp, hits: decision.hits, effectiveAlert };
+            return {
+              kind: 'merge',
+              fp: rawFp,
+              hits: decision.hits,
+              episodeGen: decision.episodeGen,
+              effectiveAlert,
+            };
           }
           return { kind: 'wait', fp: rawFp, effectiveAlert };
         });
@@ -2426,6 +2469,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           );
           const openSocCards = db.findOpenCardsByAlertFp(rawFp);
           for (const card of openSocCards) {
+            // R38 P1-9: Never merge Generation 2's hit count or P0 channel onto Generation 1's open diagnosis card!
+            if (
+              card.detail.alert_recovered ||
+              (typeof card.detail.episode_gen === 'number' &&
+                card.detail.episode_gen !== txOutcome.episodeGen) ||
+              (card.detail.episode_gen === undefined && txOutcome.episodeGen > 1)
+            ) {
+              continue;
+            }
             const existingLines = [...card.lines];
             const mergeSuffix = `（+${txOutcome.hits} 已合并）`;
             if (existingLines[0] && !existingLines[0].includes('已合并')) {
@@ -2495,8 +2547,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
       },
       onMeegoPush: async (push) => {
-        const budget = gate.checkBudget('fix', now());
-        if (!budget.allowed && budget.reason?.startsWith('daily_codex_cap')) return;
         const decision = attention.evaluate({
           intent: 'decision',
           policyKey: `meego:${push.item_id}`,
@@ -2509,6 +2559,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           push,
           channel: decision.channel,
         };
+        // R38 P0-7: Always durably record `events` + `queued` `jobs` even when `daily_codex_cap` is exhausted
+        // so incoming work is NEVER dropped while advancing the Feishu cursor!
         const inserted = db.transaction(() => {
           const evRes = db.insertEvent({
             source: 'meego',
@@ -2540,14 +2592,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           return true;
         });
         if (inserted) {
-          persistAndEnqueueJob({
-            id: canonicalJobId,
-            lane: 'fix',
-            scenario: 's3_meego',
-            threadKey: `meego:${push.item_id}`,
-            work,
-            skipCreate: true,
-          });
+          const budget = gate.checkBudget('fix', now());
+          if (budget.allowed || !budget.reason?.startsWith('daily_codex_cap')) {
+            persistAndEnqueueJob({
+              id: canonicalJobId,
+              lane: 'fix',
+              scenario: 's3_meego',
+              threadKey: `meego:${push.item_id}`,
+              work,
+              skipCreate: true,
+            });
+          }
         }
       },
       onReplyMessage: async (msg) => {
@@ -2584,9 +2639,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           });
           return;
         }
-
-        const budget = gate.checkBudget('reply', now());
-        if (!budget.allowed && budget.reason?.startsWith('daily_codex_cap')) return;
 
         const canonicalJobId = `s1_${msg.message_id}_${now()}`;
         const work: PendingJobWork = {
@@ -2629,14 +2681,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         });
 
         if (inserted) {
-          persistAndEnqueueJob({
-            id: canonicalJobId,
-            lane: 'reply',
-            scenario: 's1_reply',
-            threadKey: `feishu:${msg.chat_id}`,
-            work,
-            skipCreate: true,
-          });
+          const budget = gate.checkBudget('reply', now());
+          if (budget.allowed || !budget.reason?.startsWith('daily_codex_cap')) {
+            persistAndEnqueueJob({
+              id: canonicalJobId,
+              lane: 'reply',
+              scenario: 's1_reply',
+              threadKey: `feishu:${msg.chat_id}`,
+              work,
+              skipCreate: true,
+            });
+          }
         }
       },
       // R3-15: Persist EXACT `star:<message_id>` dedup key and create/enqueue S5 job ONLY if newly inserted!
@@ -3271,6 +3326,42 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
       } catch {
         // Never let due-wait flushing prevent clock ticks.
+      }
+
+      // R38 P0-7: Sweep durable `queued` S1/S3 jobs deferred when `daily_codex_cap` was previously reached!
+      try {
+        for (const qJob of db.listJobs({ state: 'queued' })) {
+          if (scheduledJobIds.has(qJob.id)) continue;
+          const pw = qJob.result?.pending_work as PendingJobWork | undefined;
+          if (!pw) continue;
+          if (pw.kind === 's1_reply') {
+            const b = gate.checkBudget('reply', now());
+            if (b.allowed || !b.reason?.startsWith('daily_codex_cap')) {
+              persistAndEnqueueJob({
+                id: qJob.id,
+                lane: 'reply',
+                scenario: 's1_reply',
+                threadKey: qJob.thread_key,
+                work: pw,
+                skipCreate: true,
+              });
+            }
+          } else if (pw.kind === 's3_meego') {
+            const b = gate.checkBudget('fix', now());
+            if (b.allowed || !b.reason?.startsWith('daily_codex_cap')) {
+              persistAndEnqueueJob({
+                id: qJob.id,
+                lane: 'fix',
+                scenario: 's3_meego',
+                threadKey: qJob.thread_key,
+                work: pw,
+                skipCreate: true,
+              });
+            }
+          }
+        }
+      } catch {
+        // Best-effort deferred queue sweep.
       }
 
       // R35 P0-5 & R36 P1-5: Retry remote Feishu interrupt delivery for ALL open `interrupt` cards

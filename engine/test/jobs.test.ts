@@ -18747,13 +18747,17 @@ test('Round 35: blocks or/dotted-host No active ... resolved, reopens R32 false 
       const unsentCards = dbR36.listUnsentOpenInterruptCards();
       assert.equal(unsentCards.some((c) => c.thread_key === 'soc:unsent_old_p0'), true, 'R36 P1-5: unsent interrupt card behind >200 open cards MUST be found');
 
-      // Verify P0-3: Late send receipt from Outage 1 (`episode_gen = 1`) MUST NOT attach onto Outage 2 (`episode_gen = 2`)!
+      // Verify P0-3 (& R38 P1-10): Late send receipt from Outage 1 (`episode_gen = 1`) MUST NOT attach onto Outage 2 (`episode_gen = 2`),
+      // MUST NOT patch Outage 1's remote message with Outage 2's card, and MUST send Outage 1's compensating recovery patch!
       const busP03 = new EventBus();
-      const patchedIds: string[] = [];
+      const patchedCards: Array<{ mid: string; lines: string[]; recovered?: boolean }> = [];
       const csP03 = new CardStore(dbR36, busP03, {
         notifier: {
           async sendInterruptCard() { return { messageId: 'om_new' }; },
-          async patchCard(mid) { patchedIds.push(mid); return true; },
+          async patchCard(mid, card) {
+            patchedCards.push({ mid, lines: [...card.lines], recovered: card.detail.alert_recovered });
+            return true;
+          },
           async sendWatchNudge() { return true; },
           async sendDigestMessage() { return true; },
         },
@@ -18772,8 +18776,18 @@ test('Round 35: blocks or/dotted-host No active ... resolved, reopens R32 false 
         detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: false },
       });
       csP03.attachFeishuMessage('soc:r36_p03', 'om_old_outage_1', g1Card.payload_sha, 1, g1Epoch);
+      await new Promise((r) => setTimeout(r, 10));
       assert.equal(csP03.get('soc:r36_p03')?.feishu_msg_id, null, 'R36 P0-3: Outage 1 late receipt MUST NOT attach onto Outage 2');
-      assert.equal(patchedIds.includes('om_old_outage_1'), false, 'R36 P0-3: Outage 1 message MUST NOT be patched with Outage 2 card');
+      assert.equal(
+        patchedCards.some((p) => p.mid === 'om_old_outage_1' && p.lines.includes('Outage 2')),
+        false,
+        'R36 P0-3: Outage 1 message MUST NOT be patched with Outage 2 card',
+      );
+      assert.equal(
+        patchedCards.some((p) => p.mid === 'om_old_outage_1' && p.recovered === true && p.lines.includes('Recovered 1')),
+        true,
+        'R38 P1-10: Outage 1 message MUST receive Generation 1 compensating recovery patch',
+      );
       dbR36.close();
 
       // P0-4 & P1-6: Multi-page burst (>50 head messages -> message 301) AND HTTP 503 on backlog token while Page 1 has live P0!
@@ -19331,6 +19345,558 @@ test('Round 37: resolves all 9 P0 and 6 P1 findings (parenthetical/comma status,
         assert.equal(mr.wasPartialCapture(mid), true, `R37 P1-6 (${label}): unsolicited exit before stopEar/meeting-end MUST set wasPartialCapture=true`);
         assert.equal((await mr.stopEar(mid)).partialCapture, true);
       }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Round 38: resolves all 8 P0 and 12 P1 findings (failed firing causal recovery guard, same-ms descending tie order, erroneous parent watermark cleanup, false-recovery victim revival, rejected recovery staleness, parenthesized RESOLVED negation, daily cap durable queue, 1d242a7 schema index order, service-prefixed comma recovery, same-ts genuine recovery, legacy stale retirement, Gen-2 group_wait restart, post-rec clamp, custom CLEARED config, retry_msgs + fair gap budget, 401-chat rotation, Gen-2 merge isolation, late receipt compensating patch, historical self-reply guard, and external SIGINT during stopEar)', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'spy-r38-'));
+  try {
+    const { TriggersConfigSchema, ReposConfigSchema } = await import('../src/config.js');
+    const { SpyDb } = await import('../src/db.js');
+    const { Gate } = await import('../src/gate.js');
+    const { EventBus } = await import('../src/bus.js');
+    const { CardStore } = await import('../src/cards.js');
+    const { createSpyRuntime } = await import('../src/main.js');
+    const { DatabaseSync } = await import('node:sqlite');
+    const defaultTriggers = TriggersConfigSchema.parse({});
+
+    // 1. P0-6 & P1-1: `No active incidents have reached the terminal state (RESOLVED)` -> false; `No active alerts, checkout incident resolved` -> true!
+    {
+      const p06 = parseSocAlertMessage(
+        {
+          message_id: 'om_r38_p06',
+          chat_id: 'oc_soc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_A\nService: checkout\nError: Timeout\nStatus: No active incidents have reached the terminal state (RESOLVED)',
+          create_time: 1000,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(p06.recovered, false, 'R38 P0-6: parenthesized (RESOLVED) inside negated predicate MUST stay recovered=false');
+
+      const p11 = parseSocAlertMessage(
+        {
+          message_id: 'om_r38_p11',
+          chat_id: 'oc_soc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_A\nService: checkout\nStatus: No active alerts, checkout incident resolved',
+          create_time: 1001,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(p11.recovered, true, 'R38 P1-1: No active alerts, checkout incident resolved MUST parse as recovered=true');
+    }
+
+    // 2. P0-8: Original `1d242a7` schema (ledger table WITHOUT `record_kind` or `claim_status` columns) upgrades cleanly!
+    {
+      const origDbPath = join(tmp, 'orig-1d242a7.sqlite');
+      const rawDb = new DatabaseSync(origDbPath);
+      rawDb.exec(`
+        CREATE TABLE ledger (
+          id TEXT PRIMARY KEY,
+          thread_key TEXT,
+          choice TEXT,
+          ops TEXT,
+          payload_sha TEXT,
+          idem_key TEXT UNIQUE,
+          via TEXT,
+          decided_at INT,
+          executed_at INT,
+          outcome TEXT,
+          receipt TEXT,
+          undo TEXT
+        );
+      `);
+      rawDb.close();
+      const upgraded = new SpyDb(origDbPath);
+      assert.equal(upgraded.listTables().includes('ledger'), true, 'R38 P0-8: original 1d242a7 ledger schema MUST upgrade without throwing');
+      upgraded.close();
+    }
+
+    // 3. P0-3, P0-4, P0-5, P1-2, P1-3, P1-4, P1-5 & P1-6: SQLite event-journal truthfulness & upgrade invariants!
+    {
+      const dbPath = join(tmp, 'r38-db.sqlite');
+      const customSoc = TriggersConfigSchema.parse({
+        soc: { parser: { recovered: 'CLEARED|已恢复' } },
+      }).soc;
+      let db = new SpyDb(dbPath, { socConfig: customSoc });
+      const gate = new Gate(db, TriggersConfigSchema.parse({ soc: customSoc }));
+      const baseNow = 20_000_000;
+
+      // P0-3: Erroneous parent watermark `300` on `A@100 + B@400 + RESOLVED@300` MUST be cleared to `0`!
+      const fpP03A = gate.computeSocFingerprint({ rule_id: 'R_P03', service: 'svc', error: 'ErrA' });
+      const fpP03B = gate.computeSocFingerprint({ rule_id: 'R_P03', service: 'svc', error: 'ErrB' });
+      const fpP03R = gate.computeSocFingerprint({ rule_id: 'R_P03', service: 'svc', error: '' });
+      db.insertEvent({ source: 'soc', ext_id: 'p03_a', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP03A, score: 6, channel: 'decide', payload: { rule_id: 'R_P03', service: 'svc', error: 'ErrA', received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'p03_b', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP03B, score: 6, channel: 'decide', payload: { rule_id: 'R_P03', service: 'svc', error: 'ErrB', received_at: 400 }, received_at: 400 });
+      db.insertEvent({ source: 'soc', ext_id: 'p03_r', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP03R, score: 6, channel: 'digest', payload: { rule_id: 'R_P03', service: 'svc', error: '', recovered: true, raw_text: 'Rule: R_P03\nService: svc\nStatus: CLEARED', received_at: 300 }, received_at: 300 });
+      db.recordRuleServiceRecoveryWatermark('R_P03', 'svc', 300, 300);
+
+      // P0-4: False error-less recovery `@300` followed by victim `C@250` stored as `soc_alert_stale` -> upgrade MUST revive `C@250`!
+      const fpP04False = gate.computeSocFingerprint({ rule_id: 'R_P04', service: 'svc', error: '' });
+      const fpP04Victim = gate.computeSocFingerprint({ rule_id: 'R_P04', service: 'svc', error: 'ErrVictim' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p04_false300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP04False, score: 6, channel: 'digest',
+        payload: { rule_id: 'R_P04', service: 'svc', error: '', recovered: true, raw_text: 'Rule: R_P04\nService: svc\nStatus: No active incidents have reached the terminal state (CLEARED)', received_at: 300 }, received_at: 300,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p04_vic250', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert_stale', fp: fpP04Victim, score: 18, channel: 'interrupt',
+        payload: { rule_id: 'R_P04', service: 'svc', error: 'ErrVictim', recovered: false, is_p0: true, rate_per_min: 150, received_at: 250 }, received_at: 250,
+      });
+      db.recordRuleServiceRecoveryWatermark('R_P04', 'svc', 300, 300);
+
+      // P0-5: Rate `1` `@400`, rejected exact recovery `@300` (journaled as `soc_recovered`), delayed rate `150` `@250` -> restart MUST keep `(0, true, 150)`!
+      const fpP05 = gate.computeSocFingerprint({ rule_id: 'R_P05', service: 'svc', error: 'Timeout' });
+      db.insertEvent({ source: 'soc', ext_id: 'p05_400', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP05, score: 6, channel: 'decide', payload: { rule_id: 'R_P05', service: 'svc', error: 'Timeout', recovered: false, is_p0: false, rate_per_min: 1, received_at: 400 }, received_at: 400 });
+      db.insertEvent({ source: 'soc', ext_id: 'p05_rec300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP05, score: 6, channel: 'digest', payload: { rule_id: 'R_P05', service: 'svc', error: 'Timeout', recovered: true, raw_text: 'Rule: R_P05\nService: svc\nError: Timeout\nStatus: CLEARED', received_at: 300 }, received_at: 300 });
+      db.insertEvent({ source: 'soc', ext_id: 'p05_250', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP05, score: 18, channel: 'interrupt', payload: { rule_id: 'R_P05', service: 'svc', error: 'Timeout', recovered: false, is_p0: true, rate_per_min: 150, received_at: 250 }, received_at: 250 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 1, ?, ?, ?, NULL, 1, 0, 400, 0, 1)`,
+      ).run(fpP05, baseNow + 5000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_P05', service: 'svc', error: 'Timeout', recovered: false, is_p0: true, rate_per_min: 150, received_at: 400 }));
+
+      // P1-2: False recovery `@200` followed in ingestion order by GENUINE exact recovery `@200` -> `recovered_at` MUST stay non-null!
+      const fpP12 = gate.computeSocFingerprint({ rule_id: 'R_P12', service: 'svc', error: 'Timeout' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p12_false200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP12, score: 6, channel: 'digest',
+        payload: { rule_id: 'R_P12', service: 'svc', error: 'Timeout', recovered: true, raw_text: 'Rule: R_P12\nService: svc\nError: Timeout\nStatus: No active incidents on status.example.com have been resolved', received_at: 200 }, received_at: 200,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p12_true200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP12, score: 6, channel: 'digest',
+        payload: { rule_id: 'R_P12', service: 'svc', error: 'Timeout', recovered: true, raw_text: 'Rule: R_P12\nService: svc\nError: Timeout\nStatus: CLEARED', received_at: 200 }, received_at: 200,
+      });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, NULL, 200, 1, 0, 200, 200)`,
+      ).run(fpP12, baseNow, baseNow);
+
+      // P1-3: Legacy `A@100`, error-less recovery `@300`, delayed `A@200` leaving `A` active -> MUST retire `A`!
+      const fpP13 = gate.computeSocFingerprint({ rule_id: 'R_P13', service: 'svc', error: 'ErrA' });
+      const fpP13R = gate.computeSocFingerprint({ rule_id: 'R_P13', service: 'svc', error: '' });
+      db.insertEvent({ source: 'soc', ext_id: 'p13_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP13, score: 6, channel: 'decide', payload: { rule_id: 'R_P13', service: 'svc', error: 'ErrA', received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'p13_rec300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP13R, score: 6, channel: 'digest', payload: { rule_id: 'R_P13', service: 'svc', error: '', recovered: true, raw_text: 'Rule: R_P13\nService: svc\nStatus: CLEARED', received_at: 300 }, received_at: 300 });
+      db.insertEvent({ source: 'soc', ext_id: 'p13_200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP13, score: 6, channel: 'decide', payload: { rule_id: 'R_P13', service: 'svc', error: 'ErrA', received_at: 200 }, received_at: 200 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 2, 0, 200, 0)`,
+      ).run(fpP13, baseNow - 1000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_P13', service: 'svc', error: 'ErrA', received_at: 200 }));
+
+      // P1-4: Healthy Gen 2 in `group_wait` while Gen 1's recovery digest card is still open -> restart MUST keep `episode_gen === 2`!
+      const fpP14 = gate.computeSocFingerprint({ rule_id: 'R_P14', service: 'svc', error: 'ErrG2' });
+      db.insertEvent({ source: 'soc', ext_id: 'p14_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP14, score: 6, channel: 'decide', payload: { rule_id: 'R_P14', service: 'svc', error: 'ErrG2', received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'p14_rec200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP14, score: 6, channel: 'digest', payload: { rule_id: 'R_P14', service: 'svc', error: 'ErrG2', recovered: true, raw_text: 'Rule: R_P14\nService: svc\nError: ErrG2\nStatus: CLEARED', received_at: 200 }, received_at: 200 });
+      const g2Ev = db.insertEvent({ source: 'soc', ext_id: 'p14_400', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP14, score: 6, channel: 'decide', payload: { rule_id: 'R_P14', service: 'svc', error: 'ErrG2', received_at: 400 }, received_at: 400 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 2, 0, 400, 200, ?)`,
+      ).run(fpP14, baseNow + 30_000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_P14', service: 'svc', error: 'ErrG2', received_at: 400 }), g2Ev.id ?? 0);
+      db.upsertCard({
+        thread_key: `soc:${fpP14}`, job_id: null, type: 'report', channel: 'digest', lines: ['🟢 Gen 1 已恢复'], buttons: [], links: {},
+        codex_thread: null, payload_sha: 'sha_g1', state: 'open', feishu_msg_id: null, grant_offer: false,
+        detail: { scenario: 's2_soc', alert_fp: fpP14, alert_recovered: true, episode_gen: 1, recovery_gen: 1 }, updated_at: baseNow,
+      });
+
+      // P1-5: Legacy `episode_event_floor_id = 0` with `@100 -> rec@200 -> Gen 2 P0 @300 -> cooldown expiry -> Gen 3 rate-1 @500` MUST stay non-P0!
+      const fpP15 = gate.computeSocFingerprint({ rule_id: 'R_P15', service: 'svc', error: 'ErrClamp' });
+      db.insertEvent({ source: 'soc', ext_id: 'p15_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP15, score: 6, channel: 'decide', payload: { rule_id: 'R_P15', service: 'svc', error: 'ErrClamp', recovered: false, is_p0: false, rate_per_min: 1, received_at: 100 }, received_at: 100 });
+      db.insertEvent({ source: 'soc', ext_id: 'p15_rec200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP15, score: 6, channel: 'digest', payload: { rule_id: 'R_P15', service: 'svc', error: 'ErrClamp', recovered: true, raw_text: 'Rule: R_P15\nService: svc\nError: ErrClamp\nStatus: CLEARED', received_at: 200 }, received_at: 200 });
+      db.insertEvent({ source: 'soc', ext_id: 'p15_300', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP15, score: 18, channel: 'interrupt', payload: { rule_id: 'R_P15', service: 'svc', error: 'ErrClamp', recovered: false, is_p0: true, rate_per_min: 150, received_at: 300 }, received_at: 300 });
+      db.insertEvent({ source: 'soc', ext_id: 'p15_500', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP15, score: 6, channel: 'decide', payload: { rule_id: 'R_P15', service: 'svc', error: 'ErrClamp', recovered: false, is_p0: false, rate_per_min: 1, received_at: 500 }, received_at: 500 });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+         VALUES (?, 's2_soc', ?, NULL, NULL, 0, ?, ?, ?, NULL, 3, 0, 500, 200, 0)`,
+      ).run(fpP15, baseNow + 10_000, baseNow, baseNow, JSON.stringify({ rule_id: 'R_P15', service: 'svc', error: 'ErrClamp', recovered: false, is_p0: false, rate_per_min: 1, received_at: 500 }));
+
+      // P1-6: Custom `Status: CLEARED` + `Details: RESOLVED by operator` persisted without `triggers.yaml` on disk!
+      const fpP16 = gate.computeSocFingerprint({ rule_id: 'R_P16', service: 'svc', error: 'ErrCustom' });
+      db.insertEvent({ source: 'soc', ext_id: 'p16_100', chat_id: 'oc', sender_id: 'soc', kind: 'soc_alert', fp: fpP16, score: 6, channel: 'decide', payload: { rule_id: 'R_P16', service: 'svc', error: 'ErrCustom', received_at: 100 }, received_at: 100 });
+      db.insertEvent({
+        source: 'soc', ext_id: 'p16_rec200', chat_id: 'oc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP16, score: 6, channel: 'digest',
+        payload: { rule_id: 'R_P16', service: 'svc', error: 'ErrCustom', recovered: true, raw_text: 'Rule: R_P16\nService: svc\nError: ErrCustom\nStatus: CLEARED\nDetails: RESOLVED by operator', received_at: 200 }, received_at: 200,
+      });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, NULL, 200, 1, 0, 100, 200)`,
+      ).run(fpP16, baseNow, baseNow);
+
+      db.close();
+      // Reopen WITHOUT passing `opts` -> persisted `soc:parser_config` in `cursors` still preserves `CLEARED`!
+      db = new SpyDb(dbPath);
+
+      assert.equal(db.getRuleServiceRecoveryWatermark('R_P03', 'svc'), 0, 'R38 P0-3: erroneous parent watermark 300 MUST clear to 0');
+      assert.equal(db.getEventByExtId('p04_vic250')?.kind, 'soc_alert', 'R38 P0-4: false-recovery victim MUST revive to soc_alert');
+      assert.equal(db.getFingerprint(fpP04Victim)?.recovered_at, null, 'R38 P0-4: revived victim fingerprint MUST exist and be active');
+
+      const p05Rec = db.getFingerprint(fpP05)!;
+      assert.equal(p05Rec.max_recovered_at, 0, 'R38 P0-5: rejected older recovery MUST NOT set max_recovered_at');
+      assert.equal(p05Rec.payload?.is_p0, true, 'R38 P0-5: P0 peak MUST survive restart');
+      assert.equal(p05Rec.payload?.rate_per_min, 150);
+
+      assert.notEqual(db.getFingerprint(fpP12)?.recovered_at, null, 'R38 P1-2: later genuine recovery at same timestamp MUST keep recovered_at');
+      assert.equal(db.listDueFingerprints(baseNow + 60_000).some((f) => f.fp === fpP13), false, 'R38 P1-3: stale legacy firing MUST be retired');
+      assert.equal(db.getFingerprint(fpP14)?.episode_gen, 2, 'R38 P1-4: healthy Gen-2 group_wait MUST NOT increment to Gen 3 on restart');
+      assert.equal(db.getCard(`soc:${fpP14}`)?.state, 'open', 'R38 P1-4: Gen 1 recovery digest card stays open until Gen 2 card replaces it');
+      assert.equal(db.getFingerprint(fpP15)?.payload?.is_p0, false, 'R38 P1-5: Gen 3 non-P0 MUST NOT inherit Gen 2 P0 peak');
+      assert.equal(db.getFingerprint(fpP15)?.payload?.rate_per_min, 1);
+      assert.notEqual(db.getFingerprint(fpP16)?.recovered_at, null, 'R38 P1-6: custom CLEARED recovery MUST stay recovered across reopen');
+
+      // P1-10: Late send receipt from recovered Gen 1 patches `old_msg_g1` with compensating collapsed/recovered state!
+      const bus = new EventBus();
+      const compensatingPatches: Array<{ mid: string; state: string; recovered?: boolean }> = [];
+      const cs = new CardStore(db, bus, {
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'om_g2' }; },
+          async patchCard(mid, c) {
+            compensatingPatches.push({ mid, state: c.state, recovered: c.detail.alert_recovered });
+            return true;
+          },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+      const g1 = cs.upsertSync({
+        thread_key: 'soc:r38_p110', type: 'report', channel: 'interrupt', lines: ['G1 Live'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1 },
+      });
+      const g1Ep = cs.getRemoteBindingEpoch('soc:r38_p110');
+      cs.upsertSync({
+        thread_key: 'soc:r38_p110', type: 'report', channel: 'digest', lines: ['G1 Rec'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 1, alert_recovered: true },
+      });
+      cs.upsertSync({
+        thread_key: 'soc:r38_p110', type: 'report', channel: 'interrupt', lines: ['G2 Live'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: false },
+      });
+      cs.attachFeishuMessage('soc:r38_p110', 'old_msg_g1', g1.payload_sha, 1, g1Ep);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(cs.get('soc:r38_p110')?.feishu_msg_id, null, 'R38 P1-10: G2 MUST keep feishu_msg_id=null');
+      assert.equal(
+        compensatingPatches.some((p) => p.mid === 'old_msg_g1' && p.recovered === true),
+        true,
+        'R38 P1-10: late G1 send receipt MUST trigger compensating recovered patch on old_msg_g1',
+      );
+
+      db.close();
+    }
+
+    // 4. P0-1, P0-2, P1-7 & P1-8: FeishuSensor causal SOC recovery guard, same-ms descending tie order, `retry_msgs` + fair gap budget, and 401-chat rotation!
+    {
+      // P0-1 & P0-2: Failed firing B blocks premature error-less recovery R in same poll, AND descending tie `[om_a_new (firing), om_z_old (recovery)]` runs recovery FIRST!
+      const p01Order: string[] = [];
+      let failBOnce = true;
+      const p01Cursors = new Map<string, string>();
+      const p01Sensor = new FeishuSensor({
+        triggers: { ...defaultTriggers, soc: { ...defaultTriggers.soc, chats: ['oc_p01'] } },
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [{ chat_id: 'oc_p01', chat_type: 'group', last_message_time: '999999' }] } }), stderr: '' };
+            }
+            if (args.includes('+chat-messages-list')) {
+              // Descending newest-first page: R@300, B@200, plus tied [om_a_new (firing @100), om_z_old (recovery @100)]!
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      { message_id: 'om_R_300', chat_id: 'oc_p01', sender: { id: 'ou_s', sender_type: 'bot' }, create_time: '300000', body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_TIE\nService: auth\nStatus: RESOLVED' }) } },
+                      { message_id: 'om_B_200', chat_id: 'oc_p01', sender: { id: 'ou_s', sender_type: 'bot' }, create_time: '200000', body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_TIE\nService: auth\nError: ErrB\nStatus: FIRING' }) } },
+                      { message_id: 'om_a_new', chat_id: 'oc_p01', sender: { id: 'ou_s', sender_type: 'bot' }, create_time: '100000', body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_TIE\nService: auth\nError: ErrA\nStatus: FIRING' }) } },
+                      { message_id: 'om_z_old', chat_id: 'oc_p01', sender: { id: 'ou_s', sender_type: 'bot' }, create_time: '100000', body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_TIE\nService: auth\nError: ErrA\nStatus: RESOLVED' }) } },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => p01Cursors.get(k) ?? null,
+          setCursor: (k, v) => { p01Cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: async (al) => {
+            if (al.message_id === 'om_B_200' && failBOnce) {
+              failBOnce = false;
+              throw new Error('transient_insert_error_B');
+            }
+            p01Order.push(al.message_id);
+          },
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await p01Sensor.pollChats();
+      // Poll 1: om_z_old BEFORE om_a_new (P0-2!), om_B_200 throws, so om_R_300 MUST NOT run yet (P0-1!)
+      assert.deepEqual(p01Order, ['om_z_old', 'om_a_new'], 'R38 P0-1 & P0-2: older tied recovery runs before newer tied firing, and failed B defers R');
+      await p01Sensor.pollChats();
+      assert.deepEqual(p01Order, ['om_z_old', 'om_a_new', 'om_B_200', 'om_R_300'], 'R38 P0-1: on retry B commits BEFORE R');
+
+      // P1-7 & P1-8: 401 chats (configured SOC chat at #401) + 300 messages where handler `200` throws repeatedly -> message `1` STILL delivered on Poll 2!
+      const p17Delivered = new Set<number>();
+      const p17Cursors = new Map<string, string>();
+      const p17Sensor = new FeishuSensor({
+        triggers: { ...defaultTriggers, soc: { ...defaultTriggers.soc, chats: ['oc_chat_401'] } },
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              const ptIdx = args.indexOf('--page-token');
+              const pt = ptIdx >= 0 ? args[ptIdx + 1]! : null;
+              const pageNum = pt ? Number(pt.slice(2)) : 1;
+              const startChat = (pageNum - 1) * 20 + 1;
+              const endChat = Math.min(401, startChat + 19);
+              const items = [];
+              for (let c = startChat; c <= endChat; c++) {
+                items.push({ chat_id: `oc_chat_${c}`, chat_type: 'group', last_message_time: '999999' });
+              }
+              return {
+                code: 0,
+                stdout: JSON.stringify({ data: { has_more: endChat < 401, page_token: endChat < 401 ? `cp${pageNum + 1}` : undefined, items } }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages-list')) {
+              const cid = args[args.indexOf('--chat-id') + 1];
+              if (cid !== 'oc_chat_401') {
+                return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+              }
+              const ptIdx = args.indexOf('--page-token');
+              const pt = ptIdx >= 0 ? args[ptIdx + 1]! : null;
+              const startId = pt && pt.startsWith('below_') ? Number(pt.slice(6)) - 1 : 300;
+              const items = [];
+              for (let id = startId; id >= Math.max(1, startId - 49); id--) {
+                items.push({
+                  message_id: `om_${id}`,
+                  chat_id: 'oc_chat_401',
+                  sender: { id: 'ou_s', sender_type: 'bot' },
+                  create_time: String(id * 1000),
+                  body: { content: JSON.stringify({ text: `Rule: RC_BLOCK_${id}\nService: auth\nError: E\nStatus: FIRING` }) },
+                });
+              }
+              const lastId = items.length > 0 ? Number(items[items.length - 1]!.message_id.slice(3)) : 1;
+              return {
+                code: 0,
+                stdout: JSON.stringify({ data: { has_more: lastId > 1, page_token: lastId > 1 ? `below_${lastId}` : undefined, items } }),
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => p17Cursors.get(k) ?? null,
+          setCursor: (k, v) => { p17Cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: async (al) => {
+            const n = Number(al.message_id.slice(3));
+            if (n === 200) throw new Error('persistent_200_failure');
+            p17Delivered.add(n);
+          },
+          onMeegoPush: () => {},
+          onReplyMessage: () => {},
+        },
+      });
+      await p17Sensor.pollChats();
+      assert.equal(p17Delivered.has(300), true, 'R38 P1-8: 401st configured SOC chat MUST be polled on Poll 1');
+      await p17Sensor.pollChats();
+      assert.equal(p17Delivered.has(1), true, 'R38 P1-7: message 1 MUST be delivered on Poll 2 even while handler 200 keeps failing');
+      assert.equal(p17Delivered.size, 299);
+    }
+
+    // 5. P0-7, P1-9 & P1-11: End-to-end `createSpyRuntime` verification!
+    {
+      let curNow = Date.parse('2026-11-28T10:00:00+08:00');
+      const rtDir = join(tmp, 'rt-r38');
+      const patchedOnFeishu: Array<{ mid: string; lines: string[] }> = [];
+      let dmPhase: 'cap_hit' | 'self_old_gap' = 'cap_hit';
+      const rt = createSpyRuntime({
+        stateDir: rtDir,
+        acquireLock: false,
+        selfUserId: 'ou_me',
+        now: () => curNow,
+        repos: ReposConfigSchema.parse({ services: [] }),
+        triggers: TriggersConfigSchema.parse({
+          budget: { codex_runs_per_day: 1 },
+          soc: { chats: ['oc_soc_rt'], group_wait_s: 0, cooldown_min: 60 },
+          feishu: { boss: ['ou_boss'] },
+        }),
+        codexRunner: {
+          async exec<T = unknown>() {
+            return {
+              ok: true,
+              threadId: 'th_rt',
+              output: { kind: 'ready', conclusion: '结论', draft: '好的马上看', evidence: ['e1'], follow_up_eta: '', follow_up_title: '' } as unknown as T,
+              rawText: '{}',
+            };
+          },
+          async resume<T = unknown>() {
+            return { ok: true, threadId: 'th_rt', output: null as T | null, rawText: '' };
+          },
+        },
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'om_soc_g1' }; },
+          async patchCard(mid, card) { patchedOnFeishu.push({ mid, lines: [...card.lines] }); return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+        commandRunner: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      { chat_id: 'oc_dm_cap', chat_type: 'p2p', last_message_time: String(curNow) },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages-list')) {
+              const cid = args[args.indexOf('--chat-id') + 1];
+              if (cid === 'oc_dm_cap') {
+                const items =
+                  dmPhase === 'cap_hit'
+                    ? [
+                        {
+                          message_id: 'om_dm_300',
+                          chat_id: 'oc_dm_cap',
+                          chat_type: 'p2p',
+                          sender: { id: 'ou_boss', name: 'Boss', sender_type: 'user' },
+                          create_time: '300000',
+                          body: { content: JSON.stringify({ text: '这个方案请拍板确认一下？' }) },
+                        },
+                      ]
+                    : [
+                        {
+                          message_id: 'om_self_1',
+                          chat_id: 'oc_dm_cap',
+                          chat_type: 'p2p',
+                          sender: { id: 'ou_me', name: 'Me', sender_type: 'user' },
+                          create_time: '1000',
+                          body: { content: JSON.stringify({ text: '很久以前的消息' }) },
+                        },
+                      ];
+                return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items } }), stderr: '' };
+              }
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+      });
+
+      // Exhaust today's cap (1/1)
+      rt.gate.consumeCodexRun('seed', curNow);
+      await rt.tick();
+      assert.notEqual(rt.db.getEventByExtId('om_dm_300'), null, 'R38 P0-7: event MUST be persisted even when daily_codex_cap is reached');
+      assert.equal(rt.db.listJobs({ state: 'queued' }).some((j) => j.scenario === 's1_reply'), true, 'R38 P0-7: S1 job MUST be durably queued when cap is reached');
+
+      // Advance to tomorrow -> `tick()` sweeps and executes the queued DM job, opening the reply card!
+      curNow += 24 * 3600 * 1000;
+      await rt.tick();
+      await rt.flushPending();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(rt.cards.get('feishu:oc_dm_cap')?.state, 'open', 'R38 P0-7: next-day tick MUST execute queued DM job and open card');
+
+      // P1-11: Deliver historical self-message `om_self_1` (`create_time = 1000 < 300_000`) -> card MUST stay open!
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_self_1',
+        chat_id: 'oc_dm_cap',
+        chat_type: 'p2p',
+        sender_id: 'ou_me',
+        sender_name: 'Me',
+        sender_type: 'user',
+        text: '早期消息',
+        create_time: 1000,
+      });
+      assert.equal(rt.cards.get('feishu:oc_dm_cap')?.state, 'open', 'R38 P1-11: historical self-reply older than card anchor MUST NOT collapse card');
+      void dmPhase;
+
+      // P1-9: Leave Gen 1 SOC card open with `om_soc_g1`, claim Gen 2, then merge a rate-150 P0 -> MUST NOT patch `om_soc_g1` with Gen 1 diagnosis!
+      const fpP19 = rt.gate.computeSocFingerprint({ rule_id: 'RULE_P19', service: 'unmatched-svc', error: 'Boom' });
+      await rt.cards.upsert({
+        thread_key: `soc:${fpP19}`,
+        type: 'report',
+        channel: 'decide',
+        lines: ['Gen 1 Diagnosis', 'ev', 'done', 'act', 'why'],
+        buttons: [],
+        feishu_msg_id: 'om_soc_g1',
+        detail: { scenario: 's2_soc', alert_fp: fpP19, episode_gen: 1 },
+      });
+      // Claim Gen 2 on fingerprint directly (`episode_gen = 2, inflight_job = 'j_g2'`) before worker publishes Gen 2 card
+      rt.db.startFingerprintEpisode(fpP19, 's2_soc', null, curNow, { rule_id: 'RULE_P19', service: 'unmatched-svc', error: 'Boom', received_at: curNow });
+      rt.db.startFingerprintEpisode(fpP19, 's2_soc', null, curNow + 1, { rule_id: 'RULE_P19', service: 'unmatched-svc', error: 'Boom', received_at: curNow + 1 });
+      rt.db.claimFingerprint(fpP19, 'j_g2', curNow + 1, 's2_soc', { rule_id: 'RULE_P19', service: 'unmatched-svc', error: 'Boom', received_at: curNow + 1 });
+      patchedOnFeishu.length = 0;
+      await rt.feishuSensor.processMessage({
+        message_id: 'om_p19_merge_g2',
+        chat_id: 'oc_soc_rt',
+        chat_type: 'group',
+        sender_id: 'ou_soc',
+        sender_name: 'SOC',
+        sender_type: 'bot',
+        text: 'Rule: RULE_P19\nService: unmatched-svc\nError: Boom\nRate: 150/min\nStatus: FIRING',
+        create_time: curNow + 2,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(
+        patchedOnFeishu.some((p) => p.mid === 'om_soc_g1'),
+        false,
+        'R38 P1-9: Gen 2 merge MUST NOT patch Gen 1 remote card om_soc_g1',
+      );
+
+      await rt.stop();
+    }
+
+    // 6. P1-12: External `SIGINT` (`code = 130`) arriving before/during `stopEar()` MUST mark `partialCapture = true`!
+    {
+      let triggerChildExit!: (code: number | null, signal: NodeJS.Signals | null) => void;
+      let resolveExit!: () => void;
+      const waitForExit = new Promise<void>((r) => { resolveExit = r; });
+      const mr12 = new MeetingJobRunner({
+        triggers: defaultTriggers,
+        meetingsDir: tmp,
+        codex: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        ports: {
+          upsertCard: (c) => ({ ...c, payload_sha: 's', state: 'open', updated_at: Date.now() }) as never,
+          spawnEar: (p) => {
+            triggerChildExit = (c, s) => {
+              p.onExit?.(c, s);
+              resolveExit();
+            };
+            return {
+              pid: 54321,
+              waitForExit,
+              kill: () => {
+                // Simulate recorder already draining from earlier external SIGINT -> exits 130 after stopEar() sends SIGTERM!
+                setImmediate(() => triggerChildExit(130, null));
+              },
+            };
+          },
+        },
+      });
+      mr12.startEarCapture('mtg_r38_p112');
+      const stopRes12 = await mr12.stopEar('mtg_r38_p112');
+      assert.equal(stopRes12.partialCapture, true, 'R38 P1-12: exit 130 (SIGINT) during stopEar() MUST set partialCapture=true');
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

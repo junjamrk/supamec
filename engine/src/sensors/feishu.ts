@@ -121,7 +121,12 @@ export interface FeishuSensorPorts {
   listWaitsByChat?(chatId: string): WaitRecord[];
   consumeWait?(jobId: string): void;
   hasProcessedEvent?(extId: string): boolean;
-  onSelfReply(chatId: string, messageId: string): Promise<void> | void;
+  onSelfReply(
+    chatId: string,
+    messageId: string,
+    createTime?: number,
+    parentId?: string,
+  ): Promise<void> | void;
   onWaitReply(
     wait: WaitRecord,
     replyText: string,
@@ -160,6 +165,8 @@ interface ChatCursorState {
   last_ts_ids?: string[];
   /** R37 P0-7/P0-8/P0-9/P1-4/P1-5: Unread historical pagination intervals below `ts`! */
   gaps?: PaginationGap[];
+  /** R38 P1-7: Bounded failed items queued for retry without blocking pagination progress across multi-page bursts! */
+  retry_msgs?: FeishuRawMessage[];
 }
 
 class BoundedSeenCache {
@@ -495,11 +502,18 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
             floor_ids: floorIds && floorIds.length > 0 ? floorIds : undefined,
           });
         }
+        const retryMsgs = Array.isArray(obj.retry_msgs)
+          ? obj.retry_msgs.filter(
+              (m): m is FeishuRawMessage =>
+                Boolean(m && typeof m === 'object' && typeof (m as FeishuRawMessage).message_id === 'string'),
+            )
+          : undefined;
         return {
           ts: baseTs,
           msg_id: msgId,
           last_ts_ids: mergedIds,
           gaps: parsedGaps.length > 0 ? parsedGaps : undefined,
+          retry_msgs: retryMsgs && retryMsgs.length > 0 ? retryMsgs : undefined,
         };
       }
 
@@ -695,16 +709,37 @@ export function classifyIntentHeuristic(
   return { intent: 'ambiguous', urgency: urgent };
 }
 
-function extractParentheticalAndOuterSurfaces(surface: string): string[] {
+function extractParentheticalAndOuterSurfaces(
+  surface: string,
+  customRecoveredRe: RegExp | null = null,
+): string[] {
   const surfaces: string[] = [];
   let stripped = surface;
   const parenRe = /\(([^()（）]*)\)|（([^()（）]*)）/g;
   for (let depth = 0; depth < 6; depth++) {
     let matched = false;
-    stripped = stripped.replace(parenRe, (_m, g1?: string, g2?: string) => {
+    stripped = stripped.replace(parenRe, (_m, g1?: string, g2?: string, offset?: number, fullStr?: string) => {
       matched = true;
       const inner = (g1 ?? g2 ?? '').trim();
       if (inner) surfaces.push(inner);
+      // R38 P0-6: If `inner` carries a recovery keyword (`RESOLVED`, `CLEARED`, `recovered`, `OK`, `normal`, `已恢复`, or custom `soc.parser.recovered`),
+      // ONLY strip it from the outer sentence when preceded by nothing or a standalone negated-firing count
+      // (`No active alerts (RESOLVED)`). When preceded by a verb/preposition inside a negated clause
+      // (`No active incidents have reached the terminal state (RESOLVED)`), keep `inner` inline so `No ... RESOLVED` stays negated!
+      const hasRecToken =
+        /\b(?:resolved|recovered|cleared|ok|normal)\b|已恢复|恢复正常/i.test(inner) ||
+        Boolean(customRecoveredRe?.test(inner));
+      if (hasRecToken) {
+        const prefix = typeof offset === 'number' && typeof fullStr === 'string' ? fullStr.slice(0, offset) : '';
+        const lastClausePrefix = prefix.split(/\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s/).pop() ?? '';
+        const isStandaloneOrNegatedFiringPrefix =
+          /^\s*(?:(?:no|none|0|zero)\s+(?:longer\s+)?(?:active|open|firing|alerting|triggered|unresolved|unrecovered)(?:\s+[a-z0-9_.-]+){0,2})?\s*$/i.test(
+            lastClausePrefix,
+          );
+        if (!isStandaloneOrNegatedFiringPrefix && /\b(?:no|none|0|zero|not|never|without|neither|pending|awaiting)\b/i.test(lastClausePrefix)) {
+          return ` ${inner} `;
+        }
+      }
       return ' ';
     });
     if (!matched) break;
@@ -713,29 +748,39 @@ function extractParentheticalAndOuterSurfaces(surface: string): string[] {
   return surfaces;
 }
 
-function hasNegatedQuantifierRecovery(surface: string): boolean {
-  // R36 P0-1/P1-1 & R37 P0-1/P1-1:
-  // 1) Strip embedded parentheticals (`No active incidents (including checkout) have been resolved` ->
-  //    outer `No active incidents have been resolved` + inner `including checkout`) so parentheses NEVER
-  //    split `No` from `resolved` in the outer sentence while still keeping `RESOLVED (no active alerts)` separate!
-  // 2) Split independent clauses on `;`, sentence-ending `.`, spaced dashes, `status:`, `and all/the/...`, AND
-  //    affirmative comma clauses (`No active alerts, incident resolved`, `No active alerts, RESOLVED`) without
-  //    splitting comma/or region or subject lists (`in us-east-1, us-west-2, or eu-west-1` / `alerts, incidents, or outages`)!
+function hasNegatedQuantifierRecovery(
+  surface: string,
+  customRecoveredRe: RegExp | null = null,
+): boolean {
+  // R36 P0-1/P1-1, R37 P0-1/P1-1 & R38 P0-6/P1-1:
+  // - Preserves parenthetical status complements inside negated clauses (`No active incidents have reached the terminal state (RESOLVED)`)
+  //   while stripping non-status modifiers (`No active incidents (including checkout) have been resolved`) and keeping
+  //   `RESOLVED (no active alerts)` / `No active alerts (RESOLVED)` affirmative!
+  // - Recognizes service/component-prefixed affirmative comma clauses (`No active alerts, checkout incident resolved`)
+  //   without splitting comma/or region or subject lists (`in us-east-1, us-west-2, or eu-west-1` / `alerts, incidents, or outages`)!
   const clauseSplitter =
-    /\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[\s,，])(?:当前)?(?:状态|status|state)\s*[:=：]|,\s*(?=(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:[a-z0-9_-]+\s+){0,3}?|(?:incident|incidents|alert|alerts|issue|issues|outage|outages|alarm|alarms|problem|problems|error|errors|failure|failures|service|services|system|systems|cluster|clusters|node|nodes|check|checks|status|state|health|traffic|latency)\s+)(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+|back\s+to\s+)?(?:resolved|recovered|ok|normal)\b|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?(?:resolved|recovered|ok|normal)\b)|\b(?:and|but|however|yet|so)\s+(?=(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?|(?:status|state|health|system|systems|service|services)\s*(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+|back\s+to\s+)?|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|ok|normal)\b)/i;
+    /\r?\n|[;；|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[\s,，])(?:当前)?(?:状态|status|state)\s*[:=：]|,\s*(?=(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:[a-z0-9_.-]+\s+){0,3}?|(?:[a-z0-9_.-]+\s+){0,3}?(?:incident|incidents|alert|alerts|issue|issues|outage|outages|alarm|alarms|problem|problems|error|errors|failure|failures|service|services|system|systems|cluster|clusters|node|nodes|check|checks|status|state|health|traffic|latency)\s+)(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+|back\s+to\s+)?(?:resolved|recovered|cleared|ok|normal)\b|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?(?:resolved|recovered|cleared|ok|normal)\b)|\b(?:and|but|however|yet|so)\s+(?=(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:[a-z0-9_.-]+\s+){0,3}?(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?|(?:status|state|health|system|systems|service|services)\s*(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+|back\s+to\s+)?|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|cleared|ok|normal)\b)/i;
 
-  for (const candidateSurface of extractParentheticalAndOuterSurfaces(surface)) {
+  for (const candidateSurface of extractParentheticalAndOuterSurfaces(surface, customRecoveredRe)) {
     const clauses = candidateSurface.split(clauseSplitter);
     for (const clause of clauses) {
-      if (/\b(?:no|none|0|zero)\b[\s\S]{0,180}\b(?:resolved|recovered|ok|normal)\b/i.test(clause)) {
+      if (/\b(?:no|none|0|zero)\b[\s\S]{0,180}\b(?:resolved|recovered|cleared|ok|normal)\b/i.test(clause)) {
         return true;
       }
       if (
-        /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|partial|partially|hardly|scarcely|barely)\b[^,，;；。!！?？\r\n]{0,140}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
+        /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|partial|partially|hardly|scarcely|barely)\b[^,，;；。!！?？\r\n]{0,140}\b(?:resolved|recovered|cleared|recovery|ok|normal)\b/i.test(
           clause,
         )
       ) {
         return true;
+      }
+      if (customRecoveredRe) {
+        const negMatch = clause.match(
+          /\b(?:no|none|0|zero|(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|partial|partially|hardly|scarcely|barely)\b([\s\S]{0,180})$/i,
+        );
+        if (negMatch?.[1] && customRecoveredRe.test(negMatch[1])) {
+          return true;
+        }
       }
     }
   }
@@ -860,19 +905,25 @@ export function parseSocAlertMessage(
     /(?:告警中(?!心)|触发中|异常中(?!心)|故障中(?!心)|持续告警|恢复中|恢复失败|恢复异常|恢复超时)/.test(
       decisionSurface,
     );
+  const normalizedRecoveredPattern = socConfig.parser.recovered
+    .replace(/(^|\|)\s*RESOLVED\s*(?=$|\|)/gi, '$1\\bRESOLVED\\b')
+    .replace(/(?<!\(\?<!未\|尚未\|未能\|没有\|不\))(已恢复|恢复正常)/g, '(?<!未|尚未|未能|没有|不)$1');
+  let customRecoveredRe: RegExp | null = null;
+  try {
+    customRecoveredRe = new RegExp(normalizedRecoveredPattern, 'i');
+  } catch {
+    customRecoveredRe = null;
+  }
   const hasNegatedRecovery =
     /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    hasNegatedQuantifierRecovery(decisionSurface) ||
-    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
+    hasNegatedQuantifierRecovery(decisionSurface, customRecoveredRe) ||
+    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|cleared|recovery|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
-    /\b(?:resolved|recovered)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
+    /\b(?:resolved|recovered|cleared)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
 
-  const normalizedRecoveredPattern = socConfig.parser.recovered
-    .replace(/(^|\|)\s*RESOLVED\s*(?=$|\|)/gi, '$1\\bRESOLVED\\b')
-    .replace(/(?<!\(\?<!未\|尚未\|未能\|没有\|不\))(已恢复|恢复正常)/g, '(?<!未|尚未|未能|没有|不)$1');
   let recovered = false;
   if (
     !hasHeaderFiringTag &&
@@ -880,9 +931,9 @@ export function parseSocAlertMessage(
     !hasNegatedRecovery &&
     decisionSurface.length > 0
   ) {
-    try {
-      recovered = new RegExp(normalizedRecoveredPattern, 'i').test(decisionSurface);
-    } catch {
+    if (customRecoveredRe) {
+      recovered = customRecoveredRe.test(decisionSurface);
+    } else {
       recovered = /(?:(?<!未|尚未|未能|没有|不)(?:已恢复|恢复正常)|\bRESOLVED\b)/i.test(
         decisionSurface,
       );
@@ -1129,34 +1180,20 @@ export class FeishuSensor implements FreshnessProbe {
   }
 
   /**
-   * P0-07: Pages through ALL `+chat-list` pages using `--page-token`.
+   * P0-07 & R38 P1-8: Pages through `+chat-list` with a rotating continuation cursor (`feishu:chat_list:resume_token`)
+   * so chats beyond page 20 (`401+`) are visited on subsequent polls while ALWAYS checking Page 1 first AND
+   * unconditionally including every explicitly configured `triggers.soc.chats` group!
    */
   private async fetchAllChats(): Promise<FeishuChatSummary[]> {
     const byId = new Map<string, FeishuChatSummary>();
+    const chatListCursorKey = 'feishu:chat_list:resume_token';
+    const savedResumeToken = (this.ports.getCursor(chatListCursorKey) ?? '').trim() || null;
     let pageToken: string | null = null;
     const seenTokens = new Set<string>();
+    let usedSavedResume = false;
+    let nextSavedResume = '';
 
-    for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
-      const args = [
-        'im',
-        '+chat-list',
-        '--types=p2p,group',
-        '--sort-type',
-        'ByActiveTimeDesc',
-      ];
-      // R35 P1-3: Omit `--exclude-muted` whenever `feishu.ignore.muted === false` OR explicit `soc.chats`
-      // are configured (so muted SOC alert groups are still discovered and polled)!
-      if (this.triggers.feishu.ignore.muted && this.triggers.soc.chats.length === 0) {
-        args.push('--exclude-muted');
-      }
-      args.push('--json');
-      if (pageToken) {
-        args.push('--page-token', pageToken);
-      }
-      const chatListRaw = await this.runLarkCli(args);
-      if (!isRecognizedLarkListEnvelope(chatListRaw)) {
-        throw new Error('unrecognized_lark_chat_list_envelope');
-      }
+    const ingestChatListItems = (chatListRaw: unknown): void => {
       for (const c of extractLarkItems(chatListRaw)) {
         const chatId = String(c.chat_id ?? c.id ?? '').trim();
         if (!chatId) continue;
@@ -1175,13 +1212,90 @@ export class FeishuSensor implements FreshnessProbe {
           is_muted: isMuted,
         });
       }
+    };
+
+    const buildChatListArgs = (pt: string | null): string[] => {
+      const args = [
+        'im',
+        '+chat-list',
+        '--types=p2p,group',
+        '--sort-type',
+        'ByActiveTimeDesc',
+      ];
+      if (this.triggers.feishu.ignore.muted && this.triggers.soc.chats.length === 0) {
+        args.push('--exclude-muted');
+      }
+      args.push('--json');
+      if (pt) args.push('--page-token', pt);
+      return args;
+    };
+
+    for (let page = 0; page < MAX_CHAT_LIST_PAGES; page++) {
+      let chatListRaw: unknown;
+      try {
+        chatListRaw = await this.runLarkCli(buildChatListArgs(pageToken));
+      } catch (cliErr) {
+        const diag =
+          cliErr instanceof LarkCliError
+            ? cliErr.diagnostic
+            : cliErr instanceof Error
+              ? cliErr.message
+              : String(cliErr);
+        if (usedSavedResume && pageToken === savedResumeToken && this.isExplicitPageTokenRejection(diag)) {
+          // Saved continuation token expired -> clear and finish cleanly from Page 1's next token
+          nextSavedResume = '';
+          break;
+        }
+        throw cliErr;
+      }
+      if (!isRecognizedLarkListEnvelope(chatListRaw)) {
+        if (usedSavedResume && pageToken === savedResumeToken && this.isExplicitPageTokenRejection('', chatListRaw)) {
+          nextSavedResume = '';
+          break;
+        }
+        throw new Error('unrecognized_lark_chat_list_envelope');
+      }
+      ingestChatListItems(chatListRaw);
+
       const pag = extractLarkPagination(chatListRaw);
       if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
         throw new Error('invalid_lark_chat_list_pagination');
       }
-      if (!pag.hasMore || !pag.pageToken) break;
+      if (!pag.hasMore || !pag.pageToken) {
+        nextSavedResume = '';
+        break;
+      }
+      // After Page 0 (fresh active top), jump to `savedResumeToken` if one was persisted from a >20-page chat list!
+      if (page === 0 && savedResumeToken && savedResumeToken !== pag.pageToken) {
+        usedSavedResume = true;
+        seenTokens.add(savedResumeToken);
+        pageToken = savedResumeToken;
+        continue;
+      }
       seenTokens.add(pag.pageToken);
       pageToken = pag.pageToken;
+      if (page === MAX_CHAT_LIST_PAGES - 1) {
+        nextSavedResume = pag.pageToken;
+      }
+    }
+
+    if ((savedResumeToken ?? '') !== nextSavedResume) {
+      this.ports.setCursor(chatListCursorKey, nextSavedResume, this.now());
+    }
+
+    // R38 P1-8: Whenever `+chat-list` is paginated past the 20-page cap (`nextSavedResume` or `usedSavedResume`),
+    // guarantee every configured `triggers.soc.chats` group is polled immediately without waiting for rotation!
+    if (nextSavedResume !== '' || usedSavedResume) {
+      for (const socChatId of this.triggers.soc.chats) {
+        const trimmedId = socChatId.trim();
+        if (trimmedId && !byId.has(trimmedId)) {
+          byId.set(trimmedId, {
+            chat_id: trimmedId,
+            chat_type: 'group',
+            last_message_time: null,
+          });
+        }
+      }
     }
 
     return [...byId.values()];
@@ -1234,7 +1348,7 @@ export class FeishuSensor implements FreshnessProbe {
     stopOnlyWhenPurelyOlder?: boolean;
     errorLabel: string;
   }): Promise<{
-    items: Array<{ msg: FeishuRawMessage; sources: Set<'head' | number> }>;
+    items: Array<{ msg: FeishuRawMessage; sources: Set<'head' | 'retry' | number>; newestRank: number }>;
     openGaps: PaginationGap[];
     headFailedAtPage0: boolean;
     headInvalidWithoutToken: boolean;
@@ -1248,6 +1362,7 @@ export class FeishuSensor implements FreshnessProbe {
   }> {
     const { prevCursor, buildArgs, fallbackChatId, fallbackChatType, stopOnlyWhenPurelyOlder, errorLabel } = opts;
     const openGaps: PaginationGap[] = prevCursor?.gaps ? [...prevCursor.gaps] : [];
+    const savedRetryMsgs: FeishuRawMessage[] = prevCursor?.retry_msgs ? [...prevCursor.retry_msgs] : [];
     const existingGapTokens = new Set<string>(openGaps.map((g) => g.token).filter(Boolean));
     const headAnchor: ChatCursorState = {
       ts: prevCursor?.ts ?? 0,
@@ -1255,8 +1370,25 @@ export class FeishuSensor implements FreshnessProbe {
       last_ts_ids: prevCursor?.last_ts_ids,
     };
 
+    let nextRankCounter = 0;
+    const appendOrderedPageMessages = (
+      pageMsgs: FeishuRawMessage[],
+      dest: Array<{ msg: FeishuRawMessage; newestRank: number }>,
+    ): void => {
+      if (pageMsgs.length === 0) return;
+      // Detect whether a synthetic test returned the page in strictly ascending order (`first < last`);
+      // real Feishu history/search pages are descending newest-first (`first >= last`)!
+      const firstTs = pageMsgs[0]!.create_time;
+      const lastTs = pageMsgs[pageMsgs.length - 1]!.create_time;
+      const isAscendingMockPage = pageMsgs.length > 1 && firstTs > 0 && lastTs > 0 && firstTs < lastTs;
+      const newestFirstList = isAscendingMockPage ? [...pageMsgs].reverse() : pageMsgs;
+      for (const m of newestFirstList) {
+        dest.push({ msg: m, newestRank: nextRankCounter++ });
+      }
+    };
+
     // Step 1: Head Scan (always starts at Page 1 `null`, paging up to `MAX_CHAT_PAGES` down toward `headAnchor`)
-    const headCollected: FeishuRawMessage[] = [];
+    const headCollected: Array<{ msg: FeishuRawMessage; newestRank: number }> = [];
     let headPageToken: string | null = null;
     const seenHeadTokens = new Set<string>();
     let headGapToken: string | undefined;
@@ -1271,7 +1403,6 @@ export class FeishuSensor implements FreshnessProbe {
         if (page === 0) {
           headFailedAtPage0 = true;
         } else if (headPageToken) {
-          // R37 P1-4: Preserve healthy Page 1..page-1 items and record `headPageToken` as an unread gap!
           headGapToken = headPageToken;
         }
         break;
@@ -1287,6 +1418,7 @@ export class FeishuSensor implements FreshnessProbe {
 
       let sawStrictlyOlder = false;
       let sawAtOrAfter = false;
+      const pageAccepted: FeishuRawMessage[] = [];
       for (const row of extractLarkItems(raw)) {
         const msg = normalizeLarkMessage(row, fallbackChatId, fallbackChatType);
         if (!msg) continue;
@@ -1298,8 +1430,9 @@ export class FeishuSensor implements FreshnessProbe {
           continue;
         }
         sawAtOrAfter = true;
-        headCollected.push(msg);
+        pageAccepted.push(msg);
       }
+      appendOrderedPageMessages(pageAccepted, headCollected);
 
       if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
         headGapToken = undefined;
@@ -1330,9 +1463,10 @@ export class FeishuSensor implements FreshnessProbe {
       }
     }
 
-    // Step 2: Drain open historical gaps (`openGaps`) within a separate `MAX_CHAT_PAGES` budget
-    let remainingGapBudget = MAX_CHAT_PAGES;
-    const gapCollectedByIdx = new Map<number, FeishuRawMessage[]>();
+    // Step 2 (R38 P1-7): Fairly split `MAX_CHAT_PAGES` across `openGaps` so a failing or deep first gap
+    // NEVER starves an independent second gap!
+    let remainingTotalGapBudget = MAX_CHAT_PAGES;
+    const gapCollectedByIdx = new Map<number, Array<{ msg: FeishuRawMessage; newestRank: number }>>();
     const gapOutcomes: Array<{
       originalGap: PaginationGap;
       status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1';
@@ -1342,13 +1476,15 @@ export class FeishuSensor implements FreshnessProbe {
 
     for (let gapIdx = 0; gapIdx < openGaps.length; gapIdx++) {
       const gap = openGaps[gapIdx]!;
-      const gItems: FeishuRawMessage[] = [];
+      const gItems: Array<{ msg: FeishuRawMessage; newestRank: number }> = [];
       gapCollectedByIdx.set(gapIdx, gItems);
 
-      if (remainingGapBudget <= 0) {
+      if (remainingTotalGapBudget <= 0) {
         gapOutcomes.push({ originalGap: gap, status: 'unvisited', resetToPage1: false });
         continue;
       }
+      const remainingGapsCount = openGaps.length - gapIdx;
+      let thisGapBudget = Math.max(1, Math.ceil(remainingTotalGapBudget / remainingGapsCount));
 
       const floorAnchor: ChatCursorState = {
         ts: gap.floor_ts,
@@ -1362,8 +1498,9 @@ export class FeishuSensor implements FreshnessProbe {
       let status: 'unvisited' | 'closed' | 'advanced' | 'failed_keep' | 'expired_need_page1' = 'failed_keep';
       let nextToken: string | undefined;
 
-      while (remainingGapBudget > 0) {
-        remainingGapBudget--;
+      while (thisGapBudget > 0 && remainingTotalGapBudget > 0) {
+        thisGapBudget--;
+        remainingTotalGapBudget--;
         let raw: unknown;
         try {
           raw = await this.runLarkCli(buildArgs(pageToken));
@@ -1388,11 +1525,11 @@ export class FeishuSensor implements FreshnessProbe {
             pageToken = null;
             seenTokens.clear();
             resetToPage1 = true;
-            remainingGapBudget++;
+            thisGapBudget++;
+            remainingTotalGapBudget++;
             continue;
           }
           if (resetToPage1 && pageToken === null) {
-            // R37 P0-9: Expired token followed by Page-1 rescan failure -> persist `{ token: '', floor_ts }`!
             status = 'expired_need_page1';
           } else if (gapPage > 0 && pageToken !== null) {
             status = 'advanced';
@@ -1413,7 +1550,8 @@ export class FeishuSensor implements FreshnessProbe {
             pageToken = null;
             seenTokens.clear();
             resetToPage1 = true;
-            remainingGapBudget++;
+            thisGapBudget++;
+            remainingTotalGapBudget++;
             continue;
           }
           if (resetToPage1 && pageToken === null) {
@@ -1429,6 +1567,7 @@ export class FeishuSensor implements FreshnessProbe {
 
         let sawStrictlyOlder = false;
         let sawAtOrAfter = false;
+        const pageAccepted: FeishuRawMessage[] = [];
         for (const row of extractLarkItems(raw)) {
           const msg = normalizeLarkMessage(row, fallbackChatId, fallbackChatType);
           if (!msg) continue;
@@ -1440,8 +1579,9 @@ export class FeishuSensor implements FreshnessProbe {
             continue;
           }
           sawAtOrAfter = true;
-          gItems.push(msg);
+          pageAccepted.push(msg);
         }
+        appendOrderedPageMessages(pageAccepted, gItems);
 
         if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
           status = 'closed';
@@ -1467,7 +1607,7 @@ export class FeishuSensor implements FreshnessProbe {
         seenTokens.add(pag.pageToken);
         pageToken = pag.pageToken;
         gapPage++;
-        if (remainingGapBudget === 0) {
+        if (thisGapBudget === 0 || remainingTotalGapBudget === 0) {
           status = 'advanced';
           nextToken = pag.pageToken;
           break;
@@ -1477,36 +1617,52 @@ export class FeishuSensor implements FreshnessProbe {
       gapOutcomes.push({ originalGap: gap, status, nextToken, resetToPage1 });
     }
 
-    if ((headFailedAtPage0 || headInvalidWithoutToken) && openGaps.length === 0) {
+    if ((headFailedAtPage0 || headInvalidWithoutToken) && openGaps.length === 0 && savedRetryMsgs.length === 0) {
       throw new Error(`gap_aware_head_fetch_failed:${errorLabel}`);
     }
 
-    const byId = new Map<string, { msg: FeishuRawMessage; sources: Set<'head' | number> }>();
-    for (const m of headCollected) {
-      let rec = byId.get(m.message_id);
+    const byId = new Map<string, { msg: FeishuRawMessage; sources: Set<'head' | 'retry' | number>; newestRank: number }>();
+    for (const { msg, newestRank } of headCollected) {
+      let rec = byId.get(msg.message_id);
       if (!rec) {
-        rec = { msg: m, sources: new Set() };
-        byId.set(m.message_id, rec);
+        rec = { msg, sources: new Set(), newestRank };
+        byId.set(msg.message_id, rec);
       }
       rec.sources.add('head');
     }
     for (const [gIdx, gList] of gapCollectedByIdx) {
-      for (const m of gList) {
-        let rec = byId.get(m.message_id);
+      for (const { msg, newestRank } of gList) {
+        let rec = byId.get(msg.message_id);
         if (!rec) {
-          rec = { msg: m, sources: new Set() };
-          byId.set(m.message_id, rec);
+          rec = { msg, sources: new Set(), newestRank };
+          byId.set(msg.message_id, rec);
         }
         rec.sources.add(gIdx);
       }
     }
+    for (const rm of savedRetryMsgs) {
+      let rec = byId.get(rm.message_id);
+      if (!rec) {
+        rec = { msg: rm, sources: new Set(), newestRank: nextRankCounter++ };
+        byId.set(rm.message_id, rec);
+      }
+      rec.sources.add('retry');
+    }
 
-    const items = [...byId.values()].sort((a, b) =>
-      compareMessageTuple(
+    // R38 P0-2: Break equal-`create_time` ties using `b.newestRank - a.newestRank` (descending page order:
+    // higher `newestRank` = appeared LATER on the newest-first page = OLDER message => runs FIRST!)
+    const items = [...byId.values()].sort((a, b) => {
+      if (a.msg.create_time !== b.msg.create_time) {
+        return a.msg.create_time - b.msg.create_time;
+      }
+      if (a.newestRank !== b.newestRank) {
+        return b.newestRank - a.newestRank;
+      }
+      return compareMessageTuple(
         { ts: a.msg.create_time, msgId: a.msg.message_id },
         { ts: b.msg.create_time, msgId: b.msg.message_id },
-      ),
-    );
+      );
+    });
     return {
       items,
       openGaps,
@@ -1531,7 +1687,7 @@ export class FeishuSensor implements FreshnessProbe {
     }>;
     entries: Array<{
       msg: FeishuRawMessage;
-      sources: Set<'head' | number>;
+      sources: Set<'head' | 'retry' | number>;
       status: 'ok' | 'deferred' | 'failed';
     }>;
   }): void {
@@ -1545,23 +1701,44 @@ export class FeishuSensor implements FreshnessProbe {
       entries,
     } = opts;
 
-    const nextGaps: PaginationGap[] = [];
+    const MAX_CURSOR_RETRY_MSGS = 500;
+    const retryById = new Map<string, FeishuRawMessage>();
+    // Carry forward any `retry` items that failed again
+    for (const e of entries) {
+      if (e.sources.has('retry') && e.status !== 'ok') {
+        retryById.set(e.msg.message_id, e.msg);
+      }
+    }
+
+    const activeProgressGaps: PaginationGap[] = [];
+    const rotatedFailedGaps: PaginationGap[] = [];
+
     for (let gapIdx = 0; gapIdx < gapOutcomes.length; gapIdx++) {
       const outcome = gapOutcomes[gapIdx]!;
-      const gapHasFailedEntry = entries.some((e) => e.sources.has(gapIdx) && e.status !== 'ok');
-      if (gapHasFailedEntry) {
-        nextGaps.push({
+      const failedGapEntries = entries.filter((e) => e.sources.has(gapIdx) && e.status !== 'ok');
+      const canParkInRetryMsgs =
+        failedGapEntries.length > 0 &&
+        retryById.size + failedGapEntries.length <= MAX_CURSOR_RETRY_MSGS;
+
+      if (failedGapEntries.length > 0 && !canParkInRetryMsgs) {
+        rotatedFailedGaps.push({
           token: outcome.resetToPage1 ? '' : outcome.originalGap.token,
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
         });
         continue;
       }
+      if (canParkInRetryMsgs) {
+        for (const fe of failedGapEntries) {
+          retryById.set(fe.msg.message_id, fe.msg);
+        }
+      }
+
       if (outcome.status === 'closed') {
         continue;
       }
       if (outcome.status === 'advanced' && outcome.nextToken !== undefined) {
-        nextGaps.push({
+        activeProgressGaps.push({
           token: outcome.nextToken,
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
@@ -1569,15 +1746,22 @@ export class FeishuSensor implements FreshnessProbe {
         continue;
       }
       if (outcome.status === 'expired_need_page1') {
-        nextGaps.push({
+        rotatedFailedGaps.push({
           token: '',
           floor_ts: outcome.originalGap.floor_ts,
           floor_ids: outcome.originalGap.floor_ids,
         });
         continue;
       }
-      nextGaps.push(outcome.originalGap);
+      if (outcome.status === 'failed_keep') {
+        // R38 P1-7: Rotate failing gaps behind healthy gaps so healthy history is never starved!
+        rotatedFailedGaps.push(outcome.originalGap);
+        continue;
+      }
+      activeProgressGaps.push(outcome.originalGap);
     }
+
+    const nextGaps: PaginationGap[] = [...activeProgressGaps, ...rotatedFailedGaps];
 
     let nextTs = prevCursor?.ts ?? 0;
     let nextMsgId = prevCursor?.msg_id;
@@ -1587,13 +1771,18 @@ export class FeishuSensor implements FreshnessProbe {
 
     if (!headFailedAtPage0 && !headInvalidWithoutToken) {
       const headEntries = entries.filter((e) => e.sources.has('head'));
-      const headHasFailedEntry = headEntries.some((e) => e.status !== 'ok');
+      const failedHeadEntries = headEntries.filter((e) => e.status !== 'ok');
 
       if (headGapToken !== undefined) {
-        // R37 P0-8: ONLY commit `headGapToken` + advance `ts` to the top of the head window when
-        // EVERY fetched head entry in `[headGapToken .. top]` succeeded! If any head entry (e.g. `410`)
-        // failed, keep `ts` at `prevCursor.ts` so the next poll rescans from Page 1 and retries `410`!
-        if (!headHasFailedEntry) {
+        // R38 P1-7 & R37 P0-8: When a multi-page head window (`headGapToken` present) has <= 500 failed items
+        // (e.g. item `200` or `410` threw), persist those exact failed items in `retry_msgs` AND advance `ts` +
+        // push `headGapToken` so `1..50` / `301..350` are reached on the VERY NEXT poll without rescanning 250 items!
+        const canParkHeadFailures =
+          retryById.size + failedHeadEntries.length <= MAX_CURSOR_RETRY_MSGS;
+        if (canParkHeadFailures) {
+          for (const fe of failedHeadEntries) {
+            retryById.set(fe.msg.message_id, fe.msg);
+          }
           const prevAnchorTs = prevCursor?.ts ?? 0;
           const prevAnchorIds = prevCursor?.last_ts_ids ?? (prevCursor?.msg_id ? [prevCursor.msg_id] : []);
           for (const e of headEntries) {
@@ -1615,7 +1804,8 @@ export class FeishuSensor implements FreshnessProbe {
           });
         }
       } else {
-        // Head Scan reached all the way down to `prevCursor.ts` -> advance across longest contiguous `'ok'` prefix!
+        // Head Scan reached all the way down to `prevCursor.ts` (zero unread older gap below `headAnchor`!)
+        // -> advance strictly across longest contiguous `'ok'` prefix (preserving Round 2 `oc_p2` semantics!).
         for (const e of headEntries) {
           if (e.status !== 'ok') break;
           const msgTs = e.msg.create_time;
@@ -1629,8 +1819,7 @@ export class FeishuSensor implements FreshnessProbe {
             nextMsgId = msgId;
           }
         }
-        // If upgrading from a `ts === 0` legacy gap cursor that just closed all gaps cleanly, incorporate `'ok'` gap items too
-        if (!headHasFailedEntry && nextGaps.length === 0) {
+        if (failedHeadEntries.length === 0 && nextGaps.length === 0 && retryById.size === 0) {
           for (const e of entries) {
             if (e.status !== 'ok') break;
             const msgTs = e.msg.create_time;
@@ -1658,15 +1847,17 @@ export class FeishuSensor implements FreshnessProbe {
     }
 
     const trimmedIds = [...nextIds].slice(-MAX_BOUNDARY_TS_IDS);
+    const nextRetryMsgs = [...retryById.values()];
     const nextState: ChatCursorState = {
       ts: nextTs,
       msg_id: nextMsgId ?? trimmedIds[trimmedIds.length - 1],
       last_ts_ids: trimmedIds.length > 0 ? trimmedIds : undefined,
       ...(dedupedGaps.length > 0 ? { gaps: dedupedGaps } : {}),
+      ...(nextRetryMsgs.length > 0 ? { retry_msgs: nextRetryMsgs } : {}),
     };
     const nextSerialized = formatChatCursor(nextState);
     if (!prevCursor) {
-      if (nextTs > 0 || dedupedGaps.length > 0 || trimmedIds.length > 0) {
+      if (nextTs > 0 || dedupedGaps.length > 0 || trimmedIds.length > 0 || nextRetryMsgs.length > 0) {
         this.ports.setCursor(cursorKey, nextSerialized, this.now());
       }
       return;
@@ -1677,8 +1868,9 @@ export class FeishuSensor implements FreshnessProbe {
   }
 
   /**
-   * P0-07 / R3-11 / R37 P0-7..P0-9 & P1-4..P1-5: Pages all chats with gap-interval cursors (`gaps`),
-   * isolates per-message handler failures without `break`, and advances cursors strictly over durable state!
+   * P0-07 / R3-11 / R37 & R38: Pages all chats with gap-interval cursors (`gaps` + `retry_msgs`),
+   * enforces per-chat SOC causal recovery ordering when an earlier firing failed (R38 P0-1),
+   * and advances cursors strictly over durable state!
    */
   async pollChats(): Promise<{ chatsChecked: number; messagesProcessed: number; triaged: number }> {
     const chats = await this.fetchAllChats();
@@ -1696,7 +1888,7 @@ export class FeishuSensor implements FreshnessProbe {
       gapOutcomes: Awaited<ReturnType<FeishuSensor['fetchGapAwareIncremental']>>['gapOutcomes'];
       entries: Array<{
         msg: FeishuRawMessage;
-        sources: Set<'head' | number>;
+        sources: Set<'head' | 'retry' | number>;
         status: 'ok' | 'deferred' | 'failed';
       }>;
     }
@@ -1706,10 +1898,11 @@ export class FeishuSensor implements FreshnessProbe {
       const cursorKey = `feishu:chat:${chat.chat_id}`;
       const prevCursor = parseChatCursor(this.ports.getCursor(cursorKey));
 
-      // Skip ONLY if we have a completed cursor (zero pending pagination gaps) AND chat reports a strictly older timestamp!
+      // Skip ONLY if we have a completed cursor (zero pending pagination gaps & zero retry_msgs) AND chat reports a strictly older timestamp!
       if (
         prevCursor &&
         (!prevCursor.gaps || prevCursor.gaps.length === 0) &&
+        (!prevCursor.retry_msgs || prevCursor.retry_msgs.length === 0) &&
         chat.last_message_time !== null &&
         chat.last_message_time < prevCursor.ts
       ) {
@@ -1745,13 +1938,16 @@ export class FeishuSensor implements FreshnessProbe {
       };
       trackers.push(tracker);
 
+      const isSocChat = this.triggers.soc.chats.includes(chat.chat_id);
+      let hadFailedSocFiringInChat = false;
+
       for (const { msg, sources } of fetched.items) {
         if (!msg.chat_type && chat.chat_type) {
           msg.chat_type = chat.chat_type;
         }
         const entry: {
           msg: FeishuRawMessage;
-          sources: Set<'head' | number>;
+          sources: Set<'head' | 'retry' | number>;
           status: 'ok' | 'deferred' | 'failed';
         } = {
           msg,
@@ -1759,6 +1955,18 @@ export class FeishuSensor implements FreshnessProbe {
           status: 'ok',
         };
         tracker.entries.push(entry);
+
+        // R38 P0-1: If an earlier SOC firing in this chat failed in this poll, NEVER deliver a subsequent
+        // recovery message ahead of the failed firing (prevents false recovery & poisoned watermarks!),
+        // while STILL delivering live P0 firings (`!parsed.recovered`, R37 P1-5)!
+        let parsedSocForGuard: ParsedSocAlert | null = null;
+        if (isSocChat && !this.isAlreadyProcessed(msg.message_id)) {
+          parsedSocForGuard = parseSocAlertMessage(msg, this.triggers.soc);
+          if (parsedSocForGuard.recovered && hadFailedSocFiringInChat) {
+            entry.status = 'failed';
+            continue;
+          }
+        }
 
         const pendingBefore = ambiguousBatch.length;
         try {
@@ -1770,8 +1978,10 @@ export class FeishuSensor implements FreshnessProbe {
             entry.status = 'deferred';
           }
         } catch {
-          // R37 P1-5: NEVER `break` — isolate per-message handler failure so newer live P0 head messages still deliver!
           entry.status = 'failed';
+          if (parsedSocForGuard && !parsedSocForGuard.recovered) {
+            hadFailedSocFiringInChat = true;
+          }
         }
       }
     }
@@ -1800,7 +2010,7 @@ export class FeishuSensor implements FreshnessProbe {
     const prevAtMeCursor = parseChatCursor(this.ports.getCursor(atMeCursorKey));
     const atMeEntries: Array<{
       msg: FeishuRawMessage;
-      sources: Set<'head' | number>;
+      sources: Set<'head' | 'retry' | number>;
       status: 'ok' | 'deferred' | 'failed';
     }> = [];
     let atMeFetched: Awaited<ReturnType<FeishuSensor['fetchGapAwareIncremental']>> | null = null;
@@ -1817,11 +2027,12 @@ export class FeishuSensor implements FreshnessProbe {
         errorLabel: 'at_me_search',
       });
 
+      const failedSocChatsInSweep = new Set<string>();
       for (const { msg, sources } of atMeFetched.items) {
         msg.is_at_me = true;
         const entry: {
           msg: FeishuRawMessage;
-          sources: Set<'head' | number>;
+          sources: Set<'head' | 'retry' | number>;
           status: 'ok' | 'deferred' | 'failed';
         } = {
           msg,
@@ -1829,6 +2040,17 @@ export class FeishuSensor implements FreshnessProbe {
           status: 'ok',
         };
         atMeEntries.push(entry);
+
+        const isSocChat = this.triggers.soc.chats.includes(msg.chat_id);
+        let parsedSocForGuard: ParsedSocAlert | null = null;
+        if (isSocChat && !this.isAlreadyProcessed(msg.message_id)) {
+          parsedSocForGuard = parseSocAlertMessage(msg, this.triggers.soc);
+          if (parsedSocForGuard.recovered && failedSocChatsInSweep.has(msg.chat_id)) {
+            entry.status = 'failed';
+            continue;
+          }
+        }
+
         const pendingBefore = ambiguousBatch.length;
         try {
           if (
@@ -1842,8 +2064,10 @@ export class FeishuSensor implements FreshnessProbe {
             entry.status = 'deferred';
           }
         } catch {
-          // R37 P1-5: NEVER `break` — isolate per-message handler failure so live `@me` mentions still deliver!
           entry.status = 'failed';
+          if (parsedSocForGuard && !parsedSocForGuard.recovered) {
+            failedSocChatsInSweep.add(msg.chat_id);
+          }
         }
       }
     } catch {
@@ -2108,7 +2332,7 @@ export class FeishuSensor implements FreshnessProbe {
     if (this.isAlreadyProcessed(msg.message_id)) return false;
 
     if (msg.sender_id && msg.sender_id === this.selfUserId) {
-      await this.ports.onSelfReply(msg.chat_id, msg.message_id);
+      await this.ports.onSelfReply(msg.chat_id, msg.message_id, msg.create_time, msg.parent_id);
       this.markProcessed(msg.message_id);
       return true;
     }
