@@ -513,6 +513,12 @@ export interface CommandResult {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  /**
+   * R4-02: Authentic Node `--test-reporter=tap` reports captured directly via isolated
+   * `--test-reporter-destination` temp files by `executeParameterizedCommand`, immune to
+   * `--test-isolation=none` `console.log`/`stderr`/`process.on("exit")` stdout pollution.
+   */
+  structuredTapReports?: string[];
 }
 
 export interface CommandRunner {

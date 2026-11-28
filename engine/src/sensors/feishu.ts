@@ -2244,6 +2244,16 @@ export class FeishuSensor implements FreshnessProbe {
                 reason: fromThreadIds.has(id) ? '你已在飞书话题中手动回复' : '你已在飞书手动回复',
               };
             }
+            // R4-10 (P1 #7): Independently proven undisputed earlier ordering (`afterMsgId -> id`)
+            // with zero cyclic path placing `id` after `afterMsgId` is unaffected by unrelated cycles!
+            if (
+              sawUndisputedEarlier &&
+              !sawUndisputedLater &&
+              !ambiguousCoOccurrenceIds.has(id) &&
+              !canReachIn(newerEdges, id, afterMsgId)
+            ) {
+              continue;
+            }
             if (
               (canReachIn(newerEdges, id, afterMsgId) && canReachIn(newerEdges, afterMsgId, id)) ||
               hasGraphCycle

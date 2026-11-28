@@ -8410,3 +8410,292 @@ describe('Round 19 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 20 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 (strict entity allowlist rejects type="TestSuite" and kind="Deployment" on creation & readback; wrapper-only iid on Query envelope wrapping merge_request fails closed on creation & readback; valid nested merge_request iid and entity type="MergeRequest" succeed with ready --url 7)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r20-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T08:05:00+08:00').getTime();
+
+    const originUrl = 'https://gitlab.example.com/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    const repoHeadBase = {
+      head: {
+        ref: 'fix/1',
+        sha: 'aabbccdd1122',
+        repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+      base: {
+        ref: 'main',
+        repo: { web_url: 'https://gitlab.example.com/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+    };
+
+    try {
+      // Probe 1 (R4-08 P1 #5): Strict entity allowlist rejects `{ type: "TestSuite", ... }` AND `{ kind: "Deployment", ... }`
+      // on BOTH creation AND supplied-ID readback (0 ready calls)!
+      for (const [label, badPayload] of [
+        ['type_testsuite', { type: 'TestSuite', id: 900, iid: 7, number: 7, ...repoHeadBase }],
+        ['kind_deployment', { kind: 'Deployment', id: 900, iid: 7, number: 7, ...repoHeadBase }],
+      ] as const) {
+        adapterCreateStdout = JSON.stringify(badPayload);
+        readbackPayload = badPayload;
+        const cCreate = await cards.upsert({
+          thread_key: `meego:r20_${label}_create`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`严格白名单拦截创建 ${label}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const rCreate = await executor.execute({
+          thread_key: cCreate.thread_key,
+          choice: 'pr',
+          payload_sha: cCreate.payload_sha,
+        });
+        assert.equal(rCreate.outcome, 'unknown', `${label} creation MUST fail closed!`);
+
+        const cReadback = await cards.upsert({
+          thread_key: `meego:r20_${label}_readback`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`严格白名单拦截 Readback ${label}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: '7',
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const rReadback = await executor.execute({
+          thread_key: cReadback.thread_key,
+          choice: 'pr',
+          payload_sha: cReadback.payload_sha,
+        });
+        assert.equal(rReadback.outcome, 'unknown', `${label} readback MUST fail closed!`);
+      }
+
+      // Probe 2 (R4-08 P1 #6): Wrapper-only `iid: 7` on `data` (`__typename: "Query"`) while nested `merge_request`
+      // only has global `id: 813` MUST fail closed on BOTH creation AND readback (0 ready calls)!
+      const wrapperOnlyIidPayload = {
+        data: {
+          __typename: 'Query',
+          iid: 7,
+          merge_request: {
+            __typename: 'MergeRequest',
+            id: 813,
+            ...repoHeadBase,
+          },
+        },
+      };
+      adapterCreateStdout = JSON.stringify(wrapperOnlyIidPayload);
+      readbackPayload = wrapperOnlyIidPayload;
+
+      const cWrapCreate = await cards.upsert({
+        thread_key: 'meego:r20_wrapper_only_iid_create',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['拒绝外层 Query 提供嵌套 MR 的 IID (创建)'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const rWrapCreate = await executor.execute({
+        thread_key: cWrapCreate.thread_key,
+        choice: 'pr',
+        payload_sha: cWrapCreate.payload_sha,
+      });
+      assert.equal(rWrapCreate.outcome, 'unknown');
+
+      const cWrapReadback = await cards.upsert({
+        thread_key: 'meego:r20_wrapper_only_iid_readback',
+        type: 'ready',
+        channel: 'decide',
+        lines: ['拒绝外层 Query 提供嵌套 MR 的 IID (Readback)'],
+        buttons: [
+          {
+            id: 'pr',
+            label: '发 MR',
+            primary: true,
+            ops: [
+              {
+                op: 'git.push_pr',
+                params: {
+                  pr_id: '7',
+                  worktree_path: worktreeDir,
+                  branch: 'fix/1',
+                  base_branch: 'main',
+                  head_sha: 'aabbccdd1122',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const rWrapReadback = await executor.execute({
+        thread_key: cWrapReadback.thread_key,
+        choice: 'pr',
+        payload_sha: cWrapReadback.payload_sha,
+      });
+      assert.equal(rWrapReadback.outcome, 'unknown');
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Probe 3 & 4 (positive controls):
+      // - `{ data: { __typename: "Query", merge_request: { __typename: "MergeRequest", id: 813, iid: 7, ... } } }`
+      // - `{ type: "MergeRequest", id: 813, iid: 7, ... }`
+      // BOTH MUST succeed with `ready --url 7`!
+      for (const [label, validPayload] of [
+        [
+          'wrapped_nested_mr_iid',
+          {
+            data: {
+              __typename: 'Query',
+              merge_request: {
+                __typename: 'MergeRequest',
+                id: 813,
+                iid: 7,
+                ...repoHeadBase,
+              },
+            },
+          },
+        ],
+        [
+          'entity_type_mergerequest',
+          {
+            type: 'MergeRequest',
+            id: 813,
+            iid: 7,
+            ...repoHeadBase,
+          },
+        ],
+      ] as const) {
+        adapterCreateStdout = JSON.stringify(validPayload);
+        readbackPayload = validPayload;
+        const cPos = await cards.upsert({
+          thread_key: `meego:r20_pos_${label}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`正例放行 ${label}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const posRes = await executor.execute({
+          thread_key: cPos.thread_key,
+          choice: 'pr',
+          payload_sha: cPos.payload_sha,
+        });
+        assert.equal(posRes.outcome, 'ok', `${label} MUST succeed!`);
+        assert.deepEqual(
+          calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+          ['ready', '--url', '7'],
+        );
+      }
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
