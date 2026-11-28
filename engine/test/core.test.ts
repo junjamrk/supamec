@@ -8699,3 +8699,248 @@ describe('Round 20 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 });
+
+describe('Round 21 Codex Review Regression Suite (Core & Server)', () => {
+  it('enforces R4-08 single-entity binding (wrapper-only URL on Query envelope, sibling merge_request + pull_request entities, and wrapper-only verification metadata all fail closed on creation & readback; URL + metadata co-located on data.merge_request succeeds)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r21-core-'));
+    const worktreeDir = join(tmpDir, 'worktree');
+    mkdirSync(worktreeDir, { recursive: true });
+    const db = new SpyDb(':memory:');
+    const bus = new EventBus();
+    const triggers = defaultTriggersConfig();
+    const cards = new CardStore(db, bus, { triggers });
+    const fixedNow = new Date('2026-11-28T08:25:00+08:00').getTime();
+
+    const originUrl = 'https://gitlab.example/acme/shop.git';
+    let adapterCreateStdout = '';
+    let readbackPayload: Record<string, unknown> = {};
+    const calls: Array<{ cmd: string; args: string[]; cwd?: string }> = [];
+    const runner: CommandRunner = {
+      async run(cmd, args, opts) {
+        calls.push({ cmd, args: [...args], cwd: opts?.cwd });
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+          return { code: 0, stdout: `${opts?.cwd ?? worktreeDir}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return { code: 0, stdout: `${originUrl}\n`, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'create') {
+          return { code: 0, stdout: adapterCreateStdout, stderr: '' };
+        }
+        if (cmd === 'pr-adapter' && args[0] === 'ready') {
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    };
+
+    const customRepos = makeSampleRepos();
+    customRepos.defaults.pr_create = 'pr-adapter create --title {{title}} --body-file {{body_file}}';
+    customRepos.defaults.pr_ready = 'pr-adapter ready --url {{pr_url}}';
+
+    const wt = makeMockWorktree({ headSha: 'aabbccdd1122' });
+    const executor = new ActionExecutor({
+      db,
+      cards,
+      bus,
+      triggers,
+      repos: customRepos,
+      runner,
+      worktree: wt,
+      now: () => fixedNow,
+      verifyCreatedPr: async () => readbackPayload,
+    });
+
+    const repoHeadBase = {
+      head: {
+        ref: 'fix/1',
+        sha: 'aabbccdd1122',
+        repo: { web_url: 'https://gitlab.example/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+      base: {
+        ref: 'main',
+        repo: { web_url: 'https://gitlab.example/acme/shop', path_with_namespace: 'acme/shop' },
+      },
+    };
+
+    try {
+      // Negative probes (all MUST fail closed as `unknown` with 0 ready calls on BOTH creation AND readback):
+      // 1. Wrapper-only URL on `data` (`__typename: "Query"`) with nested `merge_request` lacking URL/IID
+      // 2. Sibling `merge_request` + `pull_request` entities (number on sibling `pull_request`, metadata on `merge_request`)
+      // 3. Wrapper-only verification metadata (`head`/`base` on `Query` wrapper, only `iid: 7` on nested `merge_request`)
+      for (const [label, badPayload] of [
+        [
+          'wrapper_only_url',
+          {
+            data: {
+              __typename: 'Query',
+              url: 'https://gitlab.example/acme/shop/-/merge_requests/7',
+              merge_request: {
+                __typename: 'MergeRequest',
+                id: 813,
+                ...repoHeadBase,
+              },
+            },
+          },
+        ],
+        [
+          'sibling_mr_and_pr',
+          {
+            data: {
+              __typename: 'Query',
+              merge_request: {
+                __typename: 'MergeRequest',
+                id: 813,
+                ...repoHeadBase,
+              },
+              pull_request: {
+                __typename: 'PullRequest',
+                id: 814,
+                number: 7,
+              },
+            },
+          },
+        ],
+        [
+          'wrapper_only_metadata',
+          {
+            data: {
+              __typename: 'Query',
+              ...repoHeadBase,
+              merge_request: {
+                __typename: 'MergeRequest',
+                id: 813,
+                iid: 7,
+              },
+            },
+          },
+        ],
+      ] as const) {
+        adapterCreateStdout = JSON.stringify(badPayload);
+        readbackPayload = badPayload;
+
+        const cCreate = await cards.upsert({
+          thread_key: `meego:r21_${label}_create`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`单实体绑定拦截创建 ${label}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const rCreate = await executor.execute({
+          thread_key: cCreate.thread_key,
+          choice: 'pr',
+          payload_sha: cCreate.payload_sha,
+        });
+        assert.equal(rCreate.outcome, 'unknown', `${label} creation MUST fail closed!`);
+
+        const cReadback = await cards.upsert({
+          thread_key: `meego:r21_${label}_readback`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`单实体绑定拦截 Readback ${label}`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    pr_id: '7',
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const rReadback = await executor.execute({
+          thread_key: cReadback.thread_key,
+          choice: 'pr',
+          payload_sha: cReadback.payload_sha,
+        });
+        assert.equal(rReadback.outcome, 'unknown', `${label} readback MUST fail closed!`);
+      }
+      assert.equal(calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').length, 0);
+
+      // Positive control: URL + metadata co-located on `data.merge_request` -> succeeds on BOTH creation AND readback!
+      const validEntityPayload = {
+        data: {
+          __typename: 'Query',
+          merge_request: {
+            __typename: 'MergeRequest',
+            id: 813,
+            url: 'https://gitlab.example/acme/shop/-/merge_requests/7',
+            ...repoHeadBase,
+          },
+        },
+      };
+      adapterCreateStdout = JSON.stringify(validEntityPayload);
+      readbackPayload = validEntityPayload;
+      for (const [mode, extraParams] of [
+        ['create', {}],
+        ['readback', { pr_id: '7' }],
+      ] as const) {
+        const cPos = await cards.upsert({
+          thread_key: `meego:r21_pos_entity_url_${mode}`,
+          type: 'ready',
+          channel: 'decide',
+          lines: [`正例同实体 URL+元数据放行 (${mode})`],
+          buttons: [
+            {
+              id: 'pr',
+              label: '发 MR',
+              primary: true,
+              ops: [
+                {
+                  op: 'git.push_pr',
+                  params: {
+                    ...extraParams,
+                    worktree_path: worktreeDir,
+                    branch: 'fix/1',
+                    base_branch: 'main',
+                    head_sha: 'aabbccdd1122',
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const posRes = await executor.execute({
+          thread_key: cPos.thread_key,
+          choice: 'pr',
+          payload_sha: cPos.payload_sha,
+        });
+        assert.equal(posRes.outcome, 'ok', `Positive ${mode} MUST succeed!`);
+        assert.deepEqual(
+          calls.filter((c) => c.cmd === 'pr-adapter' && c.args[0] === 'ready').at(-1)?.args,
+          ['ready', '--url', 'https://gitlab.example/acme/shop/-/merge_requests/7'],
+        );
+      }
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

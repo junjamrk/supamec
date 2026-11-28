@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -623,14 +623,16 @@ export async function executeParameterizedCommand(
   }
 
   let tapDir: string | null = null;
-  const tapPaths: string[] = [];
-  const allocateTapPath = (): string => {
+  let tapFileCounter = 0;
+  const ensureTapDir = (): string => {
     if (!tapDir) {
       tapDir = mkdtempSync(join(tmpdir(), 'aiu-spy-tap-'));
     }
-    const p = join(tapDir, `tap-${tapPaths.length}.tap`);
-    tapPaths.push(p);
-    return p;
+    return tapDir;
+  };
+  const allocateTapPath = (): string => {
+    const dir = ensureTapDir();
+    return join(dir, `tap-${tapFileCounter++}.tap`);
   };
 
   const runWithStructuredTap = async (
@@ -639,11 +641,11 @@ export async function executeParameterizedCommand(
   ): Promise<CommandResult> => {
     try {
       const res = await cmdRunner.run(bin, args, { cwd, timeoutMs });
-      if (tapPaths.length > 0) {
+      if (tapDir && existsSync(tapDir)) {
         const reports: string[] = [];
-        for (const p of tapPaths) {
-          if (!existsSync(p)) continue;
-          const content = readFileSync(p, 'utf8').trim();
+        for (const entry of readdirSync(tapDir).sort()) {
+          const full = join(tapDir, entry);
+          const content = readFileSync(full, 'utf8').trim();
           if (content.length > 0) {
             reports.push(content);
           }
@@ -687,12 +689,12 @@ export async function executeParameterizedCommand(
             vars,
             existingPositionals.length + 1,
           );
-          const finalScript = maybeInjectNodeTapReporterInShellScript(script, allocateTapPath);
+          const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureTapDir);
           const argv = [...preFlags, finalScript, originalArg0, ...existingPositionals, ...positionalArgs];
           return runWithStructuredTap(binToken, argv);
         }
         const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
-        const finalScript = maybeInjectNodeTapReporterInShellScript(script, allocateTapPath);
+        const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureTapDir);
         // R4-26: Preserve original interpreter invocation name (`binToken`, e.g. `sh`, `/bin/sh`, `bash`)
         // as implicit `$0` instead of substituting `_` when no explicit `$0` was passed!
         const argv =
@@ -720,7 +722,7 @@ export async function executeParameterizedCommand(
   }
 
   const { script, positionalArgs } = rewritePlaceholdersToPositional(trimmed, vars, 1);
-  const finalScript = maybeInjectNodeTapReporterInShellScript(script, allocateTapPath);
+  const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureTapDir);
   return runWithStructuredTap('sh', ['-c', finalScript, '_', ...positionalArgs]);
 }
 
@@ -947,7 +949,7 @@ const SHELL_COMMAND_PREFIX_KEYWORDS = new Set([
  */
 function maybeInjectNodeTapReporterInShellScript(
   script: string,
-  allocateTapPath?: () => string,
+  allocateTapDir?: () => string,
 ): string {
   interface ShellWord {
     rawStart: number;
@@ -1026,12 +1028,78 @@ function maybeInjectNodeTapReporterInShellScript(
       continue;
     }
 
-    // POSIX here-document operator (`<<EOF`, `<<-EOF`, `0<<'EOF'`, `<< EOF`), NOT bash `<<<`!
+    // R4-02 (P1 #4): Bash here-string (`<<<hello`, `0<<<"hello"`, `<<< hello`) MUST be consumed
+    // as a redirection token and NEVER mistaken for a POSIX `<<` here-document!
+    const hereStringLead = script.slice(i).match(/^(\d*)<<</);
+    if (hereStringLead) {
+      const rawStart = i;
+      i += hereStringLead[0]!.length;
+      let text = hereStringLead[0]!;
+      let hasQuotesOrEscapes = false;
+      while (i < n) {
+        const c = script[i]!;
+        if (
+          c === ' ' ||
+          c === '\t' ||
+          c === '\r' ||
+          c === '\n' ||
+          c === ';' ||
+          c === '&' ||
+          c === '|' ||
+          c === '(' ||
+          c === ')' ||
+          c === '{' ||
+          c === '}' ||
+          c === '<' ||
+          c === '>'
+        ) {
+          break;
+        }
+        if (c === "'") {
+          hasQuotesOrEscapes = true;
+          i++;
+          while (i < n && script[i] !== "'") {
+            text += script[i]!;
+            i++;
+          }
+          if (i < n) i++;
+          continue;
+        }
+        if (c === '"') {
+          hasQuotesOrEscapes = true;
+          i++;
+          while (i < n && script[i] !== '"') {
+            if (script[i] === '\\' && i + 1 < n) {
+              text += script[i + 1]!;
+              i += 2;
+              continue;
+            }
+            text += script[i]!;
+            i++;
+          }
+          if (i < n) i++;
+          continue;
+        }
+        if (c === '\\' && i + 1 < n) {
+          hasQuotesOrEscapes = true;
+          text += script[i + 1]!;
+          i += 2;
+          continue;
+        }
+        text += c;
+        i++;
+      }
+      curSeg.push({ rawStart, rawEnd: i, text, hasUnquotedEq: false, hasQuotesOrEscapes });
+      continue;
+    }
+
+    // POSIX here-document operator (`<<EOF`, `<<-EOF`, `0<<'EOF'`, `<<''`, `<< EOF`)
     const heredocLead = script.slice(i).match(/^(\d*)<<(-?)(?!<)/);
     if (heredocLead) {
       const stripTabs = heredocLead[2] === '-';
       i += heredocLead[0]!.length;
       while (i < n && (script[i] === ' ' || script[i] === '\t')) i++;
+      const delimStart = i;
       let delimiter = '';
       while (i < n) {
         const c = script[i]!;
@@ -1083,7 +1151,9 @@ function maybeInjectNodeTapReporterInShellScript(
         delimiter += c;
         i++;
       }
-      if (delimiter.length > 0) {
+      // R4-02 (P2 #1): Queue here-doc whenever a delimiter token was parsed — INCLUDING quoted
+      // empty delimiters like `cat <<''` / `cat <<""` (which terminate on a blank line `""`)!
+      if (i > delimStart) {
         pendingHeredocs.push({ delimiter, stripTabs });
       }
       continue;
@@ -1108,7 +1178,7 @@ function maybeInjectNodeTapReporterInShellScript(
         }
         break;
       }
-      if (c === '<' && script[i + 1] === '<' && script[i + 2] !== '<') {
+      if (c === '<' && script[i + 1] === '<') {
         break;
       }
       if (c === "'") {
@@ -1174,9 +1244,9 @@ function maybeInjectNodeTapReporterInShellScript(
   flushSeg();
 
   const isRedirOperatorOnly = (w: ShellWord): boolean =>
-    !w.hasQuotesOrEscapes && /^(?:\d*(?:>>?|<<?-?|<>|>&|<&)|&>>?)$/.test(w.text);
+    !w.hasQuotesOrEscapes && /^(?:\d*(?:>>?|<<<|<<?-?|<>|>&|<&)|&>>?)$/.test(w.text);
   const isRedirWithTarget = (w: ShellWord): boolean =>
-    !w.hasQuotesOrEscapes && /^(?:\d*(?:>>?|<<?-?|<>|>&|<&)|&>>?)\S+$/.test(w.text);
+    /^(?:\d*(?:>>?|<<<|<<?-?|<>|>&|<&)|&>>?)\S+$/.test(w.text);
 
   const insertions: Array<{ pos: number; text: string }> = [];
 
@@ -1272,21 +1342,26 @@ function maybeInjectNodeTapReporterInShellScript(
     if (!nodeTestWord || hasTestReporterDestination) {
       continue;
     }
+    // R4-02 (P0 #2): Use per-execution `mktemp '${tapDir}/rep.XXXXXX'` inside shell scripts so
+    // shell loops (`for f in fail.mjs pass.mjs; do node --test "$f"; done`) NEVER overwrite earlier
+    // iterations' TAP reports!
     if (reporterCount === 0) {
-      if (allocateTapPath) {
-        const tapPath = allocateTapPath();
+      if (allocateTapDir) {
+        const dir = allocateTapDir();
+        const destExpr = `"$(mktemp ${shellSingleQuote(`${dir}/rep.XXXXXX`)})"`;
         insertions.push({
           pos: nodeTestWord.rawEnd,
-          text: ` --test-reporter=tap --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=${shellSingleQuote(tapPath)}`,
+          text: ` --test-reporter=tap --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=${destExpr}`,
         });
       } else {
         insertions.push({ pos: nodeTestWord.rawEnd, text: ' --test-reporter=tap' });
       }
-    } else if (reporterCount === 1 && singleTapReporterEndWord && allocateTapPath) {
-      const tapPath = allocateTapPath();
+    } else if (reporterCount === 1 && singleTapReporterEndWord && allocateTapDir) {
+      const dir = allocateTapDir();
+      const destExpr = `"$(mktemp ${shellSingleQuote(`${dir}/rep.XXXXXX`)})"`;
       insertions.push({
         pos: singleTapReporterEndWord.rawEnd,
-        text: ` --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=${shellSingleQuote(tapPath)}`,
+        text: ` --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=${destExpr}`,
       });
     }
   }
@@ -1669,24 +1744,15 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
     (/^\s*ℹ\s+tests\s+\d+\s*$/m.test(nonDiagText) &&
       /^\s*(?:▶|[✔✖⚠﹣−])\s+\S/m.test(nonDiagText));
 
-  // R4-02 (P1 #3): A genuine `TAP version 13/14` stream MUST NOT be reclassified as `spec` by a
-  // stray logged `ℹ tests 1` line (e.g. under `--test-isolation=none --test-reporter=tap`), UNLESS
-  // a complete 8-field Node spec footer appears AFTER the last TAP signal (blocking a spec run from
-  // spoofing a leading TAP document before its real spec footer!).
-  let lastTapSignalIdx = -1;
-  for (const l of nonDiagLines) {
-    if (/^TAP version 1[34]\s*$/.test(l.trimmed) && l.index > lastTapSignalIdx) {
-      lastTapSignalIdx = l.index;
-    }
-  }
-  for (const b of tapSummaryBlocks) {
-    if (b.endLineIdx > lastTapSignalIdx) lastTapSignalIdx = b.endLineIdx;
-  }
-  const hasFullSpecFooterAfterLastTap =
-    lastTapSignalIdx >= 0 &&
-    specSummaryBlocks.some((b) => b.isFullNodeFooter && b.endLineIdx > lastTapSignalIdx);
+  // R4-02 (P0 #1 / P1 #3): ANY stream mixing a real Node `spec` summary block (or `✖ failing tests:`)
+  // with `TAP version 13/14` — regardless of whether the TAP appeared before or after the spec
+  // footer (e.g. an exit hook under `--test-reporter=spec`!) — MUST fail closed as mixed spec.
+  // Meanwhile a lone stray `ℹ tests 1` line before genuine TAP has `specSummaryBlocks.length === 0`
+  // and still classifies cleanly as `hasExplicitBanneredTap`!
+  const hasAnySpecFooterOrFailingSection =
+    specSummaryBlocks.length > 0 || /^\s*✖\s+failing tests:?\s*$/m.test(nonDiagText);
   const hasExplicitBanneredTap =
-    !hasFullSpecFooterAfterLastTap &&
+    !hasAnySpecFooterOrFailingSection &&
     /^[\t ]*TAP version 1[34]\s*$/m.test(nonDiagText) &&
     (/^[\t ]*(?:ok|not ok)\s+\d+/m.test(nonDiagText) ||
       /^[\t ]*1\.\.\d+\s*$/m.test(nonDiagText) ||
@@ -1853,7 +1919,10 @@ function parseExecutedTestOutcomes(
   outcomes: ParsedTestOutcome[];
   goJsonPackagePasses: number;
   goJsonPackagePassLineIndices: number[];
+  goJsonPackageFails: number;
   tapIntegrityViolation: boolean;
+  tapIncompleteSegment: boolean;
+  segLeafPassCounts: number[];
   scanned: ScannedTestStream;
 } {
   const outcomes: ParsedTestOutcome[] = [];
@@ -1861,6 +1930,7 @@ function parseExecutedTestOutcomes(
   const goJsonPackagesWithTestEvents = new Set<string>();
   const goJsonPackagesWithTestPass = new Set<string>();
   const goJsonPackagePassRecords: Array<{ pkg: string; lineIdx: number }> = [];
+  let goJsonPackageFails = 0;
   // R4-02: Strip ANSI escape sequences FIRST so `FORCE_COLOR=1` codes before `ℹ tests`,
   // `✖ failing tests:`, `▶`, `✔`, `✖` can NEVER defeat stream format detection!
   const cleanOutput = stripAnsi(output);
@@ -1876,7 +1946,11 @@ function parseExecutedTestOutcomes(
   }
   const tapScopes = new Map<number, TapScopeState>();
   let tapIntegrityViolation = false;
+  let tapIncompleteSegment = false;
+  const segLeafPassCounts: number[] = Array.from({ length: scanned.tapSegmentCount }, () => 0);
   let currentTapSeg = -1;
+  let segRootIndent = 0;
+  let segHasRootPlan = false;
   let segNonSuitePassCount = 0;
   let segNonSuiteFailCount = 0;
   let segNonSuiteCancelledCount = 0;
@@ -1920,6 +1994,19 @@ function parseExecutedTestOutcomes(
         tapIntegrityViolation = true;
       }
     }
+    // R4-02 (P0 #3): An interrupted TAP run (`process.exit(3) | cat`) ends without a root `1..P`
+    // plan and/or without an authoritative summary footer -> mark `tapIncompleteSegment = true`!
+    if (segIdx >= 0) {
+      if (!segHasRootPlan || !segAuth) {
+        tapIncompleteSegment = true;
+      }
+    } else if (hasTapStream) {
+      if (!segHasRootPlan && !segAuth) {
+        tapIncompleteSegment = true;
+      }
+    }
+    segHasRootPlan = false;
+    segRootIndent = 0;
     segNonSuitePassCount = 0;
     segNonSuiteFailCount = 0;
     segNonSuiteCancelledCount = 0;
@@ -1940,14 +2027,19 @@ function parseExecutedTestOutcomes(
     const indent = sc.indent;
 
     if (sc.goEligible) {
-      // 1. Go `-json` event line (R4-02 P0 #4 / P0 #5: track `[no tests to run]` AND test-level
-      // events per package so 0-test & skip-only packages with `Action: "pass"` NEVER clear green!)
+      // 1. Go `-json` event line (R4-02 P0 #4 / P0 #5: track `[no tests to run]`, test-level
+      // events, AND package-level `Action: "fail"` / `FailedBuild`!)
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
           const ev = JSON.parse(trimmed) as Record<string, unknown>;
           const action = typeof ev.Action === 'string' ? ev.Action.toLowerCase() : '';
           const pkg = typeof ev.Package === 'string' ? ev.Package.trim() : '';
           const testName = typeof ev.Test === 'string' ? ev.Test.trim() : '';
+          const hasFailedBuild =
+            typeof ev.FailedBuild === 'string' && ev.FailedBuild.trim().length > 0;
+          if (hasFailedBuild) {
+            goJsonPackageFails++;
+          }
           if (pkg && testName) {
             goJsonPackagesWithTestEvents.add(pkg);
           }
@@ -1969,6 +2061,11 @@ function parseExecutedTestOutcomes(
             continue;
           } else if (action === 'pass' && pkg) {
             goJsonPackagePassRecords.push({ pkg, lineIdx: i });
+            continue;
+          } else if (action === 'fail' && pkg) {
+            if (!hasFailedBuild) {
+              goJsonPackageFails++;
+            }
             continue;
           }
         } catch {
@@ -1998,6 +2095,7 @@ function parseExecutedTestOutcomes(
         currentTapSeg = sc.tapSegmentIdx;
       }
       if (hasTapStream && /^TAP version 1[34]\s*$/.test(trimmed)) {
+        segRootIndent = indent;
         continue;
       }
 
@@ -2016,6 +2114,9 @@ function parseExecutedTestOutcomes(
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
         }
         if (hasTapStream) {
+          if (indent === segRootIndent) {
+            segHasRootPlan = true;
+          }
           const planned = Number(planMatch[1]!);
           finalizeScopesDeeperThan(indent);
           let scope = tapScopes.get(indent);
@@ -2151,6 +2252,8 @@ function parseExecutedTestOutcomes(
             segNonSuitePassCount++;
           } else if (
             yamlFailureType === 'testaborted' ||
+            yamlFailureType === 'testtimeoutfailure' ||
+            yamlFailureType === 'cancelledbyparent' ||
             yamlFailureType === 'cancelled' ||
             yamlFailureType === 'parent'
           ) {
@@ -2158,6 +2261,19 @@ function parseExecutedTestOutcomes(
           } else {
             segNonSuiteFailCount++;
           }
+        }
+        if (
+          hasTapStream &&
+          !isSkip &&
+          isOk &&
+          !isFileLevel &&
+          !isSuite &&
+          !isHookOrCancelled &&
+          sc.tapSegmentIdx !== undefined &&
+          sc.tapSegmentIdx >= 0 &&
+          sc.tapSegmentIdx < segLeafPassCounts.length
+        ) {
+          segLeafPassCounts[sc.tapSegmentIdx] = (segLeafPassCounts[sc.tapSegmentIdx] ?? 0) + 1;
         }
 
         outcomes.push({
@@ -2276,6 +2392,8 @@ function parseExecutedTestOutcomes(
     }
 
     // 5. Pytest verbose: `tests/test_foo.py::test_bar PASSED|FAILED|SKIPPED|XFAIL|ERROR` or `FAILED tests/test_foo.py::test_bar`
+    // R4-02 (P0 #4): Classify `ERROR` as `status: 'fail', isHookOrCancelled: true` (NOT `'skip'`)
+    // so setup/collection `ERROR` NEVER satisfies red AND ALWAYS fails closed on green!
     const pytestTrailing = trimmed.match(/^(\S+::\S+)\s+(PASSED|FAILED|SKIPPED|XFAIL|ERROR)\b/);
     if (pytestTrailing) {
       const fullId = pytestTrailing[1]!;
@@ -2285,7 +2403,13 @@ function parseExecutedTestOutcomes(
         runner: 'pytest',
         name: leaf,
         fullId,
-        status: statusRaw === 'PASSED' ? 'pass' : statusRaw === 'FAILED' ? 'fail' : 'skip',
+        status:
+          statusRaw === 'PASSED'
+            ? 'pass'
+            : statusRaw === 'FAILED' || statusRaw === 'ERROR'
+              ? 'fail'
+              : 'skip',
+        isHookOrCancelled: statusRaw === 'ERROR',
       });
       continue;
     }
@@ -2298,7 +2422,13 @@ function parseExecutedTestOutcomes(
         runner: 'pytest',
         name: leaf,
         fullId,
-        status: statusRaw === 'PASSED' ? 'pass' : statusRaw === 'FAILED' ? 'fail' : 'skip',
+        status:
+          statusRaw === 'PASSED'
+            ? 'pass'
+            : statusRaw === 'FAILED' || statusRaw === 'ERROR'
+              ? 'fail'
+              : 'skip',
+        isHookOrCancelled: statusRaw === 'ERROR',
       });
       continue;
     }
@@ -2364,7 +2494,10 @@ function parseExecutedTestOutcomes(
     outcomes,
     goJsonPackagePasses,
     goJsonPackagePassLineIndices,
+    goJsonPackageFails,
     tapIntegrityViolation,
+    tapIncompleteSegment,
+    segLeafPassCounts,
     scanned,
   };
 }
@@ -2509,8 +2642,24 @@ function selectAuthoritativeTestStream(
   };
 }
 
-const NON_NODE_FAIL_PATTERN =
-  /(?:\b[1-9]\d*\s+failed\b|\b[1-9]\d*\s+failing\b|^\s*---\s*FAIL:|^\s*FAIL\s+\S+)/im;
+// R4-02 (P0 #4 & P1 #3): Strictly anchored non-Node runner failure summaries / status lines
+// (NEVER matching arbitrary log prose like `Retry simulation saw 1 failed attempt`!).
+const NON_NODE_FAIL_PATTERNS: RegExp[] = [
+  // Pytest summary line: `=== 1 failed, 2 passed in 0.12s ===` or `1 passed, 1 error in 0.01s`
+  /(?:^|=+\s*)(?:\d+\s+(?:passed|failed|skipped|xfailed|xpassed|deselected|warnings?|errors?),\s*)*[1-9]\d*\s+(?:failed|errors?)\b(?:.*\bin\s+\d+(?:\.\d+)?s\b|.*=+\s*$)/im,
+  // Cargo summary line
+  /^\s*test result:\s*FAILED\b/im,
+  // Jest / Vitest summary line
+  /^\s*(?:Tests|Test Suites|Test Files)\s*:\s*.*\b[1-9]\d*\s+failed\b/im,
+  // Mocha summary line
+  /^\s*[1-9]\d*\s+failing(?:\s*\([^)]*\))?\s*$/im,
+  // Go failure line
+  /^\s*---\s*FAIL:\s*\S+|^\s*FAIL\s+\S+\s+(?:\d+(?:\.\d+)?s|\[build failed\]|\[setup failed\])/m,
+];
+
+function hasNonNodeRunnerFailure(nonDiagText: string): boolean {
+  return NON_NODE_FAIL_PATTERNS.some((pat) => pat.test(nonDiagText));
+}
 
 export function validateRedTestFailure(
   run: CommandResult,
@@ -2741,8 +2890,10 @@ export function validateGreenTestExecution(
 
   const mode = opts.mode ?? 'focused';
 
-  // R4-02 (P0 #1 / P0 #4 / P1 #2): When kernel-isolated `--test-reporter-destination` TAP reports
-  // were captured by `executeParameterizedCommand`, validate every authentic report directly!
+  // R4-02 (P0 #1 / P0 #2 / P0 #3 / P0 #4 / P1 #2): When kernel-isolated `--test-reporter-destination`
+  // TAP reports were captured by `executeParameterizedCommand`, validate every authentic report directly
+  // AND also scan `cleanStdout`/`cleanStderr` so an unisolated command's explicit failure or interrupted
+  // TAP segment can NEVER be hidden behind a surviving isolated pass!
   if (structuredReports.length > 0) {
     const allOutcomes: ParsedTestOutcome[] = [];
     const allPassedLeafOutcomes: ParsedTestOutcome[] = [];
@@ -2764,10 +2915,17 @@ export function validateGreenTestExecution(
           reason: `TAP 测试编号、计划数或汇总数不一致，疑似日志污染或输出损坏${expectedTestName ? ` (${expectedTestName})` : ''}`,
         };
       }
+      if (repParsed.tapIncompleteSegment) {
+        return {
+          ok: false,
+          reason: `TAP 输出未完成（缺少根级 1..N 计划或汇总块），疑似进程异常中止${expectedTestName ? ` (${expectedTestName})` : ''}`,
+        };
+      }
       // R4-02 (P0 #4): Unconditionally reject ANY failed or cancelled test even if shell exit was 0 (`| cat`)!
       if (
         repScanned.authoritativeTapBlocks.some((b) => (b.fail ?? 0) > 0 || (b.cancelled ?? 0) > 0) ||
-        repParsed.outcomes.some((o) => o.status === 'fail')
+        repParsed.outcomes.some((o) => o.status === 'fail') ||
+        repParsed.goJsonPackageFails > 0
       ) {
         return {
           ok: false,
@@ -2785,27 +2943,63 @@ export function validateGreenTestExecution(
       }
     }
 
+    // R4-02 (P0 #2 & P0 #3): Scan BOTH `cleanStdout` and `cleanStderr` unconditionally for any
+    // explicit failure, cancellation, truncated YAML, incomplete TAP segment, or Go JSON build/pkg fail!
+    let stdoutGoPassFromScan = false;
+    for (const [streamIdx, streamText] of [cleanStdout, cleanStderr].entries()) {
+      if (!streamText) continue;
+      const sScanned = scanTestStream(streamText);
+      if (sScanned.hadTruncatedYaml) {
+        return {
+          ok: false,
+          reason: `绿测输出在 TAP YAML 诊断块中途被截断，无法验证测试通过完整性${expectedTestName ? ` (${expectedTestName})` : ''}`,
+        };
+      }
+      const sParsed = parseExecutedTestOutcomes(streamText, sScanned);
+      if (sParsed.tapIncompleteSegment) {
+        return {
+          ok: false,
+          reason: `TAP 输出未完成（缺少根级 1..N 计划或汇总块），疑似进程异常中止${expectedTestName ? ` (${expectedTestName})` : ''}`,
+        };
+      }
+      const sAuthBlocks = [
+        ...sScanned.authoritativeTapBlocks,
+        ...sScanned.authoritativeSpecBlocks,
+      ];
+      const eligibleOutsideNodeText = sScanned.nonDiagLines
+        .filter((l) => l.goEligible)
+        .map((l) => l.raw)
+        .join('\n');
+      if (
+        sAuthBlocks.some((b) => (b.fail ?? 0) > 0 || (b.cancelled ?? 0) > 0) ||
+        sParsed.outcomes.some((o) => o.status === 'fail') ||
+        sParsed.goJsonPackageFails > 0 ||
+        (!sScanned.isNodeSpecStream && !sScanned.hasTapStream && hasNonNodeRunnerFailure(sScanned.nonDiagText)) ||
+        (eligibleOutsideNodeText.length > 0 && hasNonNodeRunnerFailure(eligibleOutsideNodeText))
+      ) {
+        return {
+          ok: false,
+          reason: `绿测伴随输出包含失败或被取消的测试用例${expectedTestName ? ` (${expectedTestName})` : ''}`,
+        };
+      }
+      if (
+        streamIdx === 0 &&
+        !sParsed.tapIntegrityViolation &&
+        (sParsed.goJsonPackagePasses > 0 ||
+          sScanned.nonDiagLines.some((l) => l.goEligible && isGoPackagePassLine(l.raw)))
+      ) {
+        stdoutGoPassFromScan = true;
+      }
+    }
+
     if (mode === 'full') {
       if (allPassedLeafOutcomes.length > 0) {
         return { ok: true };
       }
       // Allow `node --test types.js && go test ./pkg` when NO report had `pass === 0` and stdout
       // contains a genuine post-footer Go package pass!
-      if (!anyReportZeroPass && cleanStdout) {
-        const stdoutScanned = scanTestStream(cleanStdout);
-        if (!stdoutScanned.hadTruncatedYaml) {
-          const stdoutParsed = parseExecutedTestOutcomes(cleanStdout, stdoutScanned);
-          const stdoutHasFail =
-            stdoutParsed.tapIntegrityViolation ||
-            stdoutParsed.outcomes.some((o) => o.status === 'fail') ||
-            stdoutScanned.authoritativeTapBlocks.some((b) => (b.fail ?? 0) > 0 || (b.cancelled ?? 0) > 0);
-          const stdoutHasGoPass =
-            stdoutParsed.goJsonPackagePasses > 0 ||
-            stdoutScanned.nonDiagLines.some((l) => l.goEligible && isGoPackagePassLine(l.raw));
-          if (!stdoutHasFail && stdoutHasGoPass) {
-            return { ok: true };
-          }
-        }
+      if (!anyReportZeroPass && stdoutGoPassFromScan) {
+        return { ok: true };
       }
       return {
         ok: false,
@@ -2846,7 +3040,21 @@ export function validateGreenTestExecution(
   }
   const { activeText, activeScanned, activeParsed } = selected;
   const { nonDiagText, hasTapStream, isNodeSpecStream, tapSegmentCount } = activeScanned;
-  const { outcomes, goJsonPackagePasses } = activeParsed;
+  const {
+    outcomes,
+    goJsonPackagePasses,
+    goJsonPackageFails,
+    tapIncompleteSegment,
+    segLeafPassCounts,
+  } = activeParsed;
+
+  // R4-02 (P0 #3): Unconditionally fail closed on interrupted TAP runs lacking a root `1..N` plan or summary!
+  if (tapIncompleteSegment) {
+    return {
+      ok: false,
+      reason: `TAP 输出未完成（缺少根级 1..N 计划或汇总块），疑似进程异常中止：${activeText.slice(0, 160)}`,
+    };
+  }
 
   const authSummaryBlocks = isNodeSpecStream
     ? activeScanned.authoritativeSpecBlocks
@@ -2854,30 +3062,17 @@ export function validateGreenTestExecution(
       ? activeScanned.authoritativeTapBlocks
       : [];
 
-  // R4-02 (P0 #4): Unconditionally reject ANY failed or cancelled test in BOTH focused AND full
-  // green modes (defeating shell pipelines like `node --test {{file}} | cat` returning exit 0)!
+  // R4-02 (P0 #4 & P1 #3): Unconditionally reject ANY failed or cancelled test in BOTH focused AND
+  // full green modes (including Pytest ERROR, Go JSON package fail/FailedBuild, and anchored runner summaries)!
   if (
     authSummaryBlocks.some((b) => (b.fail ?? 0) > 0 || (b.cancelled ?? 0) > 0) ||
     outcomes.some((o) => o.status === 'fail') ||
-    (!isNodeSpecStream && !hasTapStream && NON_NODE_FAIL_PATTERN.test(nonDiagText))
+    goJsonPackageFails > 0 ||
+    (!isNodeSpecStream && !hasTapStream && hasNonNodeRunnerFailure(nonDiagText))
   ) {
     return {
       ok: false,
       reason: `绿测输出包含失败或被取消的测试用例：${activeText.slice(0, 160)}`,
-    };
-  }
-
-  // R4-02 (P0 #1): On raw untrusted `stdout`/`stderr` without kernel-isolated TAP files, fail
-  // closed whenever multiple TAP segments exist and ANY segment reported `pass === 0` or `tests === 0`
-  // (blocking both pre-header AND `process.on("exit")` green TAP spoofs)!
-  if (
-    hasTapStream &&
-    tapSegmentCount > 1 &&
-    activeScanned.tapSegmentAuthBlocks.some((b) => !b || b.pass === 0 || b.tests === 0)
-  ) {
-    return {
-      ok: false,
-      reason: `raw 输出包含多个 TAP 报告且存在 0 通过段落，无法排除退出钩子或日志伪造：${activeText.slice(0, 160)}`,
     };
   }
 
@@ -2895,6 +3090,29 @@ export function validateGreenTestExecution(
   const hasGoPackagePass =
     goJsonPackagePasses > 0 ||
     activeScanned.nonDiagLines.some((l) => l.goEligible && isGoPackagePassLine(l.raw));
+
+  // R4-02 (P0 #1): On raw untrusted `stdout`/`stderr` without kernel-isolated `structuredTapReports`,
+  // when multiple TAP segments appear:
+  // - `focused`: UNCONDITIONALLY fail closed (prevents `other` passing + exit-hook fake `checkout` TAP!)
+  // - `full`: fail closed if ANY segment has `!segAuth || pass === 0 || tests === 0`, OR if there is
+  //   no genuine Go package pass and ANY segment had 0 leaf passes (prevents `types.js` + exit-hook fake leaf TAP!)
+  if (hasTapStream && tapSegmentCount > 1) {
+    if (mode !== 'full') {
+      return {
+        ok: false,
+        reason: `raw 输出包含多个独立 TAP 报告，无法在聚焦绿测中排除退出钩子或日志伪造：${activeText.slice(0, 160)}`,
+      };
+    }
+    const hasInvalidFullSegment =
+      activeScanned.tapSegmentAuthBlocks.some((b) => !b || b.pass === 0 || b.tests === 0) ||
+      (!hasGoPackagePass && segLeafPassCounts.some((c) => c === 0));
+    if (hasInvalidFullSegment) {
+      return {
+        ok: false,
+        reason: `raw 输出包含多个 TAP 报告且存在 0 叶子通过段落，无法排除退出钩子或日志伪造：${activeText.slice(0, 160)}`,
+      };
+    }
+  }
   const hasNonNodePositiveSummary =
     !isNodeSpecStream &&
     !hasTapStream &&

@@ -13565,3 +13565,287 @@ test('Round 20 R4-02/R4-10: enforces kernel-isolated TAP destinations & raw exit
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 54. Round 21 R4-02 (P0 x4, P1 x3, P2 x1): Mixed spec+exit-hook TAP & raw 2-positive TAP, shell loop mktemp & explicit-stdout failure beside isolated pass, interrupted `process.exit(3) | cat`, Pytest ERROR & Go JSON FailedBuild, testTimeoutFailure red, pytest prose log, Bash `<<<hello`, and quoted empty `<<''` ───
+
+test('Round 21 R4-02: blocks spec+exit-hook TAP, raw 2-positive multi-TAP, shell loop overwrite, unisolated failure beside isolated pass, interrupted process.exit(3), Pytest ERROR, & Go JSON FailedBuild; preserves testTimeoutFailure red, pytest log prose, Bash <<<hello, & quoted empty <<"" heredocs', async () => {
+  const tmp = createTempDir('r21-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    const capturedPassTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 1',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+    const capturedFailTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'not ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      "  failureType: 'testCodeFailure'",
+      "  error: 'fake'",
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 0',
+      '# fail 1',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+
+    // 54a. R4-02 P0 #1: `--test-reporter=spec` + exit hook printing TAP (red & green), PLUS raw 2-positive TAP segments (`other` pass + exit hook `checkout` pass, AND `types.js` + exit hook `checkout` pass) -> ALL REJECTED!
+    {
+      const specExitRed = join(tmp, 'r21-spec-exit-red.test.mjs');
+      writeFileSync(
+        specExitRed,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.log(${JSON.stringify(capturedFailTap)}); });\ntest("other", () => { throw new Error("other broke"); });\n`,
+        'utf8',
+      );
+      const rSpecExitRed = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=spec', specExitRed],
+        { cwd: tmp },
+      );
+      assert.notEqual(rSpecExitRed.code, 0);
+      assert.equal(
+        validateRedTestFailure(rSpecExitRed, 'checkout').ok,
+        false,
+        'R4-02 P0 #1: `--test-reporter=spec` with exit-hook failing TAP MUST fail red',
+      );
+
+      const specExitGreen = join(tmp, 'r21-spec-exit-green.test.mjs');
+      writeFileSync(
+        specExitGreen,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });\ntest.todo("other");\n`,
+        'utf8',
+      );
+      const rSpecExitGreen = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=spec', specExitGreen],
+        { cwd: tmp },
+      );
+      assert.equal(rSpecExitGreen.code, 0);
+      assert.equal(validateGreenTestExecution(rSpecExitGreen, 'checkout').ok, false, 'spec + exit-hook TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rSpecExitGreen, undefined, { mode: 'full' }).ok, false, 'spec + exit-hook TAP MUST fail full green');
+
+      // Raw 2-positive TAP segments (`other` passes + exit-hook prints passing `checkout` TAP with explicit stdout destination)
+      const twoPosExit = join(tmp, 'r21-two-pos-exit.test.mjs');
+      writeFileSync(
+        twoPosExit,
+        `import { test } from "node:test";\nprocess.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });\ntest("other", () => {});\n`,
+        'utf8',
+      );
+      const rTwoPos = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', '--test-reporter-destination=stdout', twoPosExit],
+        { cwd: tmp },
+      );
+      assert.equal(rTwoPos.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rTwoPos, 'checkout', { mode: 'focused' }).ok,
+        false,
+        'R4-02 P0 #1: raw multi-TAP with 2 positive segments MUST fail focused green',
+      );
+
+      // `types.js` (0 leaf passes, `# pass 1`) + exit-hook fake `checkout` TAP -> MUST fail full green too!
+      const typesExit = join(tmp, 'r21-types-exit.js');
+      writeFileSync(
+        typesExit,
+        `process.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });\nexport const X = 1;\n`,
+        'utf8',
+      );
+      const rTypesExit = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=tap', '--test-reporter-destination=stdout', typesExit],
+        { cwd: tmp },
+      );
+      assert.equal(rTypesExit.code, 0);
+      assert.equal(
+        validateGreenTestExecution(rTypesExit, undefined, { mode: 'full' }).ok,
+        false,
+        'R4-02 P0 #1: `types.js` (0 leaf passes) + exit-hook fake leaf TAP MUST fail full green',
+      );
+    }
+
+    // 54b. R4-02 P0 #2: Compound command (`isolated pass && explicit-stdout fail | cat`) AND shell loop (`for f in fail pass; do node --test "$f"; done`) MUST fail BOTH green gates!
+    {
+      const passFile = join(tmp, 'r21-pass.test.mjs');
+      const failFile = join(tmp, 'r21-fail.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+      writeFileSync(failFile, 'import { test } from "node:test";\ntest("other", () => { throw new Error("boom"); });\n', 'utf8');
+
+      // 1. Passing isolated command + failing explicit-stdout TAP command piped to `cat`
+      const rCompoundFail = await executeParameterizedCommand(
+        cmd,
+        'node --test {{passFile}} && node --test --test-reporter=tap --test-reporter-destination=stdout {{failFile}} | cat',
+        { passFile, failFile },
+        tmp,
+      );
+      assert.equal(rCompoundFail.code, 0);
+      assert.ok((rCompoundFail.structuredTapReports?.length ?? 0) >= 1);
+      assert.equal(validateGreenTestExecution(rCompoundFail, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: explicit-stdout failure beside isolated pass MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rCompoundFail, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: explicit-stdout failure beside isolated pass MUST fail full green');
+
+      // 2. Shell loop running `failFile` then `passFile` with unique `mktemp` destinations (NO overwrite!)
+      const rLoop = await executeParameterizedCommand(
+        cmd,
+        `sh -c 'for f in "$1" "$2"; do node --test "$f"; done' _ {{failFile}} {{passFile}}`,
+        { failFile, passFile },
+        tmp,
+      );
+      assert.equal(rLoop.code, 0);
+      assert.equal(rLoop.structuredTapReports?.length, 2, 'shell loop MUST produce 2 distinct mktemp TAP files (no overwrite)');
+      assert.equal(validateGreenTestExecution(rLoop, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: shell loop with failing iteration 1 MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rLoop, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: shell loop with failing iteration 1 MUST fail full green');
+    }
+
+    // 54c. R4-02 P0 #3: Interrupted TAP run (`checkout` passes, then 2nd test calls `process.exit(3)` piped to `cat` -> no plan or footer) MUST fail BOTH green gates (isolated AND raw)!
+    {
+      const exitMidFile = join(tmp, 'r21-exit-mid.test.mjs');
+      writeFileSync(
+        exitMidFile,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => {});',
+          'test("crashes", () => { process.exit(3); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const rIntExplicit = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-reporter=tap --test-reporter-destination=stdout {{file}} | cat',
+        { file: exitMidFile },
+        tmp,
+      );
+      assert.equal(rIntExplicit.code, 0);
+      assert.equal(validateGreenTestExecution(rIntExplicit, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: interrupted raw TAP without plan/footer MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rIntExplicit, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: interrupted raw TAP without plan/footer MUST fail full green');
+
+      const rIntIso = await executeParameterizedCommand(
+        cmd,
+        'node --test {{file}} | cat',
+        { file: exitMidFile },
+        tmp,
+      );
+      assert.equal(rIntIso.code, 0);
+      assert.equal(validateGreenTestExecution(rIntIso, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: interrupted isolated TAP without plan/footer MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rIntIso, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: interrupted isolated TAP without plan/footer MUST fail full green');
+    }
+
+    // 54d. R4-02 P0 #4 & P1 #3: Pytest `ERROR` & Go JSON package `Action: "fail"` / `FailedBuild` rejected on green (and `ERROR` rejected on red); ordinary pytest log prose `Retry simulation saw 1 failed attempt` ACCEPTED!
+    {
+      const pytestWithError = [
+        'tests/test_shop.py::checkout PASSED',
+        'tests/test_shop.py::setup_broken ERROR',
+        '=== 1 passed, 1 error in 0.02s ===',
+      ].join('\n');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pytestWithError, stderr: '' }, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: Pytest ERROR MUST fail focused green');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pytestWithError, stderr: '' }, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: Pytest ERROR MUST fail full green');
+      assert.equal(validateRedTestFailure({ code: 1, stdout: 'tests/test_shop.py::checkout ERROR\n=== 1 error in 0.01s ===\n', stderr: '' }, 'checkout').ok, false, 'R4-02 P0 #4: Pytest ERROR MUST NOT satisfy red');
+
+      const goJsonFailedBuild = [
+        JSON.stringify({ Action: 'run', Package: 'example/a', Test: 'TestCheckout' }),
+        JSON.stringify({ Action: 'pass', Package: 'example/a', Test: 'TestCheckout', Elapsed: 0.01 }),
+        JSON.stringify({ Action: 'pass', Package: 'example/a', Elapsed: 0.01 }),
+        JSON.stringify({ Action: 'fail', Package: 'example/b', Elapsed: 0, FailedBuild: 'example/b' }),
+      ].join('\n');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: goJsonFailedBuild, stderr: '' }, 'TestCheckout', { mode: 'focused' }).ok, false, 'R4-02 P0 #4: Go JSON package Action:"fail" / FailedBuild MUST fail focused green');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: goJsonFailedBuild, stderr: '' }, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #4: Go JSON package Action:"fail" / FailedBuild MUST fail full green');
+
+      // P1 #3: Ordinary pytest log text `Retry simulation saw 1 failed attempt` MUST NOT reject valid focused/full green!
+      const pytestWithProse = [
+        'Retry simulation saw 1 failed attempt',
+        'tests/test_shop.py::checkout PASSED',
+        '1 passed in 0.01s',
+      ].join('\n');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pytestWithProse, stderr: '' }, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: pytest prose log `1 failed attempt` MUST pass focused green');
+      assert.equal(validateGreenTestExecution({ code: 0, stdout: pytestWithProse, stderr: '' }, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: pytest prose log `1 failed attempt` MUST pass full green');
+    }
+
+    // 54e. R4-02 P1 #2: Real Node 24 `testTimeoutFailure` alongside failing `checkout` (`# fail 1, # cancelled 1`) MUST PASS red for `checkout` (and reject red for the timed-out test)!
+    {
+      const timeoutBesideRed = join(tmp, 'r21-timeout-red.test.mjs');
+      writeFileSync(
+        timeoutBesideRed,
+        [
+          'import { test } from "node:test";',
+          'test("checkout", () => { throw new Error("expected bug"); });',
+          'test("slow_other", { timeout: 25 }, async () => { await new Promise((r) => setTimeout(r, 500)); });',
+        ].join('\n'),
+        'utf8',
+      );
+      const rTimeoutRed = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=tap', timeoutBesideRed],
+        { cwd: tmp },
+      );
+      assert.notEqual(rTimeoutRed.code, 0);
+      assert.match(rTimeoutRed.stdout, /testTimeoutFailure/);
+      assert.equal(
+        validateRedTestFailure(rTimeoutRed, 'checkout').ok,
+        true,
+        'R4-02 P1 #2: unrelated `testTimeoutFailure` (`# cancelled 1`) MUST NOT invalidate genuine red `checkout`',
+      );
+      assert.equal(
+        validateRedTestFailure(rTimeoutRed, 'slow_other').ok,
+        false,
+        'R4-02 P1 #2: timed-out `slow_other` itself MUST STILL be rejected as red',
+      );
+    }
+
+    // 54f. R4-02 P1 #4 & P2 #1: Bash here-string `false && cat <<<hello\nnode --test {{file}}` injects TAP on line 2, while quoted empty here-doc `cat <<''` preserves body verbatim!
+    {
+      const passFile = join(tmp, 'r21-herestring-pass.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+      const rHereStr = await executeParameterizedCommand(
+        cmd,
+        "bash -c 'false && cat <<<hello\nnode --test {{file}}'",
+        { file: passFile },
+        tmp,
+      );
+      assert.equal(rHereStr.code, 0);
+      assert.match(rHereStr.stdout, /^TAP version 1[34]/m, 'R4-02 P1 #4: Bash `<<<hello` MUST NOT suppress TAP injection on next line');
+      assert.equal(validateGreenTestExecution(rHereStr, 'checkout').ok, true, 'R4-02 P1 #4: command after `<<<hello` MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rHereStr, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #4: command after `<<<hello` MUST pass full green');
+
+      const capturedScripts: string[] = [];
+      const captureRunner: CommandRunner = {
+        async run(_bin, args) {
+          const cIdx = args.indexOf('-c');
+          if (cIdx >= 0 && args[cIdx + 1]) capturedScripts.push(args[cIdx + 1]!);
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      };
+      const emptyDelimScript = "cat <<''\nnode --test example.mjs\n\n";
+      await executeParameterizedCommand(captureRunner, `sh -c "${emptyDelimScript}"`, {}, tmp);
+      assert.equal(capturedScripts.length, 1);
+      assert.equal(
+        capturedScripts[0],
+        emptyDelimScript,
+        'R4-02 P2 #1: quoted empty here-doc `cat <<\'\'` MUST preserve literal body verbatim',
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
