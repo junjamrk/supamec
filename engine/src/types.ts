@@ -519,6 +519,12 @@ export interface CommandResult {
    * `--test-isolation=none` `console.log`/`stderr`/`process.on("exit")` stdout pollution.
    */
   structuredTapReports?: string[];
+  /**
+   * R4-02: Non-zero exit codes captured at runtime by the `PATH` `node` shim inside
+   * `executeParameterizedCommand` for child `node --test` / `node --run` invocations
+   * whose exit status might otherwise be masked by shell pipelines (`| cat`, `| sed 1d`).
+   */
+  structuredNodeFailures?: string[];
 }
 
 export interface CommandRunner {

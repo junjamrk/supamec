@@ -919,11 +919,7 @@ function resolvePrEntityOrigin(
           conflict: 'ambiguous payload contains multiple explicit PR/MR entities',
         };
       }
-      if (
-        !hasExplicitWrapperOnlyKind(c.obj) &&
-        hasDistinctScalarIds(c.obj, entity.obj) &&
-        (hasPrMetadataFields(c.obj) || hasPrSelectorFields(c.obj))
-      ) {
+      if (!hasExplicitWrapperOnlyKind(c.obj) && hasDistinctScalarIds(c.obj, entity.obj)) {
         return {
           entityPrefix: '',
           enforceEntityOrigin: true,
@@ -942,6 +938,10 @@ function resolvePrEntityOrigin(
 
   const rootExplicitPr = hasExplicitPrMrKind(root);
   const dataExplicitPr = hasExplicitPrMrKind(root.data);
+  const rootExplicitWrapper = hasExplicitWrapperOnlyKind(root);
+  const dataExplicitWrapper = hasExplicitWrapperOnlyKind(root.data);
+  const distinctIds = hasDistinctScalarIds(root, root.data);
+
   if (rootExplicitPr && dataExplicitPr) {
     return {
       entityPrefix: '',
@@ -950,31 +950,17 @@ function resolvePrEntityOrigin(
     };
   }
   if (rootExplicitPr && !dataExplicitPr) {
+    if (!dataExplicitWrapper && distinctIds) {
+      return {
+        entityPrefix: '',
+        enforceEntityOrigin: true,
+        conflict: 'ambiguous payload contains distinct entity IDs on root and data objects',
+      };
+    }
     return { entityPrefix: '', enforceEntityOrigin: true };
   }
   if (dataExplicitPr && !rootExplicitPr) {
-    return { entityPrefix: 'data.', enforceEntityOrigin: true };
-  }
-
-  const rootExplicitWrapper = hasExplicitWrapperOnlyKind(root);
-  const dataExplicitWrapper = hasExplicitWrapperOnlyKind(root.data);
-  if (dataExplicitWrapper && !rootExplicitWrapper) {
-    return { entityPrefix: '', enforceEntityOrigin: true };
-  }
-  if (rootExplicitWrapper && !dataExplicitWrapper) {
-    return { entityPrefix: 'data.', enforceEntityOrigin: true };
-  }
-
-  const dataHasMeta = hasPrMetadataFields(root.data);
-  const rootHasMeta = hasPrMetadataFields(root);
-  if (dataHasMeta && !rootHasMeta) {
-    return { entityPrefix: 'data.', enforceEntityOrigin: true };
-  }
-  if (rootHasMeta && !dataHasMeta) {
-    return { entityPrefix: '', enforceEntityOrigin: true };
-  }
-  if (dataHasMeta && rootHasMeta) {
-    if (hasDistinctScalarIds(root, root.data)) {
+    if (!rootExplicitWrapper && distinctIds) {
       return {
         entityPrefix: '',
         enforceEntityOrigin: true,
@@ -984,8 +970,38 @@ function resolvePrEntityOrigin(
     return { entityPrefix: 'data.', enforceEntityOrigin: true };
   }
 
+  if (dataExplicitWrapper && !rootExplicitWrapper) {
+    return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  if (rootExplicitWrapper && !dataExplicitWrapper) {
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
+  }
+
+  if (distinctIds) {
+    return {
+      entityPrefix: '',
+      enforceEntityOrigin: true,
+      conflict: 'ambiguous payload contains distinct entity IDs on root and data objects',
+    };
+  }
+
+  const dataHasMeta = hasPrMetadataFields(root.data);
+  const rootHasMeta = hasPrMetadataFields(root);
   const dataHasSel = hasPrSelectorFields(root.data);
   const rootHasSel = hasPrSelectorFields(root);
+  if (dataHasMeta && !rootHasMeta) {
+    return { entityPrefix: 'data.', enforceEntityOrigin: true };
+  }
+  if (rootHasMeta && !dataHasMeta) {
+    return { entityPrefix: '', enforceEntityOrigin: true };
+  }
+  if (dataHasMeta && rootHasMeta) {
+    return {
+      entityPrefix: rootHasSel && !dataHasSel ? '' : 'data.',
+      enforceEntityOrigin: true,
+    };
+  }
+
   const dataHasDisc = PR_DISCRIMINATOR_KEYS.some(
     (k) =>
       Object.prototype.hasOwnProperty.call(root.data, k) &&

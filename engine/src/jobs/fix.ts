@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   Card,
@@ -610,6 +610,186 @@ function rewritePlaceholdersToPositional(
  * - Shell-operator templates (`&&`, `|`, `;`): rewrites `{{var}}` to positional `"${1}"`, `"${2}"` via `sh -c <script> _ <args...>`.
  * - Simple direct commands: tokenizes first and substitutes inside individual argv elements without a shell.
  */
+function buildNodeShimScript(realNode: string, reportsDir: string, binDir: string): string {
+  return [
+    "import { spawnSync } from 'node:child_process';",
+    "import { randomBytes } from 'node:crypto';",
+    "import { writeFileSync } from 'node:fs';",
+    "import { delimiter, join } from 'node:path';",
+    `const REAL_NODE = ${JSON.stringify(realNode)};`,
+    `const REPORTS_DIR = ${JSON.stringify(reportsDir)};`,
+    `const BIN_DIR = ${JSON.stringify(binDir)};`,
+    `const NODE_OPTIONS_TAKING_VALUE = new Set(${JSON.stringify(Array.from(NODE_OPTIONS_TAKING_VALUE))});`,
+    'function countNodeOptionsReporters(raw) {',
+    '  if (!raw || !raw.trim()) return { reporters: 0, destinations: 0 };',
+    '  const tokens = [];',
+    '  let i = 0;',
+    '  const len = raw.length;',
+    '  while (i < len) {',
+    '    while (i < len && /\\s/.test(raw[i])) i++;',
+    '    if (i >= len) break;',
+    '    let tok = "";',
+    '    while (i < len && !/\\s/.test(raw[i])) {',
+    '      const ch = raw[i];',
+    '      if (ch === \'"\') {',
+    '        i++;',
+    '        while (i < len && raw[i] !== \'"\') {',
+    '          if (raw[i] === "\\\\" && i + 1 < len) {',
+    '            tok += raw[i + 1];',
+    '            i += 2;',
+    '            continue;',
+    '          }',
+    '          tok += raw[i];',
+    '          i++;',
+    '        }',
+    '        if (i < len) i++;',
+    '        continue;',
+    '      }',
+    '      tok += ch;',
+    '      i++;',
+    '    }',
+    '    tokens.push(tok);',
+    '  }',
+    '  let reporters = 0;',
+    '  let destinations = 0;',
+    '  for (let t = 0; t < tokens.length; t++) {',
+    '    const tok = tokens[t];',
+    '    if (tok === "--") break;',
+    '    if (tok === "--test-reporter-destination") {',
+    '      destinations++;',
+    '      if (t + 1 < tokens.length) t++;',
+    '      continue;',
+    '    }',
+    '    if (tok.startsWith("--test-reporter-destination=")) {',
+    '      destinations++;',
+    '      continue;',
+    '    }',
+    '    if (tok === "--test-reporter") {',
+    '      reporters++;',
+    '      if (t + 1 < tokens.length) t++;',
+    '      continue;',
+    '    }',
+    '    if (tok.startsWith("--test-reporter=")) {',
+    '      reporters++;',
+    '      continue;',
+    '    }',
+    '    if (!tok.includes("=") && NODE_OPTIONS_TAKING_VALUE.has(tok)) {',
+    '      t++;',
+    '    }',
+    '  }',
+    '  return { reporters, destinations };',
+    '}',
+    'function isValidPairing(r, d) {',
+    '  return (r === 0 && d === 0) || (r === 1 && d === 0) || (r >= 1 && d === r);',
+    '}',
+    'function buildExtraFlags(r, d, dest) {',
+    '  if (r === 0 && d === 0) {',
+    '    return ["--test-reporter=tap", "--test-reporter-destination=stdout", "--test-reporter=tap", `--test-reporter-destination=${dest}`];',
+    '  }',
+    '  if (r === 1 && d === 0) {',
+    '    return ["--test-reporter-destination=stdout", "--test-reporter=tap", `--test-reporter-destination=${dest}`];',
+    '  }',
+    '  return ["--test-reporter=tap", `--test-reporter-destination=${dest}`];',
+    '}',
+    'function stripBinDir(pathVal) {',
+    '  if (!pathVal) return pathVal;',
+    '  return pathVal.split(delimiter).filter((entry) => entry !== BIN_DIR).join(delimiter);',
+    '}',
+    'const childEnv = { ...process.env };',
+    'const savedNodeOpts = childEnv.AIU_SPY_SAVED_NODE_OPTIONS;',
+    'const hasNodeOpts = childEnv.AIU_SPY_HAS_NODE_OPTIONS === "1";',
+    'delete childEnv.AIU_SPY_SAVED_NODE_OPTIONS;',
+    'delete childEnv.AIU_SPY_HAS_NODE_OPTIONS;',
+    'if (hasNodeOpts) {',
+    '  childEnv.NODE_OPTIONS = savedNodeOpts ?? "";',
+    '} else {',
+    '  delete childEnv.NODE_OPTIONS;',
+    '}',
+    'const argv = process.argv.slice(2);',
+    'let nodeTestIdx = -1;',
+    'let isNodeRun = false;',
+    'let cliReporters = 0;',
+    'let cliDestinations = 0;',
+    'let lastOptIdx = -1;',
+    'let alreadyIsolated = false;',
+    'for (let i = 0; i < argv.length; i++) {',
+    '  const arg = argv[i];',
+    '  if (arg === "--") break;',
+    '  if (!arg.startsWith("-") || arg === "-") break;',
+    '  if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print" || arg.startsWith("--eval=") || arg.startsWith("--print=")) {',
+    '    break;',
+    '  }',
+    '  if (arg === "--run" || arg.startsWith("--run=")) {',
+    '    isNodeRun = true;',
+    '    break;',
+    '  }',
+    '  if (arg === "--test") {',
+    '    if (nodeTestIdx < 0) nodeTestIdx = i;',
+    '    continue;',
+    '  }',
+    '  if (arg === "--test-reporter-destination" || arg.startsWith("--test-reporter-destination=")) {',
+    '    cliDestinations++;',
+    '    let destVal = "";',
+    '    if (arg === "--test-reporter-destination" && i + 1 < argv.length) {',
+    '      destVal = argv[i + 1];',
+    '      i++;',
+    '    } else if (arg.startsWith("--test-reporter-destination=")) {',
+    '      destVal = arg.slice("--test-reporter-destination=".length);',
+    '    }',
+    '    if (destVal.startsWith(REPORTS_DIR)) {',
+    '      alreadyIsolated = true;',
+    '    }',
+    '    lastOptIdx = Math.max(lastOptIdx, i);',
+    '    continue;',
+    '  }',
+    '  if (arg === "--test-reporter" || arg.startsWith("--test-reporter=")) {',
+    '    cliReporters++;',
+    '    if (arg === "--test-reporter" && i + 1 < argv.length) i++;',
+    '    lastOptIdx = Math.max(lastOptIdx, i);',
+    '    continue;',
+    '  }',
+    '  if (!arg.includes("=") && NODE_OPTIONS_TAKING_VALUE.has(arg)) i++;',
+    '}',
+    'const uid = () => `${String(Date.now()).padStart(15, "0")}-${String(process.pid).padStart(7, "0")}-${randomBytes(4).toString("hex")}`;',
+    'const exitFrom = (res) => {',
+    '  if (res.signal) {',
+    '    try { process.kill(process.pid, res.signal); } catch {}',
+    '    process.exit(128);',
+    '  }',
+    '  process.exit(res.status ?? 1);',
+    '};',
+    'if (nodeTestIdx >= 0) {',
+    '  const envCounts = countNodeOptionsReporters(childEnv.NODE_OPTIONS);',
+    '  const totalR = envCounts.reporters + cliReporters;',
+    '  const totalD = envCounts.destinations + cliDestinations;',
+    '  const finalArgs = [...argv];',
+    '  if (!alreadyIsolated && isValidPairing(totalR, totalD)) {',
+    '    const repPath = join(REPORTS_DIR, `rep-${uid()}.tap`);',
+    '    writeFileSync(repPath, "", "utf8");',
+    '    const insertAt = Math.max(nodeTestIdx, lastOptIdx) + 1;',
+    '    finalArgs.splice(insertAt, 0, ...buildExtraFlags(totalR, totalD, repPath));',
+    '  }',
+    '  const testEnv = { ...childEnv };',
+    '  if (testEnv.PATH) testEnv.PATH = stripBinDir(testEnv.PATH);',
+    '  const res = spawnSync(REAL_NODE, finalArgs, { stdio: "inherit", env: testEnv });',
+    '  if (res.error || res.status !== 0 || res.signal) {',
+    '    writeFileSync(join(REPORTS_DIR, `fail-${uid()}.json`), JSON.stringify({ kind: "node_test", code: res.status, signal: res.signal, error: res.error?.message }), "utf8");',
+    '  }',
+    '  exitFrom(res);',
+    '}',
+    'if (isNodeRun) {',
+    '  const res = spawnSync(REAL_NODE, argv, { stdio: "inherit", env: childEnv });',
+    '  if (res.error || res.status !== 0 || res.signal) {',
+    '    writeFileSync(join(REPORTS_DIR, `fail-${uid()}.json`), JSON.stringify({ kind: "node_run", code: res.status, signal: res.signal, error: res.error?.message }), "utf8");',
+    '  }',
+    '  exitFrom(res);',
+    '}',
+    'const res = spawnSync(REAL_NODE, argv, { stdio: "inherit", env: childEnv });',
+    'exitFrom(res);',
+    '',
+  ].join('\n');
+}
+
 export async function executeParameterizedCommand(
   cmdRunner: CommandRunner,
   template: string,
@@ -622,110 +802,139 @@ export async function executeParameterizedCommand(
     return { code: 127, stdout: '', stderr: 'empty command template' };
   }
 
-  let tapDir: string | null = null;
+  // R4-02: Create a temporary runtime `PATH` `node` shim + isolated TAP reports directory so
+  // EVERY `node --test` / `node --run` spawned anywhere in the command tree (including subshells,
+  // `sh -c`, `env -S`, `$NODE_OPTIONS` expansion, `npm test`, `for` loops, `| cat`, `| sed 1d`)
+  // is intercepted at actual OS `execve` time with exact runtime argv & `NODE_OPTIONS`!
+  const tapDir = mkdtempSync(join(tmpdir(), 'aiu-spy-tap-'));
+  const reportsDir = join(tapDir, 'reports');
+  const binDir = join(tapDir, 'bin');
   let tapFileCounter = 0;
-  const ensureTapDir = (): string => {
-    if (!tapDir) {
-      tapDir = mkdtempSync(join(tmpdir(), 'aiu-spy-tap-'));
-    }
-    return tapDir;
-  };
-  const allocateTapPath = (): string => {
-    const dir = ensureTapDir();
-    return join(dir, `tap-${tapFileCounter++}.tap`);
-  };
 
-  const runWithStructuredTap = async (
-    bin: string,
-    args: string[],
-  ): Promise<CommandResult> => {
-    try {
-      const res = await cmdRunner.run(bin, args, { cwd, timeoutMs });
-      if (tapDir && existsSync(tapDir)) {
-        // R4-02 (P0 #2): Preserve ALL files in `tapDir` including 0-byte `mktemp` files (`""`),
-        // so a `node --test` invocation that died before emitting TAP (e.g. missing test file)
-        // is surfaced as an empty report and fails closed!
-        const reports: string[] = [];
-        for (const entry of readdirSync(tapDir).sort()) {
-          const full = join(tapDir, entry);
-          reports.push(readFileSync(full, 'utf8').trim());
-        }
-        if (reports.length > 0) {
-          return { ...res, structuredTapReports: reports };
+  try {
+    mkdirSync(reportsDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    const shimPath = join(tapDir, 'shim.mjs');
+    writeFileSync(shimPath, buildNodeShimScript(process.execPath, reportsDir, binDir), 'utf8');
+    const nodeShimBin = join(binDir, 'node');
+    writeFileSync(
+      nodeShimBin,
+      [
+        '#!/bin/sh',
+        'AIU_SPY_SAVED_NODE_OPTIONS="${NODE_OPTIONS-}"',
+        'AIU_SPY_HAS_NODE_OPTIONS="${NODE_OPTIONS+1}"',
+        'unset NODE_OPTIONS',
+        'export AIU_SPY_SAVED_NODE_OPTIONS AIU_SPY_HAS_NODE_OPTIONS',
+        `exec ${shellSingleQuote(process.execPath)} ${shellSingleQuote(shimPath)} "$@"`,
+        '',
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    );
+    chmodSync(nodeShimBin, 0o755);
+
+    const ensureReportsDir = (): string => reportsDir;
+    const allocateTapPath = (): string => join(reportsDir, `tap-${tapFileCounter++}.tap`);
+
+    const runWithStructuredTap = async (
+      bin: string,
+      args: string[],
+    ): Promise<CommandResult> => {
+      const shimPathEnv = [binDir, dirname(process.execPath), process.env.PATH ?? '']
+        .filter((p) => p.length > 0)
+        .join(delimiter);
+      const res = await cmdRunner.run(bin, args, {
+        cwd,
+        timeoutMs,
+        env: { PATH: shimPathEnv },
+      });
+      const reports: string[] = [];
+      const failures: string[] = [];
+      if (existsSync(reportsDir)) {
+        // R4-02 (P0 #2): Preserve ALL TAP files in `reportsDir` including 0-byte files (`""`),
+        // AND collect ALL runtime non-zero `fail-*.json` markers from `shim.mjs`!
+        for (const entry of readdirSync(reportsDir).sort()) {
+          const full = join(reportsDir, entry);
+          if (entry.startsWith('fail-') && entry.endsWith('.json')) {
+            failures.push(readFileSync(full, 'utf8').trim());
+          } else if (entry.endsWith('.tap') || entry.startsWith('rep.')) {
+            reports.push(readFileSync(full, 'utf8').trim());
+          }
         }
       }
-      return res;
-    } finally {
-      if (tapDir) {
-        rmSync(tapDir, { recursive: true, force: true });
+      return {
+        ...res,
+        ...(reports.length > 0 ? { structuredTapReports: reports } : {}),
+        ...(failures.length > 0 ? { structuredNodeFailures: failures } : {}),
+      };
+    };
+
+    if (!hasUnquotedShellOperators(trimmed)) {
+      const rawTokens = tokenizeCommandTemplate(trimmed);
+      const binToken = rawTokens[0]?.text;
+      if (!binToken) {
+        return { code: 127, stdout: '', stderr: 'empty command binary' };
       }
-    }
-  };
 
-  if (!hasUnquotedShellOperators(trimmed)) {
-    const rawTokens = tokenizeCommandTemplate(trimmed);
-    const binToken = rawTokens[0]?.text;
-    if (!binToken) {
-      return { code: 127, stdout: '', stderr: 'empty command binary' };
-    }
-
-    // P1-02 / R3-24: Explicitly recognize `sh -c`, `bash -c`, `zsh -c`, `/bin/sh -c` templates!
-    const binName = basename(binToken).toLowerCase();
-    if (SHELL_INTERPRETER_BINS.has(binName)) {
-      const cIdx = rawTokens.findIndex(
-        (t, idx) => idx > 0 && /^-[a-zA-Z]*c$/.test(t.text),
-      );
-      if (cIdx >= 1 && cIdx + 1 < rawTokens.length) {
-        const scriptTemplate = rawTokens[cIdx + 1]!.text;
-        const preFlags = rawTokens.slice(1, cIdx + 1).map((t) => t.text);
-        const trailingRaw = rawTokens.slice(cIdx + 2).map((t) =>
-          t.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? ''),
+      // P1-02 / R3-24: Explicitly recognize `sh -c`, `bash -c`, `zsh -c`, `/bin/sh -c` templates!
+      const binName = basename(binToken).toLowerCase();
+      if (SHELL_INTERPRETER_BINS.has(binName)) {
+        const cIdx = rawTokens.findIndex(
+          (t, idx) => idx > 0 && /^-[a-zA-Z]*c$/.test(t.text),
         );
-        if (trailingRaw.length > 0) {
-          const originalArg0 = trailingRaw[0]!;
-          const existingPositionals = trailingRaw.slice(1);
-          const { script, positionalArgs } = rewritePlaceholdersToPositional(
-            scriptTemplate,
-            vars,
-            existingPositionals.length + 1,
+        if (cIdx >= 1 && cIdx + 1 < rawTokens.length) {
+          const scriptTemplate = rawTokens[cIdx + 1]!.text;
+          const preFlags = rawTokens.slice(1, cIdx + 1).map((t) => t.text);
+          const trailingRaw = rawTokens.slice(cIdx + 2).map((t) =>
+            t.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? ''),
           );
-          const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureTapDir);
-          const argv = [...preFlags, finalScript, originalArg0, ...existingPositionals, ...positionalArgs];
-          return runWithStructuredTap(binToken, argv);
+          if (trailingRaw.length > 0) {
+            const originalArg0 = trailingRaw[0]!;
+            const existingPositionals = trailingRaw.slice(1);
+            const { script, positionalArgs } = rewritePlaceholdersToPositional(
+              scriptTemplate,
+              vars,
+              existingPositionals.length + 1,
+            );
+            const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureReportsDir);
+            const argv = [...preFlags, finalScript, originalArg0, ...existingPositionals, ...positionalArgs];
+            return await runWithStructuredTap(binToken, argv);
+          }
+          const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
+          const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureReportsDir);
+          // R4-26: Preserve original interpreter invocation name (`binToken`, e.g. `sh`, `/bin/sh`, `bash`)
+          // as implicit `$0` instead of substituting `_` when no explicit `$0` was passed!
+          const argv =
+            positionalArgs.length > 0
+              ? [...preFlags, finalScript, binToken, ...positionalArgs]
+              : [...preFlags, finalScript];
+          return await runWithStructuredTap(binToken, argv);
         }
-        const { script, positionalArgs } = rewritePlaceholdersToPositional(scriptTemplate, vars, 1);
-        const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureTapDir);
-        // R4-26: Preserve original interpreter invocation name (`binToken`, e.g. `sh`, `/bin/sh`, `bash`)
-        // as implicit `$0` instead of substituting `_` when no explicit `$0` was passed!
-        const argv =
-          positionalArgs.length > 0
-            ? [...preFlags, finalScript, binToken, ...positionalArgs]
-            : [...preFlags, finalScript];
-        return runWithStructuredTap(binToken, argv);
       }
+
+      const argv: string[] = [];
+      for (const tok of rawTokens) {
+        const substituted = tok.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? '');
+        if (substituted === '' && !tok.quoted) {
+          continue;
+        }
+        argv.push(substituted);
+      }
+      const bin = argv[0];
+      if (!bin) {
+        return { code: 127, stdout: '', stderr: 'empty command binary' };
+      }
+      const execArgs = maybeInjectNodeTapReporter(bin, argv.slice(1), allocateTapPath);
+      return await runWithStructuredTap(bin, execArgs);
     }
 
-    const argv: string[] = [];
-    for (const tok of rawTokens) {
-      const substituted = tok.text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? '');
-      if (substituted === '' && !tok.quoted) {
-        continue;
-      }
-      argv.push(substituted);
-    }
-    const bin = argv[0];
-    if (!bin) {
-      return { code: 127, stdout: '', stderr: 'empty command binary' };
-    }
-    const execArgs = maybeInjectNodeTapReporter(bin, argv.slice(1), allocateTapPath);
-    return runWithStructuredTap(bin, execArgs);
+    // R4-02 (P2 #1): Pass untrimmed `template` into shell script rewriting so bare multiline
+    // here-document bodies retain trailing whitespace and blank terminator lines verbatim!
+    const { script, positionalArgs } = rewritePlaceholdersToPositional(template, vars, 1);
+    const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureReportsDir);
+    return await runWithStructuredTap('sh', ['-c', finalScript, '_', ...positionalArgs]);
+  } finally {
+    rmSync(tapDir, { recursive: true, force: true });
   }
-
-  // R4-02 (P2 #1): Pass untrimmed `template` into shell script rewriting so bare multiline
-  // here-document bodies retain trailing whitespace and blank terminator lines verbatim!
-  const { script, positionalArgs } = rewritePlaceholdersToPositional(template, vars, 1);
-  const finalScript = maybeInjectNodeTapReporterInShellScript(script, ensureTapDir);
-  return runWithStructuredTap('sh', ['-c', finalScript, '_', ...positionalArgs]);
 }
 
 const BUILD_OR_COLLECTION_ERROR_PATTERNS: RegExp[] = [
@@ -799,6 +1008,7 @@ const NODE_OPTIONS_TAKING_VALUE = new Set([
   '-e', '--eval',
   '-p', '--print',
   '-r', '--require',
+  '--run',
   '-C', '--conditions',
   '--import',
   '--loader', '--experimental-loader',
@@ -1624,6 +1834,14 @@ function maybeInjectNodeTapReporterInShellScript(
     if (binBase !== 'node' && binBase !== 'node.exe') {
       continue;
     }
+    // R4-02 (P0 #2 / P0 #4): Leave bare `node` / `node.exe` commands in shell scripts 100%
+    // untouched so they execute through the runtime `PATH` `node` shim (`bin/node` -> `shim.mjs`)
+    // at actual OS `execve` time (eliminating subshell / `$NODE_OPTIONS` / `env -S` / `sh -c`
+    // static shell-parsing mismatches!). Only rewrite path-qualified `/.../node` commands that
+    // explicitly bypass `PATH`.
+    if (!binWord.text.includes('/') && !binWord.text.includes('\\')) {
+      continue;
+    }
 
     let nodeTestWord: ShellWord | null = null;
     let cliReporters = 0;
@@ -2127,30 +2345,10 @@ function scanTestStream(cleanOutput: string): ScannedTestStream {
       : (nonDiagLines.find((l) =>
           /^(?:#\s*Subtest:|(?:not )?ok\s+\d+(?:\s|$)|1\.\.\d+\s*$)/.test(l.trimmed),
         )?.index ?? -1);
-  const isPackageManagerScriptBannerLine = (trimmed: string): boolean => {
-    if (
-      /^>\s+(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+@\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\s+[A-Za-z0-9:_-]+$/.test(
-        trimmed,
-      ) &&
-      !trimmed.endsWith('X')
-    ) {
-      return true;
-    }
-    if (
-      /^>\s+(?:node|env|npx|npm|pnpm|yarn|bun|tsx|ts-node|sh|bash)\s+\S/.test(trimmed) &&
-      !trimmed.endsWith('.') &&
-      !trimmed.endsWith('X')
-    ) {
-      return true;
-    }
-    return false;
-  };
   const hasPreBannerOutput =
     hasTapStream &&
     firstTapStartIdx > 0 &&
-    nonDiagLines.some(
-      (l) => l.index < firstTapStartIdx && !isPackageManagerScriptBannerLine(l.trimmed),
-    );
+    nonDiagLines.some((l) => l.index < firstTapStartIdx);
   const isNodeSpecStream =
     hasAnyNonTapNodeReporterMarker ||
     (!hasExplicitBanneredTap &&
@@ -2353,6 +2551,27 @@ function parseExecutedTestOutcomes(
   let hasNodeSpecMarkers = isNodeSpecStream;
   const specTreeOutcomes: Array<{ idx: number; hasTiming: boolean; hasDetail: boolean }> = [];
 
+  // R4-02 (P0 #3 / P1 #2): Track every full 8-field TAP footer immediately preceded by a root
+  // `1..N` plan so consecutive complete `sed 1d` reports (whether bannerless or after a bannered
+  // report) finalize & reset TAP scope stacks cleanly, while an interrupted report (no `1..N`
+  // or no footer) collides with the following report's `ok 1` (`tapIntegrityViolation = true`)!
+  const fullPlanPrecededFooterByEndIdx = new Map<number, NodeSummaryBlock>();
+  if (hasTapStream && !isNodeSpecStream) {
+    for (const blk of scanned.tapSummaryBlocks) {
+      if (!blk.isFullNodeFooter) continue;
+      for (let p = blk.startLineIdx - 1; p >= 0; p--) {
+        const rawPrev = rawLines[p] ?? '';
+        if (!rawPrev.trim()) continue;
+        if (/^1\.\.\d+\s*$/.test(rawPrev)) {
+          fullPlanPrecededFooterByEndIdx.set(blk.endLineIdx, blk);
+        }
+        break;
+      }
+    }
+  }
+  let hasPendingTapRecords = false;
+  let finalizedAnyReportInCurrentSeg = false;
+
   const finalizeScopesDeeperThan = (minIndent: number): void => {
     for (const [ind, scope] of Array.from(tapScopes.entries())) {
       if (ind > minIndent) {
@@ -2364,14 +2583,15 @@ function parseExecutedTestOutcomes(
     }
   };
 
-  const finalizeTapSegment = (segIdx: number): void => {
+  const finalizeTapSegment = (segIdx: number, explicitFooter?: NodeSummaryBlock): void => {
     finalizeScopesDeeperThan(-1);
     const segAuth =
-      segIdx >= 0
+      explicitFooter ??
+      (segIdx >= 0
         ? scanned.tapSegmentAuthBlocks[segIdx]
         : scanned.authoritativeTapBlocks.length === 1
           ? scanned.authoritativeTapBlocks[0]
-          : undefined;
+          : undefined);
     if (segAuth) {
       if (segAuth.pass !== undefined && segNonSuitePassCount > segAuth.pass) {
         tapIntegrityViolation = true;
@@ -2385,7 +2605,7 @@ function parseExecutedTestOutcomes(
     }
     // R4-02 (P0 #3): An interrupted TAP run (`process.exit(3) | cat`) ends without a root `1..P`
     // plan and/or without an authoritative summary footer -> mark `tapIncompleteSegment = true`!
-    if (segIdx >= 0) {
+    if (segIdx >= 0 || explicitFooter) {
       if (!segHasRootPlan || !segAuth) {
         tapIncompleteSegment = true;
       }
@@ -2394,6 +2614,7 @@ function parseExecutedTestOutcomes(
         tapIncompleteSegment = true;
       }
     }
+    tapScopes.clear();
     segHasRootPlan = false;
     segRootIndent = 0;
     segNonSuitePassCount = 0;
@@ -2401,6 +2622,7 @@ function parseExecutedTestOutcomes(
     segNonSuiteCancelledCount = 0;
     activeTapSubtestIndents.clear();
     tapIndentsWithChildren.clear();
+    hasPendingTapRecords = false;
   };
 
   const iterLines = scanned.nonDiagLines;
@@ -2478,10 +2700,11 @@ function parseExecutedTestOutcomes(
 
     if (hasTapStream && !isNodeSpecStream) {
       if (hasTapStream && sc.tapSegmentIdx !== undefined && sc.tapSegmentIdx !== currentTapSeg) {
-        if (currentTapSeg >= 0) {
+        if (currentTapSeg >= 0 && (hasPendingTapRecords || !finalizedAnyReportInCurrentSeg)) {
           finalizeTapSegment(currentTapSeg);
         }
         currentTapSeg = sc.tapSegmentIdx;
+        finalizedAnyReportInCurrentSeg = false;
       }
       if (hasTapStream && /^TAP version 1[34]\s*$/.test(trimmed)) {
         segRootIndent = indent;
@@ -2490,6 +2713,7 @@ function parseExecutedTestOutcomes(
 
       // 3a. TAP `# Subtest: <name>` header & subtest plan `1..N`
       if (/^#\s*Subtest:\s*/.test(trimmed)) {
+        hasPendingTapRecords = true;
         for (const parentIndent of activeTapSubtestIndents) {
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
         }
@@ -2499,6 +2723,7 @@ function parseExecutedTestOutcomes(
       }
       const planMatch = trimmed.match(/^1\.\.(\d+)$/);
       if (planMatch) {
+        hasPendingTapRecords = true;
         for (const parentIndent of activeTapSubtestIndents) {
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
         }
@@ -2532,6 +2757,7 @@ function parseExecutedTestOutcomes(
       // 3b. TAP / `node --test`: `ok 1 - name`, `not ok 1 - name` + attached YAML diagnostic block (`  ---` ... `  ...`)
       const tapMatch = trimmed.match(/^(not ok|ok)\s+(\d+)(?:\s*-\s*|\s+)(.+)$/);
       if (tapMatch) {
+        hasPendingTapRecords = true;
         for (const parentIndent of activeTapSubtestIndents) {
           if (parentIndent < indent) tapIndentsWithChildren.add(parentIndent);
         }
@@ -2676,6 +2902,11 @@ function parseExecutedTestOutcomes(
           tapSegmentIdx: sc.tapSegmentIdx,
         });
         continue;
+      }
+      const completedFooter = fullPlanPrecededFooterByEndIdx.get(i);
+      if (completedFooter) {
+        finalizeTapSegment(currentTapSeg, completedFooter);
+        finalizedAnyReportInCurrentSeg = true;
       }
       if (hasTapStream) {
         continue;
@@ -2866,7 +3097,7 @@ function parseExecutedTestOutcomes(
     }
   }
 
-  if (hasTapStream) {
+  if (hasTapStream && !isNodeSpecStream && (hasPendingTapRecords || !finalizedAnyReportInCurrentSeg)) {
     finalizeTapSegment(currentTapSeg);
   }
 
@@ -3074,8 +3305,10 @@ const RUNNER_STARTUP_FAILURE_PATTERNS: RegExp[] = [
   /^\s*(?:TypeError|RangeError|Error)\s+\[ERR_INVALID_ARG_VALUE\]:/m,
   /^\s*node:\s*bad option:/im,
   /^\s*node:\s+\S+\s+is not allowed in NODE_OPTIONS\s*$/im,
-  /^\s*Could not find\s+['"][^'"]+\.(?:[cm]?[jt]sx?)['"]\s*$/im,
 ];
+
+const NODE_STDERR_MISSING_TEST_FILE_PATTERN =
+  /^\s*Could not find\s+['"](?!.*\.(?:json|ya?ml|toml|ini|env|txt|md|cfg|conf|xml|csv)['"]$)[^'"]+['"]\s*$/im;
 
 function stripTapCommentLines(text: string): string {
   return text
@@ -3091,21 +3324,21 @@ function hasNonNodeRunnerFailure(nonDiagText: string): boolean {
 function hasJunitXmlOutput(text: string): boolean {
   const stripped = stripTapCommentLines(text);
   return (
-    /^\s*<testsuites?(?:\s|>)/im.test(stripped) ||
-    /^\s*<testcase\s+[^>]*\bname=/im.test(stripped)
+    /<testsuites?(?:\s|>)/i.test(stripped) ||
+    /<testcase\s+[^>]*\bname=/i.test(stripped)
   );
 }
 
 function hasJunitXmlFailure(text: string): boolean {
   const stripped = stripTapCommentLines(text);
   const hasContainer =
-    /^\s*<testsuites?(?:\s|>)/im.test(stripped) ||
-    /^\s*<testcase\s+[^>]*\bname=/im.test(stripped);
+    /<testsuites?(?:\s|>)/i.test(stripped) ||
+    /<testcase\s+[^>]*\bname=/i.test(stripped);
   if (!hasContainer) return false;
   return (
-    /^\s*<(?:failure|error)(?:\s|>)/im.test(stripped) ||
+    /<(?:failure|error)(?:\s|>)/i.test(stripped) ||
     /\b(?:failures|errors)="[1-9]\d*"/i.test(stripped) ||
-    /^\s*<!--\s*(?:fail|cancelled)\s+[1-9]\d*\s*-->\s*$/im.test(stripped)
+    /<!--\s*(?:fail|cancelled)\s+[1-9]\d*\s*-->/i.test(stripped)
   );
 }
 
@@ -3121,8 +3354,14 @@ function hasNonTapRunnerOrDotStream(text: string, scanned: ScannedTestStream): b
   return false;
 }
 
-function hasRunnerStartupFailure(text: string): boolean {
-  return RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text));
+function hasRunnerStartupFailure(text: string, streamKind?: 'stdout' | 'stderr'): boolean {
+  if (RUNNER_STARTUP_FAILURE_PATTERNS.some((pat) => pat.test(text))) {
+    return true;
+  }
+  if (streamKind === 'stderr' && NODE_STDERR_MISSING_TEST_FILE_PATTERN.test(text)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -3278,7 +3517,7 @@ function detectGreenStreamFailure(
     outsideNodeText.length > 0 &&
     (hasNonNodeRunnerFailure(outsideNodeText) ||
       hasJunitXmlFailure(outsideNodeText) ||
-      hasRunnerStartupFailure(outsideNodeText))
+      hasRunnerStartupFailure(outsideNodeText, opts?.streamKind))
   ) {
     return {
       ok: false,
@@ -3314,9 +3553,9 @@ export function validateRedTestFailure(
   // R4-02 (P0 #3 / P0 #4): Parse `stdout` and `stderr` separately with structural stream priority!
   const cleanStdout = stripAnsi(run.stdout).trim();
   const cleanStderr = stripAnsi(run.stderr).trim();
-  // R4-02 (P0 #2): If ANY isolated TAP destination file was created (e.g. via `mktemp`) but
-  // remained empty (0 bytes) because the `node --test` command exited before emitting TAP
-  // (such as a missing test file), fail closed immediately!
+  // R4-02 (P0 #2): If ANY isolated TAP destination file was created (e.g. via `mktemp` or shim)
+  // but remained empty (0 bytes) because the `node --test` command exited before emitting TAP
+  // (such as a missing test file or directory), fail closed immediately!
   if ((run.structuredTapReports ?? []).some((r) => r.trim().length === 0)) {
     return {
       ok: false,
@@ -3535,9 +3774,17 @@ export function validateGreenTestExecution(
 
   const cleanStdout = stripAnsi(run.stdout).trim();
   const cleanStderr = stripAnsi(run.stderr).trim();
-  // R4-02 (P0 #2): If ANY isolated TAP destination file was created (e.g. via `mktemp`) but
-  // remained empty (0 bytes) because the `node --test` command exited before emitting TAP
-  // (such as a missing test file), fail closed immediately!
+  // R4-02 (P0 #2 / P0 #3 / P0 #4): If ANY child `node --test` or `node --run` intercepted by the
+  // runtime `PATH` `node` shim exited non-zero (even behind `| cat` or `| sed 1d`), fail closed!
+  if ((run.structuredNodeFailures?.length ?? 0) > 0) {
+    return {
+      ok: false,
+      reason: `绿测中有子 Node 测试或脚本命令非零退出${expectedTestName ? ` (${expectedTestName})` : ''}`,
+    };
+  }
+  // R4-02 (P0 #2): If ANY isolated TAP destination file was created (e.g. via `mktemp` or shim)
+  // but remained empty (0 bytes) because the `node --test` command exited before emitting TAP
+  // (such as a missing test file or directory), fail closed immediately!
   if ((run.structuredTapReports ?? []).some((r) => r.trim().length === 0)) {
     return {
       ok: false,
@@ -3607,14 +3854,12 @@ export function validateGreenTestExecution(
     }
 
     const stdoutCheck = detectGreenStreamFailure(cleanStdout, expectedTestName, {
-      ignoreTapIntegrity: true,
       streamKind: 'stdout',
     });
     if (!stdoutCheck.ok) {
       return stdoutCheck;
     }
     const stderrCheck = detectGreenStreamFailure(cleanStderr, expectedTestName, {
-      ignoreTapIntegrity: true,
       streamKind: 'stderr',
     });
     if (!stderrCheck.ok) {

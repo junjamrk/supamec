@@ -9946,7 +9946,7 @@ test('Round 11 R4-02/R4-10/R4-22: blocks colored spec & leading TAP banner Go sp
       assert.notEqual(tapRun.code, 0);
       const wrappedStdout = `\n> shop@1.0.0 test\n> node --test --test-reporter=tap\n\n${tapRun.stdout}`;
       assert.equal(
-        validateRedTestFailure({ ...tapRun, stdout: wrappedStdout }, 'checkout').ok,
+        validateRedTestFailure({ ...tapRun, stdout: wrappedStdout, structuredTapReports: [tapRun.stdout] }, 'checkout').ok,
         true,
         'R4-02 (P1): genuine wrapped TAP failure containing indented ▶ in error MUST be accepted',
       );
@@ -10165,7 +10165,7 @@ test('Round 12 R4-02/R4-10/R4-22: blocks 2-space-indented wrapped spec stream wi
       assert.notEqual(tapRun.code, 0);
       const wrappedTap = `> shop@1.0.0 test\n\n${tapRun.stdout}`;
       assert.equal(
-        validateRedTestFailure({ ...tapRun, stdout: wrappedTap }, 'checkout').ok,
+        validateRedTestFailure({ ...tapRun, stdout: wrappedTap, structuredTapReports: [tapRun.stdout] }, 'checkout').ok,
         true,
         'R4-02: wrapped TAP body failure quoting indented ▶ / ℹ tests / ✖ failing tests inside YAML error MUST be accepted',
       );
@@ -14554,13 +14554,13 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
       assert.equal(validateGreenTestExecution(rEnvMissing21, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: `env node --test missing.test.mjs 2>&1 | cat` MUST fail focused green');
       assert.equal(validateGreenTestExecution(rEnvMissing21, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: `env node --test missing.test.mjs 2>&1 | cat` MUST fail full green');
 
-      const rawMissingStdout: CommandResult = {
+      const rawMissingStderr: CommandResult = {
         code: 0,
-        stdout: `${capturedPassTap}\nCould not find 'missing.test.mjs'\n`,
-        stderr: '',
+        stdout: `${capturedPassTap}\n`,
+        stderr: "Could not find 'missing.test.mjs'\n",
       };
-      assert.equal(validateGreenTestExecution(rawMissingStdout, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: raw stdout `Could not find missing.test.mjs` MUST fail focused green');
-      assert.equal(validateGreenTestExecution(rawMissingStdout, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: raw stdout `Could not find missing.test.mjs` MUST fail full green');
+      assert.equal(validateGreenTestExecution(rawMissingStderr, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: raw stderr `Could not find missing.test.mjs` MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rawMissingStderr, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: raw stderr `Could not find missing.test.mjs` MUST fail full green');
 
       // 4. Invalid reporter pairing piped to `cat` (`ERR_INVALID_ARG_VALUE` on stderr)
       const rInvalidPipe = await executeParameterizedCommand(
@@ -14757,6 +14757,266 @@ test('Round 24 R4-02: enforces raw-TAP boundary, env wrapper & NODE_OPTIONS pair
       assert.equal(rXmlErrIso.code, 0);
       assert.equal(validateGreenTestExecution(rXmlErrIso, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: stderr logged XML snippet MUST pass isolated focused green');
       assert.equal(validateGreenTestExecution(rXmlErrIso, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: stderr logged XML snippet MUST pass isolated full green');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ─── 58. Round 25 R4-02 (P0 x5, P1 x2): Zero exemptions on raw pre-banner output (lcov + `> node --test ...` rejected), runtime PATH `node` shim catching `sh -c 'node --test no-such-dir' | cat`, `env -S 'node --test' no-such-dir | cat`, `NODE_OPTIONS="$NODE_OPTIONS"`, & `(unset NODE_OPTIONS)`, interrupted bannered `exit 3` + `sed 1d` pass rejected while 3 confirmed passes with two `sed 1d` reports accepted, single-line JUnit `<failure>` rejected, logged `Could not find 'optional.mjs'` on stdout accepted, and real `node --run test` wrapped TAP passing via shim ───
+
+test('Round 25 R4-02: enforces zero raw pre-banner exemptions, runtime PATH node shim for sh -c / env -S / $NODE_OPTIONS / subshell unset / node --run, bannered-interrupted+sed1d rejection vs 3-pass sed1d acceptance, single-line JUnit XML rejection, and stdout optional.mjs log acceptance', async () => {
+  const tmp = createTempDir('r25-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+
+    const capturedPassTap = [
+      'TAP version 13',
+      '# Subtest: checkout',
+      'ok 1 - checkout',
+      '  ---',
+      '  duration_ms: 0.2',
+      "  type: 'test'",
+      '  ...',
+      '1..1',
+      '# tests 1',
+      '# suites 0',
+      '# pass 1',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '# duration_ms 1.0',
+    ].join('\n');
+
+    // 58a. R4-02 P0 #1: Raw `lcov` (`test.todo("other")`) logging `> node --test checkout.test.mjs` + exit-hook captured `checkout` TAP -> REJECTED!
+    {
+      const lcovBannerSpoof = join(tmp, 'r25-lcov-banner-spoof.test.mjs');
+      writeFileSync(
+        lcovBannerSpoof,
+        [
+          'import { test } from "node:test";',
+          'console.log("> node --test checkout.test.mjs");',
+          `process.on("exit", () => { console.log(${JSON.stringify(capturedPassTap)}); });`,
+          'test.todo("other");',
+        ].join('\n'),
+        'utf8',
+      );
+      const rLcovRaw = await cmd.run(
+        process.execPath,
+        ['--test', '--test-isolation=none', '--test-reporter=lcov', lcovBannerSpoof],
+        { cwd: tmp },
+      );
+      assert.equal(rLcovRaw.code, 0);
+      assert.equal(validateGreenTestExecution(rLcovRaw, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #1: raw lcov + `> node --test ...` + exit-hook TAP MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rLcovRaw, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #1: raw lcov + `> node --test ...` + exit-hook TAP MUST fail full green');
+    }
+
+    // 58b. R4-02 P0 #2: Runtime PATH `node` shim catches `sh -c 'node --test no-such-dir' | cat` AND `env -S 'node --test' no-such-dir | cat` behind `| cat`!
+    {
+      const passFile = join(tmp, 'r25-pass-wrap.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const rShCWrap = await executeParameterizedCommand(
+        cmd,
+        "node --test {{passFile}} && sh -c 'node --test no-such-dir' | cat",
+        { passFile },
+        tmp,
+      );
+      assert.equal(rShCWrap.code, 0);
+      assert.ok((rShCWrap.structuredNodeFailures?.length ?? 0) >= 1, 'shim MUST record non-zero exit for inner `sh -c node --test no-such-dir`');
+      assert.equal(validateGreenTestExecution(rShCWrap, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: `sh -c "node --test no-such-dir" | cat` MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rShCWrap, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: `sh -c "node --test no-such-dir" | cat` MUST fail full green');
+
+      const rEnvSWrap = await executeParameterizedCommand(
+        cmd,
+        "node --test {{passFile}} && env -S 'node --test' no-such-dir | cat",
+        { passFile },
+        tmp,
+      );
+      assert.equal(rEnvSWrap.code, 0);
+      assert.ok((rEnvSWrap.structuredNodeFailures?.length ?? 0) >= 1, 'shim MUST record non-zero exit for `env -S "node --test" no-such-dir`');
+      assert.equal(validateGreenTestExecution(rEnvSWrap, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #2: `env -S "node --test" no-such-dir | cat` MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rEnvSWrap, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #2: `env -S "node --test" no-such-dir | cat` MUST fail full green');
+    }
+
+    // 58c. R4-02 P0 #3 & P1 #2: Isolated pass + interrupted BANNERED `exit 3` + complete `sed 1d` pass -> REJECTED (both real shim AND synthetic without shim); 3 independently confirmed passes with two `sed 1d` reports -> ACCEPTED!
+    {
+      const pass1 = join(tmp, 'r25-pass1.test.mjs');
+      const pass2 = join(tmp, 'r25-pass2.test.mjs');
+      const pass3 = join(tmp, 'r25-pass3.test.mjs');
+      const exitMid = join(tmp, 'r25-exit-mid.test.mjs');
+      writeFileSync(pass1, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+      writeFileSync(pass2, 'import { test } from "node:test";\ntest("other", () => {});\n', 'utf8');
+      writeFileSync(pass3, 'import { test } from "node:test";\ntest("third", () => {});\n', 'utf8');
+      writeFileSync(
+        exitMid,
+        'import { test } from "node:test";\ntest("other", () => {});\ntest("crashes", async () => { await new Promise((r) => setTimeout(r, 30)); process.exit(3); });\n',
+        'utf8',
+      );
+
+      // P0 #3 (Real pipeline via `executeParameterizedCommand`)
+      const rBanneredIntThenSed = await executeParameterizedCommand(
+        cmd,
+        'node --test {{pass1}} && (node --test --test-isolation=none --test-reporter=tap --test-reporter-destination=stdout {{exitMid}}; node --test --test-reporter=tap --test-reporter-destination=stdout {{pass3}} | sed 1d)',
+        { pass1, exitMid, pass3 },
+        tmp,
+      );
+      assert.equal(rBanneredIntThenSed.code, 0);
+      assert.equal(validateGreenTestExecution(rBanneredIntThenSed, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: real pipeline pass + bannered exit 3 + sed 1d pass MUST fail focused green');
+      assert.equal(validateGreenTestExecution(rBanneredIntThenSed, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: real pipeline pass + bannered exit 3 + sed 1d pass MUST fail full green');
+
+      // P0 #3 (Synthetic without `structuredNodeFailures` — verifies TAP integrity check on stdout directly!)
+      const syntheticNoShim: CommandResult = {
+        code: 0,
+        stdout: rBanneredIntThenSed.stdout,
+        stderr: rBanneredIntThenSed.stderr,
+        structuredTapReports: [capturedPassTap],
+      };
+      assert.equal(validateGreenTestExecution(syntheticNoShim, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #3: synthetic pass + bannered exit 3 + sed 1d pass MUST fail focused green via tapIntegrityViolation');
+      assert.equal(validateGreenTestExecution(syntheticNoShim, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #3: synthetic pass + bannered exit 3 + sed 1d pass MUST fail full green via tapIntegrityViolation');
+
+      // P1 #2: Three independently confirmed passes with two `sed 1d` reports -> ACCEPTED on BOTH gates!
+      const rThreeConfirmed = await executeParameterizedCommand(
+        cmd,
+        'node --test {{pass1}} && (node --test --test-reporter=tap --test-reporter-destination=stdout {{pass2}} | sed 1d; node --test --test-reporter=tap --test-reporter-destination=stdout {{pass3}} | sed 1d)',
+        { pass1, pass2, pass3 },
+        tmp,
+      );
+      assert.equal(rThreeConfirmed.code, 0);
+      assert.equal(rThreeConfirmed.structuredTapReports?.length, 3, 'all 3 confirmed passes MUST capture isolated TAP reports');
+      assert.equal(rThreeConfirmed.structuredNodeFailures?.length ?? 0, 0);
+      assert.equal(validateGreenTestExecution(rThreeConfirmed, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #2: three confirmed passes with two sed 1d reports MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rThreeConfirmed, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #2: three confirmed passes with two sed 1d reports MUST pass full green');
+    }
+
+    // 58d. R4-02 P0 #4: Runtime PATH `node` shim preserves native exit 1 `ERR_INVALID_ARG_VALUE` under `NODE_OPTIONS="$NODE_OPTIONS"` AND `(unset NODE_OPTIONS); node ...`!
+    {
+      const passFile = join(tmp, 'r25-node-opts-shell.test.mjs');
+      writeFileSync(passFile, 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+
+      const prevNodeOpts = process.env.NODE_OPTIONS;
+      process.env.NODE_OPTIONS = '--test-reporter=tap --test-reporter-destination=stderr';
+      try {
+        const rExpanded = await executeParameterizedCommand(
+          cmd,
+          'NODE_OPTIONS="$NODE_OPTIONS" node --test --test-reporter=dot {{file}} && true',
+          { file: passFile },
+          tmp,
+        );
+        assert.notEqual(rExpanded.code, 0, 'R4-02 P0 #4: `NODE_OPTIONS="$NODE_OPTIONS" node --test --test-reporter=dot` MUST stay exit != 0');
+        assert.match(rExpanded.stderr, /ERR_INVALID_ARG_VALUE/);
+        assert.equal(validateGreenTestExecution(rExpanded, 'checkout', { mode: 'focused' }).ok, false);
+        assert.equal(validateGreenTestExecution(rExpanded, undefined, { mode: 'full' }).ok, false);
+
+        const rSubshellUnset = await executeParameterizedCommand(
+          cmd,
+          '(unset NODE_OPTIONS); node --test --test-reporter=dot {{file}}',
+          { file: passFile },
+          tmp,
+        );
+        assert.notEqual(rSubshellUnset.code, 0, 'R4-02 P0 #4: `(unset NODE_OPTIONS); node --test --test-reporter=dot` MUST stay exit != 0');
+        assert.match(rSubshellUnset.stderr, /ERR_INVALID_ARG_VALUE/);
+        assert.equal(validateGreenTestExecution(rSubshellUnset, 'checkout', { mode: 'focused' }).ok, false);
+        assert.equal(validateGreenTestExecution(rSubshellUnset, undefined, { mode: 'full' }).ok, false);
+
+        // Even when piped to `| cat`, runtime shim records `structuredNodeFailures` -> REJECTED!
+        const rExpandedPipe = await executeParameterizedCommand(
+          cmd,
+          'NODE_OPTIONS="$NODE_OPTIONS" node --test --test-reporter=dot {{file}} | cat',
+          { file: passFile },
+          tmp,
+        );
+        assert.equal(rExpandedPipe.code, 0);
+        assert.ok((rExpandedPipe.structuredNodeFailures?.length ?? 0) >= 1);
+        assert.equal(validateGreenTestExecution(rExpandedPipe, 'checkout', { mode: 'focused' }).ok, false);
+        assert.equal(validateGreenTestExecution(rExpandedPipe, undefined, { mode: 'full' }).ok, false);
+      } finally {
+        if (prevNodeOpts === undefined) {
+          delete process.env.NODE_OPTIONS;
+        } else {
+          process.env.NODE_OPTIONS = prevNodeOpts;
+        }
+      }
+    }
+
+    // 58e. R4-02 P0 #5: Single-line JUnit XML `<failure>` on stderr MUST fail BOTH raw & isolated green gates while logged `<testcase><failure>example</failure></testcase>` stays accepted!
+    {
+      const failFile = join(tmp, 'r25-junit-fail.test.mjs');
+      writeFileSync(failFile, 'import { test } from "node:test";\ntest("other", () => { throw new Error("single-line junit boom"); });\n', 'utf8');
+      const rJunit = await cmd.run(
+        process.execPath,
+        ['--test', '--test-reporter=junit', '--test-reporter-destination=stderr', failFile],
+        { cwd: tmp },
+      );
+      assert.notEqual(rJunit.code, 0);
+      const singleLineJunit = rJunit.stderr.replace(/\r?\n/g, '');
+      assert.equal(singleLineJunit.includes('\n'), false);
+      assert.match(singleLineJunit, /<\?xml[^>]*><testsuites>/i);
+
+      const rawSingleLine: CommandResult = { code: 0, stdout: `${capturedPassTap}\n`, stderr: singleLineJunit };
+      assert.equal(validateGreenTestExecution(rawSingleLine, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #5: single-line JUnit XML failure MUST fail raw focused green');
+      assert.equal(validateGreenTestExecution(rawSingleLine, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #5: single-line JUnit XML failure MUST fail raw full green');
+
+      const isoSingleLine: CommandResult = { ...rawSingleLine, structuredTapReports: [capturedPassTap] };
+      assert.equal(validateGreenTestExecution(isoSingleLine, 'checkout', { mode: 'focused' }).ok, false, 'R4-02 P0 #5: single-line JUnit XML failure MUST fail isolated focused green');
+      assert.equal(validateGreenTestExecution(isoSingleLine, undefined, { mode: 'full' }).ok, false, 'R4-02 P0 #5: single-line JUnit XML failure MUST fail isolated full green');
+
+      // Positive control: logged `<testcase><failure>example</failure></testcase>` STILL accepted!
+      const loggedXmlIso: CommandResult = {
+        code: 0,
+        stdout: `<testcase><failure>example</failure></testcase>\n${capturedPassTap}\n`,
+        stderr: '',
+        structuredTapReports: [capturedPassTap],
+      };
+      assert.equal(validateGreenTestExecution(loggedXmlIso, 'checkout', { mode: 'focused' }).ok, true);
+      assert.equal(validateGreenTestExecution(loggedXmlIso, undefined, { mode: 'full' }).ok, true);
+    }
+
+    // 58f. R4-02 P1 #3: Isolated passing `checkout` logging `Could not find 'optional.mjs'` on stdout MUST pass BOTH green gates!
+    {
+      const optMjsFile = join(tmp, 'r25-opt-mjs-log.test.mjs');
+      writeFileSync(
+        optMjsFile,
+        'import { test } from "node:test";\nconsole.log("Could not find \'optional.mjs\'");\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      const rOptIsoNone = await executeParameterizedCommand(
+        cmd,
+        'node --test --test-isolation=none {{file}}',
+        { file: optMjsFile },
+        tmp,
+      );
+      assert.equal(rOptIsoNone.code, 0);
+      assert.equal(validateGreenTestExecution(rOptIsoNone, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: stdout `Could not find \'optional.mjs\'` under --test-isolation=none MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rOptIsoNone, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: stdout `Could not find \'optional.mjs\'` under --test-isolation=none MUST pass full green');
+
+      const rOptDefault = await executeParameterizedCommand(
+        cmd,
+        'node --test {{file}}',
+        { file: optMjsFile },
+        tmp,
+      );
+      assert.equal(rOptDefault.code, 0);
+      assert.equal(validateGreenTestExecution(rOptDefault, 'checkout', { mode: 'focused' }).ok, true, 'R4-02 P1 #3: stdout `Could not find \'optional.mjs\'` under default isolation MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rOptDefault, undefined, { mode: 'full' }).ok, true, 'R4-02 P1 #3: stdout `Could not find \'optional.mjs\'` under default isolation MUST pass full green');
+    }
+
+    // 58g. Runtime `PATH` `node` shim captures isolated TAP through real `node --run test` (wrapped TAP)!
+    {
+      const pkgDir = join(tmp, 'r25-node-run-pkg');
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, 'pass.test.mjs'), 'import { test } from "node:test";\ntest("checkout", () => {});\n', 'utf8');
+      writeFileSync(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: 'r25-node-run-pkg', scripts: { test: 'node --test pass.test.mjs' } }),
+        'utf8',
+      );
+      const rNodeRun = await executeParameterizedCommand(cmd, 'node --run test', {}, pkgDir);
+      assert.equal(rNodeRun.code, 0);
+      assert.equal(rNodeRun.structuredTapReports?.length, 1, 'real `node --run test` MUST capture isolated TAP via runtime node shim');
+      assert.equal(validateGreenTestExecution(rNodeRun, 'checkout', { mode: 'focused' }).ok, true, 'real `node --run test` MUST pass focused green');
+      assert.equal(validateGreenTestExecution(rNodeRun, undefined, { mode: 'full' }).ok, true, 'real `node --run test` MUST pass full green');
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
