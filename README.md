@@ -19,12 +19,12 @@ Clean-room, standalone repository built around a single state store, single HTTP
 npm install
 npm run build
 
-# 2. Initialize runtime state & log directories, and copy configuration
-mkdir -p ~/.aiu-spy/logs
-cp config/repos.example.yaml ~/.aiu-spy/repos.yaml
-cp config/triggers.example.yaml ~/.aiu-spy/triggers.yaml
+# 2. Initialize ~/.aiu-spy directories & non-destructively seed example configs, then run preflight check
+npm run init
+npm run doctor
 
-# 3. Start spy-engine interactively (listens on 127.0.0.1:7788)
+# 3. Edit ~/.aiu-spy/repos.yaml & ~/.aiu-spy/triggers.yaml with your real repo paths, Feishu OpenID, and Meego key,
+#    then start spy-engine interactively (listens on 127.0.0.1:7788)
 npm start
 
 # 3b. Or render LaunchAgent plist for your current Mac user/checkout & register it

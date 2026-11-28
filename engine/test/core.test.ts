@@ -10124,6 +10124,59 @@ describe('Round 27 Codex Review Regression Suite (Core, DB, Server & LaunchAgent
       assert.match(rendered.xml, /\/opt\/alice\/aiu-spy-checkout\/engine\/dist\/src\/main\.js/);
       assert.match(rendered.xml, /\/Users\/alice\/\.aiu-spy\/logs\/engine\.stdout\.log/);
       assert.match(rendered.xml, /\/Users\/alice\/\.fnm\/node-v24\/bin\/node/);
+
+      // 5. Operational Readiness: `initStateDir` & `runDoctorSync` non-destructive bootstrap & validation
+      const { initStateDir, runDoctorSync, formatDoctorReport } = await import('../src/doctor.js');
+      const docHome = join(tmpDir, 'doctor-home');
+      const repoRoot = resolve(process.cwd());
+      const preInitReport = runDoctorSync({
+        stateDir: docHome,
+        repoRoot,
+        probeCommand: () => ({ ok: true, path: '/usr/local/bin/mock', version: '1.0.0' }),
+        probePythonImports: () => ({ sherpa_onnx: true, mlx_whisper: true, sounddevice: true }),
+      });
+      assert.equal(preInitReport.ok, true);
+      assert.equal(
+        preInitReport.checks.find((c) => c.id === 'state_dirs')?.status,
+        'warn',
+        'doctor before --init warns on missing state dirs without failing hard',
+      );
+
+      const init1 = initStateDir({ stateDir: docHome, repoRoot });
+      assert.equal(init1.copiedFiles.length, 3, 'first init seeds repos.yaml, triggers.yaml, and memory/USER.md');
+      // Customize repos.yaml & verify second `initStateDir` NEVER overwrites user edits!
+      const customReposContent = `version: 1\nservices:\n  - id: local-self\n    repo: ${JSON.stringify(repoRoot)}\n    test_cmd: "npm test"\n    focused_test_cmd: "npm test"\n`;
+      writeFileSync(join(docHome, 'repos.yaml'), customReposContent, 'utf8');
+      const init2 = initStateDir({ stateDir: docHome, repoRoot });
+      assert.equal(init2.copiedFiles.length, 0, 're-running init MUST NOT overwrite existing config files');
+      assert.equal(readFileSync(join(docHome, 'repos.yaml'), 'utf8'), customReposContent);
+
+      const postInitReport = runDoctorSync({
+        stateDir: docHome,
+        repoRoot,
+        probeCommand: () => ({ ok: true, path: '/usr/local/bin/mock', version: '1.0.0' }),
+        probePythonImports: () => ({ sherpa_onnx: true, mlx_whisper: true, sounddevice: true }),
+      });
+      assert.equal(postInitReport.ok, true);
+      assert.equal(postInitReport.checks.find((c) => c.id === 'state_dirs')?.status, 'ok');
+      assert.equal(postInitReport.checks.find((c) => c.id === 'repos_yaml')?.status, 'ok');
+      assert.equal(
+        postInitReport.checks.find((c) => c.id === 'triggers_yaml')?.status,
+        'warn',
+        'seeded example triggers.yaml surfaces warn for human placeholder IDs (ou_xxx / oc_alert_xxx)',
+      );
+      assert.match(formatDoctorReport(postInitReport), /AIU-SPY Doctor/);
+
+      // Corrupt YAML -> `runDoctorSync` reports hard `fail` (`ok === false`)
+      writeFileSync(join(docHome, 'repos.yaml'), 'version: "not-a-number"\n', 'utf8');
+      const badYamlReport = runDoctorSync({
+        stateDir: docHome,
+        repoRoot,
+        probeCommand: () => ({ ok: true, path: '/usr/local/bin/mock', version: '1.0.0' }),
+        probePythonImports: () => ({ sherpa_onnx: true, mlx_whisper: true, sounddevice: true }),
+      });
+      assert.equal(badYamlReport.ok, false);
+      assert.equal(badYamlReport.checks.find((c) => c.id === 'repos_yaml')?.status, 'fail');
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });
