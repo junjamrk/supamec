@@ -310,6 +310,7 @@ export class SpyDb {
     this.ensureColumn('meetings', 'partial_capture', 'INT DEFAULT 0');
     this.ensureColumn('fingerprints', 'max_firing_at', 'INT DEFAULT 0');
     this.ensureColumn('fingerprints', 'max_recovered_at', 'INT DEFAULT 0');
+    this.ensureColumn('fingerprints', 'episode_event_floor_id', 'INT DEFAULT 0');
 
     // R33 P0-2: Backfill pre-R32 `fingerprints` rows whose `max_firing_at` / `max_recovered_at`
     // defaulted to `0` on `ALTER TABLE ADD COLUMN` so out-of-order `RESOLVED` / `FIRING` guards
@@ -339,12 +340,69 @@ export class SpyDb {
   }
 
   private backfillFingerprintCausalTimestampsInTx(): void {
+    // R36 P1-3: Backfill `(rule_id, service)` error-less recovery watermarks from `events` FIRST
+    // (even when `fingerprints` had no concrete-error row yet, e.g. upgraded from R33 `be86bac`!)
+    // so an out-of-order older `FIRING@200` arriving after an R33 error-less `RESOLVED@300` is rejected!
+    const allRecEvents = this.db
+      .prepare(
+        `SELECT payload, received_at FROM events
+         WHERE source = 'soc' AND kind = 'soc_recovered'
+         ORDER BY id ASC`,
+      )
+      .all() as SqlRow[];
+    if (allRecEvents.length > 0) {
+      const priorAlertsStmt = this.db.prepare(
+        `SELECT fp, payload, received_at FROM events
+         WHERE source = 'soc' AND kind = 'soc_alert' AND received_at <= ?`,
+      );
+      const fpRecBeforeStmt = this.db.prepare(
+        `SELECT 1 FROM events
+         WHERE source = 'soc' AND kind = 'soc_recovered' AND fp = ? AND received_at >= ? AND received_at <= ?
+         LIMIT 1`,
+      );
+      for (const recRow of allRecEvents) {
+        const evP = safeJsonParse<Record<string, unknown> | null>(recRow.payload, null);
+        const evErr = typeof evP?.error === 'string' ? evP.error.trim() : '';
+        if (evErr) continue;
+        const evRule = typeof evP?.rule_id === 'string' ? evP.rule_id.trim() : '';
+        const evSvc = typeof evP?.service === 'string' ? evP.service.trim() : '';
+        const evTs = Number(recRow.received_at ?? evP?.received_at ?? 0) || 0;
+        if (!evRule || evRule.toLowerCase() === 'unknown_rule' || !evSvc || evSvc.toLowerCase() === 'unknown-service' || !(evTs > 0)) {
+          continue;
+        }
+        const normRule = evRule.toLowerCase();
+        const normSvc = evSvc.toLowerCase();
+        const priorAlerts = priorAlertsStmt.all(evTs) as SqlRow[];
+        const latestAlertByFp = new Map<string, number>();
+        for (const aRow of priorAlerts) {
+          const aFp = String(aRow.fp ?? '');
+          if (!aFp) continue;
+          const aP = safeJsonParse<Record<string, unknown> | null>(aRow.payload, null);
+          const aRule = typeof aP?.rule_id === 'string' ? aP.rule_id.trim().toLowerCase() : '';
+          const aSvc = typeof aP?.service === 'string' ? aP.service.trim().toLowerCase() : '';
+          if (aRule === normRule && aSvc === normSvc) {
+            const aTs = Number(aRow.received_at ?? 0) || 0;
+            latestAlertByFp.set(aFp, Math.max(latestAlertByFp.get(aFp) ?? 0, aTs));
+          }
+        }
+        let unrecoveredDistinctFps = 0;
+        for (const [candFp, maxAlertAt] of latestAlertByFp) {
+          const hadMatchedRec = fpRecBeforeStmt.get(candFp, maxAlertAt, evTs) as SqlRow | undefined;
+          if (!hadMatchedRec) unrecoveredDistinctFps++;
+        }
+        if (unrecoveredDistinctFps <= 1) {
+          this.recordRuleServiceRecoveryWatermark(evRule, evSvc, evTs, evTs);
+        }
+      }
+    }
+
     // R33 P0-2 & R34 P0-2/P0-3: Reconcile ALL SOC-relevant `fingerprints` rows against `events` and `jobs`
     // (not just `max_firing_at = 0`), repairing both intermediate R32 stale watermarks AND pre-R32 payloads
     // where an out-of-order older alert (`@100`) overwrote a newer P0 alert (`@300`)!
     const candidates = this.db
       .prepare(
-        `SELECT fp, payload, group_until, inflight_job, first_seen, last_seen, recovered_at, max_firing_at, max_recovered_at
+        `SELECT fp, payload, group_until, inflight_job, cooldown_until, hits, episode_gen, episode_event_floor_id,
+                first_seen, last_seen, recovered_at, max_firing_at, max_recovered_at
          FROM fingerprints
          WHERE scenario = 's2_soc'
             OR group_until IS NOT NULL
@@ -355,7 +413,7 @@ export class SpyDb {
     if (candidates.length === 0) return;
 
     const alertEvsByFpStmt = this.db.prepare(
-      `SELECT payload, received_at FROM events
+      `SELECT id, payload, received_at FROM events
        WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ?
        ORDER BY id ASC`,
     );
@@ -363,34 +421,42 @@ export class SpyDb {
       `SELECT MAX(received_at) AS max_ts FROM events
        WHERE source = 'soc' AND kind = 'soc_recovered' AND fp = ?`,
     );
-    const recEvByRuleSvcStmt = this.db.prepare(
-      `SELECT payload, received_at FROM events
-       WHERE source = 'soc' AND kind = 'soc_recovered'`,
-    );
     const jobsByFpStmt = this.db.prepare(
       `SELECT id, state, result FROM jobs WHERE scenario = 's2_soc' AND fp = ?`,
     );
     const updateFpStmt = this.db.prepare(
       `UPDATE fingerprints
        SET max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
-           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
+           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?),
+           episode_event_floor_id = CASE WHEN ? > 0 THEN ? ELSE COALESCE(episode_event_floor_id, 0) END
        WHERE fp = ?`,
     );
     const updateFpWithPayloadStmt = this.db.prepare(
       `UPDATE fingerprints
        SET payload = ?,
            max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
-           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
+           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?),
+           episode_event_floor_id = CASE WHEN ? > 0 THEN ? ELSE COALESCE(episode_event_floor_id, 0) END
        WHERE fp = ?`,
     );
+    // R36 P0-2: Clear `cooldown_until = NULL` and advance `episode_gen` when reopening a false recovery
+    // so `listDueFingerprints` claims the live episode on the very next `tick()` instead of waiting 60 minutes!
     const reopenFpStmt = this.db.prepare(
       `UPDATE fingerprints
        SET payload = COALESCE(?, payload),
            recovered_at = NULL,
+           cooldown_until = NULL,
+           episode_gen = ?,
+           fix_attempts = 0,
            group_until = COALESCE(group_until, CASE WHEN inflight_job IS NULL THEN ? ELSE NULL END),
            max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
-           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
+           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?),
+           episode_event_floor_id = CASE WHEN ? > 0 THEN ? ELSE COALESCE(episode_event_floor_id, 0) END
        WHERE fp = ?`,
+    );
+    const getCardRawStmt = this.db.prepare(`SELECT state, detail FROM cards WHERE thread_key = ?`);
+    const collapseFalseRecCardStmt = this.db.prepare(
+      `UPDATE cards SET state = 'collapsed' WHERE thread_key = ? AND state = 'open'`,
     );
     const updateQueuedJobResultStmt = this.db.prepare(
       `UPDATE jobs SET result = ? WHERE id = ? AND state = 'queued'`,
@@ -399,12 +465,13 @@ export class SpyDb {
       `UPDATE jobs SET state = 'cancelled' WHERE id = ? AND state = 'queued'`,
     );
 
-    let cachedRecEvents: SqlRow[] | null = null;
-
     for (const row of candidates) {
       const fp = String(row.fp);
       const prevMaxFiringCol = Number(row.max_firing_at ?? 0) || 0;
       const prevMaxRecCol = Number(row.max_recovered_at ?? 0) || 0;
+      const storedFloorId = Number(row.episode_event_floor_id ?? 0) || 0;
+      const currentEpisodeGen = Number(row.episode_gen ?? 0) || 0;
+      const currentHits = Math.max(0, Number(row.hits ?? 0) || 0);
       const payloadObj = safeJsonParse<Record<string, unknown> | null>(row.payload, null);
       const payloadReceivedAt =
         payloadObj && typeof payloadObj.received_at === 'number' && Number.isFinite(payloadObj.received_at)
@@ -460,10 +527,7 @@ export class SpyDb {
 
       if (nextMaxRecovered === 0 && row.recovered_at !== null && row.recovered_at !== undefined) {
         if (inferredRuleId && inferredSvc) {
-          if (cachedRecEvents === null) {
-            cachedRecEvents = recEvByRuleSvcStmt.all() as SqlRow[];
-          }
-          for (const ev of cachedRecEvents) {
+          for (const ev of allRecEvents) {
             const evP = safeJsonParse<Record<string, unknown> | null>(ev.payload, null);
             const evRule = typeof evP?.rule_id === 'string' ? evP.rule_id.trim().toLowerCase() : '';
             const evSvc = typeof evP?.service === 'string' ? evP.service.trim().toLowerCase() : '';
@@ -497,30 +561,48 @@ export class SpyDb {
         effectiveRecFloor > 0 &&
         nextMaxFiring > effectiveRecFloor;
 
-      // R34 P0-3 & R35 P0-2/P1-1: Reconstruct active episode payload from post-recovery `soc_alert` events!
+      // R34 P0-3, R35 P0-2/P1-1 & R36 P1-2/P1-4:
+      // Reconstruct active episode payload ONLY from current-generation post-recovery `soc_alert` events
+      // (never importing prior-generation peak severity across cooldown expiry, and never seeding from R34-contaminated `payloadObj`)!
       let repairedPayloadJson: string | null = null;
       let repairedPayloadObj: Record<string, unknown> | null = null;
+      let inferredFloorId = storedFloorId;
       const shouldStayActive =
         row.recovered_at === null || row.recovered_at === undefined || reopenFalseRecovery;
       if (shouldStayActive && alertEvRows.length > 0) {
-        const episodeAlertObjs: Record<string, unknown>[] = [];
+        let candidateRows: Array<{ id: number; obj: Record<string, unknown> }> = [];
         for (const evRow of alertEvRows) {
+          const evId = Number(evRow.id ?? 0) || 0;
+          if (storedFloorId > 0 && evId < storedFloorId) {
+            continue;
+          }
           const evTs = Number(evRow.received_at ?? 0) || 0;
           if (effectiveRecFloor > 0 && evTs > 0 && evTs < effectiveRecFloor) {
             continue;
           }
           const evObj = safeJsonParse<Record<string, unknown> | null>(evRow.payload, null);
           if (evObj && typeof evObj === 'object' && typeof evObj.rule_id === 'string') {
-            episodeAlertObjs.push(evObj);
+            candidateRows.push({ id: evId, obj: evObj });
           }
         }
-        if (episodeAlertObjs.length > 0) {
-          const payloadStillCurrent =
-            payloadObj &&
-            typeof payloadObj.rule_id === 'string' &&
-            (effectiveRecFloor === 0 || payloadReceivedAt === 0 || payloadReceivedAt >= effectiveRecFloor);
-          let best = payloadStillCurrent ? { ...payloadObj! } : { ...episodeAlertObjs[0]! };
-          for (const cand of episodeAlertObjs) {
+        // R36 P1-4: On pre-R36 DBs (`storedFloorId === 0`) that already entered generation >= 2
+        // (e.g. after cooldown expiry with no recovery message), bound to the current episode's `hits + 1` events!
+        if (
+          storedFloorId === 0 &&
+          currentEpisodeGen > 1 &&
+          !reopenFalseRecovery &&
+          candidateRows.length > currentHits + 1
+        ) {
+          candidateRows = candidateRows.slice(-(currentHits + 1));
+          if (candidateRows[0]) {
+            inferredFloorId = candidateRows[0].id;
+          }
+        }
+        if (candidateRows.length > 0) {
+          // R36 P1-2: Seed `best` strictly from `candidateRows[0].obj` (NEVER from R34-contaminated `payloadObj`!).
+          let best = { ...candidateRows[0]!.obj };
+          for (let idx = 1; idx < candidateRows.length; idx++) {
+            const cand = candidateRows[idx]!.obj;
             const bestAt = typeof best.received_at === 'number' ? best.received_at : 0;
             const candAt = typeof cand.received_at === 'number' ? cand.received_at : 0;
             const nextBase = candAt >= bestAt ? { ...best, ...cand } : { ...cand, ...best };
@@ -544,7 +626,29 @@ export class SpyDb {
 
       if (reopenFalseRecovery) {
         const dueAnchor = Number(row.last_seen ?? row.first_seen ?? 1) || 1;
-        reopenFpStmt.run(repairedPayloadJson, dueAnchor, nextMaxFiring, nextMaxRecovered, fp);
+        const nextReopenedGen = Math.max(1, currentEpisodeGen) + 1;
+        reopenFpStmt.run(
+          repairedPayloadJson,
+          nextReopenedGen,
+          dueAnchor,
+          nextMaxFiring,
+          nextMaxRecovered,
+          inferredFloorId,
+          inferredFloorId,
+          fp,
+        );
+        // R36 P0-2: Immediately collapse any false recovery `digest` card on `soc:${fp}` so it never
+        // sits visible as recovered before or during the reopened incident's dispatch!
+        const existingCardRow = getCardRawStmt.get(`soc:${fp}`) as SqlRow | undefined;
+        if (existingCardRow && String(existingCardRow.state) === 'open') {
+          const existingDetail = safeJsonParse<Record<string, unknown> | null>(
+            existingCardRow.detail,
+            null,
+          );
+          if (existingDetail?.alert_recovered === true) {
+            collapseFalseRecCardStmt.run(`soc:${fp}`);
+          }
+        }
         for (const jRow of jobRows) {
           if (String(jRow.state) !== 'queued') continue;
           const resObj = safeJsonParse<Record<string, unknown> | null>(jRow.result, null);
@@ -556,15 +660,29 @@ export class SpyDb {
               : 0;
           if (pw?.kind === 's2_soc_recovered' && pwAt < nextMaxFiring) {
             cancelStaleRecJobStmt.run(String(jRow.id));
-          } else if (pw?.kind === 's2_soc' && repairedPayloadObj) {
+          } else if (pw?.kind === 's2_soc') {
             updateQueuedJobResultStmt.run(
-              JSON.stringify({ ...resObj, pending_work: { ...pw, alert: repairedPayloadObj } }),
+              JSON.stringify({
+                ...resObj,
+                pending_work: {
+                  ...pw,
+                  episodeGen: nextReopenedGen,
+                  ...(repairedPayloadObj ? { alert: repairedPayloadObj } : {}),
+                },
+              }),
               String(jRow.id),
             );
           }
         }
       } else if (repairedPayloadJson !== null) {
-        updateFpWithPayloadStmt.run(repairedPayloadJson, nextMaxFiring, nextMaxRecovered, fp);
+        updateFpWithPayloadStmt.run(
+          repairedPayloadJson,
+          nextMaxFiring,
+          nextMaxRecovered,
+          inferredFloorId,
+          inferredFloorId,
+          fp,
+        );
         if (repairedPayloadObj) {
           for (const jRow of jobRows) {
             if (String(jRow.state) !== 'queued') continue;
@@ -581,8 +699,18 @@ export class SpyDb {
             }
           }
         }
-      } else if (nextMaxFiring > prevMaxFiringCol || nextMaxRecovered > prevMaxRecCol) {
-        updateFpStmt.run(nextMaxFiring, nextMaxRecovered, fp);
+      } else if (
+        nextMaxFiring > prevMaxFiringCol ||
+        nextMaxRecovered > prevMaxRecCol ||
+        inferredFloorId > storedFloorId
+      ) {
+        updateFpStmt.run(
+          nextMaxFiring,
+          nextMaxRecovered,
+          inferredFloorId,
+          inferredFloorId,
+          fp,
+        );
       }
     }
   }
@@ -877,11 +1005,52 @@ export class SpyDb {
           : existing?.payload
             ? JSON.stringify(existing.payload)
             : null;
+      // R36 P1-4: Record exact `episode_event_floor_id` for the new episode so DB reopen backfill
+      // NEVER imports prior-generation peak severity (`rate_per_min` / `is_p0`) across cooldown expiry!
+      let eventFloorId = 0;
+      const incomingExtId =
+        payload && typeof payload.message_id === 'string' && payload.message_id.trim()
+          ? payload.message_id.trim()
+          : '';
+      if (incomingExtId) {
+        const extRow = this.db
+          .prepare('SELECT id FROM events WHERE ext_id = ? LIMIT 1')
+          .get(incomingExtId) as SqlRow | undefined;
+        if (extRow && Number(extRow.id) > 0) {
+          eventFloorId = Number(extRow.id);
+        }
+      }
+      if (eventFloorId === 0) {
+        const maxRow = this.db
+          .prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM events')
+          .get() as SqlRow | undefined;
+        const maxAllId = Number(maxRow?.max_id ?? 0) || 0;
+        if (payload && incomingAt > 0) {
+          const latestFpRow = this.db
+            .prepare(
+              `SELECT id, received_at, payload FROM events
+               WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ?
+               ORDER BY id DESC LIMIT 1`,
+            )
+            .get(fp) as SqlRow | undefined;
+          if (
+            latestFpRow &&
+            Number(latestFpRow.received_at) === incomingAt &&
+            String(latestFpRow.payload ?? '') === payloadJson
+          ) {
+            eventFloorId = Number(latestFpRow.id) || maxAllId + 1;
+          } else {
+            eventFloorId = maxAllId + 1;
+          }
+        } else {
+          eventFloorId = maxAllId + 1;
+        }
+      }
       this.db
         .prepare(
           `INSERT INTO fingerprints
-           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks, max_firing_at)
-           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL, ?)
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks, max_firing_at, episode_event_floor_id)
+           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL, ?, ?)
            ON CONFLICT(fp) DO UPDATE SET
              scenario = excluded.scenario,
              group_until = excluded.group_until,
@@ -894,10 +1063,11 @@ export class SpyDb {
              fix_attempts = 0,
              base_sha = NULL,
              red_locks = NULL,
-             max_firing_at = MAX(COALESCE(fingerprints.max_firing_at, 0), excluded.max_firing_at)
+             max_firing_at = MAX(COALESCE(fingerprints.max_firing_at, 0), excluded.max_firing_at),
+             episode_event_floor_id = excluded.episode_event_floor_id
            WHERE fingerprints.inflight_job IS NULL`,
         )
-        .run(fp, scenario, groupUntil, now, now, payloadJson, nextMaxFiring);
+        .run(fp, scenario, groupUntil, now, now, payloadJson, nextMaxFiring, eventFloorId);
       return this.getFingerprint(fp)!;
     });
   }
@@ -1826,20 +1996,38 @@ export class SpyDb {
       .run(feishuMsgId, threadKey);
   }
 
+  listUnsentOpenInterruptCards(): Card[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM cards
+         WHERE state = 'open' AND channel = 'interrupt' AND feishu_msg_id IS NULL
+         ORDER BY updated_at ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map((r) => this.mapCard(r)).filter((c) => !c.detail.alert_recovered);
+  }
+
+  private listAllOpenCardsUncapped(): Card[] {
+    const rows = this.db
+      .prepare("SELECT * FROM cards WHERE state = 'open' ORDER BY updated_at DESC")
+      .all() as SqlRow[];
+    return rows.map((r) => this.mapCard(r));
+  }
+
   findOpenCardsByChatId(chatId: string): Card[] {
-    return this.listCards({ state: 'open' }).filter(
+    return this.listAllOpenCardsUncapped().filter(
       (c) => c.detail.chat_id === chatId || c.detail.freshness?.chat_id === chatId,
     );
   }
 
   findOpenCardsByAlertFp(fp: string): Card[] {
-    return this.listCards({ state: 'open' }).filter(
+    return this.listAllOpenCardsUncapped().filter(
       (c) => c.detail.alert_fp === fp || c.detail.freshness?.alert_fp === fp,
     );
   }
 
   findOpenCardsByMeegoUrl(meegoUrl: string): Card[] {
-    return this.listCards({ state: 'open' }).filter(
+    return this.listAllOpenCardsUncapped().filter(
       (c) => c.detail.meego_url === meegoUrl || c.detail.freshness?.meego_url === meegoUrl,
     );
   }

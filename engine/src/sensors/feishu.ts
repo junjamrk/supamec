@@ -152,6 +152,10 @@ interface ChatCursorState {
   /** R3-11: Exact message IDs already processed at boundary timestamp `ts` (avoids lexical msgId <= lastMsgId drops!) */
   last_ts_ids?: string[];
   resume_page_token?: string;
+  /** R36 P0-4 & P1-6: Upper contiguous watermark & head-gap token while a historical backlog (`resume_page_token`) is open! */
+  head_ts?: number;
+  head_last_ts_ids?: string[];
+  head_resume_token?: string;
 }
 
 class BoundedSeenCache {
@@ -465,6 +469,11 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
           : msgId
             ? [msgId]
             : undefined;
+      const headLastTsIds = Array.isArray(obj.head_last_ts_ids)
+        ? obj.head_last_ts_ids
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        : undefined;
       return {
         ts: typeof obj.ts === 'number' && Number.isFinite(obj.ts) ? obj.ts : 0,
         msg_id: msgId,
@@ -472,6 +481,15 @@ function parseChatCursor(raw: string | null): ChatCursorState | null {
         resume_page_token:
           typeof obj.resume_page_token === 'string' && obj.resume_page_token.trim()
             ? obj.resume_page_token.trim()
+            : undefined,
+        head_ts:
+          typeof obj.head_ts === 'number' && Number.isFinite(obj.head_ts) && obj.head_ts > 0
+            ? obj.head_ts
+            : undefined,
+        head_last_ts_ids: headLastTsIds && headLastTsIds.length > 0 ? headLastTsIds : undefined,
+        head_resume_token:
+          typeof obj.head_resume_token === 'string' && obj.head_resume_token.trim()
+            ? obj.head_resume_token.trim()
             : undefined,
       };
     }
@@ -616,6 +634,19 @@ export function classifyIntentHeuristic(
   return { intent: 'ambiguous', urgency: urgent };
 }
 
+function hasNegatedQuantifierRecovery(surface: string): boolean {
+  // R36 P0-1 & P1-1: Split status surface into independent clauses while keeping dotted hostnames
+  // (`status.example.com`), comma/or region lists (`in us-east-1, us-west-2, or eu-west-1`), and
+  // compound negated subjects intact, yet cleanly separating affirmative second clauses like
+  // `No active alerts and all incidents resolved` or `No active alerts, RESOLVED`!
+  const clauses = surface.split(
+    /\r?\n|[;；()（）|]|(?:[。!！?？]|\.(?=\s|$))|\s[-—–]\s|(?:^|[\s,，])(?:当前)?(?:状态|status|state)\s*[:=：]|(?:,\s*|\b(?:and|but|however|yet|so)\s+)(?=(?:(?:all|every|each|everything|the|this|that|these|those|our|current)\s+(?:[a-z0-9_-]+\s+){0,3}?(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?|(?:status|state|health|system|systems|service|services)\s*(?:is|are|was|were|has\s+been|have\s+been|remains?|looks?)?\s*(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+|back\s+to\s+)?|(?:now\s+|currently\s+|already\s+|fully\s+|completely\s+)?)(?:resolved|recovered|ok|normal)\b)/i,
+  );
+  return clauses.some((clause) =>
+    /\b(?:no|none|0|zero)\b[\s\S]{0,180}\b(?:resolved|recovered|ok|normal)\b/i.test(clause),
+  );
+}
+
 export function parseSocAlertMessage(
   msg: FeishuRawMessage,
   socConfig: TriggersConfig['soc'],
@@ -738,12 +769,7 @@ export function parseSocAlertMessage(
     /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    // R33 P0-1, R34 P0-1 & R35 P0-1: Catch `<No|None|0|Zero> <intra-clause subject including or/and & dotted hostnames> <resolved|recovered|ok|normal>`
-    // (e.g. `No active incidents in us-east-1 or eu-west-1 have been resolved`, `prod.example.com`) while STILL allowing
-    // `RESOLVED (no active alerts)`, `No active alerts; RESOLVED`, `No active alerts. RESOLVED`, `No active alerts (RESOLVED)`, and `No active alerts - RESOLVED`!
-    /\b(?:no|none|0|zero)\s+(?:(?!(?:but|however|status|state)\b|\.(?:\s|$)|\s[-—–]\s)[^,，;；。!！?？()（）|:：\r\n]){0,160}\b(?:resolved|recovered|ok|normal)\b/i.test(
-      decisionSurface,
-    ) ||
+    hasNegatedQuantifierRecovery(decisionSurface) ||
     /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
@@ -1105,141 +1131,591 @@ export class FeishuSensor implements FreshnessProbe {
     return false;
   }
 
-  private async fetchIncrementalChatMessages(
-    chat: FeishuChatSummary,
-    prevCursor: ChatCursorState | null,
-  ): Promise<{ messages: FeishuRawMessage[]; pendingPageToken?: string; resetExpiredToken?: boolean }> {
-    const collected: FeishuRawMessage[] = [];
-    let savedResumeToken = prevCursor?.resume_page_token ?? null;
-    let pageToken: string | null = savedResumeToken;
-    const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
-    let pendingPageToken: string | undefined;
-    let resetExpiredToken = false;
+  private async fetchDualStreamIncremental(opts: {
+    buildArgs: (pageToken: string | null) => string[];
+    fallbackChatId?: string;
+    fallbackChatType?: string;
+    prevCursor: ChatCursorState | null;
+    stopOnlyWhenPurelyOlder?: boolean;
+    errorLabel: string;
+  }): Promise<{
+    items: Array<{ msg: FeishuRawMessage; fromHead: boolean }>;
+    hadOpenBacklog: boolean;
+    startedBacklogToken?: string;
+    nextBacklogToken?: string;
+    backlogIncomplete: boolean;
+    resetExpiredBacklogToken: boolean;
+    nextHeadGapToken?: string;
+    headIncomplete: boolean;
+  }> {
+    const { prevCursor, buildArgs, fallbackChatId, fallbackChatType, stopOnlyWhenPurelyOlder, errorLabel } = opts;
+    const hadOpenBacklog = Boolean(prevCursor?.resume_page_token || prevCursor?.head_resume_token);
 
-    // R35 P1-4: When draining a multi-page historical backlog (`savedResumeToken` present), ALWAYS probe
-    // Page 1 (`--page-token` omitted) FIRST so newly-arrived live P0 alerts at the head of the chat are
-    // ingested on the VERY NEXT poll instead of starving behind dozens of historical pages!
-    if (savedResumeToken) {
-      const headRaw = await this.runLarkCli(['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json']);
-      if (!isRecognizedLarkListEnvelope(headRaw)) {
-        throw new Error(`unrecognized_lark_messages_envelope:${chat.chat_id}`);
+    // Mode 1: Normal contiguous cursor (no open backlog or head gap)
+    if (!hadOpenBacklog) {
+      const collected: FeishuRawMessage[] = [];
+      let pageToken: string | null = null;
+      const seenTokens = new Set<string>();
+      let nextBacklogToken: string | undefined;
+
+      for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+        const raw = await this.runLarkCli(buildArgs(pageToken));
+        if (!isRecognizedLarkListEnvelope(raw)) {
+          throw new Error(`unrecognized_lark_messages_envelope:${errorLabel}`);
+        }
+        let sawStrictlyOlder = false;
+        let sawAtOrAfter = false;
+        for (const row of extractLarkItems(raw)) {
+          const msg = normalizeLarkMessage(row, fallbackChatId, fallbackChatType);
+          if (!msg) continue;
+          if (prevCursor) {
+            if (prevCursor.ts > 0 && msg.create_time > 0 && msg.create_time < prevCursor.ts) {
+              sawStrictlyOlder = true;
+              continue;
+            }
+            if (isAtOrBeforeCursor(msg, prevCursor)) {
+              continue;
+            }
+          }
+          sawAtOrAfter = true;
+          collected.push(msg);
+        }
+        if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
+          nextBacklogToken = undefined;
+          break;
+        }
+        const pag = extractLarkPagination(raw);
+        if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+          throw new Error(`invalid_lark_pagination_token:${errorLabel}`);
+        }
+        if (!pag.hasMore || !pag.pageToken) {
+          nextBacklogToken = undefined;
+          break;
+        }
+        seenTokens.add(pag.pageToken);
+        pageToken = pag.pageToken;
+        if (page === MAX_CHAT_PAGES - 1) {
+          nextBacklogToken = pag.pageToken;
+        }
       }
-      for (const row of extractLarkItems(headRaw)) {
-        const msg = normalizeLarkMessage(row, chat.chat_id, chat.chat_type);
-        if (!msg) continue;
-        if (prevCursor && isAtOrBeforeCursor(msg, prevCursor)) continue;
-        collected.push(msg);
-      }
+
+      const byId = new Map<string, FeishuRawMessage>();
+      for (const m of collected) byId.set(m.message_id, m);
+      const sorted = [...byId.values()].sort((a, b) =>
+        compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+      );
+      return {
+        items: sorted.map((msg) => ({ msg, fromHead: false })),
+        hadOpenBacklog: false,
+        nextBacklogToken,
+        backlogIncomplete: false,
+        resetExpiredBacklogToken: false,
+        headIncomplete: false,
+      };
     }
 
-    for (let page = 0; page < MAX_CHAT_PAGES; page++) {
-      const args = ['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json'];
-      if (pageToken) {
-        args.push('--page-token', pageToken);
-      }
-      let raw: unknown;
+    // Mode 2 (R36 P0-4 & P1-6): Dual-Stream Head + Backlog Pagination!
+    // Stream A (`head`) pages across up to `MAX_CHAT_PAGES` pages down to `headAnchor` (`head_ts ?? ts`)
+    // so multi-page head bursts (>50 messages) NEVER lose messages at the bottom of page 2+, and
+    // Stream B (`backlog`) runs in its own isolated try/catch so HTTP 503 on historical tokens NEVER
+    // discards or blocks healthy live P0 / `@me` messages from Stream A!
+    const headAnchor: ChatCursorState =
+      prevCursor?.head_ts && prevCursor.head_ts > 0
+        ? {
+            ts: prevCursor.head_ts,
+            last_ts_ids: prevCursor.head_last_ts_ids,
+            msg_id: prevCursor.head_last_ts_ids?.[prevCursor.head_last_ts_ids.length - 1],
+          }
+        : {
+            ts: prevCursor?.ts ?? 0,
+            last_ts_ids: prevCursor?.last_ts_ids,
+            msg_id: prevCursor?.msg_id,
+          };
+    const floorAnchor: ChatCursorState = {
+      ts: prevCursor?.ts ?? 0,
+      last_ts_ids: prevCursor?.last_ts_ids,
+      msg_id: prevCursor?.msg_id,
+    };
+
+    const headCollected: FeishuRawMessage[] = [];
+    let savedHeadToken = prevCursor?.head_resume_token ?? null;
+    let nextHeadGapToken: string | undefined;
+    let headIncomplete = false;
+    let headReachedBacklogToken = false;
+
+    // If a multi-page head gap (`savedHeadToken`) was open, still probe Page 1 (`null`) first for live alerts!
+    if (savedHeadToken) {
       try {
-        raw = await this.runLarkCli(args);
-      } catch (cliErr) {
-        const canReset = !(
-          cliErr instanceof LarkCliError &&
-          (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
-        );
-        const diag =
-          cliErr instanceof LarkCliError
-            ? cliErr.diagnostic
-            : cliErr instanceof Error
-              ? cliErr.message
-              : String(cliErr);
-        // R34 P1-2: Reset expired/invalid `resume_page_token` on `page === 0` and rescan from page 1!
-        if (
-          page === 0 &&
-          savedResumeToken &&
-          !resetExpiredToken &&
-          canReset &&
-          this.isExplicitPageTokenRejection(diag)
-        ) {
-          savedResumeToken = null;
-          pageToken = null;
-          seenTokens.clear();
-          resetExpiredToken = true;
-          page = -1;
-          continue;
-        }
-        throw cliErr;
-      }
-      // R3-11: Validate EVERY lark-cli envelope before accepting items or advancing cursor!
-      if (!isRecognizedLarkListEnvelope(raw)) {
-        if (
-          page === 0 &&
-          savedResumeToken &&
-          !resetExpiredToken &&
-          this.isExplicitPageTokenRejection('', raw)
-        ) {
-          savedResumeToken = null;
-          pageToken = null;
-          seenTokens.clear();
-          resetExpiredToken = true;
-          page = -1;
-          continue;
-        }
-        throw new Error(`unrecognized_lark_messages_envelope:${chat.chat_id}`);
-      }
-      const rows = extractLarkItems(raw);
-      let reachedStrictlyOlder = false;
-
-      for (const row of rows) {
-        const msg = normalizeLarkMessage(row, chat.chat_id, chat.chat_type);
-        if (!msg) continue;
-        if (prevCursor) {
-          // Stop pagination ONLY when we hit a strictly older timestamp (`msgTs < prevCursor.ts`)!
-          if (prevCursor.ts > 0 && msg.create_time > 0 && msg.create_time < prevCursor.ts) {
-            reachedStrictlyOlder = true;
-            continue;
+        const probeRaw = await this.runLarkCli(buildArgs(null));
+        if (isRecognizedLarkListEnvelope(probeRaw)) {
+          for (const row of extractLarkItems(probeRaw)) {
+            const msg = normalizeLarkMessage(row, fallbackChatId, fallbackChatType);
+            if (!msg) continue;
+            if (isAtOrBeforeCursor(msg, headAnchor)) continue;
+            headCollected.push(msg);
           }
-          // R4-10: Skip known boundary IDs individually WITHOUT stopping pagination!
-          if (isAtOrBeforeCursor(msg, prevCursor)) {
-            continue;
-          }
+        } else {
+          headIncomplete = true;
         }
-        collected.push(msg);
-      }
-
-      if (reachedStrictlyOlder) {
-        pendingPageToken = undefined;
-        break;
-      }
-
-      const pag = extractLarkPagination(raw);
-      // R4-10: Missing/empty or repeated page_token while `has_more === true` is invalid/truncated pagination!
-      if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
-        throw new Error(`invalid_lark_pagination_token:${chat.chat_id}`);
-      }
-      if (!pag.hasMore || !pag.pageToken) {
-        pendingPageToken = undefined;
-        break;
-      }
-      seenTokens.add(pag.pageToken);
-      pageToken = pag.pageToken;
-      if (page === MAX_CHAT_PAGES - 1) {
-        pendingPageToken = pag.pageToken;
+      } catch {
+        headIncomplete = true;
       }
     }
 
-    const byId = new Map<string, FeishuRawMessage>();
-    for (const m of collected) {
-      byId.set(m.message_id, m);
+    {
+      let headPageToken: string | null = savedHeadToken;
+      const seenHeadTokens = new Set<string>(headPageToken ? [headPageToken] : []);
+      let resetHeadExpired = false;
+      for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+        // If head pagination reached the saved backlog token directly, there is zero gap above the backlog!
+        if (headPageToken && prevCursor?.resume_page_token && headPageToken === prevCursor.resume_page_token) {
+          headReachedBacklogToken = true;
+          nextHeadGapToken = undefined;
+          break;
+        }
+        let raw: unknown;
+        try {
+          raw = await this.runLarkCli(buildArgs(headPageToken));
+        } catch (cliErr) {
+          const canReset = !(
+            cliErr instanceof LarkCliError &&
+            (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
+          );
+          const diag =
+            cliErr instanceof LarkCliError
+              ? cliErr.diagnostic
+              : cliErr instanceof Error
+                ? cliErr.message
+                : String(cliErr);
+          if (
+            page === 0 &&
+            savedHeadToken &&
+            !resetHeadExpired &&
+            canReset &&
+            this.isExplicitPageTokenRejection(diag)
+          ) {
+            savedHeadToken = null;
+            headPageToken = null;
+            seenHeadTokens.clear();
+            resetHeadExpired = true;
+            page = -1;
+            continue;
+          }
+          headIncomplete = true;
+          if (headPageToken) nextHeadGapToken = headPageToken;
+          break;
+        }
+        if (!isRecognizedLarkListEnvelope(raw)) {
+          if (
+            page === 0 &&
+            savedHeadToken &&
+            !resetHeadExpired &&
+            this.isExplicitPageTokenRejection('', raw)
+          ) {
+            savedHeadToken = null;
+            headPageToken = null;
+            seenHeadTokens.clear();
+            resetHeadExpired = true;
+            page = -1;
+            continue;
+          }
+          headIncomplete = true;
+          if (headPageToken) nextHeadGapToken = headPageToken;
+          break;
+        }
+
+        let sawStrictlyOlder = false;
+        let sawAtOrAfter = false;
+        for (const row of extractLarkItems(raw)) {
+          const msg = normalizeLarkMessage(row, fallbackChatId, fallbackChatType);
+          if (!msg) continue;
+          if (headAnchor.ts > 0 && msg.create_time > 0 && msg.create_time < headAnchor.ts) {
+            sawStrictlyOlder = true;
+            continue;
+          }
+          if (isAtOrBeforeCursor(msg, headAnchor)) {
+            continue;
+          }
+          sawAtOrAfter = true;
+          headCollected.push(msg);
+        }
+
+        if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
+          nextHeadGapToken = undefined;
+          break;
+        }
+
+        const pag = extractLarkPagination(raw);
+        if (pag.invalid || (pag.hasMore && pag.pageToken && seenHeadTokens.has(pag.pageToken))) {
+          headIncomplete = true;
+          if (headPageToken) nextHeadGapToken = headPageToken;
+          break;
+        }
+        if (!pag.hasMore || !pag.pageToken) {
+          nextHeadGapToken = undefined;
+          break;
+        }
+        if (prevCursor?.resume_page_token && pag.pageToken === prevCursor.resume_page_token) {
+          headReachedBacklogToken = true;
+          nextHeadGapToken = undefined;
+          break;
+        }
+        seenHeadTokens.add(pag.pageToken);
+        headPageToken = pag.pageToken;
+        if (page === MAX_CHAT_PAGES - 1) {
+          nextHeadGapToken = pag.pageToken;
+        }
+      }
     }
-    const messages = [...byId.values()].sort((a, b) =>
-      compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+
+    // Stream B: Historical backlog continuation (`prevCursor.resume_page_token`)
+    const backlogCollected: FeishuRawMessage[] = [];
+    let savedBacklogToken = prevCursor?.resume_page_token ?? null;
+    const startedBacklogToken = savedBacklogToken ?? undefined;
+    let nextBacklogToken: string | undefined = savedBacklogToken ?? undefined;
+    let backlogIncomplete = false;
+    let resetExpiredBacklogToken = false;
+
+    if (savedBacklogToken) {
+      let pageToken: string | null = savedBacklogToken;
+      const seenTokens = new Set<string>([pageToken]);
+      nextBacklogToken = undefined;
+
+      for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+        let raw: unknown;
+        try {
+          raw = await this.runLarkCli(buildArgs(pageToken));
+        } catch (cliErr) {
+          const canReset = !(
+            cliErr instanceof LarkCliError &&
+            (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
+          );
+          const diag =
+            cliErr instanceof LarkCliError
+              ? cliErr.diagnostic
+              : cliErr instanceof Error
+                ? cliErr.message
+                : String(cliErr);
+          if (
+            page === 0 &&
+            savedBacklogToken &&
+            !resetExpiredBacklogToken &&
+            canReset &&
+            this.isExplicitPageTokenRejection(diag)
+          ) {
+            savedBacklogToken = null;
+            pageToken = null;
+            seenTokens.clear();
+            resetExpiredBacklogToken = true;
+            page = -1;
+            continue;
+          }
+          backlogIncomplete = true;
+          nextBacklogToken = pageToken ?? savedBacklogToken ?? undefined;
+          break;
+        }
+        if (!isRecognizedLarkListEnvelope(raw)) {
+          if (
+            page === 0 &&
+            savedBacklogToken &&
+            !resetExpiredBacklogToken &&
+            this.isExplicitPageTokenRejection('', raw)
+          ) {
+            savedBacklogToken = null;
+            pageToken = null;
+            seenTokens.clear();
+            resetExpiredBacklogToken = true;
+            page = -1;
+            continue;
+          }
+          backlogIncomplete = true;
+          nextBacklogToken = pageToken ?? savedBacklogToken ?? undefined;
+          break;
+        }
+
+        let sawStrictlyOlder = false;
+        let sawAtOrAfter = false;
+        for (const row of extractLarkItems(raw)) {
+          const msg = normalizeLarkMessage(row, fallbackChatId, fallbackChatType);
+          if (!msg) continue;
+          if (floorAnchor.ts > 0 && msg.create_time > 0 && msg.create_time < floorAnchor.ts) {
+            sawStrictlyOlder = true;
+            continue;
+          }
+          if (isAtOrBeforeCursor(msg, floorAnchor)) {
+            continue;
+          }
+          sawAtOrAfter = true;
+          backlogCollected.push(msg);
+        }
+
+        if (sawStrictlyOlder && (!stopOnlyWhenPurelyOlder || !sawAtOrAfter)) {
+          nextBacklogToken = undefined;
+          break;
+        }
+
+        const pag = extractLarkPagination(raw);
+        if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+          backlogIncomplete = true;
+          nextBacklogToken = pageToken ?? savedBacklogToken ?? undefined;
+          break;
+        }
+        if (!pag.hasMore || !pag.pageToken) {
+          nextBacklogToken = undefined;
+          break;
+        }
+        seenTokens.add(pag.pageToken);
+        pageToken = pag.pageToken;
+        if (page === MAX_CHAT_PAGES - 1) {
+          nextBacklogToken = pag.pageToken;
+        }
+      }
+    } else {
+      nextBacklogToken = undefined;
+    }
+
+    // If BOTH head and backlog failed with zero messages collected, surface failure so caller preserves cursor untouched
+    if (
+      headIncomplete &&
+      (backlogIncomplete || !prevCursor?.resume_page_token) &&
+      headCollected.length === 0 &&
+      backlogCollected.length === 0 &&
+      !resetExpiredBacklogToken
+    ) {
+      throw new Error(`dual_stream_fetch_failed:${errorLabel}`);
+    }
+
+    void headReachedBacklogToken;
+    const byId = new Map<string, { msg: FeishuRawMessage; fromHead: boolean }>();
+    for (const m of backlogCollected) {
+      byId.set(m.message_id, { msg: m, fromHead: false });
+    }
+    for (const m of headCollected) {
+      if (!byId.has(m.message_id)) {
+        byId.set(m.message_id, { msg: m, fromHead: true });
+      }
+    }
+    const items = [...byId.values()].sort((a, b) =>
+      compareMessageTuple(
+        { ts: a.msg.create_time, msgId: a.msg.message_id },
+        { ts: b.msg.create_time, msgId: b.msg.message_id },
+      ),
     );
-    return { messages, pendingPageToken, resetExpiredToken };
+    return {
+      items,
+      hadOpenBacklog: true,
+      startedBacklogToken: resetExpiredBacklogToken ? undefined : startedBacklogToken,
+      nextBacklogToken,
+      backlogIncomplete,
+      resetExpiredBacklogToken,
+      nextHeadGapToken,
+      headIncomplete,
+    };
+  }
+
+  private commitDualStreamCursor(opts: {
+    cursorKey: string;
+    prevCursor: ChatCursorState | null;
+    hadOpenBacklog: boolean;
+    startedBacklogToken?: string;
+    nextBacklogToken?: string;
+    backlogIncomplete: boolean;
+    resetExpiredBacklogToken: boolean;
+    nextHeadGapToken?: string;
+    headIncomplete: boolean;
+    entries: Array<{ msg: FeishuRawMessage; fromHead: boolean; status: 'ok' | 'deferred' | 'failed' }>;
+  }): void {
+    const {
+      cursorKey,
+      prevCursor,
+      hadOpenBacklog,
+      startedBacklogToken,
+      nextBacklogToken,
+      backlogIncomplete,
+      resetExpiredBacklogToken,
+      nextHeadGapToken,
+      headIncomplete,
+      entries,
+    } = opts;
+
+    // Single-stream commit (or full Page-1 rescan after expired backlog token)
+    if (!hadOpenBacklog || resetExpiredBacklogToken) {
+      const hasFailed = entries.some((e) => e.status !== 'ok');
+      if (nextBacklogToken && !hasFailed) {
+        let headMaxTs = prevCursor?.ts ?? 0;
+        let headBoundaryIds = new Set<string>(
+          prevCursor?.last_ts_ids ?? (prevCursor?.msg_id ? [prevCursor.msg_id] : []),
+        );
+        for (const e of entries) {
+          const msgTs = e.msg.create_time;
+          const msgId = e.msg.message_id;
+          if (msgTs > headMaxTs) {
+            headMaxTs = msgTs;
+            headBoundaryIds = new Set([msgId]);
+          } else if (msgTs === headMaxTs && !headBoundaryIds.has(msgId)) {
+            headBoundaryIds.add(msgId);
+          }
+        }
+        const trimmedHeadIds = [...headBoundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
+        this.ports.setCursor(
+          cursorKey,
+          formatChatCursor({
+            ts: prevCursor?.ts ?? 0,
+            msg_id: prevCursor?.msg_id,
+            last_ts_ids: prevCursor?.last_ts_ids,
+            resume_page_token: nextBacklogToken,
+            head_ts: headMaxTs > 0 ? headMaxTs : undefined,
+            head_last_ts_ids: trimmedHeadIds.length > 0 ? trimmedHeadIds : undefined,
+          }),
+          this.now(),
+        );
+        return;
+      }
+      if (nextBacklogToken && hasFailed) {
+        if (resetExpiredBacklogToken && prevCursor?.resume_page_token) {
+          this.ports.setCursor(
+            cursorKey,
+            formatChatCursor({
+              ts: prevCursor.ts,
+              msg_id: prevCursor.msg_id,
+              last_ts_ids: prevCursor.last_ts_ids,
+            }),
+            this.now(),
+          );
+        }
+        return;
+      }
+
+      let contiguousMaxTs = prevCursor?.ts ?? 0;
+      let contiguousMsgId = prevCursor?.msg_id;
+      let boundaryIds = new Set<string>(
+        prevCursor?.last_ts_ids ?? (prevCursor?.msg_id ? [prevCursor.msg_id] : []),
+      );
+      let anyAdvanced = false;
+      for (const e of entries) {
+        if (e.status !== 'ok') break;
+        const msgTs = e.msg.create_time;
+        const msgId = e.msg.message_id;
+        if (msgTs > contiguousMaxTs) {
+          contiguousMaxTs = msgTs;
+          contiguousMsgId = msgId;
+          boundaryIds = new Set([msgId]);
+          anyAdvanced = true;
+        } else if (msgTs === contiguousMaxTs && !boundaryIds.has(msgId)) {
+          boundaryIds.add(msgId);
+          contiguousMsgId = msgId;
+          anyAdvanced = true;
+        }
+      }
+      const clearedExpired = Boolean(
+        resetExpiredBacklogToken && (prevCursor?.resume_page_token || prevCursor?.head_resume_token),
+      );
+      if (anyAdvanced || clearedExpired) {
+        const trimmed = [...boundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
+        this.ports.setCursor(
+          cursorKey,
+          formatChatCursor({
+            ts: contiguousMaxTs,
+            msg_id: contiguousMsgId,
+            last_ts_ids: trimmed.length > 0 ? trimmed : undefined,
+          }),
+          this.now(),
+        );
+      }
+      return;
+    }
+
+    // Dual-stream commit (`hadOpenBacklog === true`)
+    const headEntries = entries.filter((e) => e.fromHead);
+    const backlogEntries = entries.filter((e) => !e.fromHead);
+    const backlogAllOk = backlogEntries.every((e) => e.status === 'ok');
+
+    let nextHeadTs = prevCursor?.head_ts ?? prevCursor?.ts ?? 0;
+    let nextHeadIds = new Set<string>(
+      prevCursor?.head_last_ts_ids ??
+        prevCursor?.last_ts_ids ??
+        (prevCursor?.msg_id ? [prevCursor.msg_id] : []),
+    );
+    let finalHeadGapToken: string | undefined;
+
+    if (!headIncomplete && !nextHeadGapToken) {
+      for (const e of headEntries) {
+        if (e.status !== 'ok') break;
+        const msgTs = e.msg.create_time;
+        const msgId = e.msg.message_id;
+        if (msgTs > nextHeadTs) {
+          nextHeadTs = msgTs;
+          nextHeadIds = new Set([msgId]);
+        } else if (msgTs === nextHeadTs && !nextHeadIds.has(msgId)) {
+          nextHeadIds.add(msgId);
+        }
+      }
+      finalHeadGapToken = undefined;
+    } else {
+      finalHeadGapToken = nextHeadGapToken ?? prevCursor?.head_resume_token;
+    }
+
+    let finalBacklogToken: string | undefined;
+    if (!prevCursor?.resume_page_token) {
+      finalBacklogToken = undefined;
+    } else if (!backlogAllOk) {
+      finalBacklogToken = startedBacklogToken ?? prevCursor.resume_page_token;
+    } else if (backlogIncomplete) {
+      finalBacklogToken = nextBacklogToken ?? startedBacklogToken ?? prevCursor.resume_page_token;
+    } else {
+      finalBacklogToken = nextBacklogToken;
+    }
+
+    // Full closure: both backlog and head gaps are completely drained!
+    if (!finalBacklogToken && !finalHeadGapToken && backlogAllOk && !backlogIncomplete && !headIncomplete) {
+      let closedTs = nextHeadTs;
+      let closedIds = new Set<string>(nextHeadIds);
+      for (const e of backlogEntries) {
+        if (e.status !== 'ok') break;
+        const msgTs = e.msg.create_time;
+        const msgId = e.msg.message_id;
+        if (msgTs > closedTs) {
+          closedTs = msgTs;
+          closedIds = new Set([msgId]);
+        } else if (msgTs === closedTs && !closedIds.has(msgId)) {
+          closedIds.add(msgId);
+        }
+      }
+      const trimmedClosed = [...closedIds].slice(-MAX_BOUNDARY_TS_IDS);
+      const closedMsgId =
+        trimmedClosed.length > 0 ? trimmedClosed[trimmedClosed.length - 1] : prevCursor?.msg_id;
+      this.ports.setCursor(
+        cursorKey,
+        formatChatCursor({
+          ts: closedTs,
+          msg_id: closedMsgId,
+          last_ts_ids: trimmedClosed.length > 0 ? trimmedClosed : undefined,
+        }),
+        this.now(),
+      );
+      return;
+    }
+
+    const trimmedHeadIds = [...nextHeadIds].slice(-MAX_BOUNDARY_TS_IDS);
+    const nextState: ChatCursorState = {
+      ts: prevCursor?.ts ?? 0,
+      msg_id: prevCursor?.msg_id,
+      last_ts_ids: prevCursor?.last_ts_ids,
+      resume_page_token: finalBacklogToken,
+      head_ts: nextHeadTs > 0 ? nextHeadTs : undefined,
+      head_last_ts_ids: trimmedHeadIds.length > 0 ? trimmedHeadIds : undefined,
+      head_resume_token: finalHeadGapToken,
+    };
+    const nextSerialized = formatChatCursor(nextState);
+    if (!prevCursor || nextSerialized !== formatChatCursor(prevCursor)) {
+      this.ports.setCursor(cursorKey, nextSerialized, this.now());
+    }
   }
 
   /**
-   * P0-07 / R3-11: Pages all chats, validates every response envelope, persists boundary-timestamp ID sets
-   * (`last_ts_ids`), preserves pagination gaps safely across budgets, and advances cursors ONLY through
-   * durably processed messages (NEVER jumping to `chat.last_message_time` on empty/failed fetches!).
+   * P0-07 / R3-11 / R36 P0-4 & P1-6: Pages all chats with dual-stream head + backlog cursors, validates
+   * every response envelope, persists boundary-timestamp ID sets (`last_ts_ids` & `head_last_ts_ids`),
+   * and advances cursors ONLY through durably processed messages!
    */
   async pollChats(): Promise<{ chatsChecked: number; messagesProcessed: number; triaged: number }> {
     const chats = await this.fetchAllChats();
@@ -1251,10 +1727,14 @@ export class FeishuSensor implements FreshnessProbe {
     interface ChatCommitTracker {
       cursorKey: string;
       prevCursor: ChatCursorState | null;
-      startedFromResumeToken?: string;
-      pendingPageToken?: string;
-      resetExpiredToken?: boolean;
-      entries: Array<{ msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' }>;
+      hadOpenBacklog: boolean;
+      startedBacklogToken?: string;
+      nextBacklogToken?: string;
+      backlogIncomplete: boolean;
+      resetExpiredBacklogToken: boolean;
+      nextHeadGapToken?: string;
+      headIncomplete: boolean;
+      entries: Array<{ msg: FeishuRawMessage; fromHead: boolean; status: 'ok' | 'deferred' | 'failed' }>;
     }
     const trackers: ChatCommitTracker[] = [];
 
@@ -1263,10 +1743,10 @@ export class FeishuSensor implements FreshnessProbe {
       const prevCursor = parseChatCursor(this.ports.getCursor(cursorKey));
 
       // Skip ONLY if we have a completed cursor (no pending page gap) AND chat reports a strictly older timestamp!
-      // Same-millisecond timestamps are NOT skipped so tie arrivals are never dropped!
       if (
         prevCursor &&
         !prevCursor.resume_page_token &&
+        !prevCursor.head_resume_token &&
         chat.last_message_time !== null &&
         chat.last_message_time < prevCursor.ts
       ) {
@@ -1274,13 +1754,19 @@ export class FeishuSensor implements FreshnessProbe {
       }
 
       chatsChecked++;
-      let fetched: {
-        messages: FeishuRawMessage[];
-        pendingPageToken?: string;
-        resetExpiredToken?: boolean;
-      };
+      let fetched: Awaited<ReturnType<FeishuSensor['fetchDualStreamIncremental']>>;
       try {
-        fetched = await this.fetchIncrementalChatMessages(chat, prevCursor);
+        fetched = await this.fetchDualStreamIncremental({
+          buildArgs: (pt) => {
+            const args = ['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json'];
+            if (pt) args.push('--page-token', pt);
+            return args;
+          },
+          fallbackChatId: chat.chat_id,
+          fallbackChatType: chat.chat_type,
+          prevCursor,
+          errorLabel: chat.chat_id,
+        });
       } catch {
         continue;
       }
@@ -1288,19 +1774,24 @@ export class FeishuSensor implements FreshnessProbe {
       const tracker: ChatCommitTracker = {
         cursorKey,
         prevCursor,
-        startedFromResumeToken: fetched.resetExpiredToken ? undefined : prevCursor?.resume_page_token,
-        pendingPageToken: fetched.pendingPageToken,
-        resetExpiredToken: Boolean(fetched.resetExpiredToken),
+        hadOpenBacklog: fetched.hadOpenBacklog,
+        startedBacklogToken: fetched.startedBacklogToken,
+        nextBacklogToken: fetched.nextBacklogToken,
+        backlogIncomplete: fetched.backlogIncomplete,
+        resetExpiredBacklogToken: fetched.resetExpiredBacklogToken,
+        nextHeadGapToken: fetched.nextHeadGapToken,
+        headIncomplete: fetched.headIncomplete,
         entries: [],
       };
       trackers.push(tracker);
 
-      for (const msg of fetched.messages) {
+      for (const { msg, fromHead } of fetched.items) {
         if (!msg.chat_type && chat.chat_type) {
           msg.chat_type = chat.chat_type;
         }
-        const entry: { msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' } = {
+        const entry: { msg: FeishuRawMessage; fromHead: boolean; status: 'ok' | 'deferred' | 'failed' } = {
           msg,
+          fromHead,
           status: 'ok',
         };
         tracker.entries.push(entry);
@@ -1325,88 +1816,7 @@ export class FeishuSensor implements FreshnessProbe {
     const triaged = await this.flushAmbiguousBatch(ambiguousBatch);
 
     for (const tracker of trackers) {
-      const hasFailedChatEntry = tracker.entries.some((e) => e.status !== 'ok');
-      // R3-11 & R34 P1-3: If pagination hit MAX_CHAT_PAGES before reaching prevCursor AND zero entries failed,
-      // persist `resume_page_token` WITHOUT advancing past the unread older gap! If any entry failed, retry current window first!
-      if (tracker.pendingPageToken && !hasFailedChatEntry) {
-        this.ports.setCursor(
-          tracker.cursorKey,
-          formatChatCursor({
-            ts: tracker.prevCursor?.ts ?? 0,
-            msg_id: tracker.prevCursor?.msg_id,
-            last_ts_ids: tracker.prevCursor?.last_ts_ids,
-            resume_page_token: tracker.pendingPageToken,
-          }),
-          this.now(),
-        );
-        continue;
-      }
-      if (tracker.pendingPageToken && hasFailedChatEntry) {
-        if (tracker.resetExpiredToken && tracker.prevCursor?.resume_page_token) {
-          this.ports.setCursor(
-            tracker.cursorKey,
-            formatChatCursor({
-              ts: tracker.prevCursor.ts,
-              msg_id: tracker.prevCursor.msg_id,
-              last_ts_ids: tracker.prevCursor.last_ts_ids,
-            }),
-            this.now(),
-          );
-        }
-        continue;
-      }
-
-      // Compute longest contiguous prefix of durably processed `'ok'` messages!
-      let contiguousMaxTs = tracker.prevCursor?.ts ?? 0;
-      let contiguousMsgId = tracker.prevCursor?.msg_id;
-      let boundaryIds = new Set<string>(
-        tracker.prevCursor?.last_ts_ids ?? (tracker.prevCursor?.msg_id ? [tracker.prevCursor.msg_id] : []),
-      );
-      let allSucceeded = true;
-      let anyAdvanced = false;
-
-      for (const e of tracker.entries) {
-        if (e.status !== 'ok') {
-          allSucceeded = false;
-          break;
-        }
-        const msgTs = e.msg.create_time;
-        const msgId = e.msg.message_id;
-        if (msgTs > contiguousMaxTs) {
-          contiguousMaxTs = msgTs;
-          contiguousMsgId = msgId;
-          boundaryIds = new Set([msgId]);
-          anyAdvanced = true;
-        } else if (msgTs === contiguousMaxTs) {
-          if (!boundaryIds.has(msgId)) {
-            boundaryIds.add(msgId);
-            contiguousMsgId = msgId;
-            anyAdvanced = true;
-          }
-        }
-      }
-
-      // R3-11 & R34 P1-2: If we were resuming an older page gap AND any message on this resumed page failed,
-      // keep `startedFromResumeToken` so we NEVER clear the gap and skip failed work!
-      const nextResumeToken =
-        !allSucceeded && tracker.startedFromResumeToken ? tracker.startedFromResumeToken : undefined;
-      const clearedResumeToken =
-        (Boolean(tracker.startedFromResumeToken) && !nextResumeToken) ||
-        Boolean(tracker.resetExpiredToken && tracker.prevCursor?.resume_page_token);
-
-      const trimmedBoundaryIds = [...boundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
-
-      if (anyAdvanced || clearedResumeToken) {
-        const nextState: ChatCursorState = {
-          ts: contiguousMaxTs,
-          msg_id: contiguousMsgId,
-          last_ts_ids: trimmedBoundaryIds.length > 0 ? trimmedBoundaryIds : undefined,
-        };
-        if (nextResumeToken) {
-          nextState.resume_page_token = nextResumeToken;
-        }
-        this.ports.setCursor(tracker.cursorKey, formatChatCursor(nextState), this.now());
-      }
+      this.commitDualStreamCursor(tracker);
     }
 
     return { chatsChecked, messagesProcessed, triaged };
@@ -1424,161 +1834,44 @@ export class FeishuSensor implements FreshnessProbe {
 
     const atMeCursorKey = 'feishu:at_me:last_time';
     const prevAtMeCursor = parseChatCursor(this.ports.getCursor(atMeCursorKey));
-    const atMeEntries: Array<{ msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' }> = [];
-    let atMeFetchOk = false;
-    let atMePendingPageToken: string | undefined;
-    let atMeResetExpiredToken = false;
+    const atMeEntries: Array<{ msg: FeishuRawMessage; fromHead: boolean; status: 'ok' | 'deferred' | 'failed' }> = [];
+    let atMeFetched: Awaited<ReturnType<FeishuSensor['fetchDualStreamIncremental']>> | null = null;
 
     try {
-      // R33 P1-5 & P1-6: Page through `--is-at-me` search with `--page-token` (handling expired resume tokens),
-      // track deferred triage status per message, and commit contiguous cursor ONLY AFTER `flushAmbiguousBatch`!
-      let savedAtMeResume = prevAtMeCursor?.resume_page_token ?? null;
-      let pageToken: string | null = savedAtMeResume;
-      const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
-      const collectedAtMe = new Map<string, FeishuRawMessage>();
-      let pagesClean = true;
+      atMeFetched = await this.fetchDualStreamIncremental({
+        buildArgs: (pt) => {
+          const args = ['im', '+messages-search', '--is-at-me', '--json'];
+          if (pt) args.push('--page-token', pt);
+          return args;
+        },
+        prevCursor: prevAtMeCursor,
+        stopOnlyWhenPurelyOlder: true,
+        errorLabel: 'at_me_search',
+      });
 
-      // R35 P1-4: When draining a multi-page `@me` search backlog (`savedAtMeResume` present), probe Page 1
-      // (`--page-token` omitted) FIRST so newly-arrived live mentions are delivered on the very next sweep!
-      if (savedAtMeResume) {
-        const headAtMeRaw = await this.runLarkCli(['im', '+messages-search', '--is-at-me', '--json']);
-        if (!isRecognizedLarkListEnvelope(headAtMeRaw)) {
-          pagesClean = false;
-        } else {
-          for (const row of extractLarkItems(headAtMeRaw)) {
-            const msg = normalizeLarkMessage(row);
-            if (!msg) continue;
-            if (prevAtMeCursor && isAtOrBeforeCursor(msg, prevAtMeCursor)) continue;
-            collectedAtMe.set(msg.message_id, msg);
-          }
-        }
-      }
-
-      for (let page = 0; pagesClean && page < MAX_CHAT_PAGES; page++) {
-        const args = ['im', '+messages-search', '--is-at-me', '--json'];
-        if (pageToken) {
-          args.push('--page-token', pageToken);
-        }
-        let atMeRaw: unknown;
+      for (const { msg, fromHead } of atMeFetched.items) {
+        msg.is_at_me = true;
+        const entry: { msg: FeishuRawMessage; fromHead: boolean; status: 'ok' | 'deferred' | 'failed' } = {
+          msg,
+          fromHead,
+          status: 'ok',
+        };
+        atMeEntries.push(entry);
+        const pendingBefore = ambiguousBatch.length;
         try {
-          atMeRaw = await this.runLarkCli(args);
-        } catch (cliErr) {
-          const canReset = !(
-            cliErr instanceof LarkCliError &&
-            (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
-          );
-          const diag =
-            cliErr instanceof LarkCliError
-              ? cliErr.diagnostic
-              : cliErr instanceof Error
-                ? cliErr.message
-                : String(cliErr);
           if (
-            page === 0 &&
-            savedAtMeResume &&
-            !atMeResetExpiredToken &&
-            canReset &&
-            this.isExplicitPageTokenRejection(diag)
+            await this.processMessage(msg, ambiguousBatch, (ok) => {
+              entry.status = ok ? 'ok' : 'failed';
+            })
           ) {
-            savedAtMeResume = null;
-            pageToken = null;
-            seenTokens.clear();
-            atMeResetExpiredToken = true;
-            page = -1;
-            continue;
+            atMeCount++;
           }
-          pagesClean = false;
-          break;
-        }
-        if (!isRecognizedLarkListEnvelope(atMeRaw)) {
-          if (
-            page === 0 &&
-            savedAtMeResume &&
-            !atMeResetExpiredToken &&
-            this.isExplicitPageTokenRejection('', atMeRaw)
-          ) {
-            savedAtMeResume = null;
-            pageToken = null;
-            seenTokens.clear();
-            atMeResetExpiredToken = true;
-            page = -1;
-            continue;
+          if (ambiguousBatch.length > pendingBefore) {
+            entry.status = 'deferred';
           }
-          pagesClean = false;
+        } catch {
+          entry.status = 'failed';
           break;
-        }
-
-        let sawStrictlyOlder = false;
-        let sawAtOrAfter = false;
-        for (const row of extractLarkItems(atMeRaw)) {
-          const msg = normalizeLarkMessage(row);
-          if (!msg) continue;
-          if (prevAtMeCursor) {
-            if (prevAtMeCursor.ts > 0 && msg.create_time > 0 && msg.create_time < prevAtMeCursor.ts) {
-              sawStrictlyOlder = true;
-              continue;
-            }
-            if (isAtOrBeforeCursor(msg, prevAtMeCursor)) {
-              continue;
-            }
-          }
-          sawAtOrAfter = true;
-          collectedAtMe.set(msg.message_id, msg);
-        }
-
-        if (sawStrictlyOlder && !sawAtOrAfter) {
-          atMePendingPageToken = undefined;
-          break;
-        }
-
-        const pag = extractLarkPagination(atMeRaw);
-        if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
-          pagesClean = false;
-          break;
-        }
-        if (!pag.hasMore || !pag.pageToken) {
-          atMePendingPageToken = undefined;
-          break;
-        }
-        seenTokens.add(pag.pageToken);
-        pageToken = pag.pageToken;
-        if (page === MAX_CHAT_PAGES - 1) {
-          atMePendingPageToken = pag.pageToken;
-        }
-      }
-
-      if (pagesClean) {
-        atMeFetchOk = true;
-        const atMeMsgs = [...collectedAtMe.values()].sort((a, b) =>
-          compareMessageTuple(
-            { ts: a.create_time, msgId: a.message_id },
-            { ts: b.create_time, msgId: b.message_id },
-          ),
-        );
-
-        for (const msg of atMeMsgs) {
-          msg.is_at_me = true;
-          const entry: { msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' } = {
-            msg,
-            status: 'ok',
-          };
-          atMeEntries.push(entry);
-          const pendingBefore = ambiguousBatch.length;
-          try {
-            if (
-              await this.processMessage(msg, ambiguousBatch, (ok) => {
-                entry.status = ok ? 'ok' : 'failed';
-              })
-            ) {
-              atMeCount++;
-            }
-            if (ambiguousBatch.length > pendingBefore) {
-              entry.status = 'deferred';
-            }
-          } catch {
-            entry.status = 'failed';
-            break;
-          }
         }
       }
     } catch {
@@ -1780,82 +2073,21 @@ export class FeishuSensor implements FreshnessProbe {
 
     await this.flushAmbiguousBatch(ambiguousBatch);
 
-    // R33 P1-5, P1-6 & R34 P1-3: Commit `feishu:at_me:last_time` ONLY AFTER `flushAmbiguousBatch`, advancing
-    // solely across the longest contiguous prefix of `'ok'` messages, and NEVER advancing `resume_page_token`
-    // past a window with failed entries (`!hasFailedAtMeEntry`) so page-1 triage failures retry on the very next poll!
-    if (atMeFetchOk) {
-      const hasFailedAtMeEntry = atMeEntries.some((e) => e.status !== 'ok');
-      if (atMePendingPageToken && !hasFailedAtMeEntry) {
-        this.ports.setCursor(
-          atMeCursorKey,
-          formatChatCursor({
-            ts: prevAtMeCursor?.ts ?? 0,
-            msg_id: prevAtMeCursor?.msg_id,
-            last_ts_ids: prevAtMeCursor?.last_ts_ids,
-            resume_page_token: atMePendingPageToken,
-          }),
-          this.now(),
-        );
-      } else if (atMePendingPageToken && hasFailedAtMeEntry) {
-        if (atMeResetExpiredToken && prevAtMeCursor?.resume_page_token) {
-          this.ports.setCursor(
-            atMeCursorKey,
-            formatChatCursor({
-              ts: prevAtMeCursor.ts,
-              msg_id: prevAtMeCursor.msg_id,
-              last_ts_ids: prevAtMeCursor.last_ts_ids,
-            }),
-            this.now(),
-          );
-        }
-      } else if (!atMePendingPageToken) {
-        const startedAtMeResume = atMeResetExpiredToken ? undefined : prevAtMeCursor?.resume_page_token;
-        let contiguousMaxTs = prevAtMeCursor?.ts ?? 0;
-        let contiguousMsgId = prevAtMeCursor?.msg_id;
-        let boundaryIds = new Set<string>(
-          prevAtMeCursor?.last_ts_ids ?? (prevAtMeCursor?.msg_id ? [prevAtMeCursor.msg_id] : []),
-        );
-        let allSucceeded = true;
-        let anyAdvanced = false;
-
-        for (const e of atMeEntries) {
-          if (e.status !== 'ok') {
-            allSucceeded = false;
-            break;
-          }
-          const msgTs = e.msg.create_time;
-          const msgId = e.msg.message_id;
-          if (msgTs > contiguousMaxTs) {
-            contiguousMaxTs = msgTs;
-            contiguousMsgId = msgId;
-            boundaryIds = new Set([msgId]);
-            anyAdvanced = true;
-          } else if (msgTs === contiguousMaxTs && !boundaryIds.has(msgId)) {
-            boundaryIds.add(msgId);
-            contiguousMsgId = msgId;
-            anyAdvanced = true;
-          }
-        }
-
-        const nextResumeToken =
-          !allSucceeded && startedAtMeResume ? startedAtMeResume : undefined;
-        const clearedResumeToken =
-          (Boolean(startedAtMeResume) && !nextResumeToken) ||
-          Boolean(atMeResetExpiredToken && prevAtMeCursor?.resume_page_token);
-        const trimmedBoundaryIds = [...boundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
-
-        if (anyAdvanced || clearedResumeToken) {
-          const nextState: ChatCursorState = {
-            ts: contiguousMaxTs,
-            msg_id: contiguousMsgId,
-            last_ts_ids: trimmedBoundaryIds.length > 0 ? trimmedBoundaryIds : undefined,
-          };
-          if (nextResumeToken) {
-            nextState.resume_page_token = nextResumeToken;
-          }
-          this.ports.setCursor(atMeCursorKey, formatChatCursor(nextState), this.now());
-        }
-      }
+    // R33 P1-5, P1-6, R34 P1-3 & R36 P0-4/P1-6: Commit `feishu:at_me:last_time` ONLY AFTER `flushAmbiguousBatch`
+    // using dual-stream head + backlog cursor semantics!
+    if (atMeFetched) {
+      this.commitDualStreamCursor({
+        cursorKey: atMeCursorKey,
+        prevCursor: prevAtMeCursor,
+        hadOpenBacklog: atMeFetched.hadOpenBacklog,
+        startedBacklogToken: atMeFetched.startedBacklogToken,
+        nextBacklogToken: atMeFetched.nextBacklogToken,
+        backlogIncomplete: atMeFetched.backlogIncomplete,
+        resetExpiredBacklogToken: atMeFetched.resetExpiredBacklogToken,
+        nextHeadGapToken: atMeFetched.nextHeadGapToken,
+        headIncomplete: atMeFetched.headIncomplete,
+        entries: atMeEntries,
+      });
     }
 
     return { atMeCount, flaggedCount };

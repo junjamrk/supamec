@@ -512,12 +512,16 @@ export class MeetingJobRunner {
       recordedExitSignal = signal;
       recordedExitError = error;
       const wasIntentional = this.intentionalStops.has(canonicalId);
-      // R32 P1-8 & R35 P1-6: Whenever the child exits abnormally (`code !== 0`, spawn error, or unexpected signal)
-      // — whether during intentional `stopEar()` OR spontaneously before `stopEar()` — persist `partialCapture`!
+      // R32 P1-8, R35 P1-6 & R36 P1-8: Mark `partialCapture` whenever the child exits abnormally:
+      // - spawn error or non-zero exit code, OR
+      // - ANY signal termination when `stopEar()` was NOT initiated by the engine (`!wasIntentional`,
+      //   including external unsolicited `SIGTERM`/`SIGINT`), OR unexpected signal during intentional stop!
       const abnormalExit =
         Boolean(error) ||
         (code !== null && code !== 0) ||
-        (code === null && signal !== null && signal !== 'SIGTERM' && signal !== 'SIGINT');
+        (code === null &&
+          signal !== null &&
+          (!wasIntentional || (signal !== 'SIGTERM' && signal !== 'SIGINT')));
       if (abnormalExit) {
         this.partialCaptureMeetings.add(canonicalId);
         const rec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;

@@ -1148,6 +1148,7 @@ class DualTrackPipeline:
                             fh.flush()
                     self._had_partial_write = False
                     self._rollback_size = None
+                    self._clean_prefix_snapshot = None
                 for _ in range(len(batch)):
                     self._unwritten_transcripts.popleft()
                 return True
@@ -1157,6 +1158,7 @@ class DualTrackPipeline:
                         os.truncate(self.transcript_path, orig_size)
                         self._had_partial_write = False
                         self._rollback_size = None
+                        self._clean_prefix_snapshot = None
                     except Exception:
                         if wrote_any:
                             self._had_partial_write = True
@@ -1202,6 +1204,10 @@ class DualTrackPipeline:
     def last_them_frame_at_s(self) -> Optional[float]:
         with self._lock:
             return self._last_them_frame_at_s
+
+    def has_capture_failure(self) -> bool:
+        with self._lock:
+            return self._me_terminal or self._them_terminal
 
     def has_unpersisted_data(self) -> bool:
         with self._lock:
@@ -1673,7 +1679,7 @@ class CapturePipelineRunner:
             self.pipeline.flush_unsent_transcripts()
         except Exception:
             self.partial_shutdown = True
-        if self.pipeline.has_unpersisted_data() or self.dropped_frames > 0:
+        if self.pipeline.has_unpersisted_data() or self.pipeline.has_capture_failure() or self.dropped_frames > 0:
             self.partial_shutdown = True
         self.pipeline.stop_async_status_worker(drain_timeout_s=min(drain_timeout_s, 5.0), final_retries=3)
 

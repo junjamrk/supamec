@@ -1959,12 +1959,21 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     // R4-21: Capture full remote render signature (state + lines + buttons + open_url + payload_sha)
     // so attachFeishuMessage reconciles ANY concurrent remote-visible change including `detail.open_url`!
     const sentRenderSig = computeFeishuRenderSignature(card);
+    const sentEpisodeGen =
+      typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : undefined;
+    const sentBindingEpoch = cards.getRemoteBindingEpoch(card.thread_key);
     track(
       (async () => {
         try {
           const sent = await notifier.sendInterruptCard(card);
           if (sent?.messageId) {
-            cards.attachFeishuMessage(card.thread_key, sent.messageId, sentRenderSig);
+            cards.attachFeishuMessage(
+              card.thread_key,
+              sent.messageId,
+              sentRenderSig,
+              sentEpisodeGen,
+              sentBindingEpoch,
+            );
           } else {
             remoteInterruptSent.delete(dedupKey);
           }
@@ -3264,13 +3273,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         // Never let due-wait flushing prevent clock ticks.
       }
 
-      // R35 P0-5: Retry remote Feishu interrupt delivery for any open `interrupt` card whose initial send failed
-      // (or whose user transitioned from active Mac to remote while the P0 card remained open)!
+      // R35 P0-5 & R36 P1-5: Retry remote Feishu interrupt delivery for ALL open `interrupt` cards
+      // with `feishu_msg_id IS NULL` (querying SQLite directly with NO 200-card truncation)!
       try {
-        for (const openIntCard of cards.list({ channel: ['interrupt'], state: ['open'] })) {
-          if (!openIntCard.feishu_msg_id) {
-            tryDeliverRemoteInterrupt(openIntCard);
-          }
+        for (const openIntCard of db.listUnsentOpenInterruptCards()) {
+          tryDeliverRemoteInterrupt(openIntCard);
         }
       } catch {
         // Best-effort interrupt retry.

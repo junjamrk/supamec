@@ -288,6 +288,8 @@ export class CardStore {
   private readonly now: () => number;
   // R3-32: Serialized per-feishu_msg_id patch queue so unordered patches NEVER overwrite newer canonical state!
   private readonly patchQueues = new Map<string, Promise<void>>();
+  // R36 P0-3: Monotonic per-thread remote binding epoch incremented whenever `resetRemoteBindings` fires!
+  private readonly remoteBindingEpoch = new Map<string, number>();
 
   constructor(
     private readonly db: SpyDb,
@@ -297,6 +299,10 @@ export class CardStore {
     this.notifier = opts?.notifier;
     this.triggers = opts?.triggers;
     this.now = opts?.now ?? (() => Date.now());
+  }
+
+  getRemoteBindingEpoch(threadKey: string): number {
+    return this.remoteBindingEpoch.get(threadKey) ?? 0;
   }
 
   /**
@@ -311,6 +317,11 @@ export class CardStore {
       .then(async () => {
         const canonical = this.db.getCard(threadKey);
         if (!canonical || !this.notifier) return;
+        // R36 P0-3: Never patch an older episode's `feishuMsgId` with a newer reopened episode's live card!
+        if (canonical.feishu_msg_id && canonical.feishu_msg_id !== feishuMsgId) return;
+        if (!canonical.feishu_msg_id && canonical.state === 'open' && !canonical.detail.alert_recovered) {
+          return;
+        }
         try {
           await this.notifier.patchCard(feishuMsgId, canonical);
         } catch {
@@ -507,6 +518,10 @@ export class CardStore {
       updated_at: now,
     };
 
+    if (isNewEpisodeOrReopen) {
+      this.remoteBindingEpoch.set(input.thread_key, (this.remoteBindingEpoch.get(input.thread_key) ?? 0) + 1);
+    }
+
     return this.db.upsertCard(card, { resetRemoteBindings: isNewEpisodeOrReopen });
   }
 
@@ -659,9 +674,36 @@ export class CardStore {
     threadKey: string,
     feishuMsgId: string,
     sentPayloadShaOrSig?: string,
+    expectedEpisodeGen?: number,
+    expectedBindingEpoch?: number,
   ): Card | null {
-    this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
-    const updated = this.db.getCard(threadKey);
+    const attachOutcome = this.db.transaction(() => {
+      const current = this.db.getCard(threadKey);
+      if (!current) return { attached: false, card: null as Card | null };
+      // R36 P0-3: Never let a late `sendInterruptCard` receipt from Outage 1 (`episode_gen = 1` / older epoch)
+      // attach onto Outage 2 (`episode_gen = 2` / newer epoch) and suppress Outage 2's fresh notification!
+      if (
+        expectedBindingEpoch !== undefined &&
+        this.getRemoteBindingEpoch(threadKey) !== expectedBindingEpoch
+      ) {
+        return { attached: false, card: current };
+      }
+      if (expectedEpisodeGen !== undefined || typeof current.detail.episode_gen === 'number') {
+        const curGen = typeof current.detail.episode_gen === 'number' ? current.detail.episode_gen : null;
+        if ((expectedEpisodeGen ?? null) !== curGen) {
+          return { attached: false, card: current };
+        }
+      }
+      if (current.feishu_msg_id && current.feishu_msg_id !== feishuMsgId) {
+        return { attached: false, card: current };
+      }
+      this.db.setCardFeishuMsgId(threadKey, feishuMsgId);
+      return { attached: true, card: this.db.getCard(threadKey) };
+    });
+    if (!attachOutcome.attached) {
+      return attachOutcome.card;
+    }
+    const updated = attachOutcome.card;
     if (updated) {
       this.bus.emit({ type: 'card.upsert', card: updated });
       const currentRenderSig = computeFeishuRenderSignature(updated);

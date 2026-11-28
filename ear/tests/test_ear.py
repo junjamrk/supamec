@@ -2283,6 +2283,173 @@ class TestGrillEngine(unittest.TestCase):
             self.assertEqual(p17_runner.dropped_frames, 40, "R35 P1-7: driver overflow MUST increment dropped_frames")
             self.assertTrue(p17_runner.partial_shutdown, "R35 P1-7: driver overflow MUST set partial_shutdown = True")
 
+    def test_r36_stale_prefix_snapshot_invalidation_and_terminal_mic_failure_partial_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R36 P1-7: Commit A -> partially fail B's append & fail temp rewrite, let exception-handler truncate
+            # succeed -> retry B cleanly ([A, B]) -> partially fail C's append & deny truncate so atomic replacement runs
+            # -> final file MUST be [A, B, C] (never [A, C]!) and has_unpersisted_data() === False!
+            p17_dir = Path(tmpdir) / "r36_p17"
+            p17_pipe = DualTrackPipeline(
+                meeting_id="mtg-r36-p17",
+                meeting_dir=p17_dir,
+                asr=StubASR([]),
+            )
+            p17_pipe.commit_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-r36-p17",
+                    track="them",
+                    text="row_A",
+                    confidence=0.95,
+                    started_at=1000,
+                    ended_at=2000,
+                    speaker="Them",
+                )
+            )
+            real_open = Path.open
+            real_truncate = os.truncate
+            phase = {"step": "fail_B_append"}
+
+            class R36Writer:
+                def __init__(self, fh):
+                    self._fh = fh
+
+                def __enter__(self):
+                    self._fh.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._fh.__exit__(exc_type, exc, tb)
+
+                def write(self, data):
+                    st = phase["step"]
+                    if st == "fail_B_append" and isinstance(data, str) and "row_B" in data:
+                        self._fh.write(data[:10])
+                        self._fh.flush()
+                        raise OSError(28, "No space left during B append")
+                    if st == "fail_B_tmp" and isinstance(data, (bytes, bytearray)):
+                        self._fh.write(data[:6])
+                        self._fh.flush()
+                        raise OSError(28, "No space left during B tmp rewrite")
+                    if st == "fail_C_append" and isinstance(data, str) and "row_C" in data:
+                        self._fh.write(data[:10])
+                        self._fh.flush()
+                        raise OSError(28, "No space left during C append")
+                    return self._fh.write(data)
+
+                def flush(self):
+                    return self._fh.flush()
+
+            def patched_open_r36(self_path, mode="r", *args, **kwargs):
+                fh = real_open(self_path, mode, *args, **kwargs)
+                if self_path.parent == p17_dir and ("a" in mode or "wb" in mode):
+                    return R36Writer(fh)
+                return fh
+
+            def patched_truncate_r36(path_arg, length):
+                st = phase["step"]
+                # Block initial rollback truncate during fail_B_tmp (so _clean_prefix_snapshot = [A] is cached!),
+                # then allow exception-handler truncate after temp rewrite fails!
+                if st == "fail_B_tmp":
+                    phase["step"] = "allow_B_exc_truncate"
+                    raise OSError(1, "pre-rewrite truncate denied")
+                if st == "deny_C_truncate":
+                    raise OSError(1, "C truncate denied")
+                return real_truncate(path_arg, length)
+
+            with (
+                unittest.mock.patch.object(Path, "open", patched_open_r36),
+                unittest.mock.patch("os.truncate", side_effect=patched_truncate_r36),
+            ):
+                # Partially fail B append while denying exception-handler truncate so _had_partial_write = True
+                phase["step"] = "fail_B_append"
+                with unittest.mock.patch("os.truncate", side_effect=OSError(1, "B append truncate denied")):
+                    p17_pipe.commit_turn(
+                        TranscriptTurn(
+                            meeting_id="mtg-r36-p17",
+                            track="them",
+                            text="row_B",
+                            confidence=0.95,
+                            started_at=2000,
+                            ended_at=3000,
+                            speaker="Them",
+                        )
+                    )
+                # Flush 1: pre-rewrite truncate denied -> caches _clean_prefix_snapshot=[A] -> temp rewrite fails -> exc truncate SUCCEEDS!
+                phase["step"] = "fail_B_tmp"
+                p17_pipe.flush_unsent_transcripts()
+                self.assertIsNone(p17_pipe._clean_prefix_snapshot, "R36 P1-7: exc-handler truncate MUST clear _clean_prefix_snapshot")
+
+                # Flush 2: B succeeds cleanly -> file now has [row_A, row_B]
+                phase["step"] = "ok_B"
+                p17_pipe.flush_unsent_transcripts()
+                self.assertEqual(len(p17_pipe._unwritten_transcripts), 0)
+
+                # Partially fail C append with truncate denied
+                phase["step"] = "fail_C_append"
+                with unittest.mock.patch("os.truncate", side_effect=OSError(1, "C append truncate denied")):
+                    p17_pipe.commit_turn(
+                        TranscriptTurn(
+                            meeting_id="mtg-r36-p17",
+                            track="them",
+                            text="row_C",
+                            confidence=0.95,
+                            started_at=3000,
+                            ended_at=4000,
+                            speaker="Them",
+                        )
+                    )
+                # Flush C with truncate denied so atomic replacement runs!
+                phase["step"] = "deny_C_truncate"
+                p17_pipe.flush_unsent_transcripts()
+
+            final_rows = [
+                json.loads(ln)["text"]
+                for ln in (p17_dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(final_rows, ["row_A", "row_B", "row_C"], f"R36 P1-7: row_B MUST NOT be erased by stale snapshot, got {final_rows!r}")
+            self.assertFalse(p17_pipe.has_unpersisted_data())
+
+            # 2) R36 P1-9: Terminal microphone failure (`OSError("input device disconnected")`) while `Them` supplies a frame
+            # MUST set `runner.partial_shutdown == True` even when `dropped_frames == 0`!
+            class DisconnectingMicSource:
+                def frames(self):
+                    raise OSError("input device disconnected")
+                    yield b""  # pragma: no cover
+
+                def stop(self) -> None:
+                    pass
+
+            class OneFrameThemSource:
+                def __init__(self, runner_ref_holder: dict[str, Any]) -> None:
+                    self._holder = runner_ref_holder
+
+                def frames(self):
+                    yield make_pcm16(0, 0.2)
+                    time.sleep(0.05)
+                    if "runner" in self._holder:
+                        self._holder["runner"].stop_event.set()
+
+                def stop(self) -> None:
+                    pass
+
+            holder: dict[str, Any] = {}
+            p19_pipe = DualTrackPipeline(
+                meeting_id="mtg-r36-p19",
+                meeting_dir=Path(tmpdir) / "r36_p19",
+                asr=StubASR([]),
+            )
+            p19_runner = CapturePipelineRunner(
+                pipeline=p19_pipe,
+                them_source=OneFrameThemSource(holder),
+                me_source=DisconnectingMicSource(),
+            )
+            holder["runner"] = p19_runner
+            p19_runner.run_until_stopped(poll_interval_s=0.02)
+            self.assertEqual(p19_runner.dropped_frames, 0)
+            self.assertTrue(p19_pipe.has_capture_failure(), "R36 P1-9: terminal mic error MUST set has_capture_failure()")
+            self.assertTrue(p19_runner.partial_shutdown, "R36 P1-9: terminal mic failure MUST set partial_shutdown = True")
+
 
 if __name__ == "__main__":
     unittest.main()
