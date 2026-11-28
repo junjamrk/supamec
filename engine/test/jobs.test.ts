@@ -16703,3 +16703,515 @@ test('Round 31: blocks comma-bearing Error prose, None/0 resolved, mismatching e
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 65. Round 32 Verification Regression Suite (P0-1..6 & P1-1..5,8,9,11) ───
+
+test('Round 32: blocks Markdown Error prose, 0/No alerts resolved, English Error recovery mismatch, FIRING@300+FIRING@100+RESOLVED@200, post-recovery cooldown suppression, >200-event legacy ambiguity, & FIRING@100+RESOLVED@300+FIRING@200; handles inline status error strip, {id:{open_id}} + VIP cold poll + chat-list failure isolation, runtime.stop >5s drain, exit!=0 partialCapture, partial JSONL recovery, and pending digest replay', async () => {
+  const tmp = createTempDir('r32-all');
+  try {
+    const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
+    const defaultTriggers = defaultTriggersConfig();
+    const defaultSoc = defaultTriggers.soc;
+
+    // 65a. R32 P0-1, P0-2, P0-3 & P1-1:
+    for (const negText of [
+      '规则：RC_BLOCK_LOGIN\n服务：auth\n**Error:** expected HTTP 500, got Status: RESOLVED',
+      '规则：RC_BLOCK_LOGIN\n服务：auth\nStatus: 0 alerts resolved',
+      '规则：RC_BLOCK_LOGIN\n服务：auth\nStatus: No incidents have been resolved',
+    ]) {
+      const p = parseSocAlertMessage(
+        {
+          message_id: 'om_r32_neg',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: negText,
+          create_time: 1_764_250_000_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(p.recovered, false, `R32 P0-1/P0-2: "${negText}" MUST NOT be recovered`);
+      assert.equal(p.is_p0, true);
+    }
+
+    // P0-3: English `Error: TimeoutError: downstream` on recovery card MUST extract `"TimeoutError: downstream"`, NEVER `""`!
+    const engErrRec = parseSocAlertMessage(
+      {
+        message_id: 'om_r32_eng_err',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '规则：RC_BLOCK_LOGIN\n服务：auth\nError: TimeoutError: downstream\nStatus: RESOLVED',
+        create_time: 1_764_250_001_000,
+      },
+      defaultSoc,
+    );
+    assert.equal(engErrRec.recovered, true);
+    assert.equal(engErrRec.error, 'TimeoutError: downstream');
+
+    // P1-1: `错误：timeout 状态：告警中` and `错误：timeout 状态：已恢复` MUST extract identical `error: "timeout"`!
+    const inlineFire = parseSocAlertMessage(
+      {
+        message_id: 'om_r32_in_f',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '规则：RC_BLOCK_LOGIN\n服务：auth\n错误：timeout 状态：告警中',
+        create_time: 1_764_250_002_000,
+      },
+      defaultSoc,
+    );
+    const inlineRec = parseSocAlertMessage(
+      {
+        message_id: 'om_r32_in_r',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '规则：RC_BLOCK_LOGIN\n服务：auth\n错误：timeout 状态：已恢复',
+        create_time: 1_764_250_003_000,
+      },
+      defaultSoc,
+    );
+    assert.equal(inlineFire.recovered, false);
+    assert.equal(inlineRec.recovered, true);
+    assert.equal(inlineFire.error, 'timeout');
+    assert.equal(inlineRec.error, 'timeout');
+
+    // 65b. R32 P0-4, P0-5, P0-6 & P1-2: Closed monotonic SOC episode state machine!
+    {
+      const { SpyDb } = await import('../src/db.js');
+      const { Gate } = await import('../src/gate.js');
+      const { createSpyRuntime } = await import('../src/main.js');
+      const db = new SpyDb(':memory:');
+      try {
+        const gate = new Gate(db, defaultTriggers);
+        // P0-5: Complete diagnosis (starts 60m cooldown), recover incident, then deliver newer firing -> MUST claim/wait new episode, NOT merge cooldown!
+        const fpP05 = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_LOGIN', service: 'auth', error: 'DatabaseError: db' });
+        const d1 = gate.ingestAlert({ fp: fpP05, jobId: 'j1', immediate: true, payload: { rule_id: 'RC_BLOCK_LOGIN', service: 'auth', received_at: 100 }, now: 100 });
+        assert.equal(d1.action, 'claim');
+        assert.equal(gate.completeFingerprint(fpP05, 'j1', 200, d1.episodeGen), true);
+        assert.equal(gate.cancelFingerprint(fpP05, 300, undefined, 300), true);
+        const d2 = gate.ingestAlert({ fp: fpP05, jobId: 'j2', immediate: true, payload: { rule_id: 'RC_BLOCK_LOGIN', service: 'auth', received_at: 400 }, now: 400 });
+        assert.equal(d2.action, 'claim', 'R32 P0-5: post-recovery regression MUST start new episode instead of merging into prior cooldown');
+        assert.equal(d2.episodeGen, d1.episodeGen + 1);
+
+        // P0-6: Legacy null-payload active fp + 250 unrelated soc_alert events MUST still detect ambiguity and return []!
+        const db2 = new SpyDb(':memory:');
+        try {
+          const gate2 = new Gate(db2, { ...defaultTriggers, soc: { ...defaultSoc, group_wait_s: 0 } });
+          db2.insertEvent({
+            source: 'soc',
+            ext_id: 'ev_legacy_1',
+            chat_id: 'oc_soc',
+            sender_id: 'soc',
+            kind: 'soc_alert',
+            fp: 'fp_legacy_null',
+            score: 18,
+            channel: 'interrupt',
+            payload: { rule_id: 'RC_BLOCK_LOGIN', service: 'auth', error: 'LegacyErr' },
+            received_at: 100,
+          });
+          db2.claimFingerprint('fp_legacy_null', 'job_leg', 100, 's2_soc', null);
+          const fpOther = gate2.computeSocFingerprint({ rule_id: 'RC_BLOCK_LOGIN', service: 'auth', error: 'NewErr' });
+          gate2.ingestAlert({ fp: fpOther, jobId: 'job_new', scenario: 's2_soc', payload: { rule_id: 'RC_BLOCK_LOGIN', service: 'auth', error: 'NewErr' }, now: 100 });
+          for (let i = 0; i < 250; i++) {
+            db2.insertEvent({
+              source: 'soc',
+              ext_id: `ev_noise_${i}`,
+              chat_id: 'oc_soc',
+              sender_id: 'soc',
+              kind: 'soc_alert',
+              fp: `fp_noise_${i}`,
+              score: 6,
+              channel: 'decide',
+              payload: { rule_id: 'RC_OTHER', service: 'other' },
+              received_at: 200 + i,
+            });
+          }
+          assert.deepEqual(
+            db2.findActiveSocFingerprintsByRuleAndService('RC_BLOCK_LOGIN', 'auth'),
+            [],
+            'R32 P0-6: >200 unrelated events MUST NOT hide legacy null-payload active episode ambiguity',
+          );
+        } finally {
+          db2.close();
+        }
+      } finally {
+        db.close();
+      }
+
+      // P0-4 (`FIRING@300 -> FIRING@100 -> RESOLVED@200`) & P1-2 (`FIRING@100 -> RESOLVED@300 -> FIRING@200`) via full runtime!
+      const stateDir = join(tmp, 'r32-causal');
+      mkdirSync(stateDir, { recursive: true });
+      const triggers = defaultTriggersConfig();
+      triggers.soc.chats = ['oc_soc_r32'];
+      triggers.soc.group_wait_s = 45;
+      const rt = createSpyRuntime({
+        stateDir,
+        dbPath: ':memory:',
+        repos: defaultReposConfig(),
+        triggers,
+        selfUserId: 'ou_me',
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: true, threadId: 't', output: null as T | null, rawText: '{}' }; }, async resume<T = unknown>() { return { ok: true, threadId: 't', output: null as T | null, rawText: '{}' }; } },
+      });
+      try {
+        // P0-4: FIRING@300 -> FIRING@100 -> RESOLVED@200 => stays unrecovered!
+        await rt.feishuSensor.processMessage({ message_id: 'm_f300', chat_id: 'oc_soc_r32', sender_id: 's', sender_name: 'S', text: '规则：RC_BLOCK_A\n服务：auth\n状态：告警中\n错误：DB1', create_time: 300 });
+        await rt.feishuSensor.processMessage({ message_id: 'm_f100', chat_id: 'oc_soc_r32', sender_id: 's', sender_name: 'S', text: '规则：RC_BLOCK_A\n服务：auth\n状态：告警中\n错误：DB1', create_time: 100 });
+        await rt.feishuSensor.processMessage({ message_id: 'm_r200', chat_id: 'oc_soc_r32', sender_id: 's', sender_name: 'S', text: '规则：RC_BLOCK_A\n服务：auth\n状态：已恢复\n错误：DB1', create_time: 200 });
+        const fpA = rt.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_A', service: 'auth', error: 'DB1' });
+        assert.equal(rt.db.getFingerprint(fpA)?.recovered_at, null, 'R32 P0-4: RESOLVED@200 MUST NOT clear FIRING@300 after FIRING@100');
+
+        // P1-2: FIRING@100 -> RESOLVED@300 -> FIRING@200 => stays recovered!
+        await rt.feishuSensor.processMessage({ message_id: 'm_b_f100', chat_id: 'oc_soc_r32', sender_id: 's', sender_name: 'S', text: '规则：RC_BLOCK_B\n服务：auth\n状态：告警中\n错误：DB2', create_time: 100 });
+        await rt.feishuSensor.processMessage({ message_id: 'm_b_r300', chat_id: 'oc_soc_r32', sender_id: 's', sender_name: 'S', text: '规则：RC_BLOCK_B\n服务：auth\n状态：已恢复\n错误：DB2', create_time: 300 });
+        await rt.feishuSensor.processMessage({ message_id: 'm_b_f200', chat_id: 'oc_soc_r32', sender_id: 's', sender_name: 'S', text: '规则：RC_BLOCK_B\n服务：auth\n状态：告警中\n错误：DB2', create_time: 200 });
+        const fpB = rt.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_B', service: 'auth', error: 'DB2' });
+        assert.notEqual(rt.db.getFingerprint(fpB)?.recovered_at, null, 'R32 P1-2: delayed FIRING@200 MUST NOT reopen RESOLVED@300');
+      } finally {
+        await rt.stop();
+      }
+    }
+
+    // 65c. R32 P1-3 & P1-4: `{id:{open_id:"ou_me"}}` mention normalization, VIP cold-poll pre-refresh, AND `+chat-list` error isolation!
+    {
+      const replies: IncomingReplyEvent[] = [];
+      let failChatList = false;
+      const sensor = new FeishuSensor({
+        triggers: defaultTriggers,
+        selfUserId: 'ou_me',
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              if (failChatList) return { code: 1, stdout: '', stderr: 'permission denied' };
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      { chat_id: 'oc_grp_mention', chat_type: 'group', last_message_time: '1764250010000' },
+                      { chat_id: 'oc_vip_grp', chat_type: 'group', last_message_time: '1764250011000' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+feed-group-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({ data: { items: [{ name: 'VIP', feed_group_id: 'fg_vip_1' }] } }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+feed-group-list-item')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({ data: { items: [{ chat_id: 'oc_vip_grp' }] } }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+messages-search')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: failChatList
+                      ? [{ message_id: 'om_when_chatlist_fails', chat_id: 'oc_any', sender: { id: 'ou_alice' }, create_time: '1764250020000', body: { content: JSON.stringify({ text: '请帮忙看一下这个问题？' }) } }]
+                      : [{ message_id: 'om_nested_mention', chat_id: 'oc_grp_mention', sender: { id: 'ou_alice' }, create_time: '1764250010000', body: { content: JSON.stringify({ text: '@我 请问今天能发版吗？' }) } }],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('oc_grp_mention')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      {
+                        message_id: 'om_nested_mention',
+                        chat_id: 'oc_grp_mention',
+                        sender: { id: 'ou_alice' },
+                        create_time: '1764250010000',
+                        mentions: [{ id: { open_id: 'ou_me' } }],
+                        body: { content: JSON.stringify({ text: '@我 请问今天能发版吗？' }) },
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('oc_vip_grp')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      {
+                        message_id: 'om_vip_q',
+                        chat_id: 'oc_vip_grp',
+                        sender: { id: 'ou_bob' },
+                        create_time: '1764250011000',
+                        body: { content: JSON.stringify({ text: '排查一下线上延迟为什么升高？' }) },
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: () => null,
+          setCursor: () => {},
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: (ev) => { replies.push(ev); },
+        },
+      });
+      await sensor.poll();
+      assert.equal(replies.some((r) => r.message_id === 'om_nested_mention'), true, 'R32 P1-3: nested {id:{open_id}} mention MUST produce reply');
+      assert.equal(replies.some((r) => r.message_id === 'om_vip_q'), true, 'R32 P1-3: VIP feed group chat MUST be recognized on cold poll');
+
+      // P1-4: Fail `+chat-list` while sweep is due -> MUST still deliver waiting `@me` mention!
+      failChatList = true;
+      (sensor as unknown as { lastAtMeSweepAt: number }).lastAtMeSweepAt = 0;
+      await sensor.poll();
+      assert.equal(replies.some((r) => r.message_id === 'om_when_chatlist_fails'), true, 'R32 P1-4: +chat-list failure MUST NOT block @me sweep');
+    }
+
+    // 65d. R32 P1-5, P1-8, P1-9 & P1-11:
+    // - P1-5: `runtime.stop()` gives >5s graceful drain to `spawnEar` children too!
+    // - P1-8: Native child exiting with code 1 during intentional `stopEar()` sets `partialCapture: true`!
+    // - P1-9: Corrupted prefix `<garbage>{"meeting_id":...}` in `transcript.jsonl` still recovers the valid JSON turn!
+    // - P1-11: Replaying `POST /api/ear/status { ended: true }` when `digest_state === 'pending'` triggers & completes digest!
+    {
+      const { Readable } = await import('node:stream');
+      const { SpyDb } = await import('../src/db.js');
+      const { createSpyRuntime } = await import('../src/main.js');
+
+      const invokeJsonRoute = (
+        srv: { emit: (ev: string, req: unknown, res: unknown) => boolean },
+        method: string,
+        url: string,
+        bodyObj: Record<string, unknown>,
+      ): Promise<{ statusCode: number; json: Record<string, unknown> }> =>
+        new Promise((resolveRes, rejectRes) => {
+          const payload = Buffer.from(JSON.stringify(bodyObj), 'utf8');
+          const req = Object.assign(Readable.from([payload]), {
+            method,
+            url,
+            headers: { host: '127.0.0.1:7788', 'content-type': 'application/json', 'content-length': String(payload.length) },
+          });
+          const chunks: Buffer[] = [];
+          const res = {
+            statusCode: 200,
+            headersSent: false,
+            writableEnded: false,
+            destroyed: false,
+            setHeader() {},
+            writeHead(code: number) {
+              this.statusCode = code;
+              this.headersSent = true;
+              return this;
+            },
+            write(chunk: Buffer | string) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              return true;
+            },
+            end(chunk?: Buffer | string) {
+              if (chunk !== undefined) {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              }
+              this.headersSent = true;
+              this.writableEnded = true;
+              try {
+                resolveRes({
+                  statusCode: this.statusCode,
+                  json: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>,
+                });
+              } catch (err) {
+                rejectRes(err);
+              }
+            },
+            on() { return this; },
+          };
+          srv.emit('request', req, res);
+        });
+
+      const stateDir = join(tmp, 'r32-stop-ear');
+      mkdirSync(stateDir, { recursive: true });
+      const stopDbPath = join(stateDir, 'stop.db');
+      const signals: string[] = [];
+      const rtStop = createSpyRuntime({
+        stateDir,
+        dbPath: stopDbPath,
+        repos: defaultReposConfig(),
+        triggers: defaultTriggers,
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: true, threadId: 't', output: null as T | null, rawText: '{}' }; }, async resume<T = unknown>() { return { ok: true, threadId: 't', output: null as T | null, rawText: '{}' }; } },
+        spawnEar: () => {
+          let resolveExit!: () => void;
+          const waitForExit = new Promise<void>((r) => { resolveExit = r; });
+          return {
+            pid: 56789,
+            waitForExit,
+            kill: (sig = 'SIGTERM') => {
+              signals.push(sig);
+              if (sig === 'SIGTERM') setTimeout(() => resolveExit(), 5_300);
+            },
+          };
+        },
+      });
+      const mtgStopDir = join(stateDir, 'mtg_r32_stop');
+      mkdirSync(mtgStopDir, { recursive: true });
+      rtStop.db.upsertMeeting({
+        id: 'mtg_r32_stop',
+        cal_event: 'Sync',
+        started_at: Date.now() - 1_000,
+        ended_at: null,
+        dir: mtgStopDir,
+        whispers: 0,
+      });
+      const stateResp = await invokeJsonRoute(rtStop.httpServer.server, 'POST', '/api/state', { in_meeting: true });
+      assert.equal(stateResp.statusCode, 200);
+      assert.equal(rtStop.meetingRunner.isEarRunning('mtg_r32_stop'), true, 'active meeting ear should be running before stop()');
+      await rtStop.stop();
+      assert.deepEqual(signals, ['SIGTERM'], 'R32 P1-5: runtime.stop() MUST wait >5s without SIGKILL on spawnEar child');
+      const verifyDb = new SpyDb(stopDbPath);
+      try {
+        assert.equal(verifyDb.getMeeting('mtg_r32_stop')?.partial_capture, false, 'clean 5.3s drain MUST NOT mark partial_capture');
+      } finally {
+        verifyDb.close();
+      }
+
+      // P1-11: Parked `digest_state === 'pending'` MUST run and transition to `'completed'` when `/api/ear/status { ended: true }` replays!
+      const replayDir = join(tmp, 'r32-replay-ear');
+      mkdirSync(replayDir, { recursive: true });
+      const rtReplay = createSpyRuntime({
+        stateDir: replayDir,
+        dbPath: ':memory:',
+        repos: defaultReposConfig(),
+        triggers: defaultTriggers,
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: {
+          async exec<T = unknown>() {
+            return {
+              ok: true,
+              threadId: 'th_replay',
+              rawText: '{}',
+              output: {
+                title: '重放会议',
+                summary: '重放纪要完成',
+                decisions: ['决议A'],
+                action_items: [],
+                open_questions: [],
+                group_message_draft: '纪要草稿',
+              } as unknown as T,
+            };
+          },
+          async resume<T = unknown>() { return { ok: true, threadId: 'th_replay', output: null as T | null, rawText: '{}' }; },
+        },
+      });
+      try {
+        const mtgReplayDir = join(replayDir, 'meetings', 'mtg_r32_pending');
+        mkdirSync(mtgReplayDir, { recursive: true });
+        writeFileSync(
+          join(mtgReplayDir, 'transcript.jsonl'),
+          JSON.stringify({ meeting_id: 'mtg_r32_pending', track: 'them', text: '重放内容', confidence: 0.9, started_at: 1000, ended_at: 2000 }) + '\n',
+          'utf8',
+        );
+        rtReplay.db.upsertMeeting({
+          id: 'mtg_r32_pending',
+          cal_event: 'Replay Sync',
+          started_at: Date.now() - 10_000,
+          ended_at: Date.now() - 1_000,
+          dir: mtgReplayDir,
+          whispers: 0,
+        });
+        assert.equal(rtReplay.db.claimMeetingDigest('mtg_r32_pending', Date.now()), true);
+        assert.equal(rtReplay.db.getMeeting('mtg_r32_pending')?.digest_state, 'pending');
+
+        const earReplayResp = await invokeJsonRoute(rtReplay.httpServer.server, 'POST', '/api/ear/status', {
+          meeting_id: 'mtg_r32_pending',
+          ok: true,
+          ended: true,
+        });
+        assert.equal(earReplayResp.statusCode, 200);
+        assert.equal(earReplayResp.json.digest_triggered, true, 'R32 P1-11: pending digest MUST trigger on replayed ended:true');
+        assert.equal(rtReplay.db.getMeeting('mtg_r32_pending')?.digest_state, 'completed');
+      } finally {
+        await rtReplay.stop();
+      }
+
+      // Also verify direct native child exit code 1 during stopEar sets partialCapture=true (P1-8) + JSONL prefix recovery (P1-9)!
+      const badEarScript = join(tmp, 'bad-ear.py');
+      writeFileSync(
+        badEarScript,
+        'import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(1))\ntime.sleep(10)\n',
+        'utf8',
+      );
+      let persistedPartial = false;
+      const mtgDirP19 = join(tmp, 'mtg_p19');
+      mkdirSync(mtgDirP19, { recursive: true });
+      writeFileSync(
+        join(mtgDirP19, 'transcript.jsonl'),
+        '{"broken_prefix_without_newline{"meeting_id":"mtg_p18","track":"them","text":"断行恢复成功","confidence":0.95,"started_at":1000,"ended_at":2000,"speaker":"Them"}\n',
+        'utf8',
+      );
+      let capturedDigestPrompt = '';
+      const mrNative = new MeetingJobRunner({
+        triggers: defaultTriggers,
+        earScriptPath: badEarScript,
+        meetingsDir: tmp,
+        codex: {
+          async exec<T = unknown>(opts: CodexExecOptions) {
+            capturedDigestPrompt = opts.prompt;
+            return {
+              ok: true,
+              threadId: 'th_dig',
+              rawText: '{}',
+              output: {
+                title: '测试会议',
+                summary: '总结',
+                decisions: ['决议1'],
+                action_items: [],
+                open_questions: [],
+                group_message_draft: '草稿',
+              } as unknown as T,
+            };
+          },
+          async resume<T = unknown>() { return { ok: true, threadId: 'th_dig', output: null as T | null, rawText: '{}' }; },
+        },
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        ports: {
+          upsertCard: (c) => ({ ...c, payload_sha: 'sha', state: 'open', updated_at: Date.now() }) as never,
+          getMeeting: () => ({ id: 'mtg_p18', cal_event: 'Test', started_at: 1000, ended_at: null, dir: mtgDirP19, whispers: 0, partial_capture: persistedPartial }),
+          upsertMeeting: (m) => { if (m.partial_capture) persistedPartial = true; },
+        },
+      });
+      mrNative.startEarCapture('mtg_p18', { meetingDir: mtgDirP19 });
+      await new Promise((r) => setTimeout(r, 150));
+      const nativeStop = await mrNative.stopEar('mtg_p18', 5_000);
+      assert.equal(nativeStop.partialCapture, true, 'R32 P1-8: non-zero exit code during intentional stopEar MUST report partialCapture: true');
+      assert.equal(persistedPartial, true);
+      await mrNative.generatePostMeetingDigest('mtg_p18');
+      assert.match(capturedDigestPrompt, /断行恢复成功/, 'R32 P1-9: digest MUST recover trailing valid JSON turn after broken prefix');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

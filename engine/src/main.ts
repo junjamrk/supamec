@@ -254,6 +254,7 @@ export interface CreateSpyRuntimeOptions {
   worktree?: RepairWorktreePort;
   freshness?: FreshnessProbe;
   spawnEar?: MeetingJobPorts['spawnEar'];
+  earStopTimeoutMs?: number;
   acquireLock?: boolean;
   now?: () => number;
   heartbeatMs?: number;
@@ -2165,10 +2166,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             for (const targetFp of targetFps) {
               const preRec = db.getFingerprint(targetFp);
               const firingReceivedAt =
-                preRec?.payload && typeof preRec.payload.received_at === 'number'
-                  ? preRec.payload.received_at
-                  : 0;
-              // R31 P0-5: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
+                Number(preRec?.max_firing_at ?? preRec?.payload?.received_at ?? 0) || 0;
+              // R31 P0-5 & R32 P0-4: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
               // to cancel or collapse a newer active firing episode!
               if (
                 preRec &&
@@ -2181,7 +2180,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               }
 
               appliedFps.push(targetFp);
-              gate.cancelFingerprint(targetFp, ts);
+              gate.cancelFingerprint(targetFp, ts, undefined, alert.received_at);
               const fpRec = db.getFingerprint(targetFp);
               const existingHits = fpRec?.hits ?? 0;
               const recoveryGen = fpRec?.episode_gen;
@@ -2248,6 +2247,18 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               recoveryJobs,
               invalidatedCards,
             };
+          }
+
+          // R32 P1-2: Drop out-of-order delayed firing messages older than the latest applied recovery!
+          const preFiringRec = db.getFingerprint(rawFp);
+          const lastRecoveredAt = Number(preFiringRec?.max_recovered_at ?? 0) || 0;
+          if (
+            preFiringRec &&
+            alert.received_at > 0 &&
+            lastRecoveredAt > 0 &&
+            alert.received_at < lastRecoveredAt
+          ) {
+            return { kind: 'duplicate' };
           }
 
           const claimedJobId = `s2_${rawFp}_${ts}`;
@@ -3265,7 +3276,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     // in SQLite BEFORE `db.close()` whenever capture required forced kill or did not confirm clean exit!
     const activeToStop = [...activeMeetingIds];
     activeMeetingIds.clear();
-    const shutdownStopTimeoutMs = options.spawnEar ? 5_000 : 35_000;
+    // R32 P1-5 & P1-7: Give ALL children (both native and `spawnEar` adapters) the full 60s graceful drain default!
+    const shutdownStopTimeoutMs = options.earStopTimeoutMs ?? 60_000;
     await Promise.allSettled(
       activeToStop.map(async (mtgId) => {
         try {

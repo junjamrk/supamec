@@ -16,9 +16,9 @@ feishu:
 soc:
   chats: ["oc_alert_xxx"]
   parser:
-    rule_id: "规则[:：]\\s*(\\S+)"
-    service: "服务[:：]\\s*(\\S+)"
-    error: "错误[:：]\\s*(.+)"
+    rule_id: "(?:规则|rule(?:_id)?)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)"
+    service: "(?:服务|service)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)"
+    error: "(?:错误|异常|error|errors|err)[*_`]*\\s*[:：][*_`]*\\s*(.+)"
     recovered: "已恢复|恢复正常|\\bRESOLVED\\b"
   fingerprint: [rule_id, service, error_class, top_frame]
   group_wait_s: 45

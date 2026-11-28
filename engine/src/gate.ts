@@ -170,10 +170,14 @@ export class Gate {
     return this.db.transaction(() => {
       const existing = this.db.getFingerprint(opts.fp);
 
+      // R32 P0-5: Once an incident has recovered (`existing.recovered_at !== null`), a prior episode's
+      // cooldown MUST NOT suppress a genuinely newer outage regression!
       if (
         existing &&
         (existing.inflight_job !== null ||
-          (existing.cooldown_until !== null && existing.cooldown_until >= now))
+          (existing.recovered_at === null &&
+            existing.cooldown_until !== null &&
+            existing.cooldown_until >= now))
       ) {
         const claim = this.db.claimFingerprint(opts.fp, opts.jobId, now, scenario, opts.payload);
         return {
@@ -334,8 +338,13 @@ export class Gate {
     return this.db.releaseFingerprint(fp, cooldownMs, now, jobId, expectedGen);
   }
 
-  cancelFingerprint(fp: string, now: number = this.now(), expectedJobId?: string): boolean {
-    return this.db.markFingerprintRecovered(fp, now, expectedJobId);
+  cancelFingerprint(
+    fp: string,
+    now: number = this.now(),
+    expectedJobId?: string,
+    recoveryReceivedAt?: number,
+  ): boolean {
+    return this.db.markFingerprintRecovered(fp, now, expectedJobId, recoveryReceivedAt);
   }
 
   /**

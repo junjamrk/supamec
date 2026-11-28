@@ -116,9 +116,9 @@ export const TriggersConfigSchema = z.object({
       chats: z.array(z.string()).default([]),
       parser: z
         .object({
-          rule_id: z.string().default('规则[:：]\\s*(\\S+)'),
-          service: z.string().default('服务[:：]\\s*(\\S+)'),
-          error: z.string().default('错误[:：]\\s*(.+)'),
+          rule_id: z.string().default('(?:规则|rule(?:_id)?)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)'),
+          service: z.string().default('(?:服务|service)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)'),
+          error: z.string().default('(?:错误|异常|error|errors|err)[*_`]*\\s*[:：][*_`]*\\s*(.+)'),
           recovered: z.string().default('已恢复|恢复正常|\\bRESOLVED\\b'),
         })
         .default({}),

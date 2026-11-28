@@ -502,17 +502,31 @@ export class MeetingJobRunner {
     }
 
     let exitNotified = false;
+    let recordedExitCode: number | null | undefined = undefined;
+    let recordedExitSignal: NodeJS.Signals | null | undefined = undefined;
+    let recordedExitError: Error | undefined = undefined;
     const handleChildExit = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
       if (exitNotified) return;
       exitNotified = true;
+      recordedExitCode = code;
+      recordedExitSignal = signal;
+      recordedExitError = error;
       const wasIntentional = this.intentionalStops.has(canonicalId);
+      // R32 P1-8: Even during intentional shutdown, if the child crashed/errored (`code !== 0` on normal exit,
+      // unexpected signal other than SIGTERM/SIGINT, or spawn error), record `partialCapture`!
+      const abnormalExit =
+        Boolean(error) ||
+        (code !== null && code !== 0) ||
+        (code === null && signal !== null && signal !== 'SIGTERM' && signal !== 'SIGINT');
+      if (wasIntentional && abnormalExit) {
+        this.partialCaptureMeetings.add(canonicalId);
+        const rec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+        if (rec) {
+          this.ports.upsertMeeting?.({ ...rec, partial_capture: true });
+        }
+      }
       this.earProcesses.delete(canonicalId);
       this.intentionalStops.delete(canonicalId);
-      // R4-19: NEVER stamp `ended_at` in `handleChildExit` (neither on unexpected deaths NOR on
-      // intentional `stopEar()` during mid-meeting engine shutdown)! Only the meeting-end handler
-      // (`handleMeetingEndedIdempotent` / `db.endMeeting` / `generatePostMeetingDigest`) owns `ended_at`.
-      // Route BOTH spawn errors AND ALL unexpected exits (including `code === null` / signal deaths)
-      // through `onEarExited(canonicalId, code, signal, error)` when NOT an intentional `stopEar`!
       if (!wasIntentional || error) {
         this.ports.onEarExited?.(canonicalId, code, signal, error);
       }
@@ -600,7 +614,7 @@ export class MeetingJobRunner {
    * - On post-`SIGKILL` reap timeout, DOES NOT delete the handle — returns
    *   `{ stopped: false, partialCapture: true, timedOut: true, reason: 'ear_reap_timeout' }`!
    */
-  async stopEar(meetingId: string, timeoutMs = 35_000): Promise<StopEarResult> {
+  async stopEar(meetingId: string, timeoutMs = 60_000): Promise<StopEarResult> {
     const canonicalId = this.resolveCanonicalMeetingId(meetingId);
     const handle = this.earProcesses.get(canonicalId);
     if (!handle) {
@@ -667,7 +681,14 @@ export class MeetingJobRunner {
         this.earProcesses.delete(canonicalId);
       }
       this.intentionalStops.delete(canonicalId);
-      return { stopped: true, partialCapture: forcedKill, timedOut: forcedKill };
+      const isPartial = forcedKill || this.partialCaptureMeetings.has(canonicalId);
+      if (isPartial) {
+        const rec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+        if (rec && !rec.partial_capture) {
+          this.ports.upsertMeeting?.({ ...rec, partial_capture: true });
+        }
+      }
+      return { stopped: true, partialCapture: isPartial, timedOut: forcedKill };
     }
 
     // Forced kill path: mark partial capture (in memory & durable store) and wait for OS reap
@@ -894,6 +915,17 @@ export class MeetingJobRunner {
             try {
               return JSON.parse(l) as TranscriptEntry;
             } catch {
+              // R32 P1-9: Recover trailing complete JSON object if an earlier nonblocking/pipe write left a prefix
+              for (let idx = l.indexOf('{', 1); idx >= 0; idx = l.indexOf('{', idx + 1)) {
+                try {
+                  const cand = JSON.parse(l.slice(idx)) as TranscriptEntry;
+                  if (cand && typeof cand === 'object' && typeof cand.text === 'string') {
+                    return cand;
+                  }
+                } catch {
+                  // continue scanning
+                }
+              }
               return null;
             }
           })

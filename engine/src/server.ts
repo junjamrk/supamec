@@ -797,8 +797,8 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         if (ended && meetingId) {
           deps.db.endMeeting(meetingId, ts);
           const existingMtg = deps.db.getMeeting(meetingId);
-          const alreadyHandled =
-            existingMtg?.digest_state === 'completed' || existingMtg?.digest_state === 'pending';
+          // R32 P1-11: Only `completed` is terminal; `pending` was specifically parked for retry after child reap!
+          const alreadyHandled = existingMtg?.digest_state === 'completed';
           if (!alreadyHandled && deps.onMeetingEnded) {
             try {
               const resEnded = await deps.onMeetingEnded(meetingId);

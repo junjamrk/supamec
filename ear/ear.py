@@ -849,6 +849,8 @@ class DualTrackPipeline:
         self._t_status: Optional[threading.Thread] = None
         self._unwritten_transcripts: deque[dict[str, Any]] = deque()
         self._unsent_transcripts: deque[dict[str, Any]] = deque()
+        self._had_partial_write = False
+        self._worker_progress_seq = 0
 
     def _active_alert_locked(self) -> Optional[str]:
         """Return the highest-priority active health alert while holding `self._lock` (R29 #3, R30)."""
@@ -1037,20 +1039,38 @@ class DualTrackPipeline:
         return self._sync_ear_status()
 
     def _flush_unwritten_transcripts_to_disk(self) -> bool:
-        """Attempt to persist any buffered unwritten turns to `transcript.jsonl` ONLY popping AFTER flush+close succeed (R30 P0-6, R31 P1-3/P1-4)."""
+        """Attempt to persist buffered turns atomically, rolling back partial file appends or isolating partial pipe prefixes (R30 P0-6, R31 P1-3/P1-4, R32 P1-9)."""
         with self._io_lock:
             if not self._unwritten_transcripts:
                 return True
             batch = list(self._unwritten_transcripts)
+            orig_size: Optional[int] = None
+            wrote_any = False
             try:
+                is_real_path = isinstance(self.transcript_path, Path)
+                if is_real_path and self.transcript_path.is_file():
+                    orig_size = self.transcript_path.stat().st_size
                 with self.transcript_path.open("a", encoding="utf-8") as fh:
+                    wrote_any = True
+                    if self._had_partial_write and orig_size is None:
+                        fh.write("\n")
                     for pending in batch:
                         fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
                     fh.flush()
+                self._had_partial_write = False
                 for _ in range(len(batch)):
                     self._unwritten_transcripts.popleft()
                 return True
             except Exception as exc:
+                if orig_size is not None:
+                    try:
+                        os.truncate(self.transcript_path, orig_size)
+                        self._had_partial_write = False
+                    except Exception:
+                        if wrote_any:
+                            self._had_partial_write = True
+                elif wrote_any:
+                    self._had_partial_write = True
                 with self._lock:
                     self._storage_error = f"本地转写落盘异常：{exc}"
                 return False
@@ -1089,6 +1109,14 @@ class DualTrackPipeline:
     def last_them_frame_at_s(self) -> Optional[float]:
         with self._lock:
             return self._last_them_frame_at_s
+
+    def has_unpersisted_data(self) -> bool:
+        with self._lock:
+            has_buf = any(b.started_at_s is not None and len(b.pcm) > 0 for b in self._buffers.values())
+            has_storage_err = self._storage_error is not None
+        with self._io_lock:
+            has_unwritten = len(self._unwritten_transcripts) > 0
+        return has_buf or has_storage_err or has_unwritten
 
     def record_them_frame_arrival(self, timestamp_s: float) -> None:
         """Sole owner of the monotonic `Them` capture arrival heartbeat (P0-11, R3-27)."""
@@ -1167,7 +1195,15 @@ class DualTrackPipeline:
             # while quiet ambient microphone hum (e.g. RMS ~0.002 non-speech) NEVER prevents
             # automatic 120s post-call termination!
             effective_silence_rms = (rms if is_speech else 0.0) if track == "me" else rms
-            if self.silence_monitor.observe(effective_silence_rms, timestamp_s):
+            # R32 P1-10: Never auto-end a scheduled meeting from silent `me` frames when `them` system-audio
+            # capture has terminally failed (or never delivered a single frame) and zero speech was ever heard!
+            suppress_dead_them_silence = (
+                track == "me"
+                and effective_silence_rms < self.silence_monitor.threshold
+                and not self.silence_monitor._saw_audio
+                and (self._them_terminal or self._last_them_frame_at_s is None)
+            )
+            if not suppress_dead_them_silence and self.silence_monitor.observe(effective_silence_rms, timestamp_s):
                 silence_ended = True
                 # Natural 120s post-call silence end clears the transient 10s zero-RMS silence warning
                 self.zero_rms_monitor._alerted = False
@@ -1353,6 +1389,8 @@ class CapturePipelineRunner:
         self._t_worker: Optional[threading.Thread] = None
         self._shut_down = False
         self.dropped_frames = 0
+        self.partial_shutdown = False
+        self._worker_items_done = 0
 
     def _enqueue_frame(self, item: tuple[str, bytes, float]) -> None:
         try:
@@ -1405,6 +1443,8 @@ class CapturePipelineRunner:
             except Exception as exc:
                 if not self.stop_event.is_set():
                     self.pipeline.report_processing_failure(f"音频处理管线异常：{exc}")
+            finally:
+                self._worker_items_done += 1
 
     def start(self) -> None:
         self.pipeline.start_async_status_worker()
@@ -1470,37 +1510,57 @@ class CapturePipelineRunner:
                 t.join(timeout=drain_timeout_s)
 
         if self._t_worker is not None and self._t_worker.is_alive():
-            effective_worker_timeout = (
+            per_item_timeout = (
                 worker_drain_timeout_s
                 if worker_drain_timeout_s is not None
                 else max(drain_timeout_s * 3.0, 30.0)
             )
-            deadline = time.monotonic() + effective_worker_timeout
             sentinel_sent = False
-            while time.monotonic() < deadline and self._t_worker.is_alive():
+            stall_deadline = time.monotonic() + per_item_timeout
+            last_done = self._worker_items_done
+            while time.monotonic() < stall_deadline and self._t_worker.is_alive():
                 try:
                     self._queue.put(None, timeout=0.1)
                     sentinel_sent = True
                     break
                 except queue.Full:
+                    if self._worker_items_done != last_done:
+                        last_done = self._worker_items_done
+                        stall_deadline = time.monotonic() + per_item_timeout
                     continue
-            if not sentinel_sent and self._t_worker.is_alive():
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._queue.put_nowait(None)
-                except queue.Full:
-                    pass
-            remaining = max(0.1, deadline - time.monotonic())
-            self._t_worker.join(timeout=remaining)
+
+            # R32 P1-6: Keep waiting while the worker is actively completing queued utterances
+            # (applying `per_item_timeout` per utterance stall rather than killing multi-turn drains at 30s!)
+            last_done = self._worker_items_done
+            stall_deadline = time.monotonic() + per_item_timeout
+            while self._t_worker.is_alive():
+                now_m = time.monotonic()
+                if now_m >= stall_deadline:
+                    break
+                self._t_worker.join(timeout=min(0.25, max(0.02, stall_deadline - now_m)))
+                if self._t_worker.is_alive() and self._worker_items_done != last_done:
+                    last_done = self._worker_items_done
+                    stall_deadline = time.monotonic() + per_item_timeout
+
+            if self._t_worker.is_alive() or not sentinel_sent:
+                self.partial_shutdown = True
 
         # Flush ALL buffered uncommitted speech turns, unsent HTTP turns & final status to transcript.jsonl & engine before exiting
         now_s = self.clock()
-        self.pipeline.flush("them", now_s)
-        self.pipeline.flush("me", now_s)
-        self.pipeline.flush_unsent_transcripts()
+        try:
+            self.pipeline.flush("them", now_s)
+        except Exception:
+            self.partial_shutdown = True
+        try:
+            self.pipeline.flush("me", now_s)
+        except Exception:
+            self.partial_shutdown = True
+        try:
+            self.pipeline.flush_unsent_transcripts()
+        except Exception:
+            self.partial_shutdown = True
+        if self.pipeline.has_unpersisted_data():
+            self.partial_shutdown = True
         self.pipeline.stop_async_status_worker(drain_timeout_s=min(drain_timeout_s, 5.0), final_retries=3)
 
         if self.app_server is not None:
@@ -1609,7 +1669,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         restore_signal_handlers(prev_signals)
 
-    return 0
+    # R32 P1-6 & P1-8: Return non-zero exit code when shutdown left unfinished worker/transcript state so `spy-engine` marks `partial_capture = true`!
+    return 2 if runner.partial_shutdown else 0
 
 
 if __name__ == "__main__":

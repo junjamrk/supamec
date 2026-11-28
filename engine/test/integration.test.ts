@@ -2478,6 +2478,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
       selfUserId: 'ou_me',
       now: () => nowMs,
       waitRetryBackoffMs: 5_000,
+      earStopTimeoutMs: 500,
       spawnEar: (args) => {
         earExitHolder.cb = (code, signal) => args.onExit?.(code, signal);
         return { pid: 66666, waitForExit: new Promise(() => {}), kill: () => {} };

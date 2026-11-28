@@ -69,6 +69,8 @@ export interface ExtendedFingerprintRecord extends FingerprintRecord {
   fix_attempts: number;
   base_sha: string | null;
   red_locks: Record<string, unknown> | null;
+  max_firing_at?: number;
+  max_recovered_at?: number;
 }
 
 export interface ExtendedMeetingRecord extends MeetingRecord {
@@ -306,6 +308,8 @@ export class SpyDb {
     this.ensureColumn('meetings', 'active_at', 'INT');
     this.ensureColumn('meetings', 'digest_state', "TEXT DEFAULT 'idle'");
     this.ensureColumn('meetings', 'partial_capture', 'INT DEFAULT 0');
+    this.ensureColumn('fingerprints', 'max_firing_at', 'INT DEFAULT 0');
+    this.ensureColumn('fingerprints', 'max_recovered_at', 'INT DEFAULT 0');
 
     // R3-22: Backfill legacy Round 2 calibration-only ledger rows so they NEVER block real decisions!
     const calCandidates = this.db
@@ -527,6 +531,30 @@ export class SpyDb {
 
   // ==================== fingerprints, episode_gen & fix_attempts ====================
 
+  private mergeFiringPayload(
+    existing: ExtendedFingerprintRecord | null | undefined,
+    incomingPayload: Record<string, unknown> | null | undefined,
+  ): { payloadJson: string | null; nextMaxFiring: number } {
+    const existingPayload = existing?.payload;
+    const prevMaxFiring =
+      Number(existing?.max_firing_at ?? existingPayload?.received_at ?? 0) || 0;
+    const incomingAt =
+      incomingPayload && typeof incomingPayload.received_at === 'number'
+        ? incomingPayload.received_at
+        : 0;
+    const nextMaxFiring = Math.max(prevMaxFiring, incomingAt);
+    if (!incomingPayload && !existingPayload) {
+      return { payloadJson: null, nextMaxFiring };
+    }
+    // R32 P0-4: Never allow an out-of-order OLDER firing (`incomingAt < prevMaxFiring`) to overwrite
+    // the episode's `received_at` while keeping `payload` completely free of synthetic internal keys!
+    const merged =
+      incomingAt > 0 && prevMaxFiring > incomingAt && existingPayload
+        ? { ...incomingPayload, ...existingPayload }
+        : { ...(existingPayload ?? {}), ...(incomingPayload ?? {}) };
+    return { payloadJson: JSON.stringify(merged), nextMaxFiring };
+  }
+
   ensureFingerprint(
     fp: string,
     scenario: string,
@@ -534,18 +562,24 @@ export class SpyDb {
     now: number = Date.now(),
     payload?: Record<string, unknown> | null,
   ): ExtendedFingerprintRecord {
-    const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
+    const existing = this.getFingerprint(fp);
+    const merged =
+      payload !== undefined && payload !== null
+        ? this.mergeFiringPayload(existing, payload)
+        : { payloadJson: null, nextMaxFiring: existing?.max_firing_at ?? 0 };
     this.db
       .prepare(
         `INSERT OR IGNORE INTO fingerprints
-         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
-         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)`,
+         (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks, max_firing_at)
+         VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL, ?)`,
       )
-      .run(fp, scenario, groupUntil, now, now, payloadJson);
-    if (payloadJson !== null) {
+      .run(fp, scenario, groupUntil, now, now, merged.payloadJson, merged.nextMaxFiring);
+    if (merged.payloadJson !== null) {
       this.db
-        .prepare('UPDATE fingerprints SET payload = ?, last_seen = ? WHERE fp = ?')
-        .run(payloadJson, now, fp);
+        .prepare(
+          'UPDATE fingerprints SET payload = ?, last_seen = ?, max_firing_at = MAX(COALESCE(max_firing_at, 0), ?) WHERE fp = ?',
+        )
+        .run(merged.payloadJson, now, merged.nextMaxFiring, fp);
     }
     return this.getFingerprint(fp)!;
   }
@@ -561,13 +595,20 @@ export class SpyDb {
     now: number = Date.now(),
     payload?: Record<string, unknown> | null,
   ): ExtendedFingerprintRecord {
-    const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     return this.transaction(() => {
+      const existing = this.getFingerprint(fp);
+      const merged =
+        payload !== undefined && payload !== null
+          ? this.mergeFiringPayload(existing, payload)
+          : {
+              payloadJson: existing?.payload ? JSON.stringify(existing.payload) : null,
+              nextMaxFiring: existing?.max_firing_at ?? 0,
+            };
       this.db
         .prepare(
           `INSERT INTO fingerprints
-           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
-           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks, max_firing_at)
+           VALUES (?, ?, ?, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL, ?)
            ON CONFLICT(fp) DO UPDATE SET
              scenario = excluded.scenario,
              group_until = excluded.group_until,
@@ -579,10 +620,11 @@ export class SpyDb {
              episode_gen = COALESCE(fingerprints.episode_gen, 0) + 1,
              fix_attempts = 0,
              base_sha = NULL,
-             red_locks = NULL
+             red_locks = NULL,
+             max_firing_at = MAX(COALESCE(fingerprints.max_firing_at, 0), excluded.max_firing_at)
            WHERE fingerprints.inflight_job IS NULL`,
         )
-        .run(fp, scenario, groupUntil, now, now, payloadJson);
+        .run(fp, scenario, groupUntil, now, now, merged.payloadJson, merged.nextMaxFiring);
       return this.getFingerprint(fp)!;
     });
   }
@@ -599,10 +641,14 @@ export class SpyDb {
     now: number = Date.now(),
     payload?: Record<string, unknown> | null,
   ): ExtendedFingerprintRecord | null {
+    const existing = this.getFingerprint(fp);
     if (payload !== undefined && payload !== null) {
+      const merged = this.mergeFiringPayload(existing, payload);
       this.db
-        .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
-        .run(now, JSON.stringify(payload), fp);
+        .prepare(
+          'UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ?, max_firing_at = MAX(COALESCE(max_firing_at, 0), ?) WHERE fp = ?',
+        )
+        .run(now, merged.payloadJson, merged.nextMaxFiring, fp);
     } else {
       this.db
         .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
@@ -611,14 +657,6 @@ export class SpyDb {
     return this.getFingerprint(fp);
   }
 
-  /**
-   * Exact atomic Single-Flight SQL lock (§5.3 + P0-06 + R4-03):
-   * - Requires `inflight_job IS NULL AND recovered_at IS NULL AND (cooldown_until IS NULL OR cooldown_until < ?)`
-   *   and optional `episode_gen = expectedGen` so a resumed/queued worker can NEVER revive a recovered
-   *   fingerprint or cross into a newer alert episode!
-   * - NEVER clears `recovered_at` (only `startFingerprintEpisode` on a brand-new alert clears `recovered_at`
-   *   and advances `episode_gen`!).
-   */
   claimFingerprint(
     fp: string,
     jobId: string,
@@ -627,18 +665,22 @@ export class SpyDb {
     payload?: Record<string, unknown> | null,
     expectedGen?: number,
   ): { claimed: boolean; record: ExtendedFingerprintRecord } {
-    const payloadJson = payload !== undefined && payload !== null ? JSON.stringify(payload) : null;
     const expectedGenParam =
       expectedGen !== undefined && Number.isFinite(expectedGen) ? expectedGen : null;
     return this.transaction(() => {
+      const before = this.getFingerprint(fp);
+      const mergedBefore =
+        payload !== undefined && payload !== null
+          ? this.mergeFiringPayload(before, payload)
+          : { payloadJson: null, nextMaxFiring: before?.max_firing_at ?? 0 };
       if (expectedGenParam === null) {
         this.db
           .prepare(
             `INSERT OR IGNORE INTO fingerprints
-             (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks)
-             VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL)`,
+             (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks, max_firing_at)
+             VALUES (?, ?, NULL, NULL, NULL, 0, ?, ?, ?, NULL, 1, 0, NULL, NULL, ?)`,
           )
-          .run(fp, scenario, now, now, payloadJson);
+          .run(fp, scenario, now, now, mergedBefore.payloadJson, mergedBefore.nextMaxFiring);
       }
 
       const res = this.db
@@ -658,10 +700,16 @@ export class SpyDb {
         // Only increment hits when the fingerprint is actively live (not recovered & not mismatched generation)
         const existing = this.getFingerprint(fp);
         if (existing && existing.recovered_at === null && (expectedGenParam === null || existing.episode_gen === expectedGenParam)) {
-          if (payloadJson !== null) {
+          const merged =
+            payload !== undefined && payload !== null
+              ? this.mergeFiringPayload(existing, payload)
+              : null;
+          if (merged !== null && merged.payloadJson !== null) {
             this.db
-              .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ? WHERE fp = ?')
-              .run(now, payloadJson, fp);
+              .prepare(
+                'UPDATE fingerprints SET hits = hits + 1, last_seen = ?, payload = ?, max_firing_at = MAX(COALESCE(max_firing_at, 0), ?) WHERE fp = ?',
+              )
+              .run(now, merged.payloadJson, merged.nextMaxFiring, fp);
           } else {
             this.db
               .prepare('UPDATE fingerprints SET hits = hits + 1, last_seen = ? WHERE fp = ?')
@@ -669,12 +717,17 @@ export class SpyDb {
           }
         }
       } else {
-        if (payloadJson !== null) {
+        const current = this.getFingerprint(fp);
+        const merged =
+          payload !== undefined && payload !== null
+            ? this.mergeFiringPayload(current, payload)
+            : null;
+        if (merged !== null && merged.payloadJson !== null) {
           this.db
             .prepare(
-              'UPDATE fingerprints SET last_seen = ?, group_until = NULL, payload = ? WHERE fp = ?',
+              'UPDATE fingerprints SET last_seen = ?, group_until = NULL, payload = ?, max_firing_at = MAX(COALESCE(max_firing_at, 0), ?) WHERE fp = ?',
             )
-            .run(now, payloadJson, fp);
+            .run(now, merged.payloadJson, merged.nextMaxFiring, fp);
         } else {
           this.db
             .prepare('UPDATE fingerprints SET last_seen = ?, group_until = NULL WHERE fp = ?')
@@ -871,30 +924,50 @@ export class SpyDb {
    * P0-06: On alert recovery, clear `inflight_job`, cancel pending `group_until = NULL`,
    * and stamp `recovered_at = now` so a pending `group_wait` NEVER fires after recovery!
    */
-  markFingerprintRecovered(fp: string, now: number = Date.now(), expectedJobId?: string): boolean {
+  markFingerprintRecovered(
+    fp: string,
+    now: number = Date.now(),
+    expectedJobId?: string,
+    recoveryReceivedAt?: number,
+  ): boolean {
+    const recAtParam = recoveryReceivedAt && recoveryReceivedAt > 0 ? recoveryReceivedAt : 0;
     if (expectedJobId !== undefined) {
       const res = this.db
         .prepare(
           `UPDATE fingerprints
-           SET inflight_job = NULL, group_until = NULL, recovered_at = ?, last_seen = ?
+           SET inflight_job = NULL, group_until = NULL, recovered_at = ?, last_seen = ?,
+               max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
            WHERE fp = ? AND (inflight_job IS NULL OR inflight_job = ?)`,
         )
-        .run(now, now, fp, expectedJobId);
+        .run(now, now, recAtParam, fp, expectedJobId);
       return Number(res.changes) === 1;
     }
     const res = this.db
       .prepare(
         `UPDATE fingerprints
-         SET inflight_job = NULL, group_until = NULL, recovered_at = ?, last_seen = ?
+         SET inflight_job = NULL, group_until = NULL, recovered_at = ?, last_seen = ?,
+             max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
          WHERE fp = ?`,
       )
-      .run(now, now, fp);
-    return Number(res.changes) === 1;
+      .run(now, now, recAtParam, fp);
+    if (Number(res.changes) === 1) {
+      return true;
+    }
+    if (recAtParam > 0) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO fingerprints
+           (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, base_sha, red_locks, max_recovered_at)
+           VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, NULL, ?, 1, 0, NULL, NULL, ?)`,
+        )
+        .run(fp, now, now, now, recAtParam);
+    }
+    return false;
   }
 
   /**
-   * R30 P1-3: Finds active (unrecovered) `s2_soc` fingerprints matching `(ruleId, service)`
-   * when a SOC recovery card omits the `error` / stack field!
+   * R30 P1-3 & R32 P0-6: Finds active (unrecovered) `s2_soc` fingerprints matching `(ruleId, service)`
+   * when a SOC recovery card omits the `error` / stack field, querying `events` per-`fp` with NO global `LIMIT 200`!
    */
   findActiveSocFingerprintsByRuleAndService(ruleId: string, service?: string): string[] {
     const normRule = ruleId.trim().toLowerCase();
@@ -927,27 +1000,26 @@ export class SpyDb {
       return true;
     };
 
-    const unpayloadedActiveFps = new Set<string>();
+    const unpayloadedActiveFps: string[] = [];
     for (const row of activeRows) {
       const fp = String(row.fp);
       if (payloadMatches(row.payload)) {
         matched.add(fp);
       } else if (row.payload === null || row.payload === undefined) {
-        unpayloadedActiveFps.add(fp);
+        unpayloadedActiveFps.push(fp);
       }
     }
 
-    if (unpayloadedActiveFps.size > 0) {
-      const evRows = this.db
-        .prepare(
-          `SELECT fp, payload FROM events
-           WHERE source = 'soc' AND kind = 'soc_alert' AND fp IS NOT NULL
-           ORDER BY id DESC LIMIT 200`,
-        )
-        .all() as SqlRow[];
-      for (const ev of evRows) {
-        const fp = String(ev.fp);
-        if (unpayloadedActiveFps.has(fp) && payloadMatches(ev.payload)) {
+    if (unpayloadedActiveFps.length > 0) {
+      // R32 P0-6: Query per `fp` directly (`WHERE fp = ? ORDER BY id DESC LIMIT 1`) instead of a global `LIMIT 200`!
+      const perFpStmt = this.db.prepare(
+        `SELECT payload FROM events
+         WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ?
+         ORDER BY id DESC LIMIT 1`,
+      );
+      for (const fp of unpayloadedActiveFps) {
+        const ev = perFpStmt.get(fp) as SqlRow | undefined;
+        if (ev && payloadMatches(ev.payload)) {
           matched.add(fp);
         }
       }
@@ -1048,6 +1120,8 @@ export class SpyDb {
         row.recovered_at === null || row.recovered_at === undefined ? null : Number(row.recovered_at),
       episode_gen: Number(row.episode_gen ?? 0),
       fix_attempts: Number(row.fix_attempts ?? 0),
+      max_firing_at: Number(row.max_firing_at ?? 0),
+      max_recovered_at: Number(row.max_recovered_at ?? 0),
       base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
       red_locks:
         row.red_locks === null || row.red_locks === undefined

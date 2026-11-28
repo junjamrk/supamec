@@ -1774,6 +1774,128 @@ class TestGrillEngine(unittest.TestCase):
             p18_runner.run_until_stopped(poll_interval_s=0.02)
             self.assertEqual(p18_runner.dropped_frames, 0, "R31 P1-8: slow status POSTs MUST NOT block audio worker or drop frames")
 
+    def test_r32_multi_utterance_drain_partial_flag_pipe_prefix_isolation_and_dead_them_no_false_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R32 P1-6: 3 queued utterances whose total ASR duration exceeds `per_item_timeout` (e.g. 3 * 0.25s = 0.75s > 0.4s per_item_timeout)
+            # MUST ALL 3 complete cleanly with `partial_shutdown == False` because worker makes progress on every utterance!
+            class PerTurnSlowASR:
+                def __init__(self) -> None:
+                    self.n = 0
+
+                def transcribe(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> ASRResult:
+                    self.n += 1
+                    time.sleep(0.22)
+                    return ASRResult(text=f"第{self.n}句完整落盘", confidence=0.95)
+
+            class ThreeUtterancesSource:
+                def frames(self):
+                    for _ in range(3):
+                        yield make_pcm16(7000, 0.2)
+                        yield make_pcm16(0, 0.2)
+
+            c_val = {"t": 0.0}
+
+            def step_c() -> float:
+                c_val["t"] += 1.0
+                return c_val["t"]
+
+            p16_dir = Path(tmpdir) / "r32_p16"
+            p16_pipe = DualTrackPipeline(
+                meeting_id="mtg-r32-p16",
+                meeting_dir=p16_dir,
+                asr=PerTurnSlowASR(),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=0.5),
+            )
+            p16_runner = CapturePipelineRunner(
+                pipeline=p16_pipe,
+                them_source=ThreeUtterancesSource(),
+                clock=step_c,
+            )
+            p16_runner.start()
+            time.sleep(0.05)
+            p16_runner.shutdown(drain_timeout_s=0.1, worker_drain_timeout_s=0.45)
+            self.assertFalse(p16_runner.partial_shutdown)
+            lines_3 = [json.loads(l)["text"] for l in (p16_dir / "transcript.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(lines_3, ["第1句完整落盘", "第2句完整落盘", "第3句完整落盘"])
+
+            # 2) R32 P1-9: Partial prefix written before `BlockingIOError` on a non-seekable sink MUST isolate retry with `\n`!
+            raw_sink: list[str] = []
+            fail_partial = {"once": True}
+
+            class PartialPipeWriter:
+                def __enter__(self):
+                    return self
+
+                def write(self, s: str) -> int:
+                    if fail_partial["once"]:
+                        fail_partial["once"] = False
+                        raw_sink.append(s[:18])  # Write broken prefix without trailing `\n`!
+                        raise BlockingIOError("pipe full mid-record")
+                    raw_sink.append(s)
+                    return len(s)
+
+                def flush(self) -> None:
+                    pass
+
+                def __exit__(self, exc_type, exc, tb) -> bool:
+                    return False
+
+            class PipePathProxy:
+                def open(self, *args, **kwargs):
+                    return PartialPipeWriter()
+
+            p19_pipe = DualTrackPipeline(
+                meeting_id="mtg-r32-p19",
+                meeting_dir=Path(tmpdir) / "r32_p19",
+                asr=StubASR([]),
+            )
+            p19_pipe.transcript_path = PipePathProxy()  # type: ignore[assignment]
+            p19_pipe.commit_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-r32-p19",
+                    track="them",
+                    text="半行中断后重试独立成行",
+                    confidence=0.95,
+                    started_at=1000,
+                    ended_at=2000,
+                    speaker="Them",
+                )
+            )
+            self.assertEqual(len(p19_pipe._unwritten_transcripts), 1)
+            p19_pipe.flush_unsent_transcripts()
+            self.assertEqual(len(p19_pipe._unwritten_transcripts), 0)
+            combined_stream = "".join(raw_sink)
+            valid_objs = []
+            for ln in combined_stream.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    valid_objs.append(json.loads(ln))
+                except Exception:
+                    pass
+            self.assertEqual(len(valid_objs), 1, f"R32 P1-9: retried JSON record MUST be on its own clean parseable line, got: {combined_stream!r}")
+            self.assertEqual(valid_objs[0]["text"], "半行中断后重试独立成行")
+
+            # 3) R32 P1-10: Terminal `them` capture failure + silent `me` frames at 1s, 2s, 123s with 0 remote frames MUST NOT emit `ended: True`!
+            ended_events: list[dict[str, Any]] = []
+            p110_pipe = DualTrackPipeline(
+                meeting_id="mtg-r32-p110",
+                meeting_dir=Path(tmpdir) / "r32_p110",
+                asr=StubASR([]),
+                on_ear_status=ended_events.append,
+            )
+            p110_pipe.report_them_failure("系统音频采集启动失败")
+            silent_me = make_pcm16(0, 0.05)
+            p110_pipe.process_frame("me", silent_me, 1.0)
+            p110_pipe.process_frame("me", silent_me, 2.0)
+            p110_pipe.process_frame("me", silent_me, 123.0)
+            self.assertFalse(
+                any(ev.get("ended") is True for ev in ended_events),
+                f"R32 P1-10: dead remote capture with silent mic MUST NOT end scheduled meeting: {ended_events}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

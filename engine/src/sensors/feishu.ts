@@ -555,10 +555,21 @@ export function normalizeLarkMessage(
   const mentionsRaw = Array.isArray(raw.mentions) ? raw.mentions : [];
   const mentions = mentionsRaw
     .map((m) => {
-      if (typeof m === 'string') return m;
+      if (typeof m === 'string') return m.trim();
       if (m && typeof m === 'object') {
         const mo = m as Record<string, unknown>;
-        return String(mo.open_id ?? mo.id ?? (mo.id as Record<string, unknown> | undefined)?.open_id ?? '');
+        const idField = mo.id;
+        const nestedOpenId =
+          idField && typeof idField === 'object'
+            ? ((idField as Record<string, unknown>).open_id ??
+                (idField as Record<string, unknown>).user_id)
+            : undefined;
+        const resolved =
+          (typeof mo.open_id === 'string' && mo.open_id) ||
+          (typeof nestedOpenId === 'string' && nestedOpenId) ||
+          (typeof idField === 'string' && idField) ||
+          '';
+        return resolved.trim();
       }
       return '';
     })
@@ -619,39 +630,47 @@ export function parseSocAlertMessage(
     }
   };
 
-  const rule_id = extract(socConfig.parser.rule_id) || 'UNKNOWN_RULE';
-  const service = extract(socConfig.parser.service) || 'unknown-service';
-  const extractedError = extract(socConfig.parser.error);
+  const rule_id =
+    extract(socConfig.parser.rule_id) ||
+    extract('(?:规则|rule(?:_id)?)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)') ||
+    'UNKNOWN_RULE';
+  const service =
+    extract(socConfig.parser.service) ||
+    extract('(?:服务|service)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)') ||
+    'unknown-service';
+  const rawExtractedError =
+    extract(socConfig.parser.error) ||
+    extract('(?:^|\\n|[\\s,，;；|])[*_`>\\-\\s]*(?:错误|异常|error|errors|err)[*_`]*\\s*[:：][*_`]*\\s*([^\\r\\n]+)');
+  // R32 P1-1: Strip trailing top-level status/metadata field suffixes from `extractedError` so
+  // `错误：timeout 状态：告警中` and `错误：timeout 状态：已恢复` yield the exact same `error` ("timeout")!
+  const inlineMetaSuffix =
+    /\s+[*_`]*(?:当前)?(?:状态|status|规则|rule|rule_id|服务|service|频率|rate|时间|time)[*_`]*\s*[:：].*$/i;
+  const extractedError = rawExtractedError.replace(inlineMetaSuffix, '').trim();
 
-  // R27 P0-1, R29 #1/#2 & R30 P0-2/P0-3/P1-1/P1-2/P1-3:
-  // 1) Extract explicit `状态:` / `Status:` segments FIRST (even when preceded on the same line by
-  //    `错误：timeout 状态：已恢复`, stopping before any trailing error/metadata field label).
-  // 2) For cards without an explicit `状态:` / `Status:` label, strip configured `rule_id`, `service`,
-  //    and `error` matches PLUS inline CJK/English error/detail clauses so payload substrings like
-  //    `Error: RESOLVED dependency missing` or `Service Name: api-RESOLVED-worker` NEVER fake recovery!
+  // R27 P0-1, R29 #1/#2, R30 & R31 & R32 P0-1/P0-2/P0-3:
   const trailingFieldBoundary =
-    /\s+(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason|规则|rule|rule_id|服务|service|频率|rate|时间|time|链接|url)\s*[:：]/i;
+    /\s+[*_`]*(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason|规则|rule|rule_id|服务|service|频率|rate|时间|time|链接|url)[*_`]*\s*[:：]/i;
   const statusScanText = text
     .split(/\r?\n/)
     .map((line) =>
       line
         // Preserve inline CJK `状态:` ONLY when preceded by a single-token CJK `错误：timeout 状态：已恢复`,
-        // while stripping ALL other error/detail/stack clauses ALL THE WAY to end-of-line (never stopping at commas,
-        // so `Error: expected HTTP 500, got Status: RESOLVED` NEVER manufactures false recovery! R31 P0-1)
-        .replace(/(?:错误|异常)\s*[:：]\s*[^\s,，;；|:：]+(?=\s+(?:当前)?状态\s*[:：])/gi, ' ')
+        // while stripping ALL other Markdown/plain error/detail/stack clauses ALL THE WAY to end-of-line
+        // (including `**Error:** expected HTTP 500, got Status: RESOLVED`, R32 P0-1!)
+        .replace(/[*_`>\-\s]*(?:错误|异常)[*_`]*\s*[:：][*_`]*\s*[^\s,，;；|:：]+(?=\s+[*_`]*(?:当前)?状态[*_`]*\s*[:：])/gi, ' ')
         .replace(
-          /(?:^|[\s,，;；|])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)\s*[:：].*$/i,
+          /(?:^|[\s,，;；|*_`>\-])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)[*_`]*\s*[:：][*_`]*.*$/i,
           ' ',
         ),
     )
     .join('\n');
   const statusMatches = Array.from(
-    statusScanText.matchAll(/(?:^|[\s,，;；|])(?:当前)?(?:状态|status)\s*[:：]\s*([^\r\n]+)/gim),
+    statusScanText.matchAll(/(?:^|[\s,，;；|*_`>\-])(?:当前)?(?:状态|status)[*_`]*\s*[:：][*_`]*\s*([^\r\n]+)/gim),
   )
     .map((m) => {
       const rawTail = m[1] ?? '';
       const cut = rawTail.search(trailingFieldBoundary);
-      return (cut >= 0 ? rawTail.slice(0, cut) : rawTail).trim();
+      return (cut >= 0 ? rawTail.slice(0, cut) : rawTail).replace(/^[*_`]+|[*_`]+$/g, '').trim();
     })
     .filter((s) => s.length > 0);
 
@@ -673,10 +692,10 @@ export function parseSocAlertMessage(
     .map((line) =>
       line
         .replace(
-          /(?:^|[\s,，;；|])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)\s*[:：].*$/i,
+          /(?:^|[\s,，;；|*_`>\-])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)[*_`]*\s*[:：][*_`]*.*$/i,
           ' ',
         )
-        .replace(/(?:规则|rule(?:_id)?|服务|service)\s*[:：]\s*\S+/gi, ' ')
+        .replace(/(?:规则|rule(?:_id)?|服务|service)[*_`]*\s*[:：][*_`]*\s*\S+/gi, ' ')
         .trim(),
     )
     .filter((line) => line.length > 0);
@@ -701,10 +720,10 @@ export function parseSocAlertMessage(
       decisionSurface,
     );
   const hasNegatedRecovery =
-    /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景))[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
+    /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered|error|errors|alert|alerts)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
+    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
     /\b(?:resolved|recovered)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
@@ -929,17 +948,41 @@ export class FeishuSensor implements FreshnessProbe {
    * Main L0 tick: runs chat-list diff every poll cycle and @me/flag/VIP sweep every at_me_sweep_s.
    */
   async poll(): Promise<{ chatsChecked: number; messagesProcessed: number; triaged: number }> {
-    // R31 P0-5: Poll chronological chat histories FIRST before running `@me`/flag sweeps so
-    // older recovery messages in chat history are processed BEFORE newer `@me` firing alerts!
-    const chatStats = await this.pollChats();
-
     const nowMs = this.now();
     const sweepIntervalMs = this.triggers.feishu.at_me_sweep_s * 1000;
-    if (nowMs - this.lastAtMeSweepAt >= sweepIntervalMs) {
-      this.lastAtMeSweepAt = nowMs;
-      await this.sweepAtMeAndFlags();
+    const sweepDue = nowMs - this.lastAtMeSweepAt >= sweepIntervalMs;
+
+    // R32 P1-3: Refresh VIP feed membership BEFORE `pollChats()` so cold-start VIP chats are recognized on first pass!
+    if (sweepDue) {
+      await this.refreshVipFeedGroup().catch(() => {});
     }
 
+    // R31 P0-5 & R32 P1-4: Poll chronological chat histories FIRST, while isolating `+chat-list` errors
+    // so `@me` search and starred-flag sweeps STILL run even when `+chat-list` fails!
+    let chatStats: { chatsChecked: number; messagesProcessed: number; triaged: number } = {
+      chatsChecked: 0,
+      messagesProcessed: 0,
+      triaged: 0,
+    };
+    let chatPollErr: unknown = null;
+    try {
+      chatStats = await this.pollChats();
+    } catch (err) {
+      chatPollErr = err;
+    }
+
+    if (sweepDue) {
+      this.lastAtMeSweepAt = nowMs;
+      const sweepRes = await this.sweepAtMeAndFlags();
+      chatStats = {
+        ...chatStats,
+        messagesProcessed: chatStats.messagesProcessed + sweepRes.atMeCount + sweepRes.flaggedCount,
+      };
+    }
+
+    if (chatPollErr && !sweepDue) {
+      throw chatPollErr;
+    }
     return chatStats;
   }
 
@@ -1575,7 +1618,9 @@ export class FeishuSensor implements FreshnessProbe {
     const isBoss = this.triggers.feishu.boss.includes(msg.sender_id);
 
     if (!isDm && !isAtMe && !isVip && !isBoss) {
-      this.markProcessed(msg.message_id);
+      // R32 P1-3: Do NOT mark seenMessages here — chat history already deduplicates via `feishu:chat:<id>`,
+      // while leaving `seenMessages` unmarked allows `+messages-search --is-at-me` to still deliver the message
+      // when history omitted `is_at_me` or before VIP membership loaded!
       return false;
     }
 
