@@ -633,19 +633,23 @@ export function parseSocAlertMessage(
     .filter((line) => line.length > 0 && !/^(?:error|detail|message|stack|详情|原因|堆栈)[:：]/i.test(line));
   const statusSurface = nonErrorLines.join('\n');
   const hasExplicitFiringStatus =
-    /(?:状态|status)[:：]\s*(?:FIRING|ALERTING|TRIGGERED|OPEN|告警中|触发中|未恢复)\b/i.test(statusSurface) ||
-    /^\s*\[?\s*(?:FIRING|ALERTING|TRIGGERED|告警中|触发中)\s*\]/im.test(statusSurface);
+    /(?:状态|status)[:：]\s*(?:(?:FIRING|ALERTING|TRIGGERED|OPEN|UNRESOLVED)\b|告警中|触发中|未恢复|尚未恢复|未能恢复|没有恢复|异常中|持续告警)/i.test(
+      statusSurface,
+    ) ||
+    /^\s*\[?\s*(?:(?:FIRING|ALERTING|TRIGGERED|UNRESOLVED)\b|告警中|触发中|未恢复|尚未恢复|未能恢复|没有恢复)\s*\]?/im.test(
+      statusSurface,
+    ) ||
+    /(?:未恢复|尚未恢复|未能恢复|没有恢复|告警中|触发中)/.test(statusSurface);
 
-  const normalizedRecoveredPattern = socConfig.parser.recovered.replace(
-    /(^|\|)\s*RESOLVED\s*(?=$|\|)/gi,
-    '$1\\bRESOLVED\\b',
-  );
+  const normalizedRecoveredPattern = socConfig.parser.recovered
+    .replace(/(^|\|)\s*RESOLVED\s*(?=$|\|)/gi, '$1\\bRESOLVED\\b')
+    .replace(/(?<!\(\?<!未\|尚未\|未能\|没有\|不\))(已恢复|恢复正常)/g, '(?<!未|尚未|未能|没有|不)$1');
   let recovered = false;
   if (!hasExplicitFiringStatus && statusSurface.length > 0) {
     try {
       recovered = new RegExp(normalizedRecoveredPattern, 'i').test(statusSurface);
     } catch {
-      recovered = /(?:已恢复|恢复正常|\bRESOLVED\b)/i.test(statusSurface);
+      recovered = /(?:(?<!未|尚未|未能|没有|不)(?:已恢复|恢复正常)|\bRESOLVED\b)/i.test(statusSurface);
     }
   }
 

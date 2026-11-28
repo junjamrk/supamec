@@ -15874,3 +15874,130 @@ test('Round 27: blocks firing SOC unresolved false-recovery, escalates SIGKILL t
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 61. Round 28 Verification Regression Suite (P0 CJK `未恢复正常`, P1 `child_process.fork` IPC, P1 1MiB stdin EPIPE, P1 empty `meeting.apps: []` rejection) ───
+
+test('Round 28: blocks CJK negated recovery `状态：未恢复正常`, preserves IPC `process.send` across `child_process.fork()` in Node launcher while capturing child `--test` TAP, handles 1 MiB stdin EPIPE cleanly in both runners, and rejects empty `meeting.apps: []`', async () => {
+  const tmp = createTempDir('r28-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const triggers = makeBaseTriggers();
+
+    // 61a. R28 P0: `状态：未恢复正常` / `尚未恢复正常` MUST return `recovered: false, is_p0: true` under default config!
+    const { defaultTriggersConfig } = await import('../src/config.js');
+    const defaultSoc = defaultTriggersConfig().soc;
+    for (const negStatus of ['状态：未恢复正常', '状态：尚未恢复', '状态：未能恢复正常', '【未恢复】', '状态：不恢复正常']) {
+      const parsed = parseSocAlertMessage(
+        {
+          message_id: 'om_soc_r28_neg',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: `规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n${negStatus}\n错误：connection refused`,
+          create_time: 1_764_220_000_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(parsed.recovered, false, `R28 P0: "${negStatus}" MUST NOT be classified as recovered`);
+      assert.equal(parsed.is_p0, true, `R28 P0: "${negStatus}" RC_BLOCK_LOGIN_1 MUST stay P0`);
+    }
+    const posRecovered = parseSocAlertMessage(
+      {
+        message_id: 'om_soc_r28_pos',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '规则：RC_BLOCK_LOGIN_1\n服务：risk.gateway.api\n状态：恢复正常',
+        create_time: 1_764_220_001_000,
+      },
+      defaultSoc,
+    );
+    assert.equal(posRecovered.recovered, true);
+    assert.equal(posRecovered.is_p0, false);
+
+    // 61b. R28 P1-1: Node test launcher calling `child_process.fork(worker)` preserves `process.send` IPC AND still captures child `process.execPath --test` TAP!
+    {
+      const workerFile = join(tmp, 'ipc-worker.mjs');
+      const leafTestFile = join(tmp, 'forked-leaf.test.mjs');
+      const launcherFile = join(tmp, 'fork-launcher.mjs');
+      writeFileSync(
+        leafTestFile,
+        'import { test } from "node:test";\ntest("checkout", () => {});\n',
+        'utf8',
+      );
+      writeFileSync(
+        workerFile,
+        [
+          'import { spawnSync } from "node:child_process";',
+          'if (typeof process.send !== "function") {',
+          '  console.error("MISSING_PROCESS_SEND");',
+          '  process.exit(91);',
+          '}',
+          'process.send({ status: "ready", execArgvLen: process.execArgv.length });',
+          'const r = spawnSync(process.execPath, ["--test", process.argv[2]], { stdio: "inherit" });',
+          'process.exit(r.status ?? 1);',
+        ].join('\n'),
+        'utf8',
+      );
+      writeFileSync(
+        launcherFile,
+        [
+          'import { fork } from "node:child_process";',
+          'const child = fork(process.argv[2], [process.argv[3]]);',
+          'let gotReady = false;',
+          'child.on("message", (msg) => {',
+          '  if (msg && msg.status === "ready") gotReady = true;',
+          '});',
+          'child.on("exit", (code) => {',
+          '  if (!gotReady) { console.error("NO_IPC_READY"); process.exit(92); }',
+          '  process.exit(code ?? 1);',
+          '});',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const rFork = await executeParameterizedCommand(
+        cmd,
+        'node {{launcher}} {{worker}} {{testFile}}',
+        { launcher: launcherFile, worker: workerFile, testFile: leafTestFile },
+        tmp,
+      );
+      assert.equal(rFork.code, 0, `R28 P1-1: fork() launcher MUST exit 0 with intact IPC, got ${rFork.code}: ${rFork.stderr}`);
+      assert.equal((rFork.structuredTapReports?.length ?? 0) >= 1, true, 'R28 P1-1: forked worker spawning process.execPath --test MUST still capture isolated TAP');
+      assert.equal(validateGreenTestExecution(rFork, 'checkout', { mode: 'focused' }).ok, true);
+    }
+
+    // 61c. R28 P1-2: Immediately-exiting child closing stdin early while receiving 1.5 MiB input MUST NOT crash with unhandled `write EPIPE`!
+    {
+      const bigInput = 'x'.repeat(1_500_000);
+      const realRunner = createDefaultCommandRunner();
+      const epipeRes = await realRunner.run(process.execPath, ['-e', 'process.exit(1)'], {
+        cwd: tmp,
+        input: bigInput,
+      });
+      assert.equal(epipeRes.code, 1);
+
+      const fastExitBin = join(tmp, 'fast-exit-codex.sh');
+      writeFileSync(fastExitBin, '#!/bin/sh\nexit 2\n', { encoding: 'utf8', mode: 0o755 });
+      chmodSync(fastExitBin, 0o755);
+      const codexEpipe = new CodexRunner({ codexBin: fastExitBin });
+      const codexRes = await codexEpipe.exec({
+        cwd: tmp,
+        sandbox: 'read-only',
+        prompt: bigInput,
+        skipGitRepoCheck: true,
+        disableRetry: true,
+      });
+      assert.equal(codexRes.ok, false);
+    }
+
+    // 61d. R28 P1-5: `TriggersConfigSchema` rejects `meeting.apps: []`!
+    {
+      const { TriggersConfigSchema } = await import('../src/config.js');
+      assert.throws(() => TriggersConfigSchema.parse({ meeting: { apps: [] } }));
+      assert.throws(() => TriggersConfigSchema.parse({ meeting: { apps: ['   '] } }));
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

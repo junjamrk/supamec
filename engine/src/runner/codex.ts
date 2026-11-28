@@ -158,6 +158,9 @@ export function createDefaultCommandRunner(): CommandRunner {
           finish(code ?? (timedOut ? 124 : 1));
         });
 
+        child.stdin?.on('error', () => {
+          // R28 P1-2: Ignore EPIPE / ERR_STREAM_DESTROYED when child closes stdin early
+        });
         if (opts.input !== undefined) {
           child.stdin?.write(opts.input);
         }
@@ -642,6 +645,9 @@ export class CodexRunner implements CodexRunnerPort {
         });
       });
 
+      child.stdin?.on('error', () => {
+        // R28 P1-2: Ignore EPIPE / ERR_STREAM_DESTROYED when child exits before consuming prompt
+      });
       child.stdin?.write(params.prompt);
       child.stdin?.end();
     });

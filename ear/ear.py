@@ -103,17 +103,18 @@ def load_ear_config(
     grill_sec = meeting_sec.get("grill") if isinstance(meeting_sec.get("grill"), dict) else {}
     codex_sec = raw_obj.get("codex") if isinstance(raw_obj.get("codex"), dict) else {}
 
-    # Resolve meeting apps
+    # Resolve meeting apps (R28 P1-5: reject empty meeting.apps lists so audiotee NEVER runs unfiltered!)
     apps_raw = meeting_sec.get("apps")
     if isinstance(apps_raw, list):
         apps = tuple(str(a).strip() for a in apps_raw if str(a).strip())
-    elif cli_app:
+        if not apps:
+            raise ValueError("meeting.apps must contain at least one non-empty application name")
+    elif cli_app is not None:
         apps = tuple(a.strip() for a in cli_app.split(",") if a.strip())
+        if not apps:
+            raise ValueError("--app must contain at least one non-empty application name")
     else:
         apps = DEFAULT_MEETING_APPS
-    # Explicit CLI --app overrides if config_json did not specify apps
-    if cli_app and not isinstance(apps_raw, list):
-        apps = tuple(a.strip() for a in cli_app.split(",") if a.strip())
 
     # Resolve my_names
     names_raw = meeting_sec.get("my_names")
@@ -598,7 +599,7 @@ class AudioTeeCapture:
             if not pids:
                 raise RuntimeError(f"未找到运行中的会议进程（{', '.join(self.apps)}），无法采集系统音频")
         else:
-            pids = []
+            raise RuntimeError("会议应用白名单（meeting.apps）不能为空，禁止无过滤采集全系统音频")
         self.last_command = build_audiotee_command(
             pids=pids,
             audiotee_bin=self.audiotee_bin,
@@ -828,6 +829,7 @@ class DualTrackPipeline:
         self._them_started_at_s: Optional[float] = started_monitoring_at_s
         self._last_them_frame_at_s: Optional[float] = None
         self._them_health_alerted = False
+        self._me_health_alerted = False
         self._asr_error_alerted = False
         self._processing_error_alerted = False
         self._unsent_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
@@ -850,6 +852,14 @@ class DualTrackPipeline:
             if self._them_health_alerted:
                 return None
             self._them_health_alerted = True
+        return self._emit_ear_status(ok=False, alert=alert)
+
+    def report_me_failure(self, alert: str) -> Optional[dict[str, Any]]:
+        """Immediately report `Me` microphone capture failure via `ear_alert` while keeping `Them` alive (R28 P1-4)."""
+        with self._lock:
+            if self._me_health_alerted:
+                return None
+            self._me_health_alerted = True
         return self._emit_ear_status(ok=False, alert=alert)
 
     def report_processing_failure(self, alert: str) -> Optional[dict[str, Any]]:
@@ -905,11 +915,13 @@ class DualTrackPipeline:
 
         status_to_emit: Optional[dict[str, Any]] = None
         recovered_them_health = False
+        me_unhealthy = False
         silence_ended = False
         commit_args: Optional[tuple[bytes, float, float]] = None
 
         with self._lock:
             rms = compute_pcm16_rms(pcm16)
+            is_speech = self.vad.is_speech(pcm16, SAMPLE_RATE)
             if track == "them":
                 # R3-27: Never overwrite `_last_them_frame_at_s` on the worker thread;
                 # `record_them_frame_arrival()` on the capture reader owns arrival timestamps.
@@ -919,14 +931,16 @@ class DualTrackPipeline:
 
                 status_to_emit = self.zero_rms_monitor.observe(rms, timestamp_s)
 
-            # R27 P0-2: Observe BOTH `them` AND `me` tracks in `silence_monitor` so a continuous
-            # local presentation (`me` speaking while remote participants listen silently) NEVER
-            # terminates live meeting capture after 120s!
-            if self.silence_monitor.observe(rms, timestamp_s):
+            # R27 P0-2 & R28 P1-3: Observe BOTH `them` and `me` tracks in `silence_monitor`,
+            # gating `me` on VAD `is_speech` so continuous local speech keeps the meeting alive
+            # while quiet ambient microphone hum (e.g. RMS ~0.002 non-speech) NEVER prevents
+            # automatic 120s post-call termination!
+            effective_silence_rms = (rms if is_speech else 0.0) if track == "me" else rms
+            if self.silence_monitor.observe(effective_silence_rms, timestamp_s):
                 silence_ended = True
 
+            me_unhealthy = self._me_health_alerted
             buf = self._buffers[track]
-            is_speech = self.vad.is_speech(pcm16, SAMPLE_RATE)
 
             if is_speech:
                 if buf.started_at_s is None:
@@ -941,7 +955,7 @@ class DualTrackPipeline:
                 else:
                     buf.pcm.extend(pcm16)
 
-        if recovered_them_health and (status_to_emit is None or status_to_emit.get("ok")):
+        if recovered_them_health and not me_unhealthy and (status_to_emit is None or status_to_emit.get("ok")):
             self._emit_ear_status(ok=True)
         if status_to_emit is not None:
             self._emit_ear_status(
@@ -996,7 +1010,9 @@ class DualTrackPipeline:
             had_asr_err = self._asr_error_alerted or self._processing_error_alerted
             self._asr_error_alerted = False
             self._processing_error_alerted = False
-            still_unhealthy = self._them_health_alerted or self.zero_rms_monitor.is_alerted
+            still_unhealthy = (
+                self._them_health_alerted or self._me_health_alerted or self.zero_rms_monitor.is_alerted
+            )
         if had_asr_err and not still_unhealthy:
             self._emit_ear_status(ok=True)
 
@@ -1120,8 +1136,11 @@ class CapturePipelineRunner:
                     self.pipeline.record_them_frame_arrival(ts)
                 self._enqueue_frame((track, chunk, ts))
         except Exception as exc:
-            if track == "them" and not self.stop_event.is_set():
-                self.pipeline.report_them_failure(f"系统音频采集线程异常：{exc}")
+            if not self.stop_event.is_set():
+                if track == "them":
+                    self.pipeline.report_them_failure(f"系统音频采集线程异常：{exc}")
+                else:
+                    self.pipeline.report_me_failure(f"麦克风音频采集异常：{exc}")
 
     def _worker_loop(self) -> None:
         while True:

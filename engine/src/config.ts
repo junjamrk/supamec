@@ -150,7 +150,7 @@ export const TriggersConfigSchema = z.object({
   meeting: z
     .object({
       preload_min: z.number().min(0).default(10),
-      apps: z.array(z.string()).default(['Lark', 'Feishu', 'zoom.us']),
+      apps: z.array(z.string().trim().min(1)).min(1).default(['Lark', 'Feishu', 'zoom.us']),
       my_names: z.array(z.string()).default(['我']).optional(),
       grill: z
         .object({

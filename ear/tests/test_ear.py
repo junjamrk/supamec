@@ -1285,6 +1285,64 @@ class TestGrillEngine(unittest.TestCase):
             app_client = CodexAppServerClient(model=cfg.grill_config.model)
             self.assertEqual(app_client._command, ["codex", "-m", "gpt-6.2-astra", "app-server"])
 
+    def test_r28_hum_termination_me_failure_alert_and_empty_apps_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R28 P1-3: 150s of silent remote audio + local 60 Hz hum (RMS ~0.00216, non-speech) MUST terminate meeting!
+            ended_ids: list[str] = []
+            pipeline = DualTrackPipeline(
+                meeting_id="mtg-r28-hum",
+                meeting_dir=Path(tmpdir),
+                asr=StubASR([]),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=PauseEOU(pause_threshold_s=1.0),
+                on_meeting_ended=ended_ids.append,
+                silence_end_s=120.0,
+            )
+            them_silence = make_pcm16(0, 0.2)
+            # Amplitude 71 => RMS = 71 / 32768 = 0.002166 (>= 1e-3 silence threshold, < 0.01 VAD threshold)
+            me_hum = make_pcm16(71, 0.2)
+            for sec in range(0, 150):
+                t = float(sec)
+                pipeline.process_frame("them", them_silence, t)
+                pipeline.process_frame("me", me_hum, t + 0.05)
+            self.assertEqual(ended_ids, ["mtg-r28-hum"], "Quiet non-speech mic hum MUST NOT block 120s meeting termination")
+
+            # 2) R28 P1-4: Microphone (`me`) capture failure MUST emit an `ok=False` status alert!
+            me_statuses: list[dict[str, Any]] = []
+            pipeline2 = DualTrackPipeline(
+                meeting_id="mtg-r28-me-err",
+                meeting_dir=Path(tmpdir) / "m2",
+                asr=StubASR([]),
+                on_ear_status=me_statuses.append,
+            )
+
+            class BrokenMicSource:
+                def frames(self):
+                    raise OSError("input device unavailable")
+                    yield b""  # pragma: no cover
+
+            class ShortThemSource:
+                def frames(self):
+                    yield make_pcm16(500, 0.05)
+
+            runner = CapturePipelineRunner(
+                pipeline=pipeline2,
+                them_source=ShortThemSource(),
+                me_source=BrokenMicSource(),
+            )
+            runner.run_until_stopped(poll_interval_s=0.02)
+            self.assertTrue(
+                any(not s.get("ok") and "input device unavailable" in str(s.get("alert")) for s in me_statuses),
+                "Broken microphone source MUST emit ok=False ear_alert",
+            )
+
+            # 3) R28 P1-5: Empty `meeting.apps` MUST fail closed in `load_ear_config` AND `AudioTeeCapture`!
+            with self.assertRaises(ValueError):
+                load_ear_config(json.dumps({"meeting": {"apps": []}}))
+            cap_empty = AudioTeeCapture(apps=())
+            with self.assertRaises(RuntimeError):
+                cap_empty.resolve_command()
+
 
 if __name__ == "__main__":
     unittest.main()
