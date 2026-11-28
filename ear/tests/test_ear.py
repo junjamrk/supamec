@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any
 
@@ -1895,6 +1896,116 @@ class TestGrillEngine(unittest.TestCase):
                 any(ev.get("ended") is True for ev in ended_events),
                 f"R32 P1-10: dead remote capture with silent mic MUST NOT end scheduled meeting: {ended_events}",
             )
+
+    def test_r33_shutdown_asr_error_partial_flag_non_speech_them_hiss_and_new_file_enospc_truncate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R33 P1-7: Buffered speech + `asr.transcribe()` raising during `shutdown()` flush MUST set `partial_shutdown = True`!
+            class RaisingASR:
+                def transcribe(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> ASRResult:
+                    raise RuntimeError("ONNX model OOM during shutdown flush")
+
+            class NeverCompleteEOU:
+                def is_turn_complete(self, pcm16: bytes, silence_s: float, transcript: str = "") -> bool:
+                    return False
+
+            p17_pipe = DualTrackPipeline(
+                meeting_id="mtg-r33-p17",
+                meeting_dir=Path(tmpdir) / "r33_p17",
+                asr=RaisingASR(),
+                vad=EnergyVAD(rms_threshold=0.01),
+                eou=NeverCompleteEOU(),
+            )
+            p17_pipe.process_frame("them", make_pcm16(8000, 0.2), 1.0)
+            p17_runner = CapturePipelineRunner(pipeline=p17_pipe, them_source=None, me_source=None)
+            p17_runner.shutdown(drain_timeout_s=0.1)
+            self.assertIsNotNone(p17_pipe._asr_error)
+            self.assertTrue(
+                p17_runner.partial_shutdown,
+                "R33 P1-7: ASR exception losing buffered utterance during shutdown MUST set partial_shutdown = True",
+            )
+
+            # 2) R33 P1-8: Scheduled meeting + 1 non-speech `them` hiss frame (`amplitude=100`, `rms >= 0.001`, `is_speech=False`)
+            # -> `report_them_failure` -> silent `me` frames at t=2 and t=123 MUST NOT emit `ended=True`!
+            r33_ended: list[dict[str, Any]] = []
+            p18_pipe = DualTrackPipeline(
+                meeting_id="mtg-r33-p18",
+                meeting_dir=Path(tmpdir) / "r33_p18",
+                asr=StubASR([]),
+                vad=EnergyVAD(rms_threshold=0.02),  # amplitude=100 (~0.00305) is non-speech!
+                on_ear_status=r33_ended.append,
+                meeting_started_at_s=0.0,
+            )
+            p18_pipe.record_them_frame_arrival(1.0)
+            p18_pipe.process_frame("them", make_pcm16(100, 0.05), 1.0)
+            p18_pipe.report_them_failure("audiotee process exited unexpectedly")
+            silent_me = make_pcm16(0, 0.05)
+            p18_pipe.process_frame("me", silent_me, 2.0)
+            p18_pipe.process_frame("me", silent_me, 123.0)
+            self.assertFalse(
+                any(ev.get("ended") is True for ev in r33_ended),
+                f"R33 P1-8: non-speech remote hiss before terminal remote failure MUST NOT allow silent mic to end meeting: {r33_ended}",
+            )
+
+            # 3) R33 P1-9: Absent `transcript.jsonl` + `ENOSPC` after first 8 bytes on initial append -> retry MUST produce clean JSONL!
+            p19_dir = Path(tmpdir) / "r33_p19"
+            p19_dir.mkdir(parents=True, exist_ok=True)
+            real_jsonl = p19_dir / "transcript.jsonl"
+            self.assertFalse(real_jsonl.exists())
+            enospc_once = {"first": True}
+            real_open = Path.open
+
+            class PartialRealFileWrapper:
+                def __init__(self, fh):
+                    self._fh = fh
+
+                def __enter__(self):
+                    self._fh.__enter__()
+                    return self
+
+                def write(self, s: str) -> int:
+                    if enospc_once["first"]:
+                        enospc_once["first"] = False
+                        self._fh.write(s[:8])
+                        self._fh.flush()
+                        raise OSError(28, "No space left on device")
+                    return self._fh.write(s)
+
+                def flush(self) -> None:
+                    self._fh.flush()
+
+                def __exit__(self, exc_type, exc, tb) -> bool:
+                    return self._fh.__exit__(exc_type, exc, tb)
+
+            def patched_open(self_path, mode="r", *args, **kwargs):
+                fh = real_open(self_path, mode, *args, **kwargs)
+                if self_path == real_jsonl and "a" in mode:
+                    return PartialRealFileWrapper(fh)
+                return fh
+
+            p19_pipe = DualTrackPipeline(
+                meeting_id="mtg-r33-p19",
+                meeting_dir=p19_dir,
+                asr=StubASR([]),
+            )
+            with unittest.mock.patch.object(Path, "open", patched_open):
+                p19_pipe.commit_turn(
+                    TranscriptTurn(
+                        meeting_id="mtg-r33-p19",
+                        track="them",
+                        text="captured",
+                        confidence=0.95,
+                        started_at=1000,
+                        ended_at=2000,
+                        speaker="Them",
+                    )
+                )
+                self.assertEqual(len(p19_pipe._unwritten_transcripts), 1)
+                p19_pipe.flush_unsent_transcripts()
+                self.assertEqual(len(p19_pipe._unwritten_transcripts), 0)
+
+            disk_lines = [ln for ln in real_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(disk_lines), 1, f"R33 P1-9: expected exactly 1 clean JSONL line, got {disk_lines!r}")
+            self.assertEqual(json.loads(disk_lines[0])["text"], "captured")
 
 
 if __name__ == "__main__":

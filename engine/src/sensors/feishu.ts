@@ -621,31 +621,46 @@ export function parseSocAlertMessage(
   socConfig: TriggersConfig['soc'],
 ): ParsedSocAlert {
   const text = msg.text;
+  const lines = text.split(/\r?\n/);
+  const META_LABEL_ONLY =
+    /^[*_`]*(?:当前)?(?:状态|status|规则|rule|rule_id|服务|service|错误|异常|error|errors|err|频率|rate|时间|time|详情|detail|details)[*_`]*[:：]?$/i;
+  // R33 P1-4: Match per-line when pattern has no explicit newline escape so `\s*` in user `triggers.yaml`
+  // can NEVER cross an empty `Error:` / `Service:` / `Rule:` line onto the next line's `Status: RESOLVED`!
   const extract = (pattern: string): string => {
     try {
-      const m = text.match(new RegExp(pattern, 'i'));
+      const re = new RegExp(pattern, 'i');
+      if (!/\\n|\\r|\n|\r/.test(pattern)) {
+        for (const line of lines) {
+          const m = line.match(re);
+          const val = (m?.[1] ?? m?.[0] ?? '').trim();
+          if (val) return val;
+        }
+        return '';
+      }
+      const m = text.match(re);
       return (m?.[1] ?? m?.[0] ?? '').trim();
     } catch {
       return '';
     }
   };
 
-  const rule_id =
+  const rawRuleId =
     extract(socConfig.parser.rule_id) ||
-    extract('(?:规则|rule(?:_id)?)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)') ||
-    'UNKNOWN_RULE';
-  const service =
+    extract('(?:规则|rule(?:_id)?)[*_`]*[ \\t]*[:：][*_`]*[ \\t]*([^\\s\\r\\n]+)');
+  const rule_id = rawRuleId && !META_LABEL_ONLY.test(rawRuleId) ? rawRuleId : 'UNKNOWN_RULE';
+  const rawService =
     extract(socConfig.parser.service) ||
-    extract('(?:服务|service)[*_`]*\\s*[:：][*_`]*\\s*(\\S+)') ||
-    'unknown-service';
+    extract('(?:服务|service)[*_`]*[ \\t]*[:：][*_`]*[ \\t]*([^\\s\\r\\n]+)');
+  const service = rawService && !META_LABEL_ONLY.test(rawService) ? rawService : 'unknown-service';
   const rawExtractedError =
     extract(socConfig.parser.error) ||
-    extract('(?:^|\\n|[\\s,，;；|])[*_`>\\-\\s]*(?:错误|异常|error|errors|err)[*_`]*\\s*[:：][*_`]*\\s*([^\\r\\n]+)');
-  // R32 P1-1: Strip trailing top-level status/metadata field suffixes from `extractedError` so
-  // `错误：timeout 状态：告警中` and `错误：timeout 状态：已恢复` yield the exact same `error` ("timeout")!
+    extract('(?:^|[\\s,，;；|])[*_`>\\-\\s]*(?:错误|异常|error|errors|err)[*_`]*[ \\t]*[:：][*_`]*[ \\t]*([^\\r\\n]+)');
+  // R32 P1-1 & R33 P1-4: Strip leading/trailing top-level status/metadata field suffixes from `extractedError` so
+  // `错误：timeout 状态：告警中`, `错误：timeout 状态：已恢复`, and `Error: Status: RESOLVED` yield identical clean `error`!
   const inlineMetaSuffix =
-    /\s+[*_`]*(?:当前)?(?:状态|status|规则|rule|rule_id|服务|service|频率|rate|时间|time)[*_`]*\s*[:：].*$/i;
-  const extractedError = rawExtractedError.replace(inlineMetaSuffix, '').trim();
+    /(?:^|\s+)[*_`]*(?:当前)?(?:状态|status|规则|rule|rule_id|服务|service|频率|rate|时间|time)[*_`]*\s*[:：].*$/i;
+  const cleanedError = rawExtractedError.replace(inlineMetaSuffix, '').trim();
+  const extractedError = META_LABEL_ONLY.test(cleanedError) ? '' : cleanedError;
 
   // R27 P0-1, R29 #1/#2, R30 & R31 & R32 P0-1/P0-2/P0-3:
   const trailingFieldBoundary =
@@ -721,6 +736,11 @@ export function parseSocAlertMessage(
     );
   const hasNegatedRecovery =
     /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
+      decisionSurface,
+    ) ||
+    // R33 P0-1: Catch `<No|None|0|Zero> [active/open/...] <incidents/alerts/...> [have been/were/...] <resolved|recovered>`
+    // (e.g. `No active incidents have been resolved`) while STILL allowing `RESOLVED (no active alerts)` and `No active alerts; RESOLVED`!
+    /\b(?:no|none|0|zero)\s+(?:(?!and\b|or\b|so\b|but\b|status\b|state\b)[a-z0-9_]+\s+){0,4}(?:(?:have|has|had|will|would|can|could|should|may|might|must|were|was|are|is|be|been|being|got|get|yet|ever|fully|completely|successfully)\s+)*(?:resolved|recovered|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
     /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
@@ -1279,34 +1299,133 @@ export class FeishuSensor implements FreshnessProbe {
     let atMeCount = 0;
     let flaggedCount = 0;
 
-    try {
-      const atMeRaw = await this.runLarkCli(['im', '+messages-search', '--is-at-me', '--json']);
-      if (isRecognizedLarkListEnvelope(atMeRaw)) {
-        const atMeCursorKey = 'feishu:at_me:last_time';
-        const prevAtMe = Number(this.ports.getCursor(atMeCursorKey) ?? '0');
-        let maxAtMe = prevAtMe;
+    const atMeCursorKey = 'feishu:at_me:last_time';
+    const prevAtMeCursor = parseChatCursor(this.ports.getCursor(atMeCursorKey));
+    const atMeEntries: Array<{ msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' }> = [];
+    let atMeFetchOk = false;
+    let atMePendingPageToken: string | undefined;
 
-        const atMeMsgs = extractLarkItems(atMeRaw)
-          .map((m) => normalizeLarkMessage(m))
-          .filter((m): m is FeishuRawMessage => m !== null)
-          .filter((m) => m.create_time === 0 || m.create_time >= prevAtMe)
-          .sort((a, b) =>
-            compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
+    try {
+      // R33 P1-5 & P1-6: Page through `--is-at-me` search with `--page-token` (handling expired resume tokens),
+      // track deferred triage status per message, and commit contiguous cursor ONLY AFTER `flushAmbiguousBatch`!
+      let pageToken: string | null = prevAtMeCursor?.resume_page_token ?? null;
+      const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
+      let resetAndRetried = false;
+      const collectedAtMe = new Map<string, FeishuRawMessage>();
+      let pagesClean = true;
+
+      for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+        const args = ['im', '+messages-search', '--is-at-me', '--json'];
+        if (pageToken) {
+          args.push('--page-token', pageToken);
+        }
+        let atMeRaw: unknown;
+        try {
+          atMeRaw = await this.runLarkCli(args);
+        } catch (cliErr) {
+          const canReset = !(
+            cliErr instanceof LarkCliError &&
+            (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
           );
+          const diag =
+            cliErr instanceof LarkCliError
+              ? cliErr.diagnostic
+              : cliErr instanceof Error
+                ? cliErr.message
+                : String(cliErr);
+          if (
+            page === 0 &&
+            prevAtMeCursor?.resume_page_token &&
+            !resetAndRetried &&
+            canReset &&
+            /\b(?:invalid|expired|illegal|bad|unknown|malformed|stale|outdated|rejected|unrecognized)\b/i.test(diag) &&
+            !/\b(?:access|refresh|tenant_access|user_access|app_access|bearer|auth)[_ -]?token\b/i.test(diag)
+          ) {
+            pageToken = null;
+            seenTokens.clear();
+            resetAndRetried = true;
+            page = -1;
+            continue;
+          }
+          pagesClean = false;
+          break;
+        }
+        if (!isRecognizedLarkListEnvelope(atMeRaw)) {
+          pagesClean = false;
+          break;
+        }
+
+        let sawStrictlyOlder = false;
+        let sawAtOrAfter = false;
+        for (const row of extractLarkItems(atMeRaw)) {
+          const msg = normalizeLarkMessage(row);
+          if (!msg) continue;
+          if (prevAtMeCursor) {
+            if (prevAtMeCursor.ts > 0 && msg.create_time > 0 && msg.create_time < prevAtMeCursor.ts) {
+              sawStrictlyOlder = true;
+              continue;
+            }
+            if (isAtOrBeforeCursor(msg, prevAtMeCursor)) {
+              continue;
+            }
+          }
+          sawAtOrAfter = true;
+          collectedAtMe.set(msg.message_id, msg);
+        }
+
+        if (sawStrictlyOlder && !sawAtOrAfter) {
+          atMePendingPageToken = undefined;
+          break;
+        }
+
+        const pag = extractLarkPagination(atMeRaw);
+        if (pag.invalid || (pag.hasMore && pag.pageToken && seenTokens.has(pag.pageToken))) {
+          pagesClean = false;
+          break;
+        }
+        if (!pag.hasMore || !pag.pageToken) {
+          atMePendingPageToken = undefined;
+          break;
+        }
+        seenTokens.add(pag.pageToken);
+        pageToken = pag.pageToken;
+        if (page === MAX_CHAT_PAGES - 1) {
+          atMePendingPageToken = pag.pageToken;
+        }
+      }
+
+      if (pagesClean) {
+        atMeFetchOk = true;
+        const atMeMsgs = [...collectedAtMe.values()].sort((a, b) =>
+          compareMessageTuple(
+            { ts: a.create_time, msgId: a.message_id },
+            { ts: b.create_time, msgId: b.message_id },
+          ),
+        );
 
         for (const msg of atMeMsgs) {
           msg.is_at_me = true;
+          const entry: { msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' } = {
+            msg,
+            status: 'ok',
+          };
+          atMeEntries.push(entry);
+          const pendingBefore = ambiguousBatch.length;
           try {
-            if (await this.processMessage(msg, ambiguousBatch)) {
+            if (
+              await this.processMessage(msg, ambiguousBatch, (ok) => {
+                entry.status = ok ? 'ok' : 'failed';
+              })
+            ) {
               atMeCount++;
             }
-            if (msg.create_time > maxAtMe) maxAtMe = msg.create_time;
+            if (ambiguousBatch.length > pendingBefore) {
+              entry.status = 'deferred';
+            }
           } catch {
+            entry.status = 'failed';
             break;
           }
-        }
-        if (maxAtMe > prevAtMe) {
-          this.ports.setCursor(atMeCursorKey, String(maxAtMe), this.now());
         }
       }
     } catch {
@@ -1507,6 +1626,70 @@ export class FeishuSensor implements FreshnessProbe {
     }
 
     await this.flushAmbiguousBatch(ambiguousBatch);
+
+    // R33 P1-5 & P1-6: Commit `feishu:at_me:last_time` ONLY AFTER `flushAmbiguousBatch`, advancing
+    // solely across the longest contiguous prefix of `'ok'` messages (or preserving `resume_page_token` gap)!
+    if (atMeFetchOk) {
+      if (atMePendingPageToken) {
+        this.ports.setCursor(
+          atMeCursorKey,
+          formatChatCursor({
+            ts: prevAtMeCursor?.ts ?? 0,
+            msg_id: prevAtMeCursor?.msg_id,
+            last_ts_ids: prevAtMeCursor?.last_ts_ids,
+            resume_page_token: atMePendingPageToken,
+          }),
+          this.now(),
+        );
+      } else {
+        let contiguousMaxTs = prevAtMeCursor?.ts ?? 0;
+        let contiguousMsgId = prevAtMeCursor?.msg_id;
+        let boundaryIds = new Set<string>(
+          prevAtMeCursor?.last_ts_ids ?? (prevAtMeCursor?.msg_id ? [prevAtMeCursor.msg_id] : []),
+        );
+        let allSucceeded = true;
+        let anyAdvanced = false;
+
+        for (const e of atMeEntries) {
+          if (e.status !== 'ok') {
+            allSucceeded = false;
+            break;
+          }
+          const msgTs = e.msg.create_time;
+          const msgId = e.msg.message_id;
+          if (msgTs > contiguousMaxTs) {
+            contiguousMaxTs = msgTs;
+            contiguousMsgId = msgId;
+            boundaryIds = new Set([msgId]);
+            anyAdvanced = true;
+          } else if (msgTs === contiguousMaxTs && !boundaryIds.has(msgId)) {
+            boundaryIds.add(msgId);
+            contiguousMsgId = msgId;
+            anyAdvanced = true;
+          }
+        }
+
+        const nextResumeToken =
+          !allSucceeded && prevAtMeCursor?.resume_page_token
+            ? prevAtMeCursor.resume_page_token
+            : undefined;
+        const clearedResumeToken = Boolean(prevAtMeCursor?.resume_page_token) && !nextResumeToken;
+        const trimmedBoundaryIds = [...boundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
+
+        if (anyAdvanced || clearedResumeToken) {
+          const nextState: ChatCursorState = {
+            ts: contiguousMaxTs,
+            msg_id: contiguousMsgId,
+            last_ts_ids: trimmedBoundaryIds.length > 0 ? trimmedBoundaryIds : undefined,
+          };
+          if (nextResumeToken) {
+            nextState.resume_page_token = nextResumeToken;
+          }
+          this.ports.setCursor(atMeCursorKey, formatChatCursor(nextState), this.now());
+        }
+      }
+    }
+
     return { atMeCount, flaggedCount };
   }
 

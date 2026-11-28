@@ -311,6 +311,11 @@ export class SpyDb {
     this.ensureColumn('fingerprints', 'max_firing_at', 'INT DEFAULT 0');
     this.ensureColumn('fingerprints', 'max_recovered_at', 'INT DEFAULT 0');
 
+    // R33 P0-2: Backfill pre-R32 `fingerprints` rows whose `max_firing_at` / `max_recovered_at`
+    // defaulted to `0` on `ALTER TABLE ADD COLUMN` so out-of-order `RESOLVED` / `FIRING` guards
+    // work immediately on upgraded SQLite databases!
+    this.backfillFingerprintCausalTimestampsInTx();
+
     // R3-22: Backfill legacy Round 2 calibration-only ledger rows so they NEVER block real decisions!
     const calCandidates = this.db
       .prepare(
@@ -331,6 +336,116 @@ export class SpyDb {
 
     // R4-06: Backfill/release unique `idem_key` on pre-existing cancelled never-executed ledger rows!
     this.releaseCancelledNeverExecutedIdemKeysInTx();
+  }
+
+  private backfillFingerprintCausalTimestampsInTx(): void {
+    const candidates = this.db
+      .prepare(
+        `SELECT fp, payload, recovered_at, max_firing_at, max_recovered_at
+         FROM fingerprints
+         WHERE COALESCE(max_firing_at, 0) = 0
+            OR (recovered_at IS NOT NULL AND COALESCE(max_recovered_at, 0) = 0)`,
+      )
+      .all() as SqlRow[];
+    if (candidates.length === 0) return;
+
+    const maxAlertEvStmt = this.db.prepare(
+      `SELECT MAX(received_at) AS max_ts FROM events
+       WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ?`,
+    );
+    const maxRecEvStmt = this.db.prepare(
+      `SELECT MAX(received_at) AS max_ts FROM events
+       WHERE source = 'soc' AND kind = 'soc_recovered' AND fp = ?`,
+    );
+    const recEvByRuleSvcStmt = this.db.prepare(
+      `SELECT payload, received_at FROM events
+       WHERE source = 'soc' AND kind = 'soc_recovered'`,
+    );
+    const jobsByFpStmt = this.db.prepare(
+      `SELECT result FROM jobs WHERE scenario = 's2_soc' AND fp = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE fingerprints
+       SET max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
+           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
+       WHERE fp = ?`,
+    );
+
+    let cachedRecEvents: SqlRow[] | null = null;
+
+    for (const row of candidates) {
+      const fp = String(row.fp);
+      const payloadObj = safeJsonParse<Record<string, unknown> | null>(row.payload, null);
+      const payloadReceivedAt =
+        payloadObj && typeof payloadObj.received_at === 'number' && Number.isFinite(payloadObj.received_at)
+          ? payloadObj.received_at
+          : 0;
+      const alertEvRow = maxAlertEvStmt.get(fp) as SqlRow | undefined;
+      const alertEvMax = Number(alertEvRow?.max_ts ?? 0) || 0;
+
+      let jobFiringMax = 0;
+      let jobRecMax = 0;
+      for (const jRow of jobsByFpStmt.all(fp) as SqlRow[]) {
+        const resObj = safeJsonParse<Record<string, unknown> | null>(jRow.result, null);
+        const pw = resObj?.pending_work as Record<string, unknown> | undefined;
+        const pwAlert = pw?.alert as Record<string, unknown> | undefined;
+        const pwAt =
+          pwAlert && typeof pwAlert.received_at === 'number' && Number.isFinite(pwAlert.received_at)
+            ? pwAlert.received_at
+            : 0;
+        if (pw?.kind === 's2_soc_recovered' && pwAt > jobRecMax) {
+          jobRecMax = pwAt;
+        } else if (pw?.kind === 's2_soc' && pwAt > jobFiringMax) {
+          jobFiringMax = pwAt;
+        }
+      }
+
+      const nextMaxFiring = Math.max(
+        Number(row.max_firing_at ?? 0) || 0,
+        payloadReceivedAt,
+        alertEvMax,
+        jobFiringMax,
+      );
+
+      let nextMaxRecovered = Number(row.max_recovered_at ?? 0) || 0;
+      const recEvRow = maxRecEvStmt.get(fp) as SqlRow | undefined;
+      const recEvMax = Number(recEvRow?.max_ts ?? 0) || 0;
+      nextMaxRecovered = Math.max(nextMaxRecovered, recEvMax, jobRecMax);
+
+      if (nextMaxRecovered === 0 && row.recovered_at !== null && row.recovered_at !== undefined) {
+        const ruleId =
+          typeof payloadObj?.rule_id === 'string' ? payloadObj.rule_id.trim().toLowerCase() : '';
+        const svc =
+          typeof payloadObj?.service === 'string' ? payloadObj.service.trim().toLowerCase() : '';
+        if (ruleId && svc) {
+          if (cachedRecEvents === null) {
+            cachedRecEvents = recEvByRuleSvcStmt.all() as SqlRow[];
+          }
+          for (const ev of cachedRecEvents) {
+            const evP = safeJsonParse<Record<string, unknown> | null>(ev.payload, null);
+            const evRule = typeof evP?.rule_id === 'string' ? evP.rule_id.trim().toLowerCase() : '';
+            const evSvc = typeof evP?.service === 'string' ? evP.service.trim().toLowerCase() : '';
+            const evTs = Number(ev.received_at ?? evP?.received_at ?? 0) || 0;
+            if (evRule === ruleId && evSvc === svc && evTs > nextMaxRecovered) {
+              nextMaxRecovered = evTs;
+            }
+          }
+        }
+        const rawRecoveredAt = Number(row.recovered_at ?? 0) || 0;
+        if (
+          nextMaxRecovered === 0 &&
+          rawRecoveredAt > 0 &&
+          (nextMaxFiring === 0 ||
+            (rawRecoveredAt >= nextMaxFiring && rawRecoveredAt / Math.max(1, nextMaxFiring) < 1000))
+        ) {
+          nextMaxRecovered = rawRecoveredAt;
+        }
+      }
+
+      if (nextMaxFiring > 0 || nextMaxRecovered > 0) {
+        updateStmt.run(nextMaxFiring, nextMaxRecovered, fp);
+      }
+    }
   }
 
   private releaseCancelledNeverExecutedIdemKeysInTx(): number {
@@ -536,8 +651,9 @@ export class SpyDb {
     incomingPayload: Record<string, unknown> | null | undefined,
   ): { payloadJson: string | null; nextMaxFiring: number } {
     const existingPayload = existing?.payload;
+    // R33 P0-2: Use `||` (never `??`) so pre-R32 `max_firing_at = 0` always falls back to `payload.received_at`!
     const prevMaxFiring =
-      Number(existing?.max_firing_at ?? existingPayload?.received_at ?? 0) || 0;
+      Number(existing?.max_firing_at || 0) || Number(existingPayload?.received_at || 0) || 0;
     const incomingAt =
       incomingPayload && typeof incomingPayload.received_at === 'number'
         ? incomingPayload.received_at
@@ -546,12 +662,26 @@ export class SpyDb {
     if (!incomingPayload && !existingPayload) {
       return { payloadJson: null, nextMaxFiring };
     }
-    // R32 P0-4: Never allow an out-of-order OLDER firing (`incomingAt < prevMaxFiring`) to overwrite
-    // the episode's `received_at` while keeping `payload` completely free of synthetic internal keys!
-    const merged =
+    // R32 P0-4 & R33 P0-3: Never allow an out-of-order OLDER firing (`incomingAt < prevMaxFiring`) to overwrite
+    // the active episode's `received_at` or peak P0 / rate_per_min, while keeping `payload` free of synthetic keys!
+    const merged: Record<string, unknown> =
       incomingAt > 0 && prevMaxFiring > incomingAt && existingPayload
         ? { ...incomingPayload, ...existingPayload }
         : { ...(existingPayload ?? {}), ...(incomingPayload ?? {}) };
+    if (
+      existing &&
+      existing.recovered_at === null &&
+      existingPayload &&
+      incomingPayload &&
+      (typeof existingPayload.is_p0 === 'boolean' || typeof incomingPayload.is_p0 === 'boolean')
+    ) {
+      merged.is_p0 = Boolean(existingPayload.is_p0 || incomingPayload.is_p0);
+      if ('rate_per_min' in existingPayload || 'rate_per_min' in incomingPayload) {
+        const rA = typeof existingPayload.rate_per_min === 'number' ? existingPayload.rate_per_min : null;
+        const rB = typeof incomingPayload.rate_per_min === 'number' ? incomingPayload.rate_per_min : null;
+        merged.rate_per_min = rA !== null && rB !== null ? Math.max(rA, rB) : (rA ?? rB);
+      }
+    }
     return { payloadJson: JSON.stringify(merged), nextMaxFiring };
   }
 
@@ -597,13 +727,17 @@ export class SpyDb {
   ): ExtendedFingerprintRecord {
     return this.transaction(() => {
       const existing = this.getFingerprint(fp);
-      const merged =
+      const prevMaxFiring =
+        Number(existing?.max_firing_at || 0) || Number(existing?.payload?.received_at || 0) || 0;
+      const incomingAt =
+        payload && typeof payload.received_at === 'number' ? payload.received_at : 0;
+      const nextMaxFiring = Math.max(prevMaxFiring, incomingAt);
+      const payloadJson =
         payload !== undefined && payload !== null
-          ? this.mergeFiringPayload(existing, payload)
-          : {
-              payloadJson: existing?.payload ? JSON.stringify(existing.payload) : null,
-              nextMaxFiring: existing?.max_firing_at ?? 0,
-            };
+          ? JSON.stringify(payload)
+          : existing?.payload
+            ? JSON.stringify(existing.payload)
+            : null;
       this.db
         .prepare(
           `INSERT INTO fingerprints
@@ -624,7 +758,7 @@ export class SpyDb {
              max_firing_at = MAX(COALESCE(fingerprints.max_firing_at, 0), excluded.max_firing_at)
            WHERE fingerprints.inflight_job IS NULL`,
         )
-        .run(fp, scenario, groupUntil, now, now, merged.payloadJson, merged.nextMaxFiring);
+        .run(fp, scenario, groupUntil, now, now, payloadJson, nextMaxFiring);
       return this.getFingerprint(fp)!;
     });
   }

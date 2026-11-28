@@ -850,6 +850,9 @@ class DualTrackPipeline:
         self._unwritten_transcripts: deque[dict[str, Any]] = deque()
         self._unsent_transcripts: deque[dict[str, Any]] = deque()
         self._had_partial_write = False
+        self._rollback_size: Optional[int] = None
+        self._dropped_asr_utterances = 0
+        self._saw_speech = False
         self._worker_progress_seq = 0
 
     def _active_alert_locked(self) -> Optional[str]:
@@ -1039,7 +1042,7 @@ class DualTrackPipeline:
         return self._sync_ear_status()
 
     def _flush_unwritten_transcripts_to_disk(self) -> bool:
-        """Attempt to persist buffered turns atomically, rolling back partial file appends or isolating partial pipe prefixes (R30 P0-6, R31 P1-3/P1-4, R32 P1-9)."""
+        """Attempt to persist buffered turns atomically, rolling back partial file appends or isolating partial pipe prefixes (R30 P0-6, R31 P1-3/P1-4, R32 P1-9, R33 P1-9)."""
         with self._io_lock:
             if not self._unwritten_transcripts:
                 return True
@@ -1048,27 +1051,46 @@ class DualTrackPipeline:
             wrote_any = False
             try:
                 is_real_path = isinstance(self.transcript_path, Path)
-                if is_real_path and self.transcript_path.is_file():
-                    orig_size = self.transcript_path.stat().st_size
+                if self._had_partial_write and is_real_path and self._rollback_size is not None:
+                    try:
+                        if self.transcript_path.is_file():
+                            os.truncate(self.transcript_path, self._rollback_size)
+                        self._had_partial_write = False
+                        self._rollback_size = None
+                    except Exception:
+                        pass
+                if is_real_path:
+                    if self.transcript_path.is_file():
+                        orig_size = self.transcript_path.stat().st_size
+                    elif not self.transcript_path.exists():
+                        # R33 P1-9: Absent file created during append has logical original size 0!
+                        orig_size = 0
                 with self.transcript_path.open("a", encoding="utf-8") as fh:
                     wrote_any = True
-                    if self._had_partial_write and orig_size is None:
+                    if self._had_partial_write:
                         fh.write("\n")
                     for pending in batch:
                         fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
                     fh.flush()
                 self._had_partial_write = False
+                self._rollback_size = None
                 for _ in range(len(batch)):
                     self._unwritten_transcripts.popleft()
                 return True
             except Exception as exc:
                 if orig_size is not None:
                     try:
-                        os.truncate(self.transcript_path, orig_size)
+                        if orig_size == 0 and isinstance(self.transcript_path, Path):
+                            os.truncate(self.transcript_path, 0)
+                        else:
+                            os.truncate(self.transcript_path, orig_size)
                         self._had_partial_write = False
+                        self._rollback_size = None
                     except Exception:
                         if wrote_any:
                             self._had_partial_write = True
+                            if self._rollback_size is None:
+                                self._rollback_size = orig_size
                 elif wrote_any:
                     self._had_partial_write = True
                 with self._lock:
@@ -1114,9 +1136,10 @@ class DualTrackPipeline:
         with self._lock:
             has_buf = any(b.started_at_s is not None and len(b.pcm) > 0 for b in self._buffers.values())
             has_storage_err = self._storage_error is not None
+            has_asr_drop = self._dropped_asr_utterances > 0 or self._asr_error is not None
         with self._io_lock:
             has_unwritten = len(self._unwritten_transcripts) > 0
-        return has_buf or has_storage_err or has_unwritten
+        return has_buf or has_storage_err or has_unwritten or has_asr_drop
 
     def record_them_frame_arrival(self, timestamp_s: float) -> None:
         """Sole owner of the monotonic `Them` capture arrival heartbeat (P0-11, R3-27)."""
@@ -1190,18 +1213,26 @@ class DualTrackPipeline:
                     self._me_failed_at_s = None
                     should_sync = True
 
+            if is_speech:
+                self._saw_speech = True
+
             # R27 P0-2 & R28 P1-3: Observe BOTH `them` and `me` tracks in `silence_monitor`,
             # gating `me` on VAD `is_speech` so continuous local speech keeps the meeting alive
             # while quiet ambient microphone hum (e.g. RMS ~0.002 non-speech) NEVER prevents
             # automatic 120s post-call termination!
             effective_silence_rms = (rms if is_speech else 0.0) if track == "me" else rms
-            # R32 P1-10: Never auto-end a scheduled meeting from silent `me` frames when `them` system-audio
-            # capture has terminally failed (or never delivered a single frame) and zero speech was ever heard!
+            # R32 P1-10 & R33 P1-8: Never auto-end a scheduled meeting from silent `me` frames when `them` system-audio
+            # capture has terminally failed / faulted / never delivered frames, OR when zero speech was ever heard
+            # (preventing a non-speech `them` background hiss frame at amplitude=100 from disabling the guard)!
             suppress_dead_them_silence = (
                 track == "me"
                 and effective_silence_rms < self.silence_monitor.threshold
-                and not self.silence_monitor._saw_audio
-                and (self._them_terminal or self._last_them_frame_at_s is None)
+                and (
+                    self._them_terminal
+                    or self._them_health_error is not None
+                    or self._last_them_frame_at_s is None
+                    or not self._saw_speech
+                )
             )
             if not suppress_dead_them_silence and self.silence_monitor.observe(effective_silence_rms, timestamp_s):
                 silence_ended = True
@@ -1269,10 +1300,12 @@ class DualTrackPipeline:
         try:
             asr_result = self.asr.transcribe(audio_bytes, SAMPLE_RATE)
         except Exception as exc:
-            # R27 P1-10: Surface ASR dependency/model/runtime failures via `ear_alert` instead of discarding speech silently!
+            # R27 P1-10 & R33 P1-7: Surface ASR failures via `ear_alert` AND count dropped utterances so
+            # `shutdown()` sets `partial_shutdown = True` (exit code 2) instead of reporting a clean capture!
             alert_msg = f"本地语音识别(ASR)异常：{exc}"
             with self._lock:
                 self._asr_error = alert_msg
+                self._dropped_asr_utterances += 1
             self._sync_ear_status()
             return None
 

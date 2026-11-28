@@ -769,21 +769,42 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       return null;
     }
 
-    const alert =
-      pendingSocAlerts.get(fp) ??
-      (persistedPayload && typeof persistedPayload.rule_id === 'string'
-        ? (persistedPayload as unknown as ParsedSocAlert)
-        : undefined);
-    if (!alert) {
-      gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
-      return null;
-    }
-
     const fpRec = db.getFingerprint(fp);
     if (fpRec?.recovered_at !== null && fpRec?.recovered_at !== undefined) {
       gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
       return null;
     }
+
+    // R33 P0-3: Authoritative SQLite payload takes precedence over any out-of-order in-memory cache entry,
+    // while preserving peak P0 / rate_per_min within the active episode!
+    const dbAlert =
+      fpRec?.payload && typeof fpRec.payload.rule_id === 'string'
+        ? (fpRec.payload as unknown as ParsedSocAlert)
+        : undefined;
+    const jobAlert =
+      persistedPayload && typeof persistedPayload.rule_id === 'string'
+        ? (persistedPayload as unknown as ParsedSocAlert)
+        : undefined;
+    const memAlert = pendingSocAlerts.get(fp);
+    const candidates = [dbAlert, jobAlert, memAlert].filter(
+      (a): a is ParsedSocAlert => a !== undefined,
+    );
+    if (candidates.length === 0) {
+      gate.releaseSingleFlight(fp, jobId, 0, now(), episodeGen);
+      return null;
+    }
+    const alert = candidates.reduce((best, cur) => {
+      const base = cur.received_at > best.received_at ? cur : best;
+      const maxRate =
+        best.rate_per_min !== null && cur.rate_per_min !== null
+          ? Math.max(best.rate_per_min, cur.rate_per_min)
+          : (best.rate_per_min ?? cur.rate_per_min);
+      return {
+        ...base,
+        is_p0: Boolean(best.is_p0 || cur.is_p0),
+        rate_per_min: maxRate,
+      };
+    });
 
     const isP0 =
       alert.is_p0 ||
@@ -2131,9 +2152,16 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               recoveryJobs: Array<{ jobId: string; fp: string; work: PendingJobWork }>;
               invalidatedCards: Card[];
             }
-          | { kind: 'claim'; fp: string; jobId: string; episodeGen: number; work: PendingJobWork }
-          | { kind: 'merge'; hits: number }
-          | { kind: 'wait'; fp: string };
+          | {
+              kind: 'claim';
+              fp: string;
+              jobId: string;
+              episodeGen: number;
+              work: PendingJobWork;
+              effectiveAlert: ParsedSocAlert;
+            }
+          | { kind: 'merge'; fp: string; hits: number; effectiveAlert: ParsedSocAlert }
+          | { kind: 'wait'; fp: string; effectiveAlert: ParsedSocAlert };
 
         const txOutcome = db.transaction((): SocTxOutcome => {
           const targetFps = alert.recovered
@@ -2166,9 +2194,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             for (const targetFp of targetFps) {
               const preRec = db.getFingerprint(targetFp);
               const firingReceivedAt =
-                Number(preRec?.max_firing_at ?? preRec?.payload?.received_at ?? 0) || 0;
-              // R31 P0-5 & R32 P0-4: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
-              // to cancel or collapse a newer active firing episode!
+                Number(preRec?.max_firing_at || 0) || Number(preRec?.payload?.received_at || 0) || 0;
+              // R31 P0-5, R32 P0-4 & R33 P0-2: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
+              // to cancel or collapse a newer active firing episode (including upgraded pre-R32 rows where `max_firing_at` was 0)!
               if (
                 preRec &&
                 preRec.recovered_at === null &&
@@ -2270,13 +2298,19 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             now: ts,
           });
 
+          const latestFpPayload = db.getFingerprint(rawFp)?.payload;
+          const effectiveAlert =
+            latestFpPayload && typeof latestFpPayload.rule_id === 'string'
+              ? (latestFpPayload as unknown as ParsedSocAlert)
+              : alert;
+
           if (decision.action === 'claim') {
             const work: PendingJobWork = {
               kind: 's2_soc',
               fp: rawFp,
               episodeGen: decision.episodeGen,
               mergedHits: decision.hits,
-              alert,
+              alert: effectiveAlert,
             };
             db.createJob({
               id: decision.jobId,
@@ -2298,18 +2332,46 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               jobId: decision.jobId,
               episodeGen: decision.episodeGen,
               work,
+              effectiveAlert,
             };
           }
           if (decision.action === 'merge') {
-            return { kind: 'merge', hits: decision.hits };
+            return { kind: 'merge', fp: rawFp, hits: decision.hits, effectiveAlert };
           }
-          return { kind: 'wait', fp: rawFp };
+          return { kind: 'wait', fp: rawFp, effectiveAlert };
         });
 
         if (txOutcome.kind === 'duplicate' || txOutcome.kind === 'wait') {
           if (txOutcome.kind === 'wait') {
             recoveredAlertFps.delete(txOutcome.fp);
-            pendingSocAlerts.set(txOutcome.fp, alert);
+            pendingSocAlerts.set(txOutcome.fp, txOutcome.effectiveAlert);
+          }
+          return;
+        }
+
+        if (txOutcome.kind === 'merge') {
+          recoveredAlertFps.delete(txOutcome.fp);
+          pendingSocAlerts.set(txOutcome.fp, txOutcome.effectiveAlert);
+          const openSocCards = db.findOpenCardsByAlertFp(rawFp);
+          for (const card of openSocCards) {
+            const existingLines = [...card.lines];
+            const mergeSuffix = `（+${txOutcome.hits} 已合并）`;
+            if (existingLines[0] && !existingLines[0].includes('已合并')) {
+              existingLines[0] = `${existingLines[0]}${mergeSuffix}`;
+            } else if (existingLines[0]) {
+              existingLines[0] = existingLines[0].replace(/（\+\d+ 已合并）/, mergeSuffix);
+            }
+            cards.upsertSync({
+              thread_key: card.thread_key,
+              job_id: card.job_id,
+              type: card.type,
+              channel: card.channel,
+              lines: existingLines,
+              buttons: card.buttons,
+              links: card.links,
+              codex_thread: card.codex_thread,
+              detail: { ...card.detail, merged_hits: txOutcome.hits },
+            });
           }
           return;
         }
@@ -2346,7 +2408,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
         if (txOutcome.kind === 'claim') {
           recoveredAlertFps.delete(txOutcome.fp);
-          pendingSocAlerts.set(txOutcome.fp, alert);
+          pendingSocAlerts.set(txOutcome.fp, txOutcome.effectiveAlert);
           persistAndEnqueueJob({
             id: txOutcome.jobId,
             lane: 'fix',
@@ -2358,30 +2420,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             skipCreate: true,
           });
           return;
-        }
-
-        if (txOutcome.kind === 'merge') {
-          const openSocCards = db.findOpenCardsByAlertFp(rawFp);
-          for (const card of openSocCards) {
-            const existingLines = [...card.lines];
-            const mergeSuffix = `（+${txOutcome.hits} 已合并）`;
-            if (existingLines[0] && !existingLines[0].includes('已合并')) {
-              existingLines[0] = `${existingLines[0]}${mergeSuffix}`;
-            } else if (existingLines[0]) {
-              existingLines[0] = existingLines[0].replace(/（\+\d+ 已合并）/, mergeSuffix);
-            }
-            cards.upsertSync({
-              thread_key: card.thread_key,
-              job_id: card.job_id,
-              type: card.type,
-              channel: card.channel,
-              lines: existingLines,
-              buttons: card.buttons,
-              links: card.links,
-              codex_thread: card.codex_thread,
-              detail: { ...card.detail, merged_hits: txOutcome.hits },
-            });
-          }
         }
       },
       onMeegoPush: async (push) => {

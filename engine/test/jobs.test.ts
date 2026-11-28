@@ -17215,3 +17215,404 @@ test('Round 32: blocks Markdown Error prose, 0/No alerts resolved, English Error
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Round 33: blocks No active incidents resolved, pre-R32 SQLite migration regression, out-of-order group_wait P0 downgrade, empty Error newline capture, multi-page @me loss, and failed triage @me cursor skip', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r33-'));
+  try {
+    const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
+    const { parseSocAlertMessage, FeishuSensor } = await import('../src/sensors/feishu.js');
+    const { createSpyRuntime } = await import('../src/main.js');
+    const { SpyDb } = await import('../src/db.js');
+    const { DatabaseSync } = await import('node:sqlite');
+    const defaultTriggers = defaultTriggersConfig();
+
+    const makeSocMsg = (id: string, text: string, create_time = 1_700_000_000_000) => ({
+      message_id: id,
+      chat_id: 'oc_alert_r33',
+      chat_type: 'group',
+      sender_id: 'ou_soc',
+      sender_type: 'user',
+      text,
+      mentions: [] as string[],
+      create_time,
+    });
+
+    // 1) R33 P0-1 & P1-4:
+    // - `Status: No active incidents have been resolved` MUST stay `recovered: false, is_p0: true`!
+    // - Empty `Error:` followed by `Status: RESOLVED` MUST yield `error: ""` and `recovered: true` (even with legacy `\s*(.+)` regex)!
+    const falseRecActive = parseSocAlertMessage(
+      makeSocMsg(
+        'om_r33_p01',
+        'Rule: RC_BLOCK_LOGIN\nService: auth\nError: TimeoutError: downstream\nStatus: No active incidents have been resolved',
+      ),
+      defaultTriggers.soc,
+    );
+    assert.equal(falseRecActive.recovered, false, 'R33 P0-1: No active incidents have been resolved MUST NOT recover');
+    assert.equal(falseRecActive.is_p0, true);
+
+    const trueRecNoActive = parseSocAlertMessage(
+      makeSocMsg('om_r33_ctrl1', 'Rule: RC_BLOCK_LOGIN\nService: auth\nStatus: RESOLVED (no active alerts)'),
+      defaultTriggers.soc,
+    );
+    assert.equal(trueRecNoActive.recovered, true);
+
+    const emptyErrNewline = parseSocAlertMessage(
+      makeSocMsg('om_r33_p14', 'Rule: RC_BLOCK_LOGIN\nService: auth\nError:\nStatus: RESOLVED'),
+      {
+        ...defaultTriggers.soc,
+        parser: {
+          ...defaultTriggers.soc.parser,
+          error: '(?:错误|异常|error|errors|err)[*_`]*\\s*[:：][*_`]*\\s*(.+)',
+        },
+      },
+    );
+    assert.equal(emptyErrNewline.recovered, true);
+    assert.equal(emptyErrNewline.error, '', 'R33 P1-4: empty Error line MUST NOT capture next line Status: RESOLVED');
+
+    // 2) R33 P0-2: Pre-R32 database upgrade migration (simulated by dropping `max_firing_at` & `max_recovered_at`)!
+    {
+      const migDir = join(tmp, 'r33-mig');
+      mkdirSync(migDir, { recursive: true });
+      const migDbPath = join(migDir, 'mig.db');
+      const trigMig = {
+        ...defaultTriggers,
+        soc: { ...defaultTriggers.soc, chats: ['oc_alert_r33'], group_wait_s: 0, cooldown_min: 60 },
+      };
+
+      const makeMigRt = () =>
+        createSpyRuntime({
+          stateDir: migDir,
+          dbPath: migDbPath,
+          repos: {
+            ...defaultReposConfig(),
+            services: [
+              {
+                id: 'auth-svc',
+                repo: tmp,
+                match: { soc_rules: ['RC_BLOCK_*'], alert_services: ['auth'] },
+                test_cmd: 'true',
+                focused_test_cmd: 'true',
+              },
+            ],
+          },
+          triggers: trigMig,
+          notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+          codexRunner: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'skip' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+        });
+
+      let feedItems: Array<Record<string, unknown>> = [
+        // Row A: active after FIRING@300
+        {
+          message_id: 'om_mig_a_fire300',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '300',
+          body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_A\nService: auth\nError: TimeoutError: a\nStatus: FIRING' }) },
+        },
+        // Row B: closed after FIRING@100 -> RESOLVED@300 (also using empty Error:\nStatus: RESOLVED!)
+        {
+          message_id: 'om_mig_b_fire100',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '100',
+          body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_B\nService: auth\nError: TimeoutError: b\nStatus: FIRING' }) },
+        },
+      ];
+
+      const makeCmdForFeed = (): CommandRunner => ({
+        async run(_bin, args) {
+          if (args.includes('+chat-list')) {
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [{ chat_id: 'oc_alert_r33', chat_type: 'group', name: 'SOC' }] } }), stderr: '' };
+          }
+          if (args.includes('+chat-messages-list') || args.includes('+chat-messages')) {
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: feedItems } }), stderr: '' };
+          }
+          return { code: 0, stdout: '{}', stderr: '' };
+        },
+      });
+
+      const rt1 = createSpyRuntime({
+        stateDir: migDir,
+        dbPath: migDbPath,
+        repos: {
+          ...defaultReposConfig(),
+          services: [
+            { id: 'auth-svc', repo: tmp, match: { soc_rules: ['RC_BLOCK_*'], alert_services: ['auth'] }, test_cmd: 'true', focused_test_cmd: 'true' },
+          ],
+        },
+        triggers: trigMig,
+        commandRunner: makeCmdForFeed(),
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'skip' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+      });
+      await rt1.feishuSensor.poll();
+      await rt1.flushPending();
+      feedItems = [
+        {
+          message_id: 'om_mig_b_rec300',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '300',
+          body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_B\nService: auth\nError:\nStatus: RESOLVED' }) },
+        },
+      ];
+      await rt1.feishuSensor.poll();
+      await rt1.flushPending();
+      await rt1.stop();
+
+      // Drop `max_firing_at` & `max_recovered_at` to simulate a real pre-R32 database on disk!
+      const rawSql = new DatabaseSync(migDbPath);
+      rawSql.exec('ALTER TABLE fingerprints DROP COLUMN max_firing_at; ALTER TABLE fingerprints DROP COLUMN max_recovered_at;');
+      rawSql.close();
+
+      // Reopen with SpyRuntime (runs migration backfill) and deliver stale `RESOLVED@200` to A and stale `FIRING@200` to B!
+      feedItems = [
+        {
+          message_id: 'om_mig_a_stale_rec200',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '200',
+          body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_A\nService: auth\nError: TimeoutError: a\nStatus: RESOLVED' }) },
+        },
+        {
+          message_id: 'om_mig_b_stale_fire200',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '200',
+          body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_B\nService: auth\nError: TimeoutError: b\nStatus: FIRING' }) },
+        },
+      ];
+      void makeMigRt;
+      const rt2 = createSpyRuntime({
+        stateDir: migDir,
+        dbPath: migDbPath,
+        repos: {
+          ...defaultReposConfig(),
+          services: [
+            { id: 'auth-svc', repo: tmp, match: { soc_rules: ['RC_BLOCK_*'], alert_services: ['auth'] }, test_cmd: 'true', focused_test_cmd: 'true' },
+          ],
+        },
+        triggers: trigMig,
+        commandRunner: makeCmdForFeed(),
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'skip' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+      });
+      try {
+        // Clear chat cursor so out-of-order timestamp 200 messages are fed into SOC handler
+        rt2.db.setCursor('feishu:chat:oc_alert_r33', '0', Date.now());
+        await rt2.feishuSensor.poll();
+        await rt2.flushPending();
+        const fps = rt2.db.listAllJobsByStates(['queued', 'running', 'reported', 'done']);
+        void fps;
+        const fpA = rt2.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_A', service: 'auth', error: 'TimeoutError: a' });
+        const fpB = rt2.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_B', service: 'auth', error: 'TimeoutError: b' });
+        assert.equal(rt2.db.getFingerprint(fpA)?.recovered_at, null, 'R33 P0-2: upgraded active FIRING@300 MUST NOT close on stale RESOLVED@200');
+        assert.notEqual(rt2.db.getFingerprint(fpB)?.recovered_at, null, 'R33 P0-2: upgraded closed RESOLVED@300 MUST NOT reopen on stale FIRING@200');
+        assert.equal(rt2.db.getFingerprint(fpB)?.episode_gen, 1);
+      } finally {
+        await rt2.stop();
+      }
+      // Verify SpyDb direct import kept used
+      assert.equal(typeof SpyDb, 'function');
+    }
+
+    // 3) R33 P0-3: Within one 45s group_wait, `DB_LATENCY@300 (Rate: 150, is_p0=true)` -> `DB_LATENCY@100 (Rate: 1, is_p0=false)`
+    // MUST dispatch `{received_at: 300, rate_per_min: 150, is_p0: true}` on channel `interrupt`!
+    {
+      let nowVal = 1_000_000;
+      const gwDir = join(tmp, 'r33-gw');
+      mkdirSync(gwDir, { recursive: true });
+      let gwItems: Array<Record<string, unknown>> = [
+        {
+          message_id: 'om_gw_300',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '300',
+          body: { content: JSON.stringify({ text: 'Rule: DB_LATENCY\nService: auth\nError: SlowQuery: p99\nRate: 150/min\nStatus: FIRING' }) },
+        },
+        {
+          message_id: 'om_gw_100',
+          chat_id: 'oc_alert_r33',
+          sender: { id: 'ou_soc', sender_type: 'user' },
+          create_time: '100',
+          body: { content: JSON.stringify({ text: 'Rule: DB_LATENCY\nService: auth\nError: SlowQuery: p99\nRate: 1/min\nStatus: FIRING' }) },
+        },
+      ];
+      const rtGw = createSpyRuntime({
+        stateDir: gwDir,
+        dbPath: ':memory:',
+        now: () => nowVal,
+        repos: {
+          ...defaultReposConfig(),
+          services: [
+            { id: 'auth-svc', repo: tmp, match: { soc_rules: ['DB_*'], alert_services: ['auth'] }, test_cmd: 'true', focused_test_cmd: 'true' },
+          ],
+        },
+        triggers: {
+          ...defaultTriggers,
+          active_hours: { workday: '09:00-21:00', p0_only_outside: true, timezone: 'UTC' },
+          soc: { ...defaultTriggers.soc, chats: ['oc_alert_r33'], group_wait_s: 45 },
+        },
+        commandRunner: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [{ chat_id: 'oc_alert_r33', chat_type: 'group', name: 'SOC' }] } }), stderr: '' };
+            }
+            if (args.includes('+chat-messages-list') || args.includes('+chat-messages')) {
+              const out = gwItems;
+              gwItems = [];
+              return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: out } }), stderr: '' };
+            }
+            return { code: 0, stdout: '{}', stderr: '' };
+          },
+        },
+        notifier: { async sendInterruptCard() { return { messageId: 'm_int' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'skip' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+      });
+      let observedAlert: unknown = null;
+      let observedChannel = '';
+      rtGw.fixRunner.runSocAlert = async (alertArg, optsArg) => {
+        observedAlert = alertArg;
+        observedChannel = optsArg.channel ?? '';
+        return { status: 'unmatched_repo', job_id: optsArg.jobId ?? 'job_gw', thread_key: `soc:${optsArg.fp}` };
+      };
+      try {
+        await rtGw.feishuSensor.poll();
+        nowVal += 46_000;
+        await rtGw.tick();
+        await rtGw.flushPending();
+        assert.equal(observedChannel, 'interrupt', 'R33 P0-3: P0 burst MUST route to interrupt, never digest');
+        assert.equal((observedAlert as { received_at?: number })?.received_at, 300_000);
+        assert.equal((observedAlert as { rate_per_min?: number })?.rate_per_min, 150);
+        assert.equal((observedAlert as { is_p0?: boolean })?.is_p0, true);
+      } finally {
+        await rtGw.stop();
+      }
+    }
+
+    // 4) R33 P1-5 & P1-6:
+    // - P1-5: Fail `+chat-list`, return 20 newer mentions on `--is-at-me` page 1 (`has_more:true, page_token:'p2'`)
+    //   and 1 older mention on page 2 -> page-2 mention MUST be delivered!
+    // - P1-6: Ambiguous mention at `t1` + clear question at `t2` when first triage fails -> `t1` MUST retry & deliver on next poll!
+    {
+      const cursors = new Map<string, string>();
+      const deliveredIds: string[] = [];
+      let triageShouldFail = true;
+      let mode: 'p15' | 'p16' = 'p15';
+
+      const page1Items = Array.from({ length: 20 }, (_, i) => ({
+        message_id: `om_p1_${i}`,
+        chat_id: 'oc_grp',
+        chat_type: 'group',
+        sender: { id: 'ou_colleague', sender_type: 'user' },
+        create_time: String(2000 + i),
+        body: { content: JSON.stringify({ text: `问题 ${i} 怎么处理？` }) },
+      }));
+      const page2Items = [
+        {
+          message_id: 'om_p2_older',
+          chat_id: 'oc_grp',
+          chat_type: 'group',
+          sender: { id: 'ou_colleague', sender_type: 'user' },
+          create_time: '1500',
+          body: { content: JSON.stringify({ text: '第二页较早的提问怎么处理？' }) },
+        },
+      ];
+
+      const sensor = new FeishuSensor({
+        triggers: { ...defaultTriggers, feishu: { ...defaultTriggers.feishu, at_me_sweep_s: 1 } },
+        selfUserId: 'ou_me',
+        now: () => Date.now(),
+        codex: {
+          async exec<T = unknown>() {
+            if (triageShouldFail) {
+              return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'triage timeout' };
+            }
+            return {
+              ok: true,
+              threadId: 't',
+              rawText: '{}',
+              output: {
+                items: [{ ext_id: 'om_ambig_t1', intent: 'question', urgency: 1, needs_reply: true }],
+              } as unknown as T,
+            };
+          },
+          async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; },
+        },
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return { code: 1, stdout: '', stderr: 'chat-list down' };
+            }
+            if (args.includes('+messages-search')) {
+              if (mode === 'p15') {
+                const tokIdx = args.indexOf('--page-token');
+                const tok = tokIdx >= 0 ? args[tokIdx + 1] : '';
+                if (tok === 'p2') {
+                  return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: page2Items } }), stderr: '' };
+                }
+                return { code: 0, stdout: JSON.stringify({ data: { has_more: true, page_token: 'p2', items: page1Items } }), stderr: '' };
+              }
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      {
+                        message_id: 'om_ambig_t1',
+                        chat_id: 'oc_grp',
+                        chat_type: 'group',
+                        sender: { id: 'ou_colleague', sender_type: 'user' },
+                        create_time: '3000',
+                        body: { content: JSON.stringify({ text: '今天下午三点开会' }) },
+                      },
+                      {
+                        message_id: 'om_q_t2',
+                        chat_id: 'oc_grp',
+                        chat_type: 'group',
+                        sender: { id: 'ou_colleague', sender_type: 'user' },
+                        create_time: '3100',
+                        body: { content: JSON.stringify({ text: '这个接口好了吗？' }) },
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: () => {},
+          onMeegoPush: () => {},
+          onReplyMessage: (ev) => { deliveredIds.push(ev.message_id); },
+        },
+      });
+
+      (sensor as unknown as { lastAtMeSweepAt: number }).lastAtMeSweepAt = 0;
+      await sensor.poll();
+      assert.equal(deliveredIds.includes('om_p2_older'), true, 'R33 P1-5: page-2 @me mention MUST be delivered');
+
+      mode = 'p16';
+      triageShouldFail = true;
+      (sensor as unknown as { lastAtMeSweepAt: number }).lastAtMeSweepAt = 0;
+      await sensor.poll();
+      assert.equal(deliveredIds.includes('om_q_t2'), true);
+      assert.equal(deliveredIds.includes('om_ambig_t1'), false);
+
+      triageShouldFail = false;
+      (sensor as unknown as { lastAtMeSweepAt: number }).lastAtMeSweepAt = 0;
+      await sensor.poll();
+      assert.equal(deliveredIds.includes('om_ambig_t1'), true, 'R33 P1-6: failed @me triage at t1 MUST retry & deliver once triage recovers');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
