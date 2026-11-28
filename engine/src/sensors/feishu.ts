@@ -738,9 +738,10 @@ export function parseSocAlertMessage(
     /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景|告警)?)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    // R33 P0-1: Catch `<No|None|0|Zero> [active/open/...] <incidents/alerts/...> [have been/were/...] <resolved|recovered>`
-    // (e.g. `No active incidents have been resolved`) while STILL allowing `RESOLVED (no active alerts)` and `No active alerts; RESOLVED`!
-    /\b(?:no|none|0|zero)\s+(?:(?!and\b|or\b|so\b|but\b|status\b|state\b)[a-z0-9_]+\s+){0,4}(?:(?:have|has|had|will|would|can|could|should|may|might|must|were|was|are|is|be|been|being|got|get|yet|ever|fully|completely|successfully)\s+)*(?:resolved|recovered|ok|normal)\b/i.test(
+    // R33 P0-1 & R34 P0-1: Catch `<No|None|0|Zero> <intra-clause subject including prepositional/hyphenated phrases> <resolved|recovered|ok|normal>`
+    // (e.g. `No active incidents in us-east-1 have been resolved`) while STILL allowing `RESOLVED (no active alerts)`,
+    // `No active alerts; RESOLVED`, `No active alerts (RESOLVED)`, and `No active alerts - RESOLVED`!
+    /\b(?:no|none|0|zero)\s+(?:(?!(?:and|or|but|so|status|state)\b|\s[-—–]\s)[^,，;；。.!！?？()（）|:：\r\n]){0,120}\b(?:resolved|recovered|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
     /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:no|0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
@@ -1066,23 +1067,100 @@ export class FeishuSensor implements FreshnessProbe {
    *   or verified `has_more === false`!).
    * - Throws on invalid/missing/repeated `page_token` when `has_more === true` so `pollChats` preserves the cursor!
    */
+  private isExplicitPageTokenRejection(errMsg: string, rawPayload?: unknown): boolean {
+    const authTokenPattern =
+      /\b(?:access|refresh|tenant_access|user_access|app_access|bearer|auth)[_ -]?token\b/i;
+    const explicitPageTokenErr =
+      /(?:invalid|expired|illegal|bad|unknown|malformed|stale|outdated|rejected|unrecognized)[^\n]{0,40}\b(?:page[_ -]?token|pageToken|cursor|pagination[_ -]?token)\b|\b(?:page[_ -]?token|pageToken|cursor|pagination[_ -]?token)\b[^\n]{0,40}(?:invalid|expired|illegal|bad|unknown|malformed|stale|outdated|rejected|unrecognized)|\b(?:invalid|expired|illegal|bad|malformed)\s+token\b/i;
+    const matches = (text: string): boolean => {
+      if (!text || authTokenPattern.test(text)) return false;
+      return explicitPageTokenErr.test(text);
+    };
+    if (matches(errMsg)) return true;
+    if (rawPayload && typeof rawPayload === 'object') {
+      const obj = rawPayload as Record<string, unknown>;
+      const errObj =
+        obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null;
+      const dataObj =
+        obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+      const textParts = [
+        obj.msg,
+        obj.message,
+        typeof obj.error === 'string' ? obj.error : undefined,
+        errObj?.message,
+        errObj?.msg,
+        dataObj?.msg,
+        dataObj?.message,
+      ]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .join(' ');
+      if (matches(textParts)) return true;
+    }
+    return false;
+  }
+
   private async fetchIncrementalChatMessages(
     chat: FeishuChatSummary,
     prevCursor: ChatCursorState | null,
-  ): Promise<{ messages: FeishuRawMessage[]; pendingPageToken?: string }> {
+  ): Promise<{ messages: FeishuRawMessage[]; pendingPageToken?: string; resetExpiredToken?: boolean }> {
     const collected: FeishuRawMessage[] = [];
-    let pageToken: string | null = prevCursor?.resume_page_token ?? null;
+    let savedResumeToken = prevCursor?.resume_page_token ?? null;
+    let pageToken: string | null = savedResumeToken;
     const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
     let pendingPageToken: string | undefined;
+    let resetExpiredToken = false;
 
     for (let page = 0; page < MAX_CHAT_PAGES; page++) {
       const args = ['im', '+chat-messages-list', '--chat-id', chat.chat_id, '--json'];
       if (pageToken) {
         args.push('--page-token', pageToken);
       }
-      const raw = await this.runLarkCli(args);
+      let raw: unknown;
+      try {
+        raw = await this.runLarkCli(args);
+      } catch (cliErr) {
+        const canReset = !(
+          cliErr instanceof LarkCliError &&
+          (cliErr.kind === 'invalid_json' || cliErr.kind === 'timeout')
+        );
+        const diag =
+          cliErr instanceof LarkCliError
+            ? cliErr.diagnostic
+            : cliErr instanceof Error
+              ? cliErr.message
+              : String(cliErr);
+        // R34 P1-2: Reset expired/invalid `resume_page_token` on `page === 0` and rescan from page 1!
+        if (
+          page === 0 &&
+          savedResumeToken &&
+          !resetExpiredToken &&
+          canReset &&
+          this.isExplicitPageTokenRejection(diag)
+        ) {
+          savedResumeToken = null;
+          pageToken = null;
+          seenTokens.clear();
+          resetExpiredToken = true;
+          page = -1;
+          continue;
+        }
+        throw cliErr;
+      }
       // R3-11: Validate EVERY lark-cli envelope before accepting items or advancing cursor!
       if (!isRecognizedLarkListEnvelope(raw)) {
+        if (
+          page === 0 &&
+          savedResumeToken &&
+          !resetExpiredToken &&
+          this.isExplicitPageTokenRejection('', raw)
+        ) {
+          savedResumeToken = null;
+          pageToken = null;
+          seenTokens.clear();
+          resetExpiredToken = true;
+          page = -1;
+          continue;
+        }
         throw new Error(`unrecognized_lark_messages_envelope:${chat.chat_id}`);
       }
       const rows = extractLarkItems(raw);
@@ -1133,7 +1211,7 @@ export class FeishuSensor implements FreshnessProbe {
     const messages = [...byId.values()].sort((a, b) =>
       compareMessageTuple({ ts: a.create_time, msgId: a.message_id }, { ts: b.create_time, msgId: b.message_id }),
     );
-    return { messages, pendingPageToken };
+    return { messages, pendingPageToken, resetExpiredToken };
   }
 
   /**
@@ -1153,6 +1231,7 @@ export class FeishuSensor implements FreshnessProbe {
       prevCursor: ChatCursorState | null;
       startedFromResumeToken?: string;
       pendingPageToken?: string;
+      resetExpiredToken?: boolean;
       entries: Array<{ msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' }>;
     }
     const trackers: ChatCommitTracker[] = [];
@@ -1173,7 +1252,11 @@ export class FeishuSensor implements FreshnessProbe {
       }
 
       chatsChecked++;
-      let fetched: { messages: FeishuRawMessage[]; pendingPageToken?: string };
+      let fetched: {
+        messages: FeishuRawMessage[];
+        pendingPageToken?: string;
+        resetExpiredToken?: boolean;
+      };
       try {
         fetched = await this.fetchIncrementalChatMessages(chat, prevCursor);
       } catch {
@@ -1183,8 +1266,9 @@ export class FeishuSensor implements FreshnessProbe {
       const tracker: ChatCommitTracker = {
         cursorKey,
         prevCursor,
-        startedFromResumeToken: prevCursor?.resume_page_token,
+        startedFromResumeToken: fetched.resetExpiredToken ? undefined : prevCursor?.resume_page_token,
         pendingPageToken: fetched.pendingPageToken,
+        resetExpiredToken: Boolean(fetched.resetExpiredToken),
         entries: [],
       };
       trackers.push(tracker);
@@ -1219,9 +1303,10 @@ export class FeishuSensor implements FreshnessProbe {
     const triaged = await this.flushAmbiguousBatch(ambiguousBatch);
 
     for (const tracker of trackers) {
-      // R3-11: If pagination hit MAX_CHAT_PAGES before reaching prevCursor, persist `resume_page_token`
-      // WITHOUT advancing past the unread older gap!
-      if (tracker.pendingPageToken) {
+      const hasFailedChatEntry = tracker.entries.some((e) => e.status !== 'ok');
+      // R3-11 & R34 P1-3: If pagination hit MAX_CHAT_PAGES before reaching prevCursor AND zero entries failed,
+      // persist `resume_page_token` WITHOUT advancing past the unread older gap! If any entry failed, retry current window first!
+      if (tracker.pendingPageToken && !hasFailedChatEntry) {
         this.ports.setCursor(
           tracker.cursorKey,
           formatChatCursor({
@@ -1232,6 +1317,20 @@ export class FeishuSensor implements FreshnessProbe {
           }),
           this.now(),
         );
+        continue;
+      }
+      if (tracker.pendingPageToken && hasFailedChatEntry) {
+        if (tracker.resetExpiredToken && tracker.prevCursor?.resume_page_token) {
+          this.ports.setCursor(
+            tracker.cursorKey,
+            formatChatCursor({
+              ts: tracker.prevCursor.ts,
+              msg_id: tracker.prevCursor.msg_id,
+              last_ts_ids: tracker.prevCursor.last_ts_ids,
+            }),
+            this.now(),
+          );
+        }
         continue;
       }
 
@@ -1265,11 +1364,13 @@ export class FeishuSensor implements FreshnessProbe {
         }
       }
 
-      // R3-11: If we were resuming an older page gap AND any message on this resumed page failed,
+      // R3-11 & R34 P1-2: If we were resuming an older page gap AND any message on this resumed page failed,
       // keep `startedFromResumeToken` so we NEVER clear the gap and skip failed work!
       const nextResumeToken =
         !allSucceeded && tracker.startedFromResumeToken ? tracker.startedFromResumeToken : undefined;
-      const clearedResumeToken = Boolean(tracker.startedFromResumeToken) && !nextResumeToken;
+      const clearedResumeToken =
+        (Boolean(tracker.startedFromResumeToken) && !nextResumeToken) ||
+        Boolean(tracker.resetExpiredToken && tracker.prevCursor?.resume_page_token);
 
       const trimmedBoundaryIds = [...boundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
 
@@ -1304,13 +1405,14 @@ export class FeishuSensor implements FreshnessProbe {
     const atMeEntries: Array<{ msg: FeishuRawMessage; status: 'ok' | 'deferred' | 'failed' }> = [];
     let atMeFetchOk = false;
     let atMePendingPageToken: string | undefined;
+    let atMeResetExpiredToken = false;
 
     try {
       // R33 P1-5 & P1-6: Page through `--is-at-me` search with `--page-token` (handling expired resume tokens),
       // track deferred triage status per message, and commit contiguous cursor ONLY AFTER `flushAmbiguousBatch`!
-      let pageToken: string | null = prevAtMeCursor?.resume_page_token ?? null;
+      let savedAtMeResume = prevAtMeCursor?.resume_page_token ?? null;
+      let pageToken: string | null = savedAtMeResume;
       const seenTokens = new Set<string>(pageToken ? [pageToken] : []);
-      let resetAndRetried = false;
       const collectedAtMe = new Map<string, FeishuRawMessage>();
       let pagesClean = true;
 
@@ -1335,15 +1437,15 @@ export class FeishuSensor implements FreshnessProbe {
                 : String(cliErr);
           if (
             page === 0 &&
-            prevAtMeCursor?.resume_page_token &&
-            !resetAndRetried &&
+            savedAtMeResume &&
+            !atMeResetExpiredToken &&
             canReset &&
-            /\b(?:invalid|expired|illegal|bad|unknown|malformed|stale|outdated|rejected|unrecognized)\b/i.test(diag) &&
-            !/\b(?:access|refresh|tenant_access|user_access|app_access|bearer|auth)[_ -]?token\b/i.test(diag)
+            this.isExplicitPageTokenRejection(diag)
           ) {
+            savedAtMeResume = null;
             pageToken = null;
             seenTokens.clear();
-            resetAndRetried = true;
+            atMeResetExpiredToken = true;
             page = -1;
             continue;
           }
@@ -1351,6 +1453,19 @@ export class FeishuSensor implements FreshnessProbe {
           break;
         }
         if (!isRecognizedLarkListEnvelope(atMeRaw)) {
+          if (
+            page === 0 &&
+            savedAtMeResume &&
+            !atMeResetExpiredToken &&
+            this.isExplicitPageTokenRejection('', atMeRaw)
+          ) {
+            savedAtMeResume = null;
+            pageToken = null;
+            seenTokens.clear();
+            atMeResetExpiredToken = true;
+            page = -1;
+            continue;
+          }
           pagesClean = false;
           break;
         }
@@ -1627,10 +1742,12 @@ export class FeishuSensor implements FreshnessProbe {
 
     await this.flushAmbiguousBatch(ambiguousBatch);
 
-    // R33 P1-5 & P1-6: Commit `feishu:at_me:last_time` ONLY AFTER `flushAmbiguousBatch`, advancing
-    // solely across the longest contiguous prefix of `'ok'` messages (or preserving `resume_page_token` gap)!
+    // R33 P1-5, P1-6 & R34 P1-3: Commit `feishu:at_me:last_time` ONLY AFTER `flushAmbiguousBatch`, advancing
+    // solely across the longest contiguous prefix of `'ok'` messages, and NEVER advancing `resume_page_token`
+    // past a window with failed entries (`!hasFailedAtMeEntry`) so page-1 triage failures retry on the very next poll!
     if (atMeFetchOk) {
-      if (atMePendingPageToken) {
+      const hasFailedAtMeEntry = atMeEntries.some((e) => e.status !== 'ok');
+      if (atMePendingPageToken && !hasFailedAtMeEntry) {
         this.ports.setCursor(
           atMeCursorKey,
           formatChatCursor({
@@ -1641,7 +1758,20 @@ export class FeishuSensor implements FreshnessProbe {
           }),
           this.now(),
         );
-      } else {
+      } else if (atMePendingPageToken && hasFailedAtMeEntry) {
+        if (atMeResetExpiredToken && prevAtMeCursor?.resume_page_token) {
+          this.ports.setCursor(
+            atMeCursorKey,
+            formatChatCursor({
+              ts: prevAtMeCursor.ts,
+              msg_id: prevAtMeCursor.msg_id,
+              last_ts_ids: prevAtMeCursor.last_ts_ids,
+            }),
+            this.now(),
+          );
+        }
+      } else if (!atMePendingPageToken) {
+        const startedAtMeResume = atMeResetExpiredToken ? undefined : prevAtMeCursor?.resume_page_token;
         let contiguousMaxTs = prevAtMeCursor?.ts ?? 0;
         let contiguousMsgId = prevAtMeCursor?.msg_id;
         let boundaryIds = new Set<string>(
@@ -1670,10 +1800,10 @@ export class FeishuSensor implements FreshnessProbe {
         }
 
         const nextResumeToken =
-          !allSucceeded && prevAtMeCursor?.resume_page_token
-            ? prevAtMeCursor.resume_page_token
-            : undefined;
-        const clearedResumeToken = Boolean(prevAtMeCursor?.resume_page_token) && !nextResumeToken;
+          !allSucceeded && startedAtMeResume ? startedAtMeResume : undefined;
+        const clearedResumeToken =
+          (Boolean(startedAtMeResume) && !nextResumeToken) ||
+          Boolean(atMeResetExpiredToken && prevAtMeCursor?.resume_page_token);
         const trimmedBoundaryIds = [...boundaryIds].slice(-MAX_BOUNDARY_TS_IDS);
 
         if (anyAdvanced || clearedResumeToken) {

@@ -169,13 +169,34 @@ export class Gate {
 
     return this.db.transaction(() => {
       const existing = this.db.getFingerprint(opts.fp);
+      const isPayloadP0 = (p: Record<string, unknown> | null | undefined): boolean => {
+        if (!p) return false;
+        if (p.is_p0 === true) return true;
+        return this.isP0Alert({
+          rule_id: typeof p.rule_id === 'string' ? p.rule_id : undefined,
+          rate_per_min: typeof p.rate_per_min === 'number' ? p.rate_per_min : undefined,
+        });
+      };
+      const existingWasP0 = isPayloadP0(existing?.payload);
+      const incomingIsP0 = isPayloadP0(opts.payload);
+      const isLiveP0Escalation =
+        Boolean(existing) &&
+        existing!.inflight_job === null &&
+        existing!.recovered_at === null &&
+        existing!.cooldown_until !== null &&
+        existing!.cooldown_until >= now &&
+        incomingIsP0 &&
+        !existingWasP0;
 
-      // R32 P0-5: Once an incident has recovered (`existing.recovered_at !== null`), a prior episode's
-      // cooldown MUST NOT suppress a genuinely newer outage regression!
+      // R32 P0-5 & R34 P0-4:
+      // - Once an incident has recovered (`existing.recovered_at !== null`), cooldown MUST NOT suppress a new outage!
+      // - When a live non-P0 incident escalates to P0 during cooldown (`isLiveP0Escalation`), bypass cooldown and
+      //   claim immediately so the worker runs on `interrupt` and surfaces P0 RCA/mitigations!
       if (
         existing &&
         (existing.inflight_job !== null ||
-          (existing.recovered_at === null &&
+          (!isLiveP0Escalation &&
+            existing.recovered_at === null &&
             existing.cooldown_until !== null &&
             existing.cooldown_until >= now))
       ) {
@@ -212,10 +233,11 @@ export class Gate {
         !existing ||
         existing.recovered_at !== null ||
         existing.group_until === null ||
+        isLiveP0Escalation ||
         (existing.cooldown_until !== null && existing.cooldown_until < now);
 
       if (isNewEpisode) {
-        if (groupWaitMs > 0 && !opts.immediate) {
+        if (groupWaitMs > 0 && !opts.immediate && !isLiveP0Escalation) {
           const groupUntil = now + groupWaitMs;
           const started = this.db.startFingerprintEpisode(
             opts.fp,

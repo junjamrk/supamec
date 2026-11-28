@@ -17616,3 +17616,459 @@ test('Round 33: blocks No active incidents resolved, pre-R32 SQLite migration re
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Round 34: blocks No active incidents in us-east-1 resolved, R32 nonzero watermark & pre-R32 P0 payload loss on upgrade, P0 cooldown suppression, unmatched-repo & fetch-error P0 interrupt drop, errorless RESOLVED@300 before FIRING@200, expired chat page token stall, and 21-page @me triage postponement', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r34-'));
+  try {
+    const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
+    const { parseSocAlertMessage, FeishuSensor } = await import('../src/sensors/feishu.js');
+    const { createSpyRuntime } = await import('../src/main.js');
+    const { DatabaseSync } = await import('node:sqlite');
+    const defaultTriggers = defaultTriggersConfig();
+
+    // 1) R34 P0-1: `No active incidents in us-east-1 have been resolved` MUST stay `recovered: false, is_p0: true`!
+    const p01 = parseSocAlertMessage(
+      {
+        message_id: 'om_r34_p01',
+        chat_id: 'oc_soc',
+        chat_type: 'group',
+        sender_id: 'ou_soc',
+        sender_type: 'user',
+        text: 'Rule: RC_BLOCK_A\nService: auth\nError: TimeoutError: db\nStatus: No active incidents in us-east-1 have been resolved',
+        mentions: [],
+        create_time: 300_000,
+      },
+      defaultTriggers.soc,
+    );
+    assert.equal(p01.recovered, false, 'R34 P0-1: hyphenated prepositional No active ... resolved MUST NOT recover');
+    assert.equal(p01.is_p0, true);
+
+    const p01Ctrl = parseSocAlertMessage(
+      {
+        message_id: 'om_r34_ctrl',
+        chat_id: 'oc_soc',
+        chat_type: 'group',
+        sender_id: 'ou_soc',
+        sender_type: 'user',
+        text: 'Rule: RC_BLOCK_A\nService: auth\nStatus: No active alerts; RESOLVED',
+        mentions: [],
+        create_time: 300_000,
+      },
+      defaultTriggers.soc,
+    );
+    assert.equal(p01Ctrl.recovered, true);
+
+    // 2) R34 P0-2 & P0-3:
+    // - P0-2: Non-zero stale `max_firing_at = 100` when `events` has `FIRING@300_000` repairs to `300_000` and blocks `RESOLVED@200_000`!
+    // - P0-3: Pre-R32 pending group where `@300_000 (Rate: 150, is_p0=true)` was overwritten in `fingerprints.payload` by `@100_000 (Rate: 1, is_p0=false)`
+    //   reconstructs `{received_at: 300_000, rate_per_min: 150, is_p0: true}` on upgrade and dispatches on `interrupt`!
+    {
+      let nowVal = 2_000_000;
+      const upDir = join(tmp, 'r34-upgrade');
+      mkdirSync(upDir, { recursive: true });
+      const upDbPath = join(upDir, 'up.db');
+      const trigUp = {
+        ...defaultTriggers,
+        active_hours: { workday: '09:00-21:00', p0_only_outside: true, timezone: 'UTC' },
+        soc: { ...defaultTriggers.soc, chats: ['oc_soc_up'], group_wait_s: 45 },
+      };
+
+      const rtSeed = createSpyRuntime({
+        stateDir: upDir,
+        dbPath: upDbPath,
+        now: () => nowVal,
+        repos: {
+          ...defaultReposConfig(),
+          services: [
+            { id: 'auth-svc', repo: tmp, match: { soc_rules: ['RC_BLOCK_*', 'DB_*'], alert_services: ['auth'] }, test_cmd: 'true', focused_test_cmd: 'true' },
+          ],
+        },
+        triggers: trigUp,
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'skip' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+      });
+      await rtSeed.feishuSensor.processMessage({
+        message_id: 'om_p02_f300',
+        chat_id: 'oc_soc_up',
+        sender_id: 'ou_soc',
+        sender_name: 'SOC',
+        text: 'Rule: RC_BLOCK_P02\nService: auth\nError: ErrA\nStatus: FIRING',
+        create_time: 300_000,
+      });
+      await rtSeed.feishuSensor.processMessage({
+        message_id: 'om_p03_f300',
+        chat_id: 'oc_soc_up',
+        sender_id: 'ou_soc',
+        sender_name: 'SOC',
+        text: 'Rule: DB_LATENCY\nService: auth\nError: SlowQuery\nRate: 150/min\nStatus: FIRING',
+        create_time: 300_000,
+      });
+      await rtSeed.feishuSensor.processMessage({
+        message_id: 'om_p03_f100',
+        chat_id: 'oc_soc_up',
+        sender_id: 'ou_soc',
+        sender_name: 'SOC',
+        text: 'Rule: DB_LATENCY\nService: auth\nError: SlowQuery\nRate: 1/min\nStatus: FIRING',
+        create_time: 100_000,
+      });
+      const fpP02 = rtSeed.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_P02', service: 'auth', error: 'ErrA' });
+      const fpP03 = rtSeed.gate.computeSocFingerprint({ rule_id: 'DB_LATENCY', service: 'auth', error: 'SlowQuery' });
+      await rtSeed.stop();
+
+      // Corrupt SQLite rows to match exact historical pre-R32 / R32 states:
+      // - fpP02: R32 non-zero stale `max_firing_at = 100_000`
+      // - fpP03: pre-R32 overwritten payload `{received_at: 100_000, rate_per_min: 1, is_p0: false}` & `max_firing_at = 0`
+      const rawDb = new DatabaseSync(upDbPath);
+      rawDb.prepare('UPDATE fingerprints SET max_firing_at = 100000 WHERE fp = ?').run(fpP02);
+      rawDb
+        .prepare('UPDATE fingerprints SET max_firing_at = 0, payload = ? WHERE fp = ?')
+        .run(
+          JSON.stringify({
+            chat_id: 'oc_soc_up',
+            message_id: 'om_p03_f100',
+            rule_id: 'DB_LATENCY',
+            service: 'auth',
+            error: 'SlowQuery',
+            recovered: false,
+            is_p0: false,
+            rate_per_min: 1,
+            raw_text: 'stale',
+            received_at: 100_000,
+          }),
+          fpP03,
+        );
+      rawDb.close();
+
+      let dispatchedP03Alert: unknown = null;
+      let dispatchedP03Channel = '';
+      const rtUp = createSpyRuntime({
+        stateDir: upDir,
+        dbPath: upDbPath,
+        now: () => nowVal,
+        repos: {
+          ...defaultReposConfig(),
+          services: [
+            { id: 'auth-svc', repo: tmp, match: { soc_rules: ['RC_BLOCK_*', 'DB_*'], alert_services: ['auth'] }, test_cmd: 'true', focused_test_cmd: 'true' },
+          ],
+        },
+        triggers: trigUp,
+        notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+        codexRunner: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'skip' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+      });
+      rtUp.fixRunner.runSocAlert = async (al, op) => {
+        if (op.fp === fpP03) {
+          dispatchedP03Alert = al;
+          dispatchedP03Channel = op.channel ?? '';
+        }
+        return { status: 'unmatched_repo', job_id: op.jobId ?? 'j', thread_key: `soc:${op.fp}` };
+      };
+      try {
+        await rtUp.feishuSensor.processMessage({
+          message_id: 'om_p02_stale_rec200',
+          chat_id: 'oc_soc_up',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: RC_BLOCK_P02\nService: auth\nError: ErrA\nStatus: RESOLVED',
+          create_time: 200_000,
+        });
+        assert.equal(rtUp.db.getFingerprint(fpP02)?.recovered_at, null, 'R34 P0-2: stale R32 nonzero watermark MUST repair to 300_000 and block RESOLVED@200_000');
+
+        nowVal += 46_000;
+        await rtUp.tick();
+        await rtUp.flushPending();
+        assert.equal(dispatchedP03Channel, 'interrupt', 'R34 P0-3: upgraded pre-R32 group_wait MUST restore P0 interrupt channel');
+        assert.equal((dispatchedP03Alert as { received_at?: number })?.received_at, 300_000);
+        assert.equal((dispatchedP03Alert as { rate_per_min?: number })?.rate_per_min, 150);
+        assert.equal((dispatchedP03Alert as { is_p0?: boolean })?.is_p0, true);
+      } finally {
+        await rtUp.stop();
+      }
+    }
+
+    // 3) R34 P0-4, P0-5, P0-6 & P1-1:
+    // - P0-4: Non-P0 `DB_LATENCY` (`Rate: 1`) finishes diagnosis on `decide` -> `Rate: 150` during cooldown escalates to `interrupt` & runs worker!
+    // - P0-5: Unmatched-repo `RC_BLOCK_UNMATCHED` P0 surfaces `choose` card on `interrupt` and calls `sendInterruptCard`!
+    // - P0-6: `worktree.fetch` rejecting with `remote unavailable` on P0 `RC_BLOCK_FETCH` surfaces `report` card on `interrupt` and calls `sendInterruptCard`!
+    // - P1-1: Error-less `RESOLVED@300_000` arriving BEFORE `FIRING@200_000` (`TimeoutError: upstream`) blocks the obsolete P0 firing!
+    {
+      let nowVal = new Date('2026-04-15T10:00:00Z').getTime(); // workday active hours
+      const escDir = join(tmp, 'r34-esc');
+      mkdirSync(escDir, { recursive: true });
+      const interruptCalls: string[] = [];
+      let failFetch = false;
+
+      const rtEsc = createSpyRuntime({
+        stateDir: escDir,
+        dbPath: ':memory:',
+        now: () => nowVal,
+        repos: {
+          ...defaultReposConfig(),
+          services: [
+            { id: 'auth-svc', repo: tmp, match: { soc_rules: ['DB_LATENCY', 'RC_BLOCK_FETCH'], alert_services: ['payment-only'] }, test_cmd: 'true', focused_test_cmd: 'true' },
+          ],
+        },
+        triggers: {
+          ...defaultTriggers,
+          active_hours: { workday: '08:00-22:00', p0_only_outside: true, timezone: 'UTC' },
+          soc: { ...defaultTriggers.soc, chats: ['oc_soc_esc'], group_wait_s: 0, cooldown_min: 60 },
+        },
+        worktree: {
+          async fetch() {
+            if (failFetch) throw new Error('remote unavailable');
+          },
+          async create() {},
+          async remove() {},
+          async rebaseDryRun() { return { ok: true, conflicts: [] }; },
+          async rebase() { return { ok: true }; },
+          async fileSha() { return 'deadbeef1234567890'; },
+          async headSha() { return 'deadbeef1234567890'; },
+          async diffStat() { return { files: 0, insertions: 0, deletions: 0, changedFiles: [], diff: '' }; },
+          async changedFiles() { return []; },
+          async commitAll() { return 'deadbeef1234567890'; },
+          async push() {},
+          async snapshotCandidateTree() { return 'tree123'; },
+          async diffTrees() { return { files: 0, insertions: 0, deletions: 0, changedFiles: [], diff: '' }; },
+          async lockFileInTree(p: string) { return { path: p, mode: '100644', blobSha: 'blob123' }; },
+          async commitTree() { return 'deadbeef1234567890'; },
+        },
+        notifier: {
+          async sendInterruptCard(card) {
+            interruptCalls.push(card.thread_key);
+            return { messageId: `feishu_${interruptCalls.length}` };
+          },
+          async patchCard() { return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+        codexRunner: {
+          async exec<T = unknown>() {
+            return { ok: false, threadId: 't_diag', output: null as T | null, rawText: '', error: 'diag failed' };
+          },
+          async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; },
+        },
+      });
+      try {
+        // P0-4: Rate 1 -> decide report -> Rate 150 in cooldown -> escalates to interrupt!
+        await rtEsc.feishuSensor.processMessage({
+          message_id: 'om_esc_r1',
+          chat_id: 'oc_soc_esc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: DB_LATENCY\nService: auth\nError: Slow\nRate: 1/min\nStatus: FIRING',
+          create_time: nowVal,
+        });
+        await rtEsc.flushPending();
+        const fpLatency = rtEsc.gate.computeSocFingerprint({ rule_id: 'DB_LATENCY', service: 'auth', error: 'Slow' });
+        assert.equal(rtEsc.cards.get(`soc:${fpLatency}`)?.channel, 'decide');
+        assert.equal(interruptCalls.includes(`soc:${fpLatency}`), false);
+
+        nowVal += 5_000; // Inside 60m cooldown!
+        await rtEsc.feishuSensor.processMessage({
+          message_id: 'om_esc_r150',
+          chat_id: 'oc_soc_esc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: DB_LATENCY\nService: auth\nError: Slow\nRate: 150/min\nStatus: FIRING',
+          create_time: nowVal,
+        });
+        await rtEsc.flushPending();
+        assert.equal(rtEsc.cards.get(`soc:${fpLatency}`)?.channel, 'interrupt', 'R34 P0-4: live P0 escalation during cooldown MUST promote card to interrupt');
+        assert.equal(interruptCalls.includes(`soc:${fpLatency}`), true, 'R34 P0-4: live P0 escalation MUST invoke sendInterruptCard');
+
+        // P0-5: Unmatched-repo P0 `RC_BLOCK_UNMATCHED` -> choose card on `interrupt` + `sendInterruptCard`!
+        nowVal += 1_000;
+        await rtEsc.feishuSensor.processMessage({
+          message_id: 'om_unmatched_p0',
+          chat_id: 'oc_soc_esc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: RC_BLOCK_UNMATCHED\nService: unknown_svc\nError: Boom\nStatus: FIRING',
+          create_time: nowVal,
+        });
+        await rtEsc.flushPending();
+        const fpUnmatched = rtEsc.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_UNMATCHED', service: 'unknown_svc', error: 'Boom' });
+        assert.equal(rtEsc.cards.get(`soc:${fpUnmatched}`)?.channel, 'interrupt', 'R34 P0-5: unmatched-repo P0 card MUST use interrupt channel');
+        assert.equal(interruptCalls.includes(`soc:${fpUnmatched}`), true, 'R34 P0-5: unmatched-repo P0 MUST invoke sendInterruptCard');
+
+        // P0-6: `worktree.fetch` fails with `remote unavailable` on P0 `RC_BLOCK_FETCH` -> report card on `interrupt` + `sendInterruptCard`!
+        failFetch = true;
+        nowVal += 1_000;
+        await rtEsc.feishuSensor.processMessage({
+          message_id: 'om_fetch_fail_p0',
+          chat_id: 'oc_soc_esc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: RC_BLOCK_FETCH\nService: auth\nError: NetDown\nStatus: FIRING',
+          create_time: nowVal,
+        });
+        await rtEsc.flushPending();
+        const fpFetch = rtEsc.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_FETCH', service: 'auth', error: 'NetDown' });
+        assert.equal(rtEsc.cards.get(`soc:${fpFetch}`)?.channel, 'interrupt', 'R34 P0-6: worktree fetch failure on P0 MUST surface report card on interrupt');
+        assert.equal(interruptCalls.includes(`soc:${fpFetch}`), true, 'R34 P0-6: worktree fetch failure on P0 MUST invoke sendInterruptCard');
+        failFetch = false;
+
+        // P1-1: Error-less `RESOLVED@300_000` followed by obsolete `FIRING@200_000` (`TimeoutError: upstream`) MUST NOT open P0!
+        await rtEsc.feishuSensor.processMessage({
+          message_id: 'om_p11_rec300',
+          chat_id: 'oc_soc_esc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: RC_BLOCK_EARLYREC\nService: auth\nError:\nStatus: RESOLVED',
+          create_time: 300_000,
+        });
+        await rtEsc.flushPending();
+        await rtEsc.feishuSensor.processMessage({
+          message_id: 'om_p11_stale_fire200',
+          chat_id: 'oc_soc_esc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          text: 'Rule: RC_BLOCK_EARLYREC\nService: auth\nError: TimeoutError: upstream\nStatus: FIRING',
+          create_time: 200_000,
+        });
+        await rtEsc.flushPending();
+        const fpStale = rtEsc.gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_EARLYREC', service: 'auth', error: 'TimeoutError: upstream' });
+        assert.equal(rtEsc.cards.get(`soc:${fpStale}`), null, 'R34 P1-1: obsolete FIRING@200 after error-less RESOLVED@300 MUST be dropped');
+      } finally {
+        await rtEsc.stop();
+      }
+    }
+
+    // 4) R34 P1-2 & P1-3:
+    // - P1-2: Expired `resume_page_token` (`p6`) on `+chat-messages-list` resets to page 1 and delivers new P0 alert!
+    // - P1-3: 21 search pages + failed page-1 triage on poll 1 -> retries & delivers page-1 mention on **poll 2** (not poll 6)!
+    {
+      const cursors = new Map<string, string>();
+      cursors.set('feishu:chat:oc_soc_p12', JSON.stringify({ ts: 1000, resume_page_token: 'p6' }));
+      const socReceived: string[] = [];
+      const replyReceived: string[] = [];
+      let triageFail = true;
+
+      const sensor = new FeishuSensor({
+        triggers: {
+          ...defaultTriggers,
+          soc: { ...defaultTriggers.soc, chats: ['oc_soc_p12'] },
+          feishu: { ...defaultTriggers.feishu, at_me_sweep_s: 1 },
+        },
+        selfUserId: 'ou_me',
+        now: () => Date.now(),
+        codex: {
+          async exec<T = unknown>() {
+            if (triageFail) {
+              return { ok: false, threadId: 't', output: null as T | null, rawText: '', error: 'triage down' };
+            }
+            return {
+              ok: true,
+              threadId: 't',
+              rawText: '{}',
+              output: {
+                items: [{ ext_id: 'om_p13_fail_first', intent: 'question', urgency: 1, needs_reply: true }],
+              } as unknown as T,
+            };
+          },
+          async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; },
+        },
+        cmd: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: { has_more: false, items: [{ chat_id: 'oc_soc_p12', chat_type: 'group', last_message_time: '9000' }] },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages-list')) {
+              const tokIdx = args.indexOf('--page-token');
+              const tok = tokIdx >= 0 ? args[tokIdx + 1] : '';
+              if (tok === 'p6') {
+                return { code: 1, stdout: '', stderr: 'invalid page_token: page token expired' };
+              }
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      {
+                        message_id: 'om_new_p0_page1',
+                        chat_id: 'oc_soc_p12',
+                        sender: { id: 'ou_soc', sender_type: 'user' },
+                        create_time: '9000',
+                        body: { content: JSON.stringify({ text: 'Rule: RC_BLOCK_NEW\nService: auth\nError: Crash\nStatus: FIRING' }) },
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+messages-search')) {
+              const tokIdx = args.indexOf('--page-token');
+              const tok = tokIdx >= 0 ? (args[tokIdx + 1] ?? 'p1') : 'p1';
+              const pageNum = Number(tok.slice(1)) || 1;
+              const items =
+                pageNum === 1
+                  ? [
+                      {
+                        message_id: 'om_p13_fail_first',
+                        chat_id: 'oc_grp',
+                        chat_type: 'group',
+                        sender: { id: 'ou_u', sender_type: 'user' },
+                        create_time: '50000',
+                        body: { content: JSON.stringify({ text: '今天下午三点开会' }) },
+                      },
+                    ]
+                  : [
+                      {
+                        message_id: `om_p13_pg_${pageNum}`,
+                        chat_id: 'oc_grp',
+                        chat_type: 'group',
+                        sender: { id: 'ou_u', sender_type: 'user' },
+                        create_time: String(50000 - pageNum * 10),
+                        body: { content: JSON.stringify({ text: `第 ${pageNum} 页问题怎么处理？` }) },
+                      },
+                    ];
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: pageNum < 21,
+                    page_token: pageNum < 21 ? `p${pageNum + 1}` : undefined,
+                    items,
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+          },
+        },
+        ports: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => { cursors.set(k, v); },
+          getWaitByChat: () => null,
+          onSelfReply: () => {},
+          onWaitReply: () => {},
+          onSocAlert: (al) => { socReceived.push(al.message_id); },
+          onMeegoPush: () => {},
+          onReplyMessage: (ev) => { replyReceived.push(ev.message_id); },
+        },
+      });
+
+      // Poll 1: P1-2 delivers `om_new_p0_page1` immediately despite expired `p6`, while P1-3 triage fails on page 1!
+      (sensor as unknown as { lastAtMeSweepAt: number }).lastAtMeSweepAt = 0;
+      await sensor.poll();
+      assert.equal(socReceived.includes('om_new_p0_page1'), true, 'R34 P1-2: expired chat page_token MUST rescan page 1 and deliver new P0');
+      assert.equal(replyReceived.includes('om_p13_fail_first'), false);
+
+      // Poll 2: triage recovers -> `om_p13_fail_first` MUST be retried & delivered on POLL TWO (not poll six)!
+      triageFail = false;
+      (sensor as unknown as { lastAtMeSweepAt: number }).lastAtMeSweepAt = 0;
+      await sensor.poll();
+      assert.equal(replyReceived.includes('om_p13_fail_first'), true, 'R34 P1-3: failed page-1 @me triage MUST retry immediately on poll 2 despite 21-page backlog');
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

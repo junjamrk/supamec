@@ -339,19 +339,25 @@ export class SpyDb {
   }
 
   private backfillFingerprintCausalTimestampsInTx(): void {
+    // R33 P0-2 & R34 P0-2/P0-3: Reconcile ALL SOC-relevant `fingerprints` rows against `events` and `jobs`
+    // (not just `max_firing_at = 0`), repairing both intermediate R32 stale watermarks AND pre-R32 payloads
+    // where an out-of-order older alert (`@100`) overwrote a newer P0 alert (`@300`)!
     const candidates = this.db
       .prepare(
         `SELECT fp, payload, recovered_at, max_firing_at, max_recovered_at
          FROM fingerprints
-         WHERE COALESCE(max_firing_at, 0) = 0
-            OR (recovered_at IS NOT NULL AND COALESCE(max_recovered_at, 0) = 0)`,
+         WHERE scenario = 's2_soc'
+            OR group_until IS NOT NULL
+            OR inflight_job IS NOT NULL
+            OR recovered_at IS NOT NULL`,
       )
       .all() as SqlRow[];
     if (candidates.length === 0) return;
 
-    const maxAlertEvStmt = this.db.prepare(
-      `SELECT MAX(received_at) AS max_ts FROM events
-       WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ?`,
+    const alertEvsByFpStmt = this.db.prepare(
+      `SELECT payload, received_at FROM events
+       WHERE source = 'soc' AND kind = 'soc_alert' AND fp = ?
+       ORDER BY id ASC`,
     );
     const maxRecEvStmt = this.db.prepare(
       `SELECT MAX(received_at) AS max_ts FROM events
@@ -362,30 +368,48 @@ export class SpyDb {
        WHERE source = 'soc' AND kind = 'soc_recovered'`,
     );
     const jobsByFpStmt = this.db.prepare(
-      `SELECT result FROM jobs WHERE scenario = 's2_soc' AND fp = ?`,
+      `SELECT id, state, result FROM jobs WHERE scenario = 's2_soc' AND fp = ?`,
     );
-    const updateStmt = this.db.prepare(
+    const updateFpStmt = this.db.prepare(
       `UPDATE fingerprints
        SET max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
            max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
        WHERE fp = ?`,
+    );
+    const updateFpWithPayloadStmt = this.db.prepare(
+      `UPDATE fingerprints
+       SET payload = ?,
+           max_firing_at = MAX(COALESCE(max_firing_at, 0), ?),
+           max_recovered_at = MAX(COALESCE(max_recovered_at, 0), ?)
+       WHERE fp = ?`,
+    );
+    const updateQueuedJobResultStmt = this.db.prepare(
+      `UPDATE jobs SET result = ? WHERE id = ? AND state = 'queued'`,
     );
 
     let cachedRecEvents: SqlRow[] | null = null;
 
     for (const row of candidates) {
       const fp = String(row.fp);
+      const prevMaxFiringCol = Number(row.max_firing_at ?? 0) || 0;
+      const prevMaxRecCol = Number(row.max_recovered_at ?? 0) || 0;
       const payloadObj = safeJsonParse<Record<string, unknown> | null>(row.payload, null);
       const payloadReceivedAt =
         payloadObj && typeof payloadObj.received_at === 'number' && Number.isFinite(payloadObj.received_at)
           ? payloadObj.received_at
           : 0;
-      const alertEvRow = maxAlertEvStmt.get(fp) as SqlRow | undefined;
-      const alertEvMax = Number(alertEvRow?.max_ts ?? 0) || 0;
 
+      const alertEvRows = alertEvsByFpStmt.all(fp) as SqlRow[];
+      let alertEvMax = 0;
+      for (const evRow of alertEvRows) {
+        const ts = Number(evRow.received_at ?? 0) || 0;
+        if (ts > alertEvMax) alertEvMax = ts;
+      }
+
+      const jobRows = jobsByFpStmt.all(fp) as SqlRow[];
       let jobFiringMax = 0;
       let jobRecMax = 0;
-      for (const jRow of jobsByFpStmt.all(fp) as SqlRow[]) {
+      for (const jRow of jobRows) {
         const resObj = safeJsonParse<Record<string, unknown> | null>(jRow.result, null);
         const pw = resObj?.pending_work as Record<string, unknown> | undefined;
         const pwAlert = pw?.alert as Record<string, unknown> | undefined;
@@ -400,14 +424,9 @@ export class SpyDb {
         }
       }
 
-      const nextMaxFiring = Math.max(
-        Number(row.max_firing_at ?? 0) || 0,
-        payloadReceivedAt,
-        alertEvMax,
-        jobFiringMax,
-      );
+      const nextMaxFiring = Math.max(prevMaxFiringCol, payloadReceivedAt, alertEvMax, jobFiringMax);
 
-      let nextMaxRecovered = Number(row.max_recovered_at ?? 0) || 0;
+      let nextMaxRecovered = prevMaxRecCol;
       const recEvRow = maxRecEvStmt.get(fp) as SqlRow | undefined;
       const recEvMax = Number(recEvRow?.max_ts ?? 0) || 0;
       nextMaxRecovered = Math.max(nextMaxRecovered, recEvMax, jobRecMax);
@@ -442,8 +461,65 @@ export class SpyDb {
         }
       }
 
-      if (nextMaxFiring > 0 || nextMaxRecovered > 0) {
-        updateStmt.run(nextMaxFiring, nextMaxRecovered, fp);
+      // R34 P0-3: Reconstruct active episode payload if an out-of-order pre-R32 merge overwrote newer/P0 fields!
+      let repairedPayloadJson: string | null = null;
+      let repairedPayloadObj: Record<string, unknown> | null = null;
+      if ((row.recovered_at === null || row.recovered_at === undefined) && alertEvRows.length > 0) {
+        const episodeAlertObjs: Record<string, unknown>[] = [];
+        for (const evRow of alertEvRows) {
+          const evTs = Number(evRow.received_at ?? 0) || 0;
+          if (nextMaxRecovered > 0 && evTs > 0 && evTs < nextMaxRecovered) {
+            continue;
+          }
+          const evObj = safeJsonParse<Record<string, unknown> | null>(evRow.payload, null);
+          if (evObj && typeof evObj === 'object' && typeof evObj.rule_id === 'string') {
+            episodeAlertObjs.push(evObj);
+          }
+        }
+        if (episodeAlertObjs.length > 0) {
+          let best = payloadObj && typeof payloadObj.rule_id === 'string' ? { ...payloadObj } : { ...episodeAlertObjs[0]! };
+          for (const cand of episodeAlertObjs) {
+            const bestAt = typeof best.received_at === 'number' ? best.received_at : 0;
+            const candAt = typeof cand.received_at === 'number' ? cand.received_at : 0;
+            const nextBase = candAt >= bestAt ? { ...best, ...cand } : { ...cand, ...best };
+            if (typeof best.is_p0 === 'boolean' || typeof cand.is_p0 === 'boolean') {
+              nextBase.is_p0 = Boolean(best.is_p0 || cand.is_p0);
+            }
+            if ('rate_per_min' in best || 'rate_per_min' in cand) {
+              const rA = typeof best.rate_per_min === 'number' ? best.rate_per_min : null;
+              const rB = typeof cand.rate_per_min === 'number' ? cand.rate_per_min : null;
+              nextBase.rate_per_min = rA !== null && rB !== null ? Math.max(rA, rB) : (rA ?? rB);
+            }
+            best = nextBase;
+          }
+          const candidateJson = JSON.stringify(best);
+          if (candidateJson !== row.payload) {
+            repairedPayloadJson = candidateJson;
+            repairedPayloadObj = best;
+          }
+        }
+      }
+
+      if (repairedPayloadJson !== null) {
+        updateFpWithPayloadStmt.run(repairedPayloadJson, nextMaxFiring, nextMaxRecovered, fp);
+        if (repairedPayloadObj) {
+          for (const jRow of jobRows) {
+            if (String(jRow.state) !== 'queued') continue;
+            const resObj = safeJsonParse<Record<string, unknown> | null>(jRow.result, null);
+            const pw = resObj?.pending_work as Record<string, unknown> | undefined;
+            if (pw && pw.kind === 's2_soc') {
+              updateQueuedJobResultStmt.run(
+                JSON.stringify({
+                  ...resObj,
+                  pending_work: { ...pw, alert: repairedPayloadObj },
+                }),
+                String(jRow.id),
+              );
+            }
+          }
+        }
+      } else if (nextMaxFiring > prevMaxFiringCol || nextMaxRecovered > prevMaxRecCol) {
+        updateFpStmt.run(nextMaxFiring, nextMaxRecovered, fp);
       }
     }
   }
@@ -1099,11 +1175,7 @@ export class SpyDb {
     return false;
   }
 
-  /**
-   * R30 P1-3 & R32 P0-6: Finds active (unrecovered) `s2_soc` fingerprints matching `(ruleId, service)`
-   * when a SOC recovery card omits the `error` / stack field, querying `events` per-`fp` with NO global `LIMIT 200`!
-   */
-  findActiveSocFingerprintsByRuleAndService(ruleId: string, service?: string): string[] {
+  private scanMatchingActiveSocFingerprints(ruleId: string, service?: string): string[] {
     const normRule = ruleId.trim().toLowerCase();
     if (!normRule || normRule === 'unknown_rule') return [];
     const normSvc =
@@ -1158,12 +1230,53 @@ export class SpyDb {
         }
       }
     }
+    return [...matched];
+  }
 
+  countActiveSocFingerprintsByRuleAndService(ruleId: string, service?: string): number {
+    return this.scanMatchingActiveSocFingerprints(ruleId, service).length;
+  }
+
+  recordRuleServiceRecoveryWatermark(
+    ruleId: string,
+    service: string | undefined,
+    recReceivedAt: number,
+    updatedAt: number = Date.now(),
+  ): void {
+    const normRule = ruleId.trim().toLowerCase();
+    const normSvc =
+      service && service.trim() && service.trim().toLowerCase() !== 'unknown-service'
+        ? service.trim().toLowerCase()
+        : '';
+    if (!normRule || normRule === 'unknown_rule' || !normSvc || !(recReceivedAt > 0)) return;
+    const key = `soc:rec_wm:${normRule}:${normSvc}`;
+    const prev = Number(this.getCursor(key) ?? '0') || 0;
+    if (recReceivedAt > prev) {
+      this.setCursor(key, String(recReceivedAt), updatedAt);
+    }
+  }
+
+  getRuleServiceRecoveryWatermark(ruleId: string, service?: string): number {
+    const normRule = ruleId.trim().toLowerCase();
+    const normSvc =
+      service && service.trim() && service.trim().toLowerCase() !== 'unknown-service'
+        ? service.trim().toLowerCase()
+        : '';
+    if (!normRule || normRule === 'unknown_rule' || !normSvc) return 0;
+    return Number(this.getCursor(`soc:rec_wm:${normRule}:${normSvc}`) ?? '0') || 0;
+  }
+
+  /**
+   * R30 P1-3 & R32 P0-6: Finds active (unrecovered) `s2_soc` fingerprints matching `(ruleId, service)`
+   * when a SOC recovery card omits the `error` / stack field, querying `events` per-`fp` with NO global `LIMIT 200`!
+   */
+  findActiveSocFingerprintsByRuleAndService(ruleId: string, service?: string): string[] {
+    const matched = this.scanMatchingActiveSocFingerprints(ruleId, service);
     // Fail closed if multiple distinct active error episodes exist simultaneously for the same (rule_id, service)
-    if (matched.size > 1) {
+    if (matched.length > 1) {
       return [];
     }
-    return [...matched];
+    return matched;
   }
 
   /**

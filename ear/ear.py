@@ -851,6 +851,7 @@ class DualTrackPipeline:
         self._unsent_transcripts: deque[dict[str, Any]] = deque()
         self._had_partial_write = False
         self._rollback_size: Optional[int] = None
+        self._had_uncleaned_corrupt_line = False
         self._dropped_asr_utterances = 0
         self._saw_speech = False
         self._worker_progress_seq = 0
@@ -1042,48 +1043,93 @@ class DualTrackPipeline:
         return self._sync_ear_status()
 
     def _flush_unwritten_transcripts_to_disk(self) -> bool:
-        """Attempt to persist buffered turns atomically, rolling back partial file appends or isolating partial pipe prefixes (R30 P0-6, R31 P1-3/P1-4, R32 P1-9, R33 P1-9)."""
+        """Attempt to persist buffered turns atomically, rolling back partial file appends or isolating partial pipe prefixes (R30 P0-6, R31 P1-3/P1-4, R32 P1-9, R33 P1-9, R34 P1-4)."""
         with self._io_lock:
             if not self._unwritten_transcripts:
                 return True
             batch = list(self._unwritten_transcripts)
             orig_size: Optional[int] = None
             wrote_any = False
+            open_mode = "a"
+            rewrite_prefix_bytes: Optional[bytes] = None
             try:
                 is_real_path = isinstance(self.transcript_path, Path)
                 if self._had_partial_write and is_real_path and self._rollback_size is not None:
+                    rolled_back = False
                     try:
                         if self.transcript_path.is_file():
                             os.truncate(self.transcript_path, self._rollback_size)
+                        rolled_back = True
+                    except Exception:
+                        if self._rollback_size == 0:
+                            try:
+                                self.transcript_path.unlink(missing_ok=True)
+                                rolled_back = True
+                            except Exception:
+                                open_mode = "w"
+                        else:
+                            try:
+                                if self.transcript_path.is_file():
+                                    rewrite_prefix_bytes = self.transcript_path.read_bytes()[: self._rollback_size]
+                                    open_mode = "w"
+                            except Exception:
+                                pass
+                    if rolled_back:
                         self._had_partial_write = False
                         self._rollback_size = None
-                    except Exception:
-                        pass
-                if is_real_path:
+                if is_real_path and open_mode == "a":
                     if self.transcript_path.is_file():
                         orig_size = self.transcript_path.stat().st_size
                     elif not self.transcript_path.exists():
                         # R33 P1-9: Absent file created during append has logical original size 0!
                         orig_size = 0
-                with self.transcript_path.open("a", encoding="utf-8") as fh:
-                    wrote_any = True
-                    if self._had_partial_write:
-                        fh.write("\n")
-                    for pending in batch:
-                        fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
-                    fh.flush()
-                self._had_partial_write = False
-                self._rollback_size = None
+                elif is_real_path and open_mode == "w":
+                    orig_size = self._rollback_size if self._rollback_size is not None else 0
+
+                if open_mode == "w" and rewrite_prefix_bytes is not None:
+                    payload_bytes = rewrite_prefix_bytes + "".join(
+                        json.dumps(pending, ensure_ascii=False) + "\n" for pending in batch
+                    ).encode("utf-8")
+                    with self.transcript_path.open("wb") as bfh:
+                        wrote_any = True
+                        bfh.write(payload_bytes)
+                        bfh.flush()
+                    self._had_partial_write = False
+                    self._rollback_size = None
+                else:
+                    try:
+                        with self.transcript_path.open(open_mode, encoding="utf-8") as fh:
+                            wrote_any = True
+                            if open_mode == "a" and self._had_partial_write:
+                                fh.write("\n")
+                                if is_real_path:
+                                    with self._lock:
+                                        self._had_uncleaned_corrupt_line = True
+                            for pending in batch:
+                                fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
+                            fh.flush()
+                    except Exception:
+                        if open_mode != "w":
+                            raise
+                        # Fallback if `"w"` itself was rejected on an append-only descriptor/mock: isolate via `"\n"` AND flag corrupt prefix!
+                        with self.transcript_path.open("a", encoding="utf-8") as fh:
+                            wrote_any = True
+                            fh.write("\n")
+                            if is_real_path:
+                                with self._lock:
+                                    self._had_uncleaned_corrupt_line = True
+                            for pending in batch:
+                                fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
+                            fh.flush()
+                    self._had_partial_write = False
+                    self._rollback_size = None
                 for _ in range(len(batch)):
                     self._unwritten_transcripts.popleft()
                 return True
             except Exception as exc:
                 if orig_size is not None:
                     try:
-                        if orig_size == 0 and isinstance(self.transcript_path, Path):
-                            os.truncate(self.transcript_path, 0)
-                        else:
-                            os.truncate(self.transcript_path, orig_size)
+                        os.truncate(self.transcript_path, orig_size)
                         self._had_partial_write = False
                         self._rollback_size = None
                     except Exception:
@@ -1137,9 +1183,10 @@ class DualTrackPipeline:
             has_buf = any(b.started_at_s is not None and len(b.pcm) > 0 for b in self._buffers.values())
             has_storage_err = self._storage_error is not None
             has_asr_drop = self._dropped_asr_utterances > 0 or self._asr_error is not None
+            has_corrupt_line = self._had_uncleaned_corrupt_line
         with self._io_lock:
             has_unwritten = len(self._unwritten_transcripts) > 0
-        return has_buf or has_storage_err or has_unwritten or has_asr_drop
+        return has_buf or has_storage_err or has_unwritten or has_asr_drop or has_corrupt_line
 
     def record_them_frame_arrival(self, timestamp_s: float) -> None:
         """Sole owner of the monotonic `Them` capture arrival heartbeat (P0-11, R3-27)."""
@@ -1592,7 +1639,7 @@ class CapturePipelineRunner:
             self.pipeline.flush_unsent_transcripts()
         except Exception:
             self.partial_shutdown = True
-        if self.pipeline.has_unpersisted_data():
+        if self.pipeline.has_unpersisted_data() or self.dropped_frames > 0:
             self.partial_shutdown = True
         self.pipeline.stop_async_status_worker(drain_timeout_s=min(drain_timeout_s, 5.0), final_retries=3)
 

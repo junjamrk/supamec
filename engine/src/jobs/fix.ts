@@ -5206,6 +5206,7 @@ export class FixJobRunner {
     matchValue: string;
     why: string;
     resumePayload: Record<string, unknown>;
+    channel?: CardChannel;
     extraDetail?: Partial<CardDetail>;
     publishFn?: (input: FixCardUpsertInput) => Card | null;
   }): Card | null {
@@ -5242,7 +5243,7 @@ export class FixJobRunner {
       thread_key: params.threadKey,
       job_id: params.jobId,
       type: 'choose',
-      channel: 'decide',
+      channel: params.channel ?? 'decide',
       lines: [
         params.headline,
         `证据：未在 repos.yaml 匹配到 ${params.matchField}=${params.matchValue}`,
@@ -6296,6 +6297,10 @@ export class FixJobRunner {
       created_at: nowMs,
     });
 
+    const isEffectiveP0 = Boolean(alert.is_p0 || opts.channel === 'interrupt');
+    const actionableSocChannel: CardChannel = isEffectiveP0 ? 'interrupt' : 'decide';
+    const readySocChannel: CardChannel = isEffectiveP0 ? 'interrupt' : (opts.channel ?? 'decide');
+
     const service = this.ports.routeService({
       socRule: alert.rule_id,
       alertService: alert.service,
@@ -6311,14 +6316,15 @@ export class FixJobRunner {
         headline: `【SOC·${alert.rule_id}】未匹配到服务仓库`,
         matchField: 'soc_rules',
         matchValue: alert.rule_id,
-        why: alert.is_p0 ? 'P0 告警需绑定仓库以继续排查' : 'SOC 告警路由未命中 repos.yaml',
+        why: isEffectiveP0 ? 'P0 告警需绑定仓库以继续排查' : 'SOC 告警路由未命中 repos.yaml',
+        channel: actionableSocChannel,
         resumePayload: {
-          alert,
+          alert: isEffectiveP0 ? { ...alert, is_p0: true } : alert,
           fp: opts.fp,
           episode_gen: opts.episodeGen,
           episodeGen: opts.episodeGen,
           mergedHits: opts.mergedHits,
-          channel: opts.channel,
+          channel: actionableSocChannel,
         },
         extraDetail: {
           alert_fp: opts.fp,
@@ -6342,9 +6348,52 @@ export class FixJobRunner {
     const worktreePath = join(worktreeRoot, jobId);
     const branchName = `spy/soc-${sanitizeId(alert.rule_id)}-${nowMs % 10000}`;
 
-    await this.worktree.fetch(repoPath);
-    await this.worktree.create(repoPath, worktreePath, baseBranch, branchName);
-    const mainHeadSha = await this.worktree.headSha(worktreePath, 'HEAD');
+    let mainHeadSha: string;
+    try {
+      await this.worktree.fetch(repoPath);
+      await this.worktree.create(repoPath, worktreePath, baseBranch, branchName);
+      mainHeadSha = await this.worktree.headSha(worktreePath, 'HEAD');
+    } catch (wtErr) {
+      const wtMsg = wtErr instanceof Error ? wtErr.message : String(wtErr);
+      if (!checkOwned()) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey };
+      }
+      const card = this.surfaceReportCard({
+        jobId,
+        scenario: 's2_soc',
+        threadKey,
+        subject: `SOC·${alert.rule_id}`,
+        reason: '仓库拉取或工作区初始化失败',
+        hypotheses: ['远端仓库暂不可达或本地仓库路径异常'],
+        evidence: [wtMsg],
+        minimalAsk: '请检查仓库连通性后人工排查告警',
+        codexThread: null,
+        channel: actionableSocChannel,
+        why: isEffectiveP0 ? 'P0 告警准备阶段受阻，立即上报人工止血' : 'SOC 告警工作区创建失败',
+        extraDetail: {
+          alert_fp: opts.fp,
+          episode_gen: opts.episodeGen,
+          service_id: service.id,
+          merged_hits: opts.mergedHits,
+          freshness: { alert_fp: opts.fp, episode_gen: opts.episodeGen },
+        },
+        publishFn: publishSocCard,
+      });
+      if (!card) {
+        this.ports.updateJob?.(jobId, { state: 'cancelled', heartbeat_at: this.now() });
+        return { status: 'superseded', job_id: jobId, thread_key: threadKey };
+      }
+      this.mergeResult(jobId, { error: wtMsg }, { state: 'reported' });
+      return {
+        status: 'report',
+        job_id: jobId,
+        thread_key: threadKey,
+        card,
+        roundsUsed: 0,
+        failureReason: wtMsg,
+      };
+    }
 
     this.ports.updateJob?.(jobId, { service: service.id, worktree: worktreePath, heartbeat_at: this.now() });
 
@@ -6425,8 +6474,8 @@ export class FixJobRunner {
         minimalAsk: '请查看 worktree 与线上日志',
         worktreePath,
         codexThread: diagRes.threadId,
-        channel: alert.is_p0 ? 'interrupt' : 'decide',
-        why: alert.is_p0 ? 'P0 告警诊断受阻' : 'SOC 告警诊断失败',
+        channel: actionableSocChannel,
+        why: isEffectiveP0 ? 'P0 告警诊断受阻' : 'SOC 告警诊断失败',
         extraDetail: {
           alert_fp: opts.fp,
           episode_gen: opts.episodeGen,
@@ -6447,7 +6496,7 @@ export class FixJobRunner {
     const diag = diagRes.output;
     let rcaCard: Card | undefined;
 
-    if (alert.is_p0) {
+    if (isEffectiveP0) {
       const verifiedCommit = await this.verifyGitCommit(worktreePath, diag.suspect_commit ?? '');
       // R3-04: Verify ownership ATOMICALLY at publication AFTER async `verifyGitCommit`!
       const mitigationButtons = this.buildMitigationButtons(
@@ -6520,7 +6569,7 @@ export class FixJobRunner {
         minimalAsk: diag.minimal_ask || '请补充线上抓包或复现样本',
         worktreePath,
         codexThread: diagRes.threadId,
-        channel: alert.is_p0 ? 'interrupt' : 'decide',
+        channel: actionableSocChannel,
         why: '无法在本地构建确定性红测，保留 worktree 交给人排查',
         extraDetail: {
           alert_fp: opts.fp,
@@ -6589,7 +6638,7 @@ export class FixJobRunner {
         minimalAsk: '请直接接手保留的 worktree 排查修复',
         worktreePath,
         codexThread: bp.codexThread,
-        channel: alert.is_p0 ? 'interrupt' : 'decide',
+        channel: actionableSocChannel,
         why: `修复 Blueprint 经过 ${bp.roundsUsed} 轮仍未通过门禁`,
         extraDetail: {
           alert_fp: opts.fp,
@@ -6628,13 +6677,13 @@ export class FixJobRunner {
       thread_key: threadKey,
       job_id: jobId,
       type: 'ready',
-      channel: alert.is_p0 ? 'interrupt' : (opts.channel ?? 'decide'),
+      channel: readySocChannel,
       lines: [
         `【SOC·${alert.rule_id}】${truncate(bp.pr.summary, 22)}`,
         `证据：${bp.redTestFiles[0] ?? '红测'} 红→绿 · Review 0 硬伤`,
         `已做：复现单测 + 修复（${bp.roundsUsed}轮）+ 双轴评审 · seam:${truncate(diag.seam, 20)}`,
         `diff：${bp.diffStat.files} 文件 +${bp.diffStat.insertions}/-${bp.diffStat.deletions}`,
-        `因为：${alert.is_p0 ? 'P0 告警修复就绪（原止血卡已原地升级）' : `SOC 告警 ${alert.service}`}`,
+        `因为：${isEffectiveP0 ? 'P0 告警修复就绪（原止血卡已原地升级）' : `SOC 告警 ${alert.service}`}`,
       ],
       buttons: [
         {

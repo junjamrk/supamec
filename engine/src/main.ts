@@ -2164,6 +2164,10 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           | { kind: 'wait'; fp: string; effectiveAlert: ParsedSocAlert };
 
         const txOutcome = db.transaction((): SocTxOutcome => {
+          const preActiveRuleSvcCount =
+            alert.recovered && (!alert.error || !alert.error.trim())
+              ? db.countActiveSocFingerprintsByRuleAndService(alert.rule_id, alert.service)
+              : 0;
           const targetFps = alert.recovered
             ? gate.resolveSocRecoveryFingerprints(alert)
             : [rawFp];
@@ -2186,6 +2190,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
 
           if (alert.recovered) {
+            // R34 P1-1: When an unambiguous error-less recovery arrives (including BEFORE an out-of-order
+            // delayed `FIRING` carrying a concrete error!), record a `(rule_id, service)` recovery watermark!
+            if ((!alert.error || !alert.error.trim()) && preActiveRuleSvcCount <= 1) {
+              db.recordRuleServiceRecoveryWatermark(alert.rule_id, alert.service, alert.received_at, ts);
+            }
             const candidates = new Map<string, Card>();
             const invalidatedCards: Card[] = [];
             const recoveryJobs: Array<{ jobId: string; fp: string; work: PendingJobWork }> = [];
@@ -2277,11 +2286,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             };
           }
 
-          // R32 P1-2: Drop out-of-order delayed firing messages older than the latest applied recovery!
+          // R32 P1-2 & R34 P1-1: Drop out-of-order delayed firing messages older than the latest applied
+          // exact-fingerprint OR error-less `(rule_id, service)` recovery watermark!
           const preFiringRec = db.getFingerprint(rawFp);
-          const lastRecoveredAt = Number(preFiringRec?.max_recovered_at ?? 0) || 0;
+          const ruleSvcRecWm = db.getRuleServiceRecoveryWatermark(alert.rule_id, alert.service);
+          const lastRecoveredAt = Math.max(Number(preFiringRec?.max_recovered_at ?? 0) || 0, ruleSvcRecWm);
           if (
-            preFiringRec &&
             alert.received_at > 0 &&
             lastRecoveredAt > 0 &&
             alert.received_at < lastRecoveredAt
@@ -2352,6 +2362,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         if (txOutcome.kind === 'merge') {
           recoveredAlertFps.delete(txOutcome.fp);
           pendingSocAlerts.set(txOutcome.fp, txOutcome.effectiveAlert);
+          const mergedIsP0 = Boolean(
+            txOutcome.effectiveAlert.is_p0 ||
+              gate.isP0Alert({
+                rule_id: txOutcome.effectiveAlert.rule_id,
+                rate_per_min: txOutcome.effectiveAlert.rate_per_min ?? undefined,
+              }),
+          );
           const openSocCards = db.findOpenCardsByAlertFp(rawFp);
           for (const card of openSocCards) {
             const existingLines = [...card.lines];
@@ -2365,7 +2382,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               thread_key: card.thread_key,
               job_id: card.job_id,
               type: card.type,
-              channel: card.channel,
+              channel: mergedIsP0 ? 'interrupt' : card.channel,
               lines: existingLines,
               buttons: card.buttons,
               links: card.links,

@@ -2007,6 +2007,159 @@ class TestGrillEngine(unittest.TestCase):
             self.assertEqual(len(disk_lines), 1, f"R33 P1-9: expected exactly 1 clean JSONL line, got {disk_lines!r}")
             self.assertEqual(json.loads(disk_lines[0])["text"], "captured")
 
+    def test_r34_double_truncate_failure_clean_overwrite_and_dropped_frames_partial_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R34 P1-4: Absent `transcript.jsonl` + `ENOSPC` after 8 bytes + BOTH immediate AND retry `os.truncate` failing
+            # -> retry MUST either cleanly overwrite via `unlink`/`open("w")` (zero corrupt line) OR flag `has_unpersisted_data() == True`!
+            p14_dir = Path(tmpdir) / "r34_p14"
+            p14_dir.mkdir(parents=True, exist_ok=True)
+            p14_jsonl = p14_dir / "transcript.jsonl"
+            enospc_state = {"first": True}
+            real_open = Path.open
+
+            class PartialEightByteWriter:
+                def __init__(self, fh):
+                    self._fh = fh
+
+                def __enter__(self):
+                    self._fh.__enter__()
+                    return self
+
+                def write(self, s: str) -> int:
+                    if enospc_state["first"]:
+                        enospc_state["first"] = False
+                        self._fh.write(s[:8])
+                        self._fh.flush()
+                        raise OSError(28, "No space left on device")
+                    return self._fh.write(s)
+
+                def flush(self) -> None:
+                    self._fh.flush()
+
+                def __exit__(self, exc_type, exc, tb) -> bool:
+                    return self._fh.__exit__(exc_type, exc, tb)
+
+            def patched_open_r34(self_path, mode="r", *args, **kwargs):
+                fh = real_open(self_path, mode, *args, **kwargs)
+                if self_path == p14_jsonl and ("a" in mode or "w" in mode):
+                    return PartialEightByteWriter(fh)
+                return fh
+
+            p14_pipe = DualTrackPipeline(
+                meeting_id="mtg-r34-p14",
+                meeting_dir=p14_dir,
+                asr=StubASR([]),
+            )
+            with (
+                unittest.mock.patch.object(Path, "open", patched_open_r34),
+                unittest.mock.patch("os.truncate", side_effect=OSError(28, "truncate failed twice")),
+            ):
+                p14_pipe.commit_turn(
+                    TranscriptTurn(
+                        meeting_id="mtg-r34-p14",
+                        track="them",
+                        text="double-truncate-clean",
+                        confidence=0.95,
+                        started_at=1000,
+                        ended_at=2000,
+                        speaker="Them",
+                    )
+                )
+                p14_pipe.flush_unsent_transcripts()
+
+            lines_out = [ln for ln in p14_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines_out), 1, f"R34 P1-4: unlink/open('w') fallback MUST leave zero corrupt prefix lines, got {lines_out!r}")
+            self.assertEqual(json.loads(lines_out[0])["text"], "double-truncate-clean")
+            self.assertFalse(p14_pipe.has_unpersisted_data())
+
+            # Also verify when BOTH `os.truncate`, `Path.unlink`, AND `open("w")` fail (append-only fault),
+            # `has_unpersisted_data()` MUST remain `True` (`partial_shutdown = True`)!
+            p14b_dir = Path(tmpdir) / "r34_p14b"
+            p14b_dir.mkdir(parents=True, exist_ok=True)
+            p14b_jsonl = p14b_dir / "transcript.jsonl"
+            enospc_b = {"first": True}
+
+            def patched_open_append_only(self_path, mode="r", *args, **kwargs):
+                if self_path == p14b_jsonl and "w" in mode:
+                    raise PermissionError("append-only file rejects mode w")
+                fh = real_open(self_path, mode, *args, **kwargs)
+                if self_path == p14b_jsonl and "a" in mode:
+                    class AppendOnlyPartial(PartialEightByteWriter):
+                        def write(self_inner, s: str) -> int:
+                            if enospc_b["first"]:
+                                enospc_b["first"] = False
+                                self_inner._fh.write(s[:8])
+                                self_inner._fh.flush()
+                                raise OSError(28, "ENOSPC")
+                            return self_inner._fh.write(s)
+                    return AppendOnlyPartial(fh)
+                return fh
+
+            p14b_pipe = DualTrackPipeline(
+                meeting_id="mtg-r34-p14b",
+                meeting_dir=p14b_dir,
+                asr=StubASR([]),
+            )
+            with (
+                unittest.mock.patch.object(Path, "open", patched_open_append_only),
+                unittest.mock.patch.object(Path, "unlink", side_effect=PermissionError("unlink blocked")),
+                unittest.mock.patch("os.truncate", side_effect=OSError(28, "truncate blocked")),
+            ):
+                p14b_pipe.commit_turn(
+                    TranscriptTurn(
+                        meeting_id="mtg-r34-p14b",
+                        track="them",
+                        text="append-only-isolated",
+                        confidence=0.95,
+                        started_at=1000,
+                        ended_at=2000,
+                        speaker="Them",
+                    )
+                )
+                p14b_pipe.flush_unsent_transcripts()
+
+            self.assertTrue(
+                p14b_pipe.has_unpersisted_data(),
+                "R34 P1-4: uncleaned corrupt prefix line MUST keep has_unpersisted_data() == True",
+            )
+
+            # 2) R34 P1-5: Queue overflow evicting speech frames (`dropped_frames=40`) MUST set `partial_shutdown = True`!
+            worker_gate = threading.Event()
+            entered_first = threading.Event()
+
+            class StallingVAD:
+                def __init__(self) -> None:
+                    self._first = True
+
+                def is_speech(self, pcm16: bytes, sample_rate: int = SAMPLE_RATE) -> bool:
+                    if self._first:
+                        self._first = False
+                        entered_first.set()
+                        worker_gate.wait(timeout=5.0)
+                    return compute_pcm16_rms(pcm16) >= 0.01
+
+            p15_pipe = DualTrackPipeline(
+                meeting_id="mtg-r34-p15",
+                meeting_dir=Path(tmpdir) / "r34_p15",
+                asr=StubASR([ASRResult(text="speech", confidence=0.95)]),
+                vad=StallingVAD(),
+            )
+            p15_runner = CapturePipelineRunner(pipeline=p15_pipe, them_source=None, me_source=None)
+            p15_runner.start()
+            p15_runner._enqueue_frame(("them", make_pcm16(0, 0.05), 0.0))
+            self.assertTrue(entered_first.wait(timeout=2.0))
+            for idx in range(40):
+                p15_runner._enqueue_frame(("them", make_pcm16(8000, 0.05), 1.0 + idx * 0.05))
+            for idx in range(256):
+                p15_runner._enqueue_frame(("them", make_pcm16(0, 0.05), 5.0 + idx * 0.05))
+            self.assertEqual(p15_runner.dropped_frames, 40)
+            worker_gate.set()
+            p15_runner.shutdown(drain_timeout_s=0.5)
+            self.assertTrue(
+                p15_runner.partial_shutdown,
+                "R34 P1-5: dropped capture frames MUST mark partial_shutdown = True (exit code 2)",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
