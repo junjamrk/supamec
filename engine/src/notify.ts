@@ -1,5 +1,19 @@
+import { createHash } from 'node:crypto';
 import * as lark from '@larksuiteoapi/node-sdk';
 import type { Card, LedgerOutcome, NotifierPort, WhisperEntry } from './types.js';
+
+export function buildDeterministicInterruptUuid(
+  threadKey: string,
+  bindingEpoch: number = 0,
+  episodeGen: number = 0,
+): string {
+  const hex = createHash('sha256')
+    .update(`aiu-spy:interrupt:${threadKey}:ep:${bindingEpoch}:gen:${episodeGen}`)
+    .digest('hex');
+  const v = ((parseInt(hex.slice(12, 14), 16) & 0x0f) | 0x40).toString(16).padStart(2, '0');
+  const w = ((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, '0');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${v}${hex.slice(14, 16)}-${w}${hex.slice(18, 20)}-${hex.slice(20, 32)}`;
+}
 
 export interface FeishuMessageApi {
   create(payload: {
@@ -239,15 +253,23 @@ export class FeishuNotifier implements NotifierPort {
     }
   }
 
-  async sendInterruptCard(card: Card): Promise<{ messageId: string } | null> {
+  async sendInterruptCard(
+    card: Card,
+    opts?: { uuid?: string },
+  ): Promise<{ messageId: string } | null> {
     if (!this.client || !this.userOpenId) return null;
     const cardJson = renderFeishuCardJson(card, this.publicBaseUrl);
+    const episodeGen =
+      typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : 0;
+    const uuid =
+      opts?.uuid ?? buildDeterministicInterruptUuid(card.thread_key, 0, episodeGen);
     const res = await this.client.im.v1.message.create({
       params: { receive_id_type: 'open_id' },
       data: {
         receive_id: this.userOpenId,
         msg_type: 'interactive',
         content: JSON.stringify(cardJson),
+        uuid,
       },
     });
     const messageId = res?.data?.message_id;

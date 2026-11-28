@@ -380,28 +380,18 @@ export class Gate {
     error_class?: string;
     top_frame?: string;
   }): string[] {
-    const exactFp = this.computeSocFingerprint(alert);
-    const out: string[] = [];
-    const exactRec = this.db.getFingerprint(exactFp);
-    if (exactRec && exactRec.recovered_at === null) {
-      out.push(exactFp);
+    // R31 P0-3 & R39 P0-07:
+    // - When the recovery message explicitly names an `error`, target ONLY `exactFp` (never collapse a different error).
+    // - When the recovery message omits `error`, NEVER probe empty-error `exactFp` (which would falsely match an
+    //   error-less / frameless active candidate when `soc.fingerprint` uses `top_frame` while a second framed candidate
+    //   is also active, OR synthesize a phantom recovery digest when `>1` errors are active)!
+    if (alert.error && alert.error.trim()) {
+      return [this.computeSocFingerprint(alert)];
     }
-    // R31 P0-3: ONLY fall back to `(rule_id, service)` when the recovery card omitted `error`!
-    // Never collapse an unrelated active error episode when the recovery card explicitly names a different `error`.
-    if (!alert.error || !alert.error.trim()) {
-      for (const matchedFp of this.db.findActiveSocFingerprintsByRuleAndService(
-        alert.rule_id ?? '',
-        alert.service,
-      )) {
-        if (!out.includes(matchedFp)) {
-          out.push(matchedFp);
-        }
-      }
-    }
-    if (out.length === 0) {
-      out.push(exactFp);
-    }
-    return out;
+    return this.db.findActiveSocFingerprintsByRuleAndService(
+      alert.rule_id ?? '',
+      alert.service,
+    );
   }
 
   recoverOrphanedClaims(

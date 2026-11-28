@@ -741,17 +741,35 @@ export class CardStore {
             ? this.supersededSnapshots.get(`${threadKey}:gen:${expectedEpisodeGen}`)
             : undefined);
         const curCard = attachOutcome.card;
+        // R39 P0-11: ONLY render `alert_recovered: true` (`告警已自动恢复`) when the superseded generation
+        // ACTUALLY recovered (`priorSnap?.detail.alert_recovered === true`). When Generation 2 superseded
+        // Generation 1 without an intervening recovery, collapse with `alert_recovered: false`!
+        const priorWasRecovered = priorSnap?.detail.alert_recovered === true;
         const compensatingCard: Card | null = priorSnap
-          ? priorSnap.state !== 'open' || priorSnap.detail.alert_recovered === true
-            ? priorSnap
+          ? priorWasRecovered
+            ? priorSnap.state !== 'open'
+              ? priorSnap
+              : {
+                  ...priorSnap,
+                  state: 'collapsed',
+                  buttons: [],
+                  detail: {
+                    ...priorSnap.detail,
+                    alert_recovered: true,
+                    collapse_reason: priorSnap.detail.collapse_reason ?? '告警已自动恢复',
+                  },
+                }
             : {
                 ...priorSnap,
                 state: 'collapsed',
                 buttons: [],
                 detail: {
                   ...priorSnap.detail,
-                  alert_recovered: true,
-                  collapse_reason: '告警已自动恢复',
+                  alert_recovered: false,
+                  collapse_reason:
+                    priorSnap.state === 'collapsed' && priorSnap.detail.collapse_reason
+                      ? priorSnap.detail.collapse_reason
+                      : '已更新至新一轮告警卡片',
                 },
               }
           : curCard
@@ -759,20 +777,20 @@ export class CardStore {
                 ...curCard,
                 type: 'report',
                 channel: 'digest',
-                lines: ['🟢 告警已自动恢复'],
+                lines: [curCard.lines[0] ?? threadKey],
                 buttons: [],
                 state: 'collapsed',
                 feishu_msg_id: feishuMsgId,
                 detail: {
                   scenario: curCard.detail.scenario,
                   episode_gen: expectedEpisodeGen,
-                  alert_recovered: true,
-                  collapse_reason: '告警已自动恢复',
+                  alert_recovered: false,
+                  collapse_reason: '已更新至新一轮告警卡片',
                 },
               }
             : null;
         if (compensatingCard) {
-          void this.notifier.patchCard(feishuMsgId, compensatingCard).catch(() => {});
+          this.enqueueCompensatingPatch(feishuMsgId, compensatingCard);
         }
       }
       return attachOutcome.card;
@@ -954,6 +972,58 @@ export class CardStore {
     }
 
     return updated;
+  }
+
+  private readPendingCompensatingPatches(): Record<string, Card> {
+    const raw = this.db.getCursor('feishu:pending_comp_patches');
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, Card>;
+      }
+    } catch {
+      // ignore malformed cursor
+    }
+    return {};
+  }
+
+  private writePendingCompensatingPatches(map: Record<string, Card>): void {
+    const keys = Object.keys(map);
+    this.db.setCursor(
+      'feishu:pending_comp_patches',
+      keys.length > 0 ? JSON.stringify(map) : '',
+      this.now(),
+    );
+  }
+
+  private enqueueCompensatingPatch(feishuMsgId: string, card: Card): void {
+    const current = this.readPendingCompensatingPatches();
+    current[feishuMsgId] = card;
+    this.writePendingCompensatingPatches(current);
+    void this.retryPendingCompensatingPatches();
+  }
+
+  async retryPendingCompensatingPatches(): Promise<number> {
+    if (!this.notifier) return 0;
+    const pending = this.readPendingCompensatingPatches();
+    const entries = Object.entries(pending);
+    if (entries.length === 0) return 0;
+    let succeeded = 0;
+    for (const [mid, card] of entries) {
+      try {
+        const ok = await this.notifier.patchCard(mid, card);
+        if (ok) {
+          const latest = this.readPendingCompensatingPatches();
+          delete latest[mid];
+          this.writePendingCompensatingPatches(latest);
+          succeeded++;
+        }
+      } catch {
+        // Leave persisted in `feishu:pending_comp_patches` for next tick/flush retry!
+      }
+    }
+    return succeeded;
   }
 
   setEarAlert(alert: boolean): void {

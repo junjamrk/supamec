@@ -639,7 +639,7 @@ export type RepairWorktreePort = WorktreePort &
   >;
 
 export interface NotifierPort {
-  sendInterruptCard(card: Card): Promise<{ messageId: string } | null>;
+  sendInterruptCard(card: Card, opts?: { uuid?: string }): Promise<{ messageId: string } | null>;
   patchCard(messageId: string, card: Card): Promise<boolean>;
   sendWatchNudge(text: string): Promise<boolean>;
   sendDigestMessage(lines: string[]): Promise<boolean>;

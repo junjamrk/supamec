@@ -33,7 +33,7 @@ import {
 import { MeetingJobRunner, type MeetingJobPorts } from './jobs/meeting.js';
 import { ReplyJobRunner } from './jobs/reply.js';
 import { SpecJobRunner, type PinnedSpecTicket } from './jobs/spec.js';
-import { FeishuNotifier } from './notify.js';
+import { FeishuNotifier, buildDeterministicInterruptUuid } from './notify.js';
 import { RepoRouter } from './router.js';
 import {
   CodexRunner,
@@ -418,7 +418,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
   const activeJobPromises = new Set<Promise<void>>();
   const scheduledJobIds = new Set<string>();
+  const scheduledBudgetedJobIds = new Set<string>();
   const inFlightSpecJobIds = new Set<string>();
+
+  const isDailyBudgetedWork = (work?: PendingJobWork): boolean =>
+    Boolean(work && (work.kind === 's1_reply' || work.kind === 's3_meego'));
+
+  const canReserveDailyCodexSlot = (ts: number = now()): boolean =>
+    db.countCodexRunsToday(ts) + scheduledBudgetedJobIds.size <
+    triggers.budget.codex_runs_per_day;
 
   const extractExpectedEpisodeGen = (payload: Record<string, unknown>): number | undefined => {
     const raw = payload.episode_gen ?? payload.episodeGen;
@@ -453,6 +461,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
         } finally {
           scheduledJobIds.delete(item.id);
+          scheduledBudgetedJobIds.delete(item.id);
           laneActiveCount[lane] = Math.max(0, laneActiveCount[lane] - 1);
           drainLane(lane);
         }
@@ -479,6 +488,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const pendingSocAlerts = new Map<string, ParsedSocAlert>();
   const recoveredAlertFps = new Set<string>();
   const remoteInterruptSent = new Set<string>();
+  const interruptInitialAttemptSig = new Map<string, string>();
   const activeMeetingIds = new Set<string>();
   const inFlightMeetingDigests = new Set<string>();
 
@@ -1032,11 +1042,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
   // Executes a single durable `PendingJobWork` record under ONE canonical `jobId`!
   const executePendingWork = async (jobId: string, work: PendingJobWork): Promise<void> => {
+    if (
+      isDailyBudgetedWork(work) &&
+      db.countCodexRunsToday(now()) >= triggers.budget.codex_runs_per_day
+    ) {
+      db.mergeJobResult(jobId, { checkpoint: 'deferred_daily_cap', checkpoint_at: now() }, now());
+      db.updateJob(jobId, { state: 'queued', heartbeat_at: now() });
+      return;
+    }
     db.mergeJobResult(jobId, { checkpoint: 'started', checkpoint_at: now() }, now());
     db.updateJob(jobId, { state: 'running', heartbeat_at: now() });
 
     switch (work.kind) {
       case 's1_reply': {
+        scheduledBudgetedJobIds.delete(jobId);
         gate.consumeCodexRun(`feishu:${work.msg.chat_id}`, now());
         // R3-13: Pass the SINGLE pre-allocated durable `jobId` into `ReplyJobRunner.run`!
         const res = await replyRunner.run(
@@ -1104,6 +1123,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 's3_meego': {
+        scheduledBudgetedJobIds.delete(jobId);
         gate.consumeCodexRun(`meego:${work.push.item_id}`, now());
         await fixRunner.runMeegoBug(work.push, {
           jobId,
@@ -1414,6 +1434,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         result: { pending_work: opts.work, lane: opts.lane, checkpoint: 'queued' },
         created_at: now(),
       });
+    }
+    if (isDailyBudgetedWork(opts.work)) {
+      if (!scheduledBudgetedJobIds.has(opts.id) && !canReserveDailyCodexSlot(now())) {
+        return 'queued';
+      }
+      scheduledBudgetedJobIds.add(opts.id);
     }
     return enqueueLaneWork({
       id: opts.id,
@@ -1955,21 +1981,31 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     if (target !== 'remote') return;
 
     remoteInterruptSent.add(dedupKey);
-    // R4-21: Capture full remote render signature (state + lines + buttons + open_url + payload_sha)
-    // so attachFeishuMessage reconciles ANY concurrent remote-visible change including `detail.open_url`!
+    // R4-21 & R39 P1-16: Capture initial remote render signature AND deterministic idempotency UUID
+    // per `(thread_key, bindingEpoch, episode_gen)` so lost-response retries never create duplicate remote interrupts!
     const sentRenderSig = computeFeishuRenderSignature(card);
+    if (!interruptInitialAttemptSig.has(dedupKey)) {
+      interruptInitialAttemptSig.set(dedupKey, sentRenderSig);
+    }
     const sentEpisodeGen =
       typeof card.detail.episode_gen === 'number' ? card.detail.episode_gen : undefined;
     const sentBindingEpoch = cards.getRemoteBindingEpoch(card.thread_key);
+    const interruptUuid = buildDeterministicInterruptUuid(
+      card.thread_key,
+      sentBindingEpoch,
+      sentEpisodeGen ?? 0,
+    );
     track(
       (async () => {
         try {
-          const sent = await notifier.sendInterruptCard(card);
+          const sent = await notifier.sendInterruptCard(card, { uuid: interruptUuid });
           if (sent?.messageId) {
+            const baselineSig = interruptInitialAttemptSig.get(dedupKey) ?? sentRenderSig;
+            interruptInitialAttemptSig.delete(dedupKey);
             cards.attachFeishuMessage(
               card.thread_key,
               sent.messageId,
-              sentRenderSig,
+              baselineSig,
               sentEpisodeGen,
               sentBindingEpoch,
             );
@@ -2022,13 +2058,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       onSelfReply: async (chatId, selfMsgId, selfCreateTime, selfParentId) => {
         const openCards = db.findOpenCardsByChatId(chatId);
         for (const c of openCards) {
-          // R38 P1-11: Never let a historical self-reply drained from an older pagination gap
-          // collapse a newer unanswered reply card!
+          // R38 P1-11 & R39 P1-17/P1-18/P1-19:
+          // - Resolve anchor timestamp across BOTH regular events and `wait_reply:<jobId>:<anchorMsgId>` (P1-17).
+          // - Handle boolean `false` AND `{ status }` from `hasHumanReply` (P1-19).
+          // - Bind collapse to `{ expectedPayloadSha: c.payload_sha, requireOpen: true }` so an in-flight probe
+          //   for card A can NEVER collapse replacement card B (P1-18)!
           const anchorMsgId = c.detail.freshness?.after_msg_id ?? c.detail.message_id;
           if (anchorMsgId) {
             if (selfMsgId === anchorMsgId) continue;
-            const anchorEv = db.getEventByExtId(anchorMsgId);
-            const anchorTs = anchorEv?.received_at ?? 0;
+            const anchorTs = db.findAnchorMessageTimestamp(chatId, anchorMsgId, c.job_id);
             if (
               selfCreateTime !== undefined &&
               selfCreateTime > 0 &&
@@ -2037,31 +2075,40 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             ) {
               continue;
             }
-            if (
+            const needsDisambiguationProbe =
+              selfParentId !== anchorMsgId &&
               selfCreateTime !== undefined &&
               selfCreateTime > 0 &&
-              anchorTs > 0 &&
-              selfCreateTime === anchorTs &&
-              selfParentId !== anchorMsgId
-            ) {
-              const check = freshnessProbe?.hasHumanReply
-                ? await freshnessProbe.hasHumanReply(chatId, anchorMsgId)
-                : null;
-              if (check && typeof check === 'object' && check.status !== 'stale') {
-                continue;
+              (anchorTs === 0 || selfCreateTime === anchorTs);
+            if (needsDisambiguationProbe) {
+              if (!freshnessProbe?.hasHumanReply) {
+                if (anchorTs === 0) continue;
+              } else {
+                const check = await freshnessProbe.hasHumanReply(chatId, anchorMsgId);
+                const isConfirmedStale =
+                  check === true ||
+                  (typeof check === 'object' && check !== null && check.status === 'stale');
+                if (!isConfirmedStale) {
+                  continue;
+                }
               }
             }
           }
-          await cards.collapse(c.thread_key, '你已在飞书手动回复');
+          await cards.collapse(c.thread_key, '你已在飞书手动回复', {
+            expectedPayloadSha: c.payload_sha,
+            requireOpen: true,
+          });
         }
       },
       // R3-16 & R4-13: Atomically claim wait `(job_id, after_msg_id)` + record event + durable job in ONE tx!
-      onWaitReply: async (wait, replyText, replyMsgId) => {
+      onWaitReply: async (wait, replyText, replyMsgId, replyCreateTime) => {
         const origJob = db.getJob(wait.job_id);
         const lane: BudgetLane = origJob?.scenario === 's3_meego' ? 'fix' : 'reply';
         const scenario: JobScenario = origJob?.scenario ?? 's1_reply';
         const waitJobId = `wait_${wait.job_id}_${replyMsgId}`;
         const work: PendingJobWork = { kind: 'wait_reply', wait, replyText, replyMsgId, replyRev: 1 };
+        const effectiveEventTs =
+          typeof replyCreateTime === 'number' && replyCreateTime > 0 ? replyCreateTime : now();
 
         let collapsedSupersededCard: Card | null = null;
         const collapseReason = '收到补充回复，正在重新生成草稿';
@@ -2069,10 +2116,6 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           const extId = `wait_reply:${wait.job_id}:${replyMsgId}`;
           if (db.getEventByExtId(extId)) return false;
 
-          // R4-13: If a queued/retrying/running continuation ALREADY reserves this outbound wait anchor,
-          // record the follow-up reply's dedup event, append its text into the existing continuation's
-          // `pending_work.replyText`, monotonically bump `replyRev`, AND invalidate any stale open card
-          // on that thread in ONE SQLite tx so an obsolete draft can NEVER be sent while Turn 2 runs!
           const existingCont = db.findActiveWaitContinuation(wait.job_id, wait.after_msg_id);
           if (existingCont) {
             const evRes = db.insertEvent({
@@ -2087,10 +2130,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               payload: {
                 wait_job_id: wait.job_id,
                 reply_msg_id: replyMsgId,
+                msg_create_time: effectiveEventTs,
                 text: replyText,
                 combined_into_job_id: existingCont.id,
               },
-              received_at: now(),
+              received_at: effectiveEventTs,
             });
             if (!evRes.inserted) return false;
             const prevWork = existingCont.result?.pending_work as
@@ -2157,8 +2201,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             fp: null,
             score: 0,
             channel: 'decide',
-            payload: { wait_job_id: wait.job_id, reply_msg_id: replyMsgId, text: replyText },
-            received_at: now(),
+            payload: {
+              wait_job_id: wait.job_id,
+              reply_msg_id: replyMsgId,
+              msg_create_time: effectiveEventTs,
+              text: replyText,
+            },
+            received_at: effectiveEventTs,
           });
           if (!evRes.inserted) {
             db.releaseWaitContinuation(wait.job_id, wait.after_msg_id, waitJobId);
@@ -2274,11 +2323,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
 
           if (alert.recovered) {
-            // R34 P1-1: When an unambiguous error-less recovery arrives (including BEFORE an out-of-order
-            // delayed `FIRING` carrying a concrete error!), record a `(rule_id, service)` recovery watermark!
-            if ((!alert.error || !alert.error.trim()) && preActiveRuleSvcCount <= 1) {
-              db.recordRuleServiceRecoveryWatermark(alert.rule_id, alert.service, alert.received_at, ts);
-            }
+            const isErrorlessRecovery = !alert.error || !alert.error.trim();
             const candidates = new Map<string, Card>();
             const invalidatedCards: Card[] = [];
             const recoveryJobs: Array<{ jobId: string; fp: string; work: PendingJobWork }> = [];
@@ -2289,10 +2334,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               const firingReceivedAt =
                 Number(preRec?.max_firing_at || 0) || Number(preRec?.payload?.received_at || 0) || 0;
               // R31 P0-5, R32 P0-4 & R33 P0-2: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
-              // to cancel or collapse a newer active firing episode (including upgraded pre-R32 rows where `max_firing_at` was 0)!
+              // to cancel or collapse a newer active firing episode!
               if (
                 preRec &&
-                preRec.recovered_at === null &&
                 alert.received_at > 0 &&
                 firingReceivedAt > 0 &&
                 alert.received_at < firingReceivedAt
@@ -2362,9 +2406,35 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
               recoveryJobs.push({ jobId: recJobId, fp: targetFp, work });
             }
 
-            if (appliedFps.length === 0 && evRes.id !== undefined) {
-              // R38 P0-5: Mark rejected out-of-order / ambiguous recoveries as `soc_recovered_stale`
-              // so restart NEVER treats a rejected recovery as authoritative `max_recovered_at`!
+            // R39 P0-06 & P0-07: ONLY advance `(rule_id, service)` recovery watermark AFTER verifying the
+            // error-less recovery is unambiguous (`preActiveRuleSvcCount <= 1`) AND NOT older than an existing firing!
+            let recordedPreArrivalWatermark = false;
+            if (isErrorlessRecovery) {
+              if (preActiveRuleSvcCount === 1 && appliedFps.length > 0) {
+                db.recordRuleServiceRecoveryWatermark(alert.rule_id, alert.service, alert.received_at, ts);
+              } else if (preActiveRuleSvcCount === 0) {
+                const normRule = alert.rule_id.trim().toLowerCase();
+                const normSvc = alert.service.trim().toLowerCase();
+                const hasNewerKnownFiring = db.listFingerprints().some((f) => {
+                  const p = f.payload;
+                  const fRule = typeof p?.rule_id === 'string' ? p.rule_id.trim().toLowerCase() : '';
+                  const fSvc = typeof p?.service === 'string' ? p.service.trim().toLowerCase() : '';
+                  return (
+                    fRule === normRule &&
+                    fSvc === normSvc &&
+                    alert.received_at > 0 &&
+                    (f.max_firing_at ?? 0) > alert.received_at
+                  );
+                });
+                if (!hasNewerKnownFiring) {
+                  db.recordRuleServiceRecoveryWatermark(alert.rule_id, alert.service, alert.received_at, ts);
+                  recordedPreArrivalWatermark = true;
+                }
+              }
+            }
+
+            if (appliedFps.length === 0 && !recordedPreArrivalWatermark && evRes.id !== undefined) {
+              // R38 P0-5 & R39 P0-06/P0-07: Mark rejected out-of-order / ambiguous recoveries as `soc_recovered_stale`!
               db.raw()
                 .prepare("UPDATE events SET kind = 'soc_recovered_stale' WHERE id = ?")
                 .run(evRes.id);
@@ -2553,7 +2623,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           now: now(),
         });
         attention.recordChannelEvent(decision.channel, { now: now() });
-        const canonicalJobId = `s3_${push.item_id}_${now()}`;
+        // R39 P1-14: Include `push.message_id` in `canonicalJobId` so two distinct Meego messages for the
+        // same `item_id` within the same millisecond NEVER overwrite each other in `jobs`!
+        const canonicalJobId = `s3_${push.item_id}_${push.message_id}_${now()}`;
         const work: PendingJobWork = {
           kind: 's3_meego',
           push,
@@ -3328,45 +3400,42 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         // Never let due-wait flushing prevent clock ticks.
       }
 
-      // R38 P0-7: Sweep durable `queued` S1/S3 jobs deferred when `daily_codex_cap` was previously reached!
+      // R38 P0-7 & R39 P1-12/P1-13: Sweep durable `queued` S1/S3 jobs in chronological FIFO order (`rowid ASC`),
+      // reserving daily Codex budget per admitted job so deferred drains NEVER exceed `codex_runs_per_day`!
       try {
-        for (const qJob of db.listJobs({ state: 'queued' })) {
+        for (const qJob of db.listAllJobsByStates(['queued'])) {
           if (scheduledJobIds.has(qJob.id)) continue;
           const pw = qJob.result?.pending_work as PendingJobWork | undefined;
           if (!pw) continue;
           if (pw.kind === 's1_reply') {
-            const b = gate.checkBudget('reply', now());
-            if (b.allowed || !b.reason?.startsWith('daily_codex_cap')) {
-              persistAndEnqueueJob({
-                id: qJob.id,
-                lane: 'reply',
-                scenario: 's1_reply',
-                threadKey: qJob.thread_key,
-                work: pw,
-                skipCreate: true,
-              });
-            }
+            if (!canReserveDailyCodexSlot(now())) break;
+            persistAndEnqueueJob({
+              id: qJob.id,
+              lane: 'reply',
+              scenario: 's1_reply',
+              threadKey: qJob.thread_key,
+              work: pw,
+              skipCreate: true,
+            });
           } else if (pw.kind === 's3_meego') {
-            const b = gate.checkBudget('fix', now());
-            if (b.allowed || !b.reason?.startsWith('daily_codex_cap')) {
-              persistAndEnqueueJob({
-                id: qJob.id,
-                lane: 'fix',
-                scenario: 's3_meego',
-                threadKey: qJob.thread_key,
-                work: pw,
-                skipCreate: true,
-              });
-            }
+            if (!canReserveDailyCodexSlot(now())) break;
+            persistAndEnqueueJob({
+              id: qJob.id,
+              lane: 'fix',
+              scenario: 's3_meego',
+              threadKey: qJob.thread_key,
+              work: pw,
+              skipCreate: true,
+            });
           }
         }
       } catch {
         // Best-effort deferred queue sweep.
       }
 
-      // R35 P0-5 & R36 P1-5: Retry remote Feishu interrupt delivery for ALL open `interrupt` cards
-      // with `feishu_msg_id IS NULL` (querying SQLite directly with NO 200-card truncation)!
+      // R35 P0-5, R36 P1-5 & R39 P1-15: Retry remote Feishu interrupt delivery AND failed compensating patches!
       try {
+        await cards.retryPendingCompensatingPatches();
         for (const openIntCard of db.listUnsentOpenInterruptCards()) {
           tryDeliverRemoteInterrupt(openIntCard);
         }
@@ -3410,6 +3479,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const flushPending = async (): Promise<void> => {
     await larkWsSensor.flushPending();
     await cards.flushPatches();
+    await cards.retryPendingCompensatingPatches();
     while (
       activeTickPromises.size > 0 ||
       activeJobPromises.size > 0 ||
@@ -3424,6 +3494,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       await Promise.allSettled([...activeTickPromises, ...activeJobPromises, ...pendingAsync]);
       await larkWsSensor.flushPending();
       await cards.flushPatches();
+      await cards.retryPendingCompensatingPatches();
     }
   };
 
