@@ -512,19 +512,25 @@ export class MeetingJobRunner {
       recordedExitSignal = signal;
       recordedExitError = error;
       const wasIntentional = this.intentionalStops.has(canonicalId);
-      // R32 P1-8, R35 P1-6 & R36 P1-8: Mark `partialCapture` whenever the child exits abnormally:
-      // - spawn error or non-zero exit code, OR
-      // - ANY signal termination when `stopEar()` was NOT initiated by the engine (`!wasIntentional`,
-      //   including external unsolicited `SIGTERM`/`SIGINT`), OR unexpected signal during intentional stop!
+      const recBefore =
+        this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+      const meetingAlreadyEnded =
+        recBefore !== null && recBefore.ended_at !== null && recBefore.ended_at !== undefined;
+      const isCleanIntentionalSignalExit =
+        wasIntentional &&
+        ((code === null && (signal === 'SIGTERM' || signal === 'SIGINT')) ||
+          (signal === null && (code === 0 || code === 143 || code === 130)));
+      const isCleanSilenceAutoEndExit =
+        !wasIntentional && signal === null && code === 0 && meetingAlreadyEnded;
+      // R32 P1-8, R35 P1-6, R36 P1-8 & R37 P1-6:
+      // Every child exit is `partialCapture` UNLESS it was either:
+      // 1) an intentional `stopEar()` clean drain (`0`, `143`/`130`, or `SIGTERM`/`SIGINT`), OR
+      // 2) a natural `0` exit AFTER `/api/ear/status { ended: true }` already marked `ended_at`!
       const abnormalExit =
-        Boolean(error) ||
-        (code !== null && code !== 0) ||
-        (code === null &&
-          signal !== null &&
-          (!wasIntentional || (signal !== 'SIGTERM' && signal !== 'SIGINT')));
+        Boolean(error) || (!isCleanIntentionalSignalExit && !isCleanSilenceAutoEndExit);
       if (abnormalExit) {
         this.partialCaptureMeetings.add(canonicalId);
-        const rec = this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
+        const rec = recBefore ?? this.ports.getMeeting?.(canonicalId) ?? this.ports.findMeetingByAlias?.(canonicalId) ?? null;
         if (rec) {
           this.ports.upsertMeeting?.({ ...rec, partial_capture: true });
         }

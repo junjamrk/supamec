@@ -18894,3 +18894,445 @@ test('Round 35: blocks or/dotted-host No active ... resolved, reopens R32 false 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Round 37: resolves all 9 P0 and 6 P1 findings (parenthetical/comma status, persisted false-recovery reparse, sequential c7a4408 upgrade, causal watermark replay, legacy P0 claim floor, legacy card gen reopen & patch epoch guard, gap-interval cursor across double burst/410 fail/expired+503/page2-503/consumer fail, and real SIGTERM ear exit)', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'spy-r37-'));
+  try {
+    const { TriggersConfigSchema } = await import('../src/config.js');
+    const defaultTriggers = TriggersConfigSchema.parse({});
+    const { SpyDb } = await import('../src/db.js');
+    const { Gate } = await import('../src/gate.js');
+    const { EventBus } = await import('../src/bus.js');
+    const { CardStore } = await import('../src/cards.js');
+
+    // 1. P0-1 & P1-1: Parenthetical inside negated status & affirmative comma clause `No active alerts, incident resolved`
+    {
+      const p01Paren = parseSocAlertMessage(
+        {
+          message_id: 'om_r37_p01',
+          chat_id: 'oc_soc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_A\nService: checkout\nError: Timeout\nStatus: No active incidents (including checkout) have been resolved',
+          create_time: 1000,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(p01Paren.recovered, false, 'R37 P0-1: parenthetical inside negated sentence MUST stay recovered=false');
+
+      const p11Comma = parseSocAlertMessage(
+        {
+          message_id: 'om_r37_p11',
+          chat_id: 'oc_soc',
+          sender_id: 'ou_soc',
+          sender_name: 'SOC',
+          sender_type: 'bot',
+          text: 'Rule: RC_BLOCK_A\nService: checkout\nStatus: No active alerts, incident resolved',
+          create_time: 1001,
+        },
+        defaultTriggers.soc,
+      );
+      assert.equal(p11Comma.recovered, true, 'R37 P1-1: No active alerts, incident resolved MUST parse as recovered=true');
+    }
+
+    // 2. P0-2, P0-3, P0-4, P0-5 & P1-2: Atomic SQLite upgrade backfills
+    {
+      const dbPath = join(tmp, 'r37-upgrade.sqlite');
+      let db = new SpyDb(dbPath);
+      const gate = new Gate(db, defaultTriggers);
+      const baseNow = 10_000_000;
+
+      // P0-2: Persisted `soc_recovered` row created by parent parser on negated hostname status `@200` after `FIRING@100`
+      const fpP02 = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_HOST', service: 'auth', error: 'Timeout' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p02_100', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP02, score: 18, channel: 'interrupt',
+        payload: { chat_id: 'oc_soc', message_id: 'r37_p02_100', rule_id: 'RC_BLOCK_HOST', service: 'auth', error: 'Timeout', recovered: false, is_p0: true, rate_per_min: 150, raw_text: 'Rule: RC_BLOCK_HOST\nService: auth\nError: Timeout\nStatus: FIRING', received_at: 100 },
+        received_at: 100,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p02_200', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP02, score: 6, channel: 'digest',
+        payload: { chat_id: 'oc_soc', message_id: 'r37_p02_200', rule_id: 'RC_BLOCK_HOST', service: 'auth', error: 'Timeout', recovered: true, is_p0: false, rate_per_min: null, raw_text: 'Rule: RC_BLOCK_HOST\nService: auth\nError: Timeout\nStatus: No active incidents on status.example.com have been resolved', received_at: 200 },
+        received_at: 200,
+      });
+      db.recordRuleServiceRecoveryWatermark('RC_BLOCK_HOST', 'auth', 200, 200);
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', NULL, NULL, NULL, 0, ?, ?, ?, 200, 1, 0, 100, 200)`,
+      ).run(fpP02, baseNow, baseNow, JSON.stringify({ rule_id: 'RC_BLOCK_HOST', service: 'auth', error: 'Timeout', is_p0: true, rate_per_min: 150, received_at: 100 }));
+
+      // P0-3: Sequential upgrade from `c7a4408` (where `recovered_at` was ALREADY cleared to NULL while `cooldown_until = 13_600_000`, `group_until = due`, and open recovery card remained!)
+      const fpP03 = gate.computeSocFingerprint({ rule_id: 'RC_BLOCK_SEQ', service: 'auth', error: 'Timeout' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p03_300', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP03, score: 18, channel: 'interrupt',
+        payload: { chat_id: 'oc_soc', message_id: 'r37_p03_300', rule_id: 'RC_BLOCK_SEQ', service: 'auth', error: 'Timeout', recovered: false, is_p0: true, rate_per_min: 150, raw_text: 'f', received_at: 300 },
+        received_at: 300,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p03_rec200', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP03, score: 6, channel: 'digest',
+        payload: { chat_id: 'oc_soc', message_id: 'r37_p03_rec200', rule_id: 'RC_BLOCK_SEQ', service: 'auth', error: 'Timeout', recovered: true, is_p0: false, rate_per_min: null, raw_text: 'Rule: RC_BLOCK_SEQ\nService: auth\nError: Timeout\nStatus: RESOLVED', received_at: 200 },
+        received_at: 200,
+      });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at)
+         VALUES (?, 's2_soc', ?, NULL, ?, 1, ?, ?, ?, NULL, 1, 1, 300, 200)`,
+      ).run(fpP03, baseNow + 100, baseNow + 3_600_000, baseNow, baseNow + 100, JSON.stringify({ rule_id: 'RC_BLOCK_SEQ', service: 'auth', error: 'Timeout', is_p0: true, rate_per_min: 150, received_at: 300 }));
+      db.upsertCard({
+        thread_key: `soc:${fpP03}`, job_id: null, type: 'report', channel: 'digest', lines: ['🟢 已恢复'], buttons: [], links: {},
+        codex_thread: null, payload_sha: 'sha_seq', state: 'open', feishu_msg_id: null, grant_offer: false,
+        detail: { scenario: 's2_soc', alert_fp: fpP03, alert_recovered: true, episode_gen: 1 }, updated_at: baseNow + 200,
+      });
+
+      // P0-4a (forward): A@100 (`id=1`), B@400 (`id=2`), then error-less RESOLVED@300 (`id=3`) -> 2 active fps at ingestion, watermark MUST stay 0!
+      const fpP04A = gate.computeSocFingerprint({ rule_id: 'RULE_P04_FWD', service: 'pay', error: 'ErrA' });
+      const fpP04B = gate.computeSocFingerprint({ rule_id: 'RULE_P04_FWD', service: 'pay', error: 'ErrB' });
+      const fpP04Rec = gate.computeSocFingerprint({ rule_id: 'RULE_P04_FWD', service: 'pay', error: '' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p04a_100', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP04A, score: 6, channel: 'decide',
+        payload: { rule_id: 'RULE_P04_FWD', service: 'pay', error: 'ErrA', recovered: false, received_at: 100 }, received_at: 100,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p04b_400', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP04B, score: 6, channel: 'decide',
+        payload: { rule_id: 'RULE_P04_FWD', service: 'pay', error: 'ErrB', recovered: false, received_at: 400 }, received_at: 400,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p04_rec300', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP04Rec, score: 6, channel: 'digest',
+        payload: { rule_id: 'RULE_P04_FWD', service: 'pay', error: '', recovered: true, raw_text: 'Rule: RULE_P04_FWD\nService: pay\nStatus: RESOLVED', received_at: 300 }, received_at: 300,
+      });
+
+      // P0-4b (inverse R33): error-less RESOLVED@300 (`id` first!), then two older R33 firing rows `@100` and `@200` -> watermark MUST become 300!
+      const fpP04InvRec = gate.computeSocFingerprint({ rule_id: 'RULE_P04_INV', service: 'pay', error: '' });
+      const fpP04Inv1 = gate.computeSocFingerprint({ rule_id: 'RULE_P04_INV', service: 'pay', error: 'Old1' });
+      const fpP04Inv2 = gate.computeSocFingerprint({ rule_id: 'RULE_P04_INV', service: 'pay', error: 'Old2' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p04i_rec300', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_recovered', fp: fpP04InvRec, score: 6, channel: 'digest',
+        payload: { rule_id: 'RULE_P04_INV', service: 'pay', error: '', recovered: true, raw_text: 'Rule: RULE_P04_INV\nService: pay\nStatus: RESOLVED', received_at: 300 }, received_at: 300,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p04i_100', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP04Inv1, score: 6, channel: 'decide',
+        payload: { rule_id: 'RULE_P04_INV', service: 'pay', error: 'Old1', recovered: false, received_at: 100 }, received_at: 100,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p04i_200', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP04Inv2, score: 6, channel: 'decide',
+        payload: { rule_id: 'RULE_P04_INV', service: 'pay', error: 'Old2', recovered: false, received_at: 200 }, received_at: 200,
+      });
+
+      // P0-5: Legacy `episode_event_floor_id = 0` row in Generation 2 where rate-150 started `group_wait` and rate-1 claimed after `group_until` (`hits = 0, is_p0 = true`)
+      const fpP05 = gate.computeSocFingerprint({ rule_id: 'RULE_P05', service: 'pay', error: 'Latency' });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p05_g1', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP05, score: 6, channel: 'decide',
+        payload: { rule_id: 'RULE_P05', service: 'pay', error: 'Latency', recovered: false, is_p0: false, rate_per_min: 1, received_at: 100 }, received_at: 100,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p05_g2_p0', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP05, score: 18, channel: 'interrupt',
+        payload: { rule_id: 'RULE_P05', service: 'pay', error: 'Latency', recovered: false, is_p0: true, rate_per_min: 150, received_at: 500 }, received_at: 500,
+      });
+      db.insertEvent({
+        source: 'soc', ext_id: 'r37_p05_g2_r1', chat_id: 'oc_soc', sender_id: 'soc', kind: 'soc_alert', fp: fpP05, score: 6, channel: 'decide',
+        payload: { rule_id: 'RULE_P05', service: 'pay', error: 'Latency', recovered: false, is_p0: false, rate_per_min: 1, received_at: 560 }, received_at: 560,
+      });
+      db.raw().prepare(
+        `INSERT INTO fingerprints (fp, scenario, group_until, inflight_job, cooldown_until, hits, first_seen, last_seen, payload, recovered_at, episode_gen, fix_attempts, max_firing_at, max_recovered_at, episode_event_floor_id)
+         VALUES (?, 's2_soc', NULL, 'job_g2', NULL, 0, ?, ?, ?, NULL, 2, 0, 560, 0, 0)`,
+      ).run(fpP05, baseNow, baseNow + 560, JSON.stringify({ rule_id: 'RULE_P05', service: 'pay', error: 'Latency', recovered: false, is_p0: true, rate_per_min: 150, received_at: 560 }));
+
+      db.close();
+      db = new SpyDb(dbPath);
+
+      // Assert P0-2
+      const p02After = db.getFingerprint(fpP02)!;
+      assert.equal(p02After.recovered_at, null, 'R37 P0-2: persisted false recovery row MUST be reclassified and reopen fp');
+      assert.equal(db.getRuleServiceRecoveryWatermark('RC_BLOCK_HOST', 'auth'), 0, 'R37 P0-2: false recovery watermark MUST be cleared');
+
+      // Assert P0-3
+      const p03After = db.getFingerprint(fpP03)!;
+      assert.equal(p03After.cooldown_until, null, 'R37 P0-3: sequential upgrade from c7a4408 MUST clear cooldown_until');
+      assert.equal(p03After.fix_attempts, 0);
+      assert.equal(p03After.episode_gen, 2);
+      assert.equal(db.listDueFingerprints(baseNow + 60_000).some((f) => f.fp === fpP03), true, 'R37 P0-3: due check 1m later MUST return fp');
+      assert.equal(db.getCard(`soc:${fpP03}`)?.state, 'collapsed', 'R37 P0-3: stale recovery digest card MUST be collapsed');
+
+      // Assert P0-4a & P0-4b
+      assert.equal(db.getRuleServiceRecoveryWatermark('RULE_P04_FWD', 'pay'), 0, 'R37 P0-4a: 2 active fps at ingestion MUST keep watermark 0 across restart');
+      assert.equal(db.getRuleServiceRecoveryWatermark('RULE_P04_INV', 'pay'), 300, 'R37 P0-4b: R33 error-less recovery before delayed older firings MUST reconstruct watermark 300');
+
+      // Assert P0-5
+      const p05After = db.getFingerprint(fpP05)!;
+      assert.equal(p05After.payload?.is_p0, true, 'R37 P0-5: legacy floor=0 Gen-2 P0 claimed by rate-1 MUST retain is_p0=true');
+      assert.equal(p05After.payload?.rate_per_min, 150, 'R37 P0-5: legacy floor=0 Gen-2 P0 claimed by rate-1 MUST retain rate 150');
+
+      // 3. P0-6 & P1-3: Legacy SOC card without `episode_gen` -> Gen 2 reopen, AND queued patch on `msg1` isolated from Gen 2 recovery!
+      const bus = new EventBus();
+      const patchCalls: Array<{ mid: string; lines: string[]; gen: unknown }> = [];
+      let releaseSlowPatch!: () => void;
+      const slowPatchGate = new Promise<void>((r) => { releaseSlowPatch = r; });
+      let patchCallIdx = 0;
+      const cs = new CardStore(db, bus, {
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'om_fresh' }; },
+          async patchCard(mid, card) {
+            patchCallIdx++;
+            if (patchCallIdx === 1) await slowPatchGate;
+            patchCalls.push({ mid, lines: [...card.lines], gen: card.detail.episode_gen });
+            return true;
+          },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+      });
+
+      // P0-6: Open legacy SOC interrupt card with `feishu_msg_id: 'old-msg'` and NO `detail.episode_gen`, then upsert Gen 2!
+      cs.upsertSync({
+        thread_key: 'soc:r37_p06', type: 'report', channel: 'interrupt', lines: ['Legacy Outage'], buttons: [],
+        feishu_msg_id: 'old-msg', detail: { scenario: 's2_soc' },
+      });
+      const gen2FromLegacy = cs.upsertSync({
+        thread_key: 'soc:r37_p06', type: 'report', channel: 'interrupt', lines: ['Gen 2 Outage'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2 },
+      });
+      assert.equal(gen2FromLegacy.feishu_msg_id, null, 'R37 P0-6: Gen 2 after legacy card without episode_gen MUST clear feishu_msg_id');
+      assert.equal(db.listUnsentOpenInterruptCards().some((c) => c.thread_key === 'soc:r37_p06'), true, 'R37 P0-6: Gen 2 MUST appear in listUnsentOpenInterruptCards()');
+
+      // P1-3: Queue slow patch #1 + queued patch #2 for `msg1` (Gen 1), reopen as Gen 2, recover Gen 2 (`feishu_msg_id: null`), then let patches run!
+      cs.upsertSync({
+        thread_key: 'soc:r37_p13', type: 'report', channel: 'interrupt', lines: ['Gen 1 Live'], buttons: [],
+        feishu_msg_id: 'msg1', detail: { scenario: 's2_soc', episode_gen: 1 },
+      });
+      const p1 = cs.scheduleFeishuPatch('msg1', 'soc:r37_p13');
+      const p2 = cs.scheduleFeishuPatch('msg1', 'soc:r37_p13');
+      cs.upsertSync({
+        thread_key: 'soc:r37_p13', type: 'report', channel: 'interrupt', lines: ['Gen 2 Live'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: false },
+      });
+      cs.upsertSync({
+        thread_key: 'soc:r37_p13', type: 'report', channel: 'digest', lines: ['Gen 2 Recovered'], buttons: [],
+        detail: { scenario: 's2_soc', episode_gen: 2, alert_recovered: true },
+      });
+      releaseSlowPatch();
+      await Promise.all([p1, p2]);
+      assert.equal(
+        patchCalls.some((c) => c.mid === 'msg1' && c.lines.includes('Gen 2 Recovered')),
+        false,
+        'R37 P1-3: msg1 MUST NEVER receive Generation 2 recovery patch',
+      );
+
+      db.close();
+    }
+
+    // 4. P0-7, P0-8, P0-9, P1-4, P1-5: Gap-interval cursor (`PaginationGap[]`) + fault-isolated consumer across chat & `@me`!
+    {
+      // Helper creating a message-anchored paginating mock (`after_<id>` token = items strictly below `<id>`, 50 per page!)
+      const runGapScenario = async (mode: 'double_burst_p07' | 'fail_410_p08' | 'expired_503_p09' | 'page2_503_p14' | 'hist_throw_p15') => {
+        const items: number[] = [];
+        const cursors = new Map<string, string>();
+        const deliveredChat = new Set<number>();
+        const deliveredAtMe = new Set<number>();
+        let failMsgOnce: number | null = null;
+        let expireSpecificToken: string | null = null;
+        let failPage1OnRescan = false;
+        let failPage2Http503 = false;
+        let sawChatPage1CallsInPoll = 0;
+        let sawAtMePage1CallsInPoll = 0;
+
+        const sensor = new FeishuSensor({
+          triggers: {
+            ...defaultTriggers,
+            soc: { ...defaultTriggers.soc, chats: ['oc_gap'] },
+            feishu: { ...defaultTriggers.feishu, at_me_sweep_s: 0 },
+          },
+          selfUserId: 'ou_me',
+          cmd: {
+            async run(_bin, args) {
+              if (args.includes('+chat-list')) {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({ data: { has_more: false, items: [{ chat_id: 'oc_gap', chat_type: 'group', last_message_time: '999999999' }] } }),
+                  stderr: '',
+                };
+              }
+              if (args.includes('+chat-messages-list') || args.includes('+messages-search')) {
+                const isAtMe = args.includes('+messages-search');
+                const ptIdx = args.indexOf('--page-token');
+                const pt = ptIdx >= 0 ? args[ptIdx + 1]! : null;
+                if (!pt) {
+                  if (isAtMe) sawAtMePage1CallsInPoll++;
+                  else sawChatPage1CallsInPoll++;
+                  const calls = isAtMe ? sawAtMePage1CallsInPoll : sawChatPage1CallsInPoll;
+                  if (failPage1OnRescan && calls >= 2) {
+                    return { code: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
+                  }
+                }
+                if (pt && expireSpecificToken && pt === expireSpecificToken) {
+                  return { code: 1, stdout: '', stderr: 'invalid page_token: expired cursor' };
+                }
+                if (pt && failPage2Http503) {
+                  return { code: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
+                }
+                const desc = [...items].sort((a, b) => b - a);
+                let startIdx = 0;
+                if (pt && pt.startsWith('below_')) {
+                  const anchorId = Number(pt.slice(6));
+                  startIdx = desc.findIndex((x) => x < anchorId);
+                  if (startIdx < 0) startIdx = desc.length;
+                }
+                const slice = desc.slice(startIdx, startIdx + 50);
+                const hasMore = startIdx + 50 < desc.length && slice.length > 0;
+                const nextTok = hasMore ? `below_${slice[slice.length - 1]!}` : undefined;
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({
+                    data: {
+                      has_more: hasMore,
+                      page_token: nextTok,
+                      items: slice.map((n) => ({
+                        message_id: isAtMe ? `at_${n}` : `om_${n}`,
+                        chat_id: isAtMe ? 'oc_at_gap' : 'oc_gap',
+                        chat_type: 'group',
+                        sender: { id: 'ou_alice', sender_type: 'user' },
+                        create_time: String(n * 1000),
+                        is_at_me: isAtMe,
+                        body: { content: JSON.stringify({ text: isAtMe ? `请确认问题 #${n}?` : `Rule: RC_BLOCK_${n}\nService: auth\nError: E\nStatus: FIRING` }) },
+                      })),
+                    },
+                  }),
+                  stderr: '',
+                };
+              }
+              return { code: 0, stdout: JSON.stringify({ data: { has_more: false, items: [] } }), stderr: '' };
+            },
+          },
+          ports: {
+            getCursor: (k) => cursors.get(k) ?? null,
+            setCursor: (k, v) => { cursors.set(k, v); },
+            getWaitByChat: () => null,
+            onSelfReply: () => {},
+            onWaitReply: () => {},
+            onSocAlert: async (al) => {
+              const n = Number(al.message_id.slice(3));
+              if (failMsgOnce === n) {
+                if (mode === 'fail_410_p08') failMsgOnce = null;
+                throw new Error(`simulated_soc_handler_error_${n}`);
+              }
+              deliveredChat.add(n);
+            },
+            onMeegoPush: () => {},
+            onReplyMessage: async (ev) => {
+              const n = Number(ev.message_id.slice(3));
+              if (failMsgOnce === n && mode === 'hist_throw_p15') {
+                throw new Error(`simulated_atme_handler_error_${n}`);
+              }
+              deliveredAtMe.add(n);
+            },
+          },
+        });
+
+        const doPoll = async () => {
+          sawChatPage1CallsInPoll = 0;
+          sawAtMePage1CallsInPoll = 0;
+          await sensor.poll();
+        };
+
+        if (mode === 'double_burst_p07') {
+          for (let i = 1; i <= 300; i++) items.push(i);
+          await doPoll();
+          for (let i = 301; i <= 600; i++) items.push(i);
+          await doPoll();
+          for (let i = 601; i <= 660; i++) items.push(i);
+          await doPoll();
+          await doPoll();
+          for (let n = 601; n <= 610; n++) {
+            assert.equal(deliveredChat.has(n), true, `R37 P0-7 (chat): message ${n} MUST NOT be lost`);
+            assert.equal(deliveredAtMe.has(n), true, `R37 P0-7 (@me): message ${n} MUST NOT be lost`);
+          }
+          assert.equal(deliveredChat.size, 660, 'R37 P0-7: all 660 chat messages MUST be delivered');
+          assert.equal(deliveredAtMe.size, 660, 'R37 P0-7: all 660 @me messages MUST be delivered');
+        } else if (mode === 'fail_410_p08') {
+          for (let i = 1; i <= 300; i++) items.push(i);
+          await doPoll();
+          for (let i = 301; i <= 600; i++) items.push(i);
+          failMsgOnce = 410;
+          await doPoll();
+          await doPoll();
+          await doPoll();
+          assert.equal(deliveredChat.has(410), true, 'R37 P0-8: message 410 MUST be retried and delivered');
+          assert.equal(deliveredChat.size, 600, 'R37 P0-8: all 600 messages including 301..550 MUST be delivered');
+        } else if (mode === 'expired_503_p09') {
+          for (let i = 1; i <= 300; i++) items.push(i);
+          await doPoll();
+          items.push(301);
+          expireSpecificToken = 'below_51';
+          failPage1OnRescan = true;
+          await doPoll();
+          assert.equal(deliveredChat.has(301), true);
+          expireSpecificToken = null;
+          failPage1OnRescan = false;
+          await doPoll();
+          await doPoll();
+          assert.equal(deliveredChat.has(1), true, 'R37 P0-9 (chat): message 1 MUST be recovered after expired token + 503 rescan');
+          assert.equal(deliveredAtMe.has(1), true, 'R37 P0-9 (@me): message 1 MUST be recovered after expired token + 503 rescan');
+        } else if (mode === 'page2_503_p14') {
+          for (let i = 1; i <= 50; i++) items.push(i);
+          await doPoll();
+          for (let i = 51; i <= 101; i++) items.push(i);
+          failPage2Http503 = true;
+          await doPoll();
+          assert.equal(deliveredChat.has(101), true, 'R37 P1-4 (chat): live head 101 on Page 1 MUST deliver despite Page 2 503');
+          assert.equal(deliveredAtMe.has(101), true, 'R37 P1-4 (@me): live head 101 on Page 1 MUST deliver despite Page 2 503');
+          failPage2Http503 = false;
+          await doPoll();
+          assert.equal(deliveredChat.has(51), true, 'R37 P1-4: Page 2 item 51 MUST deliver once 503 clears');
+        } else if (mode === 'hist_throw_p15') {
+          for (let i = 1; i <= 300; i++) items.push(i);
+          await doPoll();
+          items.push(301);
+          failMsgOnce = 1;
+          await doPoll();
+          assert.equal(deliveredChat.has(301), true, 'R37 P1-5 (chat): handler failure at message 1 MUST NOT block live P0 301');
+          assert.equal(deliveredAtMe.has(301), true, 'R37 P1-5 (@me): handler failure at message 1 MUST NOT block live @me 301');
+        }
+      };
+
+      await runGapScenario('double_burst_p07');
+      await runGapScenario('fail_410_p08');
+      await runGapScenario('expired_503_p09');
+      await runGapScenario('page2_503_p14');
+      await runGapScenario('hist_throw_p15');
+    }
+
+    // 5. P1-6: Unsolicited signal to real recorder exiting `(143, null)` OR `(0, null)` while meeting is still live MUST set `partialCapture = true`!
+    {
+      for (const [label, exitCode] of [['code_143', 143], ['code_0_unended', 0]] as const) {
+        let triggerExit!: (code: number | null, signal: NodeJS.Signals | null) => void;
+        let resolveWait!: () => void;
+        const waitForExit = new Promise<void>((r) => { resolveWait = r; });
+        const mtgMap = new Map<string, { id: string; ended_at: number | null; partial_capture?: boolean }>();
+        const mr = new MeetingJobRunner({
+          triggers: defaultTriggers,
+          meetingsDir: tmp,
+          codex: { async exec<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; }, async resume<T = unknown>() { return { ok: false, threadId: 't', output: null as T | null, rawText: '' }; } },
+          notifier: { async sendInterruptCard() { return { messageId: 'm' }; }, async patchCard() { return true; }, async sendWatchNudge() { return true; }, async sendDigestMessage() { return true; } },
+          ports: {
+            upsertCard: (c) => ({ ...c, payload_sha: 's', state: 'open', updated_at: Date.now() }) as never,
+            upsertMeeting: (m) => { mtgMap.set(m.id, { id: m.id, ended_at: m.ended_at ?? null, partial_capture: m.partial_capture }); },
+            getMeeting: (id) => (mtgMap.get(id) as never) ?? null,
+            spawnEar: (p) => {
+              triggerExit = (c, s) => {
+                p.onExit?.(c, s);
+                resolveWait();
+              };
+              return { pid: 99999, waitForExit, kill: () => {} };
+            },
+          },
+        });
+        const mid = `mtg_r37_p16_${label}`;
+        mr.startEarCapture(mid);
+        triggerExit(exitCode, null);
+        await waitForExit;
+        assert.equal(mr.wasPartialCapture(mid), true, `R37 P1-6 (${label}): unsolicited exit before stopEar/meeting-end MUST set wasPartialCapture=true`);
+        assert.equal((await mr.stopEar(mid)).partialCapture, true);
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

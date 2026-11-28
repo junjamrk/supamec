@@ -1687,11 +1687,16 @@ class CapturePipelineRunner:
             self.app_server.close()
 
 
-def install_signal_handlers(stop_event: threading.Event) -> dict[int, Any]:
-    """Install graceful SIGTERM & SIGINT handlers that signal stop_event for clean drain (P1-14)."""
+def install_signal_handlers(
+    stop_event: threading.Event,
+    signal_box: Optional[dict[str, Any]] = None,
+) -> dict[int, Any]:
+    """Install graceful SIGTERM & SIGINT handlers that signal stop_event for clean drain (P1-14, R37 P1-6)."""
     previous: dict[int, Any] = {}
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        if signal_box is not None and "signum" not in signal_box:
+            signal_box["signum"] = _signum
         stop_event.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1754,7 +1759,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     stop_event = threading.Event()
-    prev_signals = install_signal_handlers(stop_event)
+    signal_box: dict[str, Any] = {}
+    prev_signals = install_signal_handlers(stop_event, signal_box)
 
     pipeline = DualTrackPipeline(
         meeting_id=args.meeting_id,
@@ -1789,8 +1795,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         restore_signal_handlers(prev_signals)
 
-    # R32 P1-6 & P1-8: Return non-zero exit code when shutdown left unfinished worker/transcript state so `spy-engine` marks `partial_capture = true`!
-    return 2 if runner.partial_shutdown else 0
+    # R32 P1-6, P1-8 & R37 P1-6:
+    # - Return `2` whenever shutdown left unfinished/dropped/failed capture state (`partial_shutdown`).
+    # - Return `128 + signum` (`143` for SIGTERM, `130` for SIGINT) when stopped by a signal rather than
+    #   natural 120s silence auto-end so `MeetingJobRunner` distinguishes intentional `stopEar()` from
+    #   unsolicited external `SIGTERM`/`SIGINT`!
+    if runner.partial_shutdown:
+        return 2
+    if signal_box.get("signum") is not None:
+        return 128 + int(signal_box["signum"])
+    return 0
 
 
 if __name__ == "__main__":

@@ -2450,6 +2450,23 @@ class TestGrillEngine(unittest.TestCase):
             self.assertTrue(p19_pipe.has_capture_failure(), "R36 P1-9: terminal mic error MUST set has_capture_failure()")
             self.assertTrue(p19_runner.partial_shutdown, "R36 P1-9: terminal mic failure MUST set partial_shutdown = True")
 
+            # 3) R37 P1-6: Real `install_signal_handlers(stop_event, signal_box)` records SIGTERM (`15`) so `main()`
+            # returns `143` (`128 + SIGTERM`) instead of `0`, allowing `MeetingJobRunner` to distinguish unsolicited
+            # external `SIGTERM` from natural 120s silence auto-end!
+            from ear import install_signal_handlers, restore_signal_handlers
+            import signal as py_signal
+
+            sig_stop = threading.Event()
+            sig_box: dict[str, Any] = {}
+            prev_h = install_signal_handlers(sig_stop, sig_box)
+            try:
+                os.kill(os.getpid(), py_signal.SIGTERM)
+                self.assertTrue(sig_stop.wait(timeout=1.0))
+                self.assertEqual(sig_box.get("signum"), int(py_signal.SIGTERM))
+                self.assertEqual(128 + int(sig_box["signum"]), 143)
+            finally:
+                restore_signal_handlers(prev_h)
+
 
 if __name__ == "__main__":
     unittest.main()

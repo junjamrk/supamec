@@ -311,19 +311,31 @@ export class CardStore {
    */
   scheduleFeishuPatch(feishuMsgId: string, threadKey: string): Promise<void> {
     if (!this.notifier || !feishuMsgId) return Promise.resolve();
+    const queuedEpoch = this.getRemoteBindingEpoch(threadKey);
+    const snapshotAtQueue = this.db.getCard(threadKey);
     const prev = this.patchQueues.get(feishuMsgId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
       .then(async () => {
+        if (!this.notifier) return;
         const canonical = this.db.getCard(threadKey);
-        if (!canonical || !this.notifier) return;
-        // R36 P0-3: Never patch an older episode's `feishuMsgId` with a newer reopened episode's live card!
-        if (canonical.feishu_msg_id && canonical.feishu_msg_id !== feishuMsgId) return;
-        if (!canonical.feishu_msg_id && canonical.state === 'open' && !canonical.detail.alert_recovered) {
-          return;
-        }
+        const epochStillMatches = this.getRemoteBindingEpoch(threadKey) === queuedEpoch;
+        const genStillMatches =
+          !snapshotAtQueue ||
+          (snapshotAtQueue.detail.episode_gen ?? null) === (canonical?.detail.episode_gen ?? null);
+        // R36 P0-3 & R37 P1-3: Only patch `feishuMsgId` from live `canonical` when `canonical` is STILL bound
+        // to `feishuMsgId` in the SAME remote binding epoch & episode generation! If the thread already reopened
+        // into Generation 2 (even if Generation 2 also recovered with `feishu_msg_id === null`!), NEVER leak
+        // Generation 2's card onto Generation 1's `feishuMsgId` — fall back strictly to `snapshotAtQueue`!
+        const targetCard =
+          canonical && epochStillMatches && genStillMatches && canonical.feishu_msg_id === feishuMsgId
+            ? canonical
+            : snapshotAtQueue && snapshotAtQueue.feishu_msg_id === feishuMsgId
+              ? snapshotAtQueue
+              : null;
+        if (!targetCard) return;
         try {
-          await this.notifier.patchCard(feishuMsgId, canonical);
+          await this.notifier.patchCard(feishuMsgId, targetCard);
         } catch {
           // Never fail local persistence on transient Feishu patch error.
         }
@@ -466,15 +478,21 @@ export class CardStore {
       detail.scenario === 's2_soc' ||
       existing?.detail.scenario === 's2_soc' ||
       input.thread_key.startsWith('soc:');
+    const incomingExplicitGen =
+      typeof input.detail?.episode_gen === 'number' ? input.detail.episode_gen : undefined;
+    const existingExplicitGen =
+      existing && typeof existing.detail.episode_gen === 'number'
+        ? existing.detail.episode_gen
+        : undefined;
     const isNewEpisodeOrReopen =
       isSocThread &&
       Boolean(existing) &&
       (((existing!.state !== 'open' || existing!.detail.alert_recovered === true) &&
         (input.state ?? 'open') === 'open' &&
         !detail.alert_recovered) ||
-        (typeof existing!.detail.episode_gen === 'number' &&
-          typeof detail.episode_gen === 'number' &&
-          detail.episode_gen !== existing!.detail.episode_gen));
+        // R37 P0-6: Also detect legacy SOC cards (`existing.detail.episode_gen === undefined`) transitioning
+        // into a numbered generation (`incomingExplicitGen !== undefined`) so Outage 2 gets a fresh Feishu card!
+        (incomingExplicitGen !== undefined && existingExplicitGen !== incomingExplicitGen));
 
     const feishuMsgId =
       input.feishu_msg_id !== undefined
