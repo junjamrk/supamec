@@ -2160,8 +2160,27 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             const candidates = new Map<string, Card>();
             const invalidatedCards: Card[] = [];
             const recoveryJobs: Array<{ jobId: string; fp: string; work: PendingJobWork }> = [];
+            const appliedFps: string[] = [];
 
             for (const targetFp of targetFps) {
+              const preRec = db.getFingerprint(targetFp);
+              const firingReceivedAt =
+                preRec?.payload && typeof preRec.payload.received_at === 'number'
+                  ? preRec.payload.received_at
+                  : 0;
+              // R31 P0-5: Never allow an out-of-order OLDER recovery message (`alert.received_at < firingReceivedAt`)
+              // to cancel or collapse a newer active firing episode!
+              if (
+                preRec &&
+                preRec.recovered_at === null &&
+                alert.received_at > 0 &&
+                firingReceivedAt > 0 &&
+                alert.received_at < firingReceivedAt
+              ) {
+                continue;
+              }
+
+              appliedFps.push(targetFp);
               gate.cancelFingerprint(targetFp, ts);
               const fpRec = db.getFingerprint(targetFp);
               const existingHits = fpRec?.hits ?? 0;
@@ -2225,7 +2244,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 
             return {
               kind: 'recovered',
-              recoveredFps: targetFps,
+              recoveredFps: appliedFps,
               recoveryJobs,
               invalidatedCards,
             };
@@ -3246,10 +3265,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     // in SQLite BEFORE `db.close()` whenever capture required forced kill or did not confirm clean exit!
     const activeToStop = [...activeMeetingIds];
     activeMeetingIds.clear();
+    const shutdownStopTimeoutMs = options.spawnEar ? 5_000 : 35_000;
     await Promise.allSettled(
       activeToStop.map(async (mtgId) => {
         try {
-          const stopRes = (await meetingRunner.stopEar(mtgId)) as
+          const stopRes = (await meetingRunner.stopEar(mtgId, shutdownStopTimeoutMs)) as
             | boolean
             | { stopped: boolean; partialCapture: boolean; timedOut: boolean; reason?: string };
           const stoppedOk = typeof stopRes === 'boolean' ? stopRes : Boolean(stopRes.stopped);

@@ -903,6 +903,8 @@ export class SpyDb {
       service && service.trim() && service.trim().toLowerCase() !== 'unknown-service'
         ? service.trim().toLowerCase()
         : null;
+    // R31 P0-4: NEVER treat a missing service (`unknown-service`) as a wildcard across active services!
+    if (normSvc === null) return [];
 
     const matched = new Set<string>();
     const activeRows = this.db
@@ -920,10 +922,8 @@ export class SpyDb {
       if (!obj || typeof obj !== 'object') return false;
       const r = typeof obj.rule_id === 'string' ? obj.rule_id.trim().toLowerCase() : '';
       if (r !== normRule) return false;
-      if (normSvc !== null) {
-        const s = typeof obj.service === 'string' ? obj.service.trim().toLowerCase() : '';
-        if (s !== normSvc) return false;
-      }
+      const s = typeof obj.service === 'string' ? obj.service.trim().toLowerCase() : '';
+      if (s !== normSvc) return false;
       return true;
     };
 
@@ -953,6 +953,10 @@ export class SpyDb {
       }
     }
 
+    // Fail closed if multiple distinct active error episodes exist simultaneously for the same (rule_id, service)
+    if (matched.size > 1) {
+      return [];
+    }
     return [...matched];
   }
 

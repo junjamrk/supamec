@@ -840,10 +840,15 @@ class DualTrackPipeline:
         self._storage_error: Optional[str] = None
         self._processing_error: Optional[str] = None
         self._ended_latched = False
+        self._saw_healthy_frame = False
         self._last_emitted_local: tuple[bool, Optional[str], bool] = (True, None, False)
-        self._last_delivered_http: tuple[bool, Optional[str], bool] = (True, None, False)
-        self._unwritten_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
-        self._unsent_transcripts: deque[dict[str, Any]] = deque(maxlen=256)
+        self._last_delivered_http: Optional[tuple[bool, Optional[str], bool]] = None
+        self._async_http_enabled = False
+        self._status_stop = False
+        self._status_wakeup = threading.Event()
+        self._t_status: Optional[threading.Thread] = None
+        self._unwritten_transcripts: deque[dict[str, Any]] = deque()
+        self._unsent_transcripts: deque[dict[str, Any]] = deque()
 
     def _active_alert_locked(self) -> Optional[str]:
         """Return the highest-priority active health alert while holding `self._lock` (R29 #3, R30)."""
@@ -865,58 +870,126 @@ class DualTrackPipeline:
         alert = self._active_alert_locked()
         return (alert is None, alert, self._ended_latched)
 
+    def _needs_http_sync_locked(self, desired: tuple[bool, Optional[str], bool]) -> bool:
+        if self.engine_client is None:
+            return False
+        if desired == self._last_delivered_http:
+            return False
+        # Avoid sending a premature initial healthy POST before any healthy audio frame is observed
+        if desired == (True, None, False) and self._last_delivered_http is None and not self._saw_healthy_frame:
+            return False
+        return True
+
     def _needs_status_sync_locked(self) -> bool:
         desired = self._desired_status_locked()
         if self.on_ear_status is not None and desired != self._last_emitted_local:
             return True
-        if self.engine_client is not None and desired != self._last_delivered_http:
+        if self._needs_http_sync_locked(desired):
             return True
         return False
 
-    def _sync_ear_status(self, force_ended: bool = False) -> Optional[dict[str, Any]]:
-        """Serialize status delivery so stale recoveries NEVER overtake newer failures and failed HTTP POSTs retry (R30 P0-5, P1-4)."""
-        if force_ended:
-            with self._lock:
-                self._ended_latched = True
+    def _emit_local_status_if_needed(self) -> Optional[dict[str, Any]]:
+        with self._lock:
+            desired = self._desired_status_locked()
+            if desired == self._last_emitted_local:
+                return None
+            self._last_emitted_local = desired
+        ok, alert, ended = desired
+        payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
+        if alert is not None:
+            payload["alert"] = alert
+        if ended:
+            payload["ended"] = True
+        if self.on_ear_status is not None:
+            self.on_ear_status(payload)
+        return payload
 
+    def _deliver_http_status_sync(self) -> Optional[dict[str, Any]]:
         last_payload: Optional[dict[str, Any]] = None
         with self._status_tx_lock:
             while True:
                 with self._lock:
                     desired = self._desired_status_locked()
-                    need_local = desired != self._last_emitted_local
-                    need_http = self.engine_client is not None and desired != self._last_delivered_http
-                if not need_local and not need_http:
+                    need_http = self._needs_http_sync_locked(desired)
+                if not need_http or self.engine_client is None:
                     break
-
                 ok, alert, ended = desired
                 payload: dict[str, Any] = {"meeting_id": self.meeting_id, "ok": ok}
                 if alert is not None:
                     payload["alert"] = alert
                 if ended:
                     payload["ended"] = True
-
-                http_ok = True
-                if need_http and self.engine_client is not None:
-                    res = self.engine_client.post_ear_status(
-                        self.meeting_id, ok=ok, alert=alert, ended=ended
-                    )
-                    http_ok = res is not None
-
+                res = self.engine_client.post_ear_status(
+                    self.meeting_id, ok=ok, alert=alert, ended=ended
+                )
+                http_ok = res is not None
                 with self._lock:
-                    if need_local:
-                        self._last_emitted_local = desired
-                    if need_http and http_ok:
+                    if http_ok:
                         self._last_delivered_http = desired
-                    recheck = self._desired_status_locked() != desired
-
-                if need_local and self.on_ear_status is not None:
-                    self.on_ear_status(payload)
+                    else:
+                        # R31 P1-6: Failed HTTP POST leaves remote receiver state UNKNOWN so recurring
+                        # identical alerts are NEVER suppressed after an unacknowledged recovery!
+                        self._last_delivered_http = None
+                    recheck = http_ok and self._needs_http_sync_locked(self._desired_status_locked())
                 last_payload = payload
-
                 if not recheck:
                     break
         return last_payload
+
+    def _status_worker_loop(self) -> None:
+        while not self._status_stop:
+            self._status_wakeup.wait(timeout=0.25)
+            self._status_wakeup.clear()
+            self._deliver_http_status_sync()
+
+    def start_async_status_worker(self) -> None:
+        """Offload blocking HTTP status POSTs from the real-time audio worker thread (R31 P1-8)."""
+        if self.engine_client is None:
+            return
+        with self._lock:
+            if self._async_http_enabled and self._t_status is not None and self._t_status.is_alive():
+                return
+            self._async_http_enabled = True
+            self._status_stop = False
+            self._status_wakeup.clear()
+            self._t_status = threading.Thread(
+                target=self._status_worker_loop,
+                name="spy-ear-status",
+                daemon=True,
+            )
+            self._t_status.start()
+
+    def stop_async_status_worker(self, drain_timeout_s: float = 5.0, final_retries: int = 3) -> None:
+        """Stop async status thread and perform bounded final synchronous HTTP status retries (R31 P1-5)."""
+        t_status: Optional[threading.Thread] = None
+        with self._lock:
+            self._status_stop = True
+            self._status_wakeup.set()
+            t_status = self._t_status
+            self._t_status = None
+            self._async_http_enabled = False
+        if t_status is not None and t_status.is_alive():
+            t_status.join(timeout=drain_timeout_s)
+        for _ in range(max(1, final_retries)):
+            with self._lock:
+                if not self._needs_http_sync_locked(self._desired_status_locked()):
+                    break
+            self._deliver_http_status_sync()
+
+    def _sync_ear_status(self, force_ended: bool = False) -> Optional[dict[str, Any]]:
+        """Serialize status delivery; run HTTP asynchronously when `CapturePipelineRunner` is active (R30 P0-5, R31 P1-6/P1-7/P1-8)."""
+        with self._lock:
+            if force_ended:
+                self._ended_latched = True
+            async_http = self._async_http_enabled
+
+        local_payload = self._emit_local_status_if_needed()
+        if async_http:
+            self._status_wakeup.set()
+            return local_payload
+
+        http_payload = self._deliver_http_status_sync()
+        return local_payload if local_payload is not None else http_payload
 
     def report_them_failure(
         self,
@@ -964,16 +1037,18 @@ class DualTrackPipeline:
         return self._sync_ear_status()
 
     def _flush_unwritten_transcripts_to_disk(self) -> bool:
-        """Attempt to persist any buffered unwritten turns to `transcript.jsonl` (R30 P0-6)."""
+        """Attempt to persist any buffered unwritten turns to `transcript.jsonl` ONLY popping AFTER flush+close succeed (R30 P0-6, R31 P1-3/P1-4)."""
         with self._io_lock:
             if not self._unwritten_transcripts:
                 return True
+            batch = list(self._unwritten_transcripts)
             try:
                 with self.transcript_path.open("a", encoding="utf-8") as fh:
-                    while self._unwritten_transcripts:
-                        pending = self._unwritten_transcripts[0]
+                    for pending in batch:
                         fh.write(json.dumps(pending, ensure_ascii=False) + "\n")
-                        self._unwritten_transcripts.popleft()
+                    fh.flush()
+                for _ in range(len(batch)):
+                    self._unwritten_transcripts.popleft()
                 return True
             except Exception as exc:
                 with self._lock:
@@ -981,7 +1056,7 @@ class DualTrackPipeline:
                 return False
 
     def flush_unsent_transcripts(self) -> None:
-        """Retry any transcript turns whose earlier disk writes or HTTP POSTs failed (R27 P1-11, R30 P0-6)."""
+        """Retry any transcript turns or status updates whose earlier disk writes or HTTP POSTs failed (R27 P1-11, R30 P0-6, R31 P1-5)."""
         if self._unwritten_transcripts:
             if self._flush_unwritten_transcripts_to_disk():
                 with self._lock:
@@ -999,6 +1074,16 @@ class DualTrackPipeline:
                 if self.engine_client.post_transcript(self.meeting_id, pending) is None:
                     break
                 self._unsent_transcripts.popleft()
+        with self._lock:
+            need_final_http = not self._async_http_enabled and self._needs_http_sync_locked(
+                self._desired_status_locked()
+            )
+        if need_final_http:
+            for _ in range(3):
+                self._deliver_http_status_sync()
+                with self._lock:
+                    if not self._needs_http_sync_locked(self._desired_status_locked()):
+                        break
 
     @property
     def last_them_frame_at_s(self) -> Optional[float]:
@@ -1084,6 +1169,11 @@ class DualTrackPipeline:
             effective_silence_rms = (rms if is_speech else 0.0) if track == "me" else rms
             if self.silence_monitor.observe(effective_silence_rms, timestamp_s):
                 silence_ended = True
+                # Natural 120s post-call silence end clears the transient 10s zero-RMS silence warning
+                self.zero_rms_monitor._alerted = False
+
+            if self._active_alert_locked() is None:
+                self._saw_healthy_frame = True
 
             if self._needs_status_sync_locked():
                 should_sync = True
@@ -1317,6 +1407,7 @@ class CapturePipelineRunner:
                     self.pipeline.report_processing_failure(f"音频处理管线异常：{exc}")
 
     def start(self) -> None:
+        self.pipeline.start_async_status_worker()
         self._t_worker = threading.Thread(target=self._worker_loop, name="spy-ear-worker", daemon=True)
         self._t_worker.start()
 
@@ -1405,11 +1496,12 @@ class CapturePipelineRunner:
             remaining = max(0.1, deadline - time.monotonic())
             self._t_worker.join(timeout=remaining)
 
-        # Flush ALL buffered uncommitted speech turns & unsent HTTP turns to transcript.jsonl & engine before exiting
+        # Flush ALL buffered uncommitted speech turns, unsent HTTP turns & final status to transcript.jsonl & engine before exiting
         now_s = self.clock()
         self.pipeline.flush("them", now_s)
         self.pipeline.flush("me", now_s)
         self.pipeline.flush_unsent_transcripts()
+        self.pipeline.stop_async_status_worker(drain_timeout_s=min(drain_timeout_s, 5.0), final_retries=3)
 
         if self.app_server is not None:
             self.app_server.close()

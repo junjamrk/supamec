@@ -16402,3 +16402,304 @@ test('Round 30: blocks failed IPC process.execPath --test, contraction & long CJ
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// ─── 64. Round 31 Verification Regression Suite (P0-1 comma-bearing Error prose, P0-2 None/0 of N resolved, P0-3 explicit mismatching error recovery, P0-4 missing-service recovery no-wildcard, P0-5 cold poll chronology & stale recovery guard, P0-6 default stopEar >5s ASR drain, P1-1 RESOLVED (no longer active), P1-2 64KiB env plan flush) ───
+
+test('Round 31: blocks comma-bearing Error prose, None/0 resolved, mismatching explicit error recovery, missing-service wildcard recovery, & older out-of-order recovery; accepts RESOLVED (no longer active), 64KiB env in Node shim, and >5s default stopEar drain', async () => {
+  const tmp = createTempDir('r31-all');
+  try {
+    const cmd = createHermeticCommandRunner();
+    const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
+    const defaultTriggers = defaultTriggersConfig();
+    const defaultSoc = defaultTriggers.soc;
+
+    // 64a. R31 P0-1, P0-2 & P1-1:
+    for (const negText of [
+      '规则：RC_BLOCK_LOGIN\n服务：auth\nError: expected HTTP 500, got Status: RESOLVED',
+      '规则：RC_BLOCK_LOGIN\n服务：auth\nStatus: None of the incidents have been resolved',
+      '规则：RC_BLOCK_LOGIN\n服务：auth\nStatus: 0 of 5 incidents resolved',
+      '规则：RC_BLOCK_LOGIN\n服务：auth\n状态：0 个实例恢复正常',
+    ]) {
+      const p = parseSocAlertMessage(
+        {
+          message_id: 'om_r31_neg',
+          chat_id: 'oc_alert_xxx',
+          sender_id: 'bot_soc',
+          sender_name: 'SOC',
+          text: negText,
+          create_time: 1_764_240_000_000,
+        },
+        defaultSoc,
+      );
+      assert.equal(p.recovered, false, `R31 P0-1/P0-2: "${negText}" MUST NOT be recovered`);
+      assert.equal(p.is_p0, true);
+    }
+
+    const posNoLongerActive = parseSocAlertMessage(
+      {
+        message_id: 'om_r31_pos_nla',
+        chat_id: 'oc_alert_xxx',
+        sender_id: 'bot_soc',
+        sender_name: 'SOC',
+        text: '规则：RC_BLOCK_LOGIN\n服务：auth\n错误：DatabaseError: db\nStatus: RESOLVED (no longer active)',
+        create_time: 1_764_240_001_000,
+      },
+      defaultSoc,
+    );
+    assert.equal(posNoLongerActive.recovered, true, 'R31 P1-1: Status: RESOLVED (no longer active) MUST be recovered');
+    assert.equal(posNoLongerActive.is_p0, false);
+
+    // 64b. R31 P0-3 & P0-4: Explicit mismatching `错误：TimeoutError: downstream` MUST NOT collapse `DatabaseError: db`,
+    // and missing service (`unknown-service`) MUST NOT wildcard across `auth` and `checkout`!
+    {
+      const { SpyDb } = await import('../src/db.js');
+      const { Gate } = await import('../src/gate.js');
+      const db = new SpyDb(':memory:');
+      try {
+        const gate = new Gate(db, { ...defaultTriggers, soc: { ...defaultSoc, group_wait_s: 0 } });
+        const fireAuth = parseSocAlertMessage(
+          {
+            message_id: 'om_r31_f_auth',
+            chat_id: 'oc_alert_xxx',
+            sender_id: 'bot_soc',
+            sender_name: 'SOC',
+            text: '规则：RC_BLOCK_LOGIN\n服务：auth\n状态：告警中\n错误：DatabaseError: db',
+            create_time: 1_700_000_000_100,
+          },
+          defaultSoc,
+        );
+        const fireCheckout = parseSocAlertMessage(
+          {
+            message_id: 'om_r31_f_chk',
+            chat_id: 'oc_alert_xxx',
+            sender_id: 'bot_soc',
+            sender_name: 'SOC',
+            text: '规则：RC_BLOCK_LOGIN\n服务：checkout\n状态：告警中\n错误：DatabaseError: db',
+            create_time: 1_700_000_000_100,
+          },
+          defaultSoc,
+        );
+        const fpAuth = gate.computeSocFingerprint(fireAuth);
+        const fpCheckout = gate.computeSocFingerprint(fireCheckout);
+        gate.ingestAlert({ fp: fpAuth, jobId: 'fix_auth', scenario: 's2_soc', payload: fireAuth as unknown as Record<string, unknown>, now: 1_700_000_000_100 });
+        gate.ingestAlert({ fp: fpCheckout, jobId: 'fix_chk', scenario: 's2_soc', payload: fireCheckout as unknown as Record<string, unknown>, now: 1_700_000_000_100 });
+
+        // P0-3: Recovery naming DIFFERENT error `TimeoutError: downstream` MUST NOT resolve `fpAuth`!
+        const recDifferentErr = parseSocAlertMessage(
+          {
+            message_id: 'om_r31_rec_diff_err',
+            chat_id: 'oc_alert_xxx',
+            sender_id: 'bot_soc',
+            sender_name: 'SOC',
+            text: '规则：RC_BLOCK_LOGIN\n服务：auth\n状态：已恢复\n错误：TimeoutError: downstream',
+            create_time: 1_700_000_000_200,
+          },
+          defaultSoc,
+        );
+        assert.equal(recDifferentErr.recovered, true);
+        const resolvedDiff = gate.resolveSocRecoveryFingerprints(recDifferentErr);
+        assert.equal(resolvedDiff.includes(fpAuth), false, 'R31 P0-3: mismatching explicit error MUST NOT resolve DatabaseError episode');
+        for (const rfp of resolvedDiff) gate.cancelFingerprint(rfp, 1_700_000_000_200);
+        assert.equal(db.getFingerprint(fpAuth)?.inflight_job, 'fix_auth');
+        assert.equal(db.getFingerprint(fpAuth)?.recovered_at, null);
+
+        // P0-4: Recovery omitting `服务:` MUST NOT wildcard-collapse `auth` or `checkout`!
+        const recMissingSvc = parseSocAlertMessage(
+          {
+            message_id: 'om_r31_rec_no_svc',
+            chat_id: 'oc_alert_xxx',
+            sender_id: 'bot_soc',
+            sender_name: 'SOC',
+            text: '规则：RC_BLOCK_LOGIN\n状态：已恢复',
+            create_time: 1_700_000_000_300,
+          },
+          defaultSoc,
+        );
+        const resolvedNoSvc = gate.resolveSocRecoveryFingerprints(recMissingSvc);
+        assert.equal(resolvedNoSvc.includes(fpAuth), false);
+        assert.equal(resolvedNoSvc.includes(fpCheckout), false);
+      } finally {
+        db.close();
+      }
+    }
+
+    // 64c. R31 P0-5: Cold `feishuSensor.poll()` returning firing at `1700000000100` from `@me` search AND
+    // older recovery at `1700000000000` + firing at `1700000000100` from chat history MUST leave the incident FIRING!
+    {
+      const { createSpyRuntime } = await import('../src/main.js');
+      const stateDir = join(tmp, 'r31-p05-state');
+      mkdirSync(stateDir, { recursive: true });
+      const triggers = defaultTriggersConfig();
+      triggers.soc.chats = ['oc_alert_r31'];
+      triggers.soc.group_wait_s = 0;
+
+      const rt = createSpyRuntime({
+        stateDir,
+        dbPath: ':memory:',
+        repos: defaultReposConfig(),
+        triggers,
+        selfUserId: 'ou_me',
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'om_out_1' }; },
+          async patchCard() { return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+        codexRunner: {
+          async exec<T = unknown>() {
+            return {
+              ok: true,
+              threadId: 'th_soc_r31',
+              rawText: '{}',
+              output: {
+                summary: 'P0 数据库连接池耗尽',
+                root_cause: 'auth DB 连接泄漏',
+                confidence: 0.9,
+                evidence: ['db.ts:10'],
+                mitigation: '重启实例并扩容连接池',
+                can_auto_fix: false,
+              } as unknown as T,
+            };
+          },
+          async resume<T = unknown>() {
+            return { ok: true, threadId: 'th_soc_r31', output: null as T | null, rawText: '{}' };
+          },
+        },
+        commandRunner: {
+          async run(_bin, args) {
+            if (args.includes('+chat-list')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [{ chat_id: 'oc_alert_r31', chat_type: 'group', last_message_time: '1700000000100' }],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+messages-search')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      {
+                        message_id: 'om_fire_new',
+                        chat_id: 'oc_alert_r31',
+                        sender: { id: 'ou_soc', sender_type: 'user' },
+                        create_time: '1700000000100',
+                        body: { content: JSON.stringify({ text: '规则：RC_BLOCK_LOGIN\n服务：auth\n状态：告警中\n错误：DatabaseError: db' }) },
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            if (args.includes('+chat-messages') || args.includes('+messages-list') || args.includes('im')) {
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  data: {
+                    has_more: false,
+                    items: [
+                      {
+                        message_id: 'om_fire_new',
+                        chat_id: 'oc_alert_r31',
+                        sender: { id: 'ou_soc', sender_type: 'user' },
+                        create_time: '1700000000100',
+                        body: { content: JSON.stringify({ text: '规则：RC_BLOCK_LOGIN\n服务：auth\n状态：告警中\n错误：DatabaseError: db' }) },
+                      },
+                      {
+                        message_id: 'om_rec_old',
+                        chat_id: 'oc_alert_r31',
+                        sender: { id: 'ou_soc', sender_type: 'user' },
+                        create_time: '1700000000000',
+                        body: { content: JSON.stringify({ text: '规则：RC_BLOCK_LOGIN\n服务：auth\n状态：已恢复\n错误：DatabaseError: db' }) },
+                      },
+                    ],
+                  },
+                }),
+                stderr: '',
+              };
+            }
+            return { code: 0, stdout: '{}', stderr: '' };
+          },
+        },
+      });
+      try {
+        await rt.feishuSensor.poll();
+        await rt.flushPending();
+        const openCards = rt.db.listCards({ state: 'open' });
+        assert.equal(openCards.length, 1, 'R31 P0-5: newer firing SOC card MUST remain open despite older recovery in history');
+        assert.equal(openCards[0]!.detail.alert_recovered ?? false, false);
+      } finally {
+        await rt.stop();
+      }
+    }
+
+    // 64d. R31 P0-6: Default `MeetingJobRunner.stopEar(id)` MUST wait >5s (up to 35s) without SIGKILL!
+    {
+      const { MeetingJobRunner } = await import('../src/jobs/meeting.js');
+      const signals: string[] = [];
+      const mr = new MeetingJobRunner({
+        triggers: defaultTriggers,
+        codex: {
+          async exec<T = unknown>() { return { ok: true, threadId: 't', output: null as T | null, rawText: '{}' }; },
+          async resume<T = unknown>() { return { ok: true, threadId: 't', output: null as T | null, rawText: '{}' }; },
+        },
+        notifier: {
+          async sendInterruptCard() { return { messageId: 'm' }; },
+          async patchCard() { return true; },
+          async sendWatchNudge() { return true; },
+          async sendDigestMessage() { return true; },
+        },
+        meetingsDir: join(tmp, 'mtgs-p06'),
+        ports: {
+          upsertCard: (c) => ({ ...c, payload_sha: 'sha', state: 'open', updated_at: Date.now() }) as never,
+          spawnEar: () => {
+            let resolveExit!: () => void;
+            const waitForExit = new Promise<void>((r) => { resolveExit = r; });
+            return {
+              pid: 45678,
+              waitForExit,
+              kill: (sig = 'SIGTERM') => {
+                signals.push(sig);
+                if (sig === 'SIGTERM') {
+                  // Simulate 5.3s graceful ASR drain (> old 5.0s SIGKILL timeout!)
+                  setTimeout(() => resolveExit(), 5_300);
+                }
+              },
+            };
+          },
+        },
+      });
+      mr.startEarCapture('mtg_r31_p06');
+      const stopOut = await mr.stopEar('mtg_r31_p06');
+      assert.deepEqual(signals, ['SIGTERM'], 'R31 P0-6: default stopEar() MUST NOT send SIGKILL at 5s while ASR drains');
+      assert.equal(stopOut.stopped, true);
+      assert.equal(stopOut.partialCapture, false);
+      assert.equal(stopOut.timedOut, false);
+    }
+
+    // 64e. R31 P1-2: `CI_CONFIG` = 65,536 `'x'` chars MUST NOT truncate `shim.mjs` planner JSON at 64 KiB!
+    {
+      const bigEnvRunner: CommandRunner = {
+        run(bin, args, opts) {
+          return cmd.run(bin, args, {
+            ...opts,
+            env: { ...(opts?.env ?? {}), CI_CONFIG: 'x'.repeat(70_000) },
+          });
+        },
+      };
+      const verRes = await executeParameterizedCommand(bigEnvRunner, 'node --version', {}, tmp);
+      assert.equal(verRes.code, 0, `R31 P1-2: node --version with 70KB CI_CONFIG failed: ${verRes.stderr}`);
+      assert.match(verRes.stdout, /^v\d+\./);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

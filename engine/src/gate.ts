@@ -355,7 +355,9 @@ export class Gate {
     if (exactRec && exactRec.recovered_at === null) {
       out.push(exactFp);
     }
-    if (!alert.error || !alert.error.trim() || out.length === 0) {
+    // R31 P0-3: ONLY fall back to `(rule_id, service)` when the recovery card omitted `error`!
+    // Never collapse an unrelated active error episode when the recovery card explicitly names a different `error`.
+    if (!alert.error || !alert.error.trim()) {
       for (const matchedFp of this.db.findActiveSocFingerprintsByRuleAndService(
         alert.rule_id ?? '',
         alert.service,

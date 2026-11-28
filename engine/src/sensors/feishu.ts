@@ -635,11 +635,12 @@ export function parseSocAlertMessage(
     .split(/\r?\n/)
     .map((line) =>
       line
-        // Preserve inline `状态:` when preceded by a single-token CJK `错误：timeout 状态：已恢复` or comma/semicolon/pipe,
-        // while stripping prose `Error: expected Status: RESOLVED`!
-        .replace(/(?:错误|异常)\s*[:：]\s*[^\s,，;；|:：]+(?=\s+(?:当前)?(?:状态|status)\s*[:：])/gi, ' ')
+        // Preserve inline CJK `状态:` ONLY when preceded by a single-token CJK `错误：timeout 状态：已恢复`,
+        // while stripping ALL other error/detail/stack clauses ALL THE WAY to end-of-line (never stopping at commas,
+        // so `Error: expected HTTP 500, got Status: RESOLVED` NEVER manufactures false recovery! R31 P0-1)
+        .replace(/(?:错误|异常)\s*[:：]\s*[^\s,，;；|:：]+(?=\s+(?:当前)?状态\s*[:：])/gi, ' ')
         .replace(
-          /(?:^|[\s,，;；|])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)\s*[:：][^,，;；|]*/gi,
+          /(?:^|[\s,，;；|])(?:错误|异常|详情|原因|堆栈|error|errors|err|detail|details|message|msg|stack|exception|reason)\s*[:：].*$/i,
           ' ',
         ),
     )
@@ -687,9 +688,9 @@ export function parseSocAlertMessage(
     /^\s*\[?\s*(?:FIRING|ALERTING|TRIGGERED|UNRESOLVED|UNRECOVERED)\s*\]?(?:\s|$)/im.test(
       statusSurface,
     );
-  // Strip negated-firing explanations like `(no active alerts)` / `0 active` / `not active` before checking `ACTIVE`/`OPEN`
+  // Strip negated-firing explanations like `(no active alerts)`, `(no longer active)`, `0 active`, `not currently active` (R30 P1-1, R31 P1-1)
   const firingCheckSurface = decisionSurface.replace(
-    /\b(?:no|none|0|zero|not|without)\s+(?:active|open|firing|unresolved)\b/gi,
+    /\b(?:no\s+longer|not\s+longer|no|none|0|zero|not(?:\s+[a-z]+)?|never|without|neither|(?:isn|aren|wasn|weren)['’]t)\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered)\b/gi,
     ' ',
   );
   const hasFiringKeyword =
@@ -700,10 +701,10 @@ export function parseSocAlertMessage(
       decisionSurface,
     );
   const hasNegatedRecovery =
-    /(?:不|未|没|无法|难以|并非|非正常|待)[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
+    /(?:不|未|没|无法|难以|并非|非正常|待|无一|零|部分|\b0\s*(?:个|条|项|处|台|实例|服务|场景))[^,，;；。.!！?？\r\n]{0,120}(?:恢复|正常)/.test(
       decisionSurface,
     ) ||
-    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery)\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
+    /\b(?:(?:isn|aren|wasn|weren|hasn|haven|hadn|doesn|don|didn|won|can|couldn|shouldn|wouldn)['’]t|cannot|not|never|non|neither|without|pending|awaiting|far\s+from|no\s+longer|no\s+recovery|none|partial|partially|hardly|scarcely|barely|(?:0|zero)(?!\s+(?:active|open|firing|alerting|triggered|unresolved|unrecovered|error|errors|alert|alerts)\b))\b[^,，;；。.!！?？\r\n]{0,120}\b(?:resolved|recovered|recovery|ok|normal)\b/i.test(
       decisionSurface,
     ) ||
     /\b(?:resolved|recovered)\s*(?:=|:)\s*(?:false|0|no)\b/i.test(decisionSurface);
@@ -928,6 +929,10 @@ export class FeishuSensor implements FreshnessProbe {
    * Main L0 tick: runs chat-list diff every poll cycle and @me/flag/VIP sweep every at_me_sweep_s.
    */
   async poll(): Promise<{ chatsChecked: number; messagesProcessed: number; triaged: number }> {
+    // R31 P0-5: Poll chronological chat histories FIRST before running `@me`/flag sweeps so
+    // older recovery messages in chat history are processed BEFORE newer `@me` firing alerts!
+    const chatStats = await this.pollChats();
+
     const nowMs = this.now();
     const sweepIntervalMs = this.triggers.feishu.at_me_sweep_s * 1000;
     if (nowMs - this.lastAtMeSweepAt >= sweepIntervalMs) {
@@ -935,7 +940,7 @@ export class FeishuSensor implements FreshnessProbe {
       await this.sweepAtMeAndFlags();
     }
 
-    return this.pollChats();
+    return chatStats;
   }
 
   /**

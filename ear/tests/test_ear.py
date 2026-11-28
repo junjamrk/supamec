@@ -1540,6 +1540,240 @@ class TestGrillEngine(unittest.TestCase):
             self.assertEqual(len(saved_lines), 1)
             self.assertIn("最后一句慢速识别完整保留", saved_lines[0])
 
+    def test_r31_close_epipe_257_turns_ended_retry_unacked_recovery_fresh_restart_and_async_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) R31 P1-3: `EPIPE` raised on `fh.close()` MUST retain the turn in `_unwritten_transcripts` and keep storage alert active!
+            p13_dir = Path(tmpdir) / "p13"
+            p13_dir.mkdir(parents=True, exist_ok=True)
+            p13_pipe = DualTrackPipeline(
+                meeting_id="mtg-r31-p13",
+                meeting_dir=p13_dir,
+                asr=StubASR([]),
+            )
+            real_target = p13_dir / "real-transcript.jsonl"
+            fail_close = {"on": True}
+
+            class CloseFailingWriter:
+                def __init__(self) -> None:
+                    self._buf: list[str] = []
+
+                def __enter__(self):
+                    return self
+
+                def write(self, s: str) -> int:
+                    self._buf.append(s)
+                    return len(s)
+
+                def flush(self) -> None:
+                    pass
+
+                def __exit__(self, exc_type, exc, tb) -> bool:
+                    if fail_close["on"]:
+                        raise BrokenPipeError(32, "Broken pipe on close")
+                    with real_target.open("a", encoding="utf-8") as rfh:
+                        for chunk in self._buf:
+                            rfh.write(chunk)
+                    return False
+
+            class ProxyTranscriptPath:
+                def open(self, *args, **kwargs):
+                    return CloseFailingWriter()
+
+            p13_pipe.transcript_path = ProxyTranscriptPath()  # type: ignore[assignment]
+            p13_pipe.commit_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-r31-p13",
+                    track="them",
+                    text="第一句关闭报错不能丢",
+                    confidence=0.95,
+                    started_at=1000,
+                    ended_at=2000,
+                    speaker="Them",
+                )
+            )
+            self.assertEqual(len(p13_pipe._unwritten_transcripts), 1)
+            self.assertIsNotNone(p13_pipe._storage_error)
+            fail_close["on"] = False
+            p13_pipe.commit_turn(
+                TranscriptTurn(
+                    meeting_id="mtg-r31-p13",
+                    track="them",
+                    text="第二句恢复写入一并落盘",
+                    confidence=0.95,
+                    started_at=3000,
+                    ended_at=4000,
+                    speaker="Them",
+                )
+            )
+            persisted_p13 = [json.loads(l)["text"] for l in real_target.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(persisted_p13, ["第一句关闭报错不能丢", "第二句恢复写入一并落盘"])
+            self.assertIsNone(p13_pipe._storage_error)
+
+            # 2) R31 P1-4: 257 turns committed during disk + HTTP outage MUST retain ALL 257 turns (including turn 0)!
+            p14_dir = Path(tmpdir) / "p14"
+            p14_posts: list[str] = []
+            outage = {"on": True}
+
+            class OutageClient:
+                def post_ear_status(self, meeting_id: str, ok: bool, alert: str | None = None, ended: bool = False):
+                    return {"ok": True}
+
+                def post_transcript(self, meeting_id: str, entry: dict[str, Any]):
+                    if outage["on"]:
+                        return None
+                    p14_posts.append(entry["text"])
+                    return {"ok": True}
+
+            p14_pipe = DualTrackPipeline(
+                meeting_id="mtg-r31-p14",
+                meeting_dir=p14_dir,
+                asr=StubASR([]),
+                engine_client=OutageClient(),  # type: ignore[arg-type]
+            )
+            p14_pipe.transcript_path.mkdir(parents=True, exist_ok=True)
+            for idx in range(257):
+                p14_pipe.commit_turn(
+                    TranscriptTurn(
+                        meeting_id="mtg-r31-p14",
+                        track="them",
+                        text=f"turn-{idx}",
+                        confidence=0.95,
+                        started_at=idx * 100,
+                        ended_at=idx * 100 + 50,
+                        speaker="Them",
+                    )
+                )
+            self.assertEqual(len(p14_pipe._unwritten_transcripts), 257)
+            self.assertEqual(len(p14_pipe._unsent_transcripts), 257)
+            p14_pipe.transcript_path.rmdir()
+            outage["on"] = False
+            p14_pipe.flush_unsent_transcripts()
+            disk_257 = [json.loads(l)["text"] for l in p14_pipe.transcript_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(disk_257), 257)
+            self.assertEqual(disk_257[0], "turn-0")
+            self.assertEqual(disk_257[-1], "turn-256")
+            self.assertEqual(len(p14_posts), 257)
+            self.assertEqual(p14_posts[0], "turn-0")
+
+            # 3) R31 P1-5, P1-6 & P1-7:
+            # - P1-6: Acked alert -> receiver applies recovery while dropping HTTP ack -> recurring same alert MUST re-send!
+            # - P1-7: Fresh pipeline started while receiver holds `mic down` MUST send `ok=True` on healthy frames!
+            # - P1-5: Dropped first `ended=True` POST on silence termination MUST retry and deliver `ended=True` on shutdown!
+            class ReceiverStateSim:
+                def __init__(self) -> None:
+                    self.state: tuple[bool, str | None, bool] = (True, None, False)
+                    self.drop_recovery_ack = False
+                    self.drop_first_ended = True
+
+                def post_ear_status(self, meeting_id: str, ok: bool, alert: str | None = None, ended: bool = False):
+                    if ended and self.drop_first_ended:
+                        self.drop_first_ended = False
+                        return None
+                    self.state = (ok, alert, ended)
+                    if ok and not ended and self.drop_recovery_ack:
+                        self.drop_recovery_ack = False
+                        return None
+                    return {"ok": True}
+
+                def post_transcript(self, meeting_id: str, entry: dict[str, Any]):
+                    return {"ok": True}
+
+            sim = ReceiverStateSim()
+            p16_pipe = DualTrackPipeline(
+                meeting_id="mtg-r31-sim",
+                meeting_dir=Path(tmpdir) / "p16",
+                asr=StubASR([]),
+                engine_client=sim,  # type: ignore[arg-type]
+                started_monitoring_at_s=0.0,
+            )
+            p16_pipe.check_them_health(11.0)
+            self.assertEqual(sim.state[0], False)
+            sim.drop_recovery_ack = True
+            p16_pipe.record_them_frame_arrival(12.0)
+            p16_pipe.process_frame("them", make_pcm16(4000, 0.05), 12.0)
+            self.assertEqual(sim.state[0], True)  # Receiver applied recovery before dropping ack!
+            # Now audio stops again -> watchdog at 25s MUST re-send `ok=False`!
+            p16_pipe.check_them_health(25.0)
+            self.assertEqual(sim.state[0], False, "R31 P1-6: recurring alert after unacked recovery MUST re-send!")
+
+            # P1-7 & P1-5: Leave receiver at `(False, "mic down", False)`, start a FRESH pipeline + runner,
+            # verify healthy frames clear `mic down` (`(True, None, False)`), and then 121s silence with
+            # `drop_first_ended=True` retries and ends at `(True, None, True)`!
+            sim.state = (False, "mic down", False)
+            p17_only = DualTrackPipeline(
+                meeting_id="mtg-r31-sim",
+                meeting_dir=Path(tmpdir) / "p17_only",
+                asr=StubASR([]),
+                engine_client=sim,  # type: ignore[arg-type]
+            )
+            p17_only.process_frame("them", make_pcm16(4000, 0.05), 1.0)
+            p17_only.process_frame("me", make_pcm16(4000, 0.05), 1.2)
+            self.assertEqual(sim.state, (True, None, False), "R31 P1-7: fresh pipeline MUST clear stale mic down on healthy frames!")
+
+            sim.state = (False, "mic down", False)
+            sim.drop_first_ended = True
+            stop_ev = threading.Event()
+            fresh_pipe = DualTrackPipeline(
+                meeting_id="mtg-r31-sim",
+                meeting_dir=Path(tmpdir) / "p17",
+                asr=StubASR([ASRResult(text="开场发言", confidence=0.95)]),
+                engine_client=sim,  # type: ignore[arg-type]
+                on_meeting_ended=lambda _m: stop_ev.set(),
+            )
+
+            class SilenceTerminationSource:
+                def frames(self):
+                    yield make_pcm16(4000, 0.05)
+                    yield make_pcm16(0, 0.05)
+                    yield make_pcm16(0, 0.05)
+
+            ts_seq = iter([1.0, 2.0, 125.0, 126.0, 127.0])
+            fresh_runner = CapturePipelineRunner(
+                pipeline=fresh_pipe,
+                them_source=SilenceTerminationSource(),
+                stop_event=stop_ev,
+                clock=lambda: next(ts_seq, 128.0),
+            )
+            fresh_runner.run_until_stopped(poll_interval_s=0.02)
+            self.assertEqual(sim.state, (True, None, True), f"R31 P1-5/P1-7: fresh pipeline + dropped first ended POST MUST end at (True, None, True), got {sim.state}")
+
+            # 4) R31 P1-8: Slow blocking status POSTs MUST run asynchronously off `_worker_loop` with ZERO dropped audio frames!
+            class SlowStatusClient:
+                def post_ear_status(self, meeting_id: str, ok: bool, alert: str | None = None, ended: bool = False):
+                    time.sleep(0.25)
+                    return None
+
+                def post_transcript(self, meeting_id: str, entry: dict[str, Any]):
+                    return {"ok": True}
+
+            p18_pipe = DualTrackPipeline(
+                meeting_id="mtg-r31-p18",
+                meeting_dir=Path(tmpdir) / "p18",
+                asr=StubASR([]),
+                engine_client=SlowStatusClient(),  # type: ignore[arg-type]
+            )
+
+            class BurstAudioSource:
+                def frames(self):
+                    for _ in range(30):
+                        yield make_pcm16(0, 0.02)
+                        time.sleep(0.003)
+
+            t_clock = {"v": 0.0}
+
+            def burst_clock() -> float:
+                t_clock["v"] += 1.0
+                return t_clock["v"]
+
+            p18_runner = CapturePipelineRunner(
+                pipeline=p18_pipe,
+                them_source=BurstAudioSource(),
+                max_queue_size=8,
+                clock=burst_clock,
+            )
+            p18_runner.run_until_stopped(poll_interval_s=0.02)
+            self.assertEqual(p18_runner.dropped_frames, 0, "R31 P1-8: slow status POSTs MUST NOT block audio worker or drop frames")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -600,7 +600,7 @@ export class MeetingJobRunner {
    * - On post-`SIGKILL` reap timeout, DOES NOT delete the handle — returns
    *   `{ stopped: false, partialCapture: true, timedOut: true, reason: 'ear_reap_timeout' }`!
    */
-  async stopEar(meetingId: string, timeoutMs = 5_000): Promise<StopEarResult> {
+  async stopEar(meetingId: string, timeoutMs = 35_000): Promise<StopEarResult> {
     const canonicalId = this.resolveCanonicalMeetingId(meetingId);
     const handle = this.earProcesses.get(canonicalId);
     if (!handle) {
