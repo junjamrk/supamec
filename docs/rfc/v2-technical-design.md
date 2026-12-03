@@ -1286,7 +1286,22 @@ flowchart LR
 - 实体进入终态。观测到达时检查。
 - 某人在某会话里回复。Change 入库时检查。
 
-醒来时回到推迟前的状态，写一条历史。UI 的推迟菜单给出「1 小时」「明早 9:30」「等他回复」「等系统完成」四个选项。
+**当前实现覆盖 Codebase MR 和飞书审批。** Pachat 0.4.0 在事项详情已有的右栏提供原生菜单「1 小时」「明早 9:30」「等系统完成」。时间到后，仍由本人负责的事项回到原分组。「明早」取本机日历的下一个自然日 09:30，再换算为绝对时刻。「1 小时」从 Core 收到本次操作时起算。用户可在「已推迟」组恢复提醒，头五秒还可撤销刚才的选择。接手人或业务终态先变化时，账本显示最新经查证的责任。两种来源尚无可信的对方回复绑定，「等他回复」留待消息来源能给出参与者、会话和起始消息后接入。
+
+```mermaid
+flowchart LR
+  UI["Pachat 原生事项详情"] -->|推迟、撤销、恢复| API["本人授权与事项版本检查"]
+  API --> Log[("SQLite 本人操作历史")]
+  Log -->|同一事务作废待投递并唤醒| W["已有 Watch"]
+  Log --> View["已推迟分组与状态历史"]
+  W -->|到期或来源变化| Source["按当前授权重新查业务来源"]
+  Source --> Judge["结合当前有效项目约定作判断"]
+  K["有版本的知识与个人更正"] --> Judge
+  Judge -->|仍开放且符合提醒条件| Inbox["一次本人收件回执"]
+  Judge -->|已办结、改由他人处理或未到约定时间| Quiet["静默或按新截止时间等待"]
+```
+
+业务观测、项目约定、本人动作各自保留来源。Core 在本机重新验证当前对象的授权，按当前责任阶段、事项版本和请求 ID 登记操作。相同请求重试返回当前状态，并发的旧版本返回 409。选择「等系统完成」期间，Watch 在来源变动或每十五分钟重查。计时历史中的到期时刻来自持久化的本人选择。实际查证时刻、采用的知识版本和投递结果以 Watch 判断和收件回执为准。跨重启沿用原时刻。已经收到过提醒的人可以明确再推迟一次，到期且仍符合约定时至多补发一条，先前的回执仍可查。
 
 ### 11.7 标题与结论
 
@@ -1584,7 +1599,7 @@ Core 依据当前 owner、账号、知识作用域和受众过滤返回的记录
 | GET | `/api/ledger` | 分组的义务和计数，包含需要你、等别人、今天已了结、生活及折叠的噪音 | A1 骨架，D2/D5 补全 |
 | GET | `/api/obligations/:id` | 义务、证据链、观测新鲜度、状态历史及关联 Decision 引用 | D5 |
 | GET | `/api/obligations/:id/observations/:readId` | 返回所选历史记录的当时字段、查证时间和责任记录时间。本人、项目、主体、授权世代及不可变引用逐项匹配，撤权或错链返回 404 | D5、U1 已接入飞书审批与 Codebase MR |
-| POST | `/api/obligations/:id/actions` | `action` 取 done、ignore、snooze 或 reopen，按需传入 `until` | D5 |
+| POST | `/api/obligations/:id/actions` | 本人 MR／审批已接入 `snooze`、`resume`、`undo`。传 `requestId` 和详情返回的 `baseVersion = actionVersion`。推迟附 `until`（`afterSeconds: 3600`、绝对 `time` 或 `condition: system_complete`）。done、ignore、reopen 仍在规划中 | D5 |
 | GET | `/api/conversations` | 当前账号的会话列表 | A1 |
 | GET | `/api/conversations/:ref/messages` | 按 `before` 和 `limit` 分页的结构化消息 | A1 |
 | GET | `/api/conversations/:ref/context?event=` | 指定事件前后的消息片段、规范事件 Ref、分页游标与已知缺口。related 返回当前账号可见的知识版本、Watch、Decision 和义务引用，供原文与证据详情双向定位 | D5 |

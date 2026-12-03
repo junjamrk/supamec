@@ -8,6 +8,7 @@ import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from '.
 import { DraftRepository, intentMigration } from './intents/drafts.ts'
 import { notificationMigration, OwnerInbox } from './notifications/inbox.ts'
 import { watchMigration, WatchRepository, type SavedDecision } from './watch/repository.ts'
+import { Snoozes } from './storage/snoozes.ts'
 import { decideWatch, type Watch, type WatchInput, type SourceSnapshot } from './watch/decide.ts'
 
 export const personalMigrations = [intentMigration, notificationMigration, knowledgeMigration, watchMigration, documentMigration, {
@@ -50,11 +51,13 @@ export class PersonalAgent {
   readonly knowledge: KnowledgeRepository
   readonly watches: WatchRepository
   readonly drafts: DraftRepository
+  readonly snoozes: Snoozes
   readonly inbox: OwnerInbox
   private listeners = new Set<() => void>()
   private db: DatabaseSync
   constructor(db: DatabaseSync) {
     this.db = db
+    this.snoozes = new Snoozes(db)
     this.knowledge = new KnowledgeRepository(db)
     this.watches = new WatchRepository(db)
     this.inbox = new OwnerInbox(db)
@@ -111,6 +114,14 @@ export class PersonalAgent {
     const added = this.watches.enqueue(watchId,ref,at)
     if (added) this.notify()
     return added
+  }
+  obligationChanged(owner:string, project:string, entity:string, id:string, requestId:string, at:number) {
+    for(const key of this.watches.affected(owner,project,'entity',entity)) {
+      const watch=this.watch(key)
+      if(!watch)continue
+      const snapshot=this.latest(watch,at)
+      if(snapshot && this.snoozes.binding(watch,snapshot.ref)?.id===id)this.signal(key,'owner-action/'+requestId,at)
+    }
   }
   remember(input: Omit<Claim,'recordedAt'>, at: number) {
     return this.write(() => {
@@ -216,7 +227,7 @@ export class PersonalAgent {
     return this.knowledge.select({ owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at }, policy.canRead)
   }
   private input(watch: Watch, at: number, policy: PersonalPolicy, claims: readonly Claim[], observation: SourceSnapshot | null): WatchInput {
-    return { asOf: at, observation, policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
+    return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
   }
   async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at, cardSource?: CheckedCardSource) {
@@ -273,7 +284,7 @@ export class PersonalAgent {
         if (!watch || watch.owner !== owner) return false
         const check = decideWatch(watch, this.input(watch, at, policy, this.claims(watch, at, policy), this.latest(watch, at)),
           { kind:'change', ref:decision.triggerRef, at })
-        const eligible = check.choice === 'remind_owner' && check.policyVersion === decision.policyVersion &&
+        const eligible = check.choice === 'remind_owner' && check.policyVersion === decision.policyVersion && check.reminderCycle===decision.reminderCycle &&
           isDeepStrictEqual(check.knowledgeRefs, decision.knowledgeRefs) && isDeepStrictEqual(check.evidenceRefs, decision.evidenceRefs)
         if (!eligible) this.signal(watch.id, `delivery-recheck/${decision.id}`, at)
         return eligible

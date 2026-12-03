@@ -62,9 +62,9 @@ export class OwnerInbox {
     if (!decision || decision.id !== task.decisionId || decision.generation !== task.generation ||
         decision.owner !== owner || decision.choice !== 'remind_owner') return null
 
-    // The current W1 watch represents one goal occurrence and allows one delivery.
+    // Preserve existing receipt IDs. A timed owner snooze can start a new occurrence.
     const channel = 'private-inbox'
-    const digest = createHash('sha256').update(JSON.stringify([owner, task.watchId, channel])).digest('hex')
+    const digest = createHash('sha256').update(JSON.stringify([owner, task.watchId, channel,...(decision.reminderCycle?[decision.reminderCycle]:[])])).digest('hex')
     const dedupeKey = 'watch/' + digest
     const id = 'notice/' + digest
     if (eligible(decision) !== true || !this.watches.recordOwnerReceipt(task, id)) return null

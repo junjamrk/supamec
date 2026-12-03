@@ -10,6 +10,7 @@ import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
 import { availableMessageSQL, contextMigration, MessageArchive } from './message-context.ts'
 import type { EvidenceReceipt } from '../capability-evidence.ts'
 
+import { snoozeMigration } from './snoozes.ts'
 import { Responsibilities,responsibilityMigration } from './responsibilities.ts'
 
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
@@ -46,7 +47,7 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,...personalMigrations])
       this.responsibilities = new Responsibilities(this.db)
       this.personal = new PersonalAgent(this.db)
       this.archive = new MessageArchive(this.db)

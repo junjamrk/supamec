@@ -1,0 +1,70 @@
+import SwiftUI
+
+enum LedgerChoice: Equatable {
+  case hour, tomorrow, completion, resume, undo
+
+  func payload(version:String, now:Date = Date(), calendar:Calendar = .autoupdatingCurrent) throws -> Data {
+    var body:[String:Any]=["requestId":UUID().uuidString.lowercased(),"baseVersion":version]
+    switch self {
+    case .hour:
+      body["action"]="snooze"; body["until"]=["afterSeconds":3600]
+    case .tomorrow:
+      guard let day=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:now)),
+            let end=calendar.date(bySettingHour:9,minute:30,second:0,of:day,matchingPolicy:.nextTime,repeatedTimePolicy:.first,direction:.forward) else { throw CoreReadError.badResponse }
+      body["action"]="snooze"; body["until"]=["time":ISO8601DateFormatter().string(from:end)]
+    case .completion:
+      body["action"]="snooze"; body["until"]=["condition":"system_complete"]
+    case .resume: body["action"]="resume"
+    case .undo: body["action"]="undo"
+    }
+    return try JSONSerialization.data(withJSONObject:body)
+  }
+}
+
+struct LedgerActionMenu: View {
+  let item:LedgerItem
+  let english, saving:Bool
+  let select:(LedgerChoice)->Void
+  @State private var canUndo=false
+  private func t(_ zh:String,_ en:String)->String { english ? en : zh }
+  private func instant(_ raw:String?)->Date? {
+    guard let raw else { return nil }
+    let parser=ISO8601DateFormatter()
+    parser.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+    return parser.date(from:raw)
+  }
+  var body:some View {
+    VStack(alignment:.leading,spacing:7) {
+      if item.state=="snoozed" {
+        if let date=instant(item.until?.time) {
+          Text(verbatim:t("推迟至 ","Snoozed until ")+date.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier:english ? "en" : "zh_CN"))))
+        } else { Text(t("等待系统办结","Waiting for source completion")) }
+        HStack(spacing:12) {
+          Button(t("恢复提醒","Resume reminders")) { select(.resume) }
+          if canUndo { Button(t("撤销推迟","Undo snooze")) { select(.undo) } }
+        }.foregroundStyle(Theme.agent)
+      } else {
+        Menu {
+          Button(t("1 小时","1 hour")) { select(.hour) }
+          Button(t("明早 9:30","Tomorrow at 9:30")) { select(.tomorrow) }
+          Button(t("等系统完成","Until the source closes")) { select(.completion) }
+        } label: {
+          HStack(spacing:5) {
+            Image(systemName:"clock")
+            Text(t("推迟提醒","Snooze reminder"))
+          }.padding(.horizontal,10).frame(height:28).background(Color(rgb:0xf4f4f4),in:Capsule())
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+          .accessibilityLabel(t("推迟提醒","Snooze reminder"))
+      }
+    }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.muted).disabled(saving)
+      .task(id:item.actionVersion) {
+        canUndo=false
+        guard let issued=instant(item.actionAsOf),let until=instant(item.undoUntil) else { return }
+        let remaining=max(0,min(5,until.timeIntervalSince(issued)))
+        guard remaining>0 else { return }
+        canUndo=true
+        do { try await Task.sleep(nanoseconds:UInt64(remaining*1_000_000_000)) } catch { return }
+        canUndo=false
+      }
+  }
+}

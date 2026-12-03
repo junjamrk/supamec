@@ -476,13 +476,37 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
         window.makeKeyAndOrderFront(nil)
         try await settle()
         try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
+        if CommandLine.arguments[2]=="--snooze" {
+          try await press("事项账本"); try await press("APR_808")
+          try capture("snooze-before")
+          let center=NotificationCenter.default
+          let observer=center.addObserver(forName:NSMenu.didBeginTrackingNotification,object:nil,queue:.main) { note in
+            guard let menu=note.object as? NSMenu else { return }
+            let timer=Timer(timeInterval:0.12,repeats:false) { _ in
+              let index=menu.indexOfItem(withTitle:"1 小时")
+              guard index >= 0 else { menu.cancelTracking(); return }
+              menu.performActionForItem(at:index); menu.cancelTracking()
+            }
+            RunLoop.main.add(timer,forMode:.common)
+          }
+          defer { center.removeObserver(observer) }
+          try await press("推迟提醒")
+          try require(try clickRenderedLabel("恢复提醒",clickWhenFound:false),"时间推迟未进入账本详情")
+          try capture("snooze-active")
+          try await press("恢复提醒")
+          try require(try clickRenderedLabel("本人恢复了这项提醒",clickWhenFound:false),"恢复操作未写入历史")
+          try capture("snooze-resumed")
+          escape();try await settle()
+          try require(try !clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未收起详情")
+          return
+        }
         if CommandLine.arguments[2]=="--approval-ledger" {
           try await press("事项账本")
           try await press("APR_808")
@@ -712,7 +736,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

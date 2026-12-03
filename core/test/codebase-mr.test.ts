@@ -454,6 +454,21 @@ it('keeps one private MR across review handoff, disappearance, failed verificati
   assert.equal((await ledger()).pending_me.length,0)
   state.updatedAt+=500
   assert.equal((await ledger()).pending_me[0]?.history.length,4)
+  const privatePage=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
+  const postpone=async (baseVersion:string,requestId:string)=>(await request(url+detail+'/actions',{
+    method:'POST',headers:{'X-AIU-Token':token,'Content-Type':'application/json'},
+    body:JSON.stringify({baseVersion,requestId,action:'snooze',until:{condition:'system_complete'}})})).status
+  assert.equal(await postpone((await privatePage()).pending_me[0]!.actionVersion!,'00000000-0000-4000-8000-000000000090'),200)
+  const reviewPause=(await privatePage()).snoozed[0]
+  assert.ok(reviewPause?.state==='snoozed' && reviewPause.resumeState==='pending_me')
+  state.current=false;state.author='10';state.other=true;state.updatedAt+=500
+  await clock.advanceBy(1000)
+  const handoff=await privatePage()
+  assert.deepEqual(handoff.snoozed,[])
+  assert.equal(handoff.waiting_other[0]?.id,id)
+  assert.equal(await postpone(handoff.waiting_other[0]!.actionVersion!,'00000000-0000-4000-8000-000000000091'),200)
+  const authorPause=(await privatePage()).snoozed[0]
+  assert.ok(authorPause?.state==='snoozed' && authorPause.resumeState==='waiting_other')
   state.id='99'
   assert.equal((await get(detail)).status,404)
   assert.equal((await ledger()).pending_me.length,0)

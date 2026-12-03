@@ -1,0 +1,116 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import { privateReadId } from '../capability-evidence.ts'
+import type { Obligation } from '../domain.ts'
+import { CorrectionError } from '../knowledge/correction.ts'
+import type { SourceSnapshot, Watch } from '../watch/decide.ts'
+
+export const snoozeMigration = { id:'018-obligation-actions', dependsOn:['017-personal-obligations'], sql:`
+  CREATE TABLE obligation_actions (
+    owner TEXT NOT NULL, request_id TEXT NOT NULL, obligation TEXT NOT NULL REFERENCES personal_obligations(id),
+    seq INTEGER NOT NULL, epoch TEXT NOT NULL, phase TEXT NOT NULL, accepted_at INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(owner,request_id), UNIQUE(obligation,seq)
+  );` }
+
+const base = z.object({ requestId:z.string().uuid(), baseVersion:z.string().min(1).max(190) })
+export const actionRequest = z.discriminatedUnion('action',[
+  base.extend({action:z.literal('snooze'), until:z.union([
+    z.object({time:z.string().datetime({offset:true})}).strict(),z.object({afterSeconds:z.literal(3600)}).strict(),z.object({condition:z.literal('system_complete')}).strict(),
+  ])}).strict(), base.extend({action:z.literal('resume')}).strict(),base.extend({action:z.literal('undo')}).strict(),
+])
+type Action = z.infer<typeof actionRequest>
+type Row = { seq:number, epoch:string, phase:'pending_me'|'waiting_other', at:number, request:Action }
+function row(raw:Record<string, unknown>):Row {
+  return {seq:Number(raw.seq),epoch:String(raw.epoch),phase:raw.phase as Row['phase'],at:Number(raw.accepted_at),
+    request:JSON.parse(String(raw.payload)) as Action}
+}
+const refOf = (entry:Obligation['history'][number]) => entry.evidence[0]?.ref ?? ''
+function businessEpoch(data:Obligation) {
+  let index=data.history.length-1
+  while(index>0 && data.history[index-1]!.state===data.state) index--
+  return refOf(data.history[index]!)
+}
+function deadline(entry?:Row) {
+  const request=entry?.request
+  if(!entry || request?.action!=='snooze')return null
+  if('afterSeconds' in request.until)return entry.at+request.until.afterSeconds*1000
+  return 'time' in request.until ? Date.parse(request.until.time) : null
+}
+function active(entry:Row|undefined, epoch:string, at:number) {
+  const due=deadline(entry)
+  return entry?.epoch===epoch && entry.request.action==='snooze' && (due===null || due>at)
+}
+
+export class Snoozes {
+  private db:DatabaseSync
+  constructor(db:DatabaseSync) { this.db=db }
+  private rows(id:string, at:number) {
+    return this.db.prepare('SELECT * FROM obligation_actions WHERE obligation=? AND accepted_at<=? ORDER BY seq').all(id,at).map(row)
+  }
+  project(data:Obligation, at:number) {
+    const entries=this.rows(data.id,at), last=entries.at(-1), epoch=businessEpoch(data)
+    const snoozed=active(last,epoch,at) && (data.state==='pending_me' || data.state==='waiting_other')
+    const actionVersion=[refOf(data.history.at(-1)!),last?.seq ?? 0,snoozed?'paused':'open'].join('/')
+    const history=[...data.history]
+    for(const [index,entry] of entries.entries()) {
+      const request=entry.request, paused=request.action==='snooze', due=deadline(entry)
+      const evidence=[{kind:'manual' as const,ref:'owner-action/'+request.requestId}]
+      const reason=paused ? (due===null?'本人选择等待系统办结。':'本人推迟了这项提醒。') : '本人恢复了这项提醒。'
+      const reasonEn=paused ? (due===null?'Waiting for source completion at your request.':'You snoozed this reminder.') : 'You resumed this reminder.'
+      history.push({state:paused?'snoozed':entry.phase,occurredAt:new Date(entry.at).toISOString(),reason,reasonEn,evidence})
+      const start=data.history.findIndex(h=>refOf(h)===entry.epoch)
+      const change=data.history.slice(start+1).find(h=>h.state!==entry.phase)
+      if(due!==null && due<=at && due<(entries[index+1]?.at ?? Infinity) && due<(change?Date.parse(change.occurredAt):Infinity)) {
+        history.push({state:entry.phase,occurredAt:new Date(due).toISOString(),reason:'推迟到期。',
+          reasonEn:'The requested snooze period ended.',evidence})
+      }
+    }
+    history.sort((a,b)=>Date.parse(a.occurredAt)-Date.parse(b.occurredAt))
+    const end=deadline(last)
+    const value:Obligation=snoozed && last?.request.action==='snooze' && (data.state==='pending_me'||data.state==='waiting_other') ?
+      {...data,state:'snoozed',resumeState:data.state,until:end===null?{condition:'system_complete'}:{time:new Date(end).toISOString()},history} : {...data,history}
+    return {...value,actionVersion,actionAsOf:new Date(at).toISOString(),...(snoozed && last && at<last.at+5000 && {undoUntil:new Date(last.at+5000).toISOString()})}
+  }
+  /** Called inside the ledger's transaction after current business authorization. */
+  apply(owner:string,data:Obligation,request:Action,at:number) {
+    const encoded=JSON.stringify(request)
+    const replay=this.db.prepare('SELECT obligation,payload FROM obligation_actions WHERE owner=? AND request_id=?').get(owner,request.requestId)
+    if(replay) {
+      if(replay.obligation!==data.id || replay.payload!==encoded) throw new CorrectionError(409,'Request ID already used')
+      return false
+    }
+    if (this.db.prepare('SELECT 1 FROM obligation_actions WHERE obligation=? AND accepted_at>? LIMIT 1').get(data.id,at))
+      throw new CorrectionError(409,'Host clock precedes the latest action')
+    const view=this.project(data,at)
+    if(request.baseVersion!==view.actionVersion || (data.state!=='pending_me' && data.state!=='waiting_other'))
+      throw new CorrectionError(409,'Item changed')
+    if(request.action==='snooze') {
+      if(view.state==='snoozed')throw new CorrectionError(409,'Item already snoozed')
+      if('time' in request.until && Date.parse(request.until.time)<=at)throw new CorrectionError(400,'Snooze must end in the future')
+    } else if(view.state!=='snoozed' || request.action==='undo' && !view.undoUntil)throw new CorrectionError(409,'Action no longer available')
+    const seq=Number(this.db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS n FROM obligation_actions WHERE obligation=?').get(data.id)!.n)
+    this.db.prepare('INSERT INTO obligation_actions VALUES(?,?,?,?,?,?,?,?)')
+      .run(owner,request.requestId,data.id,seq,businessEpoch(data),data.state,at,encoded)
+    return true
+  }
+  binding(watch:Watch,ref:string) {
+    const read=privateReadId(ref)
+    if(!read || !(watch.cardBinding || watch.discoveryBinding))return
+    return this.db.prepare(`SELECT o.id,o.data,o.phase FROM personal_source_reads r
+      JOIN private_evidence e ON e.read_id=r.id
+      JOIN personal_obligations o ON o.owner=r.owner AND o.project=r.project AND o.entity=r.entity_key AND o.capability=r.capability
+      JOIN private_evidence head ON head.read_id=o.read_id AND head.grant_digest=e.grant_digest AND head.contract=e.contract
+      WHERE r.id=? AND r.owner=? AND r.project=? AND r.entity_key=? ORDER BY o.read_id DESC LIMIT 1`).get(read,watch.owner,watch.project,watch.entity)
+  }
+  decisionInput(watch:Watch,observation:SourceSnapshot|null,at:number) {
+    if(!observation)return
+    const match=this.binding(watch,observation.ref)
+    if(!match || (match.phase!=='pending_me' && match.phase!=='waiting_other'))return
+    const raw=this.db.prepare('SELECT * FROM obligation_actions WHERE obligation=? AND accepted_at<=? ORDER BY seq DESC LIMIT 1').get(match.id!,at)
+    if(!raw)return
+    const entry=row(raw), due=deadline(entry)
+    if(entry.epoch!==businessEpoch(JSON.parse(String(match.data))) || entry.request.action!=='snooze')return
+    const ref='owner-action/'+entry.request.requestId
+    return {ref,waitUntil:due===null ? at+900_000 : due>at ? due : null}
+  }
+}

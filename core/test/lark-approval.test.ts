@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash,randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { mkdtempSync,mkdirSync,existsSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -426,4 +426,149 @@ it('re-enrolls an unchanged pending approval after a grant rotation without carr
   await engine.stop();clock=new VirtualClock(start+48*h);engine=open();url=await engine.start()
   const inbox=personalInboxResponse.parse(await (await get('/api/notifications')).json())
   assert.equal(inbox.items.length,1);assert.deepEqual(inbox.items[0]?.knowledgeRefs,['发布 A/审批提醒时限@1'])
+})
+
+it('honors a personal snooze across restart, rechecks the current agreement, and rearms a delivered reminder once',async t=>{
+  const {state,query}=fixture(),{input,file,cleanup}=hostConfig(t),request=await loopbackClient(t)
+  const token='snooze-test',clock=new VirtualClock(start+47*h),open=()=>approvalEngine(input,token,clock,query)
+  let engine=open(),url=await engine.start()
+  t.after(async()=>{await engine.stop();cleanup()})
+  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const get=(path:string)=>request(url+path,{headers})
+  const groups=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
+  const receipts=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json()).items
+  const item=(await groups()).pending_me[0]!, path='/api/obligations/'+item.id+'/actions'
+  const post=(body:unknown,extra={})=>request(url+path,{method:'POST',headers:{...headers,...extra},body:JSON.stringify(body)})
+  const payload=(baseVersion:string,action:string,extra={})=>({requestId:randomUUID(),baseVersion,action,...extra})
+  const first=payload(item.actionVersion!,'snooze',{until:{time:new Date(start+50*h).toISOString()}})
+  assert.equal((await post(first,{Origin:'https://elsewhere.example'})).status,403)
+  assert.equal((await post(first,{'X-AIU-Token':'wrong'})).status,404)
+  const competing={...first,requestId:randomUUID()}
+  const outcomes=await Promise.all([post(first),post(competing)])
+  assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409])
+  const accepted=outcomes[0]!.status===200 ? first : competing
+  assert.equal((await post(accepted)).status,200)
+  assert.equal((await post({...accepted,until:{afterSeconds:3600}})).status,409)
+  assert.equal((await groups()).snoozed[0]?.history.filter(e=>e.state==='snoozed').length,1)
+  await clock.advanceBy(h)
+  assert.equal((await receipts()).length,0)
+  const dbPath=join(input.stateDirectory,readdirSync(input.stateDirectory)[0]!,'approvals.sqlite')
+  const decision=()=>{
+    const db=new DatabaseSync(dbPath,{readOnly:true})
+    try {return JSON.parse(String(db.prepare('SELECT data FROM decisions ORDER BY id DESC LIMIT 1').get()!.data))}
+    finally {db.close()}
+  }
+  assert.equal(decision().choice,'wait')
+  assert.ok(decision().evidenceRefs.some((ref:string)=>ref.startsWith('owner-action/')))
+  await engine.stop();engine=open();url=await engine.start()
+  assert.equal((await groups()).snoozed[0]?.id,item.id)
+  file.commit(file.contents(72));await engine.personalInputs.refreshDocuments()
+  await clock.advanceBy(2*h)
+  assert.equal((await groups()).pending_me[0]?.id,item.id)
+  assert.equal((await receipts()).length,0)
+  assert.equal(decision().nextCheckAt,start+72*h)
+  assert.ok(decision().knowledgeRefs.some((ref:string)=>ref.endsWith('@2')))
+  await clock.advanceBy(22*h)
+  const carried=await receipts()
+  assert.equal(carried.length,1)
+  const latest=(await groups()).pending_me[0]!
+  const again=payload(latest.actionVersion!,'snooze',{until:{afterSeconds:3600}})
+  assert.equal((await post(again)).status,200)
+  await clock.advanceBy(h)
+  assert.equal((await receipts()).length,2)
+  assert.equal((await post(again)).status,200)
+  await engine.stop();engine=open();url=await engine.start()
+  assert.equal((await receipts()).length,2)
+  assert.equal((await receipts())[0]?.id,carried[0]?.id)
+  const replay=await groups()
+  assert.equal(replay.pending_me[0]?.history.filter(e=>e.reason.startsWith('推迟到期')).length,2)
+  state.objectVisible=false
+  assert.equal((await post(again)).status,404)
+  assert.equal((await groups()).pending_me.length,0)
+})
+
+it('restores an owner snooze on undo, and source completion wins before the next delivery',async t=>{
+  const {state,query}=fixture(),{input,cleanup}=hostConfig(t),request=await loopbackClient(t)
+  const token='owner-snooze-fixture',clock=new VirtualClock(start+47*h),engine=approvalEngine(input,token,clock,query),url=await engine.start()
+  t.after(async()=>{await engine.stop();cleanup()})
+  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const get=(path:string)=>request(url+path,{headers})
+  const groups=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
+  const item=(await groups()).pending_me[0]!
+  const act=(action:string,baseVersion:string,more={})=>request(url+'/api/obligations/'+item.id+'/actions',{
+    method:'POST',headers,body:JSON.stringify({action,baseVersion,requestId:randomUUID(),...more})})
+  const gallery=process.env.PACHAT_SNOOZE_GALLERY,pictures=process.env.PACHAT_SNOOZE_PICTURES
+  if(gallery && pictures){
+    mkdirSync(pictures,{recursive:true})
+    await promisify(execFile)(gallery,[pictures,'--snooze',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    const revised=(await groups()).pending_me[0]!
+    assert.equal(revised.history.filter(e=>e.state==='snoozed').length,1)
+    assert.equal(revised.history.at(-1)?.reason,'本人恢复了这项提醒。')
+  }
+  const before=(await groups()).pending_me[0]!
+  assert.equal((await act('snooze',before.actionVersion!,{until:{afterSeconds:3600}})).status,200)
+  const paused=(await groups()).snoozed[0]!
+  assert.ok(paused.undoUntil)
+  assert.equal((await act('undo',paused.actionVersion!)).status,200)
+  const restored=(await groups()).pending_me[0]!
+  assert.equal(restored.id,item.id)
+  assert.equal((await act('snooze',restored.actionVersion!,{until:{condition:'system_complete'}})).status,200)
+  await clock.advanceBy(6000)
+  const waiting=(await groups()).snoozed[0]!
+  assert.equal((await act('undo',waiting.actionVersion!)).status,409)
+  await clock.advanceBy(h)
+  assert.equal(personalInboxResponse.parse(await (await get('/api/notifications')).json()).items.length,0)
+  state.status='APPROVED';state.end=String(clock.now().getTime());state.listed=false
+  const complete=await groups()
+  assert.deepEqual(complete.snoozed,[])
+  assert.equal(complete.done_today[0]?.id,item.id)
+  assert.equal(complete.done_today[0]?.history.at(-1)?.state,'done')
+  assert.equal((await act('resume',waiting.actionVersion!)).status,409)
+  await clock.advanceBy(2*h)
+  assert.equal(personalInboxResponse.parse(await (await get('/api/notifications')).json()).items.length,0)
+})
+
+
+it('withdraws an already queued delivery on snooze and isolates the next business grant',async t=>{
+  const {state,query}=fixture(),{input,cleanup}=hostConfig(t),request=await loopbackClient(t)
+  const clock=new VirtualClock(start+47*h),token='snooze-race'
+  let hold=false
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>()
+  const pausedRead=async (command:ApprovalCommand)=>{
+    if(command.kind==='instance' && hold) {
+      const db=new DatabaseSync(join(input.stateDirectory,readdirSync(input.stateDirectory)[0]!,'approvals.sqlite'),{readOnly:true})
+      let pending:boolean
+      try {pending=!!db.prepare("SELECT 1 FROM watch_owner_outputs WHERE status='pending'").get()}
+      finally {db.close()}
+      if(pending) {hold=false;entered.resolve();await release.promise}
+    }
+    return query(command)
+  }
+  const engine=approvalEngine(input,token,clock,pausedRead),url=await engine.start()
+  t.after(async()=>{release.resolve();await engine.stop();cleanup()})
+  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const get=(p:string)=>request(url+p,{headers})
+  const ledger=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
+  const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json())
+  const old=(await ledger()).pending_me[0]!
+  const body={action:'snooze',baseVersion:old.actionVersion,requestId:randomUUID(),until:{condition:'system_complete'}}
+  const post=()=>request(url+'/api/obligations/'+old.id+'/actions',{headers,method:'POST',body:JSON.stringify(body)})
+  hold=true
+  const ticking=clock.advanceBy(h)
+  try {
+    await Promise.race([entered.promise,ticking.then(()=>{throw Error('Did not interleave with pending delivery')})])
+    assert.equal((await post()).status,200)
+  } finally {release.resolve();await ticking}
+  await clock.advanceBy(0)
+  assert.equal((await ledger()).snoozed[0]?.id,old.id)
+  assert.equal((await inbox()).items.length,0)
+  state.grant='new-authorization'
+  await engine.personalInputs.refreshDiscovery()
+  await clock.advanceBy(0)
+  const newPage=await ledger()
+  assert.equal(newPage.snoozed.length,0)
+  assert.equal(newPage.pending_me.length,1)
+  assert.notEqual(newPage.pending_me[0]!.id,old.id)
+  assert.equal((await post()).status,404)
+  assert.equal((await inbox()).items.length,1)
 })

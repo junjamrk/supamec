@@ -106,9 +106,18 @@ export class WatchRepository {
       const watch = JSON.parse(String(this.db.prepare('SELECT data FROM watches WHERE id=?').get(job.watchId)!.data)) as Watch
       const result = decideWatch(watch, input, job)
       this.db.prepare('UPDATE watches SET changed_at=? WHERE id=?').run(input.asOf, job.watchId)
-      if (result.choice === 'remind_owner' && this.db.prepare("SELECT 1 FROM watch_owner_outputs WHERE watch_id=? AND status='delivered'").get(job.watchId)) {
-        result.choice = 'silent'
-        result.reason = '此项本人关注已有送达回执。'
+      if (result.choice==='remind_owner') {
+        const cycle=result.reminderCycle ?? ''
+        const prior=this.db.prepare(`SELECT 1 FROM watch_owner_outputs o JOIN decisions d ON d.id=o.decision_id
+          WHERE o.watch_id=? AND o.status IN ('delivered','prior-delivery') AND (?='' OR json_extract(d.data,'$.reminderCycle')=?)`)
+          .get(job.watchId,cycle,cycle)
+        if(prior) {
+          result.choice='silent'
+          result.reason='此项本人关注已有送达回执。'
+        } else if(cycle) {
+          // An explicit owner request creates one new delivery occurrence. Keep the earlier receipt and decision.
+          this.db.prepare("UPDATE watch_owner_outputs SET status='prior-delivery' WHERE watch_id=? AND status='delivered'").run(job.watchId)
+        }
       }
       const id = Number(this.db.prepare('INSERT INTO decisions(watch_id,job_id,generation,as_of,data) VALUES (?,?,?,?,?)')
         .run(job.watchId, job.id, job.generation, input.asOf, JSON.stringify(result)).lastInsertRowid)

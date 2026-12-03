@@ -9,27 +9,34 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
     let evidence: [Evidence]?
   }
   let owner, project, entityKey, conclusionEn: String?
+  struct Until: Decodable, Equatable { let time, condition: String? }
+  let actionVersion, actionAsOf, undoUntil: String?
+  let until: Until?
   let sourceTitle: EvidenceLabel?
   let id, state, conclusion, systemOfRecord: String
   let history: [Entry]
 }
 struct LedgerPage: Decodable {
   let pending_me, waiting_other, done_today, life: [LedgerItem]
+  let snoozed: [LedgerItem]?
   let verificationIncomplete: Bool?
-  var items: [LedgerItem] { pending_me + waiting_other + done_today + life }
+  var items: [LedgerItem] { pending_me + waiting_other + done_today + life + (snoozed ?? []) }
 }
 
 @MainActor final class LedgerReader: ObservableObject {
   @Published private(set) var page: LedgerPage?
   @Published private(set) var detail: LedgerItem?
   @Published private(set) var failed = false
+  @Published private(set) var saving = false
+  @Published private(set) var actionError: String?
+  private var pending: (id:String, version:String, choice:LedgerChoice, payload:Data)?
   private var listRequest = UUID()
   private var detailRequest = UUID()
   private var opening: String?
   let api: CoreReadClient
   init(_ api: CoreReadClient) { self.api = api }
 
-  func close() { detailRequest = UUID(); opening = nil; detail = nil }
+  func close() { detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
   func hide() { listRequest = UUID(); close(); page = nil; failed = false }
   func refresh() async {
     let key = UUID()
@@ -47,6 +54,34 @@ struct LedgerPage: Decodable {
     } catch {
       guard listRequest == key, !Task.isCancelled else { return }
       hide(); failed = true
+    }
+  }
+  func apply(_ choice:LedgerChoice, item:LedgerItem, english:Bool) async {
+    guard !saving, detail?.id == item.id, let version=item.actionVersion else { return }
+    let key=detailRequest
+    saving=true; actionError=nil
+    defer { if detailRequest==key { saving=false } }
+    do {
+      let payload:Data
+      if let pending, pending.id==item.id, pending.version==version, pending.choice==choice { payload=pending.payload }
+      else {
+        payload=try choice.payload(version:version)
+        pending=(item.id,version,choice,payload)
+      }
+      let result:LedgerItem=try await api.request(["api","obligations",item.id,"actions"],body:payload)
+      guard key==detailRequest else { return }
+      guard result.id==item.id, result.owner==item.owner, result.project==item.project else { throw CoreReadError.identityChanged }
+      guard !Task.isCancelled else { return }
+      listRequest=UUID(); pending=nil
+      await refresh()
+    } catch {
+      guard key==detailRequest else { return }
+      let failure=error as? CoreReadError
+      if failure == .missing || failure == .identityChanged || failure == .forbidden { hide(); await refresh(); return }
+      if failure == .badStatus(409) { pending=nil; await refresh() }
+      guard key==detailRequest else { return }
+      actionError=failure == .badStatus(409) ? (english ? "Item changed. Review its current state." : "事项已更新，请查看当前状态。") :
+        (english ? "Could not confirm the change. Try again." : "暂时无法确认操作结果，可重试。")
     }
   }
   func open(_ id: String) async {
@@ -121,6 +156,7 @@ public struct PersonalLedgerConversation: View {
             if let page = ledger.page {
               group(t("需要我","Needs me"),page.pending_me)
               group(t("等别人","Waiting on others"),page.waiting_other)
+              group(t("已推迟","Snoozed"),page.snoozed ?? [])
               group(t("今天已了结","Completed today"),page.done_today)
               group(t("生活","Personal"),page.life)
               if page.verificationIncomplete == true { Text(t("部分事项暂时无法查证","Some items could not be verified")) }
@@ -149,6 +185,12 @@ public struct PersonalLedgerConversation: View {
                 Text(verbatim:english ? item.conclusionEn ?? item.conclusion : item.conclusion)
                   .font(Theme.font(messageSize,.semibold)).textSelection(.enabled)
                 Text(verbatim:item.sourceTitle?.text(english) ?? item.systemOfRecord).font(Theme.font(12)).foregroundStyle(Theme.muted)
+                if item.actionVersion != nil && ["pending_me","waiting_other","snoozed"].contains(item.state) {
+                  LedgerActionMenu(item:item,english:english,saving:ledger.saving) { choice in
+                    Task { await ledger.apply(choice,item:item,english:english) }
+                  }
+                  if let error=ledger.actionError { Text(verbatim:error).font(Theme.font(12)).foregroundStyle(Theme.muted) }
+                }
                 Text(t("状态历史","State history")).font(Theme.font(13,.semibold))
                 ForEach(Array(item.history.reversed().enumerated()), id:\.offset) { _, entry in
                   VStack(alignment:.leading,spacing:4) {

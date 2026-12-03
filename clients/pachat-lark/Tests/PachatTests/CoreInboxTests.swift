@@ -7,6 +7,8 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
   // Every session in this suite installs this protocol for all URLs. No socket is opened.
   private static let lock = NSLock()
   private static var requests: [Int: [URLRequest]] = [:]
+  private static var posts:[Int:[Data]]=[:]
+  static func bodies(_ port:Int)->[Data] { lock.withLock { posts[port] ?? [] } }
   private static var delayed: [Int: () -> Void] = [:]
   static func log(_ port: Int) -> [URLRequest] { lock.withLock { requests[port] ?? [] } }
   static func hasDelayed(_ port: Int) -> Bool { lock.withLock { delayed[port] != nil } }
@@ -24,6 +26,36 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
       client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
       client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: object))
       client?.urlProtocolDidFinishLoading(self)
+    }
+    if (21470...21472).contains(port) {
+      guard request.value(forHTTPHeaderField:"X-AIU-Token")=="synthetic-launch-token" else { reply(403,[:]);return }
+      let log=Self.log(port), writes=log.filter { $0.httpMethod=="POST" }
+      let item:[String:Any]=["id":"one","owner":"owner","project":"sample","state":"pending_me","actionVersion":"proof/0/open",
+        "conclusion":"Review due","systemOfRecord":"example","history":[]]
+      var paused=item; paused["state"]="snoozed";paused["actionVersion"]="proof/1/paused"
+      if url.path=="/api/obligations/one/actions" && request.httpMethod=="POST" {
+        var bytes=request.httpBody ?? Data()
+        if bytes.isEmpty,let stream=request.httpBodyStream {
+          stream.open(); defer { stream.close() }
+          var buf=[UInt8](repeating:0,count:1024)
+          while true {
+            let n=stream.read(&buf,maxLength:buf.count)
+            if n<=0 { break }
+            bytes.append(contentsOf:buf.prefix(n))
+          }
+        }
+        Self.lock.withLock { Self.posts[port,default:[]].append(bytes) }
+        if port==21470 && writes.count==1 { reply(503,[:]);return }
+        if port != 21470 { Self.lock.withLock { Self.delayed[port] = { reply(200,paused) } };return }
+        reply(200,paused);return
+      }
+      if url.path=="/api/ledger" {
+        let visible=port != 21472 || writes.isEmpty, snoozed=writes.count==2
+        reply(200,["pending_me":visible && !snoozed ? [item]:[],"snoozed":visible && snoozed ? [paused]:[],
+          "waiting_other":[],"done_today":[],"life":[]]); return
+      }
+      if url.path=="/api/obligations/one" { reply(200,item);return }
+      reply(404,[:]);return
     }
     guard request.httpMethod == "GET", request.httpBody == nil,
           request.value(forHTTPHeaderField: "X-AIU-Token") == "synthetic-launch-token"
@@ -408,4 +440,47 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
       #expect(proof.obligationId==item.id && proof.decisionId==nil && proof.freshUntil==nil)
     }
   }
+}
+
+@MainActor @Test func snoozeRetryUsesOneRequestAndLateAcknowledgmentsCannotRestorePrivateDetails() async throws {
+  for port in 21470...21472 {
+    let reader=LedgerReader(try synthetic(port))
+    await reader.refresh(); await reader.open("one")
+    let item=try #require(reader.detail)
+    if port==21470 {
+      await reader.apply(.hour,item:item,english:true)
+      #expect(reader.actionError != nil)
+      await reader.apply(.hour,item:item,english:true)
+      let writes=SyntheticCore.log(port).filter { $0.httpMethod=="POST" }
+      #expect(writes.count==2)
+      let bodies=SyntheticCore.bodies(port),payload=try #require(bodies.first)
+      #expect(bodies.count==2 && payload==bodies.last)
+      let fields=try #require(JSONSerialization.jsonObject(with:payload) as? [String:Any])
+      #expect(fields["requestId"] as? String != nil)
+      #expect((fields["until"] as? [String:Int])?["afterSeconds"]==3600)
+      #expect(reader.detail?.state=="snoozed")
+    } else {
+      let action=Task { await reader.apply(.completion,item:item,english:false) }
+      for _ in 0..<80 {
+        if SyntheticCore.hasDelayed(port) { break }
+        try await Task.sleep(nanoseconds:5_000_000)
+      }
+      try #require(SyntheticCore.hasDelayed(port))
+      if port==21471 { reader.hide() } else { await reader.refresh() }
+      SyntheticCore.completeDelayed(port); await action.value
+      #expect(reader.detail==nil)
+      #expect(reader.page?.items.isEmpty ?? true)
+      #expect(!reader.saving)
+    }
+  }
+}
+
+@Test func tomorrowSnoozeUsesLocalWallTimeAcrossDaylightSaving() throws {
+  var calendar=Calendar(identifier:.gregorian)
+  calendar.timeZone=try #require(TimeZone(identifier:"America/Los_Angeles"))
+  let iso=ISO8601DateFormatter()
+  let before=try #require(iso.date(from:"2026-03-08T07:55:00Z"))
+  let payload=try LedgerChoice.tomorrow.payload(version:"sample",now:before,calendar:calendar)
+  let fields=try #require(JSONSerialization.jsonObject(with:payload) as? [String:Any])
+  #expect((fields["until"] as? [String:String])?["time"]=="2026-03-08T16:30:00Z")
 }

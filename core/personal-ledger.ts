@@ -2,6 +2,9 @@ import { responsibilityId } from './storage/responsibilities.ts'
 import { privateReadId } from './capability-evidence.ts'
 import type { Store } from './storage/store.ts'
 import type { Capabilities } from './capabilities.ts'
+import { CorrectionError } from './knowledge/correction.ts'
+import type { actionRequest } from './storage/snoozes.ts'
+import type { z } from 'zod'
 import type { Obligation } from './domain.ts'
 
 type PrivateObligation=Obligation & {owner:string,project:string,sourceTitle:{zh:string,en:string}}
@@ -25,20 +28,35 @@ export class PersonalLedger {
     return metadata && {...metadata,obligationId,ref,owner,project:row.project,entity:row.entity,capability:row.capability,
       transitionAt:Date.parse(event.occurredAt),observedAt:proof.observedAt,checkedAt:proof.checkedAt,fields:proof.fields}
   }
+  async act(owner:string, id:string, input:z.infer<typeof actionRequest>, clock:()=>Date) {
+    const {detail,verificationIncomplete}=await this.read(owner,clock(),id)
+    if(!detail)throw new CorrectionError(verificationIncomplete?503:404,verificationIncomplete?'Verification temporarily unavailable':'Not found')
+    return this.store.transaction(()=>{
+      const now=clock(), row=this.store.responsibilities.candidates(owner,now.toISOString(),id)[0]
+      if(!row)throw new CorrectionError(404,'Not found')
+      const snoozes=this.store.personal.snoozes
+      if(snoozes.apply(owner,row.data,input,now.getTime()))
+        this.store.personal.obligationChanged(owner,row.project,row.entity,id,input.requestId,now.getTime())
+      const result=this.present(owner,row,now)
+      if(!result)throw new CorrectionError(404,'Not found')
+      return result
+    })
+  }
+  private present(owner:string,row:ReturnType<Store['responsibilities']['candidates']>[number],now:Date) {
+    const sourceTitle=this.caps.title(row.capability,row.type)
+    if (!sourceTitle)return
+    const data=this.store.personal.snoozes.project(row.data,now.getTime())
+    const legacy=(value:string)=>this.caps.legacyConclusionEn(row.capability,value)
+    return {...data,owner,project:row.project,sourceTitle,conclusionEn:data.conclusionEn ?? legacy(data.conclusion),
+      history:data.history.map(h=>({...h,reasonEn:h.reasonEn ?? legacy(h.reason)}))}
+  }
   async read(owner:string, now:Date, id?:string) {
     const midnight=new Date(now); midnight.setHours(0,0,0,0)
     const start=midnight.toISOString()
     const rows=this.store.responsibilities.candidates(owner,start,id)
-    const groups:{pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
-      {pending_me:[],waiting_other:[],done_today:[],life:[]}
+    const groups:{snoozed:PrivateObligation[],pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
+      {snoozed:[],pending_me:[],waiting_other:[],done_today:[],life:[]}
     let detail:PrivateObligation|undefined, verificationIncomplete=false
-    const present=(row:typeof rows[number]):PrivateObligation|undefined=>{
-      const sourceTitle=this.caps.title(row.capability,row.type)
-      if (!sourceTitle)return
-      const data=row.data, legacy=(value:string)=>this.caps.legacyConclusionEn(row.capability,value)
-      return {...data,owner,project:row.project,sourceTitle,conclusionEn:data.conclusionEn ?? legacy(data.conclusion),
-        history:data.history.map(h=>({...h,reasonEn:h.reasonEn ?? legacy(h.reason)}))}
-    }
     const verify=async (row:typeof rows[number])=>{
       const receipt=this.store.evidence(row.readId)
       if (!receipt || !this.caps.enabled(row.capability))return
@@ -60,11 +78,11 @@ export class PersonalLedger {
           if (!proof || !fact || responsibilityId(subject,row.capability,row.entity,proof,fact.policy)!==row.id || fact.phase==='released')return
           const latest=this.store.responsibilities.candidates(owner,start,row.id)[0]
           if (!latest || latest.phase!==fact.phase || latest.revision!==fact.revision || latest.data.conclusion!==fact.conclusion) { verificationIncomplete=true; return }
-          return present(latest)
+          return this.present(owner,latest,now)
         }
         const latest=this.store.responsibilities.candidates(owner,start,row.id)[0]
         if (latest && latest.phase===row.phase && latest.revision===row.revision && latest.data.conclusion===row.data.conclusion)
-          return present(latest)
+          return this.present(owner,latest,now)
         verificationIncomplete=true
       } catch(error) {
         if (!(error && typeof error==='object' && 'kind' in error &&
@@ -75,6 +93,7 @@ export class PersonalLedger {
       for(const item of await Promise.all(rows.slice(i,i+3).map(verify))){
         if(!item)continue
         if (id) detail=item
+        else if(item.state==='snoozed')groups.snoozed.push(item)
         else if(item.category==='life')groups.life.push(item)
         else if(item.state==='done')groups.done_today.push(item)
         else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)

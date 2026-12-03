@@ -40,6 +40,7 @@ export interface SourceSnapshot {
 export interface WatchInput {
   asOf: number
   // K1 returns only authorized and accepted revisions available for this reader at this instant.
+  snooze?: {ref:string,waitUntil:number|null} | undefined
   claims: readonly WatchClaim[]
   observation: SourceSnapshot | null
   policy: { version: string, privateEnabled: boolean, quietUntil?: number, digestOnly?: boolean }
@@ -53,6 +54,7 @@ export interface WatchDecision {
   owner: string
   project: string
   asOf: number
+  reminderCycle?:string
   triggerRef: string
   policyVersion: string
   choice: Choice
@@ -89,6 +91,11 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
     Number.isSafeInteger(observation.recordedAt) && observation.recordedAt <= asOf && Number.isSafeInteger(observation.freshUntil)
   if (visible) evidenceRefs.push(observation.ref)
   if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', '来源记录显示关注事项已关闭。')
+  if (visible && input.snooze) {
+    evidenceRefs.push(input.snooze.ref)
+    if (input.snooze.waitUntil!==null && input.snooze.waitUntil>asOf)
+      return decision('wait','本人已推迟此项提醒，到期或来源变化时重新查证。',input.snooze.waitUntil)
+  }
   const claims = input.claims.filter(c => c.owner === watch.owner && c.project === watch.project &&
     c.subject === watch.subject && c.recordedAt <= asOf && c.validFrom <= asOf && (c.validTo === null || asOf < c.validTo))
   const first = claims[0]
@@ -124,5 +131,5 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
   if (!policy.privateEnabled) return decision('silent', '本人已关闭私人提醒。')
   if (policy.quietUntil !== undefined && policy.quietUntil > asOf) return decision('wait', '本人处于免打扰时段。', policy.quietUntil)
   if (policy.digestOnly) return decision('digest', '本人设定将此项列入简报。')
-  return decision('remind_owner', reason)
+  return {...decision('remind_owner', reason), ...(input.snooze && {reminderCycle:input.snooze.ref})}
 }

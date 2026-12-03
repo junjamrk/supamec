@@ -14,6 +14,7 @@ import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
 import { observationDetail,obligationObservationDetail } from './capability-evidence.ts'
 import type { InboxEvents } from './notifications/events.ts'
 import { personalLedgerResponse } from './api-schemas.ts'
+import { actionRequest } from './storage/snoozes.ts'
 import type { PersonalLedger } from './personal-ledger.ts'
 import { ChatReadError, type AccountChats } from './adapters/account-chats.ts'
 
@@ -60,7 +61,18 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   if (ledgerRequest) {
     const detail=path[2]==='obligations'
     const observation=detail && path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5] ?? '') && Number.isSafeInteger(Number(path[5]))
-    if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
+    if (detail && ledger && path.length===5 && path[4]==='actions' && /^[a-f0-9]{64}$/.test(path[3] ?? '') && req.method==='POST') {
+      try {
+        if(req.headers.origin!==undefined && req.headers.origin!=='http://'+req.headers.host)throw new CorrectionError(403,'Forbidden')
+        const body=actionRequest.safeParse(await readCorrectionBody(req))
+        if(!body.success)throw new CorrectionError(400,'Invalid action')
+        const result=await ledger.act(access.owner,path[3]!,body.data,()=>clock.now())
+        respond(res,200,result)
+      } catch(error) {
+        if(!(error instanceof CorrectionError))throw error
+        respond(res,error.status,{error:error.message})
+      }
+    } else if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
     else if (!ledger || (detail ? !observation && path.length!==4 || !/^[a-f0-9]{64}$/.test(path[3] ?? '') : path.length!==3)) respond(res,404,{error:'Not found'})
     else if (observation) {
       const proof=await ledger.observation(access.owner,clock.now(),path[3]!,'observation/private/'+path[5])
