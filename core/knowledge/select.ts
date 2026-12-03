@@ -18,30 +18,90 @@ export interface Claim {
 }
 export interface Query { owner: string, reader: string, project: string, subject: string, asOf: number, validAt: number }
 
-function head(known: Claim[], query: Query): Claim | undefined {
-  const chain = new Map<number, Claim>()
-  for (const row of known) {
-    const clone = chain.get(row.revision)
-    if (clone && !isDeepStrictEqual(row, clone)) return
-    chain.set(row.revision, row)
+function resolveClaimChain(records: readonly Claim[], query: Query): Claim | null {
+  const byRevision = new Map<number, Claim>()
+  for (const record of records) {
+    const normalized = { ...record, readers: [...new Set(record.readers)].sort() }
+    const existing = byRevision.get(record.revision)
+    if (existing && !isDeepStrictEqual(existing, normalized)) return null
+    byRevision.set(record.revision, normalized)
   }
-  let previous: number | null = null
-  let applicable: Claim | undefined
-  for (const claim of [...chain.values()].sort((a, b) => a.revision - b.revision)) {
-    if (!Number.isSafeInteger(claim.revision) || claim.revision <= 0 || claim.supersedes !== previous) return
-    previous = claim.revision
-    if (claim.status === 'candidate' || claim.authority === 'inferred' || claim.authority === 'assistant_delegated') continue
-    if (claim.validFrom <= query.validAt) applicable = claim
+  let root: Claim | null = null
+  const childByParent = new Map<number, Claim>()
+
+  for (const rev of byRevision.values()) {
+    if (!Number.isSafeInteger(rev.revision) || rev.revision <= 0) return null
+    if (rev.supersedes === null) {
+      if (root !== null) {
+        return null
+      }
+      root = rev
+    } else {
+      if (rev.supersedes >= rev.revision || !byRevision.has(rev.supersedes)) {
+        return null
+      }
+      if (childByParent.has(rev.supersedes)) {
+        return null
+      }
+      childByParent.set(rev.supersedes, rev)
+    }
   }
-  if (!applicable || applicable.status !== 'accepted' || !applicable.readers.includes(query.reader) ||
-      (applicable.validTo !== null && query.validAt >= applicable.validTo)) return
-  const { ref, version, anchor } = applicable.source
-  if (!ref.trim() || !version.trim() || !anchor.trim() || !applicable.value.trim()) return
-  return applicable
+
+  if (root === null) {
+    return null
+  }
+
+  const orderedChain: Claim[] = []
+  let cursor: Claim | undefined = root
+  while (cursor !== undefined) {
+    orderedChain.push(cursor)
+    if (orderedChain.length > byRevision.size) {
+      return null
+    }
+    cursor = childByParent.get(cursor.revision)
+  }
+
+  if (orderedChain.length !== byRevision.size) {
+    return null
+  }
+
+  let effectiveRevision: Claim | null = null
+  for (const rev of orderedChain) {
+    if (
+      (rev.authority === 'owner' || rev.authority === 'project_decider') &&
+      (rev.status === 'accepted' || rev.status === 'withdrawn') &&
+      rev.source.ref.trim() && rev.source.version.trim() && rev.source.anchor.trim() &&
+      (rev.status === 'withdrawn' || rev.value.trim()) &&
+      rev.validFrom <= query.validAt
+    ) {
+      effectiveRevision = rev
+    }
+  }
+
+  if (effectiveRevision === null) {
+    return null
+  }
+
+  if (effectiveRevision.status !== 'accepted') {
+    return null
+  }
+
+  if (
+    effectiveRevision.validTo !== null &&
+    query.validAt >= effectiveRevision.validTo
+  ) {
+    return null
+  }
+
+  if (!effectiveRevision.readers.includes(query.reader)) {
+    return null
+  }
+
+  return effectiveRevision
 }
 
 /** Look up which accepted versions were known at asOf and effective at validAt. */
-export function selectClaims(claims: readonly Claim[], query: Query): readonly Claim[] {
+export function selectClaims(claims: readonly Claim[], query: Query, canRead: (claim: Claim) => boolean = () => true): readonly Claim[] {
   const groups = new Map<string, Claim[]>()
   for (const claim of claims) {
     if (claim.owner !== query.owner || claim.project !== query.project || claim.subject !== query.subject ||
@@ -52,8 +112,8 @@ export function selectClaims(claims: readonly Claim[], query: Query): readonly C
   }
   const visible: Claim[] = []
   for (const claimId of [...groups.keys()].sort()) {
-    const applicable = head(groups.get(claimId)!, query)
-    if (applicable) visible.push(applicable)
+    const applicable = resolveClaimChain(groups.get(claimId)!, query)
+    if (applicable && canRead(applicable)) visible.push(applicable)
   }
   if (new Set(visible.map(claim => claim.value)).size > 1) return []
   return visible

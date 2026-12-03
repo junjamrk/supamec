@@ -78,9 +78,9 @@ export class KnowledgeRepository {
     return { added: true, claim }
   }
 
-  select(query: Query): readonly Claim[] {
+  select(query: Query, canRead?: (claim: Claim) => boolean): readonly Claim[] {
     const rows = this.db.prepare(`SELECT data FROM knowledge_claims WHERE owner=? AND project=? AND subject=? AND recorded_at<=?
       ORDER BY id,revision`).all(query.owner, query.project, query.subject, time.parse(query.asOf))
-    return selectClaims(rows.map(row => JSON.parse(String(row.data)) as Claim), query)
+    return selectClaims(rows.map(row => JSON.parse(String(row.data)) as Claim), query, canRead)
   }
 }

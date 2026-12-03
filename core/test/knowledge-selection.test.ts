@@ -41,3 +41,12 @@ it('duplicate delivery is idempotent and equally authoritative contradictory cla
   const fork = revision({ revision: 3, supersedes: 1, value: '96h' })
   assert.deepEqual(values([approved, revision({}), fork]), [])
 })
+
+it('treats audience as a set across duplicate deliveries and applies the current source access before resolving conflicts', () => {
+  const readers = ['owner','reviewer']
+  const visible = {...approved,readers}
+  const restated = {...visible,readers:['reviewer','owner','reviewer']}
+  const restricted = {...approved,id:'revoked-doc',value:'72h'}
+  assert.deepEqual(selectClaims([restricted,restated,visible],query,c=>c.id!==restricted.id).map(c => c.value),['48h'])
+  assert.deepEqual(values([approved,revision({ validTo: query.validAt })]),[])
+})
