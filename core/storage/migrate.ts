@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-const migrations = [`
+import { runMigrations } from './migrations.ts'
+import type { Migration } from './migrations.ts'
+
+const baseSql = `
   CREATE TABLE conversations (ref TEXT PRIMARY KEY, data TEXT NOT NULL,
     source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
   CREATE TABLE participants (ref TEXT PRIMARY KEY, data TEXT NOT NULL,
@@ -42,17 +45,8 @@ const migrations = [`
   CREATE TABLE episodes (id TEXT PRIMARY KEY, data TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
   CREATE TABLE rules (id TEXT PRIMARY KEY, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
   CREATE TABLE facts (id TEXT PRIMARY KEY, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
-`]
+`
 
-export function migrate(db: DatabaseSync) {
-  db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE')
-  try {
-    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version)
-    if (version > migrations.length) throw new Error(`Unsupported database version ${version}`)
-    for (let n = version; n < migrations.length; n++) {
-      db.exec(migrations[n]!)
-      db.exec(`PRAGMA user_version=${n + 1}`)
-    }
-    db.exec('COMMIT')
-  } catch (e) { db.exec('ROLLBACK'); throw e }
+export function migrate(db: DatabaseSync, additions: readonly Migration[] = []): void {
+  runMigrations(db, baseSql, additions)
 }
