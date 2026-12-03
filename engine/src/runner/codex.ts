@@ -11,6 +11,7 @@ import type {
   CommandResult,
   CommandRunner,
 } from '../types.js';
+import type { CodexLaunchPlan } from '../providers/types.js';
 
 const DEFAULT_STALL_TIMEOUT_MS = 300_000; // 5 minutes
 const DEFAULT_SKILLS_DIR = '~/.gemini/config/plugins/mattpocock-skills/skills';
@@ -298,6 +299,10 @@ export interface CodexRunnerOptions {
   skillsDir?: string;
   defaultModel?: string;
   defaultStallTimeoutMs?: number;
+  /** Isolated CODEX_HOME directory (e.g. `~/.aiu-spy/codex-home`) so internal runs never pollute `~/.codex/sessions/`. */
+  codexHomeDir?: string;
+  /** When true, `exec()` defaults to `--ephemeral` unless explicitly overridden with `ephemeral: false`. */
+  defaultEphemeral?: boolean;
   spawnFn?: SpawnFn;
   /** R42 P1-04: Optional budget gate consulted before any automatic timeout retry (`attempt > 0`). */
   beforeRetryAttempt?: (info: { cwd: string }) => { allowed: boolean; error?: string };
@@ -306,8 +311,12 @@ export interface CodexRunnerOptions {
 export class CodexRunner implements CodexRunnerPort {
   private readonly codexBin: string;
   private readonly skillsDir: string;
-  private readonly defaultModel?: string;
+  private defaultModel?: string;
+  private defaultModelProvider?: string;
+  private providerEnv?: Record<string, string | undefined>;
   private readonly defaultStallTimeoutMs: number;
+  private codexHomeDir?: string;
+  private readonly defaultEphemeral: boolean;
   private readonly spawnFn: SpawnFn;
   private readonly beforeRetryAttempt?: (info: { cwd: string }) => { allowed: boolean; error?: string };
 
@@ -316,8 +325,17 @@ export class CodexRunner implements CodexRunnerPort {
     this.skillsDir = expandHomePath(opts.skillsDir ?? DEFAULT_SKILLS_DIR);
     this.defaultModel = opts.defaultModel;
     this.defaultStallTimeoutMs = opts.defaultStallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+    this.codexHomeDir = opts.codexHomeDir ? expandHomePath(opts.codexHomeDir) : undefined;
+    this.defaultEphemeral = opts.defaultEphemeral ?? false;
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options));
     this.beforeRetryAttempt = opts.beforeRetryAttempt;
+  }
+
+  applyProviderLaunchPlan(plan: CodexLaunchPlan): void {
+    this.defaultModel = plan.model || undefined;
+    this.defaultModelProvider = plan.codexModelProvider || undefined;
+    this.codexHomeDir = plan.codexHomeDir;
+    this.providerEnv = plan.extraEnv;
   }
 
   /**
@@ -370,6 +388,16 @@ export class CodexRunner implements CodexRunnerPort {
 
   async exec<T = unknown>(opts: CodexExecOptions): Promise<CodexExecResult<T>> {
     const args: string[] = ['exec', '--json', '-C', opts.cwd, '-s', opts.sandbox];
+    if (opts.sandbox === 'workspace-write' && opts.networkAccess) {
+      args.push('-c', 'sandbox_workspace_write.network_access=true');
+    }
+    if (opts.configOverrides) {
+      for (const ov of opts.configOverrides) {
+        if (ov && ov.trim()) {
+          args.push('-c', ov.trim());
+        }
+      }
+    }
     if (opts.skipGitRepoCheck || !isInsideGitRepo(opts.cwd)) {
       args.push('--skip-git-repo-check');
     }
@@ -380,12 +408,22 @@ export class CodexRunner implements CodexRunnerPort {
       mkdirSync(dirname(opts.outputFilePath), { recursive: true });
       args.push('-o', opts.outputFilePath);
     }
+    if (this.defaultModelProvider) {
+      args.push('-c', `model_provider=${JSON.stringify(this.defaultModelProvider)}`);
+    }
     const model = opts.model ?? this.defaultModel;
     if (model) {
       args.push('-m', model);
     }
-    if (opts.ephemeral) {
+    if (opts.ephemeral ?? this.defaultEphemeral) {
       args.push('--ephemeral');
+    }
+    if (Array.isArray(opts.imagePaths)) {
+      for (const imgPath of opts.imagePaths.slice(0, 4)) {
+        if (imgPath && existsSync(imgPath)) {
+          args.push('-i', imgPath);
+        }
+      }
     }
     args.push('-');
 
@@ -415,9 +453,12 @@ export class CodexRunner implements CodexRunnerPort {
         prompt: fullPrompt,
         outputFilePath: opts.outputFilePath,
         stallTimeoutMs,
+        env: opts.env,
+        signal: opts.signal,
+        onEvent: opts.onEvent,
       });
       lastResult = result;
-      if (result.ok || !result.timedOut) {
+      if (result.ok || !result.timedOut || opts.signal?.aborted) {
         return result;
       }
     }
@@ -436,6 +477,19 @@ export class CodexRunner implements CodexRunnerPort {
 
   async resume<T = unknown>(opts: CodexResumeOptions): Promise<CodexExecResult<T>> {
     const args: string[] = ['exec', 'resume', opts.threadId, '--json'];
+    if (opts.sandbox) {
+      args.push('-c', `sandbox_mode="${opts.sandbox}"`);
+    }
+    if (opts.sandbox === 'workspace-write' && opts.networkAccess) {
+      args.push('-c', 'sandbox_workspace_write.network_access=true');
+    }
+    if (opts.configOverrides) {
+      for (const ov of opts.configOverrides) {
+        if (ov && ov.trim()) {
+          args.push('-c', ov.trim());
+        }
+      }
+    }
     if (opts.skipGitRepoCheck || !isInsideGitRepo(opts.cwd)) {
       args.push('--skip-git-repo-check');
     }
@@ -446,9 +500,19 @@ export class CodexRunner implements CodexRunnerPort {
       mkdirSync(dirname(opts.outputFilePath), { recursive: true });
       args.push('-o', opts.outputFilePath);
     }
+    if (this.defaultModelProvider) {
+      args.push('-c', `model_provider=${JSON.stringify(this.defaultModelProvider)}`);
+    }
     const model = opts.model ?? this.defaultModel;
     if (model) {
       args.push('-m', model);
+    }
+    if (Array.isArray(opts.imagePaths)) {
+      for (const imgPath of opts.imagePaths.slice(0, 4)) {
+        if (imgPath && existsSync(imgPath)) {
+          args.push('-i', imgPath);
+        }
+      }
     }
     args.push('-');
 
@@ -462,11 +526,13 @@ export class CodexRunner implements CodexRunnerPort {
       outputFilePath: opts.outputFilePath,
       stallTimeoutMs,
       initialThreadId: opts.threadId,
+      env: opts.env,
+      signal: opts.signal,
       onEvent: opts.onEvent,
     });
 
     // P0-05 & R42 P1-04: honor disableRetry AND consult beforeRetryAttempt before any timeout retry
-    if (!result.ok && result.timedOut && !opts.disableRetry) {
+    if (!result.ok && result.timedOut && !opts.disableRetry && !opts.signal?.aborted) {
       if (this.beforeRetryAttempt) {
         const retryGate = this.beforeRetryAttempt({ cwd: opts.cwd });
         if (!retryGate.allowed) {
@@ -483,6 +549,8 @@ export class CodexRunner implements CodexRunnerPort {
         outputFilePath: opts.outputFilePath,
         stallTimeoutMs,
         initialThreadId: opts.threadId,
+        env: opts.env,
+        signal: opts.signal,
         onEvent: opts.onEvent,
       });
     }
@@ -497,14 +565,41 @@ export class CodexRunner implements CodexRunnerPort {
     outputFilePath?: string;
     stallTimeoutMs: number;
     initialThreadId?: string;
+    env?: Record<string, string | undefined>;
+    signal?: AbortSignal;
     onEvent?: (ev: Record<string, unknown>) => void;
   }): Promise<CodexExecResult<T>> {
     return new Promise((resolvePromise) => {
+      if (params.signal?.aborted) {
+        resolvePromise({
+          ok: false,
+          threadId: params.initialThreadId ?? null,
+          output: null,
+          rawText: '',
+          error: 'interrupted',
+        });
+        return;
+      }
       const useProcessGroup = process.platform !== 'win32';
+      let spawnEnv: NodeJS.ProcessEnv | undefined;
+      if (params.env || this.codexHomeDir || this.providerEnv) {
+        spawnEnv = { ...process.env };
+        if (this.codexHomeDir) {
+          spawnEnv.CODEX_HOME = this.codexHomeDir;
+        }
+        for (const src of [this.providerEnv, params.env]) {
+          if (!src) continue;
+          for (const [k, v] of Object.entries(src)) {
+            if (v === undefined) delete spawnEnv[k];
+            else spawnEnv[k] = v;
+          }
+        }
+      }
       let child: ChildProcess;
       try {
         child = this.spawnFn(this.codexBin, params.args, {
           cwd: params.cwd,
+          ...(spawnEnv ? { env: spawnEnv } : {}),
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: useProcessGroup,
         });
@@ -527,6 +622,7 @@ export class CodexRunner implements CodexRunnerPort {
       let deltaAccum = '';
       let lastCompletedMessage = '';
       let stalled = false;
+      let aborted = false;
       let settled = false;
       let stallTimer: NodeJS.Timeout | undefined;
       let killTimer: NodeJS.Timeout | undefined;
@@ -547,7 +643,19 @@ export class CodexRunner implements CodexRunnerPort {
         }
       };
 
+      const onAbort = () => {
+        if (settled || aborted) return;
+        aborted = true;
+        killCodexTree('SIGTERM');
+        killTimer = setTimeout(() => {
+          killCodexTree('SIGKILL');
+        }, 1500);
+        killTimer.unref?.();
+      };
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+
       const clearTimers = (preserveGroupKillEscalation = false) => {
+        params.signal?.removeEventListener('abort', onAbort);
         if (stallTimer) clearTimeout(stallTimer);
         if (killTimer && !preserveGroupKillEscalation) {
           clearTimeout(killTimer);
@@ -624,7 +732,7 @@ export class CodexRunner implements CodexRunnerPort {
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
-        const keepKillEscalation = stalled && useProcessGroup && isProcessGroupAlive(child.pid);
+        const keepKillEscalation = (stalled || aborted) && useProcessGroup && isProcessGroupAlive(child.pid);
         clearTimers(keepKillEscalation);
 
         stdoutBuf += stdoutDecoder.end();
@@ -634,6 +742,18 @@ export class CodexRunner implements CodexRunnerPort {
         }
 
         const rawText = lastCompletedMessage || deltaAccum;
+
+        if (aborted) {
+          resolvePromise({
+            ok: false,
+            threadId,
+            output: null,
+            rawText,
+            timedOut: false,
+            error: 'interrupted',
+          });
+          return;
+        }
 
         if (stalled) {
           resolvePromise({

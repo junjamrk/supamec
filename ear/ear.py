@@ -147,6 +147,9 @@ def load_ear_config(
         topic_cooldown_min=float(grill_sec.get("topic_cooldown_min", defaults.topic_cooldown_min)),
         min_conf=float(grill_sec.get("min_conf", defaults.min_conf)),
         max_latency_s=float(grill_sec.get("max_latency_s", defaults.max_latency_s)),
+        context_reload_interval_s=float(
+            grill_sec.get("context_reload_interval_s", defaults.context_reload_interval_s)
+        ),
         my_names=my_names or ("我",),
         reasoning_effort=reasoning_effort,
         model=model,
@@ -1598,7 +1601,10 @@ class CapturePipelineRunner:
         self.start()
         try:
             while not self.stop_event.is_set() and self.is_capture_alive():
-                self.pipeline.check_them_health(self.clock())
+                now_s = self.clock()
+                self.pipeline.check_them_health(now_s)
+                if self.pipeline.grill is not None and self.pipeline.grill_enabled:
+                    self.pipeline.grill.reload_context_if_changed(now_s)
                 self.stop_event.wait(timeout=poll_interval_s)
         finally:
             self.shutdown()
@@ -1728,9 +1734,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     grill_prompt = load_grill_prompt(args.prompt_file)
 
     engine = EngineHttpClient(base_url=args.engine_url)
+    resolved_context_path: Path = (
+        Path(args.context_file) if args.context_file else (Path(args.meeting_dir) / "context.md")
+    )
     context_md = ""
-    if args.context_file and os.path.exists(args.context_file):
-        context_md = Path(args.context_file).read_text(encoding="utf-8")
+    if resolved_context_path.exists():
+        context_md = resolved_context_path.read_text(encoding="utf-8", errors="replace")
 
     asr: ASRAdapter
     if args.asr == "mlx-whisper":
@@ -1755,6 +1764,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             backend=app_server,
             config=runtime_cfg.grill_config,
             context_md=context_md,
+            context_path=resolved_context_path,
             on_whisper=lambda w: engine.post_whisper(args.meeting_id, w),
         )
 

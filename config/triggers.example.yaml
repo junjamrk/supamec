@@ -72,6 +72,7 @@ server:
   tailscale_serve: true
   # public_base_url: "https://your-mac.tailnet.ts.net"
 codex:
-  model: "gpt-6.2-astra"
+  # Optional Codex model override (omit to inherit ~/.codex/config.toml default)
+  # model: ""
   grill_reasoning_effort: "low"
   skills_dir: "~/.gemini/config/plugins/mattpocock-skills/skills"

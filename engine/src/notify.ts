@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import * as lark from '@larksuiteoapi/node-sdk';
-import type { Card, LedgerOutcome, NotifierPort, WhisperEntry } from './types.js';
+import type { Card, LedgerOutcome, Matter, NotifierPort, WhisperEntry } from './types.js';
 
 export function buildDeterministicInterruptUuid(
   threadKey: string,
@@ -24,12 +24,24 @@ export interface FeishuMessageApi {
     path: { message_id: string };
     data: { content: string };
   }): Promise<{ code?: number; msg?: string }>;
+  get?(payload: {
+    path: { message_id: string };
+    params?: { user_id_type?: 'open_id' | 'user_id' | 'union_id' };
+  }): Promise<{ code?: number; msg?: string; data?: { items?: Array<Record<string, unknown>> } }>;
+}
+
+export interface FeishuMessageReactionApi {
+  create(payload: {
+    path: { message_id: string };
+    data: { reaction_type: { emoji_type: string } };
+  }): Promise<{ code?: number; msg?: string; data?: { reaction_id?: string } }>;
 }
 
 export interface FeishuClientLike {
   im: {
     v1: {
       message: FeishuMessageApi;
+      messageReaction?: FeishuMessageReactionApi;
     };
   };
 }
@@ -222,6 +234,150 @@ export function renderFeishuCardJson(
 }
 
 /**
+ * Renders a live-transcluded Feishu Bot Schema 2.0 interactive card for a Ghost Lark `Matter`.
+ * Actions on mobile immediately drive the SAME `Matter` row, and actions on Mac/Web patch this card.
+ */
+export function renderMatterFeishuCardJson(
+  matter: Matter,
+  publicBaseUrl?: string,
+): Record<string, unknown> {
+  const base = (publicBaseUrl ?? DEFAULT_PUBLIC_BASE_URL).replace(/\/+$/, '');
+  const deepLink = `${base}/#session=${encodeURIComponent(matter.origin_session_key)}`;
+
+  const template =
+    matter.status === 'sent'
+      ? 'green'
+      : matter.status === 'failed'
+        ? 'red'
+        : matter.status === 'dismissed' || matter.status === 'undone'
+          ? 'grey'
+          : matter.redline_reasons.length > 0 || matter.priority === 'interrupt'
+            ? 'red'
+            : 'blue';
+
+  const statusLabel: Record<Matter['status'], string> = {
+    investigating: '🔵 分身调查中',
+    pending_approval: '✋ 等你定夺',
+    delayed_countdown: '⏱ 60s 延时代发倒计时中',
+    executing: '⚙️ 执行中',
+    sent: '✅ 已以本人身份发出',
+    intercepted: '✋ 已拦下待改稿',
+    dismissed: '⚪ 已忽略 / 你已手动处理',
+    undone: '↩️ 已撤销',
+    failed: '❌ 发送失败',
+  };
+
+  const elements: Record<string, unknown>[] = [];
+  const mdLines: string[] = [];
+  if (matter.judgment) mdLines.push(`**判断**：${matter.judgment.slice(0, 140)}`);
+  if (matter.draft_text) mdLines.push(`**草稿**：${matter.draft_text.slice(0, 220)}`);
+  if (matter.redline_reasons.length > 0) {
+    mdLines.push(`**安全拦截**：${matter.redline_reasons.join('；')}`);
+  }
+  elements.push({
+    tag: 'markdown',
+    content: mdLines.join('\n') || matter.title,
+  });
+
+  const isActionable =
+    matter.status === 'pending_approval' ||
+    matter.status === 'delayed_countdown' ||
+    matter.status === 'intercepted';
+
+  if (isActionable) {
+    const approvePayload = {
+      matter_id: matter.id,
+      action: 'approve',
+      payload_sha: matter.payload_sha,
+    };
+    const secondaryAction = matter.status === 'delayed_countdown' ? 'intercept' : 'dismiss';
+    const secondaryLabel = matter.status === 'delayed_countdown' ? '✋ 立即拦下' : '暂不回';
+    const secondaryPayload = {
+      matter_id: matter.id,
+      action: secondaryAction,
+      payload_sha: matter.payload_sha,
+    };
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      background_style: 'default',
+      columns: [
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '批准发出' },
+              type: 'primary',
+              behaviors: [{ type: 'callback', value: approvePayload }],
+              value: approvePayload,
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: secondaryLabel },
+              type: 'default',
+              behaviors: [{ type: 'callback', value: secondaryPayload }],
+              value: secondaryPayload,
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '打开会话 ↗' },
+              type: 'default',
+              url: deepLink,
+              behaviors: [
+                {
+                  type: 'open_url',
+                  default_url: deepLink,
+                  pc_url: deepLink,
+                  ios_url: deepLink,
+                  android_url: deepLink,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content: `**${statusLabel[matter.status] ?? matter.status}**`,
+    });
+  }
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      wide_screen_mode: true,
+    },
+    header: {
+      title: {
+        tag: 'plain_text',
+        content: `👻 [${matter.origin_title || matter.origin_session_key}] ${matter.title}`.slice(0, 64),
+      },
+      template,
+    },
+    body: {
+      elements,
+    },
+  };
+}
+
+/**
  * Only `🎯` (`mentioned`) meeting whispers are eligible for Watch nudge delivery (§9).
  */
 export function isWatchNudgeWhisper(whisper: Pick<WhisperEntry, 'kind' | 'icon'>): boolean {
@@ -230,7 +386,7 @@ export function isWatchNudgeWhisper(whisper: Pick<WhisperEntry, 'kind' | 'icon'>
 
 export class FeishuNotifier implements NotifierPort {
   private readonly client: FeishuClientLike | null;
-  private readonly userOpenId: string | null;
+  private userOpenId: string | null;
   private readonly publicBaseUrl?: string;
 
   constructor(opts: FeishuNotifierOptions = {}) {
@@ -250,6 +406,13 @@ export class FeishuNotifier implements NotifierPort {
       } else {
         this.client = null;
       }
+    }
+  }
+
+  setUserOpenId(openId: string): void {
+    const trimmed = openId.trim();
+    if (trimmed) {
+      this.userOpenId = trimmed;
     }
   }
 
@@ -280,6 +443,41 @@ export class FeishuNotifier implements NotifierPort {
   async patchCard(messageId: string, card: Card): Promise<boolean> {
     if (!this.client || !messageId) return false;
     const cardJson = renderFeishuCardJson(card, this.publicBaseUrl);
+    const res = await this.client.im.v1.message.patch({
+      path: { message_id: messageId },
+      data: {
+        content: JSON.stringify(cardJson),
+      },
+    });
+    return res?.code === undefined || res.code === 0;
+  }
+
+  async sendMatterCard(
+    matter: Matter,
+    opts?: { chatId?: string; uuid?: string },
+  ): Promise<{ messageId: string } | null> {
+    if (!this.client) return null;
+    const receiveId = opts?.chatId?.trim() || this.userOpenId || '';
+    if (!receiveId) return null;
+    const receiveType = receiveId.startsWith('oc_') ? 'chat_id' : 'open_id';
+    const cardJson = renderMatterFeishuCardJson(matter, this.publicBaseUrl);
+    const uuid = opts?.uuid ?? buildDeterministicInterruptUuid(`matter:${matter.id}`, 0, 0);
+    const res = await this.client.im.v1.message.create({
+      params: { receive_id_type: receiveType },
+      data: {
+        receive_id: receiveId,
+        msg_type: 'interactive',
+        content: JSON.stringify(cardJson),
+        uuid,
+      },
+    });
+    const messageId = res?.data?.message_id;
+    return messageId ? { messageId } : null;
+  }
+
+  async patchMatterCard(messageId: string, matter: Matter): Promise<boolean> {
+    if (!this.client || !messageId) return false;
+    const cardJson = renderMatterFeishuCardJson(matter, this.publicBaseUrl);
     const res = await this.client.im.v1.message.patch({
       path: { message_id: messageId },
       data: {
@@ -322,5 +520,72 @@ export class FeishuNotifier implements NotifierPort {
       },
     });
     return res?.code === undefined || res.code === 0;
+  }
+
+  async sendTwinReply(
+    text: string,
+    opts?: { chatId?: string; replyToMsgId?: string },
+  ): Promise<{ messageId: string } | null> {
+    if (!this.client) return null;
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+    const receiveId = opts?.chatId?.trim() || this.userOpenId || '';
+    if (!receiveId) return null;
+    const receiveType = receiveId.startsWith('oc_') ? 'chat_id' : 'open_id';
+    const res = await this.client.im.v1.message.create({
+      params: { receive_id_type: receiveType },
+      data: {
+        receive_id: receiveId,
+        msg_type: 'text',
+        content: JSON.stringify({ text: trimmed }),
+      },
+    });
+    const messageId = res?.data?.message_id;
+    return messageId ? { messageId } : null;
+  }
+
+  async sendCardToChat(card: Card, chatId?: string): Promise<{ messageId: string } | null> {
+    if (!this.client) return null;
+    const receiveId = chatId?.trim() || this.userOpenId || '';
+    if (!receiveId) return null;
+    const receiveType = receiveId.startsWith('oc_') ? 'chat_id' : 'open_id';
+    const cardJson = renderFeishuCardJson(card, this.publicBaseUrl);
+    const res = await this.client.im.v1.message.create({
+      params: { receive_id_type: receiveType },
+      data: {
+        receive_id: receiveId,
+        msg_type: 'interactive',
+        content: JSON.stringify(cardJson),
+      },
+    });
+    const messageId = res?.data?.message_id;
+    return messageId ? { messageId } : null;
+  }
+
+  async addMessageReaction(messageId: string, emojiType = 'OnIt'): Promise<boolean> {
+    if (!this.client?.im?.v1?.messageReaction?.create || !messageId.trim()) return false;
+    try {
+      const res = await this.client.im.v1.messageReaction.create({
+        path: { message_id: messageId.trim() },
+        data: { reaction_type: { emoji_type: emojiType } },
+      });
+      return res?.code === undefined || res.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async getMessageDetail(messageId: string): Promise<Array<Record<string, unknown>> | null> {
+    if (!this.client?.im?.v1?.message?.get || !messageId.trim()) return null;
+    try {
+      const res = await this.client.im.v1.message.get({
+        path: { message_id: messageId.trim() },
+        params: { user_id_type: 'open_id' },
+      });
+      if (res?.code !== undefined && res.code !== 0) return null;
+      return Array.isArray(res?.data?.items) ? res.data.items : null;
+    } catch {
+      return null;
+    }
   }
 }

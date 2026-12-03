@@ -8,6 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="release"
 OUT_DIR="${SCRIPT_DIR}/dist"
+SWIFT_EXTRA_FLAGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -19,20 +20,24 @@ while [[ $# -gt 0 ]]; do
       CONFIG="release"
       shift
       ;;
+    --disable-sandbox)
+      SWIFT_EXTRA_FLAGS+=(--disable-sandbox)
+      shift
+      ;;
     --out-dir)
       OUT_DIR="$2"
       shift 2
       ;;
     *)
-      echo "Usage: $0 [--debug|--release] [--out-dir <dir>]" >&2
+      echo "Usage: $0 [--debug|--release] [--disable-sandbox] [--out-dir <dir>]" >&2
       exit 2
       ;;
   esac
 done
 
 echo "[build-app] Building SpyMac (${CONFIG})..."
-swift build -c "${CONFIG}" --package-path "${SCRIPT_DIR}"
-BIN_DIR="$(swift build -c "${CONFIG}" --show-bin-path --package-path "${SCRIPT_DIR}")"
+swift build -c "${CONFIG}" ${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"} --package-path "${SCRIPT_DIR}"
+BIN_DIR="$(swift build -c "${CONFIG}" ${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"} --show-bin-path --package-path "${SCRIPT_DIR}")"
 BIN_PATH="${BIN_DIR}/SpyMac"
 
 if [[ ! -x "${BIN_PATH}" ]]; then
@@ -70,26 +75,42 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>5.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>14.2</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>NSAppleEventsUsageDescription</key>
     <string>AIU-SPY uses Terminal automation to resume Codex threads on demand.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>AIU-SPY detects microphone activity to avoid interrupting you during meetings.</string>
+    <string>AIU-SPY 捕获你的麦克风人声以生成实时会议字幕与飞书会议纪要。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>AIU-SPY 使用 macOS 原生系统音频录制（Process Tap）抓取会议对方发言，用于会中提词与会后飞书官方会议纪要。</string>
 </dict>
 </plist>
 PLIST
 
 if command -v codesign >/dev/null 2>&1; then
-  echo "[build-app] Ad-hoc signing ${APP_DIR}..."
-  codesign --force --deep --sign - "${APP_DIR}" >/dev/null 2>&1 || true
+  SIGN_ID="${AIU_SPY_CODESIGN_IDENTITY:-}"
+  if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}' || true)"
+  fi
+  if [[ -n "${SIGN_ID}" ]]; then
+    echo "[build-app] Signing ${APP_DIR} with stable identity: ${SIGN_ID}..."
+    codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}" >/dev/null 2>&1 || codesign --force --deep --sign - "${APP_DIR}" >/dev/null 2>&1 || true
+  else
+    echo "[build-app] Ad-hoc signing ${APP_DIR} (set AIU_SPY_CODESIGN_IDENTITY for persistent macOS TCC permissions)..."
+    codesign --force --deep --sign - "${APP_DIR}" >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "[build-app] Packaged ${APP_DIR}"

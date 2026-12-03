@@ -46,13 +46,18 @@ from ear import (  # noqa: E402
     restore_signal_handlers,
 )
 from grill import (  # noqa: E402
+    ADVISOR_LABELS,
     CodexAppServerClient,
+    DEFAULT_GRILL_INSTRUCTIONS,
     GrillConfig,
     GrillDecision,
     GrillEngine,
+    MAX_WHISPER_CHARS,
     TranscriptTurn,
     WHISPER_ICONS,
+    enforce_whisper_length,
     estimate_tokens,
+    parse_grill_decision,
 )
 
 
@@ -1281,10 +1286,10 @@ class TestGrillEngine(unittest.TestCase):
             self.assertEqual([t["text"] for t in flaky_client.received], ["第2句有效发言", "第3句有效发言"])
 
             # Verify codex.model propagation in load_ear_config & CodexAppServerClient
-            cfg = load_ear_config(json.dumps({"codex": {"model": "gpt-6.2-astra", "grill_reasoning_effort": "low"}}))
-            self.assertEqual(cfg.grill_config.model, "gpt-6.2-astra")
+            cfg = load_ear_config(json.dumps({"codex": {"model": "codex-mini-test", "grill_reasoning_effort": "low"}}))
+            self.assertEqual(cfg.grill_config.model, "codex-mini-test")
             app_client = CodexAppServerClient(model=cfg.grill_config.model)
-            self.assertEqual(app_client._command, ["codex", "-m", "gpt-6.2-astra", "app-server"])
+            self.assertEqual(app_client._command, ["codex", "-m", "codex-mini-test", "app-server"])
 
     def test_r28_hum_termination_me_failure_alert_and_empty_apps_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2466,6 +2471,159 @@ class TestGrillEngine(unittest.TestCase):
                 self.assertEqual(128 + int(sig_box["signum"]), 143)
             finally:
                 restore_signal_handlers(prev_h)
+
+    def test_v2_runtime_advisor_kinds_relaxed_length_and_talking_points(self) -> None:
+        # 1) Verify all Runtime Advisor kinds, icons, labels, and relaxed <=90 char limit
+        self.assertEqual(WHISPER_ICONS["fact_check"], "⚡")
+        self.assertEqual(WHISPER_ICONS["stance"], "🧭")
+        self.assertEqual(WHISPER_ICONS["mentioned"], "🎯")
+        self.assertEqual(WHISPER_ICONS["qa_reply"], "💬")
+        self.assertEqual(ADVISOR_LABELS["fact_check"], "事实纠偏")
+        self.assertEqual(ADVISOR_LABELS["stance"], "拍板立场")
+        self.assertEqual(ADVISOR_LABELS["mentioned"], "点名替答")
+        self.assertEqual(ADVISOR_LABELS["qa_reply"], "会中问答")
+        self.assertEqual(MAX_WHISPER_CHARS["fact_check"], 90)
+        self.assertEqual(MAX_WHISPER_CHARS["stance"], 90)
+        self.assertEqual(MAX_WHISPER_CHARS["qa_reply"], 90)
+        self.assertIn("fact_check", DEFAULT_GRILL_INSTRUCTIONS)
+        self.assertIn("stance", DEFAULT_GRILL_INSTRUCTIONS)
+        self.assertIn("talking_points", DEFAULT_GRILL_INSTRUCTIONS)
+
+        # 60-char conclusion (> old rigid 35-char limit, <= new 90-char limit) MUST NOT be truncated!
+        sixty_char_fact = (
+            "be-flow 仓库 MR !4521 显示限流阈值实际是 5000 QPS 且未开启自动降级，与对方说的 2000 QPS 存在偏差"
+        )
+        self.assertGreater(len(sixty_char_fact), 35)
+        self.assertLessEqual(len(sixty_char_fact), 90)
+        self.assertEqual(enforce_whisper_length("fact_check", sixty_char_fact), sixty_char_fact)
+
+        # Over-90-char conclusion truncates gracefully to <= 90 chars with ellipsis
+        long_stance = "建议采用先灰度 5% 流量观察 24 小时再分批切流的折中方案，前提是先补齐配置中心一键回滚开关、监控告警基线以及明确值班研发负责人与止损阈值，避免周五晚间全量变更引发连锁超时事故造成严重线上资损风险"
+        self.assertGreater(len(long_stance), 90)
+        clipped = enforce_whisper_length("stance", long_stance)
+        self.assertLessEqual(len(clipped), 90)
+        self.assertTrue(clipped.endswith("…"))
+
+        # 2) parse_grill_decision parses new kinds + talking_points + source_quote cleanly
+        raw_json = json.dumps(
+            {
+                "action": "WHISPER",
+                "kind": "stance",
+                "text": "建议先灰度 5% 观察 P99 再放量，条件是补齐一键回滚开关",
+                "confidence": 0.93,
+                "topic": "灰度切流方案",
+                "source_quote": "我们直接今晚切 100% 流量上新版",
+                "talking_points": [
+                    "先灰度 5% 验证 P99 和错误率",
+                    "要求补齐配置中心一键回滚开关",
+                    "放量窗口避开晚高峰",
+                ],
+            },
+            ensure_ascii=False,
+        )
+        parsed = parse_grill_decision(raw_json)
+        self.assertEqual(parsed.action, "WHISPER")
+        self.assertEqual(parsed.kind, "stance")
+        self.assertEqual(len(parsed.talking_points), 3)
+        self.assertEqual(parsed.source_quote, "我们直接今晚切 100% 流量上新版")
+
+        # 3) Stance/architecture keyword bypasses 15s wait and emits talking_points in payload
+        clock = FakeClock()
+        emitted: list[dict[str, Any]] = []
+        backend = StubGrillBackend(lambda _p: parsed)
+        engine = GrillEngine(
+            meeting_id="mtg-v2-advisor",
+            backend=backend,
+            on_whisper=emitted.append,
+            clock=clock,
+        )
+        res = engine.on_turn(self._make_turn(clock, "这块是直接切流还是先灰度兜底，需要拍个板", duration_s=2.0))
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res["kind"], "stance")
+        self.assertEqual(res["icon"], "🧭")
+        self.assertEqual(res["talking_points"], list(parsed.talking_points))
+        self.assertEqual(len(emitted), 1)
+
+        # 4) Engine-driven qa_reply helper emits 💬 whisper with talking_points
+        qa_payload = engine.emit_qa_reply(
+            "MR !4521 已在昨晚合并，当前灰度比例 10%，无 P0 告警。",
+            source_quote="bytedcli codebase mr view 4521",
+            topic="会中查证",
+            talking_points=["MR !4521 已合入主干", "当前灰度 10% 指标平稳"],
+        )
+        self.assertIsNotNone(qa_payload)
+        assert qa_payload is not None
+        self.assertEqual(qa_payload["kind"], "qa_reply")
+        self.assertEqual(qa_payload["icon"], "💬")
+        self.assertEqual(len(qa_payload["talking_points"]), 2)
+        self.assertEqual(len(emitted), 2)
+
+    def test_v2_context_path_periodic_hot_reload_feeds_new_facts_into_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx_file = Path(tmpdir) / "context.md"
+            ctx_file.write_text("# 会前背景\n初始结论：QPS 基线为 2000。\n", encoding="utf-8")
+
+            clock = FakeClock(start=1_700_000_000.0)
+            backend = StubGrillBackend(
+                lambda p: GrillDecision(
+                    action="WHISPER",
+                    kind="fact_check",
+                    text="代码与压测报告显示实际瓶颈在 Redis 连接池上限 500，不是 QPS 2000",
+                    confidence=0.94,
+                    topic="redis_pool_fact",
+                    source_quote="bytedcli 实时查证：redis.max_conns = 500",
+                    talking_points=("线上配置 max_conns=500", "建议先扩容连接池再压测"),
+                )
+                if "redis.max_conns = 500" in p
+                else GrillDecision(action="NO_OP")
+            )
+
+            cfg = load_ear_config(
+                json.dumps({"meeting": {"grill": {"context_reload_interval_s": 8.0, "cadence_s": 15.0}}})
+            )
+            self.assertEqual(cfg.grill_config.context_reload_interval_s, 8.0)
+
+            engine = GrillEngine(
+                meeting_id="mtg-hot-ctx",
+                backend=backend,
+                config=cfg.grill_config,
+                context_path=ctx_file,
+                clock=clock,
+            )
+            self.assertEqual(engine.context_reload_count, 1)
+
+            # Turn 1: initial context.md is included, returns NO_OP
+            out1 = engine.on_turn(self._make_turn(clock, "目前 QPS 2000 应该没问题", duration_s=2.0))
+            self.assertIsNone(out1)
+            self.assertIn("初始结论：QPS 基线为 2000", backend.prompts[-1])
+
+            # Engine writes new bytedcli/code fact into context.md mid-meeting
+            ctx_file.write_text(
+                "# 会中实时查证补充\n- bytedcli 实时查证：redis.max_conns = 500，压测 2500 QPS 已触发连接池耗尽。\n",
+                encoding="utf-8",
+            )
+
+            # Within reload interval (+3s < 8s): throttled, does not re-read yet
+            clock.advance(3.0)
+            self.assertFalse(engine.reload_context_if_changed(clock.now))
+
+            # After reload interval (+6s => total +9s >= 8s): automatically hot-reloads on next turn!
+            clock.advance(6.0)
+            out2 = engine.on_turn(self._make_turn(clock, "我们把 QPS 压到 3000 应该没瓶颈", duration_s=2.0))
+            self.assertIsNotNone(out2)
+            assert out2 is not None
+            self.assertEqual(engine.context_reload_count, 2)
+            self.assertIn("redis.max_conns = 500", backend.prompts[-1])
+            self.assertEqual(out2["kind"], "fact_check")
+            self.assertEqual(out2["icon"], "⚡")
+            self.assertGreater(len(out2["text"]), 30)
+            self.assertEqual(len(out2["talking_points"]), 2)
+
+            # Missing context file later must NEVER crash GrillEngine
+            ctx_file.unlink()
+            clock.advance(10.0)
+            self.assertFalse(engine.reload_context_if_changed(clock.now))
 
 
 if __name__ == "__main__":

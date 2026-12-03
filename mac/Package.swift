@@ -16,8 +16,11 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreGraphics")
             ]
         )

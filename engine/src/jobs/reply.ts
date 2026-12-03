@@ -179,12 +179,25 @@ export class ReplyJobRunner {
   }
 
   private readStyleRules(): string {
-    if (!existsSync(this.memoryUserPath)) return '(暂无自定义回复风格，保持简洁、专业、直接)';
-    try {
-      return readFileSync(this.memoryUserPath, 'utf8').trim() || '(空)';
-    } catch {
-      return '(暂无自定义回复风格)';
+    const soulPath = join(dirname(this.memoryUserPath), 'SOUL.md');
+    const chunks: string[] = [];
+    if (existsSync(soulPath)) {
+      try {
+        const soul = readFileSync(soulPath, 'utf8').trim();
+        if (soul) chunks.push(soul);
+      } catch {
+        // ignore
+      }
     }
+    if (existsSync(this.memoryUserPath)) {
+      try {
+        const user = readFileSync(this.memoryUserPath, 'utf8').trim();
+        if (user) chunks.push(user);
+      } catch {
+        // ignore
+      }
+    }
+    return chunks.length > 0 ? chunks.join('\n\n') : '(暂无自定义回复风格，保持简洁、专业、直接)';
   }
 
   private async fetchChatHistory(chatId: string): Promise<Array<{ sender: string; text: string }>> {

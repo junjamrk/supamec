@@ -1,175 +1,19 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="AIU-SPY" />
-  <title>AIU-SPY</title>
-  <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f14'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2338bdf8' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23f8fafc'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/style.css" />
-</head>
-<body>
-  <div id="app" class="app-shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-dot" id="sse-dot" title="连接状态"></span>
-        <h1 class="brand-title">AIU-SPY</h1>
-        <span class="conn-label" id="sse-label">连接中…</span>
-      </div>
-      <div class="topbar-actions">
-        <button id="btn-new-spec" class="btn btn-primary btn-sm" type="button">+ 新需求</button>
-        <button id="btn-refresh" class="btn btn-ghost btn-sm" type="button" title="刷新">↻</button>
-      </div>
-    </header>
-
-    <div id="ear-alert-banner" class="ear-alert hidden" role="alert">
-      <span class="ear-alert-icon">●</span>
-      <span id="ear-alert-text">系统音频无输入，请检查屏幕与系统音频录制权限</span>
-    </div>
-
-    <nav class="tabbar" role="tablist" aria-label="主导航">
-      <button class="tab active" role="tab" aria-selected="true" data-tab="needs_you" type="button">
-        <span>Needs you</span>
-        <span class="tab-badge hidden" id="badge-needs-you">0</span>
-      </button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="fyi" type="button">
-        <span>FYI</span>
-        <span class="tab-badge hidden" id="badge-fyi">0</span>
-      </button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="sent" type="button">
-        <span>已发出</span>
-        <span class="tab-badge hidden" id="badge-sent">0</span>
-      </button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="meeting" type="button">
-        <span>会议</span>
-        <span class="tab-badge hidden" id="badge-meeting">0</span>
-      </button>
-    </nav>
-
-    <main class="main-content">
-      <section id="panel-needs-you" class="tab-panel active" data-panel="needs_you">
-        <div class="panel-toolbar">
-          <span class="panel-hint" id="needs-you-summary">只呈现需要你拍板的卡片（≤5 行）</span>
-          <label class="toggle-chip">
-            <input type="checkbox" id="toggle-show-closed" />
-            <span>显示已处理</span>
-          </label>
-        </div>
-        <div id="list-needs-you" class="card-list"></div>
-      </section>
-
-      <section id="panel-fyi" class="tab-panel" data-panel="fyi">
-        <div id="attention-ledger-box" class="ledger-banner hidden"></div>
-        <div id="list-fyi" class="card-list"></div>
-      </section>
-
-      <section id="panel-sent" class="tab-panel" data-panel="sent">
-        <div class="sub-section">
-          <div class="section-header">
-            <h2>已发出账本（Sent Ledger）</h2>
-            <span class="panel-hint">支持 1 键撤销 · 不确定结果永不自动重发</span>
-          </div>
-          <div id="list-ledger" class="ledger-list"></div>
-        </div>
-        <div class="sub-section">
-          <div class="section-header">
-            <h2>长期授权（Standing Grants）</h2>
-            <span class="panel-hint">30 天有效 · 可随时撤销</span>
-          </div>
-          <div id="list-grants" class="grants-list"></div>
-        </div>
-      </section>
-
-      <section id="panel-meeting" class="tab-panel" data-panel="meeting">
-        <div class="meeting-toolbar">
-          <div class="meeting-meta">
-            <span class="pill pill-live" id="meeting-status-pill">Just Me · 私有流</span>
-            <span class="panel-hint" id="meeting-id-label">等待会议启动</span>
-          </div>
-          <div class="meeting-actions">
-            <button id="btn-teleprompter-mode" class="btn btn-ghost btn-sm" type="button">提词器模式</button>
-            <button id="btn-bookmark-latest" class="btn btn-ghost btn-sm" type="button" title="快捷键 ⌥⌘J">记下 ⌥⌘J</button>
-          </div>
-        </div>
-
-        <div id="whisper-stage" class="whisper-stage">
-          <div class="empty-state">
-            <div class="empty-title">静默听会中（默认 NO_OP）</div>
-            <div class="empty-sub">仅在出现冲突 ⚡ / 缺口 ❓ / 缺 Owner 👤 / 点名 🎯 时浮现可直说的追问。按 ⌥⌘J 或点击卡片可记下。</div>
-          </div>
-        </div>
-
-        <div class="sub-section">
-          <div class="section-header">
-            <h3>历史提示</h3>
-            <span class="panel-hint" id="whisper-count-label">0 条</span>
-          </div>
-          <div id="whisper-history" class="whisper-history"></div>
-        </div>
-
-        <div class="sub-section">
-          <div class="section-header">
-            <h3>双轨逐字稿（Them / Me）</h3>
-            <span class="panel-hint" id="transcript-count-label">0 段</span>
-          </div>
-          <div id="transcript-list" class="transcript-list"></div>
-        </div>
-      </section>
-    </main>
-  </div>
-
-  <!-- Card Detail Drawer -->
-  <div id="drawer-backdrop" class="backdrop hidden" aria-hidden="true"></div>
-  <aside id="card-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="卡片详情">
-    <div class="drawer-header">
-      <div class="drawer-title-row">
-        <span id="drawer-type-badge" class="type-badge"></span>
-        <span id="drawer-channel-pill" class="pill"></span>
-        <span id="drawer-state-pill" class="pill"></span>
-      </div>
-      <button id="btn-close-drawer" class="btn btn-ghost btn-sm" type="button" aria-label="关闭">✕</button>
-    </div>
-    <div id="drawer-body" class="drawer-body"></div>
-  </aside>
-
-  <!-- S5 New Spec Modal -->
-  <div id="spec-modal-backdrop" class="backdrop hidden" aria-hidden="true"></div>
-  <div id="spec-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="发起新需求">
-    <div class="modal-header">
-      <h2>+ 发起新需求（S5 流水线）</h2>
-      <button id="btn-close-spec-modal" class="btn btn-ghost btn-sm" type="button" aria-label="关闭">✕</button>
-    </div>
-    <form id="spec-form" class="modal-body">
-      <label class="field">
-        <span>需求标题 *</span>
-        <input type="text" id="spec-title" required placeholder="例如：结算页支持优惠券叠加校验" />
-      </label>
-      <label class="field">
-        <span>Meego / 文档链接（可选，自动拉取上下文）</span>
-        <input type="url" id="spec-url" placeholder="https://meego.feishu.cn/..." />
-      </label>
-      <label class="field">
-        <span>目标服务 ID（可选，留空自动路由）</span>
-        <input type="text" id="spec-service" placeholder="例如：checkout-web" />
-      </label>
-      <label class="field">
-        <span>补充背景 / 约束（可选）</span>
-        <textarea id="spec-desc" rows="4" placeholder="期望边界、验收标准或相关背景…"></textarea>
-      </label>
-      <div class="modal-footer">
-        <button type="button" id="btn-cancel-spec" class="btn btn-ghost">取消</button>
-        <button type="submit" class="btn btn-primary" id="btn-submit-spec">启动 Grill</button>
-      </div>
-    </form>
-  </div>
-
-  <div id="toast-container" class="toast-container" aria-live="polite"></div>
-
-  <script type="module" src="/app.js"></script>
-</body>
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>分身 · AIU-SPY</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="./assets/index-Dw1KQHSM.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-uTYzDzND.css">
+  </head>
+  <body class="bg-paper-canvas dark:bg-obsidian-canvas text-ink-strong dark:text-chalk-ink antialiased selection:bg-calibrated-mint selection:text-obsidian-canvas">
+    <div id="app"></div>
+  </body>
 </html>

@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1017" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f8f9fb" media="(prefers-color-scheme: light)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="AIU-SPY" />
+  <title>AIU-SPY · 我的数字分身</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='18' fill='%230f172a'/%3E%3Ccircle cx='32' cy='32' r='17' fill='none' stroke='url(%23g)' stroke-width='3' opacity='0.85'/%3E%3Ccircle cx='32' cy='32' r='6' fill='url(%23g)'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell" data-view="home" data-drawer-open="false" data-radar-open="false" data-teleprompter="false">
+    <!-- ================================================================
+         COL 1 · CALM MINIMAL SIDEBAR (3 PRIMARY VIEWS + QUIET DOCK)
+         ================================================================ -->
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
+      <div class="sidebar-me">
+        <div class="me-row">
+          <span class="avatar avatar-md" id="me-avatar">
+            <img id="me-avatar-img" class="avatar-img hidden" alt="头像" />
+            <span id="me-avatar-fallback" class="avatar-fallback">我</span>
+            <span class="me-online-dot" id="me-online-dot" data-state="connecting"></span>
+          </span>
+          <div class="me-meta">
+            <div class="me-name" id="me-name">我的数字分身</div>
+            <div class="me-status-text" id="me-status-text">连接中…</div>
+          </div>
+          <button
+            type="button"
+            id="btn-pause-toggle"
+            class="pause-icon-btn"
+            aria-pressed="false"
+            title="暂停 / 恢复自动代办"
+          >
+            <span id="pause-icon">⏸</span>
+          </button>
+        </div>
+        <div id="pause-notice" class="pause-notice hidden">
+          <span>已暂停自动代办 · 全部先问你</span>
+          <button type="button" class="link-btn" id="btn-resume-notice">恢复</button>
+        </div>
+        <div id="ear-notice" class="ear-notice hidden" role="alert">
+          <span>●</span>
+          <span id="ear-notice-text">未检测到系统音频，请检查录制权限</span>
+        </div>
+      </div>
+
+      <!-- 3 Core Views + Settings Dock (4 clean pillars total!) -->
+      <nav class="primary-nav" aria-label="核心视图">
+        <button type="button" class="nav-item active" data-nav="home" id="nav-home">
+          <span class="nav-icon" aria-hidden="true">⚡</span>
+          <span class="nav-label">事项工作台</span>
+          <span class="nav-badge nav-badge-amber hidden" id="badge-home">0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-nav="meeting" id="nav-meeting">
+          <span class="nav-icon" aria-hidden="true">🎙️</span>
+          <span class="nav-label" id="nav-meeting-label">会议与纪要</span>
+          <span class="live-red-dot hidden" id="badge-meeting-live"></span>
+          <span class="nav-badge hidden" id="badge-meeting">0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-nav="memory" id="nav-memory">
+          <span class="nav-icon" aria-hidden="true">🧠</span>
+          <span class="nav-label">知识库</span>
+          <span class="nav-badge hidden" id="badge-memory">0</span>
+        </button>
+      </nav>
+
+      <!-- Live Background Work Mini-Summary (only appears when actively running!) -->
+      <div id="sidebar-live-activity" class="sidebar-live-activity hidden"></div>
+
+      <div class="sidebar-spacer"></div>
+
+      <!-- Quiet On-Demand Dock -->
+      <div class="sidebar-dock" aria-label="扩展能力与设置">
+        <button type="button" class="dock-item" data-nav="settings" id="nav-settings">
+          <span class="dock-icon" aria-hidden="true">⚙️</span>
+          <span class="dock-label">设置与清理</span>
+        </button>
+
+        <div class="dock-utils">
+          <button type="button" class="util-btn" id="btn-open-cmd" title="快速搜索与指令 (⌘K)">
+            <span>⌕ 快速搜索</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <button type="button" class="util-icon-btn" id="btn-theme-toggle" title="切换浅色 / 深色主题">
+            <span id="theme-icon">◐</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================================================================
+         COL 2 · SPACIOUS MAIN STAGE + LIVE PULSE BAR + FLOATING COMMAND BAR
+         ================================================================ -->
+    <main class="main-stage" id="main-stage" aria-label="主工作台">
+      <!-- Top Persistent Human-Language Real-Time Pulse Strip -->
+      <header class="pulse-bar" id="pulse-bar">
+        <button type="button" class="pulse-ticker" id="btn-toggle-radar" aria-expanded="false">
+          <span class="pulse-dot" id="pulse-dot" data-mode="live"></span>
+          <span class="pulse-text" id="pulse-text">分身正在连接感官…</span>
+        </button>
+
+        <div class="pulse-actions">
+          <div class="autopilot-seg" id="global-autopilot-seg" role="group" aria-label="运行模式">
+            <button type="button" class="ap-seg-btn active" data-set-global-autopilot="default" title="Default：需要我确认（类似之前，外发和部署前都先问你）">🛡️ Default</button>
+            <button type="button" class="ap-seg-btn" data-set-global-autopilot="auto" title="Auto：AI 自动推进（看图/查代码/修代码/发 PPE/要权限接力），敏感事项与线上 prod 自动停下问你">⚡ Auto</button>
+          </div>
+
+          <button type="button" class="meeting-float-pill hidden" id="btn-enter-live-meeting">
+            <span class="live-red-dot"></span>
+            <span id="live-meeting-pill-label">正在开会 · 进入会议参谋</span>
+          </button>
+
+          <button type="button" class="pulse-radar-btn" id="btn-open-providers" title="切换模型 Provider 与 AIU Gateway Codex（支持 Aiden / AIU / Traex 与自定义 Responses 网关）">
+            <span id="provider-pill-label">🔌 模型</span>
+          </button>
+
+          <button type="button" class="pulse-radar-btn" id="btn-open-logs" title="查看本地引擎运行与排查日志（~/.aiu-spy/logs/engine.log）">
+            <span>📋 日志</span>
+          </button>
+
+          <button type="button" class="pulse-radar-btn" id="btn-radar-pill" aria-expanded="false">
+            <span>感知雷达</span>
+            <span class="radar-caret" id="radar-caret">▾</span>
+          </button>
+
+          <button type="button" class="icon-subtle-btn" id="btn-sync-now" title="立即同步全部感官">
+            ↻
+          </button>
+        </div>
+      </header>
+
+      <!-- Expandable Real-Time Perception Radar Drawer (top drop-down) -->
+      <section class="radar-panel hidden" id="radar-panel" aria-label="实时感知雷达">
+        <div id="radar-panel-body"></div>
+      </section>
+
+      <!-- Scrollable Active View Canvas -->
+      <div class="stage-scroll" id="stage-scroll">
+        <div class="stage-inner" id="stage-inner"></div>
+      </div>
+
+      <!-- Bottom Floating Global Command Bar (Home & Quick Dispatch) -->
+      <div class="command-dock" id="command-dock">
+        <div class="command-dock-inner">
+          <!-- Floating Inline Result Card from Global Command Bar -->
+          <div id="inline-turn-slot" class="inline-turn-slot hidden"></div>
+          <!-- Smart Paste Bar -->
+          <div id="smart-paste-slot" class="smart-paste-slot hidden"></div>
+
+          <form id="global-command-form" class="command-bar">
+            <textarea
+              id="global-command-input"
+              class="command-input"
+              rows="1"
+              placeholder="交给分身一件事，例如「盯着李四发压测报告」「查下今天的 MR」，或直接粘贴链接让我记住…"
+            ></textarea>
+            <button type="submit" class="command-send-btn" id="btn-command-send" title="发送 (Enter)">
+              发送
+            </button>
+          </form>
+        </div>
+      </div>
+    </main>
+
+    <!-- ================================================================
+         COL 3 · UNIFIED SLIDE-OVER FOCUS DRAWER (DEFAULT CLOSED)
+         ================================================================ -->
+    <aside class="focus-drawer" id="focus-drawer" aria-label="详情与对话抽屉">
+      <div class="drawer-header" id="drawer-header"></div>
+      <div class="drawer-scroll" id="drawer-body"></div>
+      <div class="drawer-footer hidden" id="drawer-footer"></div>
+    </aside>
+  </div>
+
+  <!-- Quick Command Palette Modal (⌘K) -->
+  <div id="cmd-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="cmd-modal" class="modal-card hidden" role="dialog" aria-modal="true" aria-label="快速搜索与指令">
+    <div class="modal-search-row">
+      <span class="modal-search-icon">⌕</span>
+      <input id="cmd-search-input" type="text" class="modal-search-input" placeholder="搜待拍板事项、追踪中、记忆资料，或输入快捷操作…" autocomplete="off" />
+      <button type="button" class="icon-subtle-btn" id="btn-close-cmd">✕</button>
+    </div>
+    <div id="cmd-results" class="modal-results"></div>
+  </div>
+
+  <!-- Unified `+ 新建任务` Modal (Investigate / Isolated Worktree Fix / Live Watcher) -->
+  <div id="coding-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="coding-modal" class="modal-card modal-card-sm hidden" role="dialog" aria-modal="true" aria-label="新建 Agent 任务">
+    <div class="modal-head">
+      <strong>✨ 新建 Agent 任务</strong>
+      <button type="button" class="icon-subtle-btn" id="btn-close-coding">✕</button>
+    </div>
+    <form id="coding-task-form" class="modal-form">
+      <div class="task-mode-strip" id="new-task-mode-strip">
+        <button type="button" class="task-mode-btn active" data-new-task-kind="investigate">🔍 查原因（只读）</button>
+        <button type="button" class="task-mode-btn" data-new-task-kind="worktree_fix">⌨️ 隔离区写代码</button>
+        <button type="button" class="task-mode-btn" data-new-task-kind="watcher">🔭 挂起追踪盯盘</button>
+      </div>
+      <label class="form-field" id="new-task-repo-field">
+        <span>关联代码仓库（留空自动匹配，多个用逗号分隔）</span>
+        <input id="coding-repo-input" list="coding-repos-list" type="text" placeholder="例如：ugflow_lynx, ugflow-platform" />
+        <datalist id="coding-repos-list"></datalist>
+      </label>
+      <label class="form-field hidden" id="new-task-target-field">
+        <span>要盯的人或群（可选）</span>
+        <input id="new-task-target-input" type="text" placeholder="例如：高岩 或 息流 oncall" />
+      </label>
+      <label class="form-field">
+        <span id="new-task-prompt-label">你想让 Agent 查什么问题？</span>
+        <textarea id="coding-prompt-input" rows="4" required placeholder="例如：排查 ugflow_lynx 剧本入口从 lr_enter 到 joinInLr 转圈的真实根因"></textarea>
+      </label>
+      <div class="modal-hint" id="new-task-hint">严格只读深查源码/文档/平台，绝不修改本地文件、绝不擅自发飞书消息。</div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-cancel-coding">取消</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-coding">🔍 立即派出 Agent</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Follow-up Correction Modal (补一句更正) -->
+  <div id="correction-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="correction-modal" class="modal-card modal-card-sm hidden" role="dialog" aria-modal="true" aria-label="补一句更正">
+    <div class="modal-head">
+      <strong>✏️ 补一句更正</strong>
+      <button type="button" class="icon-subtle-btn" id="btn-close-correction">✕</button>
+    </div>
+    <form id="correction-form" class="modal-form">
+      <input type="hidden" id="correction-matter-id" />
+      <div id="correction-orig" class="orig-quote-box"></div>
+      <label class="form-field">
+        <span>追加更正内容（以本人身份发出）</span>
+        <textarea id="correction-input" rows="3" required placeholder="例如：更正一下，发布时间定在周四下午 3 点"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-cancel-correction">取消</button>
+        <button type="submit" class="btn btn-primary">发出更正</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

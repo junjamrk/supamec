@@ -1,0 +1,54 @@
+{
+  "projectId": "15529628667261936067",
+  "name": "projects/15529628667261936067",
+  "title": "AIU-SPY Digital Twin (T3 Code Aesthetic)",
+  "deviceType": "DESKTOP",
+  "designSystemAsset": "assets/0ebf60870c8e416e97b3aa74051700e2",
+  "Last Sync Time": "2026-12-01T17:47:25.392Z",
+  "screens": {
+    "chief-home": {
+      "id": "76798639b83143eab719ae600f7a43a2",
+      "label": "分身 — 主工作区",
+      "sourceScreen": "projects/15529628667261936067/screens/76798639b83143eab719ae600f7a43a2",
+      "width": 2560,
+      "height": 2048,
+      "canvasPosition": {
+        "x": 486,
+        "y": 0
+      }
+    },
+    "session-tracking": {
+      "id": "66023d3c9a3746d49d1a2f7e528273f5",
+      "label": "发布对齐群 — 飞书追踪会话",
+      "sourceScreen": "projects/15529628667261936067/screens/66023d3c9a3746d49d1a2f7e528273f5",
+      "width": 2560,
+      "height": 2048,
+      "canvasPosition": {
+        "x": 3142,
+        "y": 0
+      }
+    },
+    "settings": {
+      "id": "1c5642c239b344ec9608f627156aabf1",
+      "label": "设置 — 自主权配置",
+      "sourceScreen": "projects/15529628667261936067/screens/1c5642c239b344ec9608f627156aabf1",
+      "width": 2560,
+      "height": 2186,
+      "canvasPosition": {
+        "x": 5798,
+        "y": 0
+      }
+    },
+    "partner-workspace": {
+      "id": "2bf4e7569a3648c8bf51f6ecdc276317",
+      "label": "研发搭档 — 常驻工程会话",
+      "sourceScreen": "projects/15529628667261936067/screens/2bf4e7569a3648c8bf51f6ecdc276317",
+      "width": 2560,
+      "height": 2048,
+      "canvasPosition": {
+        "x": 8454,
+        "y": 0
+      }
+    }
+  }
+}

@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { EventBus } from '../bus.js';
+import type { SpyDb } from '../db.js';
+import type { DelegationEngine } from '../delegation.js';
 import type {
   Card,
   CardButton,
@@ -14,11 +17,14 @@ import type {
   MeetingRecord,
   NotifierPort,
   ServiceConfig,
+  SessionMessage,
+  SessionSummary,
   TranscriptEntry,
   TriggersConfig,
   WhisperEntry,
 } from '../types.js';
 import { expandHomePath } from '../runner/codex.js';
+import { resolveNativeSpyMacBin } from '../voice/asr-pipeline.js';
 import { isWatchNudgeWhisper } from '../notify.js';
 import type { CalendarMeetingEvent } from '../sensors/clock.js';
 import { normalizeTodoDue, resolveLarkAssignee } from './reply.js';
@@ -581,6 +587,50 @@ export class MeetingJobRunner {
       return { started: false, configPath, promptPath, cliArgs };
     }
 
+    // v5 Native macOS Audio Capture (Core Audio Process Tap + AVAudioEngine inside SpyMac)
+    // Replaces broken Python `spy-ear` (code=2) with zero-Python dual-track recording & RMS monitoring!
+    const repoRoot = join(ENGINE_ROOT, '..');
+    const nativeSpyMacBin = resolveNativeSpyMacBin(repoRoot);
+    if (nativeSpyMacBin) {
+      const nativeArgs = [
+        '--capture-audio',
+        '--meeting-id',
+        canonicalId,
+        '--out-dir',
+        meetingDir,
+      ];
+      const child: ChildProcess = spawn(nativeSpyMacBin, nativeArgs, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderrTail = '';
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        stderrTail = (stderrTail + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'))).slice(-1024);
+      });
+      const waitForExit = new Promise<void>((resolveExit) => {
+        child.once('exit', (code, signal) => {
+          const err = code && code !== 0 && stderrTail.trim() ? new Error(stderrTail.trim()) : undefined;
+          handleChildExit(code, signal, err);
+          resolveExit();
+        });
+        child.once('error', (err) => {
+          handleChildExit(null, null, err);
+          resolveExit();
+        });
+      });
+      this.earProcesses.set(canonicalId, {
+        pid: child.pid,
+        waitForExit,
+        kill: (sig = 'SIGTERM') => {
+          try {
+            child.kill(sig);
+          } catch {
+            // ignore
+          }
+        },
+      });
+      return { started: true, configPath, promptPath, cliArgs: nativeArgs };
+    }
+
     if (!existsSync(this.earScriptPath)) {
       return { started: false, configPath, promptPath, cliArgs };
     }
@@ -591,12 +641,25 @@ export class MeetingJobRunner {
       join(earDir, '.venv', 'bin', 'python3'),
       expandHomePath('~/.aiu-spy/venv/bin/python3'),
     ].filter((p): p is string => Boolean(p));
-    const earPython = candidatePythons.find((p) => existsSync(p)) ?? 'python3';
+    const earPython = candidatePythons.find((p) => existsSync(p));
+    if (!earPython) {
+      handleChildExit(
+        null,
+        null,
+        new Error('未找到原生 SpyMac 音频模块或语音虚拟环境，请先构建 SpyMac.app'),
+      );
+      return { started: false, configPath, promptPath, cliArgs };
+    }
 
-    const child: ChildProcess = spawn(earPython, cliArgs, { stdio: 'ignore' });
+    const child: ChildProcess = spawn(earPython, cliArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let pyStderr = '';
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      pyStderr = (pyStderr + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'))).slice(-1024);
+    });
     const waitForExit = new Promise<void>((resolveExit) => {
       child.once('exit', (code, signal) => {
-        handleChildExit(code, signal);
+        const err = code && code !== 0 && pyStderr.trim() ? new Error(pyStderr.trim()) : undefined;
+        handleChildExit(code, signal, err);
         resolveExit();
       });
       child.once('error', (err) => {
@@ -1362,5 +1425,741 @@ export class MeetingJobRunner {
       // R3-28: NEVER accept arbitrary non-JSON stdout diagnostic strings as transcript text!
       return '';
     }
+  }
+}
+
+export interface MeetingControlRequest {
+  action: 'pause' | 'resume' | 'start_manual' | 'end_now' | 'ask';
+  question?: string;
+  title?: string;
+  chat_id?: string;
+}
+
+export interface MeetingControlResult {
+  ok: boolean;
+  meeting_id: string;
+  session_key: string;
+  session: SessionSummary | null;
+  paused?: boolean;
+  ear_running?: boolean;
+  answer?: string;
+  whisper?: WhisperEntry | null;
+  summary_message?: SessionMessage | null;
+  error?: string;
+}
+
+export interface MeetingRoomCoordinatorOptions {
+  db: SpyDb;
+  bus: EventBus;
+  meetingRunner: MeetingJobRunner;
+  delegation?: DelegationEngine;
+  meetingsDir?: string;
+  onAskQuestion?: (ctx: {
+    meetingId: string;
+    sessionKey: string;
+    question: string;
+    recentTranscripts: TranscriptEntry[];
+    contextPath?: string;
+  }) => Promise<{ answer: string; talkingPoints?: string[]; sourceQuote?: string }>;
+  onMeetingClosedOut?: (meetingId: string, title: string, digest?: MeetingDigestOutput) => Promise<void> | void;
+  onBadgeChanged?: () => void;
+  now?: () => number;
+}
+
+/**
+ * Ghost Lark 2.0 Full-Lifecycle Meeting Room Coordinator (`scheduled` -> `live` -> `ended`):
+ * - Q13: Auto-creates and enters a live `meeting:<id>` room as soon as active meeting audio is detected.
+ * - Supports instant per-meeting pause/resume without killing the session.
+ * - Q10: Mid-meeting `ask` looks up code/docs, appends findings into `context.md` for `ear/grill.py` hot-reload,
+ *   and emits a `qa_reply` `whisper` straight back to the screen-share-invisible HUD.
+ * - Mirrors live transcripts & advisor whispers directly into `session_messages` and lands post-meeting
+ *   structured summary + follow-up `Matter`s in the SAME room session + target chats.
+ */
+export class MeetingRoomCoordinator {
+  private readonly db: SpyDb;
+  private readonly bus: EventBus;
+  private readonly meetingRunner: MeetingJobRunner;
+  private readonly delegation?: DelegationEngine;
+  private readonly meetingsDir: string;
+  private readonly onAskQuestion?: MeetingRoomCoordinatorOptions['onAskQuestion'];
+  private readonly onMeetingClosedOut?: MeetingRoomCoordinatorOptions['onMeetingClosedOut'];
+  private readonly onBadgeChanged?: () => void;
+  private readonly now: () => number;
+
+  private readonly pausedMeetings = new Set<string>();
+  private activeMeetingId: string | null = null;
+
+  constructor(opts: MeetingRoomCoordinatorOptions) {
+    this.db = opts.db;
+    this.bus = opts.bus;
+    this.meetingRunner = opts.meetingRunner;
+    this.delegation = opts.delegation;
+    this.meetingsDir = expandHomePath(opts.meetingsDir ?? '~/.aiu-spy/meetings');
+    this.onAskQuestion = opts.onAskQuestion;
+    this.onMeetingClosedOut = opts.onMeetingClosedOut;
+    this.onBadgeChanged = opts.onBadgeChanged;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  getActiveMeetingState(): {
+    meeting_id: string | null;
+    session_key: string | null;
+    in_meeting: boolean;
+    paused: boolean;
+  } {
+    const id = this.activeMeetingId;
+    if (!id) {
+      return { meeting_id: null, session_key: null, in_meeting: false, paused: false };
+    }
+    const rec = this.db.getMeeting(id);
+    if (rec?.ended_at) {
+      this.activeMeetingId = null;
+      this.pausedMeetings.delete(id);
+      return { meeting_id: null, session_key: null, in_meeting: false, paused: false };
+    }
+    return {
+      meeting_id: id,
+      session_key: `meeting:${id}`,
+      in_meeting: true,
+      paused: this.pausedMeetings.has(id),
+    };
+  }
+
+  syncPreloadedMeeting(meeting: CalendarMeetingEvent, meetingDir: string, contextPath: string): SessionSummary {
+    const ts = this.now();
+    const sessionKey = `meeting:${meeting.id}`;
+    const sess = this.db.upsertSession(
+      {
+        session_key: sessionKey,
+        kind: 'meeting',
+        subkind: 'scheduled',
+        title: `🎙️ ${meeting.title}`,
+        subtitle: '会前预载就绪 · 入会后自动听会',
+        avatar_text: '🎙️',
+        pinned_rank: 150,
+        attention_state: 'watching',
+        last_message_preview: `已预载日程与关联文档（${(meeting.doc_urls ?? []).length} 篇）`,
+        last_message_sender: '会议室',
+        last_activity_at: ts,
+        metadata: {
+          meeting_id: meeting.id,
+          meeting_title: meeting.title,
+          meeting_dir: meetingDir,
+          context_path: contextPath,
+          chat_id: meeting.chat_id ?? null,
+          attendees: meeting.attendees ?? [],
+          doc_urls: meeting.doc_urls ?? [],
+          meeting_paused: false,
+        },
+      },
+      ts,
+    );
+    this.bus.emit({ type: 'session.updated', session: sess });
+    return sess;
+  }
+
+  /**
+   * Q13: Auto-creates/activates a live Meeting Room whenever active meeting audio/state is detected.
+   */
+  ensureAutoLiveMeeting(opts: { frontApp?: string; title?: string; chatId?: string } = {}): {
+    meetingId: string;
+    session: SessionSummary;
+    earStarted: boolean;
+  } {
+    const ts = this.now();
+    if (this.activeMeetingId) {
+      const existingRec = this.db.getMeeting(this.activeMeetingId);
+      if (existingRec && !existingRec.ended_at) {
+        const sess = this.db.getSession(`meeting:${this.activeMeetingId}`);
+        if (sess) {
+          return {
+            meetingId: this.activeMeetingId,
+            session: sess,
+            earStarted: this.meetingRunner.isEarRunning(this.activeMeetingId),
+          };
+        }
+      }
+    }
+
+    const pending = this.db.findPendingMeetingForCapture(ts);
+    const meetingId = pending?.id ?? `mtg_live_${ts}`;
+    const title =
+      opts.title?.trim() ||
+      pending?.cal_event?.trim() ||
+      `即时会议（${opts.frontApp?.trim() || '飞书会议'}）`;
+    const meetingDir =
+      pending?.dir || join(this.meetingsDir, meetingId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    mkdirSync(meetingDir, { recursive: true });
+    const contextPath = join(meetingDir, 'context.md');
+    if (!existsSync(contextPath)) {
+      writeFileSync(
+        contextPath,
+        `# Meeting Context: ${title}\n- Meeting ID: ${meetingId}\n- Auto-started: ${new Date(ts).toISOString()}\n\n## Runtime Findings\n`,
+        'utf8',
+      );
+    }
+
+    if (!pending) {
+      this.db.upsertMeeting({
+        id: meetingId,
+        cal_event: title,
+        started_at: ts,
+        ended_at: null,
+        dir: meetingDir,
+        whispers: 0,
+        chat_id: opts.chatId ?? null,
+        vc_meeting_id: null,
+        minute_token: null,
+        active_at: ts,
+      });
+    }
+
+    const isPaused = this.pausedMeetings.has(meetingId);
+    const earStarted = isPaused
+      ? false
+      : this.meetingRunner.startEarCapture(meetingId, {
+          startedAt: ts,
+          meetingDir,
+          contextPath,
+        }).started;
+
+    this.activeMeetingId = meetingId;
+    const sessionKey = `meeting:${meetingId}`;
+    const sess = this.db.upsertSession(
+      {
+        session_key: sessionKey,
+        kind: 'meeting',
+        subkind: isPaused ? 'paused' : 'live',
+        title: title.startsWith('🎙️') ? title : `🎙️ ${title}`,
+        subtitle: isPaused ? '⏸ 已暂停本场听会' : '🔴 听会中 · 隐形 HUD 实时参谋',
+        avatar_text: '🎙️',
+        pinned_rank: 250,
+        attention_state: isPaused ? 'watching' : 'investigating',
+        last_message_preview: isPaused ? '本场听会已暂停' : '分身已无感进场听会，随时可在下方提问',
+        last_message_sender: '会议室',
+        last_activity_at: ts,
+        metadata: {
+          meeting_id: meetingId,
+          meeting_title: title,
+          meeting_dir: meetingDir,
+          context_path: contextPath,
+          chat_id: opts.chatId ?? pending?.chat_id ?? null,
+          meeting_paused: isPaused,
+          ear_running: earStarted,
+        },
+      },
+      ts,
+    );
+    this.bus.emit({ type: 'session.updated', session: sess });
+    this.onBadgeChanged?.();
+    return { meetingId, session: sess, earStarted };
+  }
+
+  isMeetingPaused(meetingId: string): boolean {
+    const canonicalId = this.meetingRunner.resolveCanonicalMeetingId(meetingId);
+    return this.pausedMeetings.has(meetingId) || this.pausedMeetings.has(canonicalId);
+  }
+
+  /**
+   * Synchronizes a preloaded calendar meeting into live state when `maybeStartPendingMeetingCapture`
+   * starts ear capture, keeping `activeMeetingId`, `subkind: 'live'`, and `badge` 100% consistent.
+   */
+  attachLiveMeeting(meeting: {
+    id: string;
+    cal_event?: string | null;
+    dir?: string | null;
+    chat_id?: string | null;
+  }): SessionSummary {
+    const ts = this.now();
+    const canonicalId = this.meetingRunner.resolveCanonicalMeetingId(meeting.id);
+    const isPaused = this.pausedMeetings.has(canonicalId);
+    this.activeMeetingId = canonicalId;
+    const sessionKey = `meeting:${canonicalId}`;
+    const existing = this.db.getSession(sessionKey);
+    const title = existing?.title || (meeting.cal_event ? `🎙️ ${meeting.cal_event}` : `🎙️ ${canonicalId}`);
+    const sess = this.db.upsertSession(
+      {
+        session_key: sessionKey,
+        kind: 'meeting',
+        subkind: isPaused ? 'paused' : 'live',
+        title,
+        subtitle: isPaused ? '⏸ 已暂停本场听会' : '🔴 听会中 · 隐形 HUD 实时参谋',
+        avatar_text: '🎙️',
+        pinned_rank: 250,
+        attention_state: isPaused ? 'watching' : 'investigating',
+        last_message_preview: isPaused ? '本场听会已暂停' : '分身已自动进场听会，随时可在下方提问',
+        last_message_sender: '会议室',
+        last_activity_at: ts,
+        metadata: {
+          ...(existing?.metadata ?? {}),
+          meeting_id: canonicalId,
+          meeting_dir: meeting.dir ?? existing?.metadata?.meeting_dir,
+          chat_id: meeting.chat_id ?? existing?.metadata?.chat_id ?? null,
+          meeting_paused: isPaused,
+          ear_running: !isPaused,
+        },
+      },
+      ts,
+    );
+    this.bus.emit({ type: 'session.updated', session: sess });
+    this.onBadgeChanged?.();
+    return sess;
+  }
+
+  mirrorTranscript(entry: TranscriptEntry): SessionMessage {
+    const canonicalId = this.meetingRunner.resolveCanonicalMeetingId(entry.meeting_id);
+    const sessionKey = `meeting:${canonicalId}`;
+    if (!this.db.getSession(sessionKey)) {
+      this.db.upsertSession(
+        {
+          session_key: sessionKey,
+          kind: 'meeting',
+          subkind: 'live',
+          title: `🎙️ ${this.db.getMeeting(canonicalId)?.cal_event || canonicalId}`,
+          subtitle: '🔴 听会中',
+          avatar_text: '🎙️',
+          pinned_rank: 250,
+          attention_state: 'investigating',
+          metadata: { meeting_id: canonicalId, meeting_paused: false },
+        },
+        entry.ended_at,
+      );
+    }
+
+    const { message } = this.db.upsertSessionMessage({
+      session_key: sessionKey,
+      ext_id: `tr_${entry.id ?? `${entry.started_at}_${entry.track}`}`,
+      role: 'meeting_turn',
+      sender_name: entry.speaker || (entry.track === 'me' ? '我' : '对方'),
+      content: entry.text,
+      rich_meta: { track: entry.track },
+      created_at: entry.ended_at || this.now(),
+    });
+
+    const updatedSess = this.db.upsertSession(
+      {
+        session_key: sessionKey,
+        last_message_preview: `${entry.track === 'me' ? '我' : (entry.speaker || '对方')}: ${entry.text}`.slice(0, 100),
+        last_message_sender: entry.speaker || (entry.track === 'me' ? '我' : '对方'),
+        last_activity_at: message.created_at,
+      },
+      this.now(),
+    );
+    this.bus.emit({ type: 'message.created', session_key: sessionKey, message });
+    this.bus.emit({ type: 'session.updated', session: updatedSess });
+    return message;
+  }
+
+  mirrorWhisper(whisper: WhisperEntry): SessionMessage {
+    const canonicalId = this.meetingRunner.resolveCanonicalMeetingId(whisper.meeting_id);
+    const sessionKey = `meeting:${canonicalId}`;
+    if (!this.db.getSession(sessionKey)) {
+      this.db.upsertSession(
+        {
+          session_key: sessionKey,
+          kind: 'meeting',
+          subkind: 'live',
+          title: `🎙️ ${this.db.getMeeting(canonicalId)?.cal_event || canonicalId}`,
+          subtitle: '🔴 听会中',
+          avatar_text: '🎙️',
+          pinned_rank: 250,
+          attention_state: 'investigating',
+          metadata: { meeting_id: canonicalId, meeting_paused: false },
+        },
+        whisper.created_at,
+      );
+    }
+
+    const { message } = this.db.upsertSessionMessage({
+      session_key: sessionKey,
+      ext_id:
+        whisper.id !== undefined
+          ? `whisper:${whisper.id}`
+          : `wh_${whisper.created_at}_${whisper.kind}`,
+      role: 'meeting_insight',
+      sender_name: '👻 会议参谋',
+      content: `${whisper.icon} ${whisper.text}`,
+      rich_meta: {
+        advisor_kind: whisper.kind,
+        ...(whisper.id !== undefined ? { whisper_id: whisper.id } : {}),
+        bookmarked: Boolean(whisper.bookmarked),
+        ...(whisper.source_quote ? { source_quote: whisper.source_quote } : {}),
+        ...(whisper.talking_points ? { talking_points: whisper.talking_points } : {}),
+      },
+      created_at: whisper.created_at || this.now(),
+    });
+    this.bus.emit({ type: 'message.created', session_key: sessionKey, message });
+    return message;
+  }
+
+  async syncMeetingCloseout(
+    meetingId: string,
+    digest: MeetingDigestOutput,
+    opts: { chatId?: string } = {},
+  ): Promise<SessionMessage> {
+    const ts = this.now();
+    const canonicalId = this.meetingRunner.resolveCanonicalMeetingId(meetingId);
+    const sessionKey = `meeting:${canonicalId}`;
+    const rec = this.db.getMeeting(canonicalId);
+    const title = digest.title || rec?.cal_event || canonicalId;
+
+    const lines: string[] = [
+      `## 会议收口总结 · ${title}`,
+      digest.summary,
+    ];
+    if (digest.decisions.length > 0) {
+      lines.push('', '### 拍板决议');
+      for (const d of digest.decisions) lines.push(`- ${d}`);
+    }
+    if (digest.action_items.length > 0) {
+      lines.push('', '### 行动待办');
+      for (const a of digest.action_items) {
+        lines.push(`- [ ] ${a.task}（Owner: ${a.owner || '待认领'} · DDL: ${a.ddl || '待定'}）`);
+      }
+    }
+    if (digest.open_questions.length > 0) {
+      lines.push('', '### 遗留待澄清');
+      for (const q of digest.open_questions) lines.push(`- ${q}`);
+    }
+
+    const summaryContent = lines.join('\n');
+    const { message } = this.db.upsertSessionMessage({
+      session_key: sessionKey,
+      ext_id: `meeting_summary:${canonicalId}`,
+      role: 'meeting_summary',
+      sender_name: '👻 幕僚长 · 会后收口',
+      content: summaryContent,
+      rich_meta: {
+        decisions: digest.decisions,
+        action_items: digest.action_items,
+        open_questions: digest.open_questions,
+      },
+      created_at: ts,
+    });
+
+    if (this.activeMeetingId === canonicalId) {
+      this.activeMeetingId = null;
+    }
+    this.pausedMeetings.delete(canonicalId);
+
+    const updatedSess = this.db.upsertSession(
+      {
+        session_key: sessionKey,
+        kind: 'meeting',
+        subkind: 'ended',
+        title: title.startsWith('🎙️') ? title : `🎙️ ${title}`,
+        subtitle: `已结束 · ${digest.decisions.length} 项决议 · ${digest.action_items.length} 项待办`,
+        pinned_rank: 50,
+        attention_state: 'watching',
+        last_message_preview: digest.summary.slice(0, 120),
+        last_message_sender: '会后总结',
+        last_activity_at: ts,
+        metadata: {
+          meeting_id: canonicalId,
+          meeting_paused: false,
+          ear_running: false,
+          ended_at: ts,
+        },
+      },
+      ts,
+    );
+
+    this.bus.emit({ type: 'message.created', session_key: sessionKey, message });
+    this.bus.emit({ type: 'session.updated', session: updatedSess });
+
+    // Create follow-up Matter in target group chat (or actionable Feishu Todo when no bound chat!)
+    const targetChatId = validFeishuChatId(opts.chatId ?? rec?.chat_id);
+    if (this.delegation && (digest.group_message_draft?.trim() || digest.action_items.length > 0)) {
+      if (targetChatId && digest.group_message_draft?.trim()) {
+        const targetSessionKey = `lark:${targetChatId}`;
+        const targetSession = this.db.getSession(targetSessionKey);
+        await this.delegation.createOrUpdateMatter({
+          origin_session_key: targetSessionKey,
+          origin_title: targetSession?.title ?? title,
+          kind: 'meeting_followup',
+          category: 'fact',
+          priority: 'briefing',
+          title: `会后同步纪要：${title.slice(0, 26)}`,
+          judgment: `会议「${title}」已结束，已提炼 ${digest.decisions.length} 项决议和 ${digest.action_items.length} 项待办，草拟好群内同步消息待你确认。`,
+          confidence: 0.9,
+          draft_text: digest.group_message_draft.trim(),
+          ops: [
+            {
+              op: 'feishu.send',
+              target: targetChatId,
+              params: { chat_id: targetChatId, text: digest.group_message_draft.trim() },
+            },
+          ],
+          chain: [
+            { session_key: sessionKey, label: `🎙️ ${title}`, kind: 'meeting' },
+            { session_key: targetSessionKey, label: targetSession?.title ?? targetChatId, kind: 'lark' },
+          ],
+        });
+      } else if (digest.action_items.length > 0) {
+        // Ad-hoc meeting with no bound chat: create real reversible Feishu Todo ops instead of empty ops:[]
+        const todoOps: ExecutionOp[] = digest.action_items.slice(0, 5).map((ai) => ({
+          op: 'todo.create' as const,
+          target: sessionKey,
+          params: {
+            title: `[${title.slice(0, 16)}] ${ai.task}`,
+          },
+        }));
+        const todoDraft = digest.action_items
+          .slice(0, 5)
+          .map((ai) => `- ${ai.task}${ai.owner ? `（${ai.owner}）` : ''}`)
+          .join('\n');
+        await this.delegation.createOrUpdateMatter({
+          origin_session_key: sessionKey,
+          origin_title: `🎙️ ${title}`,
+          kind: 'meeting_followup',
+          category: 'fact',
+          priority: 'briefing',
+          title: `会后创建 ${todoOps.length} 条待办：${title.slice(0, 22)}`,
+          judgment: `会议「${title}」未绑定飞书群，已将 ${todoOps.length} 项行动待办整理为飞书任务草稿待批准落库。`,
+          confidence: 0.9,
+          draft_text: todoDraft,
+          ops: todoOps,
+          force_approve: true,
+          chain: [{ session_key: sessionKey, label: `🎙️ ${title}`, kind: 'meeting' }],
+        });
+      }
+    }
+
+    this.onBadgeChanged?.();
+    await this.onMeetingClosedOut?.(canonicalId, title, digest);
+    return message;
+  }
+
+  async control(meetingId: string, req: MeetingControlRequest): Promise<MeetingControlResult> {
+    const ts = this.now();
+    const rawId = meetingId.trim();
+    const canonicalId =
+      rawId === 'current' || rawId === 'active' || rawId === 'new' || rawId === 'live'
+        ? (this.activeMeetingId ?? `mtg_manual_${ts}`)
+        : this.meetingRunner.resolveCanonicalMeetingId(rawId);
+    const sessionKey = `meeting:${canonicalId}`;
+
+    if (req.action === 'start_manual') {
+      const started = this.ensureAutoLiveMeeting({
+        title: req.title || '手动开启会议室',
+        chatId: req.chat_id,
+      });
+      return {
+        ok: true,
+        meeting_id: started.meetingId,
+        session_key: started.session.session_key,
+        session: started.session,
+        paused: false,
+        ear_running: started.earStarted,
+      };
+    }
+
+    if (req.action === 'pause') {
+      this.pausedMeetings.add(canonicalId);
+      await this.meetingRunner.stopEar(canonicalId, 5_000).catch(() => {});
+      const sess = this.db.upsertSession(
+        {
+          session_key: sessionKey,
+          kind: 'meeting',
+          subkind: 'paused',
+          subtitle: '⏸ 已暂停本场听会',
+          attention_state: 'watching',
+          metadata: { meeting_id: canonicalId, meeting_paused: true, ear_running: false },
+        },
+        ts,
+      );
+      this.bus.emit({ type: 'session.updated', session: sess });
+      this.onBadgeChanged?.();
+      return {
+        ok: true,
+        meeting_id: canonicalId,
+        session_key: sessionKey,
+        session: sess,
+        paused: true,
+        ear_running: false,
+      };
+    }
+
+    if (req.action === 'resume') {
+      this.pausedMeetings.delete(canonicalId);
+      const rec = this.db.getMeeting(canonicalId);
+      const res = this.meetingRunner.startEarCapture(canonicalId, {
+        startedAt: rec?.started_at ?? ts,
+        meetingDir: rec?.dir || undefined,
+      });
+      this.activeMeetingId = canonicalId;
+      const sess = this.db.upsertSession(
+        {
+          session_key: sessionKey,
+          kind: 'meeting',
+          subkind: 'live',
+          subtitle: '🔴 听会中 · 隐形 HUD 实时参谋',
+          attention_state: 'investigating',
+          metadata: { meeting_id: canonicalId, meeting_paused: false, ear_running: res.started },
+        },
+        ts,
+      );
+      this.bus.emit({ type: 'session.updated', session: sess });
+      this.onBadgeChanged?.();
+      return {
+        ok: true,
+        meeting_id: canonicalId,
+        session_key: sessionKey,
+        session: sess,
+        paused: false,
+        ear_running: res.started,
+      };
+    }
+
+    if (req.action === 'ask') {
+      const question = (req.question ?? '').trim();
+      if (!question) {
+        return {
+          ok: false,
+          meeting_id: canonicalId,
+          session_key: sessionKey,
+          session: this.db.getSession(sessionKey),
+          error: 'question is required for action=ask',
+        };
+      }
+      const details = this.db.getMeetingDetails(canonicalId);
+      const recentTranscripts = details.transcripts.slice(-30);
+      const sessBefore = this.db.getSession(sessionKey);
+      const contextPath =
+        (typeof sessBefore?.metadata?.context_path === 'string' && sessBefore.metadata.context_path) ||
+        (details.meeting?.dir ? join(details.meeting.dir, 'context.md') : undefined);
+
+      // Persist user's mid-meeting question in the meeting session
+      const { message: userMsg } = this.db.upsertSessionMessage({
+        session_key: sessionKey,
+        ext_id: `mtg_ask_u_${ts}_${Math.random().toString(36).slice(2, 7)}`,
+        role: 'whisper_user',
+        sender_name: '我（会中提问）',
+        content: question,
+        rich_meta: {},
+        created_at: ts,
+      });
+      this.bus.emit({ type: 'message.created', session_key: sessionKey, message: userMsg });
+
+      let answerText = '';
+      let talkingPoints: string[] | undefined;
+      let sourceQuote: string | undefined;
+      if (this.onAskQuestion) {
+        const qa = await this.onAskQuestion({
+          meetingId: canonicalId,
+          sessionKey,
+          question,
+          recentTranscripts,
+          contextPath,
+        });
+        answerText = qa.answer.trim();
+        talkingPoints = qa.talkingPoints;
+        sourceQuote = qa.sourceQuote;
+      } else {
+        answerText = `已收到会中问题「${question}」，当前暂无额外后台检索器，请参考会议上下文。`;
+      }
+
+      // Append newly discovered fact into context.md so `ear/grill.py` hot-reloads it!
+      if (contextPath && existsSync(contextPath) && answerText) {
+        try {
+          appendFileSync(
+            contextPath,
+            `\n\n## Mid-Meeting Fact (${new Date(this.now()).toISOString()})\n- Q: ${question}\n- A: ${answerText}\n`,
+            'utf8',
+          );
+        } catch {
+          // ignore filesystem error
+        }
+      }
+
+      // Emit `qa_reply` whisper so SpyMac screen-share-invisible HUD flashes the answer (Q10)!
+      const savedWhisper = this.db.addWhisper({
+        meeting_id: canonicalId,
+        kind: 'qa_reply',
+        icon: '💬',
+        text: answerText.slice(0, 140),
+        source_quote: sourceQuote,
+        talking_points: talkingPoints,
+        topic: question.slice(0, 24),
+        confidence: 0.95,
+        latency_ms: Math.max(0, this.now() - ts),
+        bookmarked: false,
+        created_at: this.now(),
+      });
+      this.bus.emit({ type: 'whisper', meeting_id: canonicalId, whisper: savedWhisper });
+      this.mirrorWhisper(savedWhisper);
+
+      return {
+        ok: true,
+        meeting_id: canonicalId,
+        session_key: sessionKey,
+        session: this.db.getSession(sessionKey),
+        answer: answerText,
+        whisper: savedWhisper,
+      };
+    }
+
+    if (req.action === 'end_now') {
+      const closeoutTurnId = `mtg_close_${canonicalId}_${ts}`;
+      const emitCloseoutTrace = (
+        kind: 'turn_start' | 'reasoning_delta' | 'turn_end',
+        title: string,
+        content?: string,
+        durationMs?: number,
+      ) => {
+        const saved = this.db.appendTraceEvent({
+          turn_id: closeoutTurnId,
+          session_key: sessionKey,
+          kind,
+          title,
+          content,
+          duration_ms: durationMs ?? null,
+          created_at: this.now(),
+        });
+        this.bus.emit({ type: 'trace.event', event: saved });
+      };
+      emitCloseoutTrace('turn_start', '正在停止收音并整理本场会议纪要…');
+      await this.meetingRunner.stopEar(canonicalId, 10_000).catch(() => {});
+      this.db.endMeeting(canonicalId, ts);
+      emitCloseoutTrace('reasoning_delta', '提炼决议与待办', '正在汇总逐字稿、会中参谋笔记与行动待办…');
+      const digestRes = await this.meetingRunner.generatePostMeetingDigest(canonicalId, {
+        title: req.title,
+        chatId: req.chat_id,
+      });
+      const fallbackDigest: MeetingDigestOutput = digestRes.digest ?? {
+        title: req.title || this.db.getMeeting(canonicalId)?.cal_event || canonicalId,
+        summary: '会议已手动结束（本次无足够逐字稿，可稍等飞书妙记自动校正）。',
+        decisions: [],
+        action_items: [],
+        open_questions: [],
+        group_message_draft: '',
+      };
+      const summaryMsg = await this.syncMeetingCloseout(canonicalId, fallbackDigest, {
+        chatId: req.chat_id,
+      });
+      emitCloseoutTrace(
+        'turn_end',
+        `会议纪要收口完成 · ${fallbackDigest.decisions.length} 项决议 / ${fallbackDigest.action_items.length} 项待办`,
+        undefined,
+        Math.max(0, this.now() - ts),
+      );
+      return {
+        ok: true,
+        meeting_id: canonicalId,
+        session_key: sessionKey,
+        session: this.db.getSession(sessionKey),
+        paused: false,
+        ear_running: false,
+        summary_message: summaryMsg,
+      };
+    }
+
+    return {
+      ok: false,
+      meeting_id: canonicalId,
+      session_key: sessionKey,
+      session: this.db.getSession(sessionKey),
+      error: `Unsupported meeting action: ${String(req.action)}`,
+    };
   }
 }

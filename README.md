@@ -1,48 +1,37 @@
-# AIU-SPY
+# AIU-SPY 3.0 · Personal SuperAgent
 
-> **AIU-SPY is your silent proactive engineering digital twin**: it watches messages, investigates context, fixes bugs, and listens to meetings in the background—surfacing a card of at most 5 lines only when your decision is needed.
+> **个人数字分身 SuperAgent**：飞书、Meego、Codebase 等全平台感官退居幕后，台前只呈现「你与分身的事项/项目/会议/研发 Sessions」。外部有人找你时，分身先查证并处理一遍——简单确定且无风险的事直接替你办掉并向主线汇报；复杂敏感事项自动归流到对应项目 Session，用万物可点的 `A2UI` 实体胶囊与一键动作按钮等你点一下放行。
 
-Clean-room, standalone repository built around a single state store, single HTTP/SSE API (`127.0.0.1:7788`), and three stateless renderers plus a local audio ear. See [docs/lineage.md](docs/lineage.md) for conceptual attribution.
+架构规范见 [docs/superagent-v3-architecture.md](docs/superagent-v3-architecture.md)，净室血统说明见 [docs/lineage.md](docs/lineage.md)。
 
-## Architecture
+## 核心能力
 
-- **`engine/` (`spy-engine`)**: Single-process Node 24 TypeScript runtime using built-in `node:sqlite` (14 tables), L0–L3 zero-token wake funnel, alert-storm fingerprinting (`group_wait`, atomic Single-Flight lock, cooldown), deterministic attention scoring with single-device delivery, Codex runner with Matt Skills inlining, TDD Repair Blueprint (failing test first, locked red-test SHA, max 2 rounds, parallel dual-axis code review), S1–S5 job pipelines, idempotent revision-bound `execute()` with freshness CAS, Earned Standing Grants (min 5 consecutive unedited approvals), and per-effect one-click Undo.
-- **`web/` (`spy-web`)**: Zero-build mobile-first PWA served directly by `spy-engine` (accessible on iPhone via `tailscale serve`) with 4 tabs (`Needs you` / `FYI` / `已发出` / `会议`), SSE live sync, inline draft & grill/spec editing, Hand-to-AI streaming chat, Grant management, and Badging API.
-- **`mac/` (`spy-mac`)**: Lightweight Swift menu bar popover (`LSUIElement`), actionable `UNUserNotification` banners (packable as `SpyMac.app` via `mac/build-app.sh`), screen-share-hidden meeting HUD (`NSWindow.sharingType = .none`, `⌥⌘J` bookmark), user state probe, and Terminal `codex resume` handoff.
-- **`ear/` (`spy-ear`)**: Bot-free macOS dual-track audio pipeline (`audiotee` `Them` + Mic `Me`), 10s zero-RMS permission check, Silero VAD + SenseVoiceSmall / `mlx-whisper` (`condition_on_previous_text=False`) + `smart-turn` EOU, and `NO_OP`-default `codex app-server` Grill with strict throttling (`<=1/min`, `<=8/hr`, 3-min topic cooldown, `Me`-track dedup, `>5s` latency drop).
-- **`vendor/aiu/`**: Pinned unmodified copy of standalone Meego & AIU task scripts invoked as child processes.
+1. **去飞书列表化 · 纯事项 Session 驾驶舱 + Persona 风格气泡 + `A2UI` 一键交互**
+   - 左栏只展示 **`🏠 主分身`** 与推进中的 **`📂 事项项目 (topic:*)` / `⌨️ Codex 研发` / `🎙️ 会议参谋`** Sessions，配备本人真实飞书高清头像（`GET /api/avatar/me`）。
+   - 采用 `nwverse/persona` 风格对话气泡与 `WorkStepView` 实时折叠推理/工具步骤条（零干等、支持中途实时插话纠偏）；正文与卡片中的同事、飞书原现场、文档、Meego 单、MR、代码行与知识节点全部胶囊化可点击，结尾标配**零打字一键动作按钮**，点击 `[💬 看飞书原现场]` 才按需从右侧滑出原始聊天上下文抽屉。
+2. **四级防膨胀感知漏斗 + 对话式可插拔平台观察器（`engine/src/funnel.ts`）**
+   - **定长环形缓冲（Ring Buffer）**：单会话严格封顶保留最新 `80` 条消息；每天数千条大群闲聊与机器人刷屏经 **L0 零模型筛网**后仅滚动暂存于环形缓冲供后续回溯，绝不落入主库膨胀或消耗模型上下文；连发脉冲经 **L1 `BurstCoalescer`** 合并。
+   - **嘴说即接入新平台**：内置飞书增量感知，支持一句话开启 `Meego 我的待办`、`Codebase MR`、`BITS MR`、`Oncall` 或自定义只读 CLI 观察器，具备水位游标去重与自适应指数退避。
+3. **AB 融合自然自主权 + 100% 白盒动态盯盘（`engine/src/autonomy.ts`）**
+   - 废除死板的规则配置表：开机即按「事实确定性 × 后果可逆性 × 4 条硬安全红线（含跨会话防泄密）」自主直办或带方案请示；气泡上一键点 `[✋ 下次这类先问我]` / `[⚡ 以后这类你自己定]` 或口头交代，双向同步至明文 `~/.aiu-spy/memory/AUTONOMY.md`。
+   - **动态 `🔭 Live Watchers`（含发信主动嗅探）**：无论口头交办“盯一下后续”还是你本人在飞书发出“等你结果/发我一下”，分身自动挂起可见可控的盯盘钩子（同步明文 `WATCHERS.md` 与顶栏 `🔭 盯盘与准则 (N)` 白盒雷达），对方回复或超期即刻唤醒汇报。
+4. **`PageIndex × Karpathy LLM Wiki` 内置 Codex 记忆沉淀 Skill（`engine/skills/memory-ingest/SKILL.md`）**
+   - 随手粘贴飞书文档/Wiki/多维表、Codebase/GitHub 链接、本地路径或代码片段，自动构建无向量分层推理目录树（`index/<id>.tree.json`，保留精确 `file:start_line-end_line` 与章节锚点）并编织进双向链接 `wiki/*.md` 与 `KNOWLEDGE_INDEX.md`，点击任意树节点直看精确行号源码切片。
+5. **全周期会议 Runtime 参谋 + 四源个人研发分身**
+   - 本地私有双轨听会（无感自动建房 + 防录屏隐形 HUD `sharingType = .none` 推送事实纠偏/拍板立场/点名替答 + 会中实时查代码问答 + 散会同会话总结）；融合 `~/.codex`、本地 Git、`bytedcli` 与白名单研发浏览足迹持续演化 `CODING_SOUL.md`，写代码强制隔离于 Git Worktree。
 
-## Quick Start
+## 快速启动
 
 ```bash
-# 1. Install dependencies & build engine
+# 1. 编译并启动本地 SuperAgent 引擎（默认 http://127.0.0.1:7788）
 npm install
 npm run build
-
-# 2. Initialize ~/.aiu-spy directories & non-destructively seed example configs, then run preflight check
-npm run init
-npm run doctor
-
-# 3. Edit ~/.aiu-spy/repos.yaml & ~/.aiu-spy/triggers.yaml with your real repo paths, Feishu OpenID, and Meego key,
-#    then start spy-engine interactively (listens on 127.0.0.1:7788)
 npm start
 
-# 3b. Or render LaunchAgent plist for your current Mac user/checkout & register it
-npm run launchd:render
-launchctl bootstrap gui/$(id -u) launchd/com.aiu-spy.engine.plist
-
-# 4. Build macOS menu bar & HUD helper (or bundle SpyMac.app for desktop notifications)
-npm run build:mac
+# 2. 启动 macOS 原生伴侣（按 ⌘⇧L 秒呼出独立 SuperAgent 桌面主窗口 + 随身驾驶舱快瞥 + 隐形会议 HUD）
 ./mac/build-app.sh
+open mac/dist/SpyMac.app
 
-# 5. Run full test suite (TypeScript engine + Python ear + Swift mac build)
+# 3. 运行全栈测试套件
 npm run test:all
 ```
-
-## Five Proactive Scenarios
-
-1. **S1 Incoming DM / @Me (`<=90s`)**: Read-only Codex context gathering + reply draft card (`✅`/`❓`), auto-collapse when you reply manually, style-diff capture, and Earned Grant after 5 unedited approvals.
-2. **S2 SOC / Risk Alerts (`P0 T+3m / T+20m`)**: Alert-storm fingerprinting, `group_wait`, Single-Flight lock, Phase A RCA + mitigation Interrupt card, Phase B TDD repair upgrading the same card in-place to Ready PR.
-3. **S3 Meego Bug (`<=30m`)**: Meego notification -> `fetch_meego_context.py` -> claim check -> TDD Repair Blueprint -> `✅` PR + Meego comment / `🔀` design choice / `❓` reporter follow-up with 4-workhour `waits` timeout & nudge.
-4. **S4 Live Meeting Grill (`<=3s`, `>5s` drop)**: T-10 context pack (`<=3k` tokens), local dual-track transcription, `NO_OP`-default private HUD whispers (`⚡`/`❓`/`👤`/`🎯`, Watch tap for `🎯` only), and `<=60s` post-meeting digest reconciled with Feishu Minutes.
-5. **S5 Spec-to-Ship Pipeline (3 taps)**: Headless `grill-with-docs` rounds -> `to-spec`/`to-tickets` -> `implement-spec` + `tdd` -> dual-axis `code-review` -> `pr` (plus optional `dispatch.mjs` preview/apply delegation).

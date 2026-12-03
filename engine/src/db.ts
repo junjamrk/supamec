@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
@@ -5,27 +6,72 @@ import { TriggersConfigSchema, loadTriggersConfig } from './config.js';
 import { Gate } from './gate.js';
 import { parseSocAlertMessage } from './sensors/feishu.js';
 import type {
+  AttentionState,
+  AutonomyDirection,
+  AutonomyRule,
+  AutopilotMode,
   Card,
   CardButton,
   CardChannel,
   CardDetail,
   CardState,
   CardType,
+  ChannelRingMessage,
   DecisionVia,
+  DelegationMode,
+  DelegationRule,
+  DelegationRuleInput,
   EventRecord,
   ExecutionOp,
   FingerprintRecord,
+  GlobalPauseState,
   GrantKind,
   GrantRecord,
   JobRecord,
   JobScenario,
   JobState,
+  KnowledgeAnchor,
+  KnowledgeCategory,
+  KnowledgeFact,
+  KnowledgeOriginMode,
+  KnowledgeScope,
+  KnowledgeSource,
+  KnowledgeSourceKind,
+  KnowledgeTrustTier,
   LedgerOutcome,
   LedgerRecord,
+  LiveWatcher,
+  LiveWatcherAction,
+  LiveWatcherOrigin,
+  LiveWatcherSourceKind,
+  LiveWatcherStage,
+  LiveWatcherStatus,
+  Matter,
+  MatterCategory,
+  MatterChainNode,
+  MatterEvidence,
+  MatterKind,
+  MatterPlanStep,
+  MatterScopeChip,
+  MatterStatus,
   MeetingRecord,
+  PageIndexNode,
+  PlatformConnector,
+  PlatformConnectorKind,
   PolicyRecord,
+  RadarSignal,
+  RadarSignalDecision,
+  RadarStats,
+  SessionKind,
+  SessionMessage,
+  SessionMessageRichMeta,
+  SessionMessageRole,
+  SessionSummary,
+  TraceEvent,
+  TraceEventKind,
   TranscriptEntry,
   TriggersConfig,
+  TwinChatMessage,
   UndoDescriptor,
   UserStateSnapshot,
   WaitRecord,
@@ -282,6 +328,259 @@ export class SpyDb {
         bookmarked INT DEFAULT 0,
         created_at INT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_key TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        subkind TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        subtitle TEXT,
+        avatar_text TEXT,
+        pinned_rank INT NOT NULL DEFAULT 0,
+        attention_state TEXT NOT NULL DEFAULT 'watching',
+        delegation_mode TEXT NOT NULL DEFAULT 'approve',
+        unread_count INT NOT NULL DEFAULT 0,
+        open_matter_count INT NOT NULL DEFAULT 0,
+        countdown_ends_at INT,
+        last_message_preview TEXT NOT NULL DEFAULT '',
+        last_message_sender TEXT,
+        last_activity_at INT NOT NULL DEFAULT 0,
+        external_url TEXT,
+        metadata TEXT NOT NULL DEFAULT '{}',
+        updated_at INT NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS session_messages (
+        id TEXT PRIMARY KEY,
+        session_key TEXT NOT NULL,
+        ext_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        sender_id TEXT,
+        sender_name TEXT,
+        reply_to_ext_id TEXT,
+        content TEXT NOT NULL,
+        rich_meta TEXT NOT NULL DEFAULT '{}',
+        created_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS matters (
+        id TEXT PRIMARY KEY,
+        origin_session_key TEXT NOT NULL,
+        origin_title TEXT NOT NULL DEFAULT '',
+        anchor_msg_id TEXT,
+        sender_id TEXT,
+        sender_name TEXT,
+        is_vip INT NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'reply',
+        category TEXT NOT NULL DEFAULT 'fact',
+        priority TEXT NOT NULL DEFAULT 'briefing',
+        status TEXT NOT NULL DEFAULT 'pending_approval',
+        delegation_tier_applied TEXT NOT NULL DEFAULT 'approve',
+        redline_reasons TEXT NOT NULL DEFAULT '[]',
+        countdown_ends_at INT,
+        title TEXT NOT NULL DEFAULT '',
+        judgment TEXT NOT NULL DEFAULT '',
+        confidence REAL NOT NULL DEFAULT 0.75,
+        draft_text TEXT NOT NULL DEFAULT '',
+        original_draft_text TEXT NOT NULL DEFAULT '',
+        evidence TEXT NOT NULL DEFAULT '[]',
+        chain TEXT NOT NULL DEFAULT '[]',
+        scope_dynamic_chips TEXT NOT NULL DEFAULT '[]',
+        ops TEXT NOT NULL DEFAULT '[]',
+        payload_sha TEXT NOT NULL DEFAULT '',
+        ledger_id TEXT,
+        can_undo INT NOT NULL DEFAULT 0,
+        seen_in_origin_at INT,
+        seen_in_chief_at INT,
+        resolved_via TEXT,
+        turn_id TEXT,
+        feishu_msg_id TEXT,
+        updated_at INT NOT NULL,
+        created_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS delegation_rules (
+        id TEXT PRIMARY KEY,
+        scope_type TEXT NOT NULL,
+        scope_target TEXT NOT NULL,
+        category TEXT,
+        mode TEXT NOT NULL DEFAULT 'approve',
+        delay_seconds INT NOT NULL DEFAULT 60,
+        label TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        enabled INT NOT NULL DEFAULT 1,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS trace_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn_id TEXT NOT NULL,
+        session_key TEXT NOT NULL,
+        matter_id TEXT,
+        seq INT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT,
+        content TEXT,
+        tool_name TEXT,
+        command TEXT,
+        exit_code INT,
+        duration_ms INT,
+        confidence REAL,
+        created_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_ring_buffer (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_key TEXT NOT NULL,
+        ext_id TEXT NOT NULL,
+        sender_id TEXT,
+        sender_name TEXT,
+        sender_type TEXT,
+        content TEXT NOT NULL,
+        is_self INT NOT NULL DEFAULT 0,
+        is_at_me INT NOT NULL DEFAULT 0,
+        reply_to_ext_id TEXT,
+        metadata TEXT NOT NULL DEFAULT '{}',
+        created_at INT NOT NULL,
+        UNIQUE(channel_key, ext_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS platform_connectors (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        enabled INT NOT NULL DEFAULT 0,
+        config TEXT NOT NULL DEFAULT '{}',
+        cursor_value TEXT NOT NULL DEFAULT '',
+        base_interval_s INT NOT NULL DEFAULT 60,
+        current_interval_s INT NOT NULL DEFAULT 60,
+        consecutive_empty INT NOT NULL DEFAULT 0,
+        last_polled_at INT,
+        last_hit_at INT,
+        next_poll_at INT NOT NULL DEFAULT 0,
+        last_error TEXT,
+        route_session_key TEXT NOT NULL DEFAULT 'chief',
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS live_watchers (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'user_explicit',
+        source_kind TEXT NOT NULL DEFAULT 'any',
+        target_chat_id TEXT,
+        target_sender_id TEXT,
+        target_sender_name TEXT,
+        match_keywords TEXT NOT NULL DEFAULT '[]',
+        condition_desc TEXT NOT NULL DEFAULT '',
+        on_match_action TEXT NOT NULL DEFAULT 'notify',
+        action_prompt TEXT,
+        route_session_key TEXT NOT NULL DEFAULT 'chief',
+        status TEXT NOT NULL DEFAULT 'active',
+        deadline_at INT,
+        triggered_at INT,
+        trigger_summary TEXT,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS autonomy_rules (
+        id TEXT PRIMARY KEY,
+        direction TEXT NOT NULL,
+        scope_hint TEXT NOT NULL,
+        target_chat_id TEXT,
+        target_sender_id TEXT,
+        target_sender_name TEXT,
+        category TEXT,
+        keywords TEXT NOT NULL DEFAULT '[]',
+        description TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'a2ui_click',
+        enabled INT NOT NULL DEFAULT 1,
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS knowledge_sources (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        origin_input TEXT NOT NULL,
+        origin_url TEXT,
+        local_path TEXT,
+        summary TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '[]',
+        wiki_links TEXT NOT NULL DEFAULT '[]',
+        source_file_path TEXT NOT NULL DEFAULT '',
+        tree_file_path TEXT NOT NULL DEFAULT '',
+        wiki_file_path TEXT NOT NULL DEFAULT '',
+        node_count INT NOT NULL DEFAULT 0,
+        ingested_via TEXT NOT NULL DEFAULT 'deterministic_parser',
+        created_at INT NOT NULL,
+        updated_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS knowledge_nodes (
+        node_id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        parent_node_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        anchor TEXT NOT NULL DEFAULT '{}',
+        keywords TEXT NOT NULL DEFAULT '[]',
+        order_index INT NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS knowledge_facts (
+        id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        fact_key TEXT NOT NULL,
+        fact_text TEXT NOT NULL,
+        valid_from INT NOT NULL,
+        expired_at INT,
+        superseded_by TEXT,
+        trust_tier TEXT NOT NULL DEFAULT 'operator_curated',
+        created_at INT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS knowledge_links (
+        from_source_id TEXT NOT NULL,
+        to_slug TEXT NOT NULL,
+        link_type TEXT NOT NULL DEFAULT 'wikilink',
+        weight REAL NOT NULL DEFAULT 1.0,
+        created_at INT NOT NULL,
+        PRIMARY KEY (from_source_id, to_slug, link_type)
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_nodes_fts USING fts5(
+        node_id UNINDEXED,
+        source_id UNINDEXED,
+        title,
+        summary,
+        keywords,
+        anchor_path,
+        tokenize='unicode61'
+      );
+
+      CREATE TABLE IF NOT EXISTS radar_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_kind TEXT NOT NULL,
+        channel_key TEXT,
+        chat_id TEXT,
+        channel_title TEXT NOT NULL,
+        sender_name TEXT,
+        preview TEXT NOT NULL DEFAULT '',
+        decision TEXT NOT NULL,
+        reason_code TEXT NOT NULL DEFAULT '',
+        reason_human TEXT NOT NULL DEFAULT '',
+        related_session_key TEXT,
+        related_watcher_id TEXT,
+        related_matter_id TEXT,
+        related_source_id TEXT,
+        created_at INT NOT NULL
+      );
     `);
 
     // R38 P0-8: Ensure ALL migrated columns exist BEFORE creating indexes that reference them
@@ -310,8 +609,41 @@ export class SpyDb {
     this.ensureColumn('meetings', 'digest_state', "TEXT DEFAULT 'idle'");
     this.ensureColumn('meetings', 'partial_capture', 'INT DEFAULT 0');
     this.ensureColumn('fingerprints', 'max_firing_at', 'INT DEFAULT 0');
+    this.ensureColumn('matters', 'sender_id', 'TEXT');
+    this.ensureColumn('matters', 'sender_name', 'TEXT');
+    this.ensureColumn('matters', 'is_vip', 'INT NOT NULL DEFAULT 0');
+    this.ensureColumn('delegation_rules', 'note', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('fingerprints', 'max_recovered_at', 'INT DEFAULT 0');
     this.ensureColumn('fingerprints', 'episode_event_floor_id', 'INT DEFAULT 0');
+    this.ensureColumn('matters', 'feishu_msg_id', 'TEXT');
+    this.ensureColumn('sessions', 'hidden', 'INT NOT NULL DEFAULT 0');
+    this.ensureColumn('live_watchers', 'stage', "TEXT NOT NULL DEFAULT 'waiting'");
+    this.ensureColumn('live_watchers', 'progress_note', 'TEXT');
+    this.ensureColumn('live_watchers', 'matter_id', 'TEXT');
+    this.ensureColumn('knowledge_sources', 'origin_mode', "TEXT NOT NULL DEFAULT 'manual'");
+    this.ensureColumn('knowledge_sources', 'category', "TEXT NOT NULL DEFAULT 'doc'");
+    this.ensureColumn('knowledge_sources', 'citation_count', 'INT NOT NULL DEFAULT 0');
+    this.ensureColumn('knowledge_sources', 'last_cited_at', 'INT');
+    this.ensureColumn('knowledge_sources', 'content_hash', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('knowledge_sources', 'scope', "TEXT NOT NULL DEFAULT 'work'");
+    this.ensureColumn('knowledge_sources', 'trust_tier', "TEXT NOT NULL DEFAULT 'operator_curated'");
+    this.ensureColumn('matters', 'follow_up_plan', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('matters', 'excluded_memory_ids', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('matters', 'recommended_action', "TEXT NOT NULL DEFAULT 'reply'");
+    this.ensureColumn('matters', 'investigation_goal', 'TEXT');
+    this.ensureColumn('matters', 'investigation_repos', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('matters', 'investigation_report', 'TEXT');
+    this.ensureColumn('matters', 'is_task', 'INT NOT NULL DEFAULT 0');
+    this.ensureColumn('matters', 'task_stage', 'TEXT');
+    this.ensureColumn('matters', 'task_steps', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('matters', 'task_unread_count', 'INT NOT NULL DEFAULT 0');
+    this.ensureColumn('matters', 'external_task_id', 'TEXT');
+    this.ensureColumn('matters', 'external_task_url', 'TEXT');
+    this.ensureColumn('matters', 'autopilot_mode', 'TEXT');
+    this.ensureColumn('matters', 'autopilot_blocker', 'TEXT');
+    this.ensureColumn('matters', 'autopilot_timeline', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('matters', 'ppe_env', 'TEXT');
+    this.ensureColumn('radar_signals', 'ext_msg_id', 'TEXT');
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_cards_state_channel ON cards(state, channel, updated_at);
@@ -320,7 +652,132 @@ export class SpyDb {
       CREATE INDEX IF NOT EXISTS idx_ledger_revision ON ledger(thread_key, payload_sha, record_kind, claim_status);
       CREATE INDEX IF NOT EXISTS idx_metrics_k ON metrics(k, at);
       CREATE INDEX IF NOT EXISTS idx_meeting_entries_meeting ON meeting_entries(meeting_id, entry_type, id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_order ON sessions(pinned_rank DESC, last_activity_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, attention_state, last_activity_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_session_messages_ext ON session_messages(session_key, ext_id);
+      CREATE INDEX IF NOT EXISTS idx_session_messages_time ON session_messages(session_key, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_matters_origin_status ON matters(origin_session_key, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_matters_status_countdown ON matters(status, countdown_ends_at);
+      CREATE INDEX IF NOT EXISTS idx_matters_ledger ON matters(ledger_id);
+      CREATE INDEX IF NOT EXISTS idx_delegation_scope ON delegation_rules(scope_type, scope_target, enabled);
+      CREATE INDEX IF NOT EXISTS idx_trace_events_turn ON trace_events(turn_id, seq ASC);
+      CREATE INDEX IF NOT EXISTS idx_trace_events_session ON trace_events(session_key, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_ring_channel_time ON channel_ring_buffer(channel_key, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_connectors_enabled_next ON platform_connectors(enabled, next_poll_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_live_watchers_status ON live_watchers(status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_autonomy_rules_enabled ON autonomy_rules(enabled, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_source ON knowledge_nodes(source_id, order_index ASC);
+      CREATE INDEX IF NOT EXISTS idx_knowledge_facts_source ON knowledge_facts(source_id, expired_at, valid_from DESC);
+      CREATE INDEX IF NOT EXISTS idx_knowledge_links_to ON knowledge_links(to_slug);
+      CREATE INDEX IF NOT EXISTS idx_radar_signals_time ON radar_signals(created_at DESC, id DESC);
     `);
+
+    // Backfill FTS5 index once on upgraded databases that already have knowledge_nodes
+    try {
+      const ftsCountRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM knowledge_nodes_fts').get() as SqlRow | undefined;
+      const nodeCountRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM knowledge_nodes').get() as SqlRow | undefined;
+      if (Number(ftsCountRow?.cnt ?? 0) === 0 && Number(nodeCountRow?.cnt ?? 0) > 0) {
+        const existingNodes = this.db.prepare('SELECT node_id, source_id, title, summary, keywords, anchor FROM knowledge_nodes').all() as SqlRow[];
+        const insFts = this.db.prepare(
+          'INSERT INTO knowledge_nodes_fts (node_id, source_id, title, summary, keywords, anchor_path) VALUES (?, ?, ?, ?, ?, ?)',
+        );
+        for (const r of existingNodes) {
+          const anchor = safeJsonParse<KnowledgeAnchor>(r.anchor, {});
+          const kws = safeJsonParse<string[]>(r.keywords, []).join(' ');
+          insFts.run(
+            String(r.node_id),
+            String(r.source_id),
+            String(r.title ?? ''),
+            String(r.summary ?? ''),
+            kws,
+            `${anchor.file_path ?? ''} ${anchor.section ?? ''}`.trim(),
+          );
+        }
+      }
+    } catch {
+      // Non-fatal if FTS5 backfill skipped
+    }
+
+    // Always seed pinned #1 `chief` ("🏠 主分身") session on initialization
+    const initTs = Date.now();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO sessions (
+          session_key, kind, subkind, title, subtitle, avatar_text, pinned_rank, hidden,
+          attention_state, delegation_mode, unread_count, open_matter_count,
+          countdown_ends_at, last_message_preview, last_message_sender,
+          last_activity_at, external_url, metadata, updated_at
+        ) VALUES (
+          'chief', 'chief', 'chief', '🏠 主分身', 'SuperAgent 总控 · 自动代办汇报 · 盯盘雷达 · 记忆与全局指令', '🏠', 1000, 0,
+          'watching', 'approve', 0, 0,
+          NULL, '随时待命：汇报自动办完事项、待拍板建议或接收新交办', '主分身',
+          ?, NULL, '{}', ?
+        )`,
+      )
+      .run(initTs, initTs);
+    // Upgrade legacy 2.0 chief title seamlessly to 3.0 "🏠 主分身"
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET title = '🏠 主分身',
+             subtitle = 'SuperAgent 总控 · 自动代办汇报 · 盯盘雷达 · 记忆与全局指令'
+         WHERE session_key = 'chief' AND title = '🏠 幕僚长'`,
+      )
+      .run();
+
+    // Seed built-in declarative platform connectors (feishu_im active by default; others opt-in via UI or chat)
+    const seedConnector = this.db.prepare(
+      `INSERT OR IGNORE INTO platform_connectors (
+         id, kind, name, enabled, config, cursor_value, base_interval_s, current_interval_s,
+         consecutive_empty, last_polled_at, last_hit_at, next_poll_at, last_error,
+         route_session_key, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, '', ?, ?, 0, NULL, NULL, 0, NULL, 'chief', ?, ?)`,
+    );
+    seedConnector.run('conn_feishu_im', 'feishu_im', '飞书消息感官（隐身后台）', 1, '{}', 20, 20, initTs, initTs);
+    seedConnector.run(
+      'conn_meego_mine',
+      'meego_mine',
+      'Meego 我的待办与缺陷',
+      0,
+      JSON.stringify({ command: 'bytedcli --no-auto-upgrade meego todo list -j' }),
+      120,
+      120,
+      initTs,
+      initTs,
+    );
+    seedConnector.run(
+      'conn_codebase_mrs',
+      'codebase_mrs',
+      'Codebase 待我关注的 MR',
+      0,
+      JSON.stringify({ command: 'bytedcli --no-auto-upgrade codebase mr list --attention @me --state open -j' }),
+      180,
+      180,
+      initTs,
+      initTs,
+    );
+    seedConnector.run(
+      'conn_bits_mrs',
+      'bits_mrs',
+      'BITS 我的 MR 流水线',
+      0,
+      JSON.stringify({ command: 'bytedcli --no-auto-upgrade bits mr mine -j' }),
+      180,
+      180,
+      initTs,
+      initTs,
+    );
+    seedConnector.run(
+      'conn_lark_oncall',
+      'lark_oncall',
+      'Oncall 值班工单',
+      0,
+      JSON.stringify({ command: 'bytedcli --no-auto-upgrade lark-oncall ticket list -j' }),
+      120,
+      120,
+      initTs,
+      initTs,
+    );
 
     // R33 P0-2 & R37 P1-2: Run all schema-upgrade backfills inside ONE atomic SQLite transaction
     // so a crash or write error mid-repair NEVER leaves half-reopened state!
@@ -4689,6 +5146,2906 @@ export class SpyDb {
       active_at: row.active_at === null || row.active_at === undefined ? null : Number(row.active_at),
       digest_state: digestState,
       partial_capture: Number(row.partial_capture ?? 0) !== 0,
+    };
+  }
+
+  appendTwinMessage(msg: TwinChatMessage): TwinChatMessage {
+    const extId = `twin:msg:${msg.id}`;
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO events (source, ext_id, chat_id, sender_id, kind, fp, score, channel, payload, received_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 0, 'silent', ?, ?)`,
+      )
+      .run(
+        'twin.chat',
+        extId,
+        msg.session_key,
+        msg.role,
+        msg.via,
+        JSON.stringify(msg),
+        msg.created_at,
+      );
+    return msg;
+  }
+
+  listTwinMessages(sessionKey = 'twin:chief', limit = 100): TwinChatMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT payload FROM events
+         WHERE source = 'twin.chat' AND chat_id = ?
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(sessionKey, Math.max(1, Math.min(500, limit))) as SqlRow[];
+    const parsed: TwinChatMessage[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const item = safeJsonParse<TwinChatMessage | null>(rows[i]?.payload, null);
+      if (item && typeof item.id === 'string' && typeof item.content === 'string') {
+        parsed.push(item);
+      }
+    }
+    return parsed;
+  }
+
+  clearTwinSession(sessionKey = 'twin:chief'): void {
+    this.transaction(() => {
+      this.db
+        .prepare(`DELETE FROM events WHERE source = 'twin.chat' AND chat_id = ?`)
+        .run(sessionKey);
+      this.setCursor(`twin:codex_thread:${sessionKey}`, '', Date.now());
+    });
+  }
+
+  listActiveJobs(limit = 20): JobRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE state IN ('queued', 'running', 'awaiting_decision', 'waiting_reply')
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(Math.max(1, Math.min(100, limit))) as SqlRow[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      scenario: String(r.scenario) as JobScenario,
+      fp: r.fp === null || r.fp === undefined ? null : String(r.fp),
+      thread_key: String(r.thread_key),
+      service: r.service === null || r.service === undefined ? null : String(r.service),
+      worktree: r.worktree === null || r.worktree === undefined ? null : String(r.worktree),
+      state: String(r.state) as JobState,
+      round: Number(r.round ?? 0),
+      codex_thread:
+        r.codex_thread === null || r.codex_thread === undefined ? null : String(r.codex_thread),
+      heartbeat_at: Number(r.heartbeat_at ?? 0),
+      result: safeJsonParse<Record<string, unknown> | null>(r.result, null),
+      created_at: Number(r.created_at ?? 0),
+    }));
+  }
+
+  listRecentJobs(sinceTs: number, limit = 20): JobRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE heartbeat_at > ?
+         ORDER BY heartbeat_at DESC
+         LIMIT ?`,
+      )
+      .all(sinceTs, Math.max(1, Math.min(100, limit))) as SqlRow[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      scenario: String(r.scenario) as JobScenario,
+      fp: r.fp === null || r.fp === undefined ? null : String(r.fp),
+      thread_key: String(r.thread_key),
+      service: r.service === null || r.service === undefined ? null : String(r.service),
+      worktree: r.worktree === null || r.worktree === undefined ? null : String(r.worktree),
+      state: String(r.state) as JobState,
+      round: Number(r.round ?? 0),
+      codex_thread:
+        r.codex_thread === null || r.codex_thread === undefined ? null : String(r.codex_thread),
+      heartbeat_at: Number(r.heartbeat_at ?? 0),
+      result: safeJsonParse<Record<string, unknown> | null>(r.result, null),
+      created_at: Number(r.created_at ?? 0),
+    }));
+  }
+
+  // ─── Ghost Lark 2.0: Unified Sessions, Messages, Matters, Delegation & Traces ───
+
+  private mapSession(row: SqlRow): SessionSummary {
+    return {
+      session_key: String(row.session_key),
+      kind: String(row.kind) as SessionKind,
+      subkind: String(row.subkind ?? ''),
+      title: String(row.title ?? row.session_key),
+      subtitle: row.subtitle === null || row.subtitle === undefined ? undefined : String(row.subtitle),
+      avatar_text:
+        row.avatar_text === null || row.avatar_text === undefined ? undefined : String(row.avatar_text),
+      pinned_rank: Number(row.pinned_rank ?? 0),
+      hidden: Number(row.hidden ?? 0) !== 0,
+      attention_state: String(row.attention_state ?? 'watching') as AttentionState,
+      delegation_mode: String(row.delegation_mode ?? 'approve') as DelegationMode,
+      unread_count: Number(row.unread_count ?? 0),
+      open_matter_count: Number(row.open_matter_count ?? 0),
+      countdown_ends_at:
+        row.countdown_ends_at === null || row.countdown_ends_at === undefined
+          ? null
+          : Number(row.countdown_ends_at),
+      last_message_preview: String(row.last_message_preview ?? ''),
+      last_message_sender:
+        row.last_message_sender === null || row.last_message_sender === undefined
+          ? undefined
+          : String(row.last_message_sender),
+      last_activity_at: Number(row.last_activity_at ?? 0),
+      external_url:
+        row.external_url === null || row.external_url === undefined ? null : String(row.external_url),
+      metadata: safeJsonParse<Record<string, unknown>>(row.metadata, {}),
+    };
+  }
+
+  upsertSession(
+    input: Partial<SessionSummary> & { session_key: string; kind?: SessionKind; title?: string },
+    ts: number = Date.now(),
+  ): SessionSummary {
+    return this.transaction(() => {
+      const existing = this.getSession(input.session_key);
+      const isChief = input.session_key === 'chief';
+      const kind: SessionKind = isChief
+        ? 'chief'
+        : input.kind ?? existing?.kind ?? (input.session_key.startsWith('topic:')
+            ? 'topic'
+            : input.session_key.startsWith('meeting:')
+              ? 'meeting'
+              : input.session_key.startsWith('codex:')
+                ? 'codex'
+                : 'lark');
+      const subkind = isChief
+        ? 'chief'
+        : (input.subkind ?? existing?.subkind ?? (kind === 'lark' ? 'p2p' : kind));
+      const title = isChief ? '🏠 主分身' : (input.title ?? existing?.title ?? input.session_key);
+      const subtitle = input.subtitle !== undefined ? input.subtitle : existing?.subtitle;
+      const avatarText =
+        input.avatar_text !== undefined
+          ? input.avatar_text
+          : existing?.avatar_text ?? (isChief ? '🏠' : kind === 'topic' ? '📂' : title.slice(0, 2));
+      const pinnedRank = isChief ? 1000 : (input.pinned_rank ?? existing?.pinned_rank ?? 0);
+      const hidden = isChief
+        ? 0
+        : input.hidden !== undefined
+          ? (input.hidden ? 1 : 0)
+          : (existing?.hidden ? 1 : 0);
+      const attentionState: AttentionState =
+        input.attention_state ?? existing?.attention_state ?? (pinnedRank < 0 ? 'muted' : 'watching');
+      const delegationMode: DelegationMode =
+        input.delegation_mode ?? existing?.delegation_mode ?? 'approve';
+      const unreadCount = input.unread_count ?? existing?.unread_count ?? 0;
+      const openMatterCount = input.open_matter_count ?? existing?.open_matter_count ?? 0;
+      const countdownEndsAt =
+        input.countdown_ends_at !== undefined
+          ? input.countdown_ends_at
+          : (existing?.countdown_ends_at ?? null);
+      const lastPreview = input.last_message_preview ?? existing?.last_message_preview ?? '';
+      const lastSender =
+        input.last_message_sender !== undefined ? input.last_message_sender : existing?.last_message_sender;
+      const lastActivityAt =
+        input.last_activity_at !== undefined
+          ? Math.max(input.last_activity_at, existing?.last_activity_at ?? 0)
+          : (existing?.last_activity_at ?? ts);
+      const externalUrl =
+        input.external_url !== undefined ? input.external_url : (existing?.external_url ?? null);
+      const mergedMetadata = {
+        ...(existing?.metadata ?? {}),
+        ...(input.metadata ?? {}),
+      };
+
+      this.db
+        .prepare(
+          `INSERT INTO sessions (
+             session_key, kind, subkind, title, subtitle, avatar_text, pinned_rank, hidden,
+             attention_state, delegation_mode, unread_count, open_matter_count,
+             countdown_ends_at, last_message_preview, last_message_sender,
+             last_activity_at, external_url, metadata, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(session_key) DO UPDATE SET
+             kind = excluded.kind,
+             subkind = excluded.subkind,
+             title = excluded.title,
+             subtitle = excluded.subtitle,
+             avatar_text = excluded.avatar_text,
+             pinned_rank = excluded.pinned_rank,
+             hidden = excluded.hidden,
+             attention_state = excluded.attention_state,
+             delegation_mode = excluded.delegation_mode,
+             unread_count = excluded.unread_count,
+             open_matter_count = excluded.open_matter_count,
+             countdown_ends_at = excluded.countdown_ends_at,
+             last_message_preview = excluded.last_message_preview,
+             last_message_sender = excluded.last_message_sender,
+             last_activity_at = excluded.last_activity_at,
+             external_url = excluded.external_url,
+             metadata = excluded.metadata,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.session_key,
+          kind,
+          subkind,
+          title,
+          subtitle ?? null,
+          avatarText ?? null,
+          pinnedRank,
+          hidden,
+          attentionState,
+          delegationMode,
+          unreadCount,
+          openMatterCount,
+          countdownEndsAt ?? null,
+          lastPreview,
+          lastSender ?? null,
+          lastActivityAt,
+          externalUrl ?? null,
+          JSON.stringify(mergedMetadata),
+          ts,
+        );
+
+      return this.getSession(input.session_key)!;
+    });
+  }
+
+  getSession(sessionKey: string): SessionSummary | null {
+    const row = this.db
+      .prepare('SELECT * FROM sessions WHERE session_key = ?')
+      .get(sessionKey) as SqlRow | undefined;
+    return row ? this.mapSession(row) : null;
+  }
+
+  listSessions(
+    opts: {
+      filter?: 'all' | SessionKind;
+      agentOnly?: boolean;
+      includeHidden?: boolean;
+      limit?: number;
+    } = {},
+  ): SessionSummary[] {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 200));
+    const filter = opts.filter && opts.filter !== 'all' ? opts.filter : null;
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter) {
+      clauses.push('kind = ?');
+      params.push(filter);
+    } else if (opts.agentOnly) {
+      clauses.push("kind IN ('chief', 'topic', 'meeting', 'codex')");
+    }
+    if (!opts.includeHidden) {
+      clauses.push('COALESCE(hidden, 0) = 0');
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM sessions ${where} ORDER BY pinned_rank DESC, last_activity_at DESC LIMIT ?`)
+      .all(...params) as SqlRow[];
+
+    const attentionOrder: Record<AttentionState, number> = {
+      needs_you: 0,
+      auto_scheduled: 1,
+      investigating: 2,
+      ghost_draft: 3,
+      auto_handled: 4,
+      watching: 5,
+      muted: 6,
+    };
+
+    const sessions = rows.map((r) => this.mapSession(r));
+    sessions.sort((a, b) => {
+      if (a.session_key === 'chief') return -1;
+      if (b.session_key === 'chief') return 1;
+      const aMuted = a.attention_state === 'muted' ? 1 : 0;
+      const bMuted = b.attention_state === 'muted' ? 1 : 0;
+      if (aMuted !== bMuted) return aMuted - bMuted;
+      const attDiff = (attentionOrder[a.attention_state] ?? 5) - (attentionOrder[b.attention_state] ?? 5);
+      if (attDiff !== 0) return attDiff;
+      if (a.pinned_rank !== b.pinned_rank) return b.pinned_rank - a.pinned_rank;
+      return b.last_activity_at - a.last_activity_at;
+    });
+    return sessions;
+  }
+
+  deleteLocalCodexSessions(): number {
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare("SELECT session_key FROM sessions WHERE kind = 'codex' AND subkind = 'local_codex'")
+        .all() as Array<{ session_key: string }>;
+      if (rows.length === 0) return 0;
+      const delMsgs = this.db.prepare('DELETE FROM session_messages WHERE session_key = ?');
+      const delSess = this.db.prepare('DELETE FROM sessions WHERE session_key = ?');
+      for (const row of rows) {
+        delMsgs.run(row.session_key);
+        delSess.run(row.session_key);
+      }
+      return rows.length;
+    });
+  }
+
+  markSessionRead(
+    sessionKey: string,
+    ts: number = Date.now(),
+  ): { session: SessionSummary | null; markedMatters: Matter[] } {
+    return this.transaction(() => {
+      const existing = this.getSession(sessionKey);
+      if (!existing) return { session: null, markedMatters: [] };
+      this.db
+        .prepare('UPDATE sessions SET unread_count = 0, updated_at = ? WHERE session_key = ?')
+        .run(ts, sessionKey);
+      const markedMatters =
+        sessionKey === 'chief' ? [] : this.markMattersSeenInOrigin(sessionKey, ts);
+      return {
+        session: this.getSession(sessionKey),
+        markedMatters,
+      };
+    });
+  }
+
+  recomputeSessionStats(sessionKey: string, ts: number = Date.now()): SessionSummary | null {
+    return this.transaction(() => {
+      const sess = this.getSession(sessionKey);
+      if (!sess) return null;
+
+      if (sessionKey === 'chief') {
+        const openAll = this.listOpenMatters(500);
+        const needsCount = openAll.filter(
+          (m) => m.status === 'pending_approval' || m.status === 'intercepted',
+        ).length;
+        const delayed = openAll
+          .filter((m) => m.status === 'delayed_countdown' && typeof m.countdown_ends_at === 'number')
+          .sort((a, b) => (a.countdown_ends_at ?? 0) - (b.countdown_ends_at ?? 0));
+        const investigating = openAll.some((m) => m.status === 'investigating');
+        const nextAttention: AttentionState =
+          needsCount > 0
+            ? 'needs_you'
+            : delayed.length > 0
+              ? 'auto_scheduled'
+              : investigating
+                ? 'investigating'
+                : 'watching';
+        return this.upsertSession(
+          {
+            session_key: 'chief',
+            attention_state: nextAttention,
+            open_matter_count: openAll.length,
+            countdown_ends_at: delayed[0]?.countdown_ends_at ?? null,
+          },
+          ts,
+        );
+      }
+
+      const matters = this.listMatters({ sessionKey, limit: 100 });
+      const openMatters = matters.filter((m) =>
+        ['investigating', 'pending_approval', 'delayed_countdown', 'executing', 'intercepted'].includes(
+          m.status,
+        ),
+      );
+      const hasNeedsYou = openMatters.some(
+        (m) => m.status === 'pending_approval' || m.status === 'intercepted',
+      );
+      const delayed = openMatters
+        .filter((m) => m.status === 'delayed_countdown' && typeof m.countdown_ends_at === 'number')
+        .sort((a, b) => (a.countdown_ends_at ?? 0) - (b.countdown_ends_at ?? 0));
+      const hasInvestigating = openMatters.some(
+        (m) => m.status === 'investigating' || m.status === 'executing',
+      );
+      const hasRecentAutoHandled =
+        openMatters.length === 0 &&
+        matters.some((m) => m.status === 'sent' && ts - m.updated_at <= 6 * 3_600_000);
+      const isMutedBase = sess.pinned_rank < 0 || sess.metadata?.muted === true;
+
+      let nextAttention: AttentionState;
+      if (hasNeedsYou) nextAttention = 'needs_you';
+      else if (delayed.length > 0) nextAttention = 'auto_scheduled';
+      else if (hasInvestigating) nextAttention = 'investigating';
+      else if (hasRecentAutoHandled) nextAttention = 'auto_handled';
+      else if (isMutedBase) nextAttention = 'muted';
+      else nextAttention = 'watching';
+
+      return this.upsertSession(
+        {
+          session_key: sessionKey,
+          attention_state: nextAttention,
+          open_matter_count: openMatters.length,
+          countdown_ends_at: delayed[0]?.countdown_ends_at ?? null,
+        },
+        ts,
+      );
+    });
+  }
+
+  private mapSessionMessage(row: SqlRow): SessionMessage {
+    return {
+      id: String(row.id),
+      session_key: String(row.session_key),
+      ext_id: String(row.ext_id),
+      role: String(row.role) as SessionMessageRole,
+      sender_id: row.sender_id === null || row.sender_id === undefined ? undefined : String(row.sender_id),
+      sender_name:
+        row.sender_name === null || row.sender_name === undefined ? undefined : String(row.sender_name),
+      reply_to_ext_id:
+        row.reply_to_ext_id === null || row.reply_to_ext_id === undefined
+          ? null
+          : String(row.reply_to_ext_id),
+      content: String(row.content ?? ''),
+      rich_meta: safeJsonParse<SessionMessageRichMeta>(row.rich_meta, {}),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  upsertSessionMessage(
+    input: Omit<SessionMessage, 'id' | 'rich_meta'> & {
+      id?: string;
+      rich_meta?: SessionMessageRichMeta;
+    },
+  ): { message: SessionMessage; created: boolean } {
+    return this.transaction(() => {
+      const existing = this.findSessionMessageByExtId(input.session_key, input.ext_id);
+      const id = existing?.id ?? input.id ?? `smsg_${randomUUID().slice(0, 12)}`;
+      const mergedRichMeta: SessionMessageRichMeta = {
+        ...(existing?.rich_meta ?? {}),
+        ...(input.rich_meta ?? {}),
+      };
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE session_messages
+             SET role = ?, sender_id = ?, sender_name = ?, reply_to_ext_id = ?,
+                 content = ?, rich_meta = ?, created_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.role,
+            input.sender_id ?? existing.sender_id ?? null,
+            input.sender_name ?? existing.sender_name ?? null,
+            input.reply_to_ext_id !== undefined ? input.reply_to_ext_id : (existing.reply_to_ext_id ?? null),
+            input.content,
+            JSON.stringify(mergedRichMeta),
+            input.created_at || existing.created_at,
+            id,
+          );
+        return { message: this.getSessionMessage(id)!, created: false };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO session_messages (
+             id, session_key, ext_id, role, sender_id, sender_name,
+             reply_to_ext_id, content, rich_meta, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.session_key,
+          input.ext_id,
+          input.role,
+          input.sender_id ?? null,
+          input.sender_name ?? null,
+          input.reply_to_ext_id ?? null,
+          input.content,
+          JSON.stringify(mergedRichMeta),
+          input.created_at,
+        );
+      return { message: this.getSessionMessage(id)!, created: true };
+    });
+  }
+
+  getSessionMessage(id: string): SessionMessage | null {
+    const row = this.db
+      .prepare('SELECT * FROM session_messages WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapSessionMessage(row) : null;
+  }
+
+  findSessionMessageByExtId(sessionKey: string, extId: string): SessionMessage | null {
+    const row = this.db
+      .prepare('SELECT * FROM session_messages WHERE session_key = ? AND ext_id = ?')
+      .get(sessionKey, extId) as SqlRow | undefined;
+    return row ? this.mapSessionMessage(row) : null;
+  }
+
+  markSessionMessagesUndoneByLedgerId(ledgerId: string): SessionMessage[] {
+    if (!ledgerId) return [];
+    return this.transaction(() => {
+      const rows = this.db
+        .prepare('SELECT * FROM session_messages WHERE rich_meta LIKE ?')
+        .all(`%${ledgerId}%`) as SqlRow[];
+      const updated: SessionMessage[] = [];
+      for (const row of rows) {
+        const msg = this.mapSessionMessage(row);
+        if (msg.rich_meta.ledger_id !== ledgerId) continue;
+        const nextMeta: SessionMessageRichMeta = {
+          ...msg.rich_meta,
+          can_undo: false,
+          undone: true,
+        };
+        this.db
+          .prepare('UPDATE session_messages SET rich_meta = ? WHERE id = ?')
+          .run(JSON.stringify(nextMeta), msg.id);
+        const refreshed = this.getSessionMessage(msg.id);
+        if (refreshed) updated.push(refreshed);
+      }
+      return updated;
+    });
+  }
+
+  markSessionWhisperBookmarked(sessionKey: string, whisperId: number): SessionMessage | null {
+    return this.transaction(() => {
+      const extMatch = this.findSessionMessageByExtId(sessionKey, `whisper:${whisperId}`);
+      if (!extMatch) return null;
+      const nextMeta: SessionMessageRichMeta = {
+        ...extMatch.rich_meta,
+        whisper_id: whisperId,
+        bookmarked: true,
+      };
+      this.db
+        .prepare('UPDATE session_messages SET rich_meta = ? WHERE id = ?')
+        .run(JSON.stringify(nextMeta), extMatch.id);
+      return this.getSessionMessage(extMatch.id);
+    });
+  }
+
+  listSessionMessages(sessionKey: string, limit = 150): SessionMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM session_messages
+         WHERE session_key = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(sessionKey, Math.max(1, Math.min(1000, limit))) as SqlRow[];
+    const msgs: SessionMessage[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      msgs.push(this.mapSessionMessage(rows[i]!));
+    }
+    return msgs;
+  }
+
+  /**
+   * Scans recent `session_messages` and `channel_ring_buffer` for an `om_...` Feishu message ID
+   * referencing `imageKey` (critical when `lark-chat-ops` delivered a numeric `msg_id` while
+   * `lark-cli` mirrored the `om_...` ID needed by `im +messages-resources-download`).
+   */
+  findOmMessageIdByImageKey(imageKey: string): string | null {
+    const clean = (imageKey ?? '').trim();
+    if (!clean || !/^[A-Za-z0-9_.-]{4,128}$/.test(clean)) return null;
+    const likePattern = `%${clean}%`;
+    const smRow = this.db
+      .prepare(
+        `SELECT ext_id FROM session_messages
+         WHERE ext_id LIKE 'om_%' AND (content LIKE ? OR rich_meta LIKE ?)
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(likePattern, likePattern) as { ext_id?: string } | undefined;
+    if (smRow?.ext_id && smRow.ext_id.startsWith('om_')) {
+      return smRow.ext_id;
+    }
+    const ringRow = this.db
+      .prepare(
+        `SELECT ext_id FROM channel_ring_buffer
+         WHERE ext_id LIKE 'om_%' AND (content LIKE ? OR metadata LIKE ?)
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(likePattern, likePattern) as { ext_id?: string } | undefined;
+    if (ringRow?.ext_id && ringRow.ext_id.startsWith('om_')) {
+      return ringRow.ext_id;
+    }
+    return null;
+  }
+
+  /**
+   * Scans `session_messages` and `channel_ring_buffer` for `imageKey` in numeric `lark:<digits>`
+   * sessions so `LarkChatOpsSensor.downloadImageAttachment` can always resolve `(chatId, messageId)`.
+   */
+  findNumericMessageByImageKey(imageKey: string): { chatId: string; messageId: string } | null {
+    const clean = (imageKey ?? '').trim();
+    if (!clean || !/^[A-Za-z0-9_.-]{4,128}$/.test(clean)) return null;
+    const likePattern = `%${clean}%`;
+
+    const smRows = this.db
+      .prepare(
+        `SELECT session_key, ext_id FROM session_messages
+         WHERE session_key GLOB 'lark:[0-9]*'
+           AND ext_id GLOB '[0-9]*'
+           AND (content LIKE ? OR rich_meta LIKE ?)
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 10`,
+      )
+      .all(likePattern, likePattern) as Array<{ session_key?: string; ext_id?: string }>;
+    for (const row of smRows) {
+      const chatId = String(row.session_key ?? '').replace(/^lark:/, '').trim();
+      const messageId = String(row.ext_id ?? '').trim();
+      if (/^\d{6,}$/.test(chatId) && /^\d+$/.test(messageId)) {
+        return { chatId, messageId };
+      }
+    }
+
+    const ringRows = this.db
+      .prepare(
+        `SELECT channel_key, ext_id FROM channel_ring_buffer
+         WHERE channel_key GLOB 'lark:[0-9]*'
+           AND ext_id GLOB '[0-9]*'
+           AND (content LIKE ? OR metadata LIKE ?)
+         ORDER BY created_at DESC, id DESC
+         LIMIT 10`,
+      )
+      .all(likePattern, likePattern) as Array<{ channel_key?: string; ext_id?: string }>;
+    for (const row of ringRows) {
+      const chatId = String(row.channel_key ?? '').replace(/^lark:/, '').trim();
+      const messageId = String(row.ext_id ?? '').trim();
+      if (/^\d{6,}$/.test(chatId) && /^\d+$/.test(messageId)) {
+        return { chatId, messageId };
+      }
+    }
+
+    return null;
+  }
+
+  findNumericChatIdByMessageId(messageId: string): string | null {
+    const clean = (messageId ?? '').trim();
+    if (!/^\d+$/.test(clean)) return null;
+    const smRow = this.db
+      .prepare(
+        `SELECT session_key FROM session_messages
+         WHERE ext_id = ? AND session_key GLOB 'lark:[0-9]*'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(clean) as { session_key?: string } | undefined;
+    if (smRow?.session_key) {
+      const chatId = smRow.session_key.replace(/^lark:/, '').trim();
+      if (/^\d{6,}$/.test(chatId)) return chatId;
+    }
+    const ringRow = this.db
+      .prepare(
+        `SELECT channel_key FROM channel_ring_buffer
+         WHERE ext_id = ? AND channel_key GLOB 'lark:[0-9]*'
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(clean) as { channel_key?: string } | undefined;
+    if (ringRow?.channel_key) {
+      const chatId = ringRow.channel_key.replace(/^lark:/, '').trim();
+      if (/^\d{6,}$/.test(chatId)) return chatId;
+    }
+    return null;
+  }
+
+  hasChannelMessageExtId(sessionKey: string, extId: string): boolean {
+    if (!sessionKey || !extId) return false;
+    const smHit = this.db
+      .prepare('SELECT 1 AS hit FROM session_messages WHERE session_key = ? AND ext_id = ? LIMIT 1')
+      .get(sessionKey, extId) as { hit?: number } | undefined;
+    if (smHit?.hit) return true;
+    const ringHit = this.db
+      .prepare('SELECT 1 AS hit FROM channel_ring_buffer WHERE channel_key = ? AND ext_id = ? LIMIT 1')
+      .get(sessionKey, extId) as { hit?: number } | undefined;
+    return Boolean(ringHit?.hit);
+  }
+
+  /**
+   * Single-source Feishu migration: wipes legacy dual-written `lark:oc_*` rows across
+   * `sessions`, `session_messages`, `channel_ring_buffer`, `matters`, and `cursors`,
+   * preserving canonical numeric `lark:<digits>` sessions.
+   */
+  purgeLegacyOcLarkData(): { deletedSessions: number } {
+    return this.transaction(() => {
+      const sessRes = this.db
+        .prepare("DELETE FROM sessions WHERE session_key LIKE 'lark:oc_%'")
+        .run();
+      this.db
+        .prepare("DELETE FROM session_messages WHERE session_key LIKE 'lark:oc_%'")
+        .run();
+      this.db
+        .prepare("DELETE FROM channel_ring_buffer WHERE channel_key LIKE 'lark:oc_%'")
+        .run();
+      this.db
+        .prepare("DELETE FROM matters WHERE origin_session_key LIKE 'lark:oc_%'")
+        .run();
+      this.db
+        .prepare("DELETE FROM cursors WHERE source LIKE 'mirror:chat:oc_%'")
+        .run();
+      return { deletedSessions: Number(sessRes.changes ?? 0) };
+    });
+  }
+
+  private mapMatter(row: SqlRow): Matter {
+    return {
+      id: String(row.id),
+      origin_session_key: String(row.origin_session_key),
+      origin_title: String(row.origin_title ?? ''),
+      anchor_msg_id:
+        row.anchor_msg_id === null || row.anchor_msg_id === undefined ? null : String(row.anchor_msg_id),
+      sender_id:
+        row.sender_id === null || row.sender_id === undefined ? null : String(row.sender_id),
+      sender_name:
+        row.sender_name === null || row.sender_name === undefined ? null : String(row.sender_name),
+      is_vip: Number(row.is_vip ?? 0) !== 0,
+      kind: String(row.kind ?? 'reply') as MatterKind,
+      category: String(row.category ?? 'fact') as MatterCategory,
+      priority: String(row.priority ?? 'briefing') as Matter['priority'],
+      status: String(row.status ?? 'pending_approval') as MatterStatus,
+      delegation_tier_applied: String(row.delegation_tier_applied ?? 'approve') as DelegationMode,
+      redline_reasons: safeJsonParse<string[]>(row.redline_reasons, []),
+      countdown_ends_at:
+        row.countdown_ends_at === null || row.countdown_ends_at === undefined
+          ? null
+          : Number(row.countdown_ends_at),
+      title: String(row.title ?? ''),
+      judgment: String(row.judgment ?? ''),
+      confidence: Number(row.confidence ?? 0.75),
+      draft_text: String(row.draft_text ?? ''),
+      original_draft_text: String(row.original_draft_text ?? ''),
+      evidence: safeJsonParse<MatterEvidence[]>(row.evidence, []),
+      follow_up_plan: safeJsonParse<MatterPlanStep[]>(row.follow_up_plan, []),
+      excluded_memory_ids: safeJsonParse<string[]>(row.excluded_memory_ids, []),
+      recommended_action: (String(row.recommended_action ?? 'reply') as Matter['recommended_action']) || 'reply',
+      investigation_goal:
+        row.investigation_goal === null || row.investigation_goal === undefined
+          ? null
+          : String(row.investigation_goal),
+      investigation_repos: safeJsonParse<string[]>(row.investigation_repos, []),
+      investigation_report: safeJsonParse<Matter['investigation_report']>(row.investigation_report, null),
+      is_task: Number(row.is_task ?? 0) !== 0,
+      task_stage:
+        row.task_stage === null || row.task_stage === undefined
+          ? null
+          : (String(row.task_stage) as Matter['task_stage']),
+      task_steps: safeJsonParse<NonNullable<Matter['task_steps']>>(row.task_steps, []),
+      task_unread_count: Number(row.task_unread_count ?? 0) || 0,
+      external_task_id:
+        row.external_task_id === null || row.external_task_id === undefined
+          ? null
+          : String(row.external_task_id),
+      external_task_url:
+        row.external_task_url === null || row.external_task_url === undefined
+          ? null
+          : String(row.external_task_url),
+      autopilot_mode:
+        row.autopilot_mode === null || row.autopilot_mode === undefined
+          ? null
+          : String(row.autopilot_mode) === 'auto' || String(row.autopilot_mode) === 'autopilot'
+            ? 'auto'
+            : 'default',
+      autopilot_blocker: safeJsonParse<Matter['autopilot_blocker']>(row.autopilot_blocker, null),
+      autopilot_timeline: safeJsonParse<NonNullable<Matter['autopilot_timeline']>>(row.autopilot_timeline, []),
+      ppe_env:
+        row.ppe_env === null || row.ppe_env === undefined ? null : String(row.ppe_env),
+      chain: safeJsonParse<MatterChainNode[]>(row.chain, []),
+      scope_Dynamic_chips: safeJsonParse<MatterScopeChip[]>(row.scope_dynamic_chips, []),
+      ops: safeJsonParse<ExecutionOp[]>(row.ops, []),
+      payload_sha: String(row.payload_sha ?? ''),
+      ledger_id: row.ledger_id === null || row.ledger_id === undefined ? null : String(row.ledger_id),
+      can_undo: Number(row.can_undo ?? 0) !== 0,
+      seen_in_origin_at:
+        row.seen_in_origin_at === null || row.seen_in_origin_at === undefined
+          ? null
+          : Number(row.seen_in_origin_at),
+      seen_in_chief_at:
+        row.seen_in_chief_at === null || row.seen_in_chief_at === undefined
+          ? null
+          : Number(row.seen_in_chief_at),
+      resolved_via:
+        row.resolved_via === null || row.resolved_via === undefined ? null : String(row.resolved_via),
+      turn_id: row.turn_id === null || row.turn_id === undefined ? null : String(row.turn_id),
+      feishu_msg_id:
+        row.feishu_msg_id === null || row.feishu_msg_id === undefined ? null : String(row.feishu_msg_id),
+      updated_at: Number(row.updated_at ?? 0),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  upsertMatter(input: Omit<Matter, 'payload_sha'> & { payload_sha?: string }): Matter {
+    return this.transaction(() => {
+      const existing = this.getMatter(input.id);
+      const payloadSha =
+        input.payload_sha && input.payload_sha.trim()
+          ? input.payload_sha.trim()
+          : createHash('sha256')
+              .update(
+                JSON.stringify({
+                  id: input.id,
+                  origin_session_key: input.origin_session_key,
+                  kind: input.kind,
+                  category: input.category,
+                  draft_text: input.draft_text,
+                  ops: input.ops,
+                }),
+              )
+              .digest('hex')
+              .slice(0, 24);
+      const feishuMsgId =
+        input.feishu_msg_id !== undefined ? input.feishu_msg_id : (existing?.feishu_msg_id ?? null);
+      const senderId =
+        input.sender_id !== undefined ? input.sender_id : (existing?.sender_id ?? null);
+      const senderName =
+        input.sender_name !== undefined ? input.sender_name : (existing?.sender_name ?? null);
+      const isVip =
+        input.is_vip !== undefined ? (input.is_vip ? 1 : 0) : (existing?.is_vip ? 1 : 0);
+      const followUpPlan =
+        input.follow_up_plan !== undefined ? input.follow_up_plan : (existing?.follow_up_plan ?? []);
+      const excludedMemoryIds =
+        input.excluded_memory_ids !== undefined
+          ? input.excluded_memory_ids
+          : (existing?.excluded_memory_ids ?? []);
+      const recommendedAction =
+        input.recommended_action ?? existing?.recommended_action ?? 'reply';
+      const investigationGoal =
+        input.investigation_goal !== undefined
+          ? input.investigation_goal
+          : (existing?.investigation_goal ?? null);
+      const investigationRepos =
+        input.investigation_repos !== undefined
+          ? input.investigation_repos
+          : (existing?.investigation_repos ?? []);
+      const investigationReport =
+        input.investigation_report !== undefined
+          ? input.investigation_report
+          : (existing?.investigation_report ?? null);
+      const isTask =
+        input.is_task !== undefined ? (input.is_task ? 1 : 0) : (existing?.is_task ? 1 : 0);
+      const taskStage =
+        input.task_stage !== undefined ? input.task_stage : (existing?.task_stage ?? null);
+      const taskSteps =
+        input.task_steps !== undefined ? input.task_steps : (existing?.task_steps ?? []);
+      const taskUnreadCount =
+        input.task_unread_count !== undefined
+          ? input.task_unread_count
+          : (existing?.task_unread_count ?? 0);
+      const externalTaskId =
+        input.external_task_id !== undefined
+          ? input.external_task_id
+          : (existing?.external_task_id ?? null);
+      const externalTaskUrl =
+        input.external_task_url !== undefined
+          ? input.external_task_url
+          : (existing?.external_task_url ?? null);
+      const autopilotMode =
+        input.autopilot_mode !== undefined
+          ? input.autopilot_mode
+          : (existing?.autopilot_mode ?? null);
+      const autopilotBlocker =
+        input.autopilot_blocker !== undefined
+          ? input.autopilot_blocker
+          : (existing?.autopilot_blocker ?? null);
+      const autopilotTimeline =
+        input.autopilot_timeline !== undefined
+          ? input.autopilot_timeline
+          : (existing?.autopilot_timeline ?? []);
+      const ppeEnv =
+        input.ppe_env !== undefined ? input.ppe_env : (existing?.ppe_env ?? null);
+
+      this.db
+        .prepare(
+          `INSERT INTO matters (
+             id, origin_session_key, origin_title, anchor_msg_id, sender_id, sender_name, is_vip,
+             kind, category,
+             priority, status, delegation_tier_applied, redline_reasons,
+             countdown_ends_at, title, judgment, confidence, draft_text,
+             original_draft_text, evidence, follow_up_plan, excluded_memory_ids,
+             recommended_action, investigation_goal, investigation_repos, investigation_report,
+             is_task, task_stage, task_steps, task_unread_count, external_task_id, external_task_url,
+             autopilot_mode, autopilot_blocker, autopilot_timeline, ppe_env,
+             chain, scope_dynamic_chips, ops,
+             payload_sha, ledger_id, can_undo, seen_in_origin_at, seen_in_chief_at,
+             resolved_via, turn_id, feishu_msg_id, updated_at, created_at
+           ) VALUES (
+             ?, ?, ?, ?, ?, ?, ?,
+             ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?
+           )
+           ON CONFLICT(id) DO UPDATE SET
+             origin_session_key = excluded.origin_session_key,
+             origin_title = excluded.origin_title,
+             anchor_msg_id = excluded.anchor_msg_id,
+             sender_id = excluded.sender_id,
+             sender_name = excluded.sender_name,
+             is_vip = excluded.is_vip,
+             kind = excluded.kind,
+             category = excluded.category,
+             priority = excluded.priority,
+             status = excluded.status,
+             delegation_tier_applied = excluded.delegation_tier_applied,
+             redline_reasons = excluded.redline_reasons,
+             countdown_ends_at = excluded.countdown_ends_at,
+             title = excluded.title,
+             judgment = excluded.judgment,
+             confidence = excluded.confidence,
+             draft_text = excluded.draft_text,
+             original_draft_text = excluded.original_draft_text,
+             evidence = excluded.evidence,
+             follow_up_plan = excluded.follow_up_plan,
+             excluded_memory_ids = excluded.excluded_memory_ids,
+             recommended_action = excluded.recommended_action,
+             investigation_goal = excluded.investigation_goal,
+             investigation_repos = excluded.investigation_repos,
+             investigation_report = excluded.investigation_report,
+             is_task = excluded.is_task,
+             task_stage = excluded.task_stage,
+             task_steps = excluded.task_steps,
+             task_unread_count = excluded.task_unread_count,
+             external_task_id = excluded.external_task_id,
+             external_task_url = excluded.external_task_url,
+             autopilot_mode = excluded.autopilot_mode,
+             autopilot_blocker = excluded.autopilot_blocker,
+             autopilot_timeline = excluded.autopilot_timeline,
+             ppe_env = excluded.ppe_env,
+             chain = excluded.chain,
+             scope_dynamic_chips = excluded.scope_dynamic_chips,
+             ops = excluded.ops,
+             payload_sha = excluded.payload_sha,
+             ledger_id = excluded.ledger_id,
+             can_undo = excluded.can_undo,
+             seen_in_origin_at = excluded.seen_in_origin_at,
+             seen_in_chief_at = excluded.seen_in_chief_at,
+             resolved_via = excluded.resolved_via,
+             turn_id = excluded.turn_id,
+             feishu_msg_id = excluded.feishu_msg_id,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.id,
+          input.origin_session_key,
+          input.origin_title,
+          input.anchor_msg_id ?? null,
+          senderId,
+          senderName,
+          isVip,
+          input.kind,
+          input.category,
+          input.priority,
+          input.status,
+          input.delegation_tier_applied,
+          JSON.stringify(input.redline_reasons ?? []),
+          input.countdown_ends_at ?? null,
+          input.title,
+          input.judgment,
+          input.confidence,
+          input.draft_text,
+          input.original_draft_text,
+          JSON.stringify(input.evidence ?? []),
+          JSON.stringify(followUpPlan),
+          JSON.stringify(excludedMemoryIds),
+          recommendedAction,
+          investigationGoal,
+          JSON.stringify(investigationRepos),
+          investigationReport ? JSON.stringify(investigationReport) : null,
+          isTask,
+          taskStage,
+          JSON.stringify(taskSteps),
+          taskUnreadCount,
+          externalTaskId,
+          externalTaskUrl,
+          autopilotMode,
+          autopilotBlocker ? JSON.stringify(autopilotBlocker) : null,
+          JSON.stringify(autopilotTimeline),
+          ppeEnv,
+          JSON.stringify(input.chain ?? []),
+          JSON.stringify(input.scope_Dynamic_chips ?? []),
+          JSON.stringify(input.ops ?? []),
+          payloadSha,
+          input.ledger_id ?? null,
+          input.can_undo ? 1 : 0,
+          input.seen_in_origin_at ?? null,
+          input.seen_in_chief_at ?? null,
+          input.resolved_via ?? null,
+          input.turn_id ?? null,
+          feishuMsgId,
+          input.updated_at,
+          existing?.created_at ?? input.created_at,
+        );
+
+      this.recomputeSessionStats(input.origin_session_key, input.updated_at);
+      this.recomputeSessionStats('chief', input.updated_at);
+      return this.getMatter(input.id)!;
+    });
+  }
+
+  /** v7.0: Returns the active persistent Problem-Solving Task (`is_task=1`, `task_stage!='resolved'`) for a session, if any. */
+  findActiveTaskForSession(sessionKey: string): Matter | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM matters
+         WHERE origin_session_key = ?
+           AND is_task = 1
+           AND (task_stage IS NULL OR task_stage != 'resolved')
+           AND status != 'dismissed'
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .get(sessionKey) as SqlRow | undefined;
+    return row ? this.mapMatter(row) : null;
+  }
+
+  getMatter(id: string): Matter | null {
+    const row = this.db.prepare('SELECT * FROM matters WHERE id = ?').get(id) as SqlRow | undefined;
+    return row ? this.mapMatter(row) : null;
+  }
+
+  getMatterByLedgerId(ledgerId: string): Matter | null {
+    const row = this.db
+      .prepare('SELECT * FROM matters WHERE ledger_id = ? LIMIT 1')
+      .get(ledgerId) as SqlRow | undefined;
+    return row ? this.mapMatter(row) : null;
+  }
+
+  getMatterByFeishuMsgId(feishuMsgId: string): Matter | null {
+    if (!feishuMsgId) return null;
+    const row = this.db
+      .prepare('SELECT * FROM matters WHERE feishu_msg_id = ? LIMIT 1')
+      .get(feishuMsgId) as SqlRow | undefined;
+    return row ? this.mapMatter(row) : null;
+  }
+
+  /**
+   * Atomically transitions a Matter's status ONLY if its current status is in `expectedStatuses`.
+   * Prevents TOCTOU races between 60s countdown auto-execution and user `intercept`!
+   */
+  transitionMatterStatusCAS(
+    id: string,
+    expectedStatuses: MatterStatus[],
+    nextStatus: MatterStatus,
+    patch: { countdown_ends_at?: number | null; resolved_via?: string | null; updated_at?: number } = {},
+  ): Matter | null {
+    if (expectedStatuses.length === 0) return null;
+    return this.transaction(() => {
+      const ts = patch.updated_at ?? Date.now();
+      const placeholders = expectedStatuses.map(() => '?').join(', ');
+      const sets = ['status = ?', 'updated_at = ?'];
+      const params: SQLInputValue[] = [nextStatus, ts];
+      if (patch.countdown_ends_at !== undefined) {
+        sets.push('countdown_ends_at = ?');
+        params.push(patch.countdown_ends_at);
+      }
+      if (patch.resolved_via !== undefined) {
+        sets.push('resolved_via = ?');
+        params.push(patch.resolved_via);
+      }
+      params.push(id, ...expectedStatuses);
+      const res = this.db
+        .prepare(`UPDATE matters SET ${sets.join(', ')} WHERE id = ? AND status IN (${placeholders})`)
+        .run(...params);
+      if (Number(res.changes ?? 0) === 0) {
+        return null;
+      }
+      const updated = this.getMatter(id);
+      if (updated) {
+        this.recomputeSessionStats(updated.origin_session_key, ts);
+        this.recomputeSessionStats('chief', ts);
+      }
+      return updated;
+    });
+  }
+
+  listMatters(
+    opts: { sessionKey?: string; statuses?: MatterStatus[]; limit?: number } = {},
+  ): Matter[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (opts.sessionKey) {
+      clauses.push('origin_session_key = ?');
+      params.push(opts.sessionKey);
+    }
+    if (opts.statuses && opts.statuses.length > 0) {
+      clauses.push(`status IN (${opts.statuses.map(() => '?').join(', ')})`);
+      params.push(...opts.statuses);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 200));
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM matters ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params) as SqlRow[];
+    return rows.map((r) => this.mapMatter(r));
+  }
+
+  listOpenMatters(limit = 200): Matter[] {
+    return this.listMatters({
+      statuses: ['investigating', 'pending_approval', 'delayed_countdown', 'executing', 'intercepted'],
+      limit,
+    });
+  }
+
+  listDueDelayedMatters(nowMs: number = Date.now()): Matter[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM matters
+         WHERE status = 'delayed_countdown'
+           AND countdown_ends_at IS NOT NULL
+           AND countdown_ends_at <= ?
+         ORDER BY countdown_ends_at ASC`,
+      )
+      .all(nowMs) as SqlRow[];
+    return rows.map((r) => this.mapMatter(r));
+  }
+
+  listActiveDelayedMatters(): Matter[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM matters
+         WHERE status = 'delayed_countdown'
+           AND countdown_ends_at IS NOT NULL
+         ORDER BY countdown_ends_at ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map((r) => this.mapMatter(r));
+  }
+
+  markMattersSeenInOrigin(sessionKey: string, ts: number = Date.now()): Matter[] {
+    return this.transaction(() => {
+      const openRows = this.db
+        .prepare(
+          `SELECT id FROM matters
+           WHERE origin_session_key = ?
+             AND seen_in_origin_at IS NULL
+             AND status IN ('investigating', 'pending_approval', 'delayed_countdown', 'intercepted', 'sent')`,
+        )
+        .all(sessionKey) as SqlRow[];
+      if (openRows.length === 0) return [];
+      const stmt = this.db.prepare('UPDATE matters SET seen_in_origin_at = ? WHERE id = ?');
+      const updated: Matter[] = [];
+      for (const r of openRows) {
+        const id = String(r.id);
+        stmt.run(ts, id);
+        const m = this.getMatter(id);
+        if (m) updated.push(m);
+      }
+      return updated;
+    });
+  }
+
+  markMattersSeenInChief(matterIds: string[], ts: number = Date.now()): void {
+    if (matterIds.length === 0) return;
+    this.transaction(() => {
+      const stmt = this.db.prepare(
+        'UPDATE matters SET seen_in_chief_at = COALESCE(seen_in_chief_at, ?) WHERE id = ?',
+      );
+      for (const id of matterIds) {
+        stmt.run(ts, id);
+      }
+    });
+  }
+
+  attachMatterFeishuMessage(matterId: string, feishuMsgId: string): Matter | null {
+    this.db
+      .prepare('UPDATE matters SET feishu_msg_id = ? WHERE id = ?')
+      .run(feishuMsgId, matterId);
+    return this.getMatter(matterId);
+  }
+
+  private mapDelegationRule(row: SqlRow): DelegationRule {
+    return {
+      id: String(row.id),
+      scope_type: String(row.scope_type) as DelegationRule['scope_type'],
+      scope_target: String(row.scope_target),
+      category:
+        row.category === null || row.category === undefined || String(row.category) === ''
+          ? null
+          : (String(row.category) as MatterCategory),
+      mode: String(row.mode ?? 'approve') as DelegationMode,
+      delay_seconds: Number(row.delay_seconds ?? 60),
+      label: String(row.label ?? ''),
+      note: typeof row.note === 'string' && row.note ? row.note : undefined,
+      enabled: Number(row.enabled ?? 1) !== 0,
+      created_at: Number(row.created_at ?? 0),
+      updated_at: Number(row.updated_at ?? 0),
+    };
+  }
+
+  upsertDelegationRule(input: DelegationRuleInput, ts: number = Date.now()): DelegationRule {
+    return this.transaction(() => {
+      const normalizedCat = input.category ?? null;
+      let ruleId = input.id?.trim();
+      if (!ruleId) {
+        const existingRow = this.db
+          .prepare(
+            `SELECT id FROM delegation_rules
+             WHERE scope_type = ? AND scope_target = ? AND COALESCE(category, '') = COALESCE(?, '')
+             LIMIT 1`,
+          )
+          .get(input.scope_type, input.scope_target, normalizedCat) as SqlRow | undefined;
+        ruleId = existingRow ? String(existingRow.id) : `dr_${randomUUID().slice(0, 10)}`;
+      }
+      const existingRowFull = this.db
+        .prepare('SELECT * FROM delegation_rules WHERE id = ?')
+        .get(ruleId) as SqlRow | undefined;
+      const existing = existingRowFull ? this.mapDelegationRule(existingRowFull) : null;
+      const rawDelay =
+        input.delay_seconds !== undefined
+          ? input.delay_seconds
+          : (existing?.delay_seconds ?? 60);
+      const delaySeconds = Math.max(5, Math.min(600, Math.round(rawDelay)));
+      const label =
+        input.label?.trim() ||
+        existing?.label ||
+        `${input.scope_type}:${input.scope_target}${normalizedCat ? ` (${normalizedCat})` : ''} -> ${input.mode}`;
+      const note =
+        input.note !== undefined ? input.note.trim() : (existing?.note ?? '');
+      const enabled =
+        input.enabled !== undefined
+          ? (input.enabled ? 1 : 0)
+          : (existing ? (existing.enabled ? 1 : 0) : 1);
+
+      this.db
+        .prepare(
+          `INSERT INTO delegation_rules (
+             id, scope_type, scope_target, category, mode, delay_seconds,
+             label, note, enabled, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             scope_type = excluded.scope_type,
+             scope_target = excluded.scope_target,
+             category = excluded.category,
+             mode = excluded.mode,
+             delay_seconds = excluded.delay_seconds,
+             label = excluded.label,
+             note = excluded.note,
+             enabled = excluded.enabled,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          ruleId,
+          input.scope_type,
+          input.scope_target,
+          normalizedCat,
+          input.mode,
+          delaySeconds,
+          label,
+          note,
+          enabled,
+          existing ? existing.created_at : ts,
+          ts,
+        );
+
+      if (input.scope_type === 'session' && !normalizedCat && enabled === 1) {
+        const sess = this.getSession(input.scope_target);
+        if (sess) {
+          this.db
+            .prepare('UPDATE sessions SET delegation_mode = ?, updated_at = ? WHERE session_key = ?')
+            .run(input.mode, ts, input.scope_target);
+        }
+      }
+
+      const row = this.db
+        .prepare('SELECT * FROM delegation_rules WHERE id = ?')
+        .get(ruleId) as SqlRow;
+      return this.mapDelegationRule(row);
+    });
+  }
+
+  deleteDelegationRule(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM delegation_rules WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  listDelegationRules(opts: { enabledOnly?: boolean } = {}): DelegationRule[] {
+    const rows = (
+      opts.enabledOnly
+        ? this.db
+            .prepare('SELECT * FROM delegation_rules WHERE enabled = 1 ORDER BY updated_at DESC')
+            .all()
+        : this.db.prepare('SELECT * FROM delegation_rules ORDER BY updated_at DESC').all()
+    ) as SqlRow[];
+    return rows.map((r) => this.mapDelegationRule(r));
+  }
+
+  getGlobalAutopilotMode(nowMs: number = Date.now()): AutopilotMode {
+    const pause = this.getGlobalPause(nowMs);
+    if (pause.paused) return 'default';
+    const row = this.db
+      .prepare("SELECT v FROM user_state WHERE k = 'global_autopilot_mode'")
+      .get() as SqlRow | undefined;
+    const raw = typeof row?.v === 'string' ? row.v.trim() : '';
+    if (raw === 'auto' || raw === 'autopilot') {
+      return 'auto';
+    }
+    return 'default';
+  }
+
+  setGlobalAutopilotMode(mode: AutopilotMode, nowMs: number = Date.now()): AutopilotMode {
+    const normalized: AutopilotMode = mode === 'auto' ? 'auto' : 'default';
+    const stmt = this.db.prepare(
+      `INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v, at = excluded.at`,
+    );
+    stmt.run('global_autopilot_mode', normalized, nowMs);
+    // Sync legacy global_pause flag: `default` = ask before acting externally (like before), `auto` = AI advances except sensitive redlines
+    this.setGlobalPause(normalized === 'default', null, nowMs);
+    return normalized;
+  }
+
+  getGlobalPause(nowMs: number = Date.now()): GlobalPauseState {
+    const pRow = this.db
+      .prepare("SELECT v FROM user_state WHERE k = 'global_pause_paused'")
+      .get() as SqlRow | undefined;
+    const uRow = this.db
+      .prepare("SELECT v FROM user_state WHERE k = 'global_pause_until'")
+      .get() as SqlRow | undefined;
+    const paused = pRow?.v === 'true';
+    const untilRaw = uRow?.v ? Number(uRow.v) : null;
+    const until = untilRaw !== null && Number.isFinite(untilRaw) && untilRaw > 0 ? untilRaw : null;
+    if (paused && until !== null && until <= nowMs) {
+      this.setGlobalPause(false, null, nowMs);
+      return { paused: false, until: null };
+    }
+    return { paused, until: paused ? until : null };
+  }
+
+  setGlobalPause(
+    paused: boolean,
+    until: number | null = null,
+    ts: number = Date.now(),
+  ): GlobalPauseState {
+    const effectiveUntil = paused ? until : null;
+    this.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO user_state (k, v, at) VALUES (?, ?, ?)
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v, at = excluded.at`,
+      );
+      stmt.run('global_pause_paused', paused ? 'true' : 'false', ts);
+      stmt.run('global_pause_until', effectiveUntil !== null ? String(effectiveUntil) : '', ts);
+    });
+    return { paused, until: effectiveUntil };
+  }
+
+  private mapTraceEvent(row: SqlRow): TraceEvent {
+    return {
+      id: Number(row.id),
+      turn_id: String(row.turn_id),
+      session_key: String(row.session_key),
+      matter_id: row.matter_id === null || row.matter_id === undefined ? null : String(row.matter_id),
+      seq: Number(row.seq ?? 0),
+      kind: String(row.kind) as TraceEventKind,
+      title: row.title === null || row.title === undefined ? undefined : String(row.title),
+      content: row.content === null || row.content === undefined ? undefined : String(row.content),
+      tool_name: row.tool_name === null || row.tool_name === undefined ? undefined : String(row.tool_name),
+      command: row.command === null || row.command === undefined ? undefined : String(row.command),
+      exit_code: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
+      duration_ms:
+        row.duration_ms === null || row.duration_ms === undefined ? null : Number(row.duration_ms),
+      confidence:
+        row.confidence === null || row.confidence === undefined ? null : Number(row.confidence),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  appendTraceEvent(ev: Omit<TraceEvent, 'id' | 'seq'> & { seq?: number }): TraceEvent {
+    return this.transaction(() => {
+      let seq = ev.seq;
+      if (seq === undefined) {
+        const maxRow = this.db
+          .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM trace_events WHERE turn_id = ?')
+          .get(ev.turn_id) as SqlRow | undefined;
+        seq = Number(maxRow?.max_seq ?? 0) + 1;
+      }
+      const res = this.db
+        .prepare(
+          `INSERT INTO trace_events (
+             turn_id, session_key, matter_id, seq, kind, title, content,
+             tool_name, command, exit_code, duration_ms, confidence, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          ev.turn_id,
+          ev.session_key,
+          ev.matter_id ?? null,
+          seq,
+          ev.kind,
+          ev.title ?? null,
+          ev.content ?? null,
+          ev.tool_name ?? null,
+          ev.command ?? null,
+          ev.exit_code ?? null,
+          ev.duration_ms ?? null,
+          ev.confidence ?? null,
+          ev.created_at,
+        );
+      return {
+        ...ev,
+        id: Number(res.lastInsertRowid),
+        seq,
+      };
+    });
+  }
+
+  listTraceEventsByTurn(turnId: string): TraceEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM trace_events WHERE turn_id = ? ORDER BY seq ASC, id ASC')
+      .all(turnId) as SqlRow[];
+    return rows.map((r) => this.mapTraceEvent(r));
+  }
+
+  listRecentTracesBySession(sessionKey: string, limit = 200): Record<string, TraceEvent[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM trace_events
+         WHERE session_key = ?
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(sessionKey, Math.max(1, Math.min(1000, limit))) as SqlRow[];
+    const byTurn: Record<string, TraceEvent[]> = {};
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const ev = this.mapTraceEvent(rows[i]!);
+      if (!byTurn[ev.turn_id]) byTurn[ev.turn_id] = [];
+      byTurn[ev.turn_id]!.push(ev);
+    }
+    return byTurn;
+  }
+
+  // ─── AIU-SPY 3.0: A2UI Message State, Ring Buffer, Connectors, Live Watchers, Autonomy & Knowledge ───
+
+  updateSessionMessageRichMeta(
+    messageId: string,
+    updater: (prev: SessionMessageRichMeta) => SessionMessageRichMeta,
+  ): SessionMessage | null {
+    return this.transaction(() => {
+      const existing = this.getSessionMessage(messageId);
+      if (!existing) return null;
+      const nextMeta = updater(existing.rich_meta);
+      this.db
+        .prepare('UPDATE session_messages SET rich_meta = ? WHERE id = ?')
+        .run(JSON.stringify(nextMeta), messageId);
+      return this.getSessionMessage(messageId);
+    });
+  }
+
+  updateA2UIActionButtonState(
+    messageId: string,
+    actionId: string,
+    state: 'idle' | 'loading' | 'done' | 'disabled',
+  ): SessionMessage | null {
+    return this.updateSessionMessageRichMeta(messageId, (prev) => {
+      if (!prev.a2ui || !Array.isArray(prev.a2ui.actions)) return prev;
+      return {
+        ...prev,
+        a2ui: {
+          ...prev.a2ui,
+          actions: prev.a2ui.actions.map((btn) =>
+            btn.id === actionId ? { ...btn, state } : btn,
+          ),
+        },
+      };
+    });
+  }
+
+  private mapChannelRingMessage(row: SqlRow): ChannelRingMessage {
+    return {
+      id: Number(row.id),
+      channel_key: String(row.channel_key),
+      ext_id: String(row.ext_id),
+      sender_id: row.sender_id === null || row.sender_id === undefined ? null : String(row.sender_id),
+      sender_name: row.sender_name === null || row.sender_name === undefined ? null : String(row.sender_name),
+      sender_type: row.sender_type === null || row.sender_type === undefined ? null : String(row.sender_type),
+      content: String(row.content ?? ''),
+      is_self: Number(row.is_self ?? 0) !== 0,
+      is_at_me: Number(row.is_at_me ?? 0) !== 0,
+      reply_to_ext_id:
+        row.reply_to_ext_id === null || row.reply_to_ext_id === undefined
+          ? null
+          : String(row.reply_to_ext_id),
+      metadata: safeJsonParse<Record<string, unknown>>(row.metadata, {}),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  /**
+   * Inserts a message into `channel_ring_buffer` and atomically prunes older rows for the same
+   * `channel_key` so storage NEVER exceeds `maxPerChannel` (default 80) rows per channel!
+   */
+  pushChannelRingMessage(
+    msg: Omit<ChannelRingMessage, 'id' | 'metadata'> & { metadata?: Record<string, unknown> },
+    maxPerChannel = 80,
+  ): { entry: ChannelRingMessage; inserted: boolean; pruned: number } {
+    const cap = Math.max(1, Math.min(500, Math.floor(maxPerChannel)));
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT id FROM channel_ring_buffer WHERE channel_key = ? AND ext_id = ?')
+        .get(msg.channel_key, msg.ext_id) as SqlRow | undefined;
+
+      this.db
+        .prepare(
+          `INSERT INTO channel_ring_buffer (
+             channel_key, ext_id, sender_id, sender_name, sender_type, content,
+             is_self, is_at_me, reply_to_ext_id, metadata, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(channel_key, ext_id) DO UPDATE SET
+             sender_id = excluded.sender_id,
+             sender_name = excluded.sender_name,
+             sender_type = excluded.sender_type,
+             content = excluded.content,
+             is_self = excluded.is_self,
+             is_at_me = excluded.is_at_me,
+             reply_to_ext_id = excluded.reply_to_ext_id,
+             metadata = excluded.metadata,
+             created_at = excluded.created_at`,
+        )
+        .run(
+          msg.channel_key,
+          msg.ext_id,
+          msg.sender_id ?? null,
+          msg.sender_name ?? null,
+          msg.sender_type ?? null,
+          msg.content,
+          msg.is_self ? 1 : 0,
+          msg.is_at_me ? 1 : 0,
+          msg.reply_to_ext_id ?? null,
+          JSON.stringify(msg.metadata ?? {}),
+          msg.created_at,
+        );
+
+      const pruneRes = this.db
+        .prepare(
+          `DELETE FROM channel_ring_buffer
+           WHERE channel_key = ?
+             AND id NOT IN (
+               SELECT id FROM channel_ring_buffer
+               WHERE channel_key = ?
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?
+             )`,
+        )
+        .run(msg.channel_key, msg.channel_key, cap);
+
+      const savedRow = this.db
+        .prepare('SELECT * FROM channel_ring_buffer WHERE channel_key = ? AND ext_id = ?')
+        .get(msg.channel_key, msg.ext_id) as SqlRow | undefined;
+
+      const entry: ChannelRingMessage = savedRow
+        ? this.mapChannelRingMessage(savedRow)
+        : {
+            ...msg,
+            metadata: msg.metadata ?? {},
+          };
+      return {
+        entry,
+        inserted: !existing,
+        pruned: Number(pruneRes.changes ?? 0),
+      };
+    });
+  }
+
+  listChannelRingMessages(channelKey: string, limit = 80): ChannelRingMessage[] {
+    const cap = Math.max(1, Math.min(500, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM channel_ring_buffer
+         WHERE channel_key = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(channelKey, cap) as SqlRow[];
+    const out: ChannelRingMessage[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      out.push(this.mapChannelRingMessage(rows[i]!));
+    }
+    return out;
+  }
+
+  countChannelRingMessages(channelKey?: string): number {
+    const row = (
+      channelKey
+        ? this.db
+            .prepare('SELECT COUNT(*) AS cnt FROM channel_ring_buffer WHERE channel_key = ?')
+            .get(channelKey)
+        : this.db.prepare('SELECT COUNT(*) AS cnt FROM channel_ring_buffer').get()
+    ) as SqlRow | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  private mapPlatformConnector(row: SqlRow): PlatformConnector {
+    return {
+      id: String(row.id),
+      kind: String(row.kind) as PlatformConnectorKind,
+      name: String(row.name ?? ''),
+      enabled: Number(row.enabled ?? 0) !== 0,
+      config: safeJsonParse<Record<string, unknown>>(row.config, {}),
+      cursor_value: String(row.cursor_value ?? ''),
+      base_interval_s: Number(row.base_interval_s ?? 60),
+      current_interval_s: Number(row.current_interval_s ?? 60),
+      consecutive_empty: Number(row.consecutive_empty ?? 0),
+      last_polled_at:
+        row.last_polled_at === null || row.last_polled_at === undefined
+          ? null
+          : Number(row.last_polled_at),
+      last_hit_at:
+        row.last_hit_at === null || row.last_hit_at === undefined ? null : Number(row.last_hit_at),
+      next_poll_at: Number(row.next_poll_at ?? 0),
+      last_error: row.last_error === null || row.last_error === undefined ? null : String(row.last_error),
+      route_session_key: String(row.route_session_key ?? 'chief'),
+      created_at: Number(row.created_at ?? 0),
+      updated_at: Number(row.updated_at ?? 0),
+    };
+  }
+
+  upsertPlatformConnector(
+    input: Partial<PlatformConnector> & { id?: string; kind: PlatformConnectorKind; name?: string },
+    ts: number = Date.now(),
+  ): PlatformConnector {
+    return this.transaction(() => {
+      const id = input.id?.trim() || `conn_${input.kind}_${randomUUID().slice(0, 8)}`;
+      const existing = this.getPlatformConnector(id);
+      const baseInterval = Math.max(
+        10,
+        Math.min(3600, Math.round(input.base_interval_s ?? existing?.base_interval_s ?? 120)),
+      );
+      const currentInterval = Math.max(
+        10,
+        Math.min(
+          baseInterval * 4,
+          Math.round(input.current_interval_s ?? existing?.current_interval_s ?? baseInterval),
+        ),
+      );
+      const mergedConfig = {
+        ...(existing?.config ?? {}),
+        ...(input.config ?? {}),
+      };
+      this.db
+        .prepare(
+          `INSERT INTO platform_connectors (
+             id, kind, name, enabled, config, cursor_value, base_interval_s, current_interval_s,
+             consecutive_empty, last_polled_at, last_hit_at, next_poll_at, last_error,
+             route_session_key, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             kind = excluded.kind,
+             name = excluded.name,
+             enabled = excluded.enabled,
+             config = excluded.config,
+             cursor_value = excluded.cursor_value,
+             base_interval_s = excluded.base_interval_s,
+             current_interval_s = excluded.current_interval_s,
+             consecutive_empty = excluded.consecutive_empty,
+             last_polled_at = excluded.last_polled_at,
+             last_hit_at = excluded.last_hit_at,
+             next_poll_at = excluded.next_poll_at,
+             last_error = excluded.last_error,
+             route_session_key = excluded.route_session_key,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          id,
+          input.kind,
+          input.name?.trim() || existing?.name || input.kind,
+          input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ? 1 : 0),
+          JSON.stringify(mergedConfig),
+          input.cursor_value !== undefined ? input.cursor_value : (existing?.cursor_value ?? ''),
+          baseInterval,
+          currentInterval,
+          input.consecutive_empty ?? existing?.consecutive_empty ?? 0,
+          input.last_polled_at !== undefined ? input.last_polled_at : (existing?.last_polled_at ?? null),
+          input.last_hit_at !== undefined ? input.last_hit_at : (existing?.last_hit_at ?? null),
+          input.next_poll_at !== undefined ? input.next_poll_at : (existing?.next_poll_at ?? 0),
+          input.last_error !== undefined ? input.last_error : (existing?.last_error ?? null),
+          input.route_session_key ?? existing?.route_session_key ?? 'chief',
+          existing?.created_at ?? ts,
+          ts,
+        );
+      return this.getPlatformConnector(id)!;
+    });
+  }
+
+  getPlatformConnector(id: string): PlatformConnector | null {
+    const row = this.db
+      .prepare('SELECT * FROM platform_connectors WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapPlatformConnector(row) : null;
+  }
+
+  findPlatformConnectorByKind(kind: PlatformConnectorKind): PlatformConnector | null {
+    const row = this.db
+      .prepare('SELECT * FROM platform_connectors WHERE kind = ? ORDER BY created_at ASC LIMIT 1')
+      .get(kind) as SqlRow | undefined;
+    return row ? this.mapPlatformConnector(row) : null;
+  }
+
+  listPlatformConnectors(opts: { enabledOnly?: boolean } = {}): PlatformConnector[] {
+    const rows = (
+      opts.enabledOnly
+        ? this.db
+            .prepare('SELECT * FROM platform_connectors WHERE enabled = 1 ORDER BY created_at ASC')
+            .all()
+        : this.db
+            .prepare('SELECT * FROM platform_connectors ORDER BY enabled DESC, created_at ASC')
+            .all()
+    ) as SqlRow[];
+    return rows.map((r) => this.mapPlatformConnector(r));
+  }
+
+  deletePlatformConnector(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM platform_connectors WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapLiveWatcher(row: SqlRow): LiveWatcher {
+    const status = String(row.status ?? 'active') as LiveWatcherStatus;
+    const rawStage = row.stage ? String(row.stage) : '';
+    const defaultStage: LiveWatcherStage =
+      status === 'cancelled'
+        ? 'done'
+        : status === 'triggered' || status === 'expired'
+          ? 'needs_you'
+          : 'waiting';
+    const stage: LiveWatcherStage =
+      rawStage === 'waiting' ||
+      rawStage === 'investigating' ||
+      rawStage === 'needs_you' ||
+      rawStage === 'done'
+        ? rawStage
+        : defaultStage;
+    return {
+      id: String(row.id),
+      title: String(row.title ?? ''),
+      origin: String(row.origin ?? 'user_explicit') as LiveWatcherOrigin,
+      source_kind: String(row.source_kind ?? 'any') as LiveWatcherSourceKind,
+      target_chat_id:
+        row.target_chat_id === null || row.target_chat_id === undefined ? null : String(row.target_chat_id),
+      target_sender_id:
+        row.target_sender_id === null || row.target_sender_id === undefined
+          ? null
+          : String(row.target_sender_id),
+      target_sender_name:
+        row.target_sender_name === null || row.target_sender_name === undefined
+          ? null
+          : String(row.target_sender_name),
+      match_keywords: safeJsonParse<string[]>(row.match_keywords, []),
+      condition_desc: String(row.condition_desc ?? ''),
+      on_match_action: String(row.on_match_action ?? 'notify') as LiveWatcherAction,
+      action_prompt:
+        row.action_prompt === null || row.action_prompt === undefined ? null : String(row.action_prompt),
+      route_session_key: String(row.route_session_key ?? 'chief'),
+      status,
+      stage,
+      progress_note:
+        row.progress_note === null || row.progress_note === undefined ? null : String(row.progress_note),
+      matter_id: row.matter_id === null || row.matter_id === undefined ? null : String(row.matter_id),
+      deadline_at:
+        row.deadline_at === null || row.deadline_at === undefined ? null : Number(row.deadline_at),
+      triggered_at:
+        row.triggered_at === null || row.triggered_at === undefined ? null : Number(row.triggered_at),
+      trigger_summary:
+        row.trigger_summary === null || row.trigger_summary === undefined
+          ? null
+          : String(row.trigger_summary),
+      created_at: Number(row.created_at ?? 0),
+      updated_at: Number(row.updated_at ?? 0),
+    };
+  }
+
+  upsertLiveWatcher(
+    input: Partial<LiveWatcher> & { id?: string; title?: string },
+    ts: number = Date.now(),
+  ): LiveWatcher {
+    return this.transaction(() => {
+      const id = input.id?.trim() || `w_${randomUUID().slice(0, 10)}`;
+      const existing = this.getLiveWatcher(id);
+      const keywords = Array.isArray(input.match_keywords)
+        ? [...new Set(input.match_keywords.map((k) => k.trim()).filter(Boolean))]
+        : (existing?.match_keywords ?? []);
+      const nextStatus: LiveWatcherStatus = input.status ?? existing?.status ?? 'active';
+      const derivedStage: LiveWatcherStage =
+        nextStatus === 'cancelled'
+          ? 'done'
+          : nextStatus === 'triggered' || nextStatus === 'expired'
+            ? 'needs_you'
+            : 'waiting';
+      const nextStage: LiveWatcherStage =
+        input.stage ?? (input.status && input.status !== existing?.status ? derivedStage : (existing?.stage ?? derivedStage));
+      this.db
+        .prepare(
+          `INSERT INTO live_watchers (
+             id, title, origin, source_kind, target_chat_id, target_sender_id, target_sender_name,
+             match_keywords, condition_desc, on_match_action, action_prompt, route_session_key,
+             status, stage, progress_note, matter_id, deadline_at, triggered_at, trigger_summary, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             origin = excluded.origin,
+             source_kind = excluded.source_kind,
+             target_chat_id = excluded.target_chat_id,
+             target_sender_id = excluded.target_sender_id,
+             target_sender_name = excluded.target_sender_name,
+             match_keywords = excluded.match_keywords,
+             condition_desc = excluded.condition_desc,
+             on_match_action = excluded.on_match_action,
+             action_prompt = excluded.action_prompt,
+             route_session_key = excluded.route_session_key,
+             status = excluded.status,
+             stage = excluded.stage,
+             progress_note = excluded.progress_note,
+             matter_id = excluded.matter_id,
+             deadline_at = excluded.deadline_at,
+             triggered_at = excluded.triggered_at,
+             trigger_summary = excluded.trigger_summary,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          id,
+          input.title?.trim() || existing?.title || '未命名盯盘',
+          input.origin ?? existing?.origin ?? 'user_explicit',
+          input.source_kind ?? existing?.source_kind ?? 'any',
+          input.target_chat_id !== undefined ? input.target_chat_id : (existing?.target_chat_id ?? null),
+          input.target_sender_id !== undefined ? input.target_sender_id : (existing?.target_sender_id ?? null),
+          input.target_sender_name !== undefined
+            ? input.target_sender_name
+            : (existing?.target_sender_name ?? null),
+          JSON.stringify(keywords),
+          input.condition_desc !== undefined ? input.condition_desc : (existing?.condition_desc ?? ''),
+          input.on_match_action ?? existing?.on_match_action ?? 'notify',
+          input.action_prompt !== undefined ? input.action_prompt : (existing?.action_prompt ?? null),
+          input.route_session_key ?? existing?.route_session_key ?? 'chief',
+          nextStatus,
+          nextStage,
+          input.progress_note !== undefined ? input.progress_note : (existing?.progress_note ?? null),
+          input.matter_id !== undefined ? input.matter_id : (existing?.matter_id ?? null),
+          input.deadline_at !== undefined ? input.deadline_at : (existing?.deadline_at ?? null),
+          input.triggered_at !== undefined ? input.triggered_at : (existing?.triggered_at ?? null),
+          input.trigger_summary !== undefined ? input.trigger_summary : (existing?.trigger_summary ?? null),
+          existing?.created_at ?? ts,
+          ts,
+        );
+      return this.getLiveWatcher(id)!;
+    });
+  }
+
+  getLiveWatcher(id: string): LiveWatcher | null {
+    const row = this.db
+      .prepare('SELECT * FROM live_watchers WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapLiveWatcher(row) : null;
+  }
+
+  listLiveWatchers(opts: { statuses?: LiveWatcherStatus[]; limit?: number } = {}): LiveWatcher[] {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 200));
+    const rows = (
+      opts.statuses && opts.statuses.length > 0
+        ? this.db
+            .prepare(
+              `SELECT * FROM live_watchers
+               WHERE status IN (${opts.statuses.map(() => '?').join(', ')})
+               ORDER BY updated_at DESC
+               LIMIT ?`,
+            )
+            .all(...opts.statuses, limit)
+        : this.db
+            .prepare('SELECT * FROM live_watchers ORDER BY updated_at DESC LIMIT ?')
+            .all(limit)
+    ) as SqlRow[];
+    return rows.map((r) => this.mapLiveWatcher(r));
+  }
+
+  deleteLiveWatcher(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM live_watchers WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapAutonomyRule(row: SqlRow): AutonomyRule {
+    return {
+      id: String(row.id),
+      direction: String(row.direction ?? 'ask_first') as AutonomyDirection,
+      scope_hint: String(row.scope_hint ?? ''),
+      target_chat_id:
+        row.target_chat_id === null || row.target_chat_id === undefined ? null : String(row.target_chat_id),
+      target_sender_id:
+        row.target_sender_id === null || row.target_sender_id === undefined
+          ? null
+          : String(row.target_sender_id),
+      target_sender_name:
+        row.target_sender_name === null || row.target_sender_name === undefined
+          ? null
+          : String(row.target_sender_name),
+      category:
+        row.category === null || row.category === undefined || String(row.category) === ''
+          ? null
+          : (String(row.category) as MatterCategory),
+      keywords: safeJsonParse<string[]>(row.keywords, []),
+      description: String(row.description ?? ''),
+      source: String(row.source ?? 'a2ui_click') as AutonomyRule['source'],
+      enabled: Number(row.enabled ?? 1) !== 0,
+      created_at: Number(row.created_at ?? 0),
+      updated_at: Number(row.updated_at ?? 0),
+    };
+  }
+
+  upsertAutonomyRule(
+    input: Partial<AutonomyRule> & { direction: AutonomyDirection; scope_hint: string },
+    ts: number = Date.now(),
+  ): AutonomyRule {
+    return this.transaction(() => {
+      let id = input.id?.trim();
+      const scopeClean = input.scope_hint.trim();
+      if (!id && scopeClean) {
+        const existingMatch = this.db
+          .prepare(
+            `SELECT id FROM autonomy_rules
+             WHERE lower(scope_hint) = lower(?)
+               AND COALESCE(target_chat_id, '') = COALESCE(?, '')
+               AND COALESCE(target_sender_id, '') = COALESCE(?, '')
+             LIMIT 1`,
+          )
+          .get(
+            scopeClean,
+            input.target_chat_id ?? null,
+            input.target_sender_id ?? null,
+          ) as SqlRow | undefined;
+        if (existingMatch) {
+          id = String(existingMatch.id);
+        } else if (input.target_chat_id) {
+          // Match same target chat + sender + category in-place so toggling direction never creates duplicates!
+          const byTarget = this.db
+            .prepare(
+              `SELECT id FROM autonomy_rules
+               WHERE target_chat_id = ?
+                 AND COALESCE(target_sender_id, '') = COALESCE(?, '')
+                 AND COALESCE(category, '') = COALESCE(?, '')
+               LIMIT 1`,
+            )
+            .get(
+              input.target_chat_id,
+              input.target_sender_id ?? null,
+              input.category ?? null,
+            ) as SqlRow | undefined;
+          if (byTarget) id = String(byTarget.id);
+        } else if (!input.target_sender_id) {
+          // If toggling by scope_hint alone without explicit target fields, reuse unique matching rule in-place
+          const byScope = this.db
+            .prepare(`SELECT id FROM autonomy_rules WHERE lower(scope_hint) = lower(?) LIMIT 2`)
+            .all(scopeClean) as SqlRow[];
+          if (byScope.length === 1) {
+            id = String(byScope[0]!.id);
+          }
+        }
+      }
+      if (!id) {
+        id = `ar_${randomUUID().slice(0, 10)}`;
+      }
+      const existing = this.getAutonomyRule(id);
+      const effectiveScope = scopeClean || existing?.scope_hint || '常规协作事项';
+      const keywords = Array.isArray(input.keywords)
+        ? [...new Set(input.keywords.map((k) => k.trim()).filter(Boolean))]
+        : (existing?.keywords ?? []);
+      const directionChanged = Boolean(existing && existing.direction !== input.direction);
+      const description =
+        input.description?.trim() ||
+        (!directionChanged ? existing?.description : undefined) ||
+        (input.direction === 'ask_first'
+          ? `涉及「${effectiveScope}」先请示我再发`
+          : `涉及「${effectiveScope}」可自主办完后汇报`);
+
+      const nextChatId =
+        input.target_chat_id !== undefined && input.target_chat_id !== null
+          ? input.target_chat_id
+          : input.target_chat_id === null && !existing
+            ? null
+            : (existing?.target_chat_id ?? null);
+      const nextSenderId =
+        input.target_sender_id !== undefined && input.target_sender_id !== null
+          ? input.target_sender_id
+          : input.target_sender_id === null && !existing
+            ? null
+            : (existing?.target_sender_id ?? null);
+      const nextSenderName =
+        input.target_sender_name !== undefined && input.target_sender_name !== null
+          ? input.target_sender_name
+          : input.target_sender_name === null && !existing
+            ? null
+            : (existing?.target_sender_name ?? null);
+      const nextCategory =
+        input.category !== undefined && input.category !== null
+          ? input.category
+          : input.category === null && !existing
+            ? null
+            : (existing?.category ?? null);
+
+      this.db
+        .prepare(
+          `INSERT INTO autonomy_rules (
+             id, direction, scope_hint, target_chat_id, target_sender_id, target_sender_name,
+             category, keywords, description, source, enabled, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             direction = excluded.direction,
+             scope_hint = excluded.scope_hint,
+             target_chat_id = excluded.target_chat_id,
+             target_sender_id = excluded.target_sender_id,
+             target_sender_name = excluded.target_sender_name,
+             category = excluded.category,
+             keywords = excluded.keywords,
+             description = excluded.description,
+             source = excluded.source,
+             enabled = excluded.enabled,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          id,
+          input.direction,
+          effectiveScope,
+          nextChatId,
+          nextSenderId,
+          nextSenderName,
+          nextCategory,
+          JSON.stringify(keywords),
+          description,
+          input.source ?? existing?.source ?? 'a2ui_click',
+          input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing ? (existing.enabled ? 1 : 0) : 1),
+          existing?.created_at ?? ts,
+          ts,
+        );
+      return this.getAutonomyRule(id)!;
+    });
+  }
+
+  getAutonomyRule(id: string): AutonomyRule | null {
+    const row = this.db
+      .prepare('SELECT * FROM autonomy_rules WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapAutonomyRule(row) : null;
+  }
+
+  listAutonomyRules(opts: { enabledOnly?: boolean } = {}): AutonomyRule[] {
+    const rows = (
+      opts.enabledOnly
+        ? this.db
+            .prepare('SELECT * FROM autonomy_rules WHERE enabled = 1 ORDER BY updated_at DESC')
+            .all()
+        : this.db.prepare('SELECT * FROM autonomy_rules ORDER BY updated_at DESC').all()
+    ) as SqlRow[];
+    return rows.map((r) => this.mapAutonomyRule(r));
+  }
+
+  deleteAutonomyRule(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM autonomy_rules WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapKnowledgeSource(row: SqlRow): KnowledgeSource {
+    const sourceKind = String(row.source_kind ?? 'raw_snippet') as KnowledgeSourceKind;
+    const rawCat = row.category ? String(row.category) : '';
+    const defaultCat: KnowledgeCategory =
+      sourceKind === 'local_code' || sourceKind === 'codebase_repo_or_mr' || sourceKind === 'github'
+        ? 'project'
+        : 'doc';
+    const category: KnowledgeCategory =
+      rawCat === 'project' || rawCat === 'doc' || rawCat === 'me' ? rawCat : defaultCat;
+    const rawOrigin = row.origin_mode ? String(row.origin_mode) : 'manual';
+    const originMode: KnowledgeOriginMode =
+      rawOrigin === 'auto_doc' ||
+      rawOrigin === 'auto_repo' ||
+      rawOrigin === 'auto_meeting' ||
+      rawOrigin === 'auto_browser' ||
+      rawOrigin === 'auto_conversation'
+        ? rawOrigin
+        : 'manual';
+    const rawScope = row.scope ? String(row.scope) : 'work';
+    const scope: KnowledgeScope = rawScope === 'personal' ? 'personal' : 'work';
+    const rawTrust = row.trust_tier ? String(row.trust_tier) : 'operator_curated';
+    const trustTier: KnowledgeTrustTier =
+      rawTrust === 'user_confirmed' ||
+      rawTrust === 'operator_curated' ||
+      rawTrust === 'tool_observed' ||
+      rawTrust === 'agent_written' ||
+      rawTrust === 'unknown' ||
+      rawTrust === 'external_untrusted'
+        ? rawTrust
+        : 'operator_curated';
+    return {
+      id: String(row.id),
+      slug: String(row.slug ?? ''),
+      title: String(row.title ?? ''),
+      source_kind: sourceKind,
+      origin_input: String(row.origin_input ?? ''),
+      origin_url: row.origin_url === null || row.origin_url === undefined ? null : String(row.origin_url),
+      local_path: row.local_path === null || row.local_path === undefined ? null : String(row.local_path),
+      summary: String(row.summary ?? ''),
+      tags: safeJsonParse<string[]>(row.tags, []),
+      wiki_links: safeJsonParse<string[]>(row.wiki_links, []),
+      source_file_path: String(row.source_file_path ?? ''),
+      tree_file_path: String(row.tree_file_path ?? ''),
+      wiki_file_path: String(row.wiki_file_path ?? ''),
+      node_count: Number(row.node_count ?? 0),
+      ingested_via:
+        row.ingested_via === 'codex_skill' ? 'codex_skill' : 'deterministic_parser',
+      origin_mode: originMode,
+      category,
+      scope,
+      trust_tier: trustTier,
+      citation_count: Number(row.citation_count ?? 0),
+      last_cited_at:
+        row.last_cited_at === null || row.last_cited_at === undefined ? null : Number(row.last_cited_at),
+      content_hash: String(row.content_hash ?? ''),
+      created_at: Number(row.created_at ?? 0),
+      updated_at: Number(row.updated_at ?? 0),
+    };
+  }
+
+  upsertKnowledgeSource(input: KnowledgeSource): KnowledgeSource {
+    return this.transaction(() => {
+      const existing = this.getKnowledgeSource(input.id);
+      const defaultCat: KnowledgeCategory =
+        input.source_kind === 'local_code' ||
+        input.source_kind === 'codebase_repo_or_mr' ||
+        input.source_kind === 'github'
+          ? 'project'
+          : 'doc';
+      const nextOriginMode: KnowledgeOriginMode =
+        input.origin_mode ?? existing?.origin_mode ?? 'manual';
+      const nextCategory: KnowledgeCategory =
+        input.category ?? existing?.category ?? defaultCat;
+      const nextScope: KnowledgeScope =
+        input.scope ?? existing?.scope ?? 'work';
+      const nextTrustTier: KnowledgeTrustTier =
+        input.trust_tier ??
+        existing?.trust_tier ??
+        (nextOriginMode === 'manual' ? 'user_confirmed' : 'tool_observed');
+      const nextCitations =
+        input.citation_count !== undefined ? input.citation_count : (existing?.citation_count ?? 0);
+      const nextLastCited =
+        input.last_cited_at !== undefined ? input.last_cited_at : (existing?.last_cited_at ?? null);
+      const nextHash =
+        input.content_hash !== undefined ? input.content_hash : (existing?.content_hash ?? '');
+      this.db
+        .prepare(
+          `INSERT INTO knowledge_sources (
+             id, slug, title, source_kind, origin_input, origin_url, local_path,
+             summary, tags, wiki_links, source_file_path, tree_file_path, wiki_file_path,
+             node_count, ingested_via, origin_mode, category, scope, trust_tier,
+             citation_count, last_cited_at, content_hash,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             slug = excluded.slug,
+             title = excluded.title,
+             source_kind = excluded.source_kind,
+             origin_input = excluded.origin_input,
+             origin_url = excluded.origin_url,
+             local_path = excluded.local_path,
+             summary = excluded.summary,
+             tags = excluded.tags,
+             wiki_links = excluded.wiki_links,
+             source_file_path = excluded.source_file_path,
+             tree_file_path = excluded.tree_file_path,
+             wiki_file_path = excluded.wiki_file_path,
+             node_count = excluded.node_count,
+             ingested_via = excluded.ingested_via,
+             origin_mode = excluded.origin_mode,
+             category = excluded.category,
+             scope = excluded.scope,
+             trust_tier = excluded.trust_tier,
+             citation_count = excluded.citation_count,
+             last_cited_at = excluded.last_cited_at,
+             content_hash = excluded.content_hash,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.id,
+          input.slug,
+          input.title,
+          input.source_kind,
+          input.origin_input,
+          input.origin_url ?? null,
+          input.local_path ?? null,
+          input.summary,
+          JSON.stringify(input.tags ?? []),
+          JSON.stringify(input.wiki_links ?? []),
+          input.source_file_path,
+          input.tree_file_path,
+          input.wiki_file_path,
+          input.node_count,
+          input.ingested_via,
+          nextOriginMode,
+          nextCategory,
+          nextScope,
+          nextTrustTier,
+          nextCitations,
+          nextLastCited,
+          nextHash,
+          existing?.created_at ?? input.created_at,
+          input.updated_at,
+        );
+      return this.getKnowledgeSource(input.id)!;
+    });
+  }
+
+  incrementKnowledgeCitation(sourceIds: string[], ts: number = Date.now()): void {
+    const unique = [...new Set(sourceIds.map((s) => s.trim()).filter(Boolean))];
+    if (unique.length === 0) return;
+    this.transaction(() => {
+      const stmt = this.db.prepare(
+        `UPDATE knowledge_sources
+         SET citation_count = COALESCE(citation_count, 0) + 1,
+             last_cited_at = ?
+         WHERE id = ?`,
+      );
+      for (const id of unique) {
+        stmt.run(ts, id);
+      }
+    });
+  }
+
+  getKnowledgeSource(id: string): KnowledgeSource | null {
+    const row = this.db
+      .prepare('SELECT * FROM knowledge_sources WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapKnowledgeSource(row) : null;
+  }
+
+  listKnowledgeSources(limit = 100): KnowledgeSource[] {
+    const rows = this.db
+      .prepare('SELECT * FROM knowledge_sources ORDER BY updated_at DESC LIMIT ?')
+      .all(Math.max(1, Math.min(500, limit))) as SqlRow[];
+    return rows.map((r) => this.mapKnowledgeSource(r));
+  }
+
+  deleteKnowledgeSource(id: string): boolean {
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM knowledge_nodes WHERE source_id = ?').run(id);
+      this.db.prepare('DELETE FROM knowledge_facts WHERE source_id = ?').run(id);
+      this.db.prepare('DELETE FROM knowledge_links WHERE from_source_id = ?').run(id);
+      try {
+        this.db.prepare('DELETE FROM knowledge_nodes_fts WHERE source_id = ?').run(id);
+      } catch {
+        // ignore
+      }
+      const res = this.db.prepare('DELETE FROM knowledge_sources WHERE id = ?').run(id);
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  replaceKnowledgeNodes(sourceId: string, roots: PageIndexNode[]): number {
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM knowledge_nodes WHERE source_id = ?').run(sourceId);
+      try {
+        this.db.prepare('DELETE FROM knowledge_nodes_fts WHERE source_id = ?').run(sourceId);
+      } catch {
+        // ignore
+      }
+      const stmt = this.db.prepare(
+        `INSERT INTO knowledge_nodes (
+           node_id, source_id, parent_node_id, title, summary, anchor, keywords, order_index
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const ftsStmt = this.db.prepare(
+        `INSERT INTO knowledge_nodes_fts (
+           node_id, source_id, title, summary, keywords, anchor_path
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      let order = 0;
+      const insertRec = (nodes: PageIndexNode[], parentId: string | null) => {
+        for (const node of nodes) {
+          const curOrder = order++;
+          const anchor = node.anchor ?? {};
+          const keywords = node.keywords ?? [];
+          stmt.run(
+            node.node_id,
+            sourceId,
+            parentId,
+            node.title,
+            node.summary,
+            JSON.stringify(anchor),
+            JSON.stringify(keywords),
+            curOrder,
+          );
+          try {
+            ftsStmt.run(
+              node.node_id,
+              sourceId,
+              node.title,
+              node.summary,
+              keywords.join(' '),
+              `${anchor.file_path ?? ''} ${anchor.section ?? ''}`.trim(),
+            );
+          } catch {
+            // ignore FTS failure
+          }
+          if (Array.isArray(node.children) && node.children.length > 0) {
+            insertRec(node.children, node.node_id);
+          }
+        }
+      };
+      insertRec(roots, null);
+      this.db
+        .prepare('UPDATE knowledge_sources SET node_count = ? WHERE id = ?')
+        .run(order, sourceId);
+      return order;
+    });
+  }
+
+  /** GBrain bi-temporal fact write: supersedes prior active fact with the same `(source_id, fact_key)` when text changes. */
+  upsertKnowledgeFact(input: {
+    source_id: string;
+    fact_key: string;
+    fact_text: string;
+    trust_tier?: KnowledgeTrustTier;
+    valid_from?: number;
+  }): KnowledgeFact {
+    return this.transaction(() => {
+      const ts = input.valid_from ?? Date.now();
+      const trustTier: KnowledgeTrustTier = input.trust_tier ?? 'operator_curated';
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM knowledge_facts
+           WHERE source_id = ? AND fact_key = ? AND expired_at IS NULL
+           ORDER BY valid_from DESC LIMIT 1`,
+        )
+        .get(input.source_id, input.fact_key) as SqlRow | undefined;
+
+      if (existing && String(existing.fact_text ?? '').trim() === input.fact_text.trim()) {
+        return this.mapKnowledgeFact(existing);
+      }
+
+      const newId = `kf_${randomUUID().slice(0, 12)}`;
+      if (existing) {
+        this.db
+          .prepare('UPDATE knowledge_facts SET expired_at = ?, superseded_by = ? WHERE id = ?')
+          .run(ts, newId, String(existing.id));
+      }
+      this.db
+        .prepare(
+          `INSERT INTO knowledge_facts (
+             id, source_id, fact_key, fact_text, valid_from, expired_at, superseded_by, trust_tier, created_at
+           ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+        )
+        .run(newId, input.source_id, input.fact_key, input.fact_text.trim(), ts, trustTier, ts);
+      const row = this.db.prepare('SELECT * FROM knowledge_facts WHERE id = ?').get(newId) as SqlRow;
+      return this.mapKnowledgeFact(row);
+    });
+  }
+
+  private mapKnowledgeFact(row: SqlRow): KnowledgeFact {
+    return {
+      id: String(row.id),
+      source_id: String(row.source_id),
+      fact_key: String(row.fact_key ?? ''),
+      fact_text: String(row.fact_text ?? ''),
+      valid_from: Number(row.valid_from ?? 0),
+      expired_at: row.expired_at === null || row.expired_at === undefined ? null : Number(row.expired_at),
+      superseded_by:
+        row.superseded_by === null || row.superseded_by === undefined ? null : String(row.superseded_by),
+      trust_tier: String(row.trust_tier ?? 'operator_curated') as KnowledgeTrustTier,
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  listKnowledgeFacts(sourceId: string, opts: { includeExpired?: boolean } = {}): KnowledgeFact[] {
+    const sql = opts.includeExpired
+      ? 'SELECT * FROM knowledge_facts WHERE source_id = ? ORDER BY valid_from DESC LIMIT 50'
+      : 'SELECT * FROM knowledge_facts WHERE source_id = ? AND expired_at IS NULL ORDER BY valid_from DESC LIMIT 50';
+    const rows = this.db.prepare(sql).all(sourceId) as SqlRow[];
+    return rows.map((r) => this.mapKnowledgeFact(r));
+  }
+
+  replaceKnowledgeLinks(fromSourceId: string, toSlugs: string[], ts: number = Date.now()): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM knowledge_links WHERE from_source_id = ?').run(fromSourceId);
+      const stmt = this.db.prepare(
+        `INSERT OR REPLACE INTO knowledge_links (from_source_id, to_slug, link_type, weight, created_at)
+         VALUES (?, ?, 'wikilink', 1.0, ?)`,
+      );
+      for (const slug of new Set(toSlugs.map((s) => s.trim()).filter(Boolean))) {
+        stmt.run(fromSourceId, slug, ts);
+      }
+    });
+  }
+
+  private mapKnowledgeNodeFlat(row: SqlRow): PageIndexNode {
+    return {
+      node_id: String(row.node_id),
+      source_id: String(row.source_id),
+      parent_node_id:
+        row.parent_node_id === null || row.parent_node_id === undefined
+          ? null
+          : String(row.parent_node_id),
+      title: String(row.title ?? ''),
+      summary: String(row.summary ?? ''),
+      anchor: safeJsonParse<KnowledgeAnchor>(row.anchor, {}),
+      keywords: safeJsonParse<string[]>(row.keywords, []),
+      order_index: Number(row.order_index ?? 0),
+      children: [],
+    };
+  }
+
+  listKnowledgeNodes(sourceId: string): PageIndexNode[] {
+    const rows = this.db
+      .prepare('SELECT * FROM knowledge_nodes WHERE source_id = ? ORDER BY order_index ASC')
+      .all(sourceId) as SqlRow[];
+    const flat = rows.map((r) => this.mapKnowledgeNodeFlat(r));
+    const byId = new Map<string, PageIndexNode>();
+    for (const n of flat) byId.set(n.node_id, n);
+    const roots: PageIndexNode[] = [];
+    for (const n of flat) {
+      if (n.parent_node_id && byId.has(n.parent_node_id)) {
+        byId.get(n.parent_node_id)!.children.push(n);
+      } else {
+        roots.push(n);
+      }
+    }
+    return roots;
+  }
+
+  getKnowledgeNode(nodeId: string): PageIndexNode | null {
+    const row = this.db
+      .prepare('SELECT * FROM knowledge_nodes WHERE node_id = ?')
+      .get(nodeId) as SqlRow | undefined;
+    return row ? this.mapKnowledgeNodeFlat(row) : null;
+  }
+
+  countKnowledgeNodes(): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM knowledge_nodes')
+      .get() as SqlRow | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  /**
+   * GBrain-inspired 3-Arm Hybrid Retrieval + RRF Fusion with Scope & Trust Isolation:
+   * - Arm 1: SQLite FTS5 `bm25()` full-text ranking
+   * - Arm 2: Exact `whois` / symbol / CJK phrase match
+   * - Arm 3: Zero-LLM 1-hop `knowledge_links` graph expansion
+   * Defaults to `scope = 'work'` so personal side-projects NEVER bleed into work answers!
+   */
+  searchKnowledgeNodes(
+    query: string,
+    limit = 12,
+    opts: {
+      scope?: KnowledgeScope | 'all';
+      excludeSourceIds?: string[];
+      includeStubs?: boolean;
+    } = {},
+  ): PageIndexNode[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const targetScope = opts.scope ?? 'work';
+    const excludedSet = new Set((opts.excludeSourceIds ?? []).map((id) => id.trim()).filter(Boolean));
+
+    const NOISE_STOPWORDS = new Set([
+      '群聊', '飞书', '消息', '问题', '确认', '一下', '回复', '处理', '相关', '没有',
+      '可以', '需要', '我们', '这个', '那个', '进行', '情况', '什么', '怎么', '如何',
+      '今天', '现在', '已经', '一个', '记录', '内容', '信息', '使用', '支持', '当前',
+      '系统', '说明', '要求', '方式', '方案', '人员', '时间', '收到', '好的', '谢谢',
+      '帮忙', '看看', '联系', '同事', '私聊', '讨论', '大家', '这边', '那边', '不用',
+      '稍后', '核实', '材料', '是否', '还是', '以及', '或者', '因为', '所以', '如果',
+      'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'have', 'has',
+      'will', 'can', 'not', 'but', 'all', 'you', 'your', 'get', 'set', 'new', 'use',
+    ]);
+
+    const rawTokens = new Set<string>();
+    const tokens = new Set<string>();
+    const asciiFtsTerms = new Set<string>();
+    for (const part of q.split(/[\s,，。！？;；/|、：:()（）\[\]【】"'`<>]+/)) {
+      const clean = part.trim();
+      if (clean.length >= 2) {
+        rawTokens.add(clean);
+        if (!NOISE_STOPWORDS.has(clean)) tokens.add(clean);
+      }
+      for (const eng of clean.match(/[a-z][a-z0-9_.-]{1,28}/g) ?? []) {
+        if (eng.length >= 2) {
+          rawTokens.add(eng);
+          if (!NOISE_STOPWORDS.has(eng)) {
+            tokens.add(eng);
+            const ftsClean = eng.replace(/[^a-z0-9_]/g, '');
+            if (ftsClean.length >= 2 && !NOISE_STOPWORDS.has(ftsClean)) {
+              asciiFtsTerms.add(ftsClean);
+            }
+          }
+        }
+      }
+      const zhRuns = clean.match(/[\u4e00-\u9fa5]{2,}/g) ?? [];
+      for (const zh of zhRuns) {
+        if (zh.length <= 6) {
+          rawTokens.add(zh);
+          if (!NOISE_STOPWORDS.has(zh)) {
+            tokens.add(zh);
+            asciiFtsTerms.add(zh);
+          }
+        }
+        for (let i = 0; i <= zh.length - 2; i++) {
+          const bi = zh.slice(i, i + 2);
+          rawTokens.add(bi);
+          if (!NOISE_STOPWORDS.has(bi)) tokens.add(bi);
+        }
+      }
+    }
+    const tokenArr = (tokens.size > 0 ? [...tokens] : [...rawTokens]).slice(0, 32);
+    if (tokenArr.length === 0) return [];
+    const isLongMultiTopicQuery = tokenArr.length >= 6;
+
+    const sourceRows = this.db
+      .prepare('SELECT id, slug, title, summary, tags, scope, trust_tier FROM knowledge_sources')
+      .all() as SqlRow[];
+    const allowedSources = new Map<
+      string,
+      { slug: string; hay: string; trustWeight: number }
+    >();
+    const sourceIdBySlug = new Map<string, string>();
+    const trustWeights: Record<string, number> = {
+      user_confirmed: 1.25,
+      operator_curated: 1.15,
+      tool_observed: 1.0,
+      agent_written: 0.95,
+      unknown: 0.85,
+      external_untrusted: 0.6,
+    };
+    const STUB_SUMMARY_RE = /(?:快照仅有一行|内容均待核实|会议结论与待办均待核实|暂未捕获到有效正文)/;
+    for (const sr of sourceRows) {
+      const id = String(sr.id);
+      if (excludedSet.has(id)) continue;
+      const srcScope = String(sr.scope ?? 'work');
+      if (targetScope !== 'all' && srcScope !== targetScope) continue;
+      const summaryStr = String(sr.summary ?? '');
+      if (!opts.includeStubs && STUB_SUMMARY_RE.test(summaryStr)) continue;
+      const slug = String(sr.slug ?? '');
+      const tags = safeJsonParse<string[]>(sr.tags, []).join(' ');
+      const trustWeight = trustWeights[String(sr.trust_tier ?? 'operator_curated')] ?? 1.0;
+      allowedSources.set(id, {
+        slug,
+        hay: `${String(sr.title ?? '')} ${slug} ${summaryStr} ${tags}`.toLowerCase(),
+        trustWeight,
+      });
+      if (slug) sourceIdBySlug.set(slug, id);
+    }
+    if (allowedSources.size === 0) return [];
+
+    const RRF_K = 60;
+    const rrfByNode = new Map<string, { node: PageIndexNode; score: number }>();
+    const addRrf = (node: PageIndexNode, rank: number, weight = 1.0) => {
+      const srcInfo = node.source_id ? allowedSources.get(node.source_id) : undefined;
+      if (!srcInfo) return;
+      const delta = (weight * srcInfo.trustWeight) / (RRF_K + rank);
+      const cur = rrfByNode.get(node.node_id);
+      if (cur) cur.score += delta;
+      else rrfByNode.set(node.node_id, { node, score: delta });
+    };
+
+    // Arm 1: SQLite FTS5 bm25()
+    const ftsQueryTerms = [...asciiFtsTerms]
+      .filter((t) => t.length >= 2)
+      .slice(0, 8)
+      .map((t) => `"${t.replace(/"/g, '')}"`);
+    if (ftsQueryTerms.length > 0) {
+      try {
+        const ftsRows = this.db
+          .prepare(
+            `SELECT n.*, bm25(knowledge_nodes_fts) AS rank_score
+             FROM knowledge_nodes_fts
+             JOIN knowledge_nodes n ON n.node_id = knowledge_nodes_fts.node_id
+             WHERE knowledge_nodes_fts MATCH ?
+             ORDER BY rank_score ASC
+             LIMIT 40`,
+          )
+          .all(ftsQueryTerms.join(' OR ')) as SqlRow[];
+        let rank = 1;
+        for (const r of ftsRows) {
+          const node = this.mapKnowledgeNodeFlat(r);
+          if (node.source_id && allowedSources.has(node.source_id)) {
+            const nodeText = `${node.title} ${node.summary} ${(node.keywords ?? []).join(' ')} ${node.anchor.file_path ?? ''}`.toLowerCase();
+            const distinctMatches = tokenArr.filter((t) => nodeText.includes(t));
+            const hasStrongToken = distinctMatches.some((t) => t.length >= 3);
+            if (!isLongMultiTopicQuery || distinctMatches.length >= 2 || hasStrongToken) {
+              addRrf(node, rank++, 1.2);
+            }
+          }
+        }
+      } catch {
+        // Safe fallback to Arm 2 on complex punctuation queries
+      }
+    }
+
+    // Arm 2: Exact whois / symbol / CJK phrase ranking (strict relevance floor)
+    const rows = this.db
+      .prepare('SELECT * FROM knowledge_nodes ORDER BY order_index ASC LIMIT 1200')
+      .all() as SqlRow[];
+    const arm2: Array<{ node: PageIndexNode; rawScore: number }> = [];
+    for (const r of rows) {
+      const node = this.mapKnowledgeNodeFlat(r);
+      const srcInfo = node.source_id ? allowedSources.get(node.source_id) : undefined;
+      if (!srcInfo) continue;
+      const titleLow = node.title.toLowerCase();
+      const anchorPath = `${node.anchor.file_path ?? ''} ${node.anchor.section ?? ''}`.toLowerCase();
+      const nodeHay = `${titleLow} ${node.summary} ${(node.keywords ?? []).join(' ')} ${anchorPath}`.toLowerCase();
+      let score = 0;
+      let distinctNodeHits = 0;
+      let hasExactOrSpecificHit = false;
+      // Exact symbol / whois boost
+      if (titleLow === q || anchorPath.includes(q)) {
+        score += 10;
+        hasExactOrSpecificHit = true;
+      }
+      for (const tok of tokenArr) {
+        if (titleLow.includes(tok) || anchorPath.includes(tok)) {
+          score += tok.length >= 4 ? 4 : 3;
+          distinctNodeHits++;
+          if (tok.length >= 3) hasExactOrSpecificHit = true;
+        } else if (nodeHay.includes(tok)) {
+          score += tok.length >= 4 ? 3 : 2;
+          distinctNodeHits++;
+          if (tok.length >= 4) hasExactOrSpecificHit = true;
+        } else if (srcInfo.hay.includes(tok) && tok.length >= 3) {
+          score += 1;
+        }
+      }
+      const minThreshold = isLongMultiTopicQuery ? 4 : 2;
+      if (
+        score >= minThreshold &&
+        (!isLongMultiTopicQuery || distinctNodeHits >= 2 || hasExactOrSpecificHit)
+      ) {
+        arm2.push({ node, rawScore: score });
+      }
+    }
+    arm2.sort((a, b) => b.rawScore - a.rawScore);
+    arm2.slice(0, 40).forEach((item, idx) => addRrf(item.node, idx + 1, 1.0));
+
+    // Arm 3: Zero-LLM 1-hop `knowledge_links` graph expansion from top-3 seed sources
+    const seedSourceIds = [
+      ...new Set(
+        [...rrfByNode.values()]
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 6)
+          .map((x) => x.node.source_id)
+          .filter((x): x is string => Boolean(x)),
+      ),
+    ].slice(0, 3);
+    if (seedSourceIds.length > 0) {
+      try {
+        const placeholders = seedSourceIds.map(() => '?').join(', ');
+        const linkRows = this.db
+          .prepare(
+            `SELECT DISTINCT to_slug FROM knowledge_links WHERE from_source_id IN (${placeholders}) LIMIT 12`,
+          )
+          .all(...seedSourceIds) as SqlRow[];
+        let graphRank = 1;
+        for (const lr of linkRows) {
+          const targetSrcId = sourceIdBySlug.get(String(lr.to_slug ?? ''));
+          if (!targetSrcId || seedSourceIds.includes(targetSrcId) || !allowedSources.has(targetSrcId)) {
+            continue;
+          }
+          const topNodeRow = this.db
+            .prepare('SELECT * FROM knowledge_nodes WHERE source_id = ? ORDER BY order_index ASC LIMIT 1')
+            .get(targetSrcId) as SqlRow | undefined;
+          if (topNodeRow) {
+            addRrf(this.mapKnowledgeNodeFlat(topNodeRow), graphRank++, 0.45);
+          }
+        }
+      } catch {
+        // ignore graph boost failure
+      }
+    }
+
+    return [...rrfByNode.values()]
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((s) => s.node);
+  }
+
+  private mapRadarSignal(row: SqlRow): RadarSignal {
+    return {
+      id: Number(row.id),
+      source_kind: String(row.source_kind ?? 'system') as RadarSignal['source_kind'],
+      channel_key:
+        row.channel_key === null || row.channel_key === undefined ? null : String(row.channel_key),
+      chat_id: row.chat_id === null || row.chat_id === undefined ? null : String(row.chat_id),
+      ext_msg_id:
+        row.ext_msg_id === null || row.ext_msg_id === undefined ? null : String(row.ext_msg_id),
+      channel_title: String(row.channel_title ?? ''),
+      sender_name:
+        row.sender_name === null || row.sender_name === undefined ? null : String(row.sender_name),
+      preview: String(row.preview ?? ''),
+      decision: String(row.decision ?? 'accepted') as RadarSignalDecision,
+      reason_code: String(row.reason_code ?? ''),
+      reason_human: String(row.reason_human ?? ''),
+      related_session_key:
+        row.related_session_key === null || row.related_session_key === undefined
+          ? null
+          : String(row.related_session_key),
+      related_watcher_id:
+        row.related_watcher_id === null || row.related_watcher_id === undefined
+          ? null
+          : String(row.related_watcher_id),
+      related_matter_id:
+        row.related_matter_id === null || row.related_matter_id === undefined
+          ? null
+          : String(row.related_matter_id),
+      related_source_id:
+        row.related_source_id === null || row.related_source_id === undefined
+          ? null
+          : String(row.related_source_id),
+      created_at: Number(row.created_at ?? 0),
+    };
+  }
+
+  recordRadarSignal(signal: RadarSignal, maxRows = 300): RadarSignal {
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(
+          `INSERT INTO radar_signals (
+             source_kind, channel_key, chat_id, ext_msg_id, channel_title, sender_name, preview,
+             decision, reason_code, reason_human, related_session_key, related_watcher_id,
+             related_matter_id, related_source_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          signal.source_kind,
+          signal.channel_key ?? null,
+          signal.chat_id ?? null,
+          signal.ext_msg_id ?? null,
+          signal.channel_title.slice(0, 80),
+          signal.sender_name ? signal.sender_name.slice(0, 60) : null,
+          signal.preview.slice(0, 200),
+          signal.decision,
+          signal.reason_code.slice(0, 80),
+          signal.reason_human.slice(0, 160),
+          signal.related_session_key ?? null,
+          signal.related_watcher_id ?? null,
+          signal.related_matter_id ?? null,
+          signal.related_source_id ?? null,
+          signal.created_at,
+        );
+      const insertedId = Number(res.lastInsertRowid ?? 0);
+      const cap = Math.max(50, Math.min(1000, maxRows));
+      this.db
+        .prepare(
+          `DELETE FROM radar_signals
+           WHERE id NOT IN (
+             SELECT id FROM radar_signals ORDER BY created_at DESC, id DESC LIMIT ?
+           )`,
+        )
+        .run(cap);
+      const saved = this.db
+        .prepare('SELECT * FROM radar_signals WHERE id = ?')
+        .get(insertedId) as SqlRow | undefined;
+      return saved ? this.mapRadarSignal(saved) : { ...signal, id: insertedId };
+    });
+  }
+
+  getRadarSignal(id: number): RadarSignal | null {
+    const row = this.db
+      .prepare('SELECT * FROM radar_signals WHERE id = ?')
+      .get(id) as SqlRow | undefined;
+    return row ? this.mapRadarSignal(row) : null;
+  }
+
+  findLatestRadarSignalByExtMsgId(channelKey: string, extMsgId: string): RadarSignal | null {
+    if (!channelKey || !extMsgId) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM radar_signals
+         WHERE channel_key = ? AND ext_msg_id = ?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(channelKey, extMsgId) as SqlRow | undefined;
+    return row ? this.mapRadarSignal(row) : null;
+  }
+
+  updateRadarSignal(
+    id: number,
+    patch: Partial<
+      Pick<
+        RadarSignal,
+        | 'decision'
+        | 'reason_code'
+        | 'reason_human'
+        | 'related_session_key'
+        | 'related_watcher_id'
+        | 'related_matter_id'
+        | 'related_source_id'
+      >
+    >,
+  ): RadarSignal | null {
+    const existing = this.getRadarSignal(id);
+    if (!existing) return null;
+    this.db
+      .prepare(
+        `UPDATE radar_signals
+         SET decision = ?,
+             reason_code = ?,
+             reason_human = ?,
+             related_session_key = ?,
+             related_watcher_id = ?,
+             related_matter_id = ?,
+             related_source_id = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.decision ?? existing.decision,
+        (patch.reason_code ?? existing.reason_code).slice(0, 80),
+        (patch.reason_human ?? existing.reason_human).slice(0, 160),
+        patch.related_session_key !== undefined
+          ? patch.related_session_key
+          : (existing.related_session_key ?? null),
+        patch.related_watcher_id !== undefined
+          ? patch.related_watcher_id
+          : (existing.related_watcher_id ?? null),
+        patch.related_matter_id !== undefined
+          ? patch.related_matter_id
+          : (existing.related_matter_id ?? null),
+        patch.related_source_id !== undefined
+          ? patch.related_source_id
+          : (existing.related_source_id ?? null),
+        id,
+      );
+    return this.getRadarSignal(id);
+  }
+
+  listRadarSignals(
+    opts: { decision?: RadarSignalDecision | 'all'; limit?: number; sinceMs?: number } = {},
+  ): RadarSignal[] {
+    const limit = Math.max(1, Math.min(300, opts.limit ?? 80));
+    const since = opts.sinceMs ?? 0;
+    const dec = opts.decision && opts.decision !== 'all' ? opts.decision : null;
+    const rows = (
+      dec
+        ? this.db
+            .prepare(
+              `SELECT * FROM radar_signals
+               WHERE decision = ? AND created_at >= ?
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?`,
+            )
+            .all(dec, since, limit)
+        : this.db
+            .prepare(
+              `SELECT * FROM radar_signals
+               WHERE created_at >= ?
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?`,
+            )
+            .all(since, limit)
+    ) as SqlRow[];
+    return rows.map((r) => this.mapRadarSignal(r));
+  }
+
+  getRadarStats(windowMinutes = 60, nowMs: number = Date.now()): RadarStats {
+    const since = nowMs - Math.max(1, windowMinutes) * 60_000;
+    const rows = this.db
+      .prepare(
+        `SELECT decision, COUNT(*) AS cnt, MAX(created_at) AS latest
+         FROM radar_signals
+         WHERE created_at >= ?
+         GROUP BY decision`,
+      )
+      .all(since) as SqlRow[];
+    let processingCount = 0;
+    let acceptedCount = 0;
+    let filteredCount = 0;
+    let watcherHitCount = 0;
+    let autoHandledCount = 0;
+    let knowledgeLearnedCount = 0;
+    let lastSignalAt: number | null = null;
+    for (const r of rows) {
+      const dec = String(r.decision ?? '');
+      const cnt = Number(r.cnt ?? 0);
+      const latest = Number(r.latest ?? 0);
+      if (latest > 0 && (lastSignalAt === null || latest > lastSignalAt)) {
+        lastSignalAt = latest;
+      }
+      if (dec === 'processing') processingCount += cnt;
+      else if (dec === 'filtered') filteredCount += cnt;
+      else if (dec === 'watcher_hit') watcherHitCount += cnt;
+      else if (dec === 'auto_handled') autoHandledCount += cnt;
+      else if (dec === 'knowledge_learned') knowledgeLearnedCount += cnt;
+      else acceptedCount += cnt;
+    }
+    return {
+      windowMinutes,
+      processingCount,
+      acceptedCount,
+      filteredCount,
+      watcherHitCount,
+      autoHandledCount,
+      knowledgeLearnedCount,
+      lastSignalAt,
     };
   }
 }

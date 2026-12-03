@@ -1,0 +1,353 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* Dark T3 Code Obsidian Tokens (from Stitch style-guide.json) */
+  --color-obsidian-canvas: #09090b;
+  --color-frosted-carbon: #111215;
+  --color-slate-pill: #16181d;
+  --color-graphite-hover: #1e2028;
+  --color-surface-lowest: #0c0e0f;
+  --color-surface-high: #282a2b;
+  --color-surface-variant: #333536;
+  --color-chalk-ink: #f4f4f5;
+  --color-on-surface: #e2e2e3;
+  --color-muted-pewter: #8a8f9e;
+  --color-outline-variant: #47464a;
+  --color-calibrated-mint: #2dd4bf;
+  --color-safety-amber: #d97706;
+  --color-muted-vermilion: #dc2626;
+
+  /* Paired Light Instrument Tokens */
+  --color-paper-canvas: #f6f7f9;
+  --color-paper-rail: #eef0f4;
+  --color-paper-pill: #ffffff;
+  --color-paper-hover: #e6e9ef;
+  --color-paper-well: #f0f2f6;
+  --color-ink-strong: #111318;
+  --color-ink-body: #232730;
+  --color-ink-muted: #5c6270;
+  --color-hairline-light: #dcdfe6;
+  --color-mint-ink: #0f766e;
+  --color-amber-ink: #b45309;
+  --color-vermilion-ink: #b91c1c;
+
+  /* Typography */
+  --font-sans: "Geist", "DM Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Spatial Rhythm (from Stitch style-guide.json) */
+  --spacing-space-xs: 4px;
+  --spacing-space-sm: 8px;
+  --spacing-space-md: 16px;
+  --spacing-space-lg: 24px;
+  --spacing-space-xl: 32px;
+  --spacing-gutter: 16px;
+  --spacing-margin: 24px;
+  --spacing-rail: 236px;
+  --spacing-reading: 780px;
+}
+
+@layer base {
+  html,
+  body,
+  #root,
+  #app {
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    overscroll-behavior: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code,
+  kbd,
+  pre {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Native macOS WKWebView safe titlebar traffic-light inset */
+body.is-mac-embedded .mac-titlebar-leading {
+  padding-left: 76px;
+}
+
+/* Disable browser scroll-anchoring so useViewportAnchor owns exact compensation */
+.viewport-scroller {
+  overflow-anchor: none;
+}
+
+/* Twin negative-film avatar treatment ("就用我飞书头像的负片") */
+.twin-avatar-negative {
+  filter: invert(1) contrast(1.06);
+}
+
+/* Subtle top inner specular highlight on floating composer pill */
+.composer-pill-surface {
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.06),
+    0 18px 38px -12px rgba(0, 0, 0, 0.55);
+}
+
+/* Custom thin unobtrusive scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(138, 143, 158, 0.2);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 143, 158, 0.35);
+}
+
+/* Smooth GPU-accelerated message entrance & streaming motion */
+@keyframes msg-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.msg-enter {
+  animation: msg-slide-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes thinking-wave {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0) scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.05);
+  }
+}
+
+.thinking-dot {
+  animation: thinking-wave 1.2s ease-in-out infinite;
+}
+
+.thinking-dot-delay-1 {
+  animation-delay: 150ms;
+}
+
+.thinking-dot-delay-2 {
+  animation-delay: 300ms;
+}
+
+@keyframes stream-caret-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.15;
+  }
+}
+
+.stream-caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 1.5px;
+  background-color: var(--color-calibrated-mint);
+  animation: stream-caret-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes ring-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+.avatar-thinking-ring {
+  animation: ring-breathe 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* ============================================================================
+ * AI_Animation-Inspired GPU Micro-Interactions (ui2v-motions / card-theater / dynamic-archify)
+ * ============================================================================ */
+
+/* 1. Delegation -> Left Rail Spring Dock + Radar Pulse + AUTO/BYPASS Flip */
+@keyframes rail-spring-dock {
+  0% {
+    opacity: 0;
+    transform: translateX(-10px) scale(0.96);
+  }
+  70% {
+    opacity: 1;
+    transform: translateX(1.5px) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.rail-dock-enter {
+  animation: rail-spring-dock 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes mission-radar-ring {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.75;
+  }
+  70%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.mission-radar-pulse {
+  animation: mission-radar-ring 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes badge-y-flip {
+  0% {
+    opacity: 0;
+    transform: perspective(240px) rotateX(-65deg) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(240px) rotateX(0deg) scale(1);
+  }
+}
+
+.badge-flip-enter {
+  animation: badge-y-flip 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 2. Staggered Live Tool Execution Timeline Reveal */
+@keyframes tool-step-rise {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tool-step-stagger {
+  animation: tool-step-rise 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* 3. Proactive Question Spotlight Card (Card Theater) */
+@keyframes spotlight-card-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.proactive-spotlight-card {
+  animation: spotlight-card-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  box-shadow:
+    inset 0 1px 0 0 rgba(45, 212, 191, 0.14),
+    0 10px 28px -12px rgba(15, 118, 110, 0.22);
+}
+
+/* 4. 15s Recallable Outbound Shimmer Countdown Bar */
+@keyframes countdown-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.countdown-shimmer-bar {
+  position: relative;
+  overflow: hidden;
+}
+
+.countdown-shimmer-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.45),
+    transparent
+  );
+  animation: countdown-shimmer 1.5s ease-in-out infinite;
+}
+
+/* 5. Cross-View Anchor Spotlight Sweep */
+@keyframes anchor-sweep-glow {
+  0% {
+    box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.45);
+  }
+  45% {
+    box-shadow: 0 0 0 5px rgba(45, 212, 191, 0.16);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(45, 212, 191, 0);
+  }
+}
+
+.anchor-spotlight-sweep {
+  animation: anchor-sweep-glow 1.5s cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+/* 6. Partner Dynamic Call-Chain Flow Edges (dynamic-archify) */
+@keyframes arch-dash-flow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.arch-flow-edge {
+  stroke-dasharray: 5 5;
+  animation: arch-dash-flow 1.25s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-enter,
+  .rail-dock-enter,
+  .badge-flip-enter,
+  .tool-step-stagger,
+  .proactive-spotlight-card,
+  .anchor-spotlight-sweep,
+  .mission-radar-pulse,
+  .countdown-shimmer-bar::after,
+  .arch-flow-edge {
+    animation: none !important;
+  }
+}

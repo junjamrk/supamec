@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { EventBus } from './bus.js';
 import { stableStringify, type CardStore } from './cards.js';
+import { isNumericLarkId, type PersonalChatTransport } from './sensors/lark-chat-ops.js';
 import {
   bindServiceMatch,
   expandHome,
@@ -73,6 +74,7 @@ export const OP_WHITELIST: ReadonlySet<OpType> = new Set<OpType>([
   'config.bind_repo',
   'policy.demote',
   'memory.apply_style',
+  'memory.update',
   'grant.offer',
   'aiu.dispatch',
   'job.choose',
@@ -94,6 +96,7 @@ const SKIP_FRESHNESS_OPS: ReadonlySet<OpType> = new Set<OpType>([
   'calibration.vote',
   'config.bind_repo',
   'memory.apply_style',
+  'memory.update',
 ]);
 
 const HUMAN_DECISION_VIAS: ReadonlySet<string> = new Set(['mac', 'web', 'feishu']);
@@ -169,6 +172,7 @@ export interface ActionExecutorDeps {
   worktree?: ExtendedWorktreePort;
   notifier?: NotifierPort;
   freshness?: FreshnessProbe;
+  personalChatTransport?: PersonalChatTransport;
   continuation?: ExtendedContinuationHandler;
   verifyCreatedPr?: (pr: {
     bin: string;
@@ -177,6 +181,14 @@ export interface ActionExecutorDeps {
     cwd?: string;
   }) => Promise<Record<string, unknown> | null>;
   onReposUpdated?: (repos: ReposConfig) => void;
+  onMemoryUpdated?: (file: string, summary?: string) => void;
+  onS1Dismissed?: (info: {
+    chatId: string;
+    chatName?: string;
+    threadKey: string;
+    senderName?: string;
+  }) => Promise<void> | void;
+  onS1Sent?: (info: { chatId: string; threadKey: string }) => Promise<void> | void;
   now?: () => number;
 }
 
@@ -2800,10 +2812,15 @@ export class ActionExecutor {
   private readonly meegoMutateScriptPath: string;
   private readonly runner?: CommandRunner;
   private readonly worktree?: ExtendedWorktreePort;
+  private readonly notifier?: NotifierPort;
   private readonly freshness?: FreshnessProbe;
+  private personalChatTransport?: PersonalChatTransport;
   private readonly continuation?: ExtendedContinuationHandler;
   private readonly verifyCreatedPr?: ActionExecutorDeps['verifyCreatedPr'];
   private readonly onReposUpdated?: (repos: ReposConfig) => void;
+  private readonly onMemoryUpdated?: (file: string, summary?: string) => void;
+  private readonly onS1Dismissed?: ActionExecutorDeps['onS1Dismissed'];
+  private readonly onS1Sent?: ActionExecutorDeps['onS1Sent'];
   private readonly now: () => number;
   private readonly inflightByIdemKey = new Map<string, Promise<ExecuteResponse>>();
 
@@ -2819,15 +2836,94 @@ export class ActionExecutor {
     this.meegoMutateScriptPath = deps.meegoMutateScriptPath ?? resolveDefaultMeegoMutateScript();
     this.runner = deps.runner;
     this.worktree = deps.worktree;
+    this.notifier = deps.notifier;
     this.freshness = deps.freshness;
+    this.personalChatTransport = deps.personalChatTransport;
     this.continuation = deps.continuation;
     this.verifyCreatedPr = deps.verifyCreatedPr;
     this.onReposUpdated = deps.onReposUpdated;
+    this.onMemoryUpdated = deps.onMemoryUpdated;
+    this.onS1Dismissed = deps.onS1Dismissed;
+    this.onS1Sent = deps.onS1Sent;
     this.now = deps.now ?? (() => Date.now());
   }
 
   updateRepos(repos: ReposConfig): void {
     this.repos = repos;
+  }
+
+  setPersonalChatTransport(transport: PersonalChatTransport | undefined): void {
+    this.personalChatTransport = transport;
+  }
+
+  /**
+   * P1-6: Records a reversible memory update directly in Sent Ledger (without creating a noisy
+   * FYI digest card!) so inline chat 🧠 tags and the Sent Ledger both offer 1-click Undo.
+   */
+  recordMemoryUpdateLedger(opts: {
+    file: string;
+    previousContent: string;
+    summary: string;
+    via?: DecisionVia;
+    extraUndo?: UndoDescriptor[];
+  }): LedgerRecord {
+    const ts = this.now();
+    const rand = randomUUID().slice(0, 8);
+    const ledgerId = `led_mem_${ts}_${rand}`;
+    const threadKey = `memory:${opts.file}:${ts}:${rand}`;
+    const targetPath = join(this.stateDir, 'memory', opts.file);
+    const op: ExecutionOp = {
+      op: 'memory.update',
+      params: {
+        file: opts.file,
+        summary: opts.summary,
+        previous_content: opts.previousContent,
+      },
+    };
+    const undoItems: StatefulUndoDescriptor[] = [
+      {
+        id: 'undo_0_memory.update',
+        op: 'memory.update',
+        params: {
+          file: opts.file,
+          path: targetPath,
+          previous_content: opts.previousContent,
+        },
+        receipt: { file: opts.file, path: targetPath, summary: opts.summary },
+        undone: false,
+        status: 'pending',
+        irreversible: false,
+      },
+      ...(opts.extraUndo ?? []).map((u, idx) => ({
+        ...u,
+        id: u.id ?? `undo_${idx + 1}_${u.op}`,
+        undone: false,
+        status: 'pending' as const,
+        irreversible: Boolean(u.irreversible),
+      })),
+    ];
+
+    const inserted = this.db.insertLedgerIdempotent({
+      id: ledgerId,
+      thread_key: threadKey,
+      choice: 'memory_update',
+      ops: [op],
+      payload_sha: createHash('sha256').update(`${threadKey}|${opts.summary}`).digest('hex').slice(0, 24),
+      idem_key: createHash('sha256').update(`${ledgerId}|${opts.file}|${opts.summary}`).digest('hex'),
+      via: opts.via ?? 'web',
+      decided_at: ts,
+      executed_at: ts,
+      outcome: 'ok',
+      receipt: {
+        file: opts.file,
+        summary: opts.summary,
+        display_title: opts.summary,
+      },
+      undo: undoItems,
+      claim_status: 'done',
+    });
+    this.bus.emit({ type: 'ledger.update', ledger: inserted.record });
+    return inserted.record;
   }
 
   private buildMeegoAuthArgs(): string[] {
@@ -2886,6 +2982,18 @@ export class ActionExecutor {
         {
           op: 'job.resume',
           params: { job_id: card.job_id ?? card.thread_key, choice, answers: edits?.answers ?? {} },
+        },
+      ];
+    }
+    if (choice === 'natural_answer' && (card.job_id || card.detail.questions?.length)) {
+      return [
+        {
+          op: 'job.resume',
+          params: {
+            job_id: card.job_id ?? card.thread_key,
+            choice: card.detail.questions?.length ? 'submit_answers' : 'natural_answer',
+            answers: edits?.answers ?? {},
+          },
         },
       ];
     }
@@ -3726,10 +3834,15 @@ export class ActionExecutor {
       }
     }
 
-    // 3. Detect verbatim draft edit & capture style diff (R3-23: exact string comparison, NO .trim()!)
+    // 3. Detect verbatim draft edit & capture style diff ONLY for actual outbound Feishu message ops
+    // (R3-23: exact string comparison, NO .trim(); P0-4: never pollute style_diffs on job.resume / natural_answer!)
+    const hasFeishuTextSendOp = pinnedOps.some(
+      (o) => o.op === 'feishu.reply' || o.op === 'feishu.send',
+    );
     const originalDraft = pinnedCard.detail.original_draft ?? pinnedCard.detail.draft;
     const editedDraft = typeof req.edits?.draft === 'string' ? req.edits.draft : undefined;
     const draftEdited =
+      hasFeishuTextSendOp &&
       editedDraft !== undefined &&
       originalDraft !== undefined &&
       editedDraft !== originalDraft;
@@ -3953,6 +4066,41 @@ export class ActionExecutor {
 
     if (okLedger) {
       this.bus.emit({ type: 'ledger.update', ledger: okLedger });
+    }
+
+    // P1-5: Track repeated consecutive S1 dismissals per chat; reset streak when user sends a reply in that chat
+    if (
+      hasFeishuTextSendOp &&
+      this.onS1Sent &&
+      (pinnedCard.detail.scenario === 's1_reply' || pinnedCard.thread_key.startsWith('feishu:')) &&
+      pinnedCard.detail.chat_id
+    ) {
+      try {
+        await this.onS1Sent({
+          chatId: pinnedCard.detail.chat_id,
+          threadKey: pinnedCard.thread_key,
+        });
+      } catch {
+        // Best-effort streak reset
+      }
+    }
+    if (
+      isDismissOnly &&
+      !isCalibrationOnly &&
+      this.onS1Dismissed &&
+      (pinnedCard.detail.scenario === 's1_reply' || pinnedCard.thread_key.startsWith('feishu:')) &&
+      pinnedCard.detail.chat_id
+    ) {
+      try {
+        await this.onS1Dismissed({
+          chatId: pinnedCard.detail.chat_id,
+          chatName: pinnedCard.detail.chat_name,
+          threadKey: pinnedCard.thread_key,
+          senderName: pinnedCard.detail.sender_name,
+        });
+      } catch {
+        // Best-effort dismiss signal
+      }
     }
 
     return {
@@ -4812,9 +4960,43 @@ export class ActionExecutor {
     switch (op.op) {
       case 'feishu.reply': {
         const messageId = String(p.message_id ?? card.detail.message_id ?? '');
+        const rawChatId = String(p.chat_id ?? card.detail.chat_id ?? '');
         const text = resolvedStrs.text?.effective ?? '';
         if (!messageId || !text.trim()) {
           throw new Error('feishu.reply requires message_id and text');
+        }
+        // v5: Route through personal `@byted/lark-chat-ops` transport when logged in and numeric chat ID is available
+        if (this.personalChatTransport?.isReady()) {
+          const numericChatId = this.personalChatTransport.resolveNumericChatId(rawChatId);
+          if (numericChatId && (isNumericLarkId(messageId) || isNumericLarkId(rawChatId))) {
+            const receipt = isNumericLarkId(messageId)
+              ? await this.personalChatTransport.replyText(numericChatId, messageId, text)
+              : await this.personalChatTransport.sendText(numericChatId, text);
+            const sentMsgId = receipt.messageId;
+            if (sentMsgId) {
+              batchCtx.lastOutboundMessage = {
+                message_id: sentMsgId,
+                sent_at: this.now(),
+                chat_id: rawChatId || numericChatId,
+              };
+            }
+            return {
+              receipt: {
+                message_id: sentMsgId,
+                chat_id: rawChatId || numericChatId,
+                reply_to: messageId,
+                transport: 'lark_chat_ops',
+                text,
+              },
+              undo: sentMsgId
+                ? {
+                    op: 'feishu.reply',
+                    params: { message_id: sentMsgId, transport: 'lark_chat_ops' },
+                    receipt: { message_id: sentMsgId, transport: 'lark_chat_ops' },
+                  }
+                : undefined,
+            };
+          }
         }
         const args = [
           'im',
@@ -4899,6 +5081,37 @@ export class ActionExecutor {
         }
         if (!text.trim()) {
           throw new Error('feishu.send requires text');
+        }
+
+        // v5: Route numeric/mapped chats through personal `@byted/lark-chat-ops` transport when logged in
+        if (this.personalChatTransport?.isReady() && targetFlag === '--chat-id') {
+          const numericChatId = this.personalChatTransport.resolveNumericChatId(targetValue);
+          if (numericChatId) {
+            const receipt = await this.personalChatTransport.sendText(numericChatId, text);
+            const sentMsgId = receipt.messageId;
+            if (sentMsgId) {
+              batchCtx.lastOutboundMessage = {
+                message_id: sentMsgId,
+                sent_at: this.now(),
+                chat_id: targetValue || numericChatId,
+              };
+            }
+            return {
+              receipt: {
+                message_id: sentMsgId,
+                chat_id: targetValue || numericChatId,
+                transport: 'lark_chat_ops',
+                text,
+              },
+              undo: sentMsgId
+                ? {
+                    op: 'feishu.send',
+                    params: { message_id: sentMsgId, transport: 'lark_chat_ops' },
+                    receipt: { message_id: sentMsgId, transport: 'lark_chat_ops' },
+                  }
+                : undefined,
+            };
+          }
         }
 
         const args = [
@@ -5760,23 +5973,131 @@ export class ActionExecutor {
 
       case 'memory.apply_style': {
         const rule = resolvedStrs.rule?.effective ?? '';
-        if (!rule.trim()) {
+        const rawRules = Array.isArray(p.rules)
+          ? p.rules.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        const hasEditedDraft = typeof req.edits?.draft === 'string' && req.edits.draft.trim().length > 0;
+        const rulesToWrite = hasEditedDraft
+          ? req.edits!.draft!
+              .split(/\r?\n/)
+              .map((l) => l.trim().replace(/^-\s*/, ''))
+              .filter(Boolean)
+          : rawRules.length > 0
+            ? rawRules.map((r) => r.trim().replace(/^-\s*/, ''))
+            : rule.trim()
+              ? [rule.trim().replace(/^-\s*/, '')]
+              : [];
+        if (rulesToWrite.length === 0) {
           throw new Error('memory.apply_style requires rule');
         }
-        const userMdPath = join(this.stateDir, 'memory', 'USER.md');
+        const rawTargetFile = typeof p.target_file === 'string' ? p.target_file.trim() : '';
+        const allowedMemoryFiles = new Set([
+          'USER.md',
+          'SOUL.md',
+          'CODING_SOUL.md',
+          'CONTACTS.md',
+          'REPOS.md',
+          'ROUTINES.md',
+          'MEMORY.md',
+        ]);
+        const targetFileName = allowedMemoryFiles.has(rawTargetFile) ? rawTargetFile : 'USER.md';
+        const userMdPath = join(this.stateDir, 'memory', targetFileName);
         mkdirSync(dirname(userMdPath), { recursive: true });
-        const line = `- ${rule}`;
-        const existing = existsSync(userMdPath)
+        const previousContent = existsSync(userMdPath)
           ? readFileSync(userMdPath, 'utf8')
-          : '# Reply Style Preferences\n';
-        const prefix = existing.endsWith('\n') || existing.length === 0 ? existing : `${existing}\n`;
-        writeFileSync(userMdPath, `${prefix}${line}\n`, 'utf8');
+          : `# ${targetFileName.replace('.md', '')} Preferences\n`;
+        const linesBlock = rulesToWrite.map((r) => `- ${r}`);
+        const prefix =
+          previousContent.endsWith('\n') || previousContent.length === 0
+            ? previousContent
+            : `${previousContent}\n`;
+        writeFileSync(userMdPath, `${prefix}${linesBlock.join('\n')}\n`, 'utf8');
+        this.onMemoryUpdated?.(targetFileName, `写入 ${rulesToWrite.length} 条回复风格规则`);
         return {
-          receipt: { path: userMdPath, line },
+          receipt: { path: userMdPath, line: linesBlock[0], lines: linesBlock, file: targetFileName },
           undo: {
             op: 'memory.apply_style',
-            params: { path: userMdPath, line },
-            receipt: { path: userMdPath, line },
+            params: {
+              path: userMdPath,
+              file: targetFileName,
+              line: linesBlock[0],
+              previous_content: previousContent,
+            },
+            receipt: { path: userMdPath, line: linesBlock[0], lines: linesBlock },
+          },
+        };
+      }
+
+      case 'memory.update': {
+        const rawFile = typeof p.file === 'string' ? p.file.trim() : '';
+        const allowedMemoryFiles = new Set([
+          'USER.md',
+          'SOUL.md',
+          'CODING_SOUL.md',
+          'CONTACTS.md',
+          'REPOS.md',
+          'ROUTINES.md',
+          'MEMORY.md',
+        ]);
+        if (!allowedMemoryFiles.has(rawFile)) {
+          throw new Error(`memory.update requires valid file in memory/ (got "${rawFile}")`);
+        }
+        const targetPath = join(this.stateDir, 'memory', rawFile);
+        mkdirSync(dirname(targetPath), { recursive: true });
+        const previousContent = existsSync(targetPath) ? readFileSync(targetPath, 'utf8') : null;
+        if (
+          rawFile === 'CONTACTS.md' &&
+          typeof p.chat_id === 'string' &&
+          p.chat_id.trim() &&
+          (p.tier === 'watched' || p.tier === 'muted' || p.tier === 'alert')
+        ) {
+          const cid = p.chat_id.trim();
+          const tier = p.tier;
+          const label = typeof p.label === 'string' ? p.label.trim() : '';
+          const tag = tier === 'muted' ? '[muted]' : tier === 'alert' ? '[alert]' : '[watched]';
+          const section =
+            tier === 'muted'
+              ? '## 显式静音会话（0 Token 跳过）'
+              : tier === 'alert'
+                ? '## 识别到的告警群'
+                : '## Tier 1 主动感知会话（置顶 / VIP / 显式盯防）';
+          const base = previousContent ?? '# CONTACTS — 关注圈分层与高频协作关系\n';
+          const lines = base.split(/\r?\n/).filter((l) => !l.includes(cid));
+          const bulletLine = `- ${tag} ${cid}${label ? ` | name=${label}` : ''}`;
+          const headingIdx = lines.findIndex((l) => l.trim() === section);
+          if (headingIdx >= 0) {
+            let insertAt = headingIdx + 1;
+            while (insertAt < lines.length && !lines[insertAt]!.startsWith('## ')) insertAt++;
+            while (insertAt > headingIdx + 1 && lines[insertAt - 1]!.trim() === '') insertAt--;
+            lines.splice(insertAt, 0, bulletLine);
+          } else {
+            lines.push('', section, bulletLine);
+          }
+          const nextBody = `${lines.join('\n').replace(/\n+$/, '')}\n`;
+          writeFileSync(targetPath, nextBody, 'utf8');
+        } else if (typeof p.content === 'string') {
+          const normalized = p.content.endsWith('\n') ? p.content : `${p.content}\n`;
+          writeFileSync(targetPath, normalized, 'utf8');
+        } else if (typeof p.bullet === 'string' && p.bullet.trim()) {
+          const line = `- ${p.bullet.trim().replace(/^-\s*/, '')}`;
+          const existing = previousContent ?? `# ${rawFile.replace('.md', '')}\n`;
+          const prefix = existing.endsWith('\n') || existing.length === 0 ? existing : `${existing}\n`;
+          writeFileSync(targetPath, `${prefix}${line}\n`, 'utf8');
+        } else if (typeof p.previous_content === 'string') {
+          // Recorded post-write audit op whose undo restores `previous_content`
+        } else {
+          throw new Error('memory.update requires content, bullet, or previous_content');
+        }
+        const restoreSnapshot =
+          typeof p.previous_content === 'string' ? p.previous_content : previousContent;
+        const summary = typeof p.summary === 'string' ? p.summary : undefined;
+        this.onMemoryUpdated?.(rawFile, summary);
+        return {
+          receipt: { file: rawFile, path: targetPath, ...(summary ? { summary } : {}) },
+          undo: {
+            op: 'memory.update',
+            params: { file: rawFile, path: targetPath, previous_content: restoreSnapshot },
+            receipt: { file: rawFile, path: targetPath },
           },
         };
       }
@@ -6317,6 +6638,33 @@ export class ActionExecutor {
     }
 
     const fullySucceeded = allKnownReversibleUndone && !hadUncertainUndo;
+    if (fullySucceeded) {
+      const undoneMsgs = this.db.markSessionMessagesUndoneByLedgerId(ledgerId);
+      for (const msg of undoneMsgs) {
+        this.bus.emit({
+          type: 'message.updated',
+          session_key: msg.session_key,
+          message: msg,
+        });
+      }
+      const linkedMatter = this.db.getMatterByLedgerId(ledgerId);
+      if (linkedMatter) {
+        const updatedMatter = this.db.upsertMatter({
+          ...linkedMatter,
+          status: 'undone',
+          can_undo: false,
+          updated_at: this.now(),
+        });
+        this.bus.emit({ type: 'matter.updated', matter: updatedMatter });
+        const originSess = this.db.getSession(updatedMatter.origin_session_key);
+        if (originSess) this.bus.emit({ type: 'session.updated', session: originSess });
+        const chiefSess = this.db.getSession('chief');
+        if (chiefSess) this.bus.emit({ type: 'session.updated', session: chiefSess });
+        if (updatedMatter.feishu_msg_id && this.notifier?.patchMatterCard) {
+          void this.notifier.patchMatterCard(updatedMatter.feishu_msg_id, updatedMatter).catch(() => {});
+        }
+      }
+    }
     return {
       ok: fullySucceeded,
       ledger: updatedLedger ?? freshLedger,
@@ -6342,6 +6690,13 @@ export class ActionExecutor {
       case 'feishu.send': {
         const messageId = String(p.message_id ?? '');
         if (!messageId) throw new Error('Missing message_id for Feishu message undo');
+        if (
+          this.personalChatTransport?.isReady() &&
+          (p.transport === 'lark_chat_ops' || isNumericLarkId(messageId))
+        ) {
+          await this.personalChatTransport.recallMessage(messageId);
+          return { deleted_message_id: messageId, transport: 'lark_chat_ops' };
+        }
         const args = [
           'im',
           'messages',
@@ -6563,7 +6918,11 @@ export class ActionExecutor {
       case 'memory.apply_style': {
         const filePath = String(p.path ?? '');
         const line = String(p.line ?? '');
-        if (filePath && line && existsSync(filePath)) {
+        const rawFile = typeof p.file === 'string' ? p.file.trim() : basename(filePath);
+        if (filePath && typeof p.previous_content === 'string') {
+          mkdirSync(dirname(filePath), { recursive: true });
+          writeFileSync(filePath, p.previous_content, 'utf8');
+        } else if (filePath && line && existsSync(filePath)) {
           const lines = readFileSync(filePath, 'utf8').split('\n');
           const idx = lines.lastIndexOf(line);
           if (idx >= 0) {
@@ -6571,7 +6930,30 @@ export class ActionExecutor {
             writeFileSync(filePath, lines.join('\n'), 'utf8');
           }
         }
+        if (rawFile) this.onMemoryUpdated?.(rawFile, `已撤销 ${rawFile} 风格写入`);
         return { removed_line: line };
+      }
+
+      case 'memory.update': {
+        const rawFile = typeof p.file === 'string' ? p.file.trim() : '';
+        const allowedMemoryFiles = new Set([
+          'USER.md',
+          'SOUL.md',
+          'CODING_SOUL.md',
+          'CONTACTS.md',
+          'REPOS.md',
+          'ROUTINES.md',
+          'MEMORY.md',
+        ]);
+        const targetPath = allowedMemoryFiles.has(rawFile)
+          ? join(this.stateDir, 'memory', rawFile)
+          : String(p.path ?? '');
+        if (targetPath && typeof p.previous_content === 'string') {
+          mkdirSync(dirname(targetPath), { recursive: true });
+          writeFileSync(targetPath, p.previous_content, 'utf8');
+        }
+        if (rawFile) this.onMemoryUpdated?.(rawFile, `已撤销 ${rawFile} 更新`);
+        return { restored_file: rawFile || targetPath };
       }
 
       case 'grant.offer': {
@@ -6584,5 +6966,148 @@ export class ActionExecutor {
       default:
         throw new Error(`Unsupported undo operation: ${desc.op}`);
     }
+  }
+
+  /**
+   * Ghost Lark 2.0 direct execution entry for Matters and explicit Tab `send_as_me` messages.
+   * Preserves strict OP_WHITELIST enforcement, idempotency keys, audited `ledger` records,
+   * full `UndoDescriptor[]` capture, and 100% watermark-free `lark-cli --as user` delivery.
+   */
+  async executeDirectOps(input: {
+    threadKey: string;
+    choice: string;
+    ops: ExecutionOp[];
+    payloadSha: string;
+    via: DecisionVia;
+    edits?: ExecuteRequest['edits'];
+    chatId?: string;
+    messageId?: string;
+    ruleExplanation?: string;
+  }): Promise<{
+    ok: boolean;
+    ledger_id: string;
+    outcome: LedgerOutcome;
+    receipt: Record<string, unknown>;
+    undo: UndoDescriptor[];
+    error?: string;
+  }> {
+    for (const op of input.ops) {
+      if (!OP_WHITELIST.has(op.op)) {
+        return {
+          ok: false,
+          ledger_id: '',
+          outcome: 'failed',
+          receipt: {},
+          undo: [],
+          error: `Unsupported op: ${String(op.op)}`,
+        };
+      }
+    }
+
+    const ts = this.now();
+    const idemKey = computeIdemKey(input.threadKey, input.choice, input.payloadSha, input.edits ?? null);
+    const existing = this.db.getLedgerByIdemKey(idemKey);
+    if (existing) {
+      return {
+        ok: existing.outcome === 'ok',
+        ledger_id: existing.id,
+        outcome: existing.outcome,
+        receipt: existing.receipt,
+        undo: existing.undo ?? [],
+      };
+    }
+
+    const ledgerId = `ldg_${randomUUID().slice(0, 12)}`;
+    const syntheticCard: Card = {
+      thread_key: input.threadKey,
+      job_id: null,
+      type: 'ready',
+      channel: 'decide',
+      lines: [input.threadKey],
+      buttons: [],
+      links: {},
+      codex_thread: null,
+      payload_sha: input.payloadSha,
+      state: 'open',
+      feishu_msg_id: null,
+      grant_offer: false,
+      detail: {
+        chat_id: input.chatId,
+        message_id: input.messageId,
+      },
+      updated_at: ts,
+    };
+    const req: ExecuteRequest = {
+      thread_key: input.threadKey,
+      choice: input.choice,
+      payload_sha: input.payloadSha,
+      edits: input.edits,
+      via: input.via,
+    };
+
+    const receipt: Record<string, unknown> = {
+      ...(input.ruleExplanation ? { delegation_rule: input.ruleExplanation } : {}),
+    };
+    const batchCtx = {
+      lastOutboundMessage: null as {
+        message_id: string;
+        sent_at: number;
+        chat_id?: string;
+        thread_id?: string;
+        target_user?: string;
+      } | null,
+      ledgerId,
+      receipt,
+    };
+    const undos: UndoDescriptor[] = [];
+    let outcome: LedgerOutcome = 'ok';
+    let errorMsg: string | undefined;
+
+    for (let i = 0; i < input.ops.length; i++) {
+      const op = input.ops[i]!;
+      try {
+        const res = await this.executeSingleOp(op, i, syntheticCard, req, idemKey, batchCtx);
+        receipt[`op_${i}_${op.op}`] = res.receipt;
+        if (op.op === 'feishu.reply' || op.op === 'feishu.send') {
+          receipt.message_id = res.receipt.message_id;
+          receipt.chat_id = res.receipt.chat_id ?? input.chatId;
+          receipt.text = res.receipt.text;
+        }
+        if (res.undo) {
+          undos.push({ ...res.undo, id: `undo_${i}_${op.op}` });
+        }
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+        outcome = err instanceof UnknownOutcomeError ? 'unknown' : 'failed';
+        receipt.error = errorMsg;
+        break;
+      }
+    }
+
+    const ledgerRec: LedgerRecord = {
+      id: ledgerId,
+      thread_key: input.threadKey,
+      choice: input.choice,
+      ops: input.ops,
+      payload_sha: input.payloadSha,
+      idem_key: idemKey,
+      via: input.via,
+      decided_at: ts,
+      executed_at: this.now(),
+      outcome,
+      receipt,
+      undo: undos.length > 0 ? undos : null,
+    };
+    this.db.insertLedgerIdempotent(ledgerRec);
+    this.bus.emit({ type: 'ledger.update', ledger: ledgerRec });
+
+    return {
+      ok: outcome === 'ok',
+      ledger_id: ledgerId,
+      outcome,
+      receipt,
+      undo: undos,
+      error: errorMsg,
+    };
   }
 }

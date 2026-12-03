@@ -18,21 +18,42 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, IO, Optional, Protocol
+from pathlib import Path
+from typing import Any, Callable, IO, Optional, Protocol, Sequence, Union
 
 WHISPER_ICONS: dict[str, str] = {
     "conflict": "⚡",
     "gap": "❓",
     "owner": "👤",
     "mentioned": "🎯",
+    "fact_check": "⚡",
+    "stance": "🧭",
+    "qa_reply": "💬",
+}
+
+ADVISOR_LABELS: dict[str, str] = {
+    "fact_check": "事实纠偏",
+    "stance": "拍板立场",
+    "mentioned": "点名替答",
+    "qa_reply": "会中问答",
+    "conflict": "事实冲突",
+    "gap": "方案缺口",
+    "owner": "Owner/DDL",
 }
 
 MAX_WHISPER_CHARS: dict[str, int] = {
-    "conflict": 35,
-    "gap": 35,
-    "owner": 35,
+    "conflict": 90,
+    "gap": 90,
+    "owner": 90,
     "mentioned": 45,
+    "fact_check": 90,
+    "stance": 90,
+    "qa_reply": 90,
 }
+
+MAX_TALKING_POINTS = 4
+MAX_TALKING_POINT_CHARS = 90
+MAX_CONTEXT_FILE_BYTES = 512 * 1024
 
 # Trigger keywords that bypass the 15s speech accumulation wait on committed Them turns
 _TRIGGER_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -45,16 +66,27 @@ _TRIGGER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:尽量|后续|看情况|再对一下|回头|跟进|待定|差不多|抽空|先这样|有人看|评估一下)"),
     # Direct mention patterns
     re.compile(r"(?:你那边|你这边|你怎么看|你觉得|你来|问一下你|你确认)"),
+    # Architecture trade-offs / stance / decision patterns
+    re.compile(r"(?:架构|取舍|拍板|兜底|降级|回滚|灰度|全量|重构|切流|迁移|二选一|选哪个|定一下|拍个板)"),
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
 _NORM_TOPIC_RE = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
 
 DEFAULT_GRILL_INSTRUCTIONS = (
-    "你是 AIU-SPY 静默会议 Grill 助手。默认输出 {\"action\":\"NO_OP\"}。"
-    "仅在发现高价值冲突(conflict)、方案缺口(gap)、缺Owner/DDL(owner)或点名(mentioned)时输出 "
-    "{\"action\":\"WHISPER\",\"kind\":\"conflict|gap|owner|mentioned\","
-    "\"text\":\"可直接说出口的简短追问\",\"confidence\":0.0-1.0,\"topic\":\"简短主题\",\"source_quote\":\"原话\"}。"
+    "你是 AIU-SPY 2.0 实时会议 Runtime 参谋。默认输出 {\"action\":\"NO_OP\"}（>=85% 场景保持静默，拒绝废话）。"
+    "仅在以下高含金量时机输出 WHISPER JSON：\n"
+    "1. fact_check（⚡ 事实/技术纠偏）：对照会前/会中热加载的 context.md 代码与文档、bytedcli 数据或前文结论，"
+    "明确指出对方数据、现状或技术前提的偏差；\n"
+    "2. stance（🧭 拍板立场建议）：讨论涉及架构取舍、灰度/回滚兜底、排期边界或职责划界时，"
+    "给出利弊权衡与建议拍板条件；\n"
+    "3. mentioned（🎯 点名替答提词）：对方点名用户或直接询问用户负责范围时，"
+    "给出简练主结论（<=45字）并附 2-3 条口语化回答要点（talking_points）；\n"
+    "（兼容旧类型：conflict / gap / owner / qa_reply）。\n"
+    "严格输出 JSON：{\"action\":\"WHISPER\",\"kind\":\"fact_check|stance|mentioned|conflict|gap|owner|qa_reply\","
+    "\"text\":\"精炼主结论（<=90字，mentioned <=45字）\",\"confidence\":0.0-1.0,"
+    "\"topic\":\"简短主题\",\"source_quote\":\"依据摘录或触发原话\","
+    "\"talking_points\":[\"可选口语化要点1\",\"可选要点2\"]}。"
 )
 
 
@@ -86,14 +118,43 @@ class TranscriptTurn:
         return data
 
 
+def _normalize_talking_points(raw: Any) -> tuple[str, ...]:
+    """Normalize optional talking_points into a clean, bounded tuple of strings."""
+    if not raw:
+        return ()
+    items: list[str] = []
+    if isinstance(raw, str):
+        parts = re.split(r"[\n;；]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(p) for p in raw]
+    else:
+        return ()
+    for part in parts:
+        cleaned = " ".join(part.strip().split())
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_TALKING_POINT_CHARS:
+            cleaned = cleaned[: max(1, MAX_TALKING_POINT_CHARS - 1)].rstrip() + "…"
+        items.append(cleaned)
+        if len(items) >= MAX_TALKING_POINTS:
+            break
+    return tuple(items)
+
+
 @dataclass(frozen=True)
 class GrillDecision:
     action: str  # "NO_OP" | "WHISPER"
-    kind: str = ""  # "conflict" | "gap" | "owner" | "mentioned"
+    kind: str = ""  # "fact_check" | "stance" | "mentioned" | "qa_reply" | "conflict" | "gap" | "owner"
     text: str = ""
     confidence: float = 0.0
     topic: str = ""
     source_quote: str = ""
+    talking_points: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        normalized = _normalize_talking_points(self.talking_points)
+        if normalized != self.talking_points:
+            object.__setattr__(self, "talking_points", normalized)
 
 
 @dataclass(frozen=True)
@@ -107,6 +168,7 @@ class GrillConfig:
     me_dedup_window_s: float = 60.0
     recent_window_s: float = 60.0
     context_max_tokens: int = 3000
+    context_reload_interval_s: float = 10.0
     my_names: tuple[str, ...] = ("我",)
     prefilter_p50_threshold_s: float = 2.5
     reasoning_effort: str = "low"
@@ -200,7 +262,7 @@ def matches_trigger_keywords(text: str, my_names: tuple[str, ...] = ()) -> bool:
 
 def enforce_whisper_length(kind: str, text: str) -> str:
     cleaned = " ".join((text or "").strip().split())
-    limit = MAX_WHISPER_CHARS.get(kind, 35)
+    limit = MAX_WHISPER_CHARS.get(kind, 90)
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(1, limit - 1)].rstrip() + "…"
@@ -225,6 +287,9 @@ def parse_grill_decision(raw_text: str) -> GrillDecision:
     action = str(obj.get("action", "NO_OP")).upper()
     if action != "WHISPER":
         return GrillDecision(action="NO_OP")
+    raw_points = obj.get("talking_points")
+    if raw_points is None:
+        raw_points = obj.get("points")
     return GrillDecision(
         action="WHISPER",
         kind=str(obj.get("kind", "")).lower().strip(),
@@ -232,6 +297,7 @@ def parse_grill_decision(raw_text: str) -> GrillDecision:
         confidence=float(obj.get("confidence", 0.0) or 0.0),
         topic=str(obj.get("topic", "")).strip(),
         source_quote=str(obj.get("source_quote", "")).strip(),
+        talking_points=_normalize_talking_points(raw_points),
     )
 
 
@@ -732,12 +798,13 @@ class MlxLmNoOpPrefilter:
 
 @dataclass
 class GrillEngine:
-    """Real-time meeting Grill gate, context builder, filter, and throttler."""
+    """Real-time meeting Runtime Advisor gate, context builder, hot-reloader, filter, and throttler."""
 
     meeting_id: str
     backend: GrillBackend
     config: GrillConfig = field(default_factory=GrillConfig)
     context_md: str = ""
+    context_path: Optional[Union[str, Path]] = None
     on_whisper: Optional[Callable[[dict[str, Any]], None]] = None
     prefilter: Optional[Callable[[str], bool]] = None
     clock: Callable[[], float] = time.time
@@ -750,15 +817,65 @@ class GrillEngine:
     _topic_last_emitted: dict[str, float] = field(default_factory=dict, init=False)
     _backend_latencies_s: deque[float] = field(default_factory=lambda: deque(maxlen=20), init=False)
     _truncated_context: str = field(default="", init=False)
+    _resolved_context_path: Optional[Path] = field(default=None, init=False)
+    _last_context_check_s: Optional[float] = field(default=None, init=False)
+    _context_reload_count: int = field(default=0, init=False)
+    _context_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def __post_init__(self) -> None:
+        if self.context_path is not None:
+            raw_path = str(self.context_path).strip()
+            if raw_path:
+                self._resolved_context_path = Path(raw_path)
         self._truncated_context = truncate_to_tokens(self.context_md, self.config.context_max_tokens)
+        if self._resolved_context_path is not None and not self.context_md:
+            self.reload_context_if_changed(force=True)
+
+    @property
+    def context_reload_count(self) -> int:
+        with self._context_lock:
+            return self._context_reload_count
 
     @property
     def backend_p50_latency_s(self) -> float:
         if not self._backend_latencies_s:
             return 0.0
         return float(statistics.median(self._backend_latencies_s))
+
+    def update_context(self, context_md: str) -> None:
+        """Directly update the in-memory meeting context snapshot."""
+        with self._context_lock:
+            self.context_md = context_md or ""
+            self._truncated_context = truncate_to_tokens(self.context_md, self.config.context_max_tokens)
+
+    def reload_context_if_changed(self, now_s: Optional[float] = None, *, force: bool = False) -> bool:
+        """Periodically hot-reload `context_path` so newly fetched code/bytedcli facts enter Runtime Advisor."""
+        path = self._resolved_context_path
+        if path is None:
+            return False
+        current_s = self.clock() if now_s is None else float(now_s)
+        interval_s = max(0.0, float(self.config.context_reload_interval_s))
+        with self._context_lock:
+            if not force and self._last_context_check_s is not None:
+                if (current_s - self._last_context_check_s) < interval_s:
+                    return False
+            self._last_context_check_s = current_s
+        try:
+            st = path.stat()
+            if st.st_size > MAX_CONTEXT_FILE_BYTES:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    fresh = fh.read(MAX_CONTEXT_FILE_BYTES)
+            else:
+                fresh = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        with self._context_lock:
+            if fresh == self.context_md:
+                return False
+            self.context_md = fresh
+            self._truncated_context = truncate_to_tokens(fresh, self.config.context_max_tokens)
+            self._context_reload_count += 1
+            return True
 
     def should_evaluate(self, turn: TranscriptTurn) -> bool:
         """Cadence gate: evaluate ONLY committed Them turns on >=15s speech or keyword trigger."""
@@ -771,7 +888,8 @@ class GrillEngine:
         return matches_trigger_keywords(turn.text, self.config.my_names)
 
     def build_context_window(self, now_s: float) -> str:
-        """Build Grill prompt context: context.md (<=3k tokens) + rolling summary + last 60s."""
+        """Build Grill prompt context: hot-reloaded context.md (<=3k tokens) + rolling summary + last 60s."""
+        self.reload_context_if_changed(now_s)
         cutoff_ms = int((now_s - self.config.recent_window_s) * 1000)
         while self._recent_turns and self._recent_turns[0].ended_at < cutoff_ms:
             old = self._recent_turns.popleft()
@@ -779,8 +897,10 @@ class GrillEngine:
             self._rolling_summary_lines.append(f"[{speaker_tag}] {old.text[:80]}")
 
         parts: list[str] = []
-        if self._truncated_context:
-            parts.append(f"## 会议上下文包\n{self._truncated_context}")
+        with self._context_lock:
+            ctx_snapshot = self._truncated_context
+        if ctx_snapshot:
+            parts.append(f"## 会议上下文包\n{ctx_snapshot}")
         if self._rolling_summary_lines:
             summary_body = "\n".join(self._rolling_summary_lines)
             parts.append(f"## 滚动摘要\n{summary_body}")
@@ -790,9 +910,44 @@ class GrillEngine:
             recent_lines.append(f"[{tag}] {t.text}")
         parts.append("## 最近 60 秒逐字稿\n" + ("\n".join(recent_lines) if recent_lines else "(空)"))
         parts.append(
-            "## 指令\n默认返回 {\"action\":\"NO_OP\"}。仅在明确存在冲突(conflict)/缺口(gap)/缺Owner(owner)/点名(mentioned)时返回 WHISPER JSON。"
+            "## 指令\n默认返回 {\"action\":\"NO_OP\"}。"
+            "仅在明确存在事实/技术纠偏(fact_check)、拍板立场建议(stance)、点名替答(mentioned)，"
+            "或冲突(conflict)/缺口(gap)/缺Owner(owner)时返回 WHISPER JSON（精炼主结论<=90字，可附 source_quote 与 talking_points）。"
         )
         return "\n\n".join(parts)
+
+    def emit_qa_reply(
+        self,
+        text: str,
+        *,
+        source_quote: str = "",
+        topic: str = "会中问答",
+        talking_points: Sequence[str] = (),
+        confidence: float = 1.0,
+    ) -> Optional[dict[str, Any]]:
+        """Emit an engine/user-triggered `qa_reply` advisor whisper directly to HUD."""
+        cleaned = enforce_whisper_length("qa_reply", text)
+        if not cleaned:
+            return None
+        now_s = self.clock()
+        points = _normalize_talking_points(talking_points)
+        payload: dict[str, Any] = {
+            "meeting_id": self.meeting_id,
+            "kind": "qa_reply",
+            "icon": WHISPER_ICONS["qa_reply"],
+            "text": cleaned,
+            "source_quote": source_quote.strip(),
+            "topic": topic.strip() or "qa_reply",
+            "confidence": round(float(confidence), 4),
+            "latency_ms": 0.0,
+            "bookmarked": False,
+            "created_at": int(now_s * 1000),
+        }
+        if points:
+            payload["talking_points"] = list(points)
+        if self.on_whisper is not None:
+            self.on_whisper(payload)
+        return payload
 
     def on_turn(self, turn: TranscriptTurn) -> Optional[dict[str, Any]]:
         """Process a committed Them or Me turn. Returns emitted whisper payload or None."""
@@ -901,6 +1056,8 @@ class GrillEngine:
             "bookmarked": False,
             "created_at": int(now_s * 1000),
         }
+        if decision.talking_points:
+            payload["talking_points"] = list(decision.talking_points)
 
         self._whisper_timestamps.append(now_s)
         if norm_topic:

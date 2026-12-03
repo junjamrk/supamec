@@ -2,32 +2,184 @@ import AppKit
 import Foundation
 import SwiftUI
 
-enum MenuTab: String, CaseIterable, Identifiable {
-    case needsYou = "Needs you"
-    case fyi = "FYI"
-    case sent = "已发出"
+enum GlanceSection: String, CaseIterable, Identifiable {
+    case glance = "随身驾驶舱"
+    case sent = "全部账本"
 
     var id: String { rawValue }
 }
 
+/// Unified compact receipt item surfaced in the SuperAgent cockpit glance feed.
+struct AutoReceiptItem: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let sessionKey: String
+    let ledgerId: String?
+    let canUndo: Bool
+    let isUndone: Bool
+    let updatedAt: Double
+}
+
 @MainActor
 final class SpyStore: ObservableObject {
+    // SuperAgent 3.0 Live State
+    @Published var identity: IdentityInfo?
+    @Published var userAvatarImage: NSImage?
+    @Published var liveWatchersById: [String: LiveWatcher] = [:]
+    @Published var connectorsById: [String: PlatformConnector] = [:]
+    @Published var autonomy: AutonomyState = .empty
+    @Published var knowledgeSummary: KnowledgeSummary = .empty
+    @Published var recentHandledMatters: [Matter] = []
+    @Published var isIngestingKnowledge: Bool = false
+
+    // Ghost Lark 2.0 Live State
+    @Published var sessionsByKey: [String: SessionSummary] = [:]
+    @Published var mattersById: [String: Matter] = [:]
+    @Published var activeLanes: [ActiveLaneStatus] = []
+    @Published var globalPause: GlobalPauseState = GlobalPauseState(paused: false)
+    @Published var capabilities: FourCapabilities?
+    @Published var activeMeetingId: String?
+    @Published var meetingPaused: Bool = false
+    @Published var chiefQuickMessages: [SessionMessage] = []
+    @Published var chiefStreamingText: String = ""
+    @Published var chiefStreamingStep: String = ""
+    @Published var isSendingChief: Bool = false
+    @Published var selectedSection: GlanceSection = .glance
+
+    // Legacy & Shared State
     @Published var cardsByKey: [String: Card] = [:]
     @Published var ledger: [LedgerRecord] = []
+    @Published var twinMessages: [TwinChatMessage] = []
+    @Published var activeJobs: [ActiveJobSummary] = []
+    @Published var twinStreamingText: String = ""
     @Published var badge: BadgeCounts = .empty
     @Published var earAlert: String?
     @Published var isConnected: Bool = false
-    @Published var selectedTab: MenuTab = .needsYou
     @Published var statusToast: String?
+    @Published var readCapabilities: ReadCapabilityProbe?
+    @Published var labels: [String: String] = [:]
 
-    var needsYouCards: [Card] {
-        sortedCards.filter {
-            ($0.channel == "interrupt" || $0.channel == "decide") && $0.state == "open"
+    var effectiveCapabilities: FourCapabilities {
+        if let caps = capabilities {
+            return caps
+        }
+        if let legacy = readCapabilities {
+            return FourCapabilities.fromLegacy(legacy)
+        }
+        return FourCapabilities(
+            feishuUser: ReadCapabilityCheck(ok: isConnected, detail: isConnected ? "待探测" : "未连接引擎"),
+            feishuBot: ReadCapabilityCheck(ok: false, detail: "等待状态"),
+            bytedcli: ReadCapabilityCheck(ok: false, detail: "等待状态"),
+            codex: ReadCapabilityCheck(ok: isConnected, detail: isConnected ? "待命" : "未连接引擎")
+        )
+    }
+
+    var activeWatchers: [LiveWatcher] {
+        liveWatchersById.values
+            .filter { $0.isActive }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var enabledConnectors: [PlatformConnector] {
+        connectorsById.values
+            .filter { $0.enabled }
+            .sorted { $0.displayName < $1.displayName }
+    }
+
+    var knowledgeDisplayCount: Int {
+        knowledgeSummary.sourceCount > 0 ? knowledgeSummary.sourceCount : knowledgeSummary.nodeCount
+    }
+
+    var sortedMatters: [Matter] {
+        mattersById.values.sorted { a, b in
+            let prioRank: (String) -> Int = { p in
+                switch p {
+                case "interrupt": return 0
+                case "briefing": return 1
+                default: return 2
+                }
+            }
+            if prioRank(a.priority) != prioRank(b.priority) {
+                return prioRank(a.priority) < prioRank(b.priority)
+            }
+            return a.updatedAt > b.updatedAt
         }
     }
 
-    var fyiCards: [Card] {
-        sortedCards.filter { $0.channel == "digest" }
+    var delayedMatters: [Matter] {
+        sortedMatters
+            .filter { $0.isDelayedCountdown }
+            .sorted { ($0.countdownEndsAt ?? Double.greatestFiniteMagnitude) < ($1.countdownEndsAt ?? Double.greatestFiniteMagnitude) }
+    }
+
+    var needsYouMatters: [Matter] {
+        sortedMatters.filter { $0.isNeedsYou }
+    }
+
+    /// Combines latest auto-handled matters (`recentHandledMatters`) with recent `ledger` receipts (deduped by ledgerId).
+    var recentAutoReceipts: [AutoReceiptItem] {
+        var items: [AutoReceiptItem] = []
+        var seenLedgerIds: Set<String> = []
+        let ledgerById = Dictionary(uniqueKeysWithValues: ledger.map { ($0.id, $0) })
+
+        for matter in recentHandledMatters {
+            let lid = matter.ledgerId
+            let matchingLedger = lid.flatMap { ledgerById[$0] }
+            if let lid, !lid.isEmpty {
+                seenLedgerIds.insert(lid)
+            }
+            let isUndone = matter.status == "undone" || matchingLedger?.outcome == "undone"
+            let canUndo = !isUndone && (matchingLedger?.canUndo ?? (matter.canUndo && (lid?.isEmpty == false)))
+            let header = matter.originTitle.isEmpty ? matter.title : "\(matter.originTitle) · \(matter.title)"
+            let detail = !matter.draftText.isEmpty ? matter.draftText : matter.judgment
+            items.append(
+                AutoReceiptItem(
+                    id: "matter-receipt-\(matter.id)",
+                    title: header,
+                    subtitle: detail.isEmpty ? (isUndone ? "已撤回" : "已自动办完") : detail,
+                    sessionKey: matter.originSessionKey,
+                    ledgerId: lid,
+                    canUndo: canUndo,
+                    isUndone: isUndone,
+                    updatedAt: matter.updatedAt
+                )
+            )
+        }
+
+        for entry in ledger.prefix(12) {
+            if seenLedgerIds.contains(entry.id) { continue }
+            let isUndone = entry.outcome == "undone"
+            let sessionKey: String = {
+                if entry.threadKey.hasPrefix("matter:") {
+                    let mid = String(entry.threadKey.dropFirst("matter:".count))
+                    if let m = mattersById[mid] { return m.originSessionKey }
+                }
+                return "chief"
+            }()
+            let ruleSuffix = entry.ruleSummary.map { " · \($0)" } ?? ""
+            items.append(
+                AutoReceiptItem(
+                    id: "ledger-receipt-\(entry.id)",
+                    title: entry.displayTitle(cards: cardsByKey, matters: mattersById),
+                    subtitle: "\(entry.via) · \(entry.outcome)\(ruleSuffix)",
+                    sessionKey: sessionKey,
+                    ledgerId: entry.id,
+                    canUndo: entry.canUndo,
+                    isUndone: isUndone,
+                    updatedAt: entry.executedAt ?? entry.decidedAt
+                )
+            )
+        }
+
+        return items.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var legacyNeedsYouCards: [Card] {
+        guard mattersById.isEmpty else { return [] }
+        return sortedCards.filter {
+            ($0.channel == "interrupt" || $0.channel == "decide") && $0.state == "open"
+        }
     }
 
     var sortedCards: [Card] {
@@ -47,12 +199,279 @@ final class SpyStore: ObservableObject {
         }
     }
 
+    var liveMeetingSession: SessionSummary? {
+        sessionsByKey.values
+            .filter { $0.isLiveMeeting }
+            .sorted { $0.lastActivityAt > $1.lastActivityAt }
+            .first
+    }
+
+    var isInLiveMeeting: Bool {
+        if liveMeetingSession != nil { return true }
+        if let mid = activeMeetingId, !mid.isEmpty { return true }
+        if badge.hasInMeeting && badge.inMeeting { return true }
+        return false
+    }
+
+    var effectiveActiveMeetingId: String {
+        if let live = liveMeetingSession { return live.meetingId }
+        if let mid = activeMeetingId, !mid.isEmpty { return mid }
+        if let mid = badge.activeMeetingId, !mid.isEmpty { return mid }
+        return "current"
+    }
+
+    var effectiveMeetingPaused: Bool {
+        if let live = liveMeetingSession {
+            return live.isMeetingPaused || meetingPaused
+        }
+        return meetingPaused
+    }
+
+    var isGloballyPaused: Bool {
+        autonomy.paused || globalPause.paused
+    }
+
     var unreadNeedsYouCount: Int {
-        max(badge.needsYou, needsYouCards.count)
+        max(badge.needsYou, needsYouMatters.count + legacyNeedsYouCards.count)
+    }
+
+    var delayedCount: Int {
+        max(badge.delayedCount, delayedMatters.count)
     }
 
     var hasEarAlert: Bool {
         earAlert != nil || badge.earAlert
+    }
+
+    var runningJobs: [ActiveJobSummary] {
+        activeJobs.filter { $0.state == "running" || $0.state == "queued" }
+    }
+
+    func applyBootstrap(_ snap: BootstrapStateResponse) {
+        if let idInfo = snap.identity {
+            identity = idInfo
+        }
+        if let caps = snap.capabilities {
+            capabilities = caps
+        }
+        if let auto = snap.autonomy {
+            autonomy = auto.merging(fallback: autonomy)
+            globalPause = GlobalPauseState(paused: auto.paused, until: auto.until ?? globalPause.until)
+        } else if let gp = snap.globalPause {
+            globalPause = gp
+            autonomy = AutonomyState(
+                paused: gp.paused,
+                until: gp.until,
+                rules: autonomy.rules,
+                markdown: autonomy.markdown,
+                hasPaused: true,
+                hasRules: autonomy.hasRules,
+                hasMarkdown: autonomy.hasMarkdown
+            )
+        }
+        liveWatchersById = Dictionary(uniqueKeysWithValues: snap.liveWatchers.map { ($0.id, $0) })
+        connectorsById = Dictionary(uniqueKeysWithValues: snap.connectors.map { ($0.id, $0) })
+        if let ks = snap.knowledgeSummary {
+            knowledgeSummary = ks
+        }
+        activeLanes = snap.activeLanes
+        sessionsByKey = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionKey, $0) })
+        mattersById = Dictionary(uniqueKeysWithValues: snap.openMatters.map { ($0.id, $0) })
+        recentHandledMatters = snap.recentHandledMatters
+        if !snap.labels.isEmpty {
+            labels.merge(snap.labels) { _, new in new }
+        }
+        if let b = snap.badge {
+            badge = b.merging(fallback: badge)
+            if snap.autonomy == nil && snap.globalPause == nil && b.hasGlobalPaused {
+                globalPause = GlobalPauseState(paused: b.globalPaused, until: globalPause.until)
+                autonomy = AutonomyState(
+                    paused: b.globalPaused,
+                    until: globalPause.until,
+                    rules: autonomy.rules,
+                    markdown: autonomy.markdown,
+                    hasPaused: true,
+                    hasRules: autonomy.hasRules,
+                    hasMarkdown: autonomy.hasMarkdown
+                )
+            }
+            if snap.meetingPaused == nil && b.hasMeetingPaused {
+                meetingPaused = b.meetingPaused
+            }
+        }
+        if let mid = snap.activeMeetingId, !mid.isEmpty {
+            activeMeetingId = mid
+        } else if let live = liveMeetingSession {
+            activeMeetingId = live.meetingId
+        } else if snap.inMeeting == false {
+            activeMeetingId = nil
+        }
+        if let mp = snap.meetingPaused {
+            meetingPaused = mp
+        } else if let live = liveMeetingSession {
+            meetingPaused = live.isMeetingPaused
+        }
+    }
+
+    func applyWatcherEvent(watcher: LiveWatcher?, watchers: [LiveWatcher]?, removedId: String?) {
+        if let list = watchers {
+            liveWatchersById = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        }
+        if let removed = removedId, !removed.isEmpty {
+            liveWatchersById.removeValue(forKey: removed)
+        }
+        if let single = watcher {
+            if single.status == "cancelled" || single.status == "expired" {
+                liveWatchersById[single.id] = single
+            } else {
+                liveWatchersById[single.id] = single
+            }
+        }
+    }
+
+    func applyConnectorEvent(connector: PlatformConnector?, connectors: [PlatformConnector]?) {
+        if let list = connectors {
+            connectorsById = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        }
+        if let single = connector {
+            connectorsById[single.id] = single
+        }
+    }
+
+    func applyAutonomyEvent(_ state: AutonomyState) {
+        let merged = state.merging(fallback: autonomy)
+        autonomy = merged
+        globalPause = GlobalPauseState(paused: merged.paused, until: merged.until)
+    }
+
+    func applyKnowledgeEvent(summary: KnowledgeSummary?, source: KnowledgeSourceSummary?) {
+        if let summary {
+            knowledgeSummary = summary
+            return
+        }
+        if let source {
+            var updatedSources = knowledgeSummary.recentSources.filter { $0.id != source.id }
+            updatedSources.insert(source, at: 0)
+            let isNew = !knowledgeSummary.recentSources.contains(where: { $0.id == source.id })
+            knowledgeSummary = KnowledgeSummary(
+                sourceCount: isNew ? knowledgeSummary.sourceCount + 1 : max(knowledgeSummary.sourceCount, updatedSources.count),
+                nodeCount: knowledgeSummary.nodeCount + (isNew ? source.nodeCount : 0),
+                recentSources: Array(updatedSources.prefix(12))
+            )
+        }
+    }
+
+    func upsertSession(_ session: SessionSummary) {
+        sessionsByKey[session.sessionKey] = session
+        if session.kind == "meeting" {
+            if session.subkind == "live" {
+                activeMeetingId = session.meetingId
+                meetingPaused = false
+            } else if session.subkind == "paused" {
+                activeMeetingId = session.meetingId
+                meetingPaused = true
+            } else if session.subkind == "ended" && activeMeetingId == session.meetingId {
+                activeMeetingId = nil
+                meetingPaused = false
+            }
+        }
+    }
+
+    func upsertMatter(_ matter: Matter) {
+        if matter.status == "sent" || matter.status == "undone" || matter.status == "auto_handled" {
+            mattersById.removeValue(forKey: matter.id)
+            if let idx = recentHandledMatters.firstIndex(where: { $0.id == matter.id }) {
+                recentHandledMatters[idx] = matter
+            } else {
+                recentHandledMatters.insert(matter, at: 0)
+                if recentHandledMatters.count > 24 {
+                    recentHandledMatters = Array(recentHandledMatters.prefix(24))
+                }
+            }
+        } else if matter.status == "dismissed" || matter.status == "closed" {
+            mattersById.removeValue(forKey: matter.id)
+        } else {
+            mattersById[matter.id] = matter
+        }
+    }
+
+    func updateMatterCountdown(matterId: String, countdownEndsAt: Double) {
+        if var m = mattersById[matterId] {
+            m.countdownEndsAt = countdownEndsAt
+            if m.status != "delayed_countdown" {
+                m.status = "delayed_countdown"
+            }
+            mattersById[matterId] = m
+        }
+    }
+
+    func appendChiefSessionMessage(_ msg: SessionMessage) {
+        guard msg.sessionKey == "chief" else { return }
+        let isUserRole = msg.role == "chief_user" || msg.role == "whisper_user" || msg.role == "user"
+        let isAssistantRole = msg.role == "chief_twin" || msg.role == "whisper_twin" || msg.role == "chief_briefing" || msg.role == "assistant"
+        let normalizedContent = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let idx = chiefQuickMessages.firstIndex(where: { $0.id == msg.id }) {
+            chiefQuickMessages[idx] = msg
+        } else if isUserRole && !msg.id.hasPrefix("local-"),
+                  let localIdx = chiefQuickMessages.lastIndex(where: { existing in
+                      existing.id.hasPrefix("local-")
+                          && existing.content.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedContent
+                          && abs(existing.createdAt - msg.createdAt) < 30_000
+                  }) {
+            chiefQuickMessages[localIdx] = msg
+        } else if isAssistantRole && !msg.id.hasPrefix("reply-"),
+                  let tempReplyIdx = chiefQuickMessages.lastIndex(where: { existing in
+                      existing.id.hasPrefix("reply-")
+                          && existing.content.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedContent
+                          && abs(existing.createdAt - msg.createdAt) < 30_000
+                  }) {
+            chiefQuickMessages[tempReplyIdx] = msg
+        } else if let dupIdx = chiefQuickMessages.lastIndex(where: { existing in
+            existing.role == msg.role
+                && existing.content.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedContent
+                && abs(existing.createdAt - msg.createdAt) < 2_000
+        }) {
+            chiefQuickMessages[dupIdx] = msg
+        } else {
+            chiefQuickMessages.append(msg)
+            if chiefQuickMessages.count > 12 {
+                chiefQuickMessages = Array(chiefQuickMessages.suffix(12))
+            }
+        }
+        if isAssistantRole {
+            chiefStreamingText = ""
+            twinStreamingText = ""
+            chiefStreamingStep = ""
+            isSendingChief = false
+        }
+    }
+
+    func handleTraceEvent(_ trace: TraceEvent) {
+        guard trace.sessionKey == "chief" else { return }
+        switch trace.kind {
+        case "turn_start":
+            isSendingChief = true
+            chiefStreamingText = ""
+            chiefStreamingStep = trace.title ?? "主分身正在思考…"
+        case "preliminary_judgment":
+            if let text = trace.content, !text.isEmpty {
+                chiefStreamingStep = "初步判断：\(text)"
+            }
+        case "tool_start":
+            chiefStreamingStep = trace.title ?? "正在调用 \(trace.toolName ?? "工具")…"
+        case "reasoning_delta", "draft_delta":
+            if let chunk = trace.content, !chunk.isEmpty {
+                chiefStreamingText += chunk
+            }
+        case "turn_end", "error":
+            isSendingChief = false
+            chiefStreamingText = ""
+            twinStreamingText = ""
+            chiefStreamingStep = ""
+        default:
+            break
+        }
     }
 
     func upsertCard(_ card: Card) {
@@ -73,6 +492,26 @@ final class SpyStore: ObservableObject {
             ledger.insert(entry, at: 0)
         }
     }
+
+    func appendTwinMessage(_ msg: TwinChatMessage) {
+        guard msg.sessionKey == "twin:chief" || msg.sessionKey == "chief" else { return }
+        if !twinMessages.contains(where: { $0.id == msg.id }) {
+            twinMessages.append(msg)
+        }
+        if msg.role == "assistant" && msg.via != "routine" {
+            twinStreamingText = ""
+            chiefStreamingText = ""
+            isSendingChief = false
+        }
+    }
+
+    func upsertJob(_ job: ActiveJobSummary) {
+        if let idx = activeJobs.firstIndex(where: { $0.id == job.id }) {
+            activeJobs[idx] = job
+        } else {
+            activeJobs.insert(job, at: 0)
+        }
+    }
 }
 
 @MainActor
@@ -85,6 +524,16 @@ final class MenuPopoverController: NSObject {
     init(
         store: SpyStore,
         engineURL: URL,
+        onOpenGhostLark: @escaping @MainActor (String?) -> Void,
+        onOpenView: @escaping @MainActor (String) -> Void,
+        onApproveMatter: @escaping @MainActor (Matter) -> Void,
+        onTuneAutonomyAskFirst: @escaping @MainActor (Matter) -> Void,
+        onActMatter: @escaping @MainActor (String, String) -> Void,
+        onToggleAutonomyPause: @escaping @MainActor (Bool) -> Void,
+        onManageWatcher: @escaping @MainActor (String, String) -> Void,
+        onControlMeeting: @escaping @MainActor (String, String) -> Void,
+        onSendChiefMessage: @escaping @MainActor (String) -> Void,
+        onIngestKnowledge: @escaping @MainActor (String) -> Void,
         onExecute: @escaping @MainActor (String, String, String?) -> Void,
         onUndo: @escaping @MainActor (String) -> Void,
         onRefresh: @escaping @MainActor () -> Void
@@ -95,16 +544,22 @@ final class MenuPopoverController: NSObject {
         self.popover = NSPopover()
         super.init()
 
-        let rootView = MenuPopoverView(
+        let closeAndOpenWindow: @MainActor (String?) -> Void = { [weak self] sessionKey in
+            self?.popover.performClose(nil)
+            onOpenGhostLark(sessionKey)
+        }
+
+        _ = onOpenView
+
+        let rootView = MinimalMenuPopoverView(
             store: store,
             engineURL: engineURL,
-            onExecute: onExecute,
-            onUndo: onUndo,
-            onRefresh: onRefresh
+            onOpenMainWindow: closeAndOpenWindow,
+            onSendChiefMessage: onSendChiefMessage
         )
         popover.contentViewController = NSHostingController(rootView: rootView)
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 410, height: 520)
+        popover.contentSize = NSSize(width: 340, height: 184)
 
         if let button = statusItem.button {
             button.target = self
@@ -116,14 +571,36 @@ final class MenuPopoverController: NSObject {
     func updateStatusBarAppearance() {
         guard let button = statusItem.button else { return }
         let isAlert = store.hasEarAlert
-        let count = store.unreadNeedsYouCount
+        let needsCount = store.unreadNeedsYouCount
+        let delayedCount = store.delayedCount
+        let watcherCount = store.activeWatchers.count
+        let inMeeting = store.isInLiveMeeting
+        let paused = store.isGloballyPaused
 
-        let symbolName = isAlert ? "exclamationmark.triangle.fill" : "eye.circle.fill"
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AIU-SPY") {
-            img.isTemplate = !isAlert
+        let symbolName: String
+        if isAlert {
+            symbolName = "exclamationmark.triangle.fill"
+        } else if inMeeting {
+            symbolName = store.effectiveMeetingPaused ? "mic.slash.circle.fill" : "waveform.circle.fill"
+        } else if paused {
+            symbolName = "pause.circle.fill"
+        } else {
+            symbolName = "sparkles"
+        }
+
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AIU-SPY SuperAgent") {
+            img.isTemplate = !(isAlert || inMeeting)
             button.image = img
         }
-        button.contentTintColor = isAlert ? .systemRed : nil
+        if isAlert {
+            button.contentTintColor = .systemRed
+        } else if inMeeting {
+            button.contentTintColor = store.effectiveMeetingPaused ? .systemOrange : .systemRed
+        } else {
+            button.contentTintColor = nil
+        }
+
+        let watcherNote = watcherCount > 0 ? " · 🔭 盯盘 \(watcherCount) 项" : ""
 
         if isAlert {
             let attrs: [NSAttributedString.Key: Any] = [
@@ -132,25 +609,49 @@ final class MenuPopoverController: NSObject {
             ]
             button.attributedTitle = NSAttributedString(string: " !", attributes: attrs)
             button.toolTip = store.earAlert ?? "系统音频无输入，请检查屏幕与系统音频录制权限"
-        } else if count > 0 {
+        } else if needsCount > 0 {
             button.attributedTitle = NSAttributedString(
-                string: " \(count)",
+                string: " \(needsCount)",
                 attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)]
             )
-            button.toolTip = "AIU-SPY · \(count) 项待决定"
+            button.toolTip = "AIU-SPY SuperAgent · \(needsCount) 项待你通过\(watcherNote)"
+        } else if delayedCount > 0 {
+            button.attributedTitle = NSAttributedString(
+                string: " ⏱\(delayedCount)",
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)]
+            )
+            button.toolTip = "AIU-SPY SuperAgent · \(delayedCount) 项倒计时中\(watcherNote)"
+        } else if inMeeting {
+            button.attributedTitle = NSAttributedString(
+                string: store.effectiveMeetingPaused ? " 暂停" : " 听会",
+                attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold)]
+            )
+            button.toolTip = store.effectiveMeetingPaused ? "AIU-SPY SuperAgent · 本场听会已暂停" : "AIU-SPY SuperAgent · 正在静默听会"
+        } else if paused {
+            button.attributedTitle = NSAttributedString(
+                string: " 已暂停",
+                attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]
+            )
+            button.toolTip = "AIU-SPY SuperAgent · 自动代办已暂停（全部动作将先问你）\(watcherNote)"
         } else {
             button.title = ""
-            button.toolTip = "AIU-SPY · 静默运行中"
+            button.toolTip = "AIU-SPY SuperAgent · 随身值守中（⌘⇧L 打开主窗）\(watcherNote)"
         }
     }
 
-    func showPopover(selectingTab tab: MenuTab = .needsYou) {
-        store.selectedTab = tab
+    func showPopover(section: GlanceSection = .glance) {
+        store.selectedSection = section
         guard let button = statusItem.button else { return }
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func closePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -164,297 +665,100 @@ final class MenuPopoverController: NSObject {
     }
 }
 
-private struct MenuPopoverView: View {
+
+// MARK: - Digital Twin v1 Minimal 4-Item Menu Bar Popover (Blueprint §3.4 & Q12)
+// Only 4 elements: 1) Status dot  2) 等你 N  3) 问分身 input  4) Open Main Window (⌘⇧L)
+
+private struct MinimalMenuPopoverView: View {
     @ObservedObject var store: SpyStore
     let engineURL: URL
-    let onExecute: @MainActor (String, String, String?) -> Void
-    let onUndo: @MainActor (String) -> Void
-    let onRefresh: @MainActor () -> Void
+    let onOpenMainWindow: @MainActor (String?) -> Void
+    let onSendChiefMessage: @MainActor (String) -> Void
+
+    @State private var draft: String = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if let alert = store.earAlert {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text(alert)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(2)
-                    Spacer()
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.red.opacity(0.9))
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Status Dot + 2. 等你 N
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(store.isConnected ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+                Text(store.isConnected ? (store.isInLiveMeeting ? "分身 · 听会中" : "分身 · 在线") : "分身 · 连接中…")
+                    .font(.system(size: 13, weight: .semibold))
 
-            Picker("", selection: $store.selectedTab) {
-                ForEach(MenuTab.allCases) { tab in
-                    Text(tabLabel(tab)).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            ScrollView {
-                LazyVStack(spacing: 10) {
-                    switch store.selectedTab {
-                    case .needsYou:
-                        if store.needsYouCards.isEmpty {
-                            emptyPlaceholder("当前无待拍板卡片", subtitle: "AIU-SPY 正在静默值守")
-                        } else {
-                            ForEach(store.needsYouCards) { card in
-                                cardRow(card)
-                            }
-                        }
-                    case .fyi:
-                        if store.fyiCards.isEmpty {
-                            emptyPlaceholder("暂无 FYI 摘要", subtitle: "09:30 / 13:30 / 18:00 汇总推送")
-                        } else {
-                            ForEach(store.fyiCards) { card in
-                                cardRow(card)
-                            }
-                        }
-                    case .sent:
-                        if store.ledger.isEmpty {
-                            emptyPlaceholder("暂无已发出记录", subtitle: "执行过的写操作与撤销入口显示在此")
-                        } else {
-                            ForEach(store.ledger) { entry in
-                                ledgerRow(entry)
-                            }
-                        }
-                    }
-                }
-                .padding(12)
-            }
-
-            if let toast = store.statusToast {
-                Text(toast)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 10)
-                    .lineLimit(2)
-            }
-
-            Divider()
-            footer
-        }
-        .frame(width: 410, height: 520)
-    }
-
-    private var header: some View {
-        HStack {
-            Circle()
-                .fill(store.isConnected ? Color.green : Color.orange)
-                .frame(width: 8, height: 8)
-            Text("AIU-SPY")
-                .font(.headline.weight(.bold))
-            Spacer()
-            Button {
-                onRefresh()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.borderless)
-            .help("刷新")
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
-    }
-
-    private var footer: some View {
-        HStack {
-            Button("打开 Web 面板") {
-                NSWorkspace.shared.open(engineURL)
-            }
-            .buttonStyle(.link)
-            .font(.caption)
-            Spacer()
-            Button("退出") {
-                NSApp.terminate(nil)
-            }
-            .buttonStyle(.borderless)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private func tabLabel(_ tab: MenuTab) -> String {
-        switch tab {
-        case .needsYou:
-            return store.needsYouCards.isEmpty ? "Needs you" : "Needs you (\(store.needsYouCards.count))"
-        case .fyi:
-            return store.fyiCards.isEmpty ? "FYI" : "FYI (\(store.fyiCards.count))"
-        case .sent:
-            return "已发出"
-        }
-    }
-
-    private func emptyPlaceholder(_ title: String, subtitle: String) -> some View {
-        VStack(spacing: 4) {
-            Text(title).font(.subheadline.weight(.semibold))
-            Text(subtitle).font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
-    }
-
-    private func cardRow(_ card: Card) -> some View {
-        let lines = Array(card.lines.prefix(5))
-        let buttons = Array(card.buttons.prefix(3))
-        let isInterrupt = card.channel == "interrupt"
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(card.typeIcon)
-                if isInterrupt {
-                    Text("INTERRUPT")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.2))
-                        .foregroundStyle(.orange)
-                        .clipShape(Capsule())
-                } else if card.detail?.wouldInterrupt == true {
-                    Text("本应打断")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
-                }
-                if let hits = card.detail?.mergedHits, hits > 1 {
-                    Text("+\(hits) 已合并")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
                 Spacer()
-                Text(card.threadKey)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
 
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                    Text(line)
-                        .font(idx == 0 ? .subheadline.weight(.semibold) : .caption)
-                        .foregroundStyle(idx == lines.count - 1 && line.hasPrefix("因为") ? .secondary : .primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if card.state == "open" && !buttons.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(buttons) { btn in
-                        if btn.isPrimary {
-                            Button(btn.label) {
-                                handleCardButton(card: card, button: btn)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        } else {
-                            Button(btn.label) {
-                                handleCardButton(card: card, button: btn)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                .padding(.top, 2)
-            }
-
-            HStack(spacing: 10) {
-                if let thread = card.codexThread, !thread.isEmpty {
-                    Button("在终端接手") {
-                        EngineClient.openCodexResumeInTerminal(
-                            threadId: thread,
-                            worktree: card.detail?.worktreePath ?? card.detail?.repoPath
+                Button {
+                    onOpenMainWindow(nil)
+                } label: {
+                    Text("等你 \(store.unreadNeedsYouCount)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(
+                                store.unreadNeedsYouCount > 0
+                                    ? Color.accentColor.opacity(0.18)
+                                    : Color.secondary.opacity(0.12)
+                            )
                         )
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption)
                 }
-                Spacer()
-                if card.state == "open" {
-                    Button("少来这种") {
-                        onExecute(card.threadKey, "less_like_this", card.payloadSha)
+                .buttonStyle(.plain)
+            }
+
+            // 3. 问分身 Quick Input
+            HStack(spacing: 6) {
+                TextField("问分身…", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12.5))
+                    .onSubmit {
+                        submit()
                     }
-                    .buttonStyle(.borderless)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+
+                Button("发送") {
+                    submit()
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isInterrupt ? Color.orange.opacity(0.6) : Color.secondary.opacity(0.2), lineWidth: isInterrupt ? 1.5 : 1)
-        )
-    }
 
-    private func handleCardButton(card: Card, button: CardButton) {
-        if button.action == "handoff_terminal", let thread = card.codexThread, !thread.isEmpty {
-            EngineClient.openCodexResumeInTerminal(
-                threadId: thread,
-                worktree: card.detail?.worktreePath ?? card.detail?.repoPath
-            )
-            return
-        }
-        if button.action == "open_detail" {
-            let encoded = card.threadKey.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? card.threadKey
-            if let deepUrl = URL(string: "\(engineURL.absoluteString)/#card=\(encoded)") {
-                NSWorkspace.shared.open(deepUrl)
-            } else {
-                NSWorkspace.shared.open(engineURL)
-            }
-            return
-        }
-        onExecute(card.threadKey, button.id, card.payloadSha)
-    }
+            Divider()
 
-    private func ledgerRow(_ entry: LedgerRecord) -> some View {
-        let undoTitle: String = {
-            switch entry.outcome {
-            case "partial_undone": return "继续撤销"
-            case "unknown": return "撤销已确认项"
-            case "failed": return "撤销已执行项"
-            default: return "撤销"
-            }
-        }()
-
-        return HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(entry.threadKey) · \(entry.choice)")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Text("\(entry.via) · \(entry.outcome)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if entry.canUndo {
-                Button(undoTitle) {
-                    onUndo(entry.id)
+            // 4. Open Main Window Entry (+ subtle Quit)
+            HStack {
+                Button("打开主窗口 (⌘⇧L)") {
+                    onOpenMainWindow(nil)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .tint(.red)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("浏览器") {
+                    NSWorkspace.shared.open(engineURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+
+                Button("退出") {
+                    NSApp.terminate(nil)
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
+        .padding(14)
+        .frame(width: 340)
+    }
+
+    private func submit() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draft = ""
+        onSendChiefMessage(trimmed)
+        onOpenMainWindow("chief")
     }
 }

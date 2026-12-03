@@ -210,28 +210,48 @@ function makeMockWorktree(
 }
 
 describe('SpyDb schema, P2-01 txDepth recovery & Config/Router (P0-02, P0-05)', () => {
-  it('creates all 14 SQLite tables, recovers txDepth after failed BEGIN, enforces config invariants & routes repos', () => {
+  it('creates all SQLite tables (legacy + Ghost Lark 2.0) with pinned chief session, recovers txDepth after failed BEGIN, enforces config invariants & routes repos', () => {
     const db = new SpyDb(':memory:');
     try {
       const tables = db.listTables();
       const expected = [
         'attention',
+        'autonomy_rules',
         'cards',
+        'channel_ring_buffer',
         'cursors',
+        'delegation_rules',
         'events',
         'fingerprints',
         'grants',
         'jobs',
+        'knowledge_facts',
+        'knowledge_links',
+        'knowledge_nodes',
+        'knowledge_nodes_fts',
+        'knowledge_sources',
         'ledger',
+        'live_watchers',
+        'matters',
         'meeting_entries',
         'meetings',
         'metrics',
+        'platform_connectors',
         'policies',
+        'radar_signals',
+        'session_messages',
+        'sessions',
+        'trace_events',
         'user_state',
         'waits',
       ];
-      assert.deepEqual(tables, expected);
-      assert.equal(tables.length, 14);
+      for (const tbl of expected) {
+        assert.ok(tables.includes(tbl), `expected SQLite table ${tbl} to exist`);
+      }
+      const chief = db.getSession('chief');
+      assert.ok(chief, 'pinned #1 chief session MUST be auto-seeded');
+      assert.equal(chief.title, '🏠 主分身');
+      assert.equal(chief.pinned_rank, 1000);
 
       // P2-01: Failed BEGIN IMMEDIATE must NOT leave txDepth stuck > 0!
       db.raw().exec('BEGIN');

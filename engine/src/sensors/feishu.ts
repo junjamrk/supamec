@@ -65,6 +65,8 @@ export interface FeishuRawMessage {
   is_at_me?: boolean;
   is_starred?: boolean;
   mentions?: string[];
+  /** v8.0: Extracted Feishu `image_key`s from image/post attachments for multimodal download */
+  image_keys?: string[];
   /** R41 P0-02: Monotonic interval provenance sequence (`smaller` = older history interval, `Infinity` = brand-new head). */
   _src_seq?: number;
   /** R41 P0-02: Descending-page rank within `_src_seq` (`larger` = older message on newest-first page). */
@@ -663,6 +665,7 @@ export function normalizeLarkMessage(
   raw: Record<string, unknown>,
   fallbackChatId?: string,
   fallbackChatType?: string,
+  selfIdentity?: { userId?: string; userName?: string },
 ): FeishuRawMessage | null {
   const messageId = String(raw.message_id ?? raw.id ?? '').trim();
   const chatId = String(raw.chat_id ?? fallbackChatId ?? '').trim();
@@ -677,11 +680,15 @@ export function normalizeLarkMessage(
   const senderType = String(raw.sender_type ?? sender.sender_type ?? 'user').toLowerCase();
 
   const mentionsRaw = Array.isArray(raw.mentions) ? raw.mentions : [];
+  const mentionNames: string[] = [];
   const mentions = mentionsRaw
     .map((m) => {
       if (typeof m === 'string') return m.trim();
       if (m && typeof m === 'object') {
         const mo = m as Record<string, unknown>;
+        if (typeof mo.name === 'string' && mo.name.trim()) {
+          mentionNames.push(mo.name.trim());
+        }
         const idField = mo.id;
         const nestedOpenId =
           idField && typeof idField === 'object'
@@ -699,6 +706,18 @@ export function normalizeLarkMessage(
     })
     .filter(Boolean);
 
+  const text = extractLarkMessageText(raw);
+  const selfId = selfIdentity?.userId?.trim() || '';
+  const selfName = selfIdentity?.userName?.trim() || '';
+  const detectedAtMe =
+    Boolean(raw.is_at_me) ||
+    Boolean(selfId && mentions.some((m) => m === selfId)) ||
+    Boolean(selfId && text.includes(`user_id="${selfId}"`)) ||
+    Boolean(
+      selfName &&
+        (mentionNames.some((n) => n === selfName) || text.includes(`@${selfName}`)),
+    );
+
   const chatTypeRaw = raw.chat_type ?? raw.chat_mode ?? fallbackChatType;
 
   return {
@@ -708,12 +727,12 @@ export function normalizeLarkMessage(
     sender_id: senderId,
     sender_name: senderName,
     sender_type: senderType,
-    text: extractLarkMessageText(raw),
+    text,
     create_time: toTimestampMs(raw.create_time ?? raw.created_at ?? raw.timestamp),
     thread_id: typeof raw.thread_id === 'string' && raw.thread_id.trim() ? raw.thread_id.trim() : undefined,
     parent_id: typeof raw.parent_id === 'string' && raw.parent_id.trim() ? raw.parent_id.trim() : undefined,
     root_id: typeof raw.root_id === 'string' && raw.root_id.trim() ? raw.root_id.trim() : undefined,
-    is_at_me: Boolean(raw.is_at_me),
+    is_at_me: detectedAtMe,
     is_starred: Boolean(raw.is_starred ?? raw.flagged),
     mentions,
   };
@@ -1164,13 +1183,18 @@ export class FeishuSensor implements FreshnessProbe {
   private readonly ports: FeishuSensorPorts;
   private readonly codex?: CodexRunnerPort;
   private readonly codexCwd: string;
-  private readonly selfUserId: string;
+  private selfUserId: string;
   private readonly larkCliBin: string;
   private readonly promptsDir: string;
   private readonly schemasDir: string;
   private readonly now: () => number;
 
   private readonly vipIds = new Set<string>();
+  private readonly pinnedChatIds = new Set<string>();
+  private readonly watchedChatIds = new Set<string>();
+  private readonly mutedChatIds = new Set<string>();
+  private readonly extraAlertChatIds = new Set<string>();
+  private knownServiceHints: string[] = [];
   private readonly seenMessages = new BoundedSeenCache(MAX_SEEN_CACHE);
   private lastAtMeSweepAt = 0;
 
@@ -1189,6 +1213,48 @@ export class FeishuSensor implements FreshnessProbe {
 
   getVipIds(): ReadonlySet<string> {
     return this.vipIds;
+  }
+
+  setSelfUserId(openId: string): void {
+    const trimmed = openId.trim();
+    if (trimmed) {
+      this.selfUserId = trimmed;
+    }
+  }
+
+  getSelfUserId(): string {
+    return this.selfUserId;
+  }
+
+  setContactTiers(tiers: {
+    watchedChats?: Iterable<string>;
+    mutedChats?: Iterable<string>;
+    alertChats?: Iterable<string>;
+    serviceHints?: Iterable<string>;
+  }): void {
+    if (tiers.watchedChats) {
+      this.watchedChatIds.clear();
+      for (const id of tiers.watchedChats) {
+        if (id.trim()) this.watchedChatIds.add(id.trim());
+      }
+    }
+    if (tiers.mutedChats) {
+      this.mutedChatIds.clear();
+      for (const id of tiers.mutedChats) {
+        if (id.trim()) this.mutedChatIds.add(id.trim());
+      }
+    }
+    if (tiers.alertChats) {
+      this.extraAlertChatIds.clear();
+      for (const id of tiers.alertChats) {
+        if (id.trim()) this.extraAlertChatIds.add(id.trim());
+      }
+    }
+    if (tiers.serviceHints) {
+      this.knownServiceHints = [...tiers.serviceHints]
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length >= 3);
+    }
   }
 
   getSeenCacheSize(): number {
@@ -2980,6 +3046,19 @@ export class FeishuSensor implements FreshnessProbe {
    * P1-05: Uses verified `--feed-group-id` flag and reads `feed_id` (plus fallback IDs) from items.
    */
   async refreshVipFeedGroup(): Promise<void> {
+    // Refresh pinned shortcuts (`+feed-shortcut-list`) into Tier 1 active perception
+    try {
+      const pinnedRaw = await this.runLarkCli(['im', '+feed-shortcut-list', '--as', 'user', '--json']);
+      this.pinnedChatIds.clear();
+      for (const item of extractLarkItems(pinnedRaw)) {
+        const detail = (item.detail as Record<string, unknown> | undefined) ?? {};
+        const cid = String(item.feed_card_id ?? item.chat_id ?? detail.chat_id ?? '').trim();
+        if (/^oc_/.test(cid)) this.pinnedChatIds.add(cid);
+      }
+    } catch {
+      // optional best-effort
+    }
+
     const targetName = this.triggers.feishu.vip_feed_group;
     if (!targetName) return;
 
@@ -3046,11 +3125,39 @@ export class FeishuSensor implements FreshnessProbe {
       return true;
     }
 
-    if (this.triggers.soc.chats.includes(msg.chat_id)) {
+    if (this.mutedChatIds.has(msg.chat_id)) {
+      this.markProcessed(msg.message_id);
+      return false;
+    }
+
+    const isExplicitSocChat =
+      this.triggers.soc.chats.includes(msg.chat_id) || this.extraAlertChatIds.has(msg.chat_id);
+    if (isExplicitSocChat) {
       const alert = parseSocAlertMessage(msg, this.triggers.soc);
       await this.ports.onSocAlert(alert);
       this.markProcessed(msg.message_id);
       return true;
+    }
+
+    // Zero-Config SOC Alert Auto-Detection: when no static `soc.chats` matched, detect structured
+    // alert messages that mention a discovered local service/repo hint + explicit rule/alert marker!
+    if (
+      msg.chat_type !== 'p2p' &&
+      this.knownServiceHints.length > 0 &&
+      /(?:告警|报警|封控|CRITICAL|\[P0\]|rule_id|规则\s*[:：])/i.test(msg.text)
+    ) {
+      const candidateAlert = parseSocAlertMessage(msg, this.triggers.soc);
+      const lowerText = msg.text.toLowerCase();
+      const matchesKnownService =
+        (candidateAlert.service !== 'unknown-service' &&
+          this.knownServiceHints.some((h) => candidateAlert.service.toLowerCase().includes(h))) ||
+        (candidateAlert.rule_id !== 'UNKNOWN_RULE' &&
+          this.knownServiceHints.some((h) => lowerText.includes(h)));
+      if (matchesKnownService) {
+        await this.ports.onSocAlert(candidateAlert);
+        this.markProcessed(msg.message_id);
+        return true;
+      }
     }
 
     const meegoRegex = new RegExp(this.triggers.meego.url_regex, 'i');
@@ -3085,7 +3192,9 @@ export class FeishuSensor implements FreshnessProbe {
     const isAtMe =
       Boolean(msg.is_at_me) || Boolean(msg.mentions && msg.mentions.includes(this.selfUserId));
     const isDm = msg.chat_type === 'p2p';
-    const isVip = this.vipIds.has(msg.chat_id) || this.vipIds.has(msg.sender_id);
+    const isPinnedOrWatched =
+      this.pinnedChatIds.has(msg.chat_id) || this.watchedChatIds.has(msg.chat_id);
+    const isVip = this.vipIds.has(msg.chat_id) || this.vipIds.has(msg.sender_id) || isPinnedOrWatched;
     const isBoss = this.triggers.feishu.boss.includes(msg.sender_id);
 
     if (!isDm && !isAtMe && !isVip && !isBoss) {

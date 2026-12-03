@@ -10,6 +10,11 @@ import type {
 } from '../types.js';
 import { extractLarkItems, toTimestampMs } from './feishu.js';
 import { parseMeegoContextOutput } from '../jobs/fix.js';
+import {
+  isRoutineDueAt,
+  synthesizeStyleRulesFromDiffs,
+  type RoutineSpec,
+} from '../memory.js';
 
 export interface CalendarMeetingEvent {
   id: string;
@@ -64,9 +69,18 @@ export interface ClockSensorPorts {
   markJobState?(jobId: string, state: 'reported' | 'cancelled' | 'done'): void;
   listOpenMeegoCards?(): Card[];
   getPendingStyleDiffs?(dayKey: string): StyleDiffSummary | null;
+  synthesizeStyleRules?(samples: Array<{ original: string; edited: string }>): Promise<string[]> | string[];
   formatEveningLedger?(dayKey: string): string;
   onMeetingPreload?(meeting: CalendarMeetingEvent): Promise<void> | void;
   onDigestSlot?(slot: '09:30' | '13:30' | '18:00', dayKey: string): Promise<void> | void;
+  onStyleProposal?(proposal: {
+    dayKey: string;
+    count: number;
+    rules: string[];
+    ruleText: string;
+  }): Promise<void> | void;
+  listRoutines?(): RoutineSpec[];
+  onRoutineDue?(routine: RoutineSpec, slotKey: string): Promise<void> | void;
   fetchUpcomingMeetings?(nowMs: number, windowMin: number): Promise<CalendarMeetingEvent[]>;
   fetchMeegoStatus?(url: string, expectedAssignee?: string): Promise<MeegoStatusResult | null>;
 }
@@ -199,10 +213,29 @@ export class ClockSensor {
 
     await this.checkPreMeeting(nowMs, summary);
     await this.checkDigestSlots(nowMs, summary);
+    await this.checkCustomRoutines(nowMs);
     await this.reconcileInflightMeego(nowMs, summary);
     this.sweepTimedOutWaits(nowMs, summary);
 
     return summary;
+  }
+
+  private async checkCustomRoutines(nowMs: number): Promise<void> {
+    if (!this.ports.listRoutines || !this.ports.onRoutineDue) return;
+    const routines = this.ports.listRoutines();
+    for (const r of routines) {
+      if (!r.enabled) continue;
+      const check = isRoutineDueAt(r.schedule, nowMs);
+      if (!check.due || !check.slotKey) continue;
+      const cursorKey = `clock:routine:${r.id}:${check.slotKey}`;
+      if (this.ports.getCursor(cursorKey)) continue;
+      this.ports.setCursor(cursorKey, String(nowMs), nowMs);
+      try {
+        await this.ports.onRoutineDue(r, check.slotKey);
+      } catch {
+        // Best-effort custom routine execution
+      }
+    }
   }
 
   private async checkPreMeeting(nowMs: number, summary: ClockTickSummary): Promise<void> {
@@ -339,12 +372,12 @@ export class ClockSensor {
       }
 
       if (slot.label === '18:00') {
-        this.emitEveningLedgerAndStyleProposal(dayKey, summary);
+        await this.emitEveningLedgerAndStyleProposal(dayKey, summary);
       }
     }
   }
 
-  private emitEveningLedgerAndStyleProposal(dayKey: string, summary: ClockTickSummary): void {
+  private async emitEveningLedgerAndStyleProposal(dayKey: string, summary: ClockTickSummary): Promise<void> {
     const ledgerLine = this.ports.formatEveningLedger
       ? this.ports.formatEveningLedger(dayKey)
       : '打断 0｜待决 0（已处理 0）｜静默搞定 0｜自动撤销 0｜自动执行 0｜采纳率 100%';
@@ -364,31 +397,62 @@ export class ClockSensor {
 
     const diffs = this.ports.getPendingStyleDiffs?.(dayKey);
     if (diffs && diffs.count > 0 && diffs.samples.length > 0) {
-      const sample = diffs.samples[0]!;
-      const ruleText = `优先保持简洁直接的口吻（参考编辑：${sample.edited.slice(0, 60)}）`;
+      let distilledRules: string[] = [];
+      try {
+        if (this.ports.synthesizeStyleRules) {
+          distilledRules = (await this.ports.synthesizeStyleRules(diffs.samples)) ?? [];
+        }
+      } catch {
+        distilledRules = [];
+      }
+      if (distilledRules.length === 0) {
+        distilledRules = synthesizeStyleRulesFromDiffs(diffs.samples);
+      }
+      const finalRules = distilledRules.slice(0, 3);
+      const primaryRule = finalRules[0] ?? '回复保持简洁直接、结论先行';
+      const ruleText = finalRules.join('；');
       this.ports.upsertCard({
         thread_key: `style:${dayKey}`,
         type: 'ready',
         channel: 'digest',
         lines: [
           `【回复风格记忆·${dayKey}】今日修改了 ${diffs.count} 条草稿`,
-          `建议规则：${ruleText}`,
-          '已做：比对原始草稿与最终发送差异',
-          '因为：持续贴合你的飞书表达习惯',
+          `提炼规则（${finalRules.length} 条）：${primaryRule.slice(0, 68)}`,
+          finalRules.length > 1
+            ? `补充：${finalRules.slice(1).join('；').slice(0, 72)}`
+            : `已做：汇总今日全部 ${diffs.count} 份改稿差异提炼表达规则`,
+          '因为：持续贴合你的飞书表达习惯（批准后写入 SOUL.md）',
         ],
         buttons: [
           {
             id: 'apply_style',
-            label: '写入风格记忆',
+            label: '写入 SOUL.md',
             primary: true,
-            ops: [{ op: 'memory.apply_style', params: { rule: ruleText, day: dayKey } }],
+            ops: [
+              {
+                op: 'memory.apply_style',
+                params: {
+                  rule: ruleText,
+                  rules: finalRules,
+                  target_file: 'SOUL.md',
+                  day: dayKey,
+                },
+              },
+            ],
           },
           { id: 'dismiss', label: '跳过', action: 'dismiss' },
         ],
         detail: {
-          draft: ruleText,
+          draft: finalRules.map((r) => `- ${r}`).join('\n'),
+          evidence: finalRules,
           policy_key: 'memory:style_proposal',
         },
+      });
+      await this.ports.onStyleProposal?.({
+        dayKey,
+        count: diffs.count,
+        rules: finalRules,
+        ruleText,
       });
       summary.styleProposalCreated = true;
     }

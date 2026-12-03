@@ -624,16 +624,22 @@ export class SpecJobRunner {
    */
   async onAnswers(
     jobId: string,
-    opts: { acceptAll?: boolean; answers?: Record<string, string> } = {},
+    opts: { acceptAll?: boolean; answers?: Record<string, string>; freeformNote?: string } = {},
   ): Promise<SpecAnswersResult> {
     const session = this.getSession(jobId);
     if (!session) {
       throw new Error(`Spec session not found: ${jobId}`);
     }
 
+    const freeform = opts.freeformNote?.trim() ?? '';
     const resolvedAnswers = session.lastQuestions.map((q) => {
       const override = opts.answers?.[q.id];
-      const chosen = !opts.acceptAll && override && override.trim() ? override.trim() : q.recommended;
+      const chosen =
+        !opts.acceptAll && override && override.trim()
+          ? override.trim()
+          : !opts.acceptAll && freeform && session.lastQuestions.length === 1
+            ? freeform
+            : q.recommended;
       return { id: q.id, q: q.q, answer: chosen };
     });
 
@@ -643,6 +649,7 @@ export class SpecJobRunner {
       '',
       `## Answers for Grill Round ${session.round}`,
       ...resolvedAnswers.map((a) => `- [${a.id}] ${a.q} => ${a.answer}`),
+      ...(freeform ? ['', '## User Natural-Language Clarification', freeform] : []),
     ].join('\n');
 
     session.round++;

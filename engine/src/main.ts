@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   closeSync,
@@ -5,24 +6,30 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AttentionEngine, type IntentKind } from './attention.js';
+import { AutonomyEngine } from './autonomy.js';
 import { EventBus } from './bus.js';
 import { CardStore, computeFeishuRenderSignature } from './cards.js';
 import {
+  bindServiceMatch,
   expandHome,
   getDefaultStateDir,
   loadReposConfig,
   loadTriggersConfig,
+  type ServiceMatchField,
 } from './config.js';
 import { SpyDb } from './db.js';
+import { DelegationEngine, type ActOnMatterRequest } from './delegation.js';
 import {
   ActionExecutor,
   findUnverifiedSharedRepoWorkspaces,
   type ExtendedContinuationHandler,
 } from './execute.js';
+import { PerceptionFunnel } from './funnel.js';
 import { Gate, type BudgetLane } from './gate.js';
 import {
   FixJobRunner,
@@ -30,11 +37,36 @@ import {
   type FixJobOutcome,
   type FixJobPorts,
 } from './jobs/fix.js';
-import { MeetingJobRunner, type MeetingJobPorts } from './jobs/meeting.js';
+import { MeetingJobRunner, MeetingRoomCoordinator, type MeetingJobPorts } from './jobs/meeting.js';
 import { ReplyJobRunner } from './jobs/reply.js';
 import { SpecJobRunner, type PinnedSpecTicket } from './jobs/spec.js';
+import { StewardJobRunner } from './jobs/steward.js';
+import { KnowledgeEngine } from './knowledge.js';
+import {
+  formatErrorMeta,
+  installProcessErrorHooks,
+  setGlobalLogger,
+  SpyLogger,
+} from './logger.js';
+import { MemoryManager, type BootstrapReport } from './memory.js';
+import {
+  CodexAppServerCodingRuntime,
+  LanguageModelHub,
+  ProviderManager,
+  RoleRouter,
+  type CodexLaunchPlan,
+} from './providers/index.js';
+import { TwinV1Service } from './twin-v1/index.js';
 import { FeishuNotifier, buildDeterministicInterruptUuid } from './notify.js';
+import { EngineeringPulseService } from './pulse.js';
 import { RepoRouter } from './router.js';
+import { SentinelShimManager, TwinAgent } from './twin.js';
+import { CodexAppServerRuntime } from './runner/app-server.js';
+import {
+  cleanupPollutedCodexSessions,
+  ensureIsolatedCodexHome,
+  type CodexCleanupReport,
+} from './runner/codex-isolation.js';
 import {
   CodexRunner,
   createDefaultCommandRunner,
@@ -43,13 +75,35 @@ import {
 import { GitWorktreeManager } from './runner/worktree.js';
 import { ClockSensor, type ClockTickSummary } from './sensors/clock.js';
 import {
+  extractLarkItems,
   FeishuSensor,
   type IncomingReplyEvent,
   type ParsedMeegoPush,
   type ParsedSocAlert,
 } from './sensors/feishu.js';
-import { LarkWsSensor, type NormalizedMeetingEventIds } from './sensors/lark-ws.js';
-import { createSpyServer, type SpyHttpServer } from './server.js';
+import { FeishuMirrorSync, feishuDisplayName } from './sensors/feishu-sync.js';
+import {
+  isNumericLarkId,
+  LarkChatOpsSensor,
+  type LarkChatOpsStatus,
+} from './sensors/lark-chat-ops.js';
+import {
+  formatFeishuContentPreview,
+  LarkWsSensor,
+  type NormalizedMeetingEventIds,
+} from './sensors/lark-ws.js';
+import {
+  createSpyServer,
+  formatJobDisplayTitle,
+  type SpyHttpServer,
+  type SpyServerDeps,
+} from './server.js';
+import {
+  loadVoiceConfig,
+  probeVoiceEngineStatus,
+  saveVoiceConfig,
+} from './voice/asr-pipeline.js';
+import { FeishuMinutesPipeline } from './voice/feishu-minutes.js';
 import type {
   Card,
   CardChannel,
@@ -57,11 +111,14 @@ import type {
   CodexRunnerPort,
   CommandRunner,
   FreshnessProbe,
+  JobOrigin,
+  JobRecord,
   JobScenario,
   NotifierPort,
   RepairWorktreePort,
   ReposConfig,
   TriggersConfig,
+  TwinChatMessage,
   WaitRecord,
   WorktreePort,
 } from './types.js';
@@ -209,6 +266,7 @@ type PendingJobWork =
       kind: 's3_meego';
       push: ParsedMeegoPush;
       channel: CardChannel;
+      preferredServiceId?: string;
       resumeAnswer?: string;
       existingThread?: string | null;
     }
@@ -258,7 +316,16 @@ export interface CreateSpyRuntimeOptions {
   freshness?: FreshnessProbe;
   spawnEar?: MeetingJobPorts['spawnEar'];
   earStopTimeoutMs?: number;
+  scanRoots?: string[];
   acquireLock?: boolean;
+  unifiedCognition?: boolean;
+  preferAppServer?: boolean;
+  codexHomeDir?: string;
+  browserHistorySources?: Array<{ path: string; browser: 'chrome' | 'arc' | 'edge' | 'custom' }>;
+  countdownTickMs?: number;
+  burstWindowMs?: number;
+  useCodexKnowledgeSkill?: boolean;
+  avatarFetcher?: SpyServerDeps['avatarFetcher'];
   now?: () => number;
   heartbeatMs?: number;
   waitRetryBackoffMs?: number;
@@ -273,6 +340,8 @@ export interface RuntimeTickResult {
 }
 
 export interface SpyRuntime {
+  logger: SpyLogger;
+  providerManager: ProviderManager;
   db: SpyDb;
   bus: EventBus;
   repos: ReposConfig;
@@ -284,23 +353,44 @@ export interface SpyRuntime {
   notifier: NotifierPort;
   commandRunner: CommandRunner;
   codex: CodexRunnerPort;
+  appServer: CodexAppServerRuntime;
+  delegation: DelegationEngine;
+  autonomy: AutonomyEngine;
+  funnel: PerceptionFunnel;
+  knowledge: KnowledgeEngine;
+  pulse: EngineeringPulseService;
+  feishuMirror: FeishuMirrorSync;
+  meetingRoom: MeetingRoomCoordinator;
   worktree: WorktreePort;
   executor: ActionExecutor;
   replyRunner: ReplyJobRunner;
   fixRunner: FixJobRunner;
   specRunner: SpecJobRunner;
+  stewardRunner: StewardJobRunner;
   meetingRunner: MeetingJobRunner;
+  memory: MemoryManager;
+  twin: TwinAgent;
+  twinV1: TwinV1Service;
   feishuSensor: FeishuSensor;
   larkWsSensor: LarkWsSensor;
+  larkChatOps: LarkChatOpsSensor;
+  feishuMinutes: FeishuMinutesPipeline;
   clockSensor: ClockSensor;
   httpServer: SpyHttpServer;
   recoveredOrphanFps: string[];
   resumedQueuedJobIds: string[];
   cancelledStalePendingDecisions: number;
   reconciledPendingDigests: { completed: string[]; resetToFailed: string[] };
+  bootstrap(opts?: { force?: boolean; discoverCli?: boolean }): Promise<BootstrapReport>;
   tick(): Promise<RuntimeTickResult>;
   flushPending(): Promise<void>;
-  start(listenOpts?: { host?: string; port?: number; startWs?: boolean; startTimer?: boolean }): Promise<{
+  start(listenOpts?: {
+    host?: string;
+    port?: number;
+    startWs?: boolean;
+    startTimer?: boolean;
+    bootstrap?: boolean;
+  }): Promise<{
     host: string;
     port: number;
     url: string;
@@ -345,6 +435,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     mkdirSync(join(stateDir, 'meetings'), { recursive: true });
   }
 
+  const logger = new SpyLogger(join(stateDir, 'logs'), {
+    mirrorToConsole: isDirectEntrypoint,
+  });
+  setGlobalLogger(logger);
+  logger.info('engine', 'Creating SpyRuntime', {
+    pid: process.pid,
+    node: process.version,
+    stateDir,
+    dbPath,
+  });
+
   // R3-03 & R4-04: Acquire Node-owned OS-kernel flock BEFORE opening DB or running orphan recovery!
   // Wrap ALL post-lock initialization in try/catch so ANY construction failure immediately releases `lockFd`!
   const flockHandle = useExclusiveLock ? acquireKernelFlock(lockPath) : null;
@@ -369,12 +470,31 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const attention = new AttentionEngine(db, triggers, now);
   const router = new RepoRouter(repos);
   const commandRunner = options.commandRunner ?? createDefaultCommandRunner();
+  // v5: Isolate ALL internal `aiu-spy` Codex executions into `<stateDir>/codex-home`
+  // (symlinking only `auth.json` + `config.toml` from `~/.codex`) so we NEVER pollute
+  // the user's real `~/.codex/sessions/` or Codex App sidebar!
+  const isolatedCodexHomeDir = options.codexHomeDir
+    ? expandHome(options.codexHomeDir)
+    : ensureIsolatedCodexHome({ stateDir }).codexHomeDir;
+
+  const providerManager = new ProviderManager({
+    stateDir,
+    codexHomeDir: isolatedCodexHomeDir,
+    defaultModel: triggers.codex?.model,
+    autoPreferRunningAiuGateway: isDirectEntrypoint,
+    onLog: (level, msg, meta) => {
+      logger.log(level, 'provider', msg, meta);
+    },
+  });
+
   const codex: CodexRunnerPort =
     options.codexRunner ??
     new CodexRunner({
       defaultModel: triggers.codex?.model,
       skillsDir: triggers.codex?.skills_dir,
       defaultStallTimeoutMs: repos.defaults.stall_timeout_s * 1000,
+      codexHomeDir: isolatedCodexHomeDir,
+      defaultEphemeral: true,
       beforeRetryAttempt: () =>
         db.transaction(() => {
           const ts = now();
@@ -584,6 +704,20 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   let feishuSensor!: FeishuSensor;
   let executor!: ActionExecutor;
   let httpServer!: SpyHttpServer;
+  let meetingRoom!: MeetingRoomCoordinator;
+  let memory!: MemoryManager;
+  let wsNotifier!: NotifierPort;
+  let syncSensorTiersFromMemory: () => void = () => {};
+  let notifyJobMilestone: (
+    jobId: string,
+    phase: 'started' | 'needs_input' | 'completed' | 'failed',
+    summaryLine: string,
+    card?: Card,
+  ) => Promise<void> = async () => {};
+  let emitS3MeegoMilestone: (
+    jobId: string,
+    meegoRes: Awaited<ReturnType<FixJobRunner['runMeegoBug']>>,
+  ) => Promise<void> = async () => {};
 
   // P1-07 & R3-18: Shared Meego context decoder (`parseMeegoContextOutput`)
   const fetchMeegoStatusImpl = async (
@@ -706,10 +840,18 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     };
   };
 
+  let larkChatOps!: LarkChatOpsSensor;
+
   const freshnessProbe: FreshnessProbe = {
     hasHumanReply: async (chatId, afterMsgId) => {
       if (options.freshness?.hasHumanReply) {
         return options.freshness.hasHumanReply(chatId, afterMsgId);
+      }
+      if (larkChatOps?.isReady() && (isNumericLarkId(chatId) || larkChatOps.resolveNumericChatId(chatId))) {
+        const fastCheck = await larkChatOps.hasHumanReply(chatId, afterMsgId);
+        if (fastCheck.status === 'stale' || fastCheck.status === 'fresh') {
+          return fastCheck;
+        }
       }
       return feishuSensor.hasHumanReply(chatId, afterMsgId);
     },
@@ -733,8 +875,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const maybeStartPendingMeetingCapture = (ts: number): boolean => {
     const pending = db.findPendingMeetingForCapture(ts);
     if (!pending) return false;
+    // NEVER restart ear capture when user explicitly paused this meeting!
+    if (meetingRoom?.isMeetingPaused(pending.id)) {
+      return true;
+    }
     if (meetingRunner.isEarRunning(pending.id)) {
       activeMeetingIds.add(pending.id);
+      meetingRoom?.attachLiveMeeting(pending);
       return true;
     }
     const launched = meetingRunner.startEarCapture(pending.id, {
@@ -743,6 +890,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     });
     if (launched.started) {
       activeMeetingIds.add(pending.id);
+      meetingRoom?.attachLiveMeeting(pending);
     }
     return launched.started;
   };
@@ -842,6 +990,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         );
       }
       db.setMeetingDigestState(canonicalId, 'completed');
+      if (meetingRoom && digestRes?.digest) {
+        await meetingRoom.syncMeetingCloseout(canonicalId, digestRes.digest, {
+          chatId: links?.chatId,
+        });
+      }
       return true;
     } catch (err) {
       db.setMeetingDigestState(canonicalId, 'failed');
@@ -1274,12 +1427,15 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       }
 
       case 's3_meego': {
-        await fixRunner.runMeegoBug(work.push, {
+        await notifyJobMilestone(jobId, 'started', '正在拉取 Meego 工单与代码上下文');
+        const meegoRes = await fixRunner.runMeegoBug(work.push, {
           jobId,
           channel: work.channel,
+          preferredServiceId: work.preferredServiceId,
           resumeAnswer: work.resumeAnswer,
           existingThread: work.existingThread,
         });
+        await emitS3MeegoMilestone(jobId, meegoRes);
         return;
       }
 
@@ -1576,7 +1732,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           const push = (
             rawPayload.push && typeof rawPayload.push === 'object' ? rawPayload.push : rawPayload
           ) as unknown as ParsedMeegoPush;
-          await fixRunner.runMeegoBug(push, {
+          const meegoRes = await fixRunner.runMeegoBug(push, {
             jobId,
             preferredServiceId: serviceId,
             channel:
@@ -1591,6 +1747,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
             existingThread:
               typeof rawPayload.existingThread === 'string' ? rawPayload.existingThread : null,
           });
+          await emitS3MeegoMilestone(jobId, meegoRes);
           return;
         }
 
@@ -1741,9 +1898,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           edits?.answers && typeof edits.answers === 'object'
             ? (edits.answers as Record<string, string>)
             : undefined;
+        const freeformNote =
+          typeof edits?.draft === 'string' && edits.draft.trim() ? edits.draft.trim() : undefined;
         const res = await specRunner.onAnswers(jobId, {
-          acceptAll: choice === 'accept_all' && !answers,
+          acceptAll: choice === 'accept_all' && !answers && !freeformNote,
           answers,
+          freeformNote,
         });
         return {
           ok: res.ok,
@@ -1765,12 +1925,17 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           raw_text: card.lines.join('\n'),
           received_at: now(),
         };
+        const resumeAnswer =
+          choice === 'natural_answer' && typeof edits?.draft === 'string' && edits.draft.trim()
+            ? edits.draft.trim()
+            : `用户选择了方案：${choice}${edits?.draft ? ` (${String(edits.draft)})` : ''}`;
         const res = await fixRunner.runMeegoBug(push, {
           jobId,
           channel: card.channel,
-          resumeAnswer: `用户选择了方案：${choice}${edits?.draft ? ` (${String(edits.draft)})` : ''}`,
+          resumeAnswer,
           existingThread: card.codex_thread,
         });
+        await emitS3MeegoMilestone(jobId, res);
         return mapS3ContinuationOutcome(res);
       }
 
@@ -1964,6 +2129,92 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       repos = updated;
       router.updateConfig(updated);
     },
+    onMemoryUpdated: (file, summary) => {
+      if (file === 'CONTACTS.md') {
+        memory?.hydrateLabelsFromMemory();
+        syncSensorTiersFromMemory();
+      } else if (file === 'REPOS.md' && memory) {
+        if (memory.applyRepoBindingsFromMemory(repos)) {
+          router.updateConfig(repos);
+          executor.updateRepos(repos);
+          syncSensorTiersFromMemory();
+        }
+      }
+      bus.emit({
+        type: 'memory.updated',
+        file,
+        summary: summary ?? `已更新 ${file}`,
+        updated_at: now(),
+      });
+    },
+    onS1Sent: ({ chatId }) => {
+      if (!chatId) return;
+      const ts = now();
+      db.setCursor(`s1:dismiss_count:${chatId}`, '0', ts);
+    },
+    onS1Dismissed: async ({ chatId, chatName, senderName }) => {
+      if (!chatId) return;
+      const countKey = `s1:dismiss_count:${chatId}`;
+      const prevCount = Number(db.getCursor(countKey) ?? '0') || 0;
+      const nextCount = prevCount + 1;
+      const ts = now();
+      db.setCursor(countKey, String(nextCount), ts);
+
+      if (nextCount < 3) return;
+      if (memory?.getContactTiers().mutedChats.includes(chatId)) return;
+      const suggestedKey = `s1:mute_suggested:${chatId}`;
+      if (db.getCursor(suggestedKey)) return;
+      db.setCursor(suggestedKey, String(ts), ts);
+
+      const label = chatName || memory?.resolveLabel(chatId) || senderName || '该群聊';
+      const card = await cards.upsert({
+        thread_key: `twin:suggest_mute:${chatId}`,
+        type: 'ready',
+        channel: 'decide',
+        lines: [
+          `【降噪建议】「${label}」已连续忽略 ${nextCount} 次`,
+          '建议：将该会话设为静默（0 Token 跳过），不再打扰',
+          '随时可在记忆库 CONTACTS.md 或一键撤销恢复关注',
+          '因为：连续忽略同类回复卡片，主动为你降噪',
+        ],
+        buttons: [
+          {
+            id: 'mute_chat',
+            label: '设为静默',
+            primary: true,
+            ops: [
+              {
+                op: 'memory.update',
+                params: {
+                  file: 'CONTACTS.md',
+                  chat_id: chatId,
+                  tier: 'muted',
+                  label,
+                  summary: `已将「${label}」设为静默（0 Token 跳过）`,
+                },
+              },
+            ],
+          },
+          { id: 'keep', label: '继续关注', action: 'dismiss' },
+        ],
+        detail: {
+          chat_id: chatId,
+          chat_name: label,
+          display_title: `降噪建议：静默「${label}」`,
+        },
+      });
+      const sysMsg: TwinChatMessage = {
+        id: `msg_${ts}_${randomUUID().slice(0, 8)}`,
+        session_key: 'twin:chief',
+        role: 'system',
+        content: `💡 你已连续 ${nextCount} 次忽略「${label}」的回复建议，已生成一键静默确认卡。`,
+        via: 'routine',
+        card_keys: [card.thread_key],
+        created_at: ts,
+      };
+      db.appendTwinMessage(sysMsg);
+      bus.emit({ type: 'twin.message', message: sysMsg });
+    },
     now,
   });
 
@@ -2058,6 +2309,30 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     },
   });
 
+  const enrichSocCardDetail = <T extends Parameters<FixJobPorts['upsertCard']>[0]>(input: T): T => {
+    const fp = input.detail?.alert_fp;
+    if (!fp) return input;
+    const memAlert = pendingSocAlerts.get(fp);
+    const fpPayload = db.getFingerprint(fp)?.payload;
+    const alertService =
+      input.detail?.alert_service ??
+      memAlert?.service ??
+      (typeof fpPayload?.service === 'string' ? fpPayload.service : undefined);
+    const socRule =
+      input.detail?.soc_rule ??
+      memAlert?.rule_id ??
+      (typeof fpPayload?.rule_id === 'string' ? fpPayload.rule_id : undefined);
+    if (!alertService && !socRule) return input;
+    return {
+      ...input,
+      detail: {
+        ...input.detail,
+        ...(alertService ? { alert_service: alertService } : {}),
+        ...(socRule ? { soc_rule: socRule } : {}),
+      },
+    };
+  };
+
   // R3-04 & R4-03: Wire atomic `upsertIfFingerprintOwned` + `upsertIfRecoveryCurrent`!
   const fixPorts: FixJobPorts & {
     upsertIfRecoveryCurrent?: (
@@ -2065,13 +2340,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       recovery: { fp: string; episodeGen?: number; recoveredAt?: number },
     ) => { upserted: boolean; card?: Card };
   } = {
-    upsertCard: (input) => cards.upsertSync(input),
+    upsertCard: (input) => cards.upsertSync(enrichSocCardDetail(input)),
     upsertIfFingerprintOwned: (input, ownership) => {
-      const card = cards.upsertIfFingerprintOwned(input, ownership);
+      const card = cards.upsertIfFingerprintOwned(enrichSocCardDetail(input), ownership);
       return card ? { upserted: true, card } : { upserted: false };
     },
     upsertIfRecoveryCurrent: (input, recovery) => {
-      const card = cards.upsertIfRecoveryCurrent(input, recovery);
+      const card = cards.upsertIfRecoveryCurrent(enrichSocCardDetail(input), recovery);
       return card ? { upserted: true, card } : { upserted: false };
     },
     collapseCard: (threadKey, reason) => {
@@ -2179,13 +2454,28 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     ctxDir: join(stateDir, 'ctx'),
     now,
     ports: {
-      upsertCard: (input) => cards.upsertSync(input),
+      upsertCard: (input) => {
+        const saved = cards.upsertSync(input);
+        if (saved.job_id) {
+          const phase =
+            saved.type === 'choose' || saved.type === 'ask'
+              ? 'needs_input'
+              : saved.type === 'ready'
+                ? 'completed'
+                : 'failed';
+          track(notifyJobMilestone(saved.job_id, phase, saved.lines[0] ?? '需求进度更新', saved));
+        }
+        return saved;
+      },
       transaction: <T>(fn: () => T) => db.transaction(fn),
       createJob: (job) => {
         db.createJob(job);
+        bus.emit({ type: 'job.update', job });
       },
       updateJob: (id, patch) => {
         db.updateJob(id, patch);
+        const updated = db.getJob(id);
+        if (updated) bus.emit({ type: 'job.update', job: updated });
       },
       mergeJobResult: (id, patch) => {
         db.mergeJobResult(id, patch, now());
@@ -3262,6 +3552,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
         }
       },
       onReplyMessage: async (msg) => {
+        if (msg.sender_id && msg.sender_name) {
+          memory.registerLabel(msg.sender_id, msg.sender_name);
+          if (msg.chat_type === 'p2p' && msg.chat_id) {
+            memory.registerLabel(msg.chat_id, msg.sender_name);
+          }
+        }
         const ignoreCheck = gate.shouldIgnoreMessage({
           text: msg.text,
           isSelf: Boolean(selfUserId) && msg.sender_id === selfUserId,
@@ -3406,11 +3702,1578 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   });
 
   // R3-32: Route LarkWsSensor patches through CardStore's serialized per-message canonical patch queue!
-  const wsNotifier: NotifierPort = {
+  wsNotifier = {
     sendInterruptCard: (card) => notifier.sendInterruptCard(card),
     patchCard: async (messageId, card) => cards.patchFromCanonical(card.thread_key, messageId),
     sendWatchNudge: (text) => notifier.sendWatchNudge(text),
     sendDigestMessage: (lines) => notifier.sendDigestMessage(lines),
+    ...(notifier.sendTwinReply
+      ? { sendTwinReply: (text, opts) => notifier.sendTwinReply!(text, opts) }
+      : {}),
+    ...(notifier.sendCardToChat
+      ? { sendCardToChat: (card, chatId) => notifier.sendCardToChat!(card, chatId) }
+      : {}),
+    ...(notifier.addMessageReaction
+      ? {
+          addMessageReaction: (messageId, emojiType) =>
+            notifier.addMessageReaction!(messageId, emojiType),
+        }
+      : {}),
+    ...(notifier.getMessageDetail
+      ? { getMessageDetail: (messageId) => notifier.getMessageDetail!(messageId) }
+      : {}),
+  };
+
+  memory = new MemoryManager({
+    stateDir,
+    cmd: commandRunner,
+    scanRoots: options.scanRoots,
+    now,
+  });
+
+  if (memory.applyRepoBindingsFromMemory(repos)) {
+    router.updateConfig(repos);
+    executor.updateRepos(repos);
+  }
+
+  syncSensorTiersFromMemory = (): void => {
+    const tiers = memory.getContactTiers();
+    const hints = new Set<string>();
+    for (const svc of repos.services) {
+      hints.add(svc.id);
+      for (const kw of svc.match.keywords ?? []) hints.add(kw);
+      for (const asvc of svc.match.alert_services ?? []) hints.add(asvc);
+    }
+    feishuSensor.setContactTiers({
+      watchedChats: tiers.watchedChats,
+      mutedChats: tiers.mutedChats,
+      alertChats: tiers.alertChats,
+      serviceHints: hints,
+    });
+  };
+  syncSensorTiersFromMemory();
+
+  const emitEnrichedJob = (job: JobRecord): void => {
+    const displayTitle = formatJobDisplayTitle(job);
+    const enriched: JobRecord = {
+      ...job,
+      result: { ...(job.result ?? {}), display_title: displayTitle },
+    };
+    bus.emit({ type: 'job.update', job: enriched });
+  };
+
+  const inFlightFeishuCardPushes = new Map<string, Promise<void>>();
+
+  /**
+   * P0-4: Per-`thread_key` serialized Feishu card push deduplicator shared by BOTH
+   * `notifyJobMilestone` and `TwinAgent.deliverFeishuReplyIfNeeded`, guaranteeing a card
+   * is NEVER double-sent to Feishu 1v1 even under concurrent un-awaited milestone callbacks!
+   */
+  const pushCardToFeishuOnce = async (card: Card, chatId?: string): Promise<void> => {
+    if (!wsNotifier) return;
+    const key = card.thread_key;
+    const prev = inFlightFeishuCardPushes.get(key) ?? Promise.resolve();
+    let releaseSelf!: () => void;
+    const selfGate = new Promise<void>((r) => {
+      releaseSelf = r;
+    });
+    const chained = prev.then(() => selfGate);
+    inFlightFeishuCardPushes.set(key, chained);
+    try {
+      await prev;
+      const latest = cards.get(key) ?? card;
+      if (latest.state !== 'open' || latest.feishu_msg_id) {
+        return;
+      }
+      const sent = wsNotifier.sendCardToChat
+        ? await wsNotifier.sendCardToChat(latest, chatId)
+        : await wsNotifier.sendInterruptCard(latest);
+      if (sent?.messageId) {
+        db.setCardFeishuMsgId(key, sent.messageId);
+      }
+    } finally {
+      releaseSelf();
+      if (inFlightFeishuCardPushes.get(key) === chained) {
+        inFlightFeishuCardPushes.delete(key);
+      }
+    }
+  };
+
+  emitS3MeegoMilestone = async (
+    jobId: string,
+    meegoRes: Awaited<ReturnType<FixJobRunner['runMeegoBug']>>,
+  ): Promise<void> => {
+    if (
+      meegoRes.status === 'ask' ||
+      meegoRes.status === 'choose' ||
+      meegoRes.status === 'unmatched_repo'
+    ) {
+      await notifyJobMilestone(
+        jobId,
+        'needs_input',
+        meegoRes.card?.lines[0] ?? '需要你的确认',
+        meegoRes.card,
+      );
+    } else if (meegoRes.status === 'ready') {
+      await notifyJobMilestone(
+        jobId,
+        'completed',
+        meegoRes.card?.lines[0] ?? '修复分支与确认卡已就绪',
+        meegoRes.card,
+      );
+    } else if (meegoRes.status === 'failed' || meegoRes.status === 'report') {
+      await notifyJobMilestone(
+        jobId,
+        'failed',
+        meegoRes.failureReason ?? meegoRes.error ?? meegoRes.card?.lines[0] ?? '自动修复受阻',
+        meegoRes.card,
+      );
+    }
+  };
+
+  notifyJobMilestone = async (
+    jobId: string,
+    phase: 'started' | 'needs_input' | 'completed' | 'failed',
+    summaryLine: string,
+    card?: Card,
+  ): Promise<void> => {
+    const job = db.getJob(jobId);
+    if (!job) return;
+    const dedupKey = `job:milestone:${jobId}:${phase}:${card?.payload_sha ?? 'none'}`;
+    if (db.getCursor(dedupKey)) return;
+    const ts = now();
+    db.setCursor(dedupKey, String(ts), ts);
+
+    const displayTitle = formatJobDisplayTitle(job);
+    const origin = job.result?.origin as JobOrigin | undefined;
+
+    // P1-5: Surface background job milestones/completions back into chief conversation
+    if (phase === 'needs_input' || phase === 'completed' || phase === 'failed') {
+      const icon = phase === 'completed' ? '✅' : phase === 'failed' ? '⚠️' : '❓';
+      const sysMsg: TwinChatMessage = {
+        id: `msg_${ts}_${randomUUID().slice(0, 8)}`,
+        session_key: 'twin:chief',
+        role: 'system',
+        content: `${icon} 后台任务「${displayTitle}」：${summaryLine}`,
+        via: 'routine',
+        ...(card ? { card_keys: [card.thread_key] } : {}),
+        job_ids: [jobId],
+        created_at: ts,
+      };
+      db.appendTwinMessage(sysMsg);
+      bus.emit({ type: 'twin.message', message: sysMsg });
+    }
+
+    // P0-4: Push milestone progress + decision cards back to originating Feishu 1v1 thread
+    if (origin?.via === 'feishu' && wsNotifier) {
+      const statusText =
+        phase === 'started'
+          ? `⚙ 已开工：${displayTitle}（${summaryLine}）`
+          : phase === 'needs_input'
+            ? `❓ ${displayTitle} 需要你确认：${summaryLine}`
+            : phase === 'completed'
+              ? `✅ ${displayTitle} 已完成：${summaryLine}`
+              : `⚠️ ${displayTitle} 受阻：${summaryLine}`;
+      try {
+        await wsNotifier.sendTwinReply?.(statusText, {
+          chatId: origin.chat_id,
+          replyToMsgId: origin.reply_to,
+        });
+        if (card && card.state === 'open') {
+          await pushCardToFeishuOnce(card, origin.chat_id);
+        }
+      } catch {
+        // Best-effort milestone notification
+      }
+    }
+  };
+
+  const stewardRunner = new StewardJobRunner({
+    triggers,
+    codex,
+    cmd: commandRunner,
+    vendorDir,
+    ctxDir: join(stateDir, 'ctx'),
+    cwd: repoRoot,
+    now,
+    ports: {
+      upsertCard: async (input) => {
+        const saved = await cards.upsert(input);
+        if (saved.job_id) {
+          const phase =
+            saved.type === 'report'
+              ? 'failed'
+              : saved.type === 'choose' || saved.type === 'ask'
+                ? 'needs_input'
+                : 'completed';
+          await notifyJobMilestone(saved.job_id, phase, saved.lines[0] ?? '方案已就绪', saved);
+        }
+        return saved;
+      },
+      createJob: (job) => {
+        db.createJob(job);
+        emitEnrichedJob(job);
+        track(notifyJobMilestone(job.id, 'started', '正在拉取文档/工单/群聊上下文'));
+      },
+      updateJob: (id, patch) => {
+        db.updateJob(id, patch);
+        const updated = db.getJob(id);
+        if (updated) emitEnrichedJob(updated);
+      },
+    },
+  });
+
+  const launchStewardAsync = async (payload: {
+    title: string;
+    source_url?: string;
+    chat_id?: string;
+    chat_name?: string;
+    description?: string;
+    origin?: JobOrigin;
+  }): Promise<{ job_id: string; thread_key: string }> => {
+    const jobId = `s6_${now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const threadKey = `steward:${jobId}`;
+    track(
+      stewardRunner
+        .run({ ...payload, job_id: jobId })
+        .then(() => {})
+        .catch(() => {}),
+    );
+    return { job_id: jobId, thread_key: threadKey };
+  };
+
+  const runtimeShim = new SentinelShimManager(stateDir);
+  const appServerSentinelPath = join(stateDir, 'ctx', 'app-server-sentinel.jsonl');
+  const appServerBaseEnv = runtimeShim.buildGuardedEnv(appServerSentinelPath);
+  const appServer = new CodexAppServerRuntime({
+    db,
+    bus,
+    defaultModel: triggers.codex?.model,
+    defaultCwd: join(stateDir, 'ctx', 'twin-ws'),
+    baseEnv: appServerBaseEnv,
+    sentinelProposalPath: appServerSentinelPath,
+    fallbackRunner: codex,
+    preferAppServer: options.preferAppServer ?? !options.codexRunner,
+    codexHomeDir: isolatedCodexHomeDir,
+    isolateCodexHome: true,
+    now,
+  });
+
+  const delegation = new DelegationEngine({
+    db,
+    bus,
+    executor,
+    triggers,
+    notifier: wsNotifier,
+    freshness: freshnessProbe,
+    countdownTickMs: options.countdownTickMs,
+    onBadgeChanged: () => {
+      httpServer?.emitGhostLarkBadge();
+    },
+    now,
+  });
+
+  let knowledge!: KnowledgeEngine;
+
+  const pulse = new EngineeringPulseService({
+    db,
+    bus,
+    memory,
+    cmd: commandRunner,
+    appServer,
+    scanRoots: options.scanRoots,
+    getServices: () => repos.services,
+    browserHistorySources: options.browserHistorySources,
+    onAutoLearnCandidate: (candidate) => {
+      if (!knowledge || stopping) return;
+      track(knowledge.enqueueAutoIngest(candidate));
+    },
+    now,
+  });
+
+  // AIU-SPY 3.0 · Personal SuperAgent engines:
+  // 1) AutonomyEngine (AB natural autonomy + 100% white-box LiveWatchers + Confirmation Point 6 sniffer)
+  // 2) KnowledgeEngine (`PageIndex × Karpathy LLM Wiki` Codex memory skill)
+  // 3) PerceptionFunnel (4-tier anti-explosion sieve + 80-msg ring buffer + BurstCoalescer + PlatformConnectors)
+  const autonomy = new AutonomyEngine({
+    db,
+    bus,
+    memory,
+    triggers,
+    delegation,
+    onBadgeChanged: () => {
+      httpServer?.emitGhostLarkBadge();
+    },
+    now,
+  });
+
+  knowledge = new KnowledgeEngine({
+    stateDir,
+    db,
+    bus,
+    memory,
+    cmd: commandRunner,
+    codex,
+    larkProfileProvider: () => triggers.feishu.app_profile,
+    useCodexSkill: options.useCodexKnowledgeSkill ?? false,
+    onBadgeChanged: () => {
+      httpServer?.emitGhostLarkBadge();
+    },
+    now,
+  });
+
+  // v5 startup hygiene: purge legacy unapproved `auto_repo` personal projects (e.g. autotrader/GBot/Graphloom)
+  // AND collapse any legacy duplicate open Matters or duplicate active Watchers per chat_id!
+  if (dbPath !== ':memory:') {
+    knowledge.cleanupUnapprovedAutoRepos({
+      configuredWorkPaths: repos.services.map((s) => s.repo),
+    });
+    delegation.reconcileDuplicateOpenMatters();
+    autonomy.reconcileDuplicateActiveWatchers();
+  }
+
+  let twin!: TwinAgent;
+  let feishuMirror!: FeishuMirrorSync;
+
+  const funnel = new PerceptionFunnel({
+    db,
+    bus,
+    cmd: commandRunner,
+    burstWindowMs: options.burstWindowMs ?? 2_500,
+    getSelfIdentity: () => ({
+      openId: memory.getIdentity()?.openId || feishuSensor?.getSelfUserId() || selfUserId,
+      userName: memory.getIdentity()?.userName,
+      aliases: triggers.meeting.my_names,
+    }),
+    getContactTiers: () => memory.getContactTiers(),
+    getBossIds: () => triggers.feishu.boss,
+    getLocalCodebaseRepos: () => repos.services.map((s) => expandHome(s.repo)).filter(Boolean),
+    getBytedUsername: () => memory.getIdentity()?.bytedUsername,
+    onSelfOutboundMessage: (sig) => {
+      autonomy.sniffOutboundFollowup({
+        chat_id: sig.chat_id,
+        chat_name: sig.chat_name,
+        text: sig.text,
+        message_id: sig.ext_id,
+        created_at: sig.created_at,
+      });
+    },
+    onCoalescedBurst: async (burst) => {
+      await feishuMirror.handleCoalescedBurst(burst);
+    },
+    onConnectorItem: async (conn, item) => {
+      await twin.routeConnectorItemToSession(conn, item);
+    },
+    onPollFeishuIm: async () => {
+      if (!options.commandRunner) {
+        if (larkChatOps?.getStatus().hasLogin) {
+          const res = await larkChatOps.syncRecentChatsFromServer({
+            maxChats: 10,
+            perChatCount: 15,
+          });
+          funnel.connectors.recordFeishuActivity(res.newMessages, now());
+          return { newMessages: res.newMessages };
+        }
+        return { newMessages: 0 };
+      }
+      if (larkChatOps?.isConnected()) {
+        const caughtUp = await larkChatOps.catchUpMissedHistory(15);
+        funnel.connectors.recordFeishuActivity(caughtUp, now());
+        return { newMessages: caughtUp };
+      }
+      const r = await feishuMirror.syncOnce({ triggerCognition: true });
+      return { newMessages: r.newMessages, ...(r.error ? { error: r.error } : {}) };
+    },
+    now,
+  });
+
+  twin = new TwinAgent({
+    stateDir,
+    db,
+    bus,
+    cards,
+    executor,
+    memory,
+    codex,
+    appServer,
+    delegation,
+    autonomy,
+    funnel,
+    knowledge,
+    worktree,
+    pulse,
+    worktreeRoot: expandHome(repos.defaults.worktree_root),
+    baseBranch: repos.defaults.base_branch,
+    cmd: commandRunner,
+    larkProfileProvider: () => triggers.feishu.app_profile,
+    notifier: wsNotifier,
+    pushCardToFeishu: (card, chatId) => pushCardToFeishuOnce(card, chatId),
+    promptsDir,
+    cwd: repoRoot,
+    now,
+    consumeCodexBudget: () => {
+      const ts = now();
+      const used = db.countCodexRunsToday(ts);
+      const cap = triggers.budget.codex_runs_per_day;
+      if (used + scheduledBudgetedJobIds.size >= cap) {
+        return { allowed: false, error: `daily_codex_cap_reached:${used}/${cap}` };
+      }
+      gate.consumeCodexRun('twin_chat', ts);
+      return { allowed: true };
+    },
+    callbacks: {
+      onSpawnFix: async ({ meego_url, service_id, origin }) => {
+        const m = meego_url.match(new RegExp(triggers.meego.url_regex, 'i'));
+        const itemType = m?.[1] ?? 'issue';
+        const itemId = m?.[2] ?? `${now()}`;
+        const msgId = `twin_meego_${itemId}_${now()}`;
+        const push: ParsedMeegoPush = {
+          chat_id: origin?.chat_id ?? 'twin:chief',
+          message_id: msgId,
+          url: meego_url,
+          item_type: itemType,
+          item_id: itemId,
+          raw_text: meego_url,
+          received_at: now(),
+        };
+        const canonicalJobId = `s3_${itemId}_${msgId}_${now()}`;
+        const work: PendingJobWork = {
+          kind: 's3_meego',
+          push,
+          channel: 'decide',
+          ...(service_id ? { preferredServiceId: service_id } : {}),
+        };
+        const displayTitle = service_id
+          ? `修 Meego#${itemId}（${service_id}）`
+          : `修 Meego#${itemId}`;
+        db.createJob({
+          id: canonicalJobId,
+          scenario: 's3_meego',
+          fp: `meego:${itemId}`,
+          thread_key: `meego:${itemId}`,
+          service: service_id ?? null,
+          worktree: null,
+          state: 'queued',
+          round: 0,
+          codex_thread: null,
+          heartbeat_at: now(),
+          result: {
+            pending_work: work,
+            lane: 'fix',
+            checkpoint: 'queued',
+            title: displayTitle,
+            display_title: displayTitle,
+            ...(service_id ? { service_id } : {}),
+            ...(origin ? { origin } : {}),
+          },
+          created_at: now(),
+        });
+        const created = db.getJob(canonicalJobId);
+        if (created) emitEnrichedJob(created);
+        persistAndEnqueueJob({
+          id: canonicalJobId,
+          lane: 'fix',
+          scenario: 's3_meego',
+          threadKey: `meego:${itemId}`,
+          work,
+          skipCreate: true,
+        });
+        return { job_id: canonicalJobId };
+      },
+      onSpawnSpec: async (specPayload) => {
+        const ts = now();
+        const safeSlug = specPayload.title.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 24) || 'spec';
+        const jobId = `s5_${safeSlug}_${ts}`;
+        const threadKey = `spec:${jobId}`;
+        const displayTitle = `需求开发：${specPayload.title.slice(0, 24)}`;
+        db.createJob({
+          id: jobId,
+          scenario: 's5_spec',
+          fp: null,
+          thread_key: threadKey,
+          service: specPayload.service_id ?? null,
+          worktree: null,
+          state: 'running',
+          round: 1,
+          codex_thread: null,
+          heartbeat_at: ts,
+          result: {
+            title: specPayload.title,
+            display_title: displayTitle,
+            ...(specPayload.origin ? { origin: specPayload.origin } : {}),
+          },
+          created_at: ts,
+        });
+        const created = db.getJob(jobId);
+        if (created) emitEnrichedJob(created);
+        await notifyJobMilestone(jobId, 'started', '正在拉取文档并启动 Grill 澄清');
+        const started = await specRunner.start({
+          job_id: jobId,
+          title: specPayload.title,
+          source_url: specPayload.source_url,
+          description: specPayload.description,
+          service_id: specPayload.service_id,
+        });
+        return { job_id: started.job_id, thread_key: started.thread_key };
+      },
+      onSpawnSteward: async (stewardPayload) => launchStewardAsync(stewardPayload),
+      onChatTierUpdated: () => syncSensorTiersFromMemory(),
+      onBindRepo: async (payload) => {
+        const boundFields: Array<{ field: ServiceMatchField; value: string }> = [];
+        const pairs: Array<[ServiceMatchField, string | undefined]> = [
+          ['alert_services', payload.alert_service],
+          ['soc_rules', payload.soc_rule],
+          ['meego_modules', payload.meego_module],
+          ['keywords', payload.keyword],
+        ];
+        const persistPath = existsSync(reposConfigPath) ? reposConfigPath : undefined;
+        let nextRepos = repos;
+        for (const [field, rawVal] of pairs) {
+          const val = rawVal?.trim();
+          if (!val) continue;
+          nextRepos = bindServiceMatch(nextRepos, payload.service_id, field, val, persistPath);
+          boundFields.push({ field, value: val });
+        }
+        repos = nextRepos;
+        router.updateConfig(repos);
+        executor.updateRepos(repos);
+        syncSensorTiersFromMemory();
+        return { ok: true, boundFields };
+      },
+      onAnswerCard: async ({ thread_key, text, choice, via }) => {
+        const execVia = via === 'mac' || via === 'feishu' ? via : 'web';
+        let targetCard = thread_key ? cards.get(thread_key) : null;
+        if (!targetCard) {
+          const openInteractive = cards
+            .list({ channel: ['interrupt', 'decide'], state: ['open'], limit: 10 })
+            .filter((c) => c.type === 'ask' || c.type === 'choose');
+          if (openInteractive.length === 1) {
+            targetCard = openInteractive[0]!;
+          }
+        }
+        if (!targetCard || targetCard.state !== 'open') {
+          return {
+            ok: false,
+            summary: '未找到处于待答复状态的卡片。',
+            error: 'target_card_not_found_or_closed',
+          };
+        }
+
+        // 1. S5 Grill questions card -> map natural language into answers + draft
+        if (targetCard.detail.questions?.length) {
+          const answers: Record<string, string> = {};
+          if (targetCard.detail.questions.length === 1) {
+            answers[targetCard.detail.questions[0]!.id] = text;
+          } else {
+            for (const q of targetCard.detail.questions) {
+              answers[q.id] = q.recommended;
+            }
+          }
+          const execRes = await executor.execute({
+            thread_key: targetCard.thread_key,
+            choice: choice || 'submit_answers',
+            payload_sha: targetCard.payload_sha,
+            edits: { answers, draft: text },
+            via: execVia,
+          });
+          return {
+            ok: execRes.ok,
+            summary: execRes.ok
+              ? `已把你的答复同步给「${targetCard.lines[0] ?? targetCard.thread_key}」并继续推进。`
+              : `答复推进失败：${execRes.error ?? '未知错误'}`,
+            card: cards.get(targetCard.thread_key) ?? execRes.card,
+            error: execRes.error,
+          };
+        }
+
+        // 2. Explicit matching button choice or S5 spec_review approval
+        const explicitBtn = choice
+          ? targetCard.buttons.find((b) => b.id === choice)
+          : targetCard.detail.spec_stage === 'spec_review' && /同意|可以|批准|开工|通过|ok/i.test(text)
+            ? targetCard.buttons.find((b) => b.id === 'approve_spec')
+            : undefined;
+        if (explicitBtn) {
+          const execRes = await executor.execute({
+            thread_key: targetCard.thread_key,
+            choice: explicitBtn.id,
+            payload_sha: targetCard.payload_sha,
+            edits: { draft: text },
+            via: execVia,
+          });
+          return {
+            ok: execRes.ok,
+            summary: execRes.ok
+              ? `已按你的答复推进「${targetCard.lines[0] ?? targetCard.thread_key}」。`
+              : `推进失败：${execRes.error ?? '未知错误'}`,
+            card: cards.get(targetCard.thread_key) ?? execRes.card,
+            error: execRes.error,
+          };
+        }
+
+        // 3. Job continuation (e.g. S3 Meego choose/ask)
+        if (targetCard.job_id) {
+          const execRes = await executor.execute({
+            thread_key: targetCard.thread_key,
+            choice: 'natural_answer',
+            payload_sha: targetCard.payload_sha,
+            edits: { draft: text },
+            via: execVia,
+          });
+          return {
+            ok: execRes.ok,
+            summary: execRes.ok
+              ? `已把你的补充意见转交任务继续执行。`
+              : `任务继续执行失败：${execRes.error ?? '未知错误'}`,
+            card: cards.get(targetCard.thread_key) ?? execRes.card,
+            error: execRes.error,
+          };
+        }
+
+        // 4. Direct Codex thread resume fallback
+        if (targetCard.codex_thread) {
+          const resumeCwd =
+            targetCard.detail.worktree_path ?? targetCard.detail.repo_path ?? twin.getWorkspaceDir();
+          const resStream = await streamCodexResume(targetCard.codex_thread, text, resumeCwd, () => {}, {
+            model: triggers.codex?.model,
+            stallTimeoutMs: repos.defaults.stall_timeout_s * 1000,
+            runner: codex,
+          });
+          return {
+            ok: resStream.ok,
+            summary: resStream.rawText
+              ? `已续跑对应线程：${resStream.rawText.slice(0, 140)}`
+              : resStream.ok
+                ? '已续跑对应线程。'
+                : `续跑失败：${resStream.error ?? '未知错误'}`,
+            error: resStream.error,
+          };
+        }
+
+        return {
+          ok: false,
+          summary: '该卡片不支持自然语言续跑，请直接点击卡片按钮。',
+          error: 'card_not_continuable',
+        };
+      },
+      listServices: () => router.getConfig().services,
+      tryAutoExecuteWithGrant: (card) => executor.tryAutoExecuteWithGrant(card),
+    },
+  });
+
+  autonomy.setLifecycleCallbacks({
+    onWatcherTriggered: (watcher, signal) => {
+      track(twin.handleWatcherTriggered(watcher, signal));
+    },
+    onWatcherExpired: (watcher) => {
+      track(twin.handleWatcherExpired(watcher));
+    },
+  });
+
+  delegation.setPlanStepRunner(async (matter, step) => {
+    const params = step.params ?? {};
+    const ts = now();
+    const originChatId = matter.origin_session_key.startsWith('lark:')
+      ? matter.origin_session_key.slice('lark:'.length)
+      : undefined;
+
+    if (step.kind === 'create_watcher') {
+      const targetChatId =
+        typeof params.target_chat_id === 'string' && params.target_chat_id.trim()
+          ? params.target_chat_id.trim()
+          : originChatId;
+      const keywords = Array.isArray(params.match_keywords)
+        ? (params.match_keywords as unknown[]).map((k) => String(k).trim()).filter(Boolean)
+        : [];
+      const w = autonomy.createWatcher({
+        title: String(params.title ?? step.label).trim().slice(0, 80),
+        origin: 'agent_followup',
+        source_kind:
+          params.source_kind === 'meego' ||
+          params.source_kind === 'codebase' ||
+          params.source_kind === 'bits' ||
+          params.source_kind === 'any'
+            ? params.source_kind
+            : 'feishu',
+        target_chat_id: targetChatId ?? null,
+        target_sender_name:
+          typeof params.target_sender_name === 'string' && params.target_sender_name.trim()
+            ? params.target_sender_name.trim()
+            : matter.sender_name || matter.origin_title || null,
+        match_keywords: keywords,
+        condition_desc: String(params.condition_desc ?? step.detail ?? step.label).trim(),
+        on_match_action:
+          params.on_match_action === 'notify' ||
+          params.on_match_action === 'auto_reply' ||
+          params.on_match_action === 'run_prompt'
+            ? params.on_match_action
+            : 'propose_reply',
+        route_session_key:
+          typeof params.route_session_key === 'string' && params.route_session_key.trim()
+            ? params.route_session_key.trim()
+            : 'chief',
+        matter_id: matter.id,
+        progress_note: '已按你的批准开启实时盯盘，等待对方/群内新回复…',
+      });
+      return { ok: true, note: `已开启追踪线「${w.watcher.title}」` };
+    }
+
+    if (step.kind === 'followup_send') {
+      let targetChatId =
+        typeof params.target_chat_id === 'string' && params.target_chat_id.trim()
+          ? params.target_chat_id.trim()
+          : typeof params.chat_id === 'string' && params.chat_id.trim()
+            ? params.chat_id.trim()
+            : '';
+      const targetName =
+        typeof params.target_chat_name === 'string' ? params.target_chat_name.trim() : '';
+      if (!targetChatId && targetName) {
+        const larkSessions = db.listSessions({ filter: 'lark', limit: 300 });
+        const needle = targetName.toLowerCase();
+        const found =
+          larkSessions.find((s) => s.title.toLowerCase() === needle) ??
+          larkSessions.find((s) => s.title.toLowerCase().includes(needle));
+        if (found?.session_key.startsWith('lark:')) {
+          targetChatId = found.session_key.slice('lark:'.length);
+        }
+      }
+      const msgText = String(params.text ?? '').trim();
+      if (!targetChatId || !msgText) {
+        // Gracefully create a watcher/reminder so user knows why target wasn't auto-resolved
+        const w = autonomy.createWatcher({
+          title: `待补发核查：${targetName || step.label}`.slice(0, 80),
+          origin: 'agent_followup',
+          source_kind: 'feishu',
+          target_chat_id: originChatId ?? null,
+          condition_desc: `未在已同步会话里找到「${targetName || '目标群'}」，待你指定后发送：${msgText.slice(0, 80)}`,
+          on_match_action: 'notify',
+          route_session_key: 'chief',
+          matter_id: matter.id,
+          progress_note: `未匹配到「${targetName || '目标群'}」会话 ID，已挂入追踪提醒`,
+        });
+        return {
+          ok: false,
+          note: `未找到「${targetName || '目标群'}」会话，已转为追踪提醒（${w.watcher.title}）`,
+        };
+      }
+      const sendRes = await executor.executeDirectOps({
+        threadKey: `matter:${matter.id}:followup:${step.id}`,
+        choice: 'plan_followup_send',
+        ops: [{ op: 'feishu.send', target: targetChatId, params: { chat_id: targetChatId, text: msgText } }],
+        payloadSha: `${matter.payload_sha}_${step.id}_${ts}`,
+        via: 'web',
+        chatId: targetChatId,
+        ruleExplanation: `plan_step:${step.id}`,
+      });
+      if (sendRes.ok) {
+        // Also auto-create a watcher on the target chat so we track their reply back!
+        autonomy.createWatcher({
+          title: `盯「${targetName || targetChatId}」核查回复`,
+          origin: 'agent_followup',
+          source_kind: 'feishu',
+          target_chat_id: targetChatId,
+          condition_desc: `等待 ${targetName || '对方'} 回复核查问题并汇总给「${matter.origin_title}」`,
+          on_match_action: 'propose_reply',
+          route_session_key: 'chief',
+          matter_id: matter.id,
+          progress_note: '已发出核查消息，正在盯对方回复…',
+        });
+        return { ok: true, note: `已向「${targetName || targetChatId}」发送核查并开启自动盯盘` };
+      }
+      return { ok: false, note: `发送核查失败：${sendRes.error ?? 'unknown'}` };
+    }
+
+    if (step.kind === 'investigate_worktree') {
+      const promptText = String(params.prompt ?? step.detail ?? step.label).trim();
+      const repoHint =
+        typeof params.repo_path === 'string' && params.repo_path.trim()
+          ? params.repo_path.trim()
+          : typeof params.repo_name === 'string' && params.repo_name.trim()
+            ? params.repo_name.trim()
+            : undefined;
+      const started = await twin.openOrCreateSession({
+        kind: 'codex',
+        repo_path: repoHint,
+        prompt: promptText,
+        title: String(params.title ?? step.label).trim(),
+        create_worktree: true,
+      });
+      return {
+        ok: started.ok,
+        note: started.ok
+          ? `已拉起独立代码隔离区排查（${started.session?.title || step.label}）`
+          : `拉起代码隔离区失败：${started.error ?? 'unknown'}`,
+      };
+    }
+
+    if (step.kind === 'create_todo') {
+      const title = String(params.title ?? step.label).trim();
+      const res = await executor.executeDirectOps({
+        threadKey: `matter:${matter.id}:todo:${step.id}`,
+        choice: 'plan_create_todo',
+        ops: [{ op: 'todo.create', params: { title, due: params.due } }],
+        payloadSha: `${matter.payload_sha}_${step.id}_${ts}`,
+        via: 'web',
+        ruleExplanation: `plan_step:${step.id}`,
+      });
+      return {
+        ok: res.ok,
+        note: res.ok ? `已创建飞书待办「${title}」` : `创建待办失败：${res.error ?? 'unknown'}`,
+      };
+    }
+
+    if (step.kind === 'remember') {
+      const bullet = String(params.bullet ?? step.label).trim();
+      if (bullet) {
+        const file =
+          typeof params.file === 'string' &&
+          ['SOUL.md', 'CODING_SOUL.md', 'USER.md', 'CONTACTS.md', 'REPOS.md', 'ROUTINES.md', 'MEMORY.md'].includes(
+            params.file,
+          )
+            ? (params.file as 'MEMORY.md')
+            : 'MEMORY.md';
+        memory.appendBullet(file, bullet);
+        return { ok: true, note: `已沉淀长期记忆：${bullet.slice(0, 40)}` };
+      }
+    }
+
+    return { ok: true, note: `已执行：${step.label}` };
+  });
+
+  // ============================================================================
+  // Digital Twin v1 Live Feishu Bridge (`lark-chat-ops` WS + `lark-cli` Mirror <-> TwinV1Service)
+  // ============================================================================
+  const repoRootPath = resolveRepoRoot();
+  const v1AuthorizedRepos: Record<string, string> = {};
+  for (const svc of repos.services) {
+    if (svc.id && svc.repo) {
+      v1AuthorizedRepos[svc.id] = expandHome(svc.repo);
+    }
+  }
+  if (!v1AuthorizedRepos['aiu-spy'] && existsSync(join(repoRootPath, '.git'))) {
+    v1AuthorizedRepos['aiu-spy'] = repoRootPath;
+  }
+  const v1Hub = new LanguageModelHub({
+    aiuGateway: providerManager.registry.get('aiu-gateway') as never,
+  });
+  const v1Router = new RoleRouter({ hub: v1Hub });
+  const v1CodingRuntime = new CodexAppServerCodingRuntime(providerManager);
+
+  const resolveFeishuSenderName = (
+    isSelf: boolean, senderName: string | null | undefined, senderId: string | null | undefined,
+    chatId: string, chatType: string, title: string,
+  ): string => {
+    if (isSelf) return '我';
+    const id = senderId?.trim() ?? '';
+    return feishuDisplayName(senderName) ||
+      (id && feishuDisplayName(feishuMirror?.resolveKnownMemberName(id, chatId))) ||
+      (id && feishuDisplayName(memory.resolveLabel(id))) ||
+      (chatType === 'p2p' && feishuDisplayName(title)) ||
+      `待核验 · #${id.slice(-4).toUpperCase() || '????'}`;
+  };
+
+  const mapDbMessagesForV1History = (chatId: string) => {
+    const channelKey = chatId.startsWith('lark:') ? chatId : `lark:${chatId}`;
+    const sess = db.getSession(channelKey);
+    const persisted = db.listSessionMessages(channelKey, 80);
+    const ring = db.listChannelRingMessages(channelKey, 80);
+    const byId = new Map<string, {
+      msgId: string;
+      sessionKey: string;
+      chatId: string;
+      sessionTitle: string;
+      chatType: 'p2p' | 'group' | 'topic';
+      memberCount?: number;
+      isExternal?: boolean;
+      replyToMsgId?: string;
+      position: number;
+      senderId?: string;
+      senderName: string;
+      isSelf: boolean;
+      isAtMe: boolean;
+      text: string;
+      occurredAt: number;
+    }>();
+
+    const chatType: 'p2p' | 'group' | 'topic' =
+      sess?.subkind === 'p2p' ? 'p2p' : sess?.subkind === 'topic' ? 'topic' : 'group';
+    const title = sess?.title || chatId;
+
+    let posIdx = 1;
+    for (const r of [...ring].sort((a, b) => a.created_at - b.created_at)) {
+      byId.set(r.ext_id, {
+        msgId: r.ext_id,
+        sessionKey: channelKey,
+        chatId: channelKey.replace(/^lark:/, ''),
+        sessionTitle: title,
+        chatType,
+        replyToMsgId: r.reply_to_ext_id ?? undefined,
+        position: posIdx++,
+        senderId: r.sender_id ?? undefined,
+        senderName: resolveFeishuSenderName(r.is_self, r.sender_name, r.sender_id, channelKey.slice(5), chatType, title),
+        isSelf: r.is_self,
+        isAtMe: r.is_at_me,
+        text: r.content,
+        occurredAt: r.created_at,
+      });
+    }
+    for (const m of [...persisted].sort((a, b) => a.created_at - b.created_at)) {
+      const msgKey = m.ext_id || m.id;
+      if (!m.content.trim()) continue;
+      if (m.role !== 'me' && m.role !== 'peer') continue;
+      byId.set(msgKey, {
+        msgId: msgKey,
+        sessionKey: channelKey,
+        chatId: channelKey.replace(/^lark:/, ''),
+        sessionTitle: title,
+        chatType,
+        replyToMsgId: m.reply_to_ext_id ?? undefined,
+        position: posIdx++,
+        senderId: m.sender_id ?? undefined,
+        senderName: resolveFeishuSenderName(m.role === 'me', m.sender_name, m.sender_id, channelKey.slice(5), chatType, title),
+        isSelf: m.role === 'me',
+        isAtMe: false,
+        text: m.content,
+        occurredAt: m.created_at,
+      });
+    }
+    return [...byId.values()].sort((a, b) => a.occurredAt - b.occurredAt);
+  };
+
+  const missingFeishuTarget = '缺少标准飞书会话 ID (oc_)，个人实时通道未就绪，已拦截假发送';
+  const sendFeishuText = async ({
+    sessionKey, text, replyToMsgId, idempotencyKey, attemptCount = 1,
+  }: {
+    sessionKey: string; text: string; replyToMsgId?: string; idempotencyKey?: string; attemptCount?: number;
+  }, previousErrorReason?: string): Promise<{ feishuMsgId: string }> => {
+    const rawTarget = sessionKey.replace(/^(?:lark|p2p|chat):/, '').trim();
+    // A CLI retry must use the same transport and idempotency key as the first submission.
+    const canTryPersonal = attemptCount === 1 || (attemptCount === 2 && previousErrorReason === missingFeishuTarget);
+    if (canTryPersonal && larkChatOps?.isReady()) {
+      const numericId = isNumericLarkId(rawTarget) ? rawTarget : larkChatOps.resolveNumericChatId(rawTarget);
+      if (numericId) {
+        try {
+          const receipt = replyToMsgId && isNumericLarkId(replyToMsgId)
+            ? await larkChatOps.replyText(numericId, replyToMsgId, text)
+            : await larkChatOps.sendText(numericId, text);
+          const mid = receipt?.messageId?.trim();
+          if (mid) return { feishuMsgId: mid };
+          throw new Error('飞书未返回有效 message_id 回执');
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code === 'ETIMEDOUT' || /timed?\s*out|timeout|超时/i.test(reason)) {
+            throw new Error(`indeterminate_timeout: ${reason}`);
+          }
+          // Only a known pre-submission rejection permits switching transports.
+          if (reason !== 'lark_chat_ops_not_logged_in' && code !== 'ENOENT') {
+            throw new Error(`indeterminate_personal_send: ${reason}`);
+          }
+        }
+      }
+    }
+
+    let target = rawTarget;
+    if (isNumericLarkId(rawTarget)) {
+      const matches = db.listSessions({ filter: 'lark', limit: 300 }).filter(
+        (s) => s.session_key.startsWith('lark:oc_') && String(s.metadata?.numeric_chat_id ?? '') === rawTarget,
+      );
+      target = matches.length === 1 ? matches[0]!.session_key.slice(5) : '';
+    }
+    if (!/^(?:oc|ou)_[a-z0-9_-]+$/i.test(target)) {
+      throw new Error(missingFeishuTarget);
+    }
+
+    const args = replyToMsgId?.startsWith('om_')
+      ? ['im', '+messages-reply', '--message-id', replyToMsgId]
+      : ['im', '+messages-send', target.startsWith('ou_') ? '--user-id' : '--chat-id', target];
+    args.push('--text', text, '--as', 'user', '--idempotency-key', idempotencyKey ?? randomUUID());
+    if (triggers.feishu.app_profile) args.push('--profile', triggers.feishu.app_profile);
+    const res = await commandRunner.run('lark-cli', args, { timeoutMs: 15_000 });
+    if (res.code !== 0) throw new Error(res.stderr.trim() || res.stdout.trim() || `lark-cli exit ${res.code}`);
+    let parsed;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      throw new Error('飞书未返回有效 message_id 回执');
+    }
+    const data = parsed?.data ?? parsed;
+    const mid = [data?.message_id, data?.msg_id].find((id) => typeof id === 'string' && id.trim());
+    if (parsed?.ok === false || !mid) throw new Error('飞书未返回有效 message_id 回执');
+    return { feishuMsgId: mid.trim() };
+  };
+
+  let lastChiefJitRecentSyncAt = 0;
+  let twinV1Ref: TwinV1Service | undefined;
+  const twinV1: TwinV1Service = new TwinV1Service({
+    stateDir,
+    brainDbPath: dbPath === ':memory:' ? ':memory:' : join(stateDir, 'brain.sqlite'),
+    workspaceRoot: repoRootPath,
+    bus,
+    spyDb: db,
+    router: options.commandRunner ? undefined : v1Router,
+    appServer: options.commandRunner ? undefined : appServer,
+    appServerEnv: appServerBaseEnv,
+    worktreeManager: options.commandRunner ? undefined : worktree,
+    commandRunner,
+    codingRuntime: v1CodingRuntime,
+    authorizedRepos: v1AuthorizedRepos,
+    socChatIds: triggers.soc.chats,
+    selfUserId: () => feishuMirror?.getSelfUserId() || selfUserId || undefined,
+    getMyNames: () =>
+      [
+        memory?.getIdentity()?.userName || '',
+        ...(triggers.meeting.my_names ?? []),
+      ].filter((n) => n.trim().length > 0),
+    resolveFeishuImage: async (imageKey, msgId) => {
+      if (larkChatOps) {
+        const fromOps = await larkChatOps.downloadImageAttachment(imageKey, { messageId: msgId });
+        if (fromOps) return fromOps;
+      }
+      return feishuMirror ? feishuMirror.resolveOrDownloadImage(imageKey, msgId) : null;
+    },
+    historySource: {
+      fetchThreadMessages: async (chatId, threadId) =>
+        mapDbMessagesForV1History(chatId).filter(
+          (m) => m.msgId === threadId || m.replyToMsgId === threadId,
+        ),
+      fetchNeighborMessages: async (chatId, _anchorPos, beforeCount, afterCount) =>
+        mapDbMessagesForV1History(chatId).slice(-(beforeCount + afterCount + 4)),
+      fetchBeforePosition: async (chatId, beforePos, limit) =>
+        mapDbMessagesForV1History(chatId)
+          .filter((m) => m.position < beforePos || beforePos <= 0)
+          .slice(-limit),
+    },
+    sendFeishuText,
+    recallFeishuMessage: async (record) => {
+      const mid = record.feishuMsgId?.trim();
+      if (!mid) return;
+      if (isNumericLarkId(mid) && larkChatOps?.isReady()) {
+        await larkChatOps.recallMessage(mid);
+        return;
+      }
+      if (mid.startsWith('om_')) {
+        const args = ['api', 'DELETE', `/open-apis/im/v1/messages/${mid}`, '--as', 'user'];
+        if (triggers.feishu.app_profile) {
+          args.push('--profile', triggers.feishu.app_profile);
+        }
+        await commandRunner.run('lark-cli', args, { timeoutMs: 10_000 });
+      }
+    },
+    pushMobileRemoteCard: async (clue) => {
+      if (!wsNotifier.sendTwinReply) return undefined;
+      try {
+        await wsNotifier.sendTwinReply(
+          `[待你拍板 · ${clue.sessionTitle}] ${clue.summary}${
+            clue.draftText ? `\n拟回草稿：${clue.draftText}` : ''
+          }`,
+        );
+      } catch {
+        // best-effort mobile push
+      }
+      return undefined;
+    },
+    syncFreshnessBeforeChief: async ({ sessionKeys, isSituational }) => {
+      if (!larkChatOps) return;
+      const st = larkChatOps.getStatus();
+      if (!st.hasLogin && st.state !== 'connected') return;
+      await Promise.all(
+        sessionKeys.slice(0, 6).map((sk) =>
+          larkChatOps!.syncSingleChatHistory(sk, { count: 18 }).catch(() => null),
+        ),
+      );
+      const curNow = now();
+      if (isSituational && curNow - lastChiefJitRecentSyncAt > 15_000) {
+        lastChiefJitRecentSyncAt = curNow;
+        await larkChatOps
+          .syncRecentChatsFromServer({ maxChats: 10, perChatCount: 12 })
+          .catch(() => null);
+      }
+    },
+    getPresence: (): {
+      isUserAtDesk: boolean;
+      inLiveMeeting: boolean;
+      isAppWindowFocused?: boolean;
+    } => {
+      const us = db.getUserState();
+      return {
+        isUserAtDesk: !us.locked && us.idle < 600,
+        inLiveMeeting: hasFreshInMeetingEvidence(us, now()),
+        isAppWindowFocused: twinV1Ref?.isAppWindowFocused(now()) ?? false,
+      };
+    },
+  });
+  twinV1Ref = twinV1;
+
+  // The outbox transport receives the persisted key and attempt number for each dispatch.
+  twinV1.autonomy.setSendCallback(sendFeishuText);
+
+  const seenV1FeishuMsgIds = new Set<string>();
+  const liveV1BurstTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  feishuMirror = new FeishuMirrorSync({
+    db,
+    bus,
+    cmd: commandRunner,
+    triggers,
+    notifier: wsNotifier,
+    funnel,
+    selfUserId,
+    mediaDir: join(stateDir, 'media'),
+    downloadNumericImage: (imageKey, imgOpts) =>
+      larkChatOps ? larkChatOps.downloadImageAttachment(imageKey, imgOpts) : Promise.resolve(null),
+    getContactTiers: () => memory.getContactTiers(),
+    onNewPeerMessage: async (sess, msg, ctx) => {
+      // Q1 Single Control Plane: in live production runtime, disable legacy `twin.ts` cognitive dual-write!
+      // In-memory / commandRunner unit-test harnesses retain legacy behavior for backward test coverage.
+      if (!options.commandRunner && dbPath !== ':memory:') {
+        return;
+      }
+      await twin.processIncomingLarkMessage(sess, msg, ctx);
+    },
+    onSelfMessage: async (sess, raw) => {
+      const pendingTimer = liveV1BurstTimers.get(sess.session_key);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        liveV1BurstTimers.delete(sess.session_key);
+      }
+      funnel.cancelPendingForChannel(sess.session_key);
+      delegation.resolveMattersExternally(sess.session_key, {
+        selfMsgTs: raw.create_time || now(),
+        reason: 'human_replied_in_feishu',
+      });
+      // v8.0: NEVER abort an active Autonomous Autopilot / Task turn on self-echo!
+      if (!db.findActiveTaskForSession(sess.session_key)) {
+        void appServer.interruptActiveTurn(sess.session_key);
+      }
+    },
+    onDocLinkDiscovered: (info) => {
+      if (stopping) return;
+      track(
+        knowledge.enqueueAutoIngest({
+          input: info.url,
+          title: info.title,
+          origin_mode: 'auto_doc',
+          category: 'doc',
+          note: info.chat_name ? `来自飞书会话「${info.chat_name}」` : undefined,
+        }),
+      );
+    },
+    onRawMessageObserved: async ({ session, raw, isSelf, isStaleHistory, ts }) => {
+      if (stopping) return;
+      const dedupKey = `${session.session_key}:${raw.message_id}`;
+      if (seenV1FeishuMsgIds.has(dedupKey)) return;
+      if (seenV1FeishuMsgIds.size > 4_000) {
+        seenV1FeishuMsgIds.clear();
+      }
+      seenV1FeishuMsgIds.add(dedupKey);
+
+      const myAliases = [
+        memory.getIdentity()?.userName || '',
+        ...(triggers.meeting.my_names ?? []),
+      ].filter((n) => n.trim().length > 0);
+      const isAtMe =
+        Boolean(raw.is_at_me) ||
+        myAliases.some((name) => raw.text.includes(`@${name}`));
+
+      const chatType: 'p2p' | 'group' | 'topic' =
+        session.subkind === 'p2p' || raw.chat_type === 'p2p'
+          ? 'p2p'
+          : session.subkind === 'topic'
+            ? 'topic'
+            : 'group';
+
+      const inboundPayload = {
+        msgId: raw.message_id,
+        sessionKey: session.session_key,
+        chatId: raw.chat_id,
+        sessionTitle: session.title || raw.sender_name || raw.chat_id,
+        chatType,
+        memberCount: Number(session.metadata?.member_count ?? (chatType === 'p2p' ? 2 : 12)),
+        isExternal: Boolean(session.metadata?.is_external),
+        threadId: raw.root_id || undefined,
+        replyToMsgId: raw.parent_id || raw.root_id || undefined,
+        position: (raw as { position?: number }).position,
+        senderId: raw.sender_id,
+        senderName: resolveFeishuSenderName(
+          isSelf,
+          raw.sender_name,
+          raw.sender_id,
+          raw.chat_id,
+          chatType,
+          session.title,
+        ),
+        senderType: raw.sender_type,
+        isSelf,
+        isAtMe,
+        text: raw.text,
+        occurredAt: ts,
+      };
+
+      // Q3 Live Burst Coalescer (5.5s): when a colleague sends rapid consecutive short lines + screenshots in real time,
+      // record each message into the session window immediately (`recordOnly`), then fire ONE unified cognitive pass!
+      const shouldCoalesceLiveBurst =
+        !options.commandRunner &&
+        dbPath !== ':memory:' &&
+        !isStaleHistory &&
+        !isSelf;
+
+      if (shouldCoalesceLiveBurst) {
+        twinV1.recordEphemeralInboundOnly(inboundPayload);
+        const existingTimer = liveV1BurstTimers.get(session.session_key);
+        if (existingTimer) clearTimeout(existingTimer);
+        const burstTimer = setTimeout(() => {
+          liveV1BurstTimers.delete(session.session_key);
+          if (stopping) return;
+          void twinV1
+            .ingestInboundFeishu(inboundPayload, { nowMs: now(), useLlm: true })
+            .catch(() => {});
+        }, 5_500);
+        burstTimer.unref?.();
+        liveV1BurstTimers.set(session.session_key, burstTimer);
+        return;
+      }
+
+      await twinV1.ingestInboundFeishu(inboundPayload, {
+        nowMs: ts,
+        useLlm: !isStaleHistory && !options.commandRunner,
+      });
+    },
+    now,
+  });
+
+  larkChatOps = new LarkChatOpsSensor({
+    db,
+    bus,
+    stateDir,
+    onInboundEvent: async ({ chatMeta, raw, direction, triggerCognition }) => {
+      if (stopping) return;
+      funnel.connectors.recordFeishuActivity(1, now());
+      const allowCognition = triggerCognition !== undefined ? triggerCognition : direction === 'in';
+      await feishuMirror.ingestMessage(raw, chatMeta, {
+        triggerCognition: allowCognition,
+        skipRawObserver: triggerCognition === false,
+        useCoalescer: allowCognition,
+        asyncTriage: true,
+        forceIsSelf: direction === 'out',
+      });
+    },
+    onStatusChanged: (st: LarkChatOpsStatus) => {
+      const feishuConn = db.findPlatformConnectorByKind('feishu_im');
+      if (feishuConn) {
+        if (st.state === 'connected') {
+          funnel.connectors.recordFeishuActivity(0, now());
+        } else {
+          db.upsertPlatformConnector({
+            ...feishuConn,
+            last_error:
+              st.state === 'lock_conflict'
+                ? st.lastError || '检测到个人飞书监听锁冲突（单源模式绝不静默回退双写）'
+                : st.state === 'needs_login'
+                  ? '个人实时通道待扫码登录（单源模式已停用旧轮询双写）'
+                  : st.lastError || feishuConn.last_error,
+            updated_at: now(),
+          });
+          bus.emit({
+            type: 'connector.updated',
+            connectors: db.listPlatformConnectors(),
+          });
+        }
+      }
+    },
+    now,
+  });
+  executor.setPersonalChatTransport(larkChatOps);
+
+  if (!options.commandRunner && dbPath !== ':memory:') {
+    try {
+      db.purgeLegacyOcLarkData();
+      (twinV1 as { purgeLegacyOcData?: () => unknown }).purgeLegacyOcData?.();
+    } catch (err) {
+      logger.warn('engine', 'Failed to purge legacy lark:oc_ data on startup', formatErrorMeta(err));
+    }
+  }
+
+  // Hydrate TwinV1 on startup ONLY with recent (<= 24h) unreplied human messages — NEVER auto-pin legacy `watching` chats!
+  if (dbPath !== ':memory:') {
+    try {
+      const noisySessionTitleRe =
+        /(?:告警|监控|通知|日报|周报|巡检|订阅|机器人|小助手|群助手|系统消息|审批通知|工单推送|Alert|Monitor|Bot\b|Oncall\s*Push)/i;
+      const recentCutoff = now() - 24 * 3_600_000;
+      const existingClueMsgIds = new Set(
+        twinV1.clues.listActiveClues().map((c) => c.triggerMsgId),
+      );
+      void (async () => {
+        for (const sess of db.listSessions({ filter: 'lark', limit: 40 })) {
+          if ((sess.last_activity_at || 0) < recentCutoff || sess.attention_state === 'muted') {
+            continue;
+          }
+          const rawCid = sess.session_key.replace(/^lark:/, '');
+          const isSocChat = triggers.soc.chats.includes(rawCid);
+          const isRawOcTitle = /^oc_[a-z0-9_]{8,}$/i.test((sess.title || '').trim());
+          if (!isSocChat && !isRawOcTitle && noisySessionTitleRe.test(sess.title || '')) {
+            continue;
+          }
+          const chatType: 'p2p' | 'group' | 'topic' =
+            sess.subkind === 'p2p' ? 'p2p' : sess.subkind === 'topic' ? 'topic' : 'group';
+          const recentMsgs = db
+            .listSessionMessages(sess.session_key, 6)
+            .filter((m) => (m.role === 'peer' || m.role === 'me') && m.content.trim().length > 0)
+            .sort((a, b) => a.created_at - b.created_at);
+          const ringFallback =
+            recentMsgs.length === 0
+              ? db
+                  .listChannelRingMessages(sess.session_key, 6)
+                  .filter((r) => r.content.trim().length > 0)
+                  .sort((a, b) => a.created_at - b.created_at)
+                  .map((r) => ({
+                    id: r.ext_id,
+                    ext_id: r.ext_id,
+                    role: (r.is_self ? 'me' : 'peer') as 'me' | 'peer',
+                    sender_id: r.sender_id ?? undefined,
+                    sender_name: r.sender_name ?? undefined,
+                    reply_to_ext_id: r.reply_to_ext_id,
+                    content: r.content,
+                    created_at: r.created_at,
+                  }))
+              : [];
+          const candidateMsgs = recentMsgs.length > 0 ? recentMsgs : ringFallback;
+          if (candidateMsgs.length === 0) continue;
+          // Skip if user already sent the latest message in this chat
+          const lastMsg = candidateMsgs[candidateMsgs.length - 1]!;
+          if (lastMsg.role === 'me' || lastMsg.created_at < recentCutoff) continue;
+          const myHydrationNames = [
+            memory.getIdentity()?.userName || '',
+            ...(triggers.meeting.my_names ?? []),
+          ]
+            .map((n) => n.trim())
+            .filter((n) => n.length >= 2);
+          const isSocBugMsg =
+            isSocChat ||
+            /(?:\bsoc\b|安全漏洞|漏洞工单|cve-\d+|meego\.(?:feishu\.cn|larkoffice\.com)\/[^\s]+(?:issue|bug)|bug\s*单|缺陷单)/i.test(
+              lastMsg.content,
+            );
+          const isBotP2p =
+            /(?:飞连|seal\b|vpn\b|database\s*alarm|\balarm\b|通知|提醒|助手|服务台|机器人|\bbot\b|审批|考勤|日程|云文档|日报|周报|流水线|变更周知|任务创建|连接通知)/i.test(
+              `${sess.title || ''} ${lastMsg.sender_name || ''} ${lastMsg.content.slice(0, 80)}`,
+            );
+          if (isBotP2p && !isSocBugMsg) continue;
+
+          const mentionsMeExplicitly =
+            lastMsg.content.includes('@我') ||
+            myHydrationNames.some((n) => lastMsg.content.includes(`@${n}`) || lastMsg.content.includes(n));
+          // For unpinned groups, only hydrate if there is a genuine personal mention or SOC/Bug ticket
+          if (chatType !== 'p2p' && !mentionsMeExplicitly && !isSocBugMsg) continue;
+
+          for (const m of candidateMsgs.slice(-3)) {
+            const mid = m.ext_id || m.id;
+            if (existingClueMsgIds.has(mid)) continue;
+            seenV1FeishuMsgIds.add(`${sess.session_key}:${mid}`);
+            if (m.role !== 'me' && chatType !== 'p2p' && m.sender_id && !feishuDisplayName(m.sender_name)) {
+              await feishuMirror.getOrSyncChatMemberNames(rawCid);
+            }
+            const msgMentionsMe =
+              m.role !== 'me' &&
+              (m.content.includes('@我') ||
+                myHydrationNames.some((n) => m.content.includes(`@${n}`)));
+            await twinV1
+              .ingestInboundFeishu(
+                {
+                  msgId: mid,
+                  sessionKey: sess.session_key,
+                  chatId: sess.session_key.replace(/^lark:/, ''),
+                  sessionTitle: sess.title,
+                  chatType,
+                  memberCount: Number(sess.metadata?.member_count ?? (chatType === 'p2p' ? 2 : 12)),
+                  isExternal: Boolean(sess.metadata?.is_external),
+                  replyToMsgId: m.reply_to_ext_id ?? undefined,
+                  senderId: m.sender_id ?? undefined,
+                  senderName: resolveFeishuSenderName(m.role === 'me', m.sender_name, m.sender_id, rawCid, chatType, sess.title),
+                  isSelf: m.role === 'me',
+                  isAtMe: msgMentionsMe,
+                  text: m.content,
+                  occurredAt: m.created_at,
+                },
+                { nowMs: m.created_at, useLlm: false },
+              )
+              .catch(() => {});
+          }
+        }
+      })();
+    } catch (err) {
+      logger.warn('engine', 'TwinV1 initial Feishu hydration skipped', formatErrorMeta(err));
+    }
+  }
+
+  // v5 startup hygiene: collapse duplicate open conversation Matters, clear already-replied ghost Matters,
+  // re-link orphan Autopilot worktrees / heal interrupted Autopilot timelines, and purge legacy `local_codex`.
+  delegation.reconcileOpenConversationMatters();
+  twin.reconcileStaleAutopilotState({ isStartup: true });
+  if (dbPath !== ':memory:') {
+    db.deleteLocalCodexSessions();
+  }
+
+  const feishuMinutes = new FeishuMinutesPipeline({
+    db,
+    bus,
+    cmd: commandRunner,
+    knowledge,
+    delegation,
+    stateDir,
+    profileProvider: () => triggers.feishu.app_profile,
+    selfNamesProvider: () => [
+      memory.getIdentity()?.userName || '',
+      ...(triggers.meeting.my_names ?? ['我']),
+    ].filter(Boolean),
+    now,
+  });
+
+  meetingRoom = new MeetingRoomCoordinator({
+    db,
+    bus,
+    meetingRunner,
+    delegation,
+    meetingsDir: join(stateDir, 'meetings'),
+    onAskQuestion: (ctx) => twin.answerMidMeetingQuestion(ctx),
+    onMeetingClosedOut: (meetingId, title) => {
+      twin.generateChiefBriefing('meeting_ended', {
+        extraNote: `🎙️ 会议「${title}」已结束并收口，结论与跟进草稿已同步。`,
+      });
+      // Automatically distill closed-out meeting takeaways into the knowledge brain!
+      const mtgMsgs = db.listSessionMessages(`meeting:${meetingId}`, 40);
+      const digestBody = mtgMsgs
+        .filter((m) => m.content.trim().length > 0)
+        .map((m) => `## ${m.sender_name || m.role}\n${m.content}`)
+        .join('\n\n');
+      if (digestBody.trim().length >= 30 && !stopping) {
+        track(
+          knowledge.enqueueAutoIngest({
+            input: `# 会议纪要：${title}\n\n${digestBody.slice(0, 12_000)}`,
+            title: `会议纪要 · ${title}`,
+            origin_mode: 'auto_meeting',
+            category: 'doc',
+            scope: 'work',
+            trust_tier: 'tool_observed',
+          }),
+        );
+      }
+      // v5: If SpyMac recorded a local WAV file and auto-upload is enabled, generate official Feishu Minutes!
+      const mtgRec = db.getMeeting(meetingId);
+      const wavPath = mtgRec?.dir ? join(mtgRec.dir, 'meeting_recording.wav') : '';
+      if (
+        wavPath &&
+        existsSync(wavPath) &&
+        !stopping &&
+        !options.commandRunner &&
+        loadVoiceConfig(stateDir).autoUploadToFeishuMinutes
+      ) {
+        track(
+          feishuMinutes
+            .uploadAudioToFeishuMinutes({ audioPath: wavPath, title, meetingId })
+            .catch(() => null),
+        );
+      }
+    },
+    onBadgeChanged: () => {
+      httpServer?.emitGhostLarkBadge();
+    },
+    now,
+  });
+
+  const bootstrap = async (
+    bootOpts: { force?: boolean; discoverCli?: boolean } = {},
+  ): Promise<BootstrapReport> => {
+    const report = await memory.bootstrap({
+      triggers,
+      repos,
+      force: bootOpts.force,
+      discoverCli: bootOpts.discoverCli,
+    });
+    router.updateConfig(repos);
+    executor.updateRepos(repos);
+    if (report.identity.openId) {
+      feishuSensor.setSelfUserId(report.identity.openId);
+      feishuMirror.setSelfUserId(report.identity.openId, report.identity.userName);
+      if (notifier instanceof FeishuNotifier) {
+        notifier.setUserOpenId(report.identity.openId);
+      }
+    }
+    if (report.readCapabilities?.bytedcli_read?.ok) {
+      funnel.connectors.autoEnableAvailableConnectors({ bytedReady: true });
+    }
+    syncSensorTiersFromMemory();
+    bus.emit({
+      type: 'memory.updated',
+      file: 'USER.md',
+      summary: '启动自画像与只读能力探针已完成',
+      updated_at: now(),
+    });
+    return report;
+  };
+
+  const expandMergeForwardMessage = async (messageId: string): Promise<string | null> => {
+    const formatItems = (items: Array<Record<string, unknown>>): string | null => {
+      const subItems = items.filter((it) => {
+        const mid = String(it.message_id ?? it.id ?? '').trim();
+        const mType = String(it.msg_type ?? it.message_type ?? '').toLowerCase();
+        if (mid === messageId && mType === 'merge_forward') return false;
+        return Boolean(it.body || it.content || it.text);
+      });
+      if (subItems.length === 0) return null;
+      const formattedLines = subItems.slice(0, 20).map((it, idx) => {
+        const sender = (it.sender as Record<string, unknown> | undefined) ?? {};
+        const senderLabel =
+          (typeof sender.sender_name === 'string' && sender.sender_name.trim()) ||
+          (typeof it.sender_name === 'string' && it.sender_name.trim()) ||
+          (typeof sender.id === 'string' && (memory.resolveLabel(sender.id) || sender.id)) ||
+          '成员';
+        const mType = String(it.msg_type ?? it.message_type ?? 'text');
+        const bodyObj = (it.body as Record<string, unknown> | undefined) ?? {};
+        const rawContent =
+          typeof bodyObj.content === 'string'
+            ? bodyObj.content
+            : typeof it.content === 'string'
+              ? it.content
+              : typeof it.text === 'string'
+                ? JSON.stringify({ text: it.text })
+                : '';
+        const preview = formatFeishuContentPreview(mType, rawContent);
+        return `${idx + 1}. ${senderLabel}：${preview}`;
+      });
+      return `[合并转发消息，共 ${subItems.length} 条]\n${formattedLines.join('\n')}`;
+    };
+
+    // 1. Official Bot SDK `im.v1.message.get`
+    if (wsNotifier.getMessageDetail) {
+      try {
+        const items = await wsNotifier.getMessageDetail(messageId);
+        if (items && items.length > 0) {
+          const text = formatItems(items);
+          if (text) return text;
+        }
+      } catch {
+        // fall back to lark-cli
+      }
+    }
+
+    // 2. Fallback: official `lark-cli im +messages-mget --message-ids <id> --as user --json`
+    try {
+      const args = ['im', '+messages-mget', '--message-ids', messageId, '--as', 'user', '--json'];
+      if (triggers.feishu.app_profile) {
+        args.push('--profile', triggers.feishu.app_profile);
+      }
+      const res = await commandRunner.run('lark-cli', args, { timeoutMs: 10_000 });
+      if (res.code === 0 && res.stdout.trim()) {
+        const parsed: unknown = JSON.parse(res.stdout);
+        const items = extractLarkItems(parsed);
+        if (items.length > 0) {
+          const text = formatItems(items);
+          if (text) return text;
+        }
+      }
+    } catch {
+      // keep fallback placeholder
+    }
+    return null;
   };
 
   const larkWsSensor = new LarkWsSensor({
@@ -3419,6 +5282,149 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     executor,
     notifier: wsNotifier,
     cards: { get: (threadKey) => cards.get(threadKey) },
+    onMatterAction: async (matterId, action, payload) => {
+      const validAction: ActOnMatterRequest['action'] =
+        action === 'approve' ||
+        action === 'edit_and_send' ||
+        action === 'intercept' ||
+        action === 'dismiss' ||
+        action === 'hand_to_me' ||
+        action === 'followup_correction'
+          ? action
+          : 'intercept';
+      const res = await delegation.actOnMatter(matterId, {
+        action: validAction,
+        payload_sha: payload?.payload_sha,
+        via: 'feishu',
+      });
+      return { ok: res.ok, matter: res.matter, error: res.error };
+    },
+    onDirectMessage: async (dm) => {
+      if (dm.senderType === 'bot' || dm.senderType === 'app') return;
+      const curSelf = feishuSensor.getSelfUserId();
+      if (curSelf && dm.senderOpenId && dm.senderOpenId !== curSelf) {
+        return;
+      }
+      if (!curSelf && dm.chatType === 'p2p' && dm.senderOpenId) {
+        // Zero-config owner auto-binding on first 1v1 DM to personal bot
+        triggers.feishu.self_user_id = dm.senderOpenId;
+        feishuSensor.setSelfUserId(dm.senderOpenId);
+        if (notifier instanceof FeishuNotifier) {
+          notifier.setUserOpenId(dm.senderOpenId);
+        }
+      }
+      const dedupRes = db.insertEvent({
+        source: 'feishu.ws.dm',
+        ext_id: `ws:dm:${dm.messageId}`,
+        chat_id: dm.chatId,
+        sender_id: dm.senderOpenId || 'owner',
+        kind: 'twin_dm',
+        fp: null,
+        score: 1,
+        channel: 'decide',
+        payload: { text: dm.text, chat_type: dm.chatType, message_type: dm.messageType },
+        received_at: now(),
+      });
+      if (!dedupRes.inserted) return;
+
+      // P0-4: Immediate <2s receipt ack (Bot official reaction preferred; falls back to concise text ack)
+      let ackedByReaction = false;
+      if (wsNotifier.addMessageReaction) {
+        try {
+          ackedByReaction = await wsNotifier.addMessageReaction(dm.messageId, 'OnIt');
+        } catch {
+          ackedByReaction = false;
+        }
+      }
+      if (!ackedByReaction && wsNotifier.sendTwinReply) {
+        try {
+          await wsNotifier.sendTwinReply('收到，我查一下…', {
+            chatId: dm.chatId,
+            replyToMsgId: dm.messageId,
+          });
+        } catch {
+          // Best-effort ack
+        }
+      }
+
+      // P0-4: Expand merge_forward child messages cleanly so forwarded threads are understood in full
+      let effectiveText = dm.text;
+      if (dm.messageType === 'merge_forward') {
+        const expanded = await expandMergeForwardMessage(dm.messageId);
+        effectiveText =
+          expanded ?? `[合并转发消息 (message_id=${dm.messageId})，子消息拉取暂不可用]`;
+      }
+
+      // Ghost Lark 2.0: Route mobile Matter card thread replies directly into the Matter's original session whisper thread!
+      const replyAnchorId = dm.rootId || dm.parentId;
+      const linkedMatter = replyAnchorId ? db.getMatterByFeishuMsgId(replyAnchorId) : null;
+      if (linkedMatter) {
+        const res = await twin.handleSessionMessage(linkedMatter.origin_session_key, {
+          mode: 'whisper',
+          text: effectiveText,
+          via: 'feishu',
+        });
+        const replyOut = res.assistant_message?.content?.trim();
+        if (replyOut && wsNotifier.sendTwinReply) {
+          await wsNotifier
+            .sendTwinReply(replyOut, { chatId: dm.chatId, replyToMsgId: dm.messageId })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      if (options.unifiedCognition) {
+        // Mirror Feishu 1v1 Bot DM into TwinV1 Chief stream as well!
+        void twinV1
+          .sendToChief(effectiveText, { via: 'feishu_dm', useLlm: !options.commandRunner })
+          .catch(() => {});
+        // Unified Ghost Lark 2.0: Feishu 1v1 Bot DM flows directly into `chief` session with live L1 traces!
+        const res = await twin.handleSessionMessage('chief', {
+          mode: 'whisper',
+          text: effectiveText,
+          via: 'feishu',
+        });
+        const replyOut = res.assistant_message?.content?.trim();
+        if (replyOut && wsNotifier.sendTwinReply) {
+          await wsNotifier
+            .sendTwinReply(replyOut, { chatId: dm.chatId, replyToMsgId: dm.messageId })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      const legacyTurn = await twin.chat({
+        text: effectiveText,
+        via: 'feishu',
+        feishuChatId: dm.chatId,
+        feishuReplyToMsgId: dm.messageId,
+      });
+      // Mirror into Ghost Lark `chief` session so desktop users also see mobile Feishu DM exchanges
+      if (legacyTurn.user_message) {
+        const { message: uMsg } = db.upsertSessionMessage({
+          session_key: 'chief',
+          ext_id: `feishu_dm_u_${dm.messageId}`,
+          role: 'whisper_user',
+          sender_name: '我（飞书私聊）',
+          content: effectiveText,
+          rich_meta: { via: 'feishu' },
+          created_at: legacyTurn.user_message.created_at,
+        });
+        bus.emit({ type: 'message.created', session_key: 'chief', message: uMsg });
+      }
+      if (legacyTurn.assistant_message) {
+        const { message: aMsg } = db.upsertSessionMessage({
+          session_key: 'chief',
+          ext_id: `feishu_dm_a_${dm.messageId}`,
+          role: 'chief_twin',
+          sender_name: '🏠 主分身',
+          content: legacyTurn.assistant_message.content,
+          rich_meta: { via: 'feishu' },
+          created_at: legacyTurn.assistant_message.created_at,
+        });
+        bus.emit({ type: 'message.created', session_key: 'chief', message: aMsg });
+      }
+    },
     onMeetingEnded: async (meetingId, payload) => {
       const normalized = payload?._normalized as NormalizedMeetingEventIds | undefined;
       await handleMeetingEndedIdempotent(meetingId, normalized);
@@ -3471,7 +5477,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       },
       formatEveningLedger: (dayKey) => attention.formatEveningLedger(dayKey).text,
       onMeetingPreload: async (meeting) => {
-        await meetingRunner.preloadMeeting(meeting);
+        const preloaded = await meetingRunner.preloadMeeting(meeting);
+        meetingRoom.syncPreloadedMeeting(meeting, preloaded.meetingDir, preloaded.contextPath);
         activeMeetingIds.add(meeting.id);
         const tsNow = now();
         if (hasFreshInMeetingEvidence(db.getUserState(), tsNow)) {
@@ -3480,6 +5487,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       },
       onDigestSlot: async (slot, dayKey) => {
         const lines = attention.formatDigest(slot, { day: dayKey });
+        twin.generateChiefBriefing('routine', {
+          extraNote: `例行汇总（${slot}）：${lines.slice(0, 2).join('；')}`,
+        });
         cards.upsertSync({
           thread_key: `digest:${dayKey}:${slot}`,
           type: 'report',
@@ -3496,25 +5506,203 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           }
         }
       },
+      onStyleProposal: async ({ dayKey, count, rules, ruleText }) => {
+        await delegation.createOrUpdateMatter({
+          id: `mtr_style_${dayKey}`,
+          origin_session_key: 'chief',
+          origin_title: '🏠 主分身',
+          kind: 'doc_comment',
+          category: 'stance',
+          priority: 'briefing',
+          title: `SOUL.md 表达风格进化（${dayKey}）`,
+          judgment: `今日你共修改了 ${count} 条分身草稿，提炼出 ${rules.length} 条表达习惯建议，批准后写入 SOUL.md。`,
+          confidence: 0.92,
+          draft_text: rules.map((r) => `- ${r}`).join('\n'),
+          ops: [
+            {
+              op: 'memory.apply_style',
+              target: 'SOUL.md',
+              params: {
+                rule: ruleText,
+                rules,
+                target_file: 'SOUL.md',
+                day: dayKey,
+              },
+            },
+          ],
+          force_approve: true,
+        });
+        twin.generateChiefBriefing('routine', {
+          extraNote: `今日修改了 ${count} 条草稿，已提炼 SOUL.md 表达风格进化建议待你拍板。`,
+        });
+      },
       fetchMeegoStatus: (url, expectedAssignee) => fetchMeegoStatusImpl(url, expectedAssignee),
+      listRoutines: () => memory.getRoutines(),
+      onRoutineDue: (routine) => {
+        track(
+          twin
+            .runRoutine(routine)
+            .then(() => {})
+            .catch(() => {}),
+        );
+      },
     },
   });
 
+  const applyProviderPlan = (plan: CodexLaunchPlan): void => {
+    if (codex instanceof CodexRunner) {
+      codex.applyProviderLaunchPlan(plan);
+    }
+    appServer.applyProviderLaunchPlan(plan);
+    logger.info('provider', 'Applied active Codex provider launch plan', {
+      providerId: plan.providerId,
+      codexModelProvider: plan.codexModelProvider ?? 'openai-native',
+      model: plan.model,
+      baseUrl: plan.baseUrl ?? 'default',
+    });
+  };
+
   httpServer = createSpyServer({
+    logger,
+    providerManager,
+    onProviderPlanApplied: applyProviderPlan,
     db,
     bus,
     cards,
     attention,
     executor,
+    twin,
+    twinV1,
+    feishuMirror,
+    memory,
+    appServer,
+    delegation,
+    autonomy,
+    funnel,
+    knowledge,
+    pulse,
+    meetingRoom,
+    larkChatOps,
+    feishuMinutes,
+    getVoiceStatus: () => probeVoiceEngineStatus(stateDir, repoRoot),
+    updateVoiceConfig: (patch) => {
+      saveVoiceConfig(stateDir, patch);
+      return probeVoiceEngineStatus(stateDir, repoRoot);
+    },
+    getScanRoots: () => options.scanRoots ?? [expandHome('~/Documents')],
+    getConfiguredWorkRepoPaths: () => repos.services.map((s) => s.repo),
+    isolatedCodexHomeDir,
+    runCodexCleanup: (dryRun) =>
+      cleanupPollutedCodexSessions({
+        db,
+        dryRun,
+      }),
     webDir,
+    botConfigured: Boolean(options.feishuAppId ?? process.env.FEISHU_APP_ID),
     meetingApps: triggers.meeting.apps,
+    avatarFetcher: options.avatarFetcher,
     continuation,
+    onBootstrap: (bOpts) => bootstrap({ force: bOpts?.force, discoverCli: true }),
+    onMemoryFileWritten: (file) => {
+      if (file === 'CONTACTS.md') {
+        memory.hydrateLabelsFromMemory();
+        syncSensorTiersFromMemory();
+      } else if (file === 'REPOS.md') {
+        if (memory.applyRepoBindingsFromMemory(repos)) {
+          router.updateConfig(repos);
+          executor.updateRepos(repos);
+          syncSensorTiersFromMemory();
+        }
+      } else if (file === 'AUTONOMY.md') {
+        autonomy.updateAutonomyMarkdown(memory.read('AUTONOMY.md'));
+      }
+    },
+    onStartSteward: (sPayload) => launchStewardAsync(sPayload),
+    onIngestEvent: async (rawBody) => {
+      const kind = typeof rawBody.kind === 'string' ? rawBody.kind.trim() : '';
+      if (kind === 'chat') {
+        const text = typeof rawBody.text === 'string' ? rawBody.text.trim() : '';
+        if (!text) return { ok: false, kind, detail: 'text is required' };
+        const turn = await twin.chat({ text, via: 'web' });
+        return { ok: true, kind, detail: { message_id: turn.assistant_message.id, cards: turn.cards.length } };
+      }
+      if (kind === 'feishu_message') {
+        const msgId = typeof rawBody.message_id === 'string' ? rawBody.message_id.trim() : `ingest_${now()}`;
+        const chatId = typeof rawBody.chat_id === 'string' ? rawBody.chat_id.trim() : '';
+        const text = typeof rawBody.text === 'string' ? rawBody.text.trim() : '';
+        if (!chatId || !text) return { ok: false, kind, detail: 'chat_id and text are required' };
+        if (options.unifiedCognition) {
+          const mirrored = await feishuMirror.ingestMessage(
+            {
+              message_id: msgId,
+              chat_id: chatId,
+              chat_type: typeof rawBody.chat_type === 'string' ? rawBody.chat_type : 'p2p',
+              sender_id: typeof rawBody.sender_id === 'string' ? rawBody.sender_id : 'ou_external',
+              sender_name: typeof rawBody.sender_name === 'string' ? rawBody.sender_name : 'External',
+              sender_type: 'user',
+              text,
+              create_time: typeof rawBody.create_time === 'number' ? rawBody.create_time : now(),
+              is_at_me: Boolean(rawBody.is_at_me),
+              is_starred: Boolean(rawBody.is_starred),
+            },
+            { name: typeof rawBody.chat_name === 'string' ? rawBody.chat_name : undefined },
+            { useCoalescer: true },
+          );
+          return { ok: true, kind, detail: { mirrored: true, message_id: mirrored.message.id } };
+        }
+        const processed = await feishuSensor.processMessage({
+          message_id: msgId,
+          chat_id: chatId,
+          chat_type: typeof rawBody.chat_type === 'string' ? rawBody.chat_type : 'p2p',
+          sender_id: typeof rawBody.sender_id === 'string' ? rawBody.sender_id : 'ou_external',
+          sender_name: typeof rawBody.sender_name === 'string' ? rawBody.sender_name : 'External',
+          sender_type: 'user',
+          text,
+          create_time: typeof rawBody.create_time === 'number' ? rawBody.create_time : now(),
+          is_at_me: Boolean(rawBody.is_at_me),
+          is_starred: Boolean(rawBody.is_starred),
+        });
+        return { ok: true, kind, detail: { processed } };
+      }
+      return { ok: false, kind: kind || 'unknown', detail: 'supported kinds: chat, feishu_message' };
+    },
     onMeetingEnded: (meetingId) => handleMeetingEndedIdempotent(meetingId),
-    onUserStateChanged: (_prev, _next) => {
+    onUserStateChanged: (prev, next) => {
       const tsNow = now();
       if (hasFreshInMeetingEvidence(db.getUserState(), tsNow)) {
-        maybeStartPendingMeetingCapture(tsNow);
+        const startedPending = maybeStartPendingMeetingCapture(tsNow);
+        // Q13: Auto-create live Meeting Room when active meeting audio/state starts without preload
+        const activeMtgState = meetingRoom.getActiveMeetingState();
+        if (
+          !startedPending &&
+          !activeMtgState.paused &&
+          options.unifiedCognition &&
+          (!prev.in_meeting || next.mic_busy)
+        ) {
+          const live = meetingRoom.ensureAutoLiveMeeting({ frontApp: next.front_app });
+          activeMeetingIds.add(live.meetingId);
+        }
       }
+      // Q12: Track accurate away start timestamp and generate return-from-idle Chief Briefing
+      // even when all items were auto-handled cleanly while away!
+      const isNowAway = next.locked || next.idle >= triggers.delivery.mac_idle_s;
+      const wasAway = prev.locked || prev.idle >= triggers.delivery.mac_idle_s;
+      if (isNowAway && awayStartedAt === null) {
+        awayStartedAt = Math.max(0, tsNow - Math.max(0, next.idle) * 1000);
+      }
+      if (wasAway && !isNowAway) {
+        const effectiveAwayStart = awayStartedAt ?? Math.max(0, tsNow - Math.max(prev.idle, 60) * 1000);
+        awayStartedAt = null;
+        const awayMin = Math.max(1, Math.round((tsNow - effectiveAwayStart) / 60_000));
+        const hasOpen = db.listOpenMatters(10).length > 0;
+        const hasHandledWhileAway = db
+          .listMatters({ statuses: ['sent', 'undone'], limit: 20 })
+          .some((m) => m.updated_at >= effectiveAwayStart);
+        if (hasOpen || hasHandledWhileAway) {
+          twin.generateChiefBriefing('return_from_idle', { awayMinutes: awayMin });
+        }
+      }
+      httpServer?.emitGhostLarkBadge();
     },
     heartbeatMs: options.heartbeatMs,
     now,
@@ -4077,6 +6265,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   let tickTimer: NodeJS.Timeout | null = null;
+  let focusTimer: NodeJS.Timeout | null = null;
+  let focusTickInFlight = false;
+  let pulseTimer: NodeJS.Timeout | null = null;
+  let awayStartedAt: number | null = null;
+  let lastServerHistorySyncAt = 0;
   let tickInFlight = false;
   let startedHttp = false;
 
@@ -4114,35 +6307,98 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       let feishu: RuntimeTickResult['feishu'] = null;
       let feishuError: string | undefined;
       try {
-        feishu = await feishuSensor.poll();
+        if (!options.commandRunner) {
+          const opsStatus = larkChatOps.getStatus();
+          if (opsStatus.hasLogin && now() - lastServerHistorySyncAt >= 30_000) {
+            lastServerHistorySyncAt = now();
+            const syncRes = await larkChatOps.syncRecentChatsFromServer({
+              maxChats: 10,
+              perChatCount: 15,
+            });
+            funnel.connectors.recordFeishuActivity(syncRes.newMessages, now());
+            feishu = {
+              chatsChecked: syncRes.checkedChats,
+              messagesProcessed: syncRes.newMessages,
+              triaged: syncRes.newMessages,
+            };
+          } else {
+            if (larkChatOps.isConnected()) {
+              funnel.connectors.recordFeishuActivity(0, now());
+            }
+            feishu = {
+              chatsChecked: opsStatus.knownChats,
+              messagesProcessed: 0,
+              triaged: 0,
+            };
+          }
+        } else if (options.unifiedCognition) {
+          if (larkChatOps.isConnected()) {
+            // Personal real-time Feishu WebSocket is live — keep connector heartbeat healthy without redundant lark-cli polling!
+            funnel.connectors.recordFeishuActivity(0, now());
+            feishu = {
+              chatsChecked: larkChatOps.getStatus().knownChats,
+              messagesProcessed: 0,
+              triaged: 0,
+            };
+          } else {
+            const mirrorRes = await feishuMirror.syncOnce();
+            feishu = {
+              chatsChecked: mirrorRes.syncedChats,
+              messagesProcessed: mirrorRes.newMessages,
+              triaged: mirrorRes.newMessages,
+            };
+          }
+        } else {
+          feishu = await feishuSensor.poll();
+        }
       } catch (err) {
         feishuError = err instanceof Error ? err.message : String(err);
       }
 
-      const claimedSocFps: string[] = [];
       try {
-        const dueClaimed = gate.flushDueGroupWaits((fpRec) => `s2_${fpRec.fp}_${now()}`, now());
-        for (const item of dueClaimed) {
-          claimedSocFps.push(item.fp);
-          const alertPayload = item.payload as unknown as ParsedSocAlert;
-          persistAndEnqueueJob({
-            id: item.jobId,
-            lane: 'fix',
-            scenario: 's2_soc',
-            threadKey: `soc:${item.fp}`,
-            fp: item.fp,
-            episodeGen: item.episodeGen,
-            work: {
-              kind: 's2_soc',
+        await delegation.tickCountdowns();
+      } catch {
+        // Best-effort countdown execution tick.
+      }
+
+      try {
+        await funnel.connectors.pollDueConnectors();
+      } catch {
+        // Best-effort incremental platform connector polling.
+      }
+
+      try {
+        autonomy.sweepExpiredWatchers(now());
+      } catch {
+        // Best-effort live watcher deadline sweep.
+      }
+
+      const claimedSocFps: string[] = [];
+      if (!options.unifiedCognition) {
+        try {
+          const dueClaimed = gate.flushDueGroupWaits((fpRec) => `s2_${fpRec.fp}_${now()}`, now());
+          for (const item of dueClaimed) {
+            claimedSocFps.push(item.fp);
+            const alertPayload = item.payload as unknown as ParsedSocAlert;
+            persistAndEnqueueJob({
+              id: item.jobId,
+              lane: 'fix',
+              scenario: 's2_soc',
+              threadKey: `soc:${item.fp}`,
               fp: item.fp,
               episodeGen: item.episodeGen,
-              mergedHits: item.hits,
-              alert: alertPayload,
-            },
-          });
+              work: {
+                kind: 's2_soc',
+                fp: item.fp,
+                episodeGen: item.episodeGen,
+                mergedHits: item.hits,
+                alert: alertPayload,
+              },
+            });
+          }
+        } catch {
+          // Never let due-wait flushing prevent clock ticks.
         }
-      } catch {
-        // Never let due-wait flushing prevent clock ticks.
       }
 
       try {
@@ -4197,6 +6453,9 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   const flushPending = async (): Promise<void> => {
+    await funnel.flushPending();
+    await feishuMirror.drainTriageQueue();
+    await knowledge.drainAutoQueue();
     await larkWsSensor.flushPending();
     await cards.flushPatches();
     await reconcileUncertainClosedInterruptSends();
@@ -4221,7 +6480,13 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   const start = async (
-    listenOpts: { host?: string; port?: number; startWs?: boolean; startTimer?: boolean } = {},
+    listenOpts: {
+      host?: string;
+      port?: number;
+      startWs?: boolean;
+      startTimer?: boolean;
+      bootstrap?: boolean;
+    } = {},
   ): Promise<{ host: string; port: number; url: string; wsStarted: boolean }> => {
     const parsed = parseBindAddress(triggers.server.bind);
     const host = listenOpts.host ?? parsed.host;
@@ -4230,12 +6495,36 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     const bound = await httpServer.listen(host, port);
     startedHttp = true;
 
+    // Materialize isolated `$CODEX_HOME/config.toml` for the active Provider (e.g. AIU Gateway Codex)
+    if (dbPath !== ':memory:') {
+      try {
+        const plan = await providerManager.materializeActiveLaunchPlan();
+        applyProviderPlan(plan);
+      } catch (err) {
+        logger.warn('provider', 'Failed to materialize initial provider launch plan', formatErrorMeta(err));
+      }
+    }
+
+    let bootstrapPromise: Promise<void> = Promise.resolve();
+    if (listenOpts.bootstrap === true) {
+      await bootstrap({ discoverCli: true }).catch(() => {});
+    } else if (listenOpts.bootstrap !== false && !options.commandRunner) {
+      bootstrapPromise = bootstrap({ discoverCli: true })
+        .then(() => undefined)
+        .catch(() => {});
+      track(bootstrapPromise);
+    }
+
     let wsStarted = false;
     if (listenOpts.startWs !== false) {
       wsStarted = await larkWsSensor.start();
+      if (!options.commandRunner) {
+        track(larkChatOps.start().catch(() => {}));
+      }
     }
 
     if (listenOpts.startTimer !== false && !tickTimer) {
+      delegation.startScheduler();
       const intervalMs = Math.max(1000, triggers.feishu.poll_interval_s * 1000);
       tickTimer = setInterval(() => {
         if (tickInFlight || stopping) return;
@@ -4247,6 +6536,62 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
           });
       }, intervalMs);
       tickTimer.unref?.();
+
+      if (options.unifiedCognition && !focusTimer) {
+        if (!options.commandRunner) {
+          // Single-source WebSocket zombie / sleep-wake safety net: every ~30s pull server `history()` directly!
+          focusTimer = setInterval(() => {
+            if (focusTickInFlight || stopping || !larkChatOps.getStatus().hasLogin) return;
+            if (now() - lastServerHistorySyncAt < 25_000) return;
+            focusTickInFlight = true;
+            lastServerHistorySyncAt = now();
+            void larkChatOps
+              .syncRecentChatsFromServer({ maxChats: 10, perChatCount: 15 })
+              .then((res) => {
+                funnel.connectors.recordFeishuActivity(res.newMessages, now());
+              })
+              .catch(() => {})
+              .finally(() => {
+                focusTickInFlight = false;
+              });
+          }, 30_000);
+          focusTimer.unref?.();
+        } else {
+          focusTimer = setInterval(() => {
+            if (focusTickInFlight || stopping || larkChatOps.isConnected()) return;
+            focusTickInFlight = true;
+            void feishuMirror
+              .syncFocusChatsOnly({ triggerCognition: true, asyncTriage: true })
+              .catch(() => {})
+              .finally(() => {
+                focusTickInFlight = false;
+              });
+          }, 6_000);
+          focusTimer.unref?.();
+        }
+      }
+    }
+
+    if (options.unifiedCognition && !options.commandRunner) {
+      track(pulse.refresh().catch(() => {}));
+      track(
+        bootstrapPromise
+          .then(async () => {
+            if (stopping || !larkChatOps.getStatus().hasLogin) return;
+            lastServerHistorySyncAt = now();
+            await larkChatOps
+              .syncRecentChatsFromServer({ maxChats: 10, perChatCount: 15 })
+              .catch(() => {});
+          })
+          .catch(() => {}),
+      );
+      if (!pulseTimer) {
+        pulseTimer = setInterval(() => {
+          if (stopping) return;
+          track(pulse.refresh().catch(() => {}));
+        }, 15 * 60_000);
+        pulseTimer.unref?.();
+      }
     }
 
     return { ...bound, wsStarted };
@@ -4257,10 +6602,23 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     stopping = true;
     stopped = true;
 
+    delegation.stopScheduler();
+    funnel.dispose();
+    appServer.close();
+
     if (tickTimer) {
       clearInterval(tickTimer);
       tickTimer = null;
     }
+    if (focusTimer) {
+      clearInterval(focusTimer);
+      focusTimer = null;
+    }
+    if (pulseTimer) {
+      clearInterval(pulseTimer);
+      pulseTimer = null;
+    }
+    await feishuMirror.drainTriageQueue().catch(() => {});
 
     // Clear in-memory queues (persisted SQLite `state = 'queued'` rows remain intact for restart recovery!)
     for (const q of [laneQueues.reply, laneQueues.fix, laneQueues.grill]) {
@@ -4270,7 +6628,12 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       q.length = 0;
     }
 
+    for (const t of liveV1BurstTimers.values()) {
+      clearTimeout(t);
+    }
+    liveV1BurstTimers.clear();
     larkWsSensor.stop();
+    await larkChatOps.stop().catch(() => {});
 
     while (activeTickPromises.size > 0) {
       await Promise.allSettled([...activeTickPromises]);
@@ -4309,6 +6672,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       await httpServer.close();
       startedHttp = false;
     }
+    try {
+      twinV1.close();
+    } catch {
+      // ignore
+    }
     db.close();
     // R3-03 & R4-04: Release Node-owned kernel flock AFTER DB closes (NEVER unlinking `<stateDir>/engine.lock`!)
     if (flockHandle) {
@@ -4317,6 +6685,8 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   };
 
   return {
+    logger,
+    providerManager,
     db,
     bus,
     repos,
@@ -4328,20 +6698,35 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     notifier,
     commandRunner,
     codex,
+    appServer,
+    delegation,
+    autonomy,
+    funnel,
+    knowledge,
+    pulse,
+    feishuMirror,
+    meetingRoom,
     worktree,
     executor,
     replyRunner,
     fixRunner,
     specRunner,
+    stewardRunner,
     meetingRunner,
+    memory,
+    twin,
+    twinV1,
     feishuSensor,
     larkWsSensor,
+    larkChatOps,
+    feishuMinutes,
     clockSensor,
     httpServer,
     recoveredOrphanFps,
     resumedQueuedJobIds,
     cancelledStalePendingDecisions,
     reconciledPendingDigests,
+    bootstrap,
     tick,
     flushPending,
     start,
@@ -4359,21 +6744,39 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
 }
 
 async function runCli(): Promise<void> {
-  const runtime = createSpyRuntime();
+  const runtime = createSpyRuntime({
+    unifiedCognition: true,
+    preferAppServer: true,
+    useCodexKnowledgeSkill: true,
+  });
+  installProcessErrorHooks(runtime.logger);
   const bound = await runtime.start();
+  runtime.logger.info('engine', 'AIU-SPY engine started and listening', {
+    pid: process.pid,
+    url: bound.url,
+    wsStarted: bound.wsStarted,
+    logFile: runtime.logger.logFilePath,
+  });
   process.stdout.write(
-    `[spy-engine] listening on ${bound.url} (ws=${bound.wsStarted ? 'on' : 'off'})\n`,
+    `[spy-engine] AIU-SPY 3.0 · Personal SuperAgent listening on ${bound.url} (ws=${bound.wsStarted ? 'on' : 'off'}, logs=${runtime.logger.logFilePath})\n`,
   );
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    runtime.logger.info('engine', `Received ${signal}, shutting down`, { pid: process.pid });
     process.stdout.write(`[spy-engine] received ${signal}, shutting down...\n`);
     void runtime
       .stop()
-      .then(() => process.exit(0))
-      .catch(() => process.exit(1));
+      .then(() => {
+        runtime.logger.info('engine', 'Graceful shutdown completed', { pid: process.pid });
+        process.exit(0);
+      })
+      .catch((err) => {
+        runtime.logger.error('engine', 'Shutdown error', formatErrorMeta(err));
+        process.exit(1);
+      });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
@@ -4386,6 +6789,8 @@ const isDirectEntrypoint =
 
 if (isDirectEntrypoint) {
   void runCli().catch((err) => {
+    const fallbackLogger = new SpyLogger(join(getDefaultStateDir(), 'logs'), { mirrorToConsole: true });
+    fallbackLogger.fatal('engine', 'Fatal startup error', formatErrorMeta(err));
     process.stderr.write(`[spy-engine] fatal startup error: ${String(err)}\n`);
     process.exit(1);
   });

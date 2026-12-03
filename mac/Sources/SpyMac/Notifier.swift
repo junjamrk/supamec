@@ -8,6 +8,8 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private let onExecute: @MainActor (String, String, String) -> Void
     private let onReconfirmRequired: @MainActor (String) -> Void
+    private let onActMatter: @MainActor (String, String) -> Void
+    private let onOpenSession: @MainActor (String) -> Void
     private let isBundled: Bool
     private var isAuthorized: Bool = false
     private var registeredCategories: Set<UNNotificationCategory> = []
@@ -22,10 +24,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     init(
         onExecute: @escaping @MainActor (String, String, String) -> Void,
-        onReconfirmRequired: @escaping @MainActor (String) -> Void
+        onReconfirmRequired: @escaping @MainActor (String) -> Void,
+        onActMatter: @escaping @MainActor (String, String) -> Void = { _, _ in },
+        onOpenSession: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.onExecute = onExecute
         self.onReconfirmRequired = onReconfirmRequired
+        self.onActMatter = onActMatter
+        self.onOpenSession = onOpenSession
         self.isBundled =
             Bundle.main.bundleURL.pathExtension == "app"
             && Bundle.main.bundleIdentifier != nil
@@ -118,6 +124,46 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(request)
     }
 
+    func notifyInterrupt(matter: Matter) {
+        guard canNotify else { return }
+        let center = UNUserNotificationCenter.current()
+        let categoryId = "AIU_SPY_MATTER_INT"
+
+        let actions: [UNNotificationAction] = [
+            UNNotificationAction(identifier: "MATTER::approve", title: "批准发出", options: []),
+            UNNotificationAction(identifier: "MATTER::dismiss", title: "不回", options: [.destructive])
+        ]
+        let category = UNNotificationCategory(
+            identifier: categoryId,
+            actions: actions,
+            intentIdentifiers: [],
+            options: []
+        )
+        registeredCategories.update(with: category)
+        center.setNotificationCategories(registeredCategories)
+
+        let content = UNMutableNotificationContent()
+        content.title = "🔴 \(matter.originTitle) · \(matter.title)"
+        content.body = matter.draftText.isEmpty ? matter.judgment : "草稿：\(matter.draftText)"
+        content.categoryIdentifier = categoryId
+        content.userInfo = [
+            "matter_id": matter.id,
+            "session_key": matter.originSessionKey
+        ]
+
+        let request = UNNotificationRequest(
+            identifier: "matter:\(matter.id)",
+            content: content,
+            trigger: nil
+        )
+        center.add(request)
+    }
+
+    func removeMatterNotification(matterId: String) {
+        guard isBundled else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["matter:\(matterId)"])
+    }
+
     func removeNotification(threadKey: String) {
         guard isBundled else { return }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [threadKey])
@@ -137,10 +183,27 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
+        let actionId = response.actionIdentifier
+
+        if let matterId = userInfo["matter_id"] as? String, !matterId.isEmpty {
+            let sessionKey = userInfo["session_key"] as? String ?? "chief"
+            if actionId.hasPrefix("MATTER::") {
+                let action = String(actionId.dropFirst("MATTER::".count))
+                Task { @MainActor [weak self] in
+                    self?.onActMatter(matterId, action)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.onOpenSession(sessionKey)
+                }
+            }
+            completionHandler()
+            return
+        }
+
         let threadKey = userInfo["thread_key"] as? String ?? response.notification.request.identifier
         let rawSha = userInfo["payload_sha"] as? String
         let payloadSha = (rawSha?.isEmpty == false) ? rawSha : nil
-        let actionId = response.actionIdentifier
 
         let choice: String?
         if actionId.hasPrefix("EXEC::") {
