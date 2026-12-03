@@ -9,6 +9,8 @@
   },
   "main": "engine/dist/src/main.js",
   "scripts": {
+    "core:record": "node core/tools/recorder/cli.ts",
+    "core:record-mr": "node core/tools/recorder/codebase.ts",
     "core:typecheck": "tsc -p core/tsconfig.json",
     "core:personal-fixture": "node core/tools/personal-fixture.ts",
     "core:personal": "node core/tools/approvals.ts",
@@ -36,6 +38,7 @@
     "@ai-sdk/provider": "^4.0.39",
     "@byted/lark-chat-ops": "^0.3.0",
     "@larksuiteoapi/node-sdk": "^1.59.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@tailwindcss/vite": "^4.3.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",

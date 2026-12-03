@@ -202,3 +202,14 @@ const evidence: EvidenceContract = {
 打开 Pachat 的「个人提醒 → 查看判断依据 → 查看业务查证」阅读 MR，再按 Esc 打开决定引用的知识版本。复验 `node --test core/test/codebase-mr.test.ts` 会执行合成 CLI、切换授权、重启和四组记忆对照；有本机验收宿主时，设置 `PACHAT_MR_GALLERY` 为宿主可执行文件，`PACHAT_MR_PICTURES` 为已有空目录即可截图。
 
 默认每 15 分钟发现待本人评审的 MR，每 30 分钟发现本人正在等评审的 MR。扫描超过 20 秒时，该项目仓库的这一条查询将下一轮间隔加倍；恢复正常后回到原周期。
+
+## 录制与复验同一批 MR
+
+在实现分支先运行 `npm ci`。本机实测环境为 Node.js 24 与 bytedcli 0.207.0。下面两条命令使用前文的配置示例，目录应已存在且仅本人可读。
+
+```sh
+npm run core:record-mr -- record --config config.json --file private/review.jsonl --project 研发项目 --repo demo/work --query review
+npm run core:record-mr -- replay --config config.json --file private/review.jsonl --project 研发项目 --repo demo/work --query review
+```
+
+`record` 使用配置中本人启用的仓库与角色，创建只允许本人读写的文件，遇到同名文件会停止。原始响应只留在本地。断开业务端后仍可用同一配置运行 `replay`，比较两次返回的匹配数。要复验“我创建且正在等评审”的队列，将两条命令的 `--query` 都改为 `authored` 并选用另一份录制文件。

@@ -10,7 +10,7 @@
     "verbatimModuleSyntax": true,
     "noEmit": true,
     "types": ["node"],
-    "lib": ["ES2024"]
+    "lib": ["ES2024", "DOM", "DOM.Iterable"]
   },
   "include": ["**/*.ts"]
 }

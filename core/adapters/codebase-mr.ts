@@ -2,15 +2,13 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { formatRef,parseRef,type Observation } from '../domain.ts'
 import type { Capability,Clock,EvidenceContract,EvidenceSubject } from '../ports.ts'
-import { codebaseCLI,decimalId,repositoryPath,tenantId,unavailable,type MRQuery,type MRTransport } from './codebase-cli.ts'
+import { codebaseCLI,decimalId,repositoryPath,tenantId,unavailable,verifyAccount,type MRQuery,type MRTransport } from './codebase-cli.ts'
 
 export const mrName='codebase-mr',mrType='codebase.merge_request'
 export const mrRoute={platform:'bytedance',tenant:'codebase'} as const
 export const repoSchema=z.object({path:repositoryPath,id:decimalId}).strict()
 type Repository=z.infer<typeof repoSchema> & {project:string}
 type Settings={userId:string,tenantId:string,owner:string,repositories:Repository[]}
-const principal=z.object({Id:decimalId,TenantId:tenantId,Status:z.literal('active'),Type:z.literal('personal')})
-const identity=z.object({User:principal})
 const repo=z.object({path:repositoryPath,id:decimalId})
 const row=z.object({Id:decimalId,Number:z.number().int().positive().safe(),TargetRepoId:decimalId,Status:z.enum(['open','merged','closed']),CreatedBy:z.object({Id:decimalId})})
 const page=z.object({merge_requests:z.array(row).max(100),next_page_token:z.string().nullish()})
@@ -45,8 +43,7 @@ export class CodebaseMR implements Capability {
       lookupRoutes:config.repositories.map(r=>({...mrRoute,nativeIdPrefix:r.path+'!',entityType:mrType,freshness:ttl(604800)}))}
   }
   private async grant(){
-    const data=identity.safeParse(await this.read({kind:'identity'}))
-    if(!data.success || data.data.User.Id!==this.config.userId || data.data.User.TenantId!==this.config.tenantId) throw unavailable()
+    verifyAccount(await this.read({kind:'identity'}),this.config)
     return {principal:digest(['codebase',this.config.tenantId,this.config.userId]),generation:'pinned-principal-v1'}
   }
   private location(key:string){
@@ -57,7 +54,10 @@ export class CodebaseMR implements Capability {
     return {repo,iid:iid.data}
   }
   private async roles(repo:Repository,mrId:string,authorId:string){
-    const body=roster.safeParse(await this.read({kind:'reviewers',repoId:repo.id,mrId}))
+    return this.projectRoles(repo,authorId,await this.read({kind:'reviewers',repoId:repo.id,mrId}))
+  }
+  private projectRoles(repo:Repository,authorId:string,raw:unknown){
+    const body=roster.safeParse(raw)
     if(!body.success || (body.data.repository.path!==null && body.data.repository.path!==repo.path) || body.data.repository.id!==repo.id)throw unavailable()
     const humans=body.data.reviewers.filter(r=>!r.System)
     if(new Set(humans.map(r=>r.Id)).size!==humans.length || humans.some(r=>r.User && r.User.Id!==r.Id))throw unavailable()
@@ -105,7 +105,7 @@ export class CodebaseMR implements Capability {
     await this.grant()
     const keys=new Set<string>()
     for(const repository of repositories){
-      const seen=new Set<string>(),candidates=new Map<number,string>()
+      const seen=new Set<string>(),candidates=new Map<number,string>(),numbers=new Map<string,number>()
       let cursor:string|undefined
       do {
         const result=page.safeParse(await this.read({kind:'search',query,repository:repository.path,page:cursor}))
@@ -113,6 +113,8 @@ export class CodebaseMR implements Capability {
         const eligible:Array<z.infer<typeof row>>=[]
         for(const item of result.data.merge_requests){
           if(item.TargetRepoId!==repository.id)throw unavailable()
+          if(numbers.has(item.Id) && numbers.get(item.Id)!==item.Number)throw unavailable()
+          numbers.set(item.Id,item.Number)
           const fingerprint=JSON.stringify([item.Id,item.Status,item.CreatedBy.Id])
           if(candidates.has(item.Number)){
             if(candidates.get(item.Number)!==fingerprint)throw unavailable()
@@ -122,9 +124,13 @@ export class CodebaseMR implements Capability {
           if(item.Status!=='open' || query==='authored' && item.CreatedBy.Id!==this.config.userId)continue
           eligible.push(item)
         }
+        const rosters=eligible.length ? await this.read.reviewerPage?.({repoId:repository.id,mrIds:eligible.map(r=>r.Id),
+          userId:this.config.userId,tenantId:this.config.tenantId}) : undefined
+        if(rosters && (rosters.size!==eligible.length || eligible.some(r=>!rosters.has(r.Id))))throw unavailable()
         for(let i=0;i<eligible.length;i+=3){
           const batch=await Promise.allSettled(eligible.slice(i,i+3).map(async item=>{
-            const role=await this.roles(repository,item.Id,item.CreatedBy.Id)
+            const role=rosters ? this.projectRoles(repository,item.CreatedBy.Id,rosters.get(item.Id)) :
+              await this.roles(repository,item.Id,item.CreatedBy.Id)
             if(query==='review' ? role.myReview : role.waitingForReviewer)
               return formatRef({...mrRoute,kind:'entity',nativeId:repository.path+'!'+item.Number})
           }))
