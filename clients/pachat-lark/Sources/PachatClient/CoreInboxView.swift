@@ -52,13 +52,16 @@ public struct PersonalReminderRow: View {
   }
 }
 
+private enum Inspection { case knowledge(KnowledgeReference), observation(String) }
+
 public struct PersonalReminderConversation: View {
   @ObservedObject var inbox: CoreInbox
   @Environment(\.accessibilityReduceMotion) private var systemReduced
   @Environment(\.locale) private var locale
   @FocusState private var focus: String?
   @State private var returnFocus: String?
-  @State private var knowledge: KnowledgeReference?
+  @State private var inspection: Inspection?
+  @State private var recheckOnActivation = false
   private let sourceRow: ((SourceMessage, CGFloat) -> AnyView)?
   private let messageSize: CGFloat
   private let reduceMotion: Bool
@@ -89,9 +92,12 @@ public struct PersonalReminderConversation: View {
     }
   }
   private func close() {
-    if let item = knowledge {
-      knowledge = nil
-      focus = item.id + "@" + String(item.revision)
+    if let opened = inspection {
+      inspection = nil
+      switch opened {
+      case .knowledge(let item): focus = item.id + "@" + String(item.revision)
+      case .observation(let ref): focus = ref
+      }
       return
     }
     inbox.closeDetail()
@@ -108,7 +114,13 @@ public struct PersonalReminderConversation: View {
         }
       }
     }.onDisappear { inbox.closeSource() }
-      .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in inbox.closeSource() }
+      .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in
+        inbox.closeSource()
+        if case .observation = inspection { inspection = nil; inbox.closeDetail(); recheckOnActivation = true }
+      }
+      .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
+        if recheckOnActivation { recheckOnActivation = false; Task { await inbox.refresh() } }
+      }
   }
   private var reminders: some View {
     VStack(spacing: 0) {
@@ -160,14 +172,14 @@ public struct PersonalReminderConversation: View {
       }
     }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
       .animation(systemReduced || reduceMotion ? nil : .easeOut(duration: 0.22), value: showsDetail)
-      .onChange(of: showsDetail) { if $0 { focus = "close-detail" } else { knowledge = nil } }
-      .onChange(of: inbox.selected?.id) { _ in knowledge = nil }
+      .onChange(of: showsDetail) { if $0 { focus = "close-detail" } else { inspection = nil } }
+      .onChange(of: inbox.selected?.id) { _ in inspection = nil }
       .task { await inbox.refresh() }
   }
 
   private var drawer: some View {
     Group {
-      if knowledge == nil {
+      if inspection == nil {
         InboxScroll { drawerContent }
       } else {
         ScrollView { drawerContent }
@@ -177,15 +189,23 @@ public struct PersonalReminderConversation: View {
       .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.08), radius: 15, x: -5) }
       .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
   }
+  private var drawerTitle: String {
+    switch inspection {
+    case .knowledge: return t("知识详情", "Knowledge")
+    case .observation: return t("业务查证", "Business evidence")
+    case nil: return t("判断依据", "Reasoning")
+    }
+  }
   private var drawerContent: some View {
       VStack(alignment: .leading, spacing: 14) {
         HStack {
-          Text(knowledge == nil ? t("判断依据", "Reasoning") : t("知识详情", "Knowledge")).font(Theme.font(15, .bold))
+          Text(verbatim: drawerTitle).font(Theme.font(15, .bold))
           Spacer()
           Button(action: close) {
-            Image(systemName: knowledge == nil ? "xmark" : "chevron.backward").font(.system(size: 13, weight: .semibold))
+            Image(systemName: inspection == nil ? "xmark" : "chevron.backward").font(.system(size: 13, weight: .semibold))
               .frame(width: 32, height: 32).contentShape(Circle())
-          }.accessibilityLabel(knowledge == nil ? t("关闭判断依据", "Close reasoning") : t("返回判断依据", "Back to reasoning")).keyboardShortcut(.cancelAction)
+          }.accessibilityLabel(inspection == nil ? t("关闭判断依据", "Close reasoning") : t("返回判断依据", "Back to reasoning")).keyboardShortcut(.cancelAction)
+            .help(inspection == nil ? t("关闭判断依据", "Close reasoning") : t("返回判断依据", "Back to reasoning"))
             .focused($focus, equals: "close-detail")
         }
         if let error = inbox.detailError {
@@ -196,7 +216,15 @@ public struct PersonalReminderConversation: View {
         } else if inbox.loadingDetail || inbox.loading {
           ProgressView(t("正在核验", "Checking access")).controlSize(.small)
         }
-        if let item = knowledge, let decision = inbox.decision, decision.knowledgeRefs.contains(item.id + "@" + String(item.revision)) {
+        if case .observation(let ref) = inspection, let decision = inbox.decision, decision.observationRef == ref {
+          if !inbox.loading && !inbox.loadingDetail && inbox.detailError == nil {
+            ObservationInspector(ref: ref, decision: decision, api: inbox.api, english: english) {
+              inspection = nil
+              inbox.closeDetail()
+              await inbox.refresh()
+            }.id(ref)
+          }
+        } else if case .knowledge(let item) = inspection, let decision = inbox.decision, decision.knowledgeRefs.contains(item.id + "@" + String(item.revision)) {
           if !inbox.loading && !inbox.loadingDetail && inbox.detailError == nil {
             KnowledgeInspector(item, api: inbox.api, english: english).id(item)
           }
@@ -229,9 +257,14 @@ public struct PersonalReminderConversation: View {
             Label(t("查看会话原文","Open source conversation"),systemImage:"text.bubble")
               .font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
           }.focused($focus,equals:value).help(value)
+        } else if !openKnowledge, inbox.decision?.observationRef == value {
+          Button { inspection = .observation(value); focus = "close-detail" } label: {
+            Label(t("查看业务查证","View business evidence"),systemImage:"doc.text.magnifyingglass")
+              .font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
+          }.focused($focus,equals:value)
         } else if openKnowledge, let ref = KnowledgeReference(value) {
           Button {
-            knowledge = ref
+            inspection = .knowledge(ref)
             focus = "close-detail"
           } label: {
             HStack(spacing: 4) {

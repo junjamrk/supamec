@@ -7,6 +7,7 @@ import type { Store } from '../storage/store.ts'
 import type { OnArchivedChange } from '../sources.ts'
 import type { SourceSnapshot, Watch } from './decide.ts'
 import { recognizeCard, projectObservation } from './card-input.ts'
+import { privateReadId } from '../capability-evidence.ts'
 
 const name = z.string().trim().min(1)
 const field = name.refine(s => !['__proto__','prototype','constructor'].includes(s))
@@ -115,9 +116,25 @@ export class CardSource {
     return {connector:binding.connector,sessionOwner:binding.sessionOwner}
   }
   async canDeliver(watch: Watch, evidence: SourceSnapshot) {
-    const id = /^observation\/private\/([1-9]\d*)$/u.exec(evidence.ref)?.[1]
+    const id = privateReadId(evidence.ref)
     const binding = this.binding(watch)
-    return !!binding && id !== undefined && await this.authorized(watch) && this.caps.enabled(binding.capability) &&
-      this.store.isCurrentRead(watch,binding.capability,watch.entity,Number(id))
+    return !!binding && id !== null && await this.authorized(watch) && this.caps.enabled(binding.capability) &&
+      (!this.store.hasEvidence(id) || !!await this.inspect(watch,evidence)) &&
+      this.store.isCurrentRead(watch,binding.capability,watch.entity,id)
+  }
+  async inspect(watch: Watch, snapshot: SourceSnapshot) {
+    const id=privateReadId(snapshot.ref)
+    const row=id!==null && this.store.evidence(id), binding=this.binding(watch)
+    if (!row || !binding || row.capability!==binding.capability || row.entityKey!==watch.entity ||
+        snapshot.owner!==watch.owner || snapshot.project!==watch.project || snapshot.entity!==watch.entity ||
+        row.owner!==watch.owner || row.project!==watch.project || row.observedAt!==snapshot.observedAt ||
+        row.checkedAt!==snapshot.checkedAt) return null
+    try {
+      if (!await this.authorized(watch,true)) return null
+      const contract=await this.caps.evidenceTitle(row.capability,{owner:watch.owner,project:watch.project,entityKey:watch.entity,
+        entityType:binding.entityType},row)
+      return contract && {...contract,ref:snapshot.ref,capability:row.capability,entity:row.entityKey,
+        observedAt:row.observedAt,checkedAt:row.checkedAt,freshUntil:snapshot.freshUntil,fields:row.fields}
+    } catch { return null }
   }
 }

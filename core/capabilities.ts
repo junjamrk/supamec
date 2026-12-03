@@ -4,6 +4,7 @@ import type { Freshness, Observation, ObservationError } from './domain.ts'
 import { entityLookupRouteSchema } from './ports.ts'
 import type { Capability, Clock, DiscoveryQuery, EntityLookupRoute } from './ports.ts'
 import type { ReadScope, Recorded, Store } from './storage/store.ts'
+import { contractDigest, evidenceContract, grantDigest, projectFields, type EvidenceContract, type EvidenceReceipt, type EvidenceSubject } from './capability-evidence.ts'
 
 export function freshnessOf(entity: { last_confirmed_at: string, freshness: Freshness }, now: Date) {
   const age = (now.getTime() - Date.parse(entity.last_confirmed_at)) / 1000
@@ -36,6 +37,7 @@ export class Capabilities {
   private timers = new Set<() => void>()
   private stopped = false
   private privateNames: Set<string>
+  private contracts = new Map<string, Map<string, EvidenceContract>>()
 
   constructor(shared: Capability[], clock: Clock, store: Store, publish: (event: ApiEvent) => void, personal: Capability[] = []) {
     const adapters = [...shared,...personal]
@@ -44,6 +46,14 @@ export class Capabilities {
     this.adapters = new Map(adapters.filter(cap => cap.descriptor.enabled !== false).map(cap => [cap.descriptor.name, cap]))
     for (const capability of this.adapters.values()) {
       const { descriptor } = capability
+      const contracts = new Map<string,EvidenceContract>()
+      for (const contract of evidenceContract.array().parse(descriptor.evidence ?? [])) {
+        if (!this.privateNames.has(descriptor.name) || !capability.authorizeEvidence ||
+            !descriptor.entityTypes.includes(contract.entityType) || contracts.has(contract.entityType))
+          throw new TypeError('Private evidence requires an authorized, unique personal capability type')
+        contracts.set(contract.entityType,contract)
+      }
+      this.contracts.set(descriptor.name,contracts)
       if (descriptor.lookupRoutes !== undefined) {
         this.routedAdapters.add(capability)
         for (const route of entityLookupRouteSchema.array().parse(descriptor.lookupRoutes)) {
@@ -69,17 +79,30 @@ export class Capabilities {
   private async run(cap: Capability, query: string, load: () => Promise<Observation[]>,
     fallback: EntityTarget, args: string[], scope?: ReadScope) {
     const name = cap.descriptor.name
+    const contract = scope && this.contracts.get(name)?.get(fallback.entityType)
+    const subject = scope && {owner:scope.owner,project:scope.project,entityKey:fallback.entityKey,entityType:fallback.entityType}
+    let receipt: EvidenceReceipt | undefined
     let records: Observation[]
     try {
+      const before = contract && subject && await this.businessGrant(cap,subject)
+      if (contract && !before) throw Error('Business evidence unavailable')
       records = observationSchema.array().parse(await load())
       if (records.some(row => row.source.capability !== name || !cap.descriptor.entityTypes.includes(row.entityType)))
         throw new Error('Observation does not match capability descriptor')
+      if (contract && subject && before) {
+        const after = await this.businessGrant(cap,subject)
+        const item=records[0]
+        const fields = records.length === 1 && item?.status === 'ok' && item.evidenceVersion===contract.version &&
+          projectFields(contract,item.fields)
+        if (!fields || before !== after) throw Error('Business evidence unavailable')
+        receipt={contract:contractDigest(name,contract),grant:before,fields}
+      }
     } catch (e) {
       records = [{ ...fallback, observedAt: this.clock.now().toISOString(), fields: {}, source: { capability: name, command: query, args },
         status: 'error', error: failure(e) }]
     }
     const at = this.clock.now().toISOString()
-    if (scope) return this.store.transaction(() => records.map(record => this.store.recordPrivateRead(scope,record,at)))
+    if (scope) return this.store.transaction(() => records.map(record => this.store.recordPrivateRead(scope,record,at,receipt)))
     const failed = records.find(obs => obs.status === 'error')
     const events = this.store.transaction(() => {
       const added = records.map(obs => this.store.record(obs, at))
@@ -143,6 +166,16 @@ export class Capabilities {
   enabled(capability: string) {
     const cap = this.adapters.get(capability)
     return !this.stopped && cap !== undefined && cap.descriptor.enabled !== false
+  }
+  private async businessGrant(cap: Capability, subject: EvidenceSubject) {
+    if (!this.enabled(cap.descriptor.name) || !cap.authorizeEvidence) return null
+    try { return grantDigest(await cap.authorizeEvidence(subject)) } catch { return null }
+  }
+  async evidenceTitle(name: string, subject: EvidenceSubject, receipt: Pick<EvidenceReceipt,'contract'|'grant'>) {
+    const cap=this.adapters.get(name), contract=this.contracts.get(name)?.get(subject.entityType)
+    if (!cap || !contract || contractDigest(name,contract)!==receipt.contract ||
+        await this.businessGrant(cap,subject)!==receipt.grant || !this.enabled(name)) return null
+    return {title:contract.title,version:contract.version}
   }
   private refresh(cap: Capability, target: EntityTarget, route?: RegisteredRoute) {
     const key = target.entityKey

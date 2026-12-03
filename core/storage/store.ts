@@ -8,6 +8,7 @@ import type { CapabilityResult } from '../api-schemas.ts'
 import { migrate } from './migrate.ts'
 import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
 import { availableMessageSQL, contextMigration, MessageArchive } from './message-context.ts'
+import type { EvidenceReceipt } from '../capability-evidence.ts'
 
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
 export type Recorded = Observation & { id: number, recorded_at: string }
@@ -25,6 +26,10 @@ const signalMigration = { id:'002-signals', dependsOn:['001-core'], sql:`
     capability TEXT NOT NULL,entity_key TEXT NOT NULL,occurred_at TEXT NOT NULL,recorded_at TEXT NOT NULL);
   CREATE INDEX personal_read_version ON personal_source_reads(owner,project,capability,entity_key,occurred_at DESC,id DESC);` }
 
+const evidenceMigration = {id:'014-private-evidence',dependsOn:[signalMigration.id],sql:`
+  CREATE TABLE private_evidence(read_id INTEGER PRIMARY KEY REFERENCES personal_source_reads(id),
+    contract TEXT NOT NULL, grant_digest TEXT NOT NULL, fields TEXT NOT NULL);`}
+
 export class Store {
   private db: DatabaseSync
   readonly personal: PersonalAgent
@@ -32,7 +37,7 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,...personalMigrations])
       this.personal = new PersonalAgent(this.db)
       this.archive = new MessageArchive(this.db)
     } catch (error) { this.db.close(); throw error }
@@ -206,12 +211,22 @@ export class Store {
       last_confirmed_at: String(r.last_confirmed_at), error: latest.status === 'error' ? latest.error : undefined }
   }
   // The scoped decision trace retains the permitted fields. Shared archive APIs cannot enumerate these reads.
-  recordPrivateRead(scope: ReadScope, item: Observation, at: string): Recorded {
+  recordPrivateRead(scope: ReadScope, item: Observation, at: string, evidence?: EvidenceReceipt): Recorded {
     const {lastInsertRowid} = this.db.prepare(`INSERT INTO personal_source_reads
       (owner,project,capability,entity_key,occurred_at,recorded_at) VALUES(?,?,?,?,?,?)`)
       .run(scope.owner,scope.project,item.source.capability,item.entityKey,item.observedAt,at)
+    if (evidence) this.db.prepare('INSERT INTO private_evidence VALUES (?,?,?,?)')
+      .run(lastInsertRowid,evidence.contract,evidence.grant,JSON.stringify(evidence.fields))
     return {...item,id:Number(lastInsertRowid),recorded_at:at}
   }
+  evidence(id: number) {
+    const row=this.db.prepare(`SELECT r.owner,r.project,r.capability,r.entity_key,r.occurred_at,r.recorded_at,e.contract,e.grant_digest,e.fields
+      FROM private_evidence e JOIN personal_source_reads r ON r.id=e.read_id WHERE e.read_id=?`).get(id)
+    return row && {owner:String(row.owner),project:String(row.project),entityKey:String(row.entity_key),capability:String(row.capability),
+      observedAt:Date.parse(String(row.occurred_at)),checkedAt:Date.parse(String(row.recorded_at)),grant:String(row.grant_digest),
+      contract:String(row.contract),fields:JSON.parse(String(row.fields)) as EvidenceReceipt['fields']}
+  }
+  hasEvidence(id: number) { return !!this.db.prepare('SELECT 1 FROM private_evidence WHERE read_id=?').get(id) }
   isCurrentRead(scope: ReadScope, capability: string, key: string, id: number) {
     const row = this.db.prepare(`SELECT id FROM personal_source_reads WHERE owner=? AND project=? AND capability=? AND entity_key=?
       ORDER BY occurred_at DESC,id DESC LIMIT 1`).get(scope.owner,scope.project,capability,key)

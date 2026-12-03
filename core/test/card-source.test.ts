@@ -21,6 +21,7 @@ import { projectObservation, recognizeCard } from '../watch/card-input.ts'
 import { loopbackClient } from './loopback.ts'
 import { fixtureDocument } from './document-fixture.ts'
 import type { ProjectDocument } from '../knowledge/project-document.ts'
+import { contractDigest, evidenceContract, observationDetail, projectFields, type EvidenceContract } from '../capability-evidence.ts'
 
 const hour = 3_600_000, start = Date.parse('2031-03-01T00:00:00Z')
 const tenant = 'synthetic', owner = 'alice', project = '发布 A', knowledgeRef = '灰度观察期@1'
@@ -102,11 +103,27 @@ it('keeps personal lookups out of shared SSE, entity history and discovery even 
   }
 })
 
+const approvalBinding=binding
+type Business = 'approval' | 'deployment'
+function businessFixture(kind: Business) {
+  const deployment=kind==='deployment'
+  const binding: CardWatchBinding=deployment?{...approvalBinding,capability:'deployments',entityType:'deployment',nativeIdPrefix:'deploy/',
+    pathname:'/deploy/detail',parameter:'release',closedField:'finished',measures:{start:'deployStart',passed:'healthy'}}:approvalBinding
+  const id=deployment?'DEP_042':'APR_123'
+  const contract: EvidenceContract={entityType:binding.entityType,version:'1',title:deployment?{zh:'发布记录',en:'Deployment'}:{zh:'审批记录',en:'Approval'},
+    fields:[{key:deployment?'rollout':'ticket',kind:'text',label:deployment?{zh:'发布批次',en:'Rollout'}:{zh:'审批编号',en:'Ticket'}},
+      {key:binding.closedField,kind:'boolean',label:{zh:'已经结束',en:'Closed'}},
+      {key:binding.measures.start!,kind:'instant',label:{zh:'开始时间',en:'Start time'}}]}
+  return {binding,id,contract,href:binding.origin+binding.pathname+'?'+binding.parameter+'='+id,
+    entity:formatRef({platform:binding.platform,tenant,kind:'entity',nativeId:binding.nativeIdPrefix+id})}
+}
+
 async function scenario(t: TestContext, request: typeof fetch, hours: number, live: boolean,
-  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof binding.sessionOwner, contextHistory?: boolean,document?:ProjectDocument} = {}) {
+  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof approvalBinding.sessionOwner, contextHistory?: boolean, document?:ProjectDocument, business?:Business} = {}) {
+  const {binding,id,contract,href,entity}=businessFixture(options.business ?? 'approval')
   const fixture = mkdtempSync(join(tmpdir(),'card-source-')), dbPath = join(fixture,'archive.sqlite')
   const arrival = start + 48 * hour - 2000
-  const first = card('first',arrival), duplicate = card('same-entity',arrival + 500)
+  const first = card('first',arrival,[href]), duplicate = card('same-entity',arrival + 500,[href])
   const followUp=duplicate.content?.blocks[0]
   if (options.contextHistory && followUp?.type==='card') followUp.title='后续同步'
   writeFileSync(join(fixture,'participants.json'),JSON.stringify([
@@ -129,15 +146,22 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
   let revokeAtDelivery = false, remainingProbes: number | undefined
   t.after(async () => { try { await engine?.stop() } finally { rmSync(fixture,{recursive:true,force:true}) } })
   const freshness = {maxAgeSec:7 * 24 * 3600,swrSec:0,sieSec:0}
-  const cap: Capability = {descriptor:{name:'approvals',entityTypes:['approval'],queries:[],lookupRoutes:[{
-    platform:'cases',tenant,nativeIdPrefix:'approval/',entityType:'approval',freshness,
-  }]}, async discover() { assert.fail('Unexpected discovery') }, async get(key): Promise<Observation> {
+  let businessPrincipal='synthetic-reader', revision='1', label=id, switchDuringRead=false, sourceVersion=contract.version
+  const cap: Capability = {descriptor:{name:binding.capability,entityTypes:[binding.entityType],queries:[],lookupRoutes:[{
+    platform:binding.platform,tenant,nativeIdPrefix:binding.nativeIdPrefix,entityType:binding.entityType,freshness,
+  }],evidence:options.business?[contract]:[]},
+    async authorizeEvidence(s) { return s.owner===owner && s.entityType===binding.entityType && s.project===sourceProject && s.entityKey===entity &&
+      businessPrincipal ? {principal:businessPrincipal,generation:revision} : null },
+    async discover() { assert.fail('Unexpected discovery') }, async get(key): Promise<Observation> {
     reads.push(clock.now().getTime())
     assert.equal(key,entity)
     if (!readable) throw Error('Unavailable')
     if (revokeAtDelivery) remainingProbes = 1
-    return {entityKey:key,entityType:'approval',source:{capability:'approvals',command:'get',args:[key]},status:'ok',
-      observedAt:clock.now().toISOString(),freshness,fields:{projectKey:sourceProject,closed,approved:true,startedAt:start}}
+    if (switchDuringRead) businessPrincipal='switched-during-read'
+    return {entityKey:key,entityType:binding.entityType,evidenceVersion:options.business?sourceVersion:undefined,
+      source:{capability:binding.capability,command:'get',args:[key]},status:'ok',
+      observedAt:clock.now().toISOString(),freshness,fields:{projectKey:sourceProject,[binding.closedField]:closed,
+        [binding.measures.passed!]:true,[binding.measures.start!]:start,[contract.fields[0]!.key]:label,unlisted:'internal-only'}}
   }}
   async function boot(at: number) {
     await engine?.stop()
@@ -179,6 +203,8 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
   return {boot,tick,inbox,decision,reads,dbPath,first,duplicate,token,eventsSHA256,refreshDocuments:()=>engine!.personalInputs.refreshDocuments(),get url() { return url },
     get now() { return clock.now().getTime() },closeCase:()=>{closed=true},wrongProject:()=>{sourceProject='elsewhere'},
     failRead:()=>{readable=false},switchAccount:()=>{sessionOwner=ref('participant','new-owner')},
+    entity,contract,changeLabel:(s:string)=>{label=s},setPrincipal:(p:string)=>{businessPrincipal=p},
+    rotateGrant:()=>{revision='2'},switchDuringRead:()=>{switchDuringRead=true},changeSourceVersion:()=>{sourceVersion='unrecognized'},
     revokeStream:()=>{remainingProbes=0},revokeBeforeDelivery:()=>{revokeAtDelivery=true},
     restoreStream:()=>{revokeAtDelivery=false;remainingProbes=undefined}}
 }
@@ -192,6 +218,87 @@ async function deliveryCounts(s: Awaited<ReturnType<typeof scenario>>) {
   }
   return counts
 }
+
+it('accepts strict scalar presentation fields and discards everything outside the contract', () => {
+  const contract=businessFixture('approval').contract
+  const values={ticket:'APR🔎',closed:false,startedAt:0,unlisted:'hidden'}
+  assert.deepEqual(projectFields(contract,values)?.map(f=>f.value),['APR🔎',false,0])
+  for (const bad of [{...values,closed:'false'},{...values,startedAt:Infinity},{...values,ticket:'A\u202eB'},
+    {...values,ticket:'A'.repeat(321)},{...values,ticket:'界'.repeat(108)},Object.create(values)]) assert.equal(projectFields(contract,bad),null)
+  assert.equal(evidenceContract.safeParse({...contract,fields:[contract.fields[0],contract.fields[0]]}).success,false)
+  const dotted={...contract,fields:[{...contract.fields[0]!,key:'rollout.state'}]}
+  assert.ok(evidenceContract.safeParse(dotted).success)
+  assert.equal(projectFields(dotted,{'rollout.state':'paused'})?.[0]?.value,'paused')
+  assert.equal(projectFields(dotted,{rollout:{state:'paused'}}),null)
+  assert.equal(evidenceContract.safeParse({...contract,fields:[{...contract.fields[0],key:'rollout.constructor'}]}).success,false)
+  assert.equal(contractDigest('a',contract),contractDigest('a',{...contract,fields:[...contract.fields].reverse()}))
+  assert.notEqual(contractDigest('a',contract),contractDigest('a',{...contract,version:'2'}))
+})
+
+for (const business of ['approval','deployment'] as const) {
+  it('opens the cited historical '+business+' evidence and hides its derived decisions upon revocation',async t=>{
+    const request=await loopbackClient(t), s=await scenario(t,request,48,false,{business})
+    const headers={'X-Aiu-Token':s.token}, store=new Store(s.dbPath)
+    t.after(()=>store.close())
+    const [watch]=store.personal.watches.affected(owner,project,'entity',s.entity)
+    const earlier=await s.decision(store.personal.watches.decisionAt(watch!,s.now)!.id)
+    assert.ok(earlier.observationRef)
+    const path=(d: typeof earlier)=>'/api/decisions/'+d.id+'/observations/'+d.observationRef!.split('/').at(-1)
+    const historical=path(earlier)
+    const read=(p:string)=>request(s.url+p,{headers})
+    const first=observationDetail.parse(await (await read(historical)).json())
+    assert.equal(first.ref,earlier.observationRef)
+    assert.equal(first.fields[0]!.value,businessFixture(business).id)
+    assert.equal(first.fields[1]!.value,false)
+    assert.equal(JSON.stringify(first).includes('internal-only'),false)
+    s.changeLabel('CHANGED')
+    await s.tick(start+48*hour-s.now)
+    const notice=(await s.inbox())[0]!, current=await s.decision(notice.decisionId)
+    assert.notEqual(current.observationRef,earlier.observationRef)
+    assert.deepEqual(await (await read(historical)).json(),first)
+    const latest=observationDetail.parse(await (await read(path(current))).json())
+    assert.equal(latest.fields[0]!.value,'CHANGED')
+    assert.equal((await read(path(current).replace('/decisions/'+current.id+'/','/decisions/'+earlier.id+'/'))).status,404)
+    assert.equal((await request(s.url+historical)).status,403)
+    const context='/api/conversations/'+encodeURIComponent(binding.stream)+'/context?'+new URLSearchParams({event:s.first.id,decision:String(current.id)})
+    s.setPrincipal('different')
+    const withdrawn={historical:(await read(historical)).status,decision:(await read('/api/decisions/'+current.id)).status,
+      messageContext:(await read(context)).status,inboxCount:(await s.inbox()).length}
+    assert.deepEqual(withdrawn,{historical:404,decision:404,messageContext:404,inboxCount:0})
+    s.setPrincipal('synthetic-reader')
+    assert.equal((await read(historical)).status,200)
+    s.contract.version='2'
+    await s.boot(s.now)
+    assert.equal((await read(historical)).status,404)
+    s.contract.version='1'
+    await s.boot(s.now)
+    assert.deepEqual(await (await read(historical)).json(),first)
+    s.revokeStream()
+    assert.equal((await read(historical)).status,404)
+    s.restoreStream()
+    s.rotateGrant()
+    assert.equal((await read(historical)).status,404)
+    if (pictures) {
+      mkdirSync(pictures,{recursive:true})
+      writeFileSync(join(pictures,business+'-history.json'),JSON.stringify({fixture:true,business,first,latest,withdrawn},null,2)+'\n')
+    }
+  })
+}
+for (const failure of ['account switch during read','incompatible source contract'] as const)
+it('requires a compatible and authorized business read after '+failure,async t=>{
+  const s=await scenario(t,await loopbackClient(t),48,false,{business:'approval'})
+  if (failure==='account switch during read') s.switchDuringRead()
+  else s.changeSourceVersion()
+  await s.tick(start+48*hour-s.now)
+  assert.deepEqual(await s.inbox(),[])
+  const store=new Store(s.dbPath)
+  try {
+    const [watch]=store.personal.watches.affected(owner,project,'entity',s.entity)
+    const decision=store.personal.watches.decisionAt(watch!,s.now)!
+    assert.equal(decision.choice,'verify')
+    assert.equal(store.personal.trace(decision.id,owner)?.observation,null)
+  } finally { store.close() }
+})
 
 it('archives another account’s card without creating a private signal or reading business data', async t => {
   const s = await scenario(t,await loopbackClient(t),48,false,{sessionOwner:ref('participant','other')})
@@ -393,7 +500,7 @@ if (gallery && pictures) {
     const shorter=file.atVersion(file.version), longer=file.atVersion(commit72)
     const body=(commit:string)=>file.git('show',commit+':发布约定.md')
     assert.equal(body(file.version).replace('- 观察期：48 小时','- 观察期：72 小时'),body(commit72))
-    const s = await scenario(t,fetch,48,false,{contextHistory:true,document:shorter})
+    const s = await scenario(t,fetch,48,false,{contextHistory:true,document:shorter,business:'approval'})
     await s.tick(start+48*hour-s.now)
     const [notice] = await s.inbox()
     assert.ok(notice)
@@ -419,8 +526,24 @@ if (gallery && pictures) {
     assert.deepEqual(original.related,next.related)
     mkdirSync(pictures,{recursive:true})
     await promisify(execFile)(gallery,[pictures,'--card-source',s.url],{
-      env:{...process.env,PACHAT_FIXTURE_TOKEN:s.token},timeout:60_000,
+      env:{...process.env,PACHAT_FIXTURE_TOKEN:s.token,PACHAT_GALLERY_BUSINESS_ID:businessFixture('approval').id},timeout:75_000,
     })
+    const deployment = await scenario(t,fetch,48,false,{contextHistory:true,document:shorter,business:'deployment'})
+    await deployment.tick(start+48*hour-deployment.now)
+    const releaseFolder=join(pictures,'deployment')
+    mkdirSync(releaseFolder,{recursive:true})
+    const run=promisify(execFile)(gallery,[releaseFolder,'--card-source',deployment.url],{
+      env:{...process.env,PACHAT_FIXTURE_TOKEN:deployment.token,PACHAT_GALLERY_BUSINESS_ID:businessFixture('deployment').id,
+        PACHAT_GALLERY_REVOKE:'1'},timeout:90_000,
+    })
+    let output=''
+    run.child.stdout?.on('data',chunk=>{
+      output+=String(chunk)
+      if (output.includes('REVOKE_SYNTHETIC_BUSINESS_GRANT')) deployment.setPrincipal('')
+    })
+    await run
+    assert.ok(output.includes('REVOKE_SYNTHETIC_BUSINESS_GRANT'))
+    assert.deepEqual(await deployment.inbox(),[])
     const later = await scenario(t,fetch,48,false,{contextHistory:true,document:longer})
     const disabled = await scenario(t,fetch,48,false,{knowledgeEnabled:false,contextHistory:true,document:shorter})
     assert.equal(s.eventsSHA256,later.eventsSHA256)

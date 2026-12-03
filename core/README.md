@@ -75,6 +75,27 @@ const agreement = gitProjectDocument({
 
 Core 对实际修改该文件的提交运行 `git verify-commit`，使用本次宿主公钥列表生成只含公钥的临时 allowed-signers 文件。移出已授权公钥会重新判定该版本的资格。已有独立版本核验服务的宿主也可提供 `authority(commit)` 适配器，按确切提交返回项目决策人、代写或未采信来源。[Git 的签名信任配置](https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgsshallowedSignersFile)
 
+## 为私人能力提供历史查证
+
+把业务能力注册在 `personalWorker.capabilities`，通过 `cardBindings` 绑定可信卡片的会话、发送者、项目、实体路由和判断字段。审批与发布两种能力都通过以下端口向原生右栏提供证据。可运行的合成实例见 `core/test/card-source.test.ts` 的 `businessFixture` 和 `scenario`。
+
+```ts
+import type { EvidenceContract } from './ports.ts'
+
+const evidence: EvidenceContract = {
+  entityType: 'deployment', version: '1', title: {zh:'发布记录', en:'Deployment'},
+  fields: [
+    {key:'rollout', kind:'text', label:{zh:'发布批次', en:'Rollout'}},
+    {key:'finished', kind:'boolean', label:{zh:'已经结束', en:'Closed'}},
+    {key:'deployStart', kind:'instant', label:{zh:'开始时间', en:'Start time'}},
+  ],
+}
+```
+
+将此对象加入 `descriptor.evidence`。实现 `authorizeEvidence({owner, project, entityKey, entityType})`，检查**当前已登录业务账号**对此对象的权限，有权时返回稳定的 `{principal, generation}`，失权时返回 `null`。权限世代在撤权或账号绑定改变时更新。实现 `get(entityKey)` 返回标准 Observation。已声明的字段都须存在且类型精确，`instant` 用整数 Unix 毫秒，`number` 用有限数值；文本和字段数受限。仅登记可在本人客户端展示的字段。Core 会在业务读取两侧核对授权，任何缺项、错误或主体切换均使该次读取不可用于提醒。
+
+适配器完成字段映射后在 Observation 顶层返回 `evidenceVersion`。它标识这次实际输出采用的字段语义，须与 `descriptor.evidence` 中该实体类型的版本一致。缺少版本或版本不符时，该次查证进入重试，不能产生提醒。用户打开历史决定时，Core 再核对会话与业务权限，使用当时的编号、查证时间、展示版本和字段。字段语义或名称改变时增加版本号。旧版编号缺少展示快照时继续显示为普通引用。
+
 ## 回放包
 
 必需文件为 `conversations.json`、`participants.json`（数组）及 `changes.jsonl`（一行一条 Change）。

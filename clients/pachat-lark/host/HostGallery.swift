@@ -161,6 +161,21 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     try await press("查看判断依据")
     if cardSource {
       try capture("card-decision")
+      if let businessID = ProcessInfo.processInfo.environment["PACHAT_GALLERY_BUSINESS_ID"] {
+        try await press("查看业务查证")
+        try require(try clickRenderedLabel(businessID,clickWhenFound:false),"未看到被引用的业务记录")
+        try require(try clickRenderedLabel("当时查证时间",clickWhenFound:false),"缺少历史查证时间")
+        try capture("business-evidence")
+        window.setContentSize(NSSize(width: 960,height: 600))
+        try await settle()
+        try require(try clickRenderedLabel(businessID,clickWhenFound:false),"紧凑窗口未显示业务编号")
+        try capture("business-evidence-compact")
+        window.setContentSize(NSSize(width: 1280,height: 820))
+        try await settle()
+        if ProcessInfo.processInfo.environment["PACHAT_GALLERY_REVOKE"] == "1" { click(1244,118) } else { escape() }
+        try await settle()
+        try require(try clickRenderedLabel("下次核验",clickWhenFound:false),"未回到原决定")
+      }
       try await press("查看会话原文")
       try require(try clickRenderedLabel("发布 A 工作群",clickWhenFound:false),"未显示来源会话")
       try require(try clickRenderedLabel("已完成",clickWhenFound:false),"原卡片未滚入可见区域")
@@ -184,6 +199,22 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       for area in [CGRect(x: 0, y: 36, width: 84, height: 784), CGRect(x: 364, y: 0, width: 916, height: 650)] {
         let before = try region("card-chat-before", area)
         try require(before == region("card-chat-returned", area), "普通会话固定区域出现像素差异")
+      }
+      if ProcessInfo.processInfo.environment["PACHAT_GALLERY_REVOKE"] == "1" {
+        click(193,189)
+        try await settle()
+        try await press("查看判断依据")
+        try await press("查看业务查证")
+        try require(try clickRenderedLabel("DEP_042",clickWhenFound:false),"撤权前查证未打开")
+        print("REVOKE_SYNTHETIC_BUSINESS_GRANT")
+        fflush(stdout)
+        for _ in 0..<45 {
+          if try clickRenderedLabel("暂无个人提醒",clickWhenFound:false) { break }
+          try await Task.sleep(nanoseconds:500_000_000)
+        }
+        try require(try clickRenderedLabel("暂无个人提醒",clickWhenFound:false),"撤权后仍有可见提醒")
+        try require(try !clickRenderedLabel("DEP_042",clickWhenFound:false),"撤权后仍展示业务字段")
+        try capture("business-revoked")
       }
       print("PASS · connector-created reminder, live Core decision, cited knowledge, original chat and draft")
       return

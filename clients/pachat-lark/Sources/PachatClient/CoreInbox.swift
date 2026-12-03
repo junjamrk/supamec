@@ -28,6 +28,7 @@ struct CoreDecision: Decodable, Equatable {
   let evidenceRefs: [String]
   let knowledgeRefs: [String]
   let messageAnchors: [SourceAnchor]?
+  let observationRef: String?
 }
 
 enum CoreReadError: LocalizedError, Equatable {
@@ -129,6 +130,19 @@ public final class CoreReadClient {
     default: throw CoreReadError.badStatus(http.statusCode)
     }
     do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
+  }
+
+  func observation(_ ref: String, for decision: CoreDecision) async throws -> HistoricalObservation {
+    let prefix = "observation/private/"
+    guard ref == decision.observationRef, decision.evidenceRefs.contains(ref), ref.hasPrefix(prefix),
+          let id = Int(ref.dropFirst(prefix.count)), id > 0, ref == prefix + String(id) else { throw CoreReadError.missing }
+    let detail: HistoricalObservation = try await request(["api","decisions",String(decision.id),"observations",String(id)])
+    guard detail.owner == decision.owner else { throw CoreReadError.identityChanged }
+    guard detail.decisionId == decision.id, detail.ref == ref, detail.project == decision.project, detail.asOf == decision.asOf,
+          detail.observedAt <= detail.checkedAt, detail.checkedAt <= detail.asOf, detail.freshUntil >= detail.observedAt,
+          (1...16).contains(detail.fields.count), Set(detail.fields.map(\.key)).count == detail.fields.count
+    else { throw CoreReadError.badResponse }
+    return detail
   }
 
   func knowledge(_ id: String, revision: Int?) async throws -> KnowledgeDetail {

@@ -1,8 +1,10 @@
 import { z } from 'zod'
 import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
 import type { Change, Conversation, Freshness, Observation, Op, Participant, Ref } from './domain.ts'
+import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
 
 export type { Clock } from './clock.ts'
+export type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
 export const gapSchema = z.object({ from: instantSchema, to: instantSchema, reason: z.string() })
 export type Gap = z.infer<typeof gapSchema>
 export interface Page<T> { items: T[], next?: string, gaps: Gap[] }
@@ -41,7 +43,9 @@ export const entityLookupRouteSchema = z.object({
 }).strict()
 export type EntityLookupRoute = z.infer<typeof entityLookupRouteSchema>
 export interface Capability {
-  descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[] }
+  descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
+    evidence?: EvidenceContract[] }
+  authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>
 }

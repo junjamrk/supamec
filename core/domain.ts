@@ -116,6 +116,7 @@ export const observationErrorSchema = z.discriminatedUnion('kind', [
 export type ObservationError = z.infer<typeof observationErrorSchema>
 const observationBase = z.object({
   entityKey: z.string().min(1), entityType: z.string().min(1), fields: fieldsSchema, observedAt: instantSchema,
+  evidenceVersion: z.string().min(1).max(64).optional(),
   source: z.object({ capability: z.string(), command: z.string(), args: z.array(z.string()) }),
   freshness: freshnessSchema,
 })

@@ -10,6 +10,7 @@ import { CorrectionError } from './knowledge/correction.ts'
 import type { Clock } from './clock.ts'
 import { messageRefSchema, streamSchema } from './domain.ts'
 import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
+import { observationDetail } from './capability-evidence.ts'
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
@@ -43,12 +44,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-aiu-token'], access.token)) {
     respond(res,403,{ error:'Forbidden' }); return true
   }
-  const visible = (id: number) => {
-    const decision = core.watches.byId(access.owner, id)
-    if (!decision) return null
-    const evidence = core.trace(id, access.owner)
-    return evidence && access.canView(decision, evidence) ? decision : null
-  }
+  const visible = (id: number) => messages?.decisionView(id)
   if (path[2] === 'knowledge') {
     const policy = access.knowledge
     const id = path[3]
@@ -81,9 +77,11 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
         const body = personalCorrectionRequest.safeParse(await readCorrectionBody(req))
         if (!body.success) throw new CorrectionError(400,'Invalid correction')
         const {version, impact} = core.correct(access.owner,id,body.data,clock.now().getTime(),canCorrect,canRead)
+        const decisions: number[]=[]
+        for (const id of impact.decisions) if (await visible(id)) decisions.push(id)
         respond(res,200,personalCorrectionResponse.parse({version,impact:{
           watches:impact.watches.filter(w => policy.canViewWatch?.(w) === true),
-          decisions:impact.decisions.filter(id => visible(id) !== null),
+          decisions,
           drafts:impact.drafts.filter(d => policy.canViewDraft?.(d) === true),
         }}))
         return true
@@ -107,11 +105,20 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     const result=await messages?.context(stream.data,event.data,origin===null?undefined:Number(origin),radius,()=>clock.now().getTime(),around.data)
     respond(res,result?200:404,result?messageContextResponse.parse(result):{error:'Not found'}); return true
   }
-  if (path[2] === 'decisions' && path.length === 4 && /^\d+$/.test(path[3]!)) {
-    const id=Number(path[3]), decision=visible(id)
-    const anchors=decision && await messages?.anchors(decision)
-    const current=decision && visible(id)
-    respond(res,current?200:404,current?personalDecisionResponse.parse({...current,messageAnchors:anchors?.length?anchors:undefined}):{error:'Not found'})
+  if (path[2] === 'decisions' && /^[1-9]\d*$/.test(path[3] ?? '') && Number.isSafeInteger(Number(path[3]))) {
+    const id=Number(path[3])
+    if (path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5]!)) {
+      const view=await visible(id), obs=view?.observation
+      if (view && obs && obs.ref==='observation/private/'+path[5]) respond(res,200,observationDetail.parse({decisionId:id,owner:view.decision.owner,
+        project:view.decision.project,asOf:view.decision.asOf,...obs}))
+      else respond(res,404,{error:'Not found'})
+      return true
+    }
+    if (path.length!==4) { respond(res,404,{error:'Not found'}); return true }
+    const view=await visible(id), anchors=view && await messages?.anchors(view.decision)
+    const current=view && await visible(id)
+    respond(res,current?200:404,current?personalDecisionResponse.parse({...current.decision,
+      observationRef:current.observation?.ref,messageAnchors:anchors?.length?anchors:undefined}):{error:'Not found'})
     return true
   }
   if (path[2] === 'notifications' && path.length === 3) {
@@ -127,7 +134,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
         if (!(err instanceof Error) || !err.message.startsWith('Unknown notification cursor')) throw err
         respond(res,400,{ error:'Invalid cursor' }); return true
       }
-      for (const row of page.items) if (visible(row.decisionId)) items.push(row)
+      for (const row of page.items) if (await visible(row.decisionId)) items.push(row)
       if (!page.hasMore || items.length > limit) break
       cursor = page.nextCursor
     } while (cursor)

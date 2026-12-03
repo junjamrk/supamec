@@ -84,6 +84,16 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
                  "items":port == 21431 ? [row,row]:[row]])
       return
     }
+    if url.path == "/api/decisions/71/observations/4" {
+      if port == 21444 && reads > 1 { reply(404, [:]); return }
+      let fields: [[String:Any]] = [["key":"closed","label":["zh":"结束","en":"Closed"],"kind":"boolean",
+                                      "value":port == 21442 ? "false" as Any : false as Any]]
+      reply(200, ["decisionId":71,"owner":port == 21441 ? "different" : "synthetic-owner","project":"演示项目",
+                  "ref":port == 21443 ? "observation/private/5" : "observation/private/4","entity":"case/Test","capability":"fixture",
+                  "title":["zh":"审批","en":"Approval"],"version":"1","asOf":1_900_000_000_000 as Int64,
+                  "observedAt":10,"checkedAt":11,"freshUntil":20,"fields":fields])
+      return
+    }
     guard url.path.hasPrefix("/api/decisions/"), let id = Int(url.lastPathComponent) else { reply(404, [:]); return }
     if id == 86 && port != 21408 { reply(404, [:]); return }
     var detail: [String: Any] = ["id": id, "watchId": "watch-sim", "owner": "synthetic-owner", "project": "演示项目",
@@ -94,6 +104,10 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
     if (21430...21434).contains(port) {
       detail["evidenceRefs"]=[event]
       detail["messageAnchors"]=[["event":event,"stream":stream]]
+    }
+    if (21440...21444).contains(port) {
+      detail["evidenceRefs"]=["observation/private/4"]
+      detail["observationRef"]="observation/private/4"
     }
     if port == 21416 && reads >= 2 { detail["owner"] = "different-owner" }
     if port == 21404 { detail["watchId"] = "other-watch" }
@@ -109,6 +123,24 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   let configuration = URLSessionConfiguration.ephemeral
   configuration.protocolClasses = [SyntheticCore.self]
   return try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: token, configuration: configuration)
+}
+
+@MainActor @Test func historicalBusinessEvidenceValidatesScopeTypesAndRevocation() async throws {
+  for port in 21440...21444 {
+    let api = try synthetic(port), inbox = CoreInbox(client: api)
+    await inbox.refresh()
+    await inbox.select(try #require(inbox.notices.first))
+    let decision = try #require(inbox.decision), ref = try #require(decision.observationRef)
+    await #expect(throws: CoreReadError.missing) { try await api.observation("observation/private/9", for: decision) }
+    switch port {
+    case 21441: await #expect(throws: CoreReadError.identityChanged) { try await api.observation(ref, for: decision) }
+    case 21442,21443: await #expect(throws: CoreReadError.badResponse) { try await api.observation(ref, for: decision) }
+    default:
+      let item = try await api.observation(ref, for: decision)
+      guard case .boolean(false) = item.fields.first?.value else { Issue.record("Lost false field"); return }
+      if port == 21444 { await #expect(throws: CoreReadError.missing) { try await api.observation(ref, for: decision) } }
+    }
+  }
 }
 
 @MainActor @Test func sourceNavigationChecksWindowIdentityAndReloadsTheOriginalDecision() async throws {

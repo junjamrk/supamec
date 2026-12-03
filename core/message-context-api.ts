@@ -5,6 +5,7 @@ import type { ContextGrant } from './storage/message-context.ts'
 import type { CardSource } from './watch/card-source.ts'
 import type { SavedDecision } from './watch/repository.ts'
 import { parseRevisionRef } from './knowledge/correction.ts'
+import { privateReadId } from './capability-evidence.ts'
 
 export interface MessageAccess {
   resolve?(stream: Ref): Promise<ContextGrant | null>
@@ -16,9 +17,17 @@ export class MessageContextAPI {
   private access: PersonalAccess
   private cards?: CardSource
   constructor(store: Store, access: PersonalAccess, cards?: CardSource) { this.store=store; this.access=access; this.cards=cards }
-  private visible(id: number) {
+  async decisionView(id: number) {
     const decision=this.store.personal.watches.byId(this.access.owner,id), trace=this.store.personal.trace(id,this.access.owner)
-    return decision && trace && this.access.canView(decision,trace) ? decision : null
+    if (!decision || !trace || !this.access.canView(decision,trace)) return null
+    const snapshot=trace.observation
+    const readId=snapshot && privateReadId(snapshot.ref)
+    if (!snapshot || readId===null || !this.store.hasEvidence(readId)) return {decision,observation:null}
+    const watch=this.store.personal.watch(decision.watchId)
+    const inspection=watch && await this.cards?.inspect(watch,snapshot)
+    if (!inspection || !this.access.canView(decision,trace)) return null
+    const observation=decision.evidenceRefs.includes(inspection.ref) ? inspection : null
+    return {decision,observation}
   }
   private mayRead = (event: Change) => this.access.messages?.mayRead?.(event) ?? true
   private async permission(event: Change, decision?: SavedDecision) {
@@ -37,7 +46,7 @@ export class MessageContextAPI {
         grant=current
       }
     } catch { return null }
-    if (!grant || (decision && !this.visible(decision.id))) return null
+    if (!grant || (decision && !await this.decisionView(decision.id))) return null
     const scoped=this.store.archive.forAccount(event.id,grant,legacy)
     if (!scoped || scoped.stream!==event.stream || !this.mayRead(scoped)) return null
     return {grant,legacy}
@@ -59,7 +68,7 @@ export class MessageContextAPI {
     if (fromDecision!==undefined && !related.includes(fromDecision)) return null
     let permission
     for (const id of fromDecision===undefined ? related : [fromDecision]) {
-      const decision=this.visible(id)
+      const decision=(await this.decisionView(id))?.decision
       if (decision) permission=await this.permission(event,decision)
       if (permission) break
     }
@@ -71,7 +80,11 @@ export class MessageContextAPI {
     if (!cited || cited.stream!==canonical || !this.mayRead(cited)) return null
     const window=this.store.archive.window(event.stream,around,permission.grant,this.mayRead,radius,around===ref && permission.legacy)
     if (!window) return null
-    const decisions=related.map(id=>this.visible(id)).filter((d): d is SavedDecision=>!!d)
+    const decisions: SavedDecision[]=[]
+    for (const id of related) {
+      const view=await this.decisionView(id)
+      if (view) decisions.push(view.decision)
+    }
     if (fromDecision!==undefined && !decisions.some(d=>d.id===fromDecision)) return null
     const knowledge=this.access.knowledge
     const knowledgeRefs=[...new Set(decisions.flatMap(d=>d.knowledgeRefs))].filter(value=>{
