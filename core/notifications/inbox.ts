@@ -78,6 +78,16 @@ export class OwnerInbox {
     return notice
   }
 
+  latestID(owner: string): string | undefined {
+    const row = this.db.prepare('SELECT id FROM push_log WHERE owner=? ORDER BY seq DESC LIMIT 1').get(owner)
+    return row ? String(row.id) : undefined
+  }
+
+  find(owner: string, id: string): OwnerNotification | undefined {
+    const row = this.db.prepare('SELECT data FROM push_log WHERE owner=? AND id=?').get(owner, id)
+    return row ? JSON.parse(String(row.data)) as OwnerNotification : undefined
+  }
+
   // Public cursors are stable IDs. Private sequence numbers order committed insertions even
   // when two notices share a timestamp. A cursor from another inbox cannot advance this one.
   page(owner: string, after: string | null = null, limit = 50): {

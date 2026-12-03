@@ -45,7 +45,30 @@ macOS 13+ 客户端的会话样例从 Pachat Lark 0.4.0 提取会话列表、原
 
 执行 `sh test-native.sh` 会用 URLProtocol 合成服务覆盖鉴权、分页、详情定位、错误状态和离屏渲染。需要保存合成预览时，可给测试进程设置 `PACHAT_SYNTHETIC_PREVIEW` 为本地 PNG 输出路径。
 
-## 在原生窗口验证卡片触发提醒
+## 原生窗口的端到端验收
+
+### 原生提醒、断线与原版外观验收
+
+从仓库根目录运行。两个构建目录使用新的本地路径。第二次构建直接编译 Pachat 0.4.0 的原版窗口、会话与输入框，仅替换测试启动入口。两个窗口共用原资源、合成会话、中文、15.5 pt 字号及关闭动画的设置。
+
+```sh
+bash clients/pachat-lark/host/build-host.sh "$PACHAT_0_4_0_ROOT" "$GALLERY_BUILD" --gallery
+bash clients/pachat-lark/host/build-host.sh "$PACHAT_0_4_0_ROOT" "$BASELINE_BUILD" --upstream-gallery
+PACHAT_RECEIPT_GALLERY="$GALLERY_BUILD/Pachat Core.app/Contents/MacOS/PachatCore" \
+  PACHAT_RECEIPT_PICTURES="$CAPTURES" node --test core/test/engine-watch.test.ts
+```
+
+测试输出 `Pachat native captures` 路径。将 `RUN` 设为这次的目录，再生成同视口原版截图和分区域的像素对照。
+
+```sh
+"$BASELINE_BUILD/Pachat Core.app/Contents/MacOS/PachatCore" "$RUN/original-chat.png"
+swift -O clients/pachat-lark/host/compare-chat.swift "$RUN/original-chat.png" \
+  "$RUN/typing-before.png" "$RUN/typing-after.png" "$RUN/typing-after-relaunch.png" "$RUN/appearance.json"
+```
+
+`active.json` 与 `resumed.json` 记录编辑中和退出期间到达的回执，分别核对 SQLite 中的 Decision、通知请求 ID 与通知次数。所有系统通知请求进入测试接收器。Core 重启时保持窗口打开，验证自动重连后仍是同一输入框且草稿完整。测试还覆盖跨工作区点击和来源撤权。机器上的通知权限和原版设置由用户控制。
+
+### 卡片提醒与来源原文
 
 审批卡片自动触发的回放使用同一个 `--gallery` 原生宿主。从仓库根目录执行以下命令，使用独立的本机 Core 和合成账号。窗口实际点击「个人提醒 → 查看判断依据 → 查看会话原文」，检查来源会话标题与已移出最近 50 条的卡片，再返回同一判断、核对当时的知识版本，并用 Esc 还原原聊天。输出目录中的 `card-original-message.png` 记录原版消息行和定位效果，`card-source.json` 记录来源事件、前后页的焦点、关联判断和三组实际提醒计数。前后截图用于对照身份栏、页头及时间线，输入框单独核对原草稿文字。
 

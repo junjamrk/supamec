@@ -12,6 +12,7 @@ import type { Store } from './storage/store.ts'
 import type { Clock } from './clock.ts'
 import { MessageContextAPI } from './message-context-api.ts'
 import type { CardSource } from './watch/card-source.ts'
+import { InboxEvents } from './notifications/events.ts'
 
 class BadRequest extends Error {}
 function decode(part: string) {
@@ -30,12 +31,13 @@ function frame(event: ApiEvent) {
 export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource) {
   const messages = personal && new MessageContextAPI(store,personal,cards)
   const clients = new Set<ServerResponse>()
+  const inboxEvents = new InboxEvents()
   const active = new Set<Promise<void>>()
   async function route(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const path = url.pathname.split('/').map(decode)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
-    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages)) return
+    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents)) return
     if (req.method !== 'GET') return json(res, schema.error, { error: 'Method not allowed' }, 405)
     if (path.length === 3) {
       switch (path[2]) {
@@ -100,6 +102,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     active.add(work)
   })
   return {
+    inboxEvents,
     async listen(port: number) {
       await new Promise<void>((resolve, reject) => {
         const failed = (e: Error) => { server.off('listening', ready); reject(e) }
@@ -119,6 +122,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       }
     },
     async close() {
+      inboxEvents.close()
       for (const res of clients) res.end()
       clients.clear()
       if (server.listening) {

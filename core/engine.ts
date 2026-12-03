@@ -34,7 +34,8 @@ export interface EngineOptions {
   apiPort: number
 }
 
-function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions, cards?: CardSource) {
+function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions,
+  inboxChanged: () => void, cards?: CardSource) {
   let stopped = false
   let unsubscribe: (() => void) | undefined
   let cancel: (() => void) | undefined
@@ -66,12 +67,18 @@ function personalScheduler(agent: PersonalAgent, clock: Clock, options: Personal
       arm()
       return Promise.resolve()
     }
+    const before = agent.inbox.latestID(options.owner)
     running = Promise.resolve().then(() => agent.run(options.owner, at, options.policy, now, cards))
       .catch((error: unknown) => {
         retryAt = now() + 5_000
         if (options.onError) options.onError(error)
         else console.error('Personal Watch worker failed', error)
-      }).finally(() => { running = undefined; arm() })
+      }).finally(() => {
+        // A later source may fail after an earlier receipt has already committed.
+        if (agent.inbox.latestID(options.owner) !== before) inboxChanged()
+        running = undefined
+        arm()
+      })
     return running
   }
   return {
@@ -136,7 +143,8 @@ export function createEngine(options: EngineOptions) {
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish, cards?.ingest))
       if (config) {
         const policy = { ...config.policy, canRead: (claim: Claim) => bound.permits(claim) && config.policy.canRead(claim) }
-        worker = personalScheduler(store.personal, options.clock, { ...config, policy }, cards)
+        worker = personalScheduler(store.personal, options.clock, { ...config, policy },
+          () => api?.inboxEvents.changed(config.owner), cards)
       }
       const knowledge = access?.knowledge
       const restricted: PersonalAccess | undefined = access && {

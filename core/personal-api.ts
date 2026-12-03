@@ -4,13 +4,14 @@ import type { DecisionInputs, PersonalAgent } from './personal-agent.ts'
 import type { OwnerNotification } from './notifications/inbox.ts'
 import type { SavedDecision } from './watch/repository.ts'
 import { messageContextResponse, personalDecisionResponse, personalInboxResponse, personalKnowledgeResponse, personalCorrectionRequest,
-  personalCorrectionResponse } from './api-schemas.ts'
+  personalCorrectionResponse, personalReceiptResponse } from './api-schemas.ts'
 import type { Claim } from './knowledge/select.ts'
 import { CorrectionError } from './knowledge/correction.ts'
 import type { Clock } from './clock.ts'
 import { messageRefSchema, streamSchema } from './domain.ts'
 import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
 import { observationDetail } from './capability-evidence.ts'
+import type { InboxEvents } from './notifications/events.ts'
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
@@ -35,7 +36,7 @@ function respond(res: ServerResponse, status: number, value: unknown) {
   res.end(JSON.stringify(value))
 }
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
-  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI): Promise<boolean> {
+  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents): Promise<boolean> {
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
   if (!context && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
@@ -122,6 +123,15 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     const current=needsAnchors ? await visible(id) : view
     respond(res,current?200:404,current?personalDecisionResponse.parse({...current.decision,
       observationRef:current.observation?.ref,discoveryRef:current.discoveryRef,messageAnchors:anchors?.length?anchors:undefined}):{error:'Not found'})
+    return true
+  }
+  if (path[2] === 'notifications' && path.length === 4) {
+    if (path[3] === 'events' && events) events.subscribe(access.owner, res)
+    else {
+      const item = core.inbox.find(access.owner, path[3]!)
+      if (item && await visible(item.decisionId)) respond(res,200,personalReceiptResponse.parse(item))
+      else respond(res,404,{ error:'Not found' })
+    }
     return true
   }
   if (path[2] === 'notifications' && path.length === 3) {

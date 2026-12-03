@@ -11,7 +11,9 @@
 @@ -30 +32 @@
 -      let main = makeWindow(inbox: store, size: size) { try await self.service.ensureReady() }
 +      let main = makeWindow(inbox: store, size: size) { throw CoreHostWorkspace.connectionError }
-@@ -39,6 +41 @@
+@@ -37,0 +40 @@
++      workspace.startReceipts()
+@@ -39,6 +42 @@
 -      Task {
 -        do {
 -          try await service.ensureReady()
@@ -19,22 +21,34 @@
 -        } catch { store.connectionError(error) }
 -      }
 +
-@@ -77,3 +74,2 @@
+@@ -77,3 +75,2 @@
 -        guard let self, let store = self.inbox, store.live else { return }
 -        do { try await self.service.ensureReady(); store.reconnect() }
 -        catch { store.connectionError(error) }
 +        guard let reader = self?.inbox?.personalInbox else { return }
 +        await reader.refresh()
-@@ -98 +94 @@
+@@ -98 +95 @@
 -      && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
 +      && inbox?.remindersOpen == false && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
-@@ -158 +154 @@
+@@ -158 +155 @@
 -    service.stop()
 +    coreWorkspace?.finish()
-@@ -297 +293 @@
+@@ -251 +248,2 @@
+-    let id = response.notification.request.content.userInfo["chat"] as? String
++    let info = response.notification.request.content.userInfo
++    let clicked = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+@@ -253 +251,6 @@
+-      if let id { self.openChat(id) }
++      if clicked, info["receipt"] != nil {
++        if await self.coreWorkspace?.openReceipt(info) == true {
++          DesktopSettingsPresentation.shared.close()
++          self.showMain()
++        }
++      } else if let id = info["chat"] as? String { self.openChat(id) }
+@@ -297 +300 @@
 -    guard let store = inbox, let chat = store.room, let window else { return }
 +    guard let store = inbox, !store.remindersOpen, let chat = store.room, let window else { return }
-@@ -315 +311 @@
+@@ -315 +318 @@
 -    if item.action == #selector(exportChat) { return inbox?.room != nil && window?.attachedSheet == nil }
 +    if item.action == #selector(exportChat) { return inbox?.room != nil && inbox?.remindersOpen == false && window?.attachedSheet == nil }
 --- a/Backend.swift

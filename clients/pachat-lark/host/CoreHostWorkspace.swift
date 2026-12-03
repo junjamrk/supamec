@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import CryptoKit
 import PachatClient
+import UserNotifications
 
 // The genuine Pachat shell can be attached before the v2 account adapter is ready.
 // Legacy controls cannot reach the old account service from this process.
@@ -61,5 +62,45 @@ final class CoreHostWorkspace {
     store.personalInbox = reader
   }
 
-  func finish() { if temporary { defaults.removePersistentDomain(forName: domain) } }
+  func startReceipts(deliver: (@MainActor (UNNotificationRequest) async -> Void)? = nil) {
+    store.personalInbox?.startLive(defaults: defaults) { [weak self] link in
+      guard let self else { return }
+      let prefs = DesktopPreferences.shared
+      guard deliver != nil || prefs.notifications else { return }
+      let content = UNMutableNotificationContent()
+      content.title = "Pachat"
+      content.body = prefs.text("你有一条个人提醒。", "You have a personal reminder.")
+      content.threadIdentifier = domain
+      content.userInfo = ["workspace":domain, "receipt":link.id, "decision":link.decisionID]
+      if prefs.sound { content.sound = .default }
+      let request = UNNotificationRequest(identifier:domain + "." + link.id, content:content, trigger:nil)
+      if let deliver { await deliver(request) }
+      else {
+        do { try await UNUserNotificationCenter.current().add(request) }
+        catch let failure as NSError where failure.domain == UNErrorDomain &&
+          failure.code == UNError.Code.notificationsNotAllowed.rawValue { return }
+      }
+    }
+  }
+
+  func openReceipt(_ info: [AnyHashable: Any]) async -> Bool {
+    guard info["workspace"] as? String == domain, let id = info["receipt"] as? String,
+          let decision = info["decision"] as? Int, let link = PersonalReceiptLink(id:id, decisionID:decision),
+          let reader = store.personalInbox, !store.live else { return false }
+    let identity = store.identity, room = store.selected, contacts = store.contacts
+    return await reader.openReceipt(link) { [weak self] in
+      guard let self, !store.live, store.personalInbox === reader,
+            store.identity == identity, store.selected == room, store.contacts == contacts else { return false }
+      if store.sheet { store.closeSheet() }
+      if store.identity != "me" { store.selectIdentity("me") }
+      store.contacts = false
+      store.openReminders()
+      return store.remindersOpen
+    }
+  }
+
+  func finish() {
+    store.personalInbox?.stopLive()
+    if temporary { defaults.removePersistentDomain(forName: domain) }
+  }
 }

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { get as httpGet } from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { personalInboxResponse } from '../api-schemas.ts'
 import { VirtualClock, type Clock } from '../clock.ts'
-import { createEngine } from '../engine.ts'
+import { createEngine, type EngineOptions } from '../engine.ts'
 import type { Claim } from '../knowledge/select.ts'
 import type { PersonalPolicy } from '../personal-agent.ts'
 import { Store } from '../storage/store.ts'
@@ -25,22 +29,127 @@ function observation(at: number, passed: boolean, checkedAt: number | null = nul
   return { ref: 'stable/source', owner: watch.owner, project: watch.project, entity: watch.entity,
     recordedAt: at, observedAt: at, checkedAt, freshUntil: at + 100 * hour, closed: false, measures: { start: 0, passed } }
 }
-async function setup(t: TestContext, clock: Clock, readSource: PersonalPolicy['readSource']) {
+async function setup(t: TestContext, clock: Clock, readSource: PersonalPolicy['readSource'], canView = () => true) {
   const fetch = await loopbackClient(t)
   const dir = mkdtempSync(join(tmpdir(), 'engine-watch-')), dbPath = join(dir, 'local.sqlite')
   const policy: PersonalPolicy = { settings: () => ({ version: 'private', privateEnabled: true }), readSource,
     knowledgeEnabled: true, canRead: () => true }
-  const engine = createEngine({ clock, dbPath, connectors: {}, capabilities: [], apiPort: 0,
+  const options: EngineOptions = { clock, dbPath, connectors: {}, capabilities: [], apiPort: 0,
     personalWorker: { owner: watch.owner, policy },
-    personalAccess: { owner: watch.owner, token: 'fixture-only', canView: () => true } })
+    personalAccess: { owner: watch.owner, token: 'fixture-only', canView } }
+  const engine = createEngine(options)
   t.after(async () => { try { await engine.stop() } finally { rmSync(dir, { recursive: true, force: true }) } })
   async function inbox(url: string) {
     const res = await fetch(url + '/api/notifications', { headers: { 'X-Aiu-Token': 'fixture-only' } })
     assert.equal(res.status, 200)
     return personalInboxResponse.parse(await res.json()).items
   }
-  return { engine, policy, dbPath, inbox }
+  return { engine, options, policy, dbPath, inbox, fetch }
 }
+
+it('publishes only private wakeups for committed owner receipts and checks access again on click', { timeout:10_000 }, async t => {
+  let visible = true
+  const clock = new VirtualClock()
+  const { engine, fetch, inbox } = await setup(t,clock,async () => null,() => visible)
+  const url = await engine.start(), headers = { 'X-Aiu-Token':'fixture-only' }
+  const path = url + '/api/notifications/events'
+  assert.equal((await fetch(path)).status,403)
+  const forged = {...headers,Host:'different.invalid'}
+  // The built-in fetch overwrites Host. The in-memory transport preserves the supplied header.
+  const status = fetch === globalThis.fetch
+    ? await new Promise<number|undefined>((resolve,reject)=>{
+      httpGet(path,{headers:forged},res=>{ res.resume(); resolve(res.statusCode) }).on('error',reject)
+    }) : (await fetch(path,{headers:forged})).status
+  assert.equal(status,403)
+  const stream = await fetch(path,{headers}), reader = stream.body!.getReader()
+  const publicStream = await fetch(url+'/api/events'), publicReader = publicStream.body!.getReader()
+  const read = async () => new TextDecoder().decode((await reader.read()).value)
+  assert.equal(stream.headers.get('content-type'),'text/event-stream')
+  assert.equal(await read(),'event: ready\ndata:\n\n')
+  assert.equal(new TextDecoder().decode((await publicReader.read()).value),': connected\n\n')
+  engine.personalInputs.remember(claim(1,0))
+  engine.personalInputs.create(watch)
+  engine.personalInputs.observe(observation(0,false))
+  await Promise.resolve()
+  await clock.advanceBy(0)
+  assert.deepEqual(await inbox(url),[])
+  await clock.advanceBy(1)
+  engine.personalInputs.observe(observation(1,true))
+  await Promise.resolve()
+  await clock.advanceBy(0)
+  assert.equal(await read(),'event: inbox.changed\ndata:\n\n')
+  const [item] = await inbox(url)
+  const link = url+'/api/notifications/'+encodeURIComponent(item!.id)
+  assert.deepEqual(await (await fetch(link,{headers})).json(),item)
+  visible = false
+  assert.equal((await fetch(link,{headers})).status,404)
+  assert.deepEqual(await inbox(url),[])
+  await engine.stop()
+  assert.equal((await reader.read()).done,true)
+  assert.equal((await publicReader.read()).done,true)
+})
+
+it('preserves the native draft on arrival and catches up once across two Pachat processes',
+  { skip:!process.env.PACHAT_RECEIPT_GALLERY,timeout:100_000 }, async t => {
+  let visible = true
+  const clock = new VirtualClock()
+  const { engine, options, inbox } = await setup(t,clock,async () => null,() => visible)
+  const url = await engine.start()
+  options.apiPort = Number(new URL(url).port)
+  const root = process.env.PACHAT_RECEIPT_PICTURES ?? tmpdir()
+  mkdirSync(root,{recursive:true})
+  const dir = mkdtempSync(join(root,'pachat-receipt-'))
+  t.diagnostic('Pachat native captures: '+dir)
+  const env = {...process.env,PACHAT_FIXTURE_TOKEN:'fixture-only',PACHAT_RECEIPT_PROFILE:randomUUID()}
+  function gallery(mode:string) {
+    const child = spawn(process.env.PACHAT_RECEIPT_GALLERY!,[dir,mode,url],{env,stdio:['ignore','ignore','pipe']})
+    let errors=''
+    child.stderr.on('data',chunk=>{ errors += chunk })
+    t.after(()=>{ if (child.exitCode === null && !child.killed) child.kill() })
+    return new Promise<void>((resolve,reject)=>{
+      child.once('error',reject)
+      child.once('close',code=>code===0?resolve():reject(Error('Pachat gallery '+mode+' '+code+' '+errors)))
+    })
+  }
+  async function waitFile(name:string, exit:Promise<void>) {
+    for (let n=0;n<240;n++) {
+      if (existsSync(join(dir,name))) return
+      await Promise.race([delay(100),exit.then(()=>{throw Error('Pachat exited before '+name)})])
+    }
+    throw Error('Timed out waiting for '+name)
+  }
+  async function deliver(id:string) {
+    engine.personalInputs.create({...watch,id})
+    engine.personalInputs.observe(observation(clock.now().getTime(),true))
+    await Promise.resolve()
+    await clock.advanceBy(0)
+  }
+  engine.personalInputs.remember(claim(1,0))
+  const first = gallery('--live-inbox')
+  await waitFile('listening',first)
+  await deliver('live')
+  await waitFile('ready-for-core-restart',first)
+  await engine.stop()
+  await waitFile('core-disconnected',first)
+  assert.equal(await engine.start(),url)
+  await first
+  await clock.advanceBy(hour)
+  await deliver('while-quit')
+  const saved=await inbox(url)
+  assert.equal(saved.length,2)
+  const second = gallery('--resume-inbox')
+  await waitFile('before-revocation',second)
+  visible=false
+  writeFileSync(join(dir,'revoked'),'')
+  await second
+  for (const [i,name] of ['active','resumed'].entries()) {
+    const report=JSON.parse(readFileSync(join(dir,name+'.json'),'utf8'))
+    assert.equal(report.count,1)
+    assert.equal(report.decision,saved[i]!.decisionId)
+    assert.ok(report.id.endsWith('.'+saved[i]!.id))
+    assert.equal(report.draftPreserved,true)
+  }
+})
 
 it('arms a recovered Watch, activates a future revision, and does not redeliver after two restarts', async t => {
   const clock = new VirtualClock(10 * hour)

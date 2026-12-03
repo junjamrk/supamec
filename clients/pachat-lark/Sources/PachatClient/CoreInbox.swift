@@ -103,7 +103,7 @@ public final class CoreReadClient {
   }
   deinit { session.invalidateAndCancel() }
 
-  private func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
+  private func makeRequest(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) throws -> URLRequest {
     guard var endpoint = URLComponents(url: origin, resolvingAgainstBaseURL: false) else { throw CoreReadError.invalidOrigin }
     let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
     var encoded: [String] = []
@@ -126,10 +126,20 @@ public final class CoreReadClient {
     }
     request.setValue(token, forHTTPHeaderField: "X-AIU-Token")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    return request
+  }
+
+  private func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
+    let request = try makeRequest(segments, query: query, body: body)
     let data: Data
     let response: URLResponse
     do { (data, response) = try await session.data(for: request) }
     catch { throw CoreReadError.unavailable }
+    try validate(response)
+    do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
+  }
+
+  private func validate(_ response: URLResponse) throws {
     guard let http = response as? HTTPURLResponse else { throw CoreReadError.badResponse }
     switch http.statusCode {
     case 200: break
@@ -137,7 +147,28 @@ public final class CoreReadClient {
     case 404: throw CoreReadError.missing
     default: throw CoreReadError.badStatus(http.statusCode)
     }
-    do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
+  }
+
+  func listenForReceipts(_ onHint: @MainActor (Bool) -> Void) async throws {
+    var request = try makeRequest(["api","notifications","events"])
+    request.timeoutInterval = 65
+    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    let (bytes, response) = try await session.bytes(for: request)
+    defer { bytes.task.cancel() }
+    try validate(response)
+    guard response.mimeType == "text/event-stream" else { throw CoreReadError.badResponse }
+    var parser = InboxEventParser()
+    for try await byte in bytes {
+      try Task.checkCancellation()
+      if let initial = try parser.consume(byte) { await onHint(initial) }
+    }
+    throw CoreReadError.unavailable
+  }
+
+  func receipt(_ link: PersonalReceiptLink) async throws -> CoreNotice {
+    let item: CoreNotice = try await request(["api","notifications",link.id])
+    guard item.id == link.id, item.decisionId == link.decisionID else { throw CoreReadError.badResponse }
+    return item
   }
 
   func observation(_ ref: String, for decision: CoreDecision) async throws -> HistoricalObservation {
@@ -215,6 +246,7 @@ public final class CoreInbox: ObservableObject {
   private var sourceGeneration = UUID()
   private var sourceRequest: Task<SourceWindow, Error>?
   @Published private(set) var listError: String?
+  @Published public private(set) var liveOffline = false
   @Published private(set) var sourceIssues: [SourceIssue] = []
   @Published private(set) var detailError: String?
   @Published private(set) var loading = false
@@ -224,13 +256,81 @@ public final class CoreInbox: ObservableObject {
   private var owner: String?
   private var pages = 0
   private var visibilityGeneration = UUID()
+  var receiptVisibility: UUID { visibilityGeneration }
   private var hiddenDecisions = Set<Int>()
   private var cursor: String?
   private var selectionGeneration = UUID()
+  private var receiptClick = UUID()
+  private var live: LiveInbox?
 
   public init(client: CoreReadClient) { api = client }
 
-  public func refresh() async { await load(append: false) }
+  public func refresh() async {
+    if let live { await live.refresh() } else { await load(append: false) }
+  }
+
+  public func startLive(defaults: UserDefaults, onReceipt: @escaping @MainActor (PersonalReceiptLink) async throws -> Void) {
+    guard live == nil else { return }
+    let sync = LiveInbox(inbox: self, defaults: defaults, onReceipt: onReceipt)
+    live = sync
+    sync.start()
+  }
+
+  public func stopLive() { receiptClick = UUID(); live?.stop(); live = nil }
+
+  // Called only after the owning workspace has validated the notification namespace.
+  public func openReceipt(_ link: PersonalReceiptLink, navigate: @MainActor () -> Bool) async -> Bool {
+    let ticket = selectionGeneration, click = UUID()
+    receiptClick = click
+    do {
+      let item = try await api.receipt(link)
+      let detail = try await api.decision(for: item)
+      guard ticket == selectionGeneration, click == receiptClick, !Task.isCancelled else { return false }
+      try verifyOwner([detail.owner])
+      guard navigate() else { return false }
+      clearSelection()
+      if !notices.contains(item) { notices.insert(item, at: 0) }
+      selected = item
+      decision = detail
+      return true
+    } catch {
+      guard ticket == selectionGeneration, click == receiptClick else { return false }
+      if let reason = error as? CoreReadError {
+        if reason == .forbidden || reason == .identityChanged { clearInbox(reason.localizedDescription) }
+        if reason == .missing {
+          visibilityGeneration = UUID()
+          notices.removeAll { $0.id == link.id }
+          if selected?.id == link.id { clearSelection(reason.localizedDescription) }
+        }
+      }
+      return false
+    }
+  }
+
+  func applyLive(_ rows: [CoreNotice], issues: [SourceIssue], replace: Bool) throws {
+    try verifyOwner(rows.compactMap(\.owner))
+    let next: [CoreNotice]
+    if replace { next = Array(rows.reversed()) }
+    else {
+      let existing = Set(notices.map(\.id))
+      next = rows.reversed().filter { !existing.contains($0.id) } + notices
+    }
+    if replace, let selected, !next.contains(selected) { clearSelection(CoreReadError.missing.localizedDescription) }
+    if next != notices { notices = next }
+    if issues != sourceIssues { sourceIssues = issues }
+    if listError != nil { listError = nil }
+    if hasMore { hasMore = false }
+    loaded = true
+  }
+
+  func liveFailure(_ error: Error) {
+    if let reason = error as? CoreReadError, [.forbidden,.identityChanged,.missing].contains(reason) {
+      clearInbox(reason.localizedDescription)
+    }
+    setLiveOffline(true)
+  }
+
+  func setLiveOffline(_ offline: Bool) { if liveOffline != offline { liveOffline = offline } }
   func loadMore() async { if hasMore { await load(append: true) } }
 
   public func closeDetail() { clearSelection() }

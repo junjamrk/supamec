@@ -134,6 +134,10 @@ public struct PersonalReminderConversation: View {
       ZStack(alignment: .topTrailing) {
         InboxScroll {
           VStack(alignment: .leading, spacing: 16) {
+            if inbox.liveOffline {
+              Text(t("实时提醒已断开，正在重连。", "Live reminders disconnected. Reconnecting."))
+                .font(Theme.font(13)).foregroundStyle(Theme.muted)
+            }
             if let error = inbox.listError { Text(verbatim: error).font(Theme.font(13)).foregroundStyle(Theme.muted) }
             ForEach(inbox.sourceIssues, id: \.self) { issue in
               Text(verbatim: (issue.title?.text(english) ?? issue.source) + " · " + (issue.kind == "auth_missing_scope" ?
@@ -166,7 +170,7 @@ public struct PersonalReminderConversation: View {
             if inbox.loading { ProgressView().controlSize(.small) }
             else if inbox.hasMore {
               Button(t("读取更多提醒", "Load more")) { Task { await inbox.loadMore() } }.font(Theme.font(13, .semibold))
-            } else if inbox.notices.isEmpty && inbox.listError == nil && inbox.sourceIssues.isEmpty {
+            } else if inbox.notices.isEmpty && inbox.listError == nil && !inbox.liveOffline && inbox.sourceIssues.isEmpty {
               Text(t("暂无个人提醒", "No personal reminders")).font(Theme.font(14)).foregroundStyle(Theme.muted)
             }
           }.padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity, alignment: .topLeading)

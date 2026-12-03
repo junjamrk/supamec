@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Vision
+import UserNotifications
 import PachatClient
 
 private final class GalleryResponse: URLProtocol, @unchecked Sendable {
@@ -236,11 +237,95 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     try capture("cited-original")
     print("PASS · original Pachat controls opened a cited revision, reviewed 48 → 72 hours, confirmed, and reopened history")
   }
+  private func receiptRun(_ url: URL, resume: Bool) async throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let profile = env["PACHAT_RECEIPT_PROFILE"], UUID(uuidString: profile) != nil else { throw CoreHostWorkspace.connectionError }
+    let domain = "local.pachat.core.workspace." + profile
+    let defaults = UserDefaults(suiteName: domain)!
+    let reader = CoreInbox(client:try CoreReadClient(baseURL:url, token:env["PACHAT_FIXTURE_TOKEN"] ?? ""))
+    let workspace = CoreHostWorkspace(reader:reader,demo:try DemoData.load(),profile:profile)
+    defer {
+      workspace.finish()
+      if resume { defaults.removePersistentDomain(forName:domain) }
+      defaults.synchronize()
+    }
+    let store = workspace.store
+    window = makeWindow(inbox:store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+    window.makeKeyAndOrderFront(nil)
+    try await settle()
+    let original = store.selected, draft = "这条还在写的消息留在原会话。"
+    guard let field = editor(in: window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    window.makeFirstResponder(field)
+    if resume {
+      try require(field.string == draft,"冷启动未还原之前的原会话草稿")
+    } else {
+      field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
+    }
+    var received: [UNNotificationRequest] = []
+    workspace.startReceipts { received.append($0) }
+    func until(_ test: () -> Bool) async throws {
+      for _ in 0..<160 {
+        if test() { return }
+        try await Task.sleep(nanoseconds:100_000_000)
+      }
+      throw NSError(domain:"ReceiptGallery",code:1,userInfo:[NSLocalizedDescriptionKey:"等待 Core 或原生回执超时"])
+    }
+    if !resume {
+      try await until { defaults.string(forKey:"v2.lastReceipt") != nil }
+      try capture("typing-before")
+      try Data().write(to:path.appendingPathComponent("listening"))
+    }
+    try await until { !received.isEmpty }
+    let request = received[0], info = request.content.userInfo
+    try require(received.count == 1 && store.selected == original && !store.remindersOpen &&
+      window.firstResponder === field && field.string == draft,"被动通知改变了输入焦点、会话或草稿")
+    try require(Set(info.keys.compactMap { $0 as? String }) == ["receipt","workspace","decision"] &&
+      request.content.title == "Pachat" && !request.content.body.contains(draft),"系统通知携带了私有正文")
+    try capture(resume ? "typing-after-relaunch" : "typing-after")
+    var wrong = info
+    wrong["workspace"] = "different-workspace"
+    try require(await workspace.openReceipt(wrong) == false && !store.remindersOpen,"跨工作区通知跳转了")
+    if resume {
+      reader.stopLive()
+      workspace.startReceipts { received.append($0) }
+      await reader.refresh()
+      try require(received.count == 1,"重连重复通知")
+      try Data().write(to:path.appendingPathComponent("before-revocation"))
+      try await until { FileManager.default.fileExists(atPath:path.appendingPathComponent("revoked").path) }
+      try require(await workspace.openReceipt(info) == false && !store.remindersOpen && field.string == draft,
+                  "失去权限的通知改变了会话")
+    } else {
+      try require(await workspace.openReceipt(info) && store.remindersOpen,"点击未打开同一提醒")
+      try await settle()
+      try require(try clickRenderedLabel("判断时间",clickWhenFound:false),"点击后未展示原生判断详情")
+      try capture("opened-from-notification")
+      escape()
+      try await settle()
+      click(185,258)
+      try await settle()
+      try require(!store.remindersOpen && store.selected == original && editor(in:window.contentView!) === field &&
+        field.string == draft,"返回原会话时丢失了编辑器或草稿")
+      window.makeFirstResponder(field)
+      try Data().write(to:path.appendingPathComponent("ready-for-core-restart"))
+      try await until { reader.liveOffline }
+      try Data().write(to:path.appendingPathComponent("core-disconnected"))
+      try await until { !reader.liveOffline }
+      try require(received.count == 1 && window.firstResponder === field && field.string == draft,
+                  "Core 重启后重复提醒或丢失原编辑状态")
+    }
+    try JSONSerialization.data(withJSONObject:["id":request.identifier,"decision":info["decision"]!,
+      "count":received.count,"draftPreserved":true,"resume":resume]).write(to:path.appendingPathComponent(resume ? "resumed.json" : "active.json"))
+  }
+
   private func run() async throws {
     Theme.registerFont()
     UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
       "desktop.fontSize": 15.5], forName: UserDefaults.argumentDomain)
     if CommandLine.arguments.count == 4, let url = URL(string: CommandLine.arguments[3]) {
+      if ["--live-inbox","--resume-inbox"].contains(CommandLine.arguments[2]) {
+        try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
+        return
+      }
       if ["--approval-source","--approval-permissions"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
@@ -342,7 +427,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
 @main enum RunGallery {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
-      ["--correction", "--card-source","--approval-source","--approval-permissions"].contains(CommandLine.arguments[2])) else { exit(64) }
+      ["--correction", "--card-source","--approval-source","--approval-permissions","--live-inbox","--resume-inbox"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery
