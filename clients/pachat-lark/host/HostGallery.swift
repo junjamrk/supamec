@@ -447,7 +447,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
@@ -485,16 +485,27 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try capture("feed-recovered")
           return
         }
-        if CommandLine.arguments[2]=="--feed-card" {
+        if ["--feed-card","--argus-card"].contains(CommandLine.arguments[2]) {
+          let argus=CommandLine.arguments[2]=="--argus-card"
+          let room=argus ? "代码评审" : "发布 A 工作群"
+          let title=argus ? "Argus 自动修复 MR 待合入提醒" : "合成审批卡片"
+          let entity=argus ? "demo/work!17" : "APR_808"
+          let name=argus ? "argus" : "feed-card"
           try await press("查看判断依据")
           try await press("查看会话原文")
-          try require(try clickRenderedLabel("发布 A 工作群",clickWhenFound:false),"归档原会话名称错误")
-          try require(try clickRenderedLabel("合成审批卡片",clickWhenFound:false),"未定位到感知的审批卡片")
-          try capture("feed-card-source")
+          try require(try clickRenderedLabel(room,clickWhenFound:false),"归档原会话名称错误")
+          try require(try clickRenderedLabel(title,clickWhenFound:false),"未定位到来源卡片")
+          try capture(name+"-source")
           try await press("返回判断依据")
           try await press("查看业务查证")
-          try require(try clickRenderedLabel("APR_808",clickWhenFound:false),"业务记录与原卡片不一致")
-          try capture("feed-card-business")
+          try require(try clickRenderedLabel(entity,clickWhenFound:false),"业务记录与原卡片不一致")
+          try capture(name+"-business")
+          if argus {
+            window.setContentSize(NSSize(width:960,height:600))
+            try await settle()
+            try require(try clickRenderedLabel(entity,clickWhenFound:false),"窄窗丢失 MR 编号")
+            try capture(name+"-compact")
+          }
           return
         }
         if CommandLine.arguments[2] == "--approval-permissions" {
@@ -608,7 +619,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

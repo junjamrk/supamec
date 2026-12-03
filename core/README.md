@@ -213,3 +213,19 @@ npm run core:record-mr -- replay --config config.json --file private/review.json
 ```
 
 `record` 使用配置中本人启用的仓库与角色，创建只允许本人读写的文件，遇到同名文件会停止。原始响应只留在本地。断开业务端后仍可用同一配置运行 `replay`，比较两次返回的匹配数。要复验“我创建且正在等评审”的队列，将两条命令的 `--query` 都改为 `authored` 并选用另一份录制文件。
+
+## 从 Argus 自动修复卡片进入同一条 MR
+
+在启用了 `codebase-mr` 的项目条目中加入下列字段，并在同一份 `larkx` 配置里允许对应会话。两个 ID 分别使用当前 SDK 会话与机器人实际的十进制 ID。来源填本组织 Codebase 的 HTTPS origin，须与 MR 直链完全一致。
+
+```json
+{
+  "argusCard": {
+    "roomId": "222222",
+    "authorId": "333333",
+    "origin": "https://code.example.test"
+  }
+}
+```
+
+已授权卡片给出唯一直链时，Core 按项目与角色复核当前 MR，使用同一份评审时限约定。从 Pachat「个人提醒 → 查看判断依据」可打开有权限的原卡，再进入「查看业务查证」。服务端只返回标题时，Core 会提前查询本项目已经启用的角色队列；本人无需跟进时收件箱保持安静。

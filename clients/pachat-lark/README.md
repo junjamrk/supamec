@@ -113,3 +113,5 @@ node core/tools/eval/pachat-correction.ts "clients/pachat-lark/build-gallery/Pac
 原生回归可用已构建的 `--gallery` 可执行文件设置 `PACHAT_FEED_GALLERY`，通过 `PACHAT_FEED_PICTURES` 指定合成截图目录。先运行 `node --test --test-name-pattern='repairs a previously' core/test/feishu-read.test.ts`，用 `node --test --test-name-pattern='local-only SDK receipt' core/test/feishu-read.test.ts` 验证未确认消息的提示与恢复。再运行 `node --test --test-name-pattern='configured background' core/test/lark-approval.test.ts`。第二项实际打开卡片原文与对应审批记录。真实账号的临时归档对账与这两组截图分别留证。
 
 在原生后台感知验收中，`PACHAT_FEED_GALLERY` 指向 gallery 可执行文件。`PACHAT_FEED_TYPING=1` 让 `core/test/feishu-read.test.ts` 的待核验样本在普通聊天选字时恢复，校验焦点、草稿、选区、系统通知数和整窗像素。
+
+Argus 的原生走查使用 `PACHAT_ARGUS_GALLERY` 指向验收宿主可执行文件，`PACHAT_ARGUS_PICTURES` 指向已有的截图目录。在仓库根目录运行 `node --test --test-name-pattern='configured Argus.*card first' core/test/codebase-mr.test.ts`。宿主点击合成账号的原卡片及其业务查证，并在 960 × 600 pt 窗口核对同一 MR 编号。

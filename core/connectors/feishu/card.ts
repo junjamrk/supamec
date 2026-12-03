@@ -79,12 +79,15 @@ function inline(value: unknown, context: Context, depth = 0): Span[] {
 }
 
 function readCard(value: unknown): Obj | undefined {
-  let root = value
-  if (typeof root === 'string') {
-    try { root = JSON.parse(root) } catch { return }
+  const parse = (input: unknown) => {
+    if (typeof input !== 'string') return object(input)
+    try { return object(JSON.parse(input)) } catch { return undefined }
   }
-  const node = object(root)
-  if (node && (object(node.header) || object(node.body) || Array.isArray(node.elements))) return node
+  const visual = (node: Obj | undefined) =>
+    node && (object(node.header) || object(node.body) || Array.isArray(node.elements)) ? node : undefined
+  const root = parse(value)
+  // The SDK stores the visual card in one jsonCard envelope. Sibling action metadata is opaque.
+  return visual(root) ?? visual(parse(root?.jsonCard))
 }
 
 // Recover display strings from truncated transport JSON. Skip action metadata,

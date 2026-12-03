@@ -70,20 +70,27 @@ export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),
     platform:'feishu',tenant,nativeIdPrefix:'approval:',entityType:'lark.approval_task',projectField:'project',closedField:'closedForSelf',
     measures:{start:'startedAt',pending:'actionRequired'},predicate:{kind:'elapsed',anchor:'start'},requires:{pending:true}}))
   const feed=config.larkx
+  const cardAccount=(card:{roomId:string,authorId:string})=>{
+    if (!feed || (feed.roomIds!=='all' && !feed.roomIds.includes(card.roomId))) throw Error('Card binding requires a configured Feishu room')
+    const ref=(kind:'conversation'|'participant',nativeId:string)=>formatRef({platform:'feishu',tenant,kind,nativeId})
+    return {connector:'larkx',sessionOwner:ref('participant',feed.userId),stream:ref('conversation',card.roomId),author:ref('participant',card.authorId)}
+  }
+  const routes=enabledSources.flatMap(s=>s.cardRoutes ?? [])
   const cardBindings:CardWatchBinding[]=config.projects.flatMap(({card},i)=>{
     if (!card) return []
-    if (!feed || (feed.roomIds!=='all' && !feed.roomIds.includes(card.roomId))) throw Error('Card binding requires a configured Feishu room')
     const {query,...binding}=discoveryBindings[i]!
-    const ref=(kind:'conversation'|'participant',nativeId:string)=>formatRef({platform:'feishu',tenant,kind,nativeId})
-    return [{...binding,connector:'larkx',category:'approval',sessionOwner:ref('participant',feed.userId),
-      stream:ref('conversation',card.roomId),author:ref('participant',card.authorId),
+    return [{...binding,...cardAccount(card),category:'approval',
       origin:card.origin,pathname:card.pathname,parameter:card.parameter}]
   })
+  for(const route of routes){
+    const {query,...target}=route.binding
+    cardBindings.push({...target,...cardAccount(route),category:'mr',origin:route.origin,template:route.template})
+  }
   let connector:FeishuReadConnector|undefined
   if (feed) {
     const {home,python,...scope}=feed
     const client=feedClient ?? readTransport({account:feed.account,home,python})
-    connector=new FeishuReadConnector(tenant,scope,client,lease,config.projects.flatMap(p=>p.card ? [p.card.authorId] : []))
+    connector=new FeishuReadConnector(tenant,scope,client,lease,[...config.projects.flatMap(p=>p.card ? [p.card.authorId] : []),...routes.map(r=>r.authorId)])
   }
   return createEngine({clock,dbPath:join(directory,'approvals.sqlite'),apiPort:config.port,connectors:connector ? {larkx:connector} : {},capabilities:[],
     personalAccess:{owner,token,messages:connector && {

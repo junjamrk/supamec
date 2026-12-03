@@ -33,6 +33,9 @@ const discoveryMigration={id:'015-private-discovery',dependsOn:['009-watch'],sql
   CREATE TABLE private_discovery_members(binding TEXT NOT NULL,owner TEXT NOT NULL,project TEXT NOT NULL,entity TEXT NOT NULL,
     listed INTEGER NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(binding,owner,project,entity));`}
 
+const discoveryHints={id:'016-discovery-hints',dependsOn:[discoveryMigration.id],sql:`
+  CREATE TABLE private_discovery_hints(owner TEXT NOT NULL,binding TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(owner,binding));`}
+
 export class Store {
   private db: DatabaseSync
   readonly personal: PersonalAgent
@@ -40,7 +43,7 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,...personalMigrations])
       this.personal = new PersonalAgent(this.db)
       this.archive = new MessageArchive(this.db)
     } catch (error) { this.db.close(); throw error }
@@ -48,6 +51,15 @@ export class Store {
   // A private source permanently marks this database, including across config changes and restarts.
   protectArchive() { this.db.exec('CREATE TABLE IF NOT EXISTS private_source_archive (reserved INTEGER)') }
   privateArchive() { return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_source_archive'").get() }
+  hintDiscovery(owner:string,binding:string) {
+    this.db.prepare('INSERT INTO private_discovery_hints VALUES(?,?,1) ON CONFLICT(owner,binding) DO UPDATE SET revision=revision+1').run(owner,binding)
+  }
+  discoveryHint(owner:string,binding:string) {
+    return this.db.prepare('SELECT revision FROM private_discovery_hints WHERE owner=? AND binding=?').get(owner,binding)?.revision as number|undefined
+  }
+  acknowledgeDiscovery(owner:string,binding:string,revision:number) {
+    this.db.prepare('DELETE FROM private_discovery_hints WHERE owner=? AND binding=? AND revision=?').run(owner,binding,revision)
+  }
   close() { this.db.close() }
   transaction<T>(body: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')

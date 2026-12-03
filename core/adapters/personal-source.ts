@@ -21,6 +21,7 @@ export interface SourcePackage {
   capability:Capability
   documents:ProjectDocument[]
   bindings:DiscoveryWatchBinding[]
+  cardRoutes?: {binding:DiscoveryWatchBinding,roomId:string,authorId:string,origin:string,template:'argus.autofix-mr-card'}[]
   accountKey:string
 }
 export interface SourceRegistration {
@@ -46,6 +47,7 @@ export function installSources(entries:z.infer<typeof sourceEntry>[],registry:re
         !descriptor.lookupRoutes?.some(r=>r.platform===b.platform && r.tenant===b.tenant &&
           r.nativeIdPrefix===b.nativeIdPrefix && r.entityType===b.entityType))throw Error('Invalid capability binding')
     }
+    if (result.cardRoutes?.some(route=>!result.bindings.includes(route.binding))) throw Error('Unregistered card target')
     return {enabled:entry.enabled,...result}
   })
 }

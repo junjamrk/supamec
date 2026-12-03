@@ -7,7 +7,7 @@ import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { OnArchivedChange } from '../sources.ts'
 import type { SourceSnapshot, Watch } from './decide.ts'
-import { recognizeCard, projectObservation } from './card-input.ts'
+import { isArgusSummary,recognizeCard, projectObservation } from './card-input.ts'
 import { privateReadId } from '../capability-evidence.ts'
 
 const name = z.string().trim().min(1)
@@ -22,7 +22,11 @@ const schema = z.object({
     z.object({kind:z.literal('elapsed'),anchor:field}).strict(), z.object({kind:z.literal('assignee')}).strict(),
   ]), requires: z.record(field,measure),
 }).strict()
-export type CardWatchBinding = z.infer<typeof schema>
+const argusSchema = schema.omit({pathname:true,parameter:true}).extend({
+  template: z.literal('argus.autofix-mr-card'), category:z.literal('mr'),
+}).strict()
+const cardSchema = z.union([schema,argusSchema])
+export type CardWatchBinding = z.infer<typeof cardSchema>
 const discoverySchema=schema.omit({connector:true,sessionOwner:true,stream:true,author:true,origin:true,pathname:true,parameter:true,category:true})
   .extend({query:name}).strict()
 export type DiscoveryWatchBinding=z.infer<typeof discoverySchema>
@@ -32,6 +36,8 @@ const digest = (parts: unknown) => createHash('sha256').update(JSON.stringify(pa
 export class CardSource {
   private bindings = new Map<string, CardWatchBinding>()
   private discoveries = new Map<string,DiscoveryWatchBinding>()
+  private summaryDiscovery=new Map<CardWatchBinding,string>()
+  private wakeDiscovery=new Map<string,()=>void>()
   private issues=new Map<string,{source:string,kind:ObservationError['kind'],title?:{zh:string,en:string},scope?:string}>()
   discoveryIssues() {
     return [...new Map([...this.issues.values()].map(i=>[JSON.stringify([i.source,i.kind,i.scope]),i])).values()]
@@ -51,11 +57,11 @@ export class CardSource {
     this.clock = clock
     const goals = new Set<string>()
     for (const input of inputs) {
-      const binding = schema.parse(input)
+      const binding = cardSchema.parse(input)
       const endpoint = new URL(binding.origin)
       const members = [binding.sessionOwner,binding.stream,binding.author].map(parseRef)
       if (!Object.hasOwn(connectors,binding.connector) || endpoint.protocol !== 'https:' || endpoint.origin !== binding.origin ||
-          !/^\/(?:[A-Za-z0-9_~-]+\/?)*$/u.test(binding.pathname) || !/^[A-Za-z0-9_-]+$/u.test(binding.parameter) ||
+          ('pathname' in binding && (!/^\/(?:[A-Za-z0-9_~-]+\/?)*$/u.test(binding.pathname) || !/^[A-Za-z0-9_-]+$/u.test(binding.parameter))) ||
           members.some(m => m.platform !== members[0]!.platform || m.tenant !== members[0]!.tenant) ||
           [binding.sessionOwner,binding.stream,binding.author].some((ref,i) => formatRef(members[i]!) !== ref)) {
         throw Error('Invalid card source scope or endpoint')
@@ -82,7 +88,11 @@ export class CardSource {
       if (registered.has(match(binding)) || [...this.bindings.values()].some(b=>match(b)===match(binding) && rule(b)!==rule(binding)))
         throw Error('Ambiguous discovery watch binding')
       registered.add(match(binding))
-      this.discoveries.set(digest([match(binding),rule(binding),binding.query]),binding)
+      const version=digest([match(binding),rule(binding),binding.query])
+      this.discoveries.set(version,binding)
+      for(const card of this.bindings.values()){
+        if('template' in card && match(card)===match(binding))this.summaryDiscovery.set(card,version)
+      }
     }
   }
   async discover(stopped:()=>boolean,onError:(error:unknown)=>void,versions:ReadonlySet<string>) {
@@ -126,21 +136,37 @@ export class CardSource {
       if(!Number.isSafeInteger(ms) || ms<=0 || ms>2_147_483_647)throw Error('Invalid discovery interval')
       const versions=new Set([id])
       let cancel:(()=>void)|undefined,running:Promise<void>|undefined
+      let cancelHint:(()=>void)|undefined,nextHintAt=0
+      const poke=()=>{
+        if(stopped || running || cancelHint)return
+        cancelHint=this.clock.schedule(Math.max(250,nextHintAt-this.clock.now().getTime()),async()=>{
+          cancelHint=undefined
+          if(this.store.discoveryHint(this.owner,id)===undefined)return
+          nextHintAt=this.clock.now().getTime()+30_000
+          await refresh()
+        })
+      }
       const refresh=()=>{
         if(stopped)return Promise.resolve()
         if(!running){
-          cancel?.()
+          cancel?.();cancelHint?.();cancelHint=undefined
+          const revision=this.store.discoveryHint(this.owner,id)
           const started=this.clock.now().getTime()
           running=this.discover(()=>stopped,onError,versions).finally(()=>{
             running=undefined
+            if(stopped)return
+            if(revision!==undefined && !this.issues.has(id))this.store.acknowledgeDiscovery(this.owner,id,revision)
+            const outstanding=this.store.discoveryHint(this.owner,id)
+            if(outstanding!==undefined && outstanding!==revision)poke()
             const elapsed=this.clock.now().getTime()-started
             const slow=query?.slowScanMs!==undefined && elapsed>query.slowScanMs
-            if(!stopped)cancel=this.clock.schedule(slow ? Math.min(2_147_483_647,2*ms) : ms,refresh)
+            cancel=this.clock.schedule(slow ? Math.min(2_147_483_647,2*ms) : ms,refresh)
           })
         }
         return running
       }
-      return {refresh,async stop(){cancel?.();await running}}
+      this.wakeDiscovery.set(id,poke)
+      return {refresh,async stop(){cancel?.();cancelHint?.();await running}}
     })
     return {async refresh(){for(const job of jobs)await job.refresh()},
       async stop(){stopped=true;await Promise.all(jobs.map(job=>job.stop()))}}
@@ -151,15 +177,26 @@ export class CardSource {
     for (const [version, binding] of this.bindings) {
       if (source !== binding.connector || sessionOwner !== binding.sessionOwner) continue
       const id = recognizeCard(row,binding)
-      if (id === null) continue
+      if (id === null) {
+        const discovery=this.summaryDiscovery.get(binding)
+        if (discovery && isArgusSummary(row,binding)) {
+          this.store.hintDiscovery(this.owner,discovery)
+          this.wakeDiscovery.get(discovery)?.()
+        }
+        continue
+      }
       const entity = formatRef({platform:binding.platform,tenant:binding.tenant,kind:'entity',nativeId:binding.nativeIdPrefix + id})
       const signal: CardSignal = {id:'signal/'+digest([row.id,'notification',entity]),events:[row.id],entityKey:entity,
-        kind:'notification',category:binding.category,via:{recognizer:'card-url-v1'},occurredAt:row.occurredAt}
+        kind:'notification',category:binding.category,via:{recognizer:'template' in binding ? binding.template : 'card-url-v1'},occurredAt:row.occurredAt}
       this.store.recordCardSignal(signal,new Date(at).toISOString())
       const watchId = 'card/' + digest([this.owner,binding.project,binding.subject,entity])
       const existing = this.store.personal.watch(watchId)
       if (existing) {
         if (existing.cardBinding === version) this.store.personal.signal(watchId,row.id,at)
+        else if ('template' in binding && existing.discoveryBinding && this.summaryDiscovery.get(binding)===existing.discoveryBinding) {
+          // An independently enrolled business Watch may recheck. Its evidence stays in that account.
+          this.store.personal.signal(watchId,signal.id,at)
+        }
       } else {
         this.store.personal.create({id:watchId,owner:this.owner,project:binding.project,subject:binding.subject,entity,
           predicate:binding.predicate,requires:binding.requires,goalRef:row.id,cardBinding:version},at)

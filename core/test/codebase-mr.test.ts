@@ -247,3 +247,99 @@ it('schedules each registered personal discovery at its declared cadence and ref
   await clock.advanceBy(hour/2);assert.deepEqual(queryCount(),[8,4])
   await clock.advanceBy(hour/2);assert.deepEqual(queryCount(),[10,5])
 })
+for(const arrival of ['card first','discovery first','summary with role','summary without role'] as const) {
+  it('joins the configured Argus source and MR discovery: '+arrival,async t=>{
+    const request=await loopbackClient(t), signed=fixtureDocument(t,48,true)
+    const agreement={repository:signed.repository,path:'发布约定.md',refspec:'refs/heads/project',ref:'reviews',heading:'灰度观察',field:'观察期',signers:signed.publicKeys}
+    const root=mkdtempSync(join(tmpdir(),'argus-host-')),token='fixture'
+    const argusCard={roomId:'222222',authorId:'333333',origin:'https://code.example.test'}
+    const larkx={account:'fixture',userId:'111111',region:'feishu',home:'/unused',python:'/unused',roomIds:[argusCard.roomId]}
+    const configured={owner,profile:'work',appId:'cli_fixture',openId:'ou_fixture',tenant:'work',stateDirectory:root,port:0,larkx,
+      discoveryIntervalMs:7*24*hour,capabilities:[{name:'codebase-mr',version:'1',settings:{userId:'10',tenantId:'0'},
+        projects:[{project,repositories:[repository],review:agreement,argusCard}]}]}
+    const business=fixture()
+    const summary=arrival.startsWith('summary'), cardFirst=arrival==='card first'
+    let hasCard=arrival!=='discovery first',listed=arrival==='discovery first',member=larkx.userId
+    let searches=0
+    if(arrival==='summary without role')business.state.current=false
+    const read:MRTransport=async c=>{
+      if(c.kind==='search'){searches++;if(!listed)return {merge_requests:[],next_page_token:null}}
+      return business.read(c)
+    }
+    const title='Argus 自动修复 MR 待合入提醒',link=argusCard.origin+'/demo/work/merge_requests/17'
+    const visual={header:{title:{content:title}},body:{elements:[{tag:'action',property:{actions:[{tag:'button',
+      property:{actionType:'link',text:{content:'查看 MR'},actions:[{type:'open_url',action:{url:link}}]}}]}}]}}
+    const msg={msg_id:'444444',chat_id:argusCard.roomId,from_id:argusCard.authorId,msg_type_name:'CARD',position:1,
+      scope:'',anchor:'',create_time:start/1000,content:'[卡片] '+title,...(summary ? {} : {content_data:{jsonCard:JSON.stringify(visual)}})}
+    const rows=summary ? [msg,{...msg,msg_id:'444445',position:2}] : [msg]
+    const feed:import('../connectors/feishu/connector.ts').FeedClient={me:async()=>({account:'fixture',userId:member,region:'feishu',hasLogin:true}),
+      chats:async()=>[{chatId:argusCard.roomId,name:'代码评审',type:2,lastPosition:hasCard?rows.length:0}],
+      history:async(_room,range)=>!hasCard ? [] : range?.start===undefined ? rows.slice(-1) : rows.slice(range.start-1,range.start-1+(range.count??1)),messages:async()=>[],
+      async *listen({signal}={}) {if(!signal?.aborted)await new Promise<void>(r=>signal?.addEventListener('abort',()=>r(),{once:true}))}}
+    let clock=new VirtualClock(start+47*hour)
+    const open=()=>createPersonalHost(configured,{token,clock,registry:[codebaseSource(read)],feedClient:feed,lease:()=>()=>{}})
+    const invalid={...configured,larkx:{...larkx,roomIds:['222223']}}
+    assert.throws(()=>createPersonalHost(invalid,{token,registry:[codebaseSource(read)]}),/configured Feishu room/)
+    let engine=open(),url=await engine.start()
+    t.after(async()=>{await engine.stop();rmSync(root,{recursive:true,force:true})})
+    const headers={'X-AIU-Token':token}
+    const get=(path:string)=>request(url+path,{headers})
+    const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json())
+    async function settle(){
+      for(let i=0;i<300;i++){
+        await new Promise<void>(r=>setImmediate(r));await clock.advanceBy(0)
+        const status=await (await get('/api/account/feed')).json() as {sources:{ready:boolean}[]}
+        if(status.sources[0]?.ready && (summary || business.calls.some(c=>c.kind==='mr')))return
+      }
+      assert.fail('Feishu feed or independently checked MR was not ready')
+    }
+    await settle()
+    assert.equal((await inbox()).items.length,0)
+    if(summary){
+      assert.equal(searches,1)
+      listed=true
+      await clock.advanceBy(250)
+      assert.equal(searches,2,'two distinct title-only messages coalesce into one scoped business discovery')
+      const check=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'),{readOnly:true})
+      try {
+        assert.equal(check.prepare('SELECT count(*) AS n FROM signals').get()?.n,0)
+        assert.equal(check.prepare('SELECT count(*) AS n FROM private_discovery_hints').get()?.n,0)
+        assert.equal(check.prepare('SELECT count(*) AS n FROM watches').get()?.n,arrival==='summary with role'?1:0)
+      }finally{check.close()}
+    }
+    await engine.stop()
+    hasCard=true;listed=true;clock=new VirtualClock(start+48*hour);engine=open();url=await engine.start()
+    await settle()
+    await engine.personalInputs.refreshDiscovery();await clock.advanceBy(0)
+    const notices=(await inbox()).items
+    if(arrival==='summary without role'){
+      assert.equal(notices.length,0)
+      return
+    }
+    assert.equal(notices.length,1)
+    const detail=personalDecisionResponse.parse(await (await get('/api/decisions/'+notices[0]!.decisionId)).json())
+    assert.deepEqual(detail.knowledgeRefs,[project+'/合并请求评审时限@1'])
+    assert.equal(!!detail.messageAnchors?.some(a=>a.event.endsWith('/444444')),cardFirst)
+    const endpoint='/api/decisions/'+detail.id+'/observations/'+detail.observationRef!.split('/').at(-1)
+    const evidence=observationDetail.parse(await (await get(endpoint)).json())
+    assert.equal(evidence.entity,key);assert.equal(evidence.capability,'codebase-mr')
+    const db=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'),{readOnly:true})
+    try {
+      assert.equal(db.prepare('SELECT count(*) AS n FROM watches').get()?.n,1)
+      const signalRow=db.prepare('SELECT data FROM signals WHERE entity_key=?').get(key)
+      if(summary)assert.equal(signalRow,undefined)
+      else{
+        const signal=JSON.parse(String(signalRow?.data))
+        assert.equal(signal.via.recognizer,'argus.autofix-mr-card')
+        assert.equal(signal.category,'mr');assert.equal(signal.entityKey,key)
+      }
+      assert.equal(db.prepare('SELECT count(*) AS n FROM watch_owner_outputs').get()?.n,1)
+    }finally{db.close()}
+    const gallery=process.env.PACHAT_ARGUS_GALLERY,pictures=process.env.PACHAT_ARGUS_PICTURES
+    if(cardFirst && gallery && pictures)await promisify(execFile)(gallery,[pictures,'--argus-card',url],{
+      env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+    member='666666'
+    assert.equal((await get(endpoint)).status,cardFirst?404:200)
+    business.state.visible=false;assert.equal((await get(endpoint)).status,404)
+  })
+}

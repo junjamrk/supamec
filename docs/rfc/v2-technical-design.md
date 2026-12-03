@@ -974,7 +974,7 @@ flowchart LR
 
 - 发现有两条。review 列出等我评审的，authored 列出我创建的。单实体用 mr。
 - 轮到谁。待我评审时 waitingOn 为 me。我创建的 MR 在等别人评审时 waitingOn 为 other，产生 `waiting_other` 义务。
-- Argus 自动修复 MR 的提醒卡由识别器抽出 `repo!iid`，和这里的实体键对齐。
+- 已绑定的 Argus 机器人在指定会话发送「Argus 自动修复 MR 待合入提醒」时，有唯一可查的项目 MR 直链就抽取 `repo!iid`。只有标题时唤醒绑定的 Codebase 发现查询，再由业务源独立确认当前责任。
 - 新鲜度。待我评审 15 分钟，我创建的 30 分钟。已合入 7 天，已关闭 1 天。
 
 **C6 已接入个人宿主的路径**
@@ -998,6 +998,27 @@ flowchart LR
 `core:personal` 读取配置中显式启用的能力。每项配置固定适配器版本和项目；C6 再固定 Codebase 的用户 ID、租户 ID、仓库路径与仓库 ID。宿主在组装时核对能力声明中的项目、实体、发现查询、证据契约与实体路由。停用配置并重启后，旧数据库保留，收件箱和旧证据 URL 根据当前启用状态重新授权。飞书审批与 Codebase 的只读子进程共用 3 个执行槽。后续适配器可参照 `core/adapters/codebase-source.ts`，在 `installed.ts` 登记工厂。
 
 review 使用 `--reviewer @me`，authored 使用 `--author @me`，两者限定仓库和未关闭状态。旧 Spy 录制器的三条只读命令和仓库、正整数、游标语法是实现起点。新路径调用 `mr reviewer list --with-pending-effective-approver true` 读取每人的 `PendingEffectiveApprover`。当前账号待评审时，`waitingOn=me`；作者是本人、本人当前无需评审且有其他人待评审时，`waitingOn=other`。缺失所需标记、名单重复、账号切换或两次单据读取之间发生修订时，此次查证失败。身份按精确 ID 核对。两类关注分别读取自己的约定。首版时限从 MR 创建时间计算，适用于“创建满若干小时且仍待评审”的约定。按邀请时间计时需要单独的契约与测试。
+
+**Argus 卡片和业务查询如何汇合。** 每个项目可在 MR 能力上配置 Argus 会话 ID、机器人 ID 和 Codebase 的 HTTPS 来源。宿主将它们绑定到已启用的仓库、角色与签名约定。飞书服务端返回的卡片和 Codebase 查询遵循下图。
+
+```mermaid
+flowchart TD
+  A["已授权会话、机器人及已知 Argus 标题"] --> B{"卡片提供的内容"}
+  B -->|"唯一的本仓库 MR 直链"| C["从可见按钮提取 repo!iid"]
+  B -->|"只有标题"| H["记录本人和查询绑定，合并短时间内的唤醒"]
+  B -->|"链接冲突或模板不符"| X["结束本次识别"]
+  H --> S["查询绑定仓库的评审或作者队列"]
+  C --> W["按本人、项目、角色主题、实体归并 Watch"]
+  S -->|"当前业务记录证实责任"| W
+  S -->|"当前无需本人跟进"| Z["保持安静"]
+  W --> K["读取有效项目约定，到点重查 MR 与评审人"]
+  K --> UI["Pachat 个人提醒及原生业务查证右栏"]
+  C -. "原卡先建 Watch 且仍可读" .-> MSG["从判断依据回到飞书原文"]
+```
+
+SDK 的 `jsonCard` 可把可见卡片包装为一层 JSON 字符串。归一化器沿用原有按钮和正文解析，只检查视觉结构。直接链接必须属于配置中的仓库，同一张卡出现不同 MR 时放弃识别。只有标题时，Core 在归档事务内记录查询请求，提交后等待 250 ms 合并同批事件。连续的卡片唤醒对同一绑定至少间隔 30 秒；扫描期间的新请求保留到下一次，失败请求在后续扫描或重启后复查。标题路径的判断只引用 Codebase 独立发现的证据。原卡先建关注时，原文右栏按当前飞书权限读取；业务查询先建关注时，后来的卡片只触发复查。
+
+2026-12-04 对原 gold 引用的两条消息逐条核对。旧 Spy 私有镜像的两张完整卡片各有三个可见链接，均提取到同一个 MR 键。当前飞书历史按原消息 ID、会话和位置读回时，两张都只有标题；此时只触发项目查询。独立读 Codebase 时，该 MR 既未轮到本人评审，也未满足本人作为作者等待他人评审的条件。谁负责手动合入仍待责任来源确认。已观察到的合入方式、自动合入开关和历史合入人都不足以证明当前被指派的合入人。正式原生宿主另用合成账户走通原卡片、业务证据和窄窗，真实消息内容只用于本机核验。
 
 Pachat 从通用证据契约读取编号、状态、待我评审、我正在等评审和创建时间。已有的右栏、返回键与文档原文视图负责展示。固定窗口操作与配对消融见执行计划 C6。D4 继续负责将这些观测归并成长期可对账的义务。
 
@@ -1129,7 +1150,7 @@ P1 的识别器如下。每个识别器在 A3 生成的脱敏样本上有命中�
 | bytesoc.risk-card | 安全中心风险推送 | security，ByteSOC 风险 id，active，截止时间，严重度 |
 | security-fde.risk-card | FDE 风险卡 | security，风险 id，active |
 | oncall.flow-card | ByteOncall 工单卡 | oncall，flow id，active |
-| argus.autofix-mr-card | Argus 自动修复 MR 待合入 | mr，`repo!iid`，active |
+| argus.autofix-mr-card | 已绑定会话与机器人，精确匹配 Argus 待合入标题 | 有唯一 MR 直链时产出 mr 与 `repo!iid`。仅有标题时唤醒项目发现查询。状态及责任由 Codebase 查证 |
 | codebase.mr-card | 评审请求、合入通知 | mr，`repo!iid`，active 或 terminal |
 | scm.build-card | 构建失败或成功 | build，`repo@version`，terminal，并把仓库加入关注列表 |
 | alert.recovered-card | 已恢复的监控告警 | noise |
