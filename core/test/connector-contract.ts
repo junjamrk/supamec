@@ -15,8 +15,9 @@ export interface ContractScenario {
   tickToFirst: number
   tickToRest: number
 }
-export function runConnectorContract(name: string, factory: () => ContractScenario | Promise<ContractScenario>) {
-  describe(name, { timeout: 5000 }, () => {
+type ReadScenario=Pick<ContractScenario,'connector'|'advanceBy'|'tickToFirst'|'tickToRest'|'pageStream'|'window'|'gap'>
+export function runReadConnectorContract(name:string,factory:()=>ReadScenario|Promise<ReadScenario>) {
+  describe(name, {timeout:5000},()=>{
     it('keeps the identity stable and enumerates multiple stream pages', async () => {
       const { connector } = await factory()
       const first = await connector.me()
@@ -30,6 +31,27 @@ export function runConnectorContract(name: string, factory: () => ContractScenar
       assert.ok(next.items.every(ref => !page.items.includes(ref)))
       for (const ref of page.items) assert.ok(probeSchema.safeParse(await connector.probe(ref)).success)
     })
+    it('paginates a closed history window and reports its gap', async () => {
+      const { connector, pageStream, window, gap, advanceBy, tickToFirst, tickToRest } = await factory()
+      await advanceBy(tickToFirst + tickToRest)
+      const ids: Ref[] = [], gaps: Gap[] = []
+      let page: string | undefined, pages = 0
+      do {
+        const result = await connector.backfill(pageStream, window.from, window.to, page)
+        ids.push(...result.items.map(row => row.id))
+        gaps.push(...result.gaps)
+        page = result.next
+        pages++
+      } while (page)
+      assert.ok(pages > 1)
+      assert.deepEqual(ids, window.ids)
+      assert.ok(gaps.some(g => g.from === gap.from && g.to === gap.to && g.reason === gap.reason))
+    })
+  })
+}
+export function runConnectorContract(name: string, factory: () => ContractScenario | Promise<ContractScenario>) {
+  runReadConnectorContract(name+' reads',factory)
+  describe(name, { timeout: 5000 }, () => {
     it('waits for event time, preserves order and resumes strictly after a cursor', async () => {
       const { connector, advanceBy, events, tickToFirst, tickToRest } = await factory()
       const firstReader = connector.watch()[Symbol.asyncIterator]()
@@ -50,22 +72,6 @@ export function runConnectorContract(name: string, factory: () => ContractScenar
         assert.deepEqual([item.value.id, item.value.occurredAt], [expected.id, expected.at])
       }
       await resumed.return?.()
-    })
-    it('paginates a closed history window and reports its gap', async () => {
-      const { connector, pageStream, window, gap, advanceBy, tickToFirst, tickToRest } = await factory()
-      await advanceBy(tickToFirst + tickToRest)
-      const ids: Ref[] = [], gaps: Gap[] = []
-      let page: string | undefined, pages = 0
-      do {
-        const result = await connector.backfill(pageStream, window.from, window.to, page)
-        ids.push(...result.items.map(row => row.id))
-        gaps.push(...result.gaps)
-        page = result.next
-        pages++
-      } while (page)
-      assert.ok(pages > 1)
-      assert.deepEqual(ids, window.ids)
-      assert.ok(gaps.some(g => g.from === gap.from && g.to === gap.to && g.reason === gap.reason))
     })
     it('applies a key once, streams its owner echo, reconciles and revokes', async () => {
       const { connector, pageStream, window } = await factory()

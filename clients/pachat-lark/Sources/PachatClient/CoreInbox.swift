@@ -22,6 +22,19 @@ struct SourceIssue: Decodable, Hashable {
   let title: EvidenceLabel?
   let kind: String
   let scope: String?
+  let openGaps: Int?
+  func summary(english:Bool) -> String {
+    switch kind {
+    case "feed_offline": return english ? "Live feed disconnected" : "实时采集已断开"
+    case "feed_catching_up": return english ? "Checking chat history" : "正在核对历史消息"
+    case "local_unverified": return english ? "Local messages await server verification" : "本地消息待服务端核对"
+    case "history_gap":
+      let count=openGaps ?? 1
+      return english ? "\(count) history \(count == 1 ? "gap" : "gaps") to recover" : "还有 \(count) 段历史待补"
+    case "auth_missing_scope": return (english ? "Read permission required " : "缺少读取权限 ") + (scope ?? "")
+    default: return english ? "Source unavailable" : "暂时无法查证"
+    }
+  }
 }
 struct CoreDecision: Decodable, Equatable {
   let id: Int

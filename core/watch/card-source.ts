@@ -189,6 +189,9 @@ export class CardSource {
     const label=snapshot && this.caps.recordLabel(binding.capability,binding.entityType,record.id)
     return snapshot && label ? {...snapshot,entityLabel:label} : snapshot
   }
+  async canReadSource(watch:Watch) {
+    try { return await this.authorized(watch,true) } catch { return false }
+  }
   async contextGrant(watch: Watch, stream: string) {
     const binding = this.binding(watch)
     if (!binding || !('connector' in binding) || binding.stream !== stream || !await this.authorized(watch,true)) return null

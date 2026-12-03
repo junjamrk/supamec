@@ -9,6 +9,7 @@ import type { Claim } from './knowledge/select.ts'
 import { CorrectionError } from './knowledge/correction.ts'
 import type { Clock } from './clock.ts'
 import { messageRefSchema, streamSchema } from './domain.ts'
+import { personalFeedStatusResponse } from './api-schemas.ts'
 import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
 import { observationDetail } from './capability-evidence.ts'
 import type { InboxEvents } from './notifications/events.ts'
@@ -17,6 +18,7 @@ import { ChatReadError, type AccountChats } from './adapters/account-chats.ts'
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
   accountChats?: AccountChats
+  feedStatus?: () => {name:string,link:string,ready:boolean,openGaps:number,localVerification:boolean}[]
   messages?: MessageAccess
   knowledge?: {
     canRead(claim: Claim): boolean
@@ -40,8 +42,9 @@ function respond(res: ServerResponse, status: number, value: unknown) {
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
   core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents): Promise<boolean> {
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
+  const feed = path.length===4 && path[2]==='account' && path[3]==='feed'
   const chats = path[2] === 'account' && path[3] === 'chats'
-  if (!context && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
+  if (!context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
@@ -49,6 +52,11 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     respond(res,403,{ error:'Forbidden' }); return true
   }
   const visible = (id: number) => messages?.decisionView(id)
+  if (feed) {
+    if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
+    else respond(res,200,personalFeedStatusResponse.parse({sources:access.feedStatus?.() ?? []}))
+    return true
+  }
   if (chats) {
     if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
     else if (path.length!==4 && !(path.length===6 && path[5]==='messages')) respond(res,404,{error:'Not found'})
@@ -175,9 +183,13 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       cursor = page.nextCursor
     } while (cursor)
     const shown = items.slice(0,limit)
-    const issues=messages?.discoveryIssues()
+    const issues=[...(messages?.discoveryIssues() ?? [])]
+    const feedIssues=(access.feedStatus?.() ?? []).flatMap(status=>{
+      const kind=status.link!=='online' ? 'feed_offline' : !status.ready ? 'feed_catching_up' : status.localVerification ? 'local_unverified' : status.openGaps ? 'history_gap' : null
+      return kind ? [{source:status.name,title:{zh:'飞书会话',en:'Feishu chats'},kind,...(status.openGaps && {openGaps:status.openGaps})}] : []
+    })
     respond(res,200,personalInboxResponse.parse({ items:shown, nextCursor:shown.at(-1)?.id ?? after, hasMore:items.length > limit,
-      sourceIssues:issues?.length?issues:undefined })); return true
+      sourceIssues:issues.length || feedIssues.length ? [...issues,...feedIssues] : undefined })); return true
   }
   respond(res,404,{ error:'Not found' }); return true
 }

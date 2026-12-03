@@ -388,13 +388,56 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--approval-permissions"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
         window.makeKeyAndOrderFront(nil)
         try await settle()
         try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
+        if ["--feed-coverage","--feed-unverified"].contains(CommandLine.arguments[2]) {
+          let local=CommandLine.arguments[2]=="--feed-unverified"
+          let label=local ? "本地消息待服务端核对" : "段历史待补"
+          workspace.startReceipts { _ in }
+          var visible=false
+          for _ in 0..<12 {
+            visible=try clickRenderedLabel(label,clickWhenFound:false)
+            if visible { break }
+            try await Task.sleep(nanoseconds:250_000_000)
+          }
+          try require(visible,"未显示飞书历史缺口")
+          try require(try !clickRenderedLabel("暂无个人提醒",clickWhenFound:false),"将缺口误报为空收件箱")
+          try capture(local ? "feed-local-unverified" : "feed-gap")
+          window.setContentSize(NSSize(width:960,height:600))
+          try await settle()
+          try require(try clickRenderedLabel(label,clickWhenFound:false),"窄窗未完整显示来源状态")
+          try capture(local ? "feed-local-unverified-compact" : "feed-gap-compact")
+          try Data().write(to:path.appendingPathComponent("gap-visible"))
+          for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath:path.appendingPathComponent("repaired").path) { break }
+            try await Task.sleep(nanoseconds:100_000_000)
+          }
+          for _ in 0..<30 {
+            try await settle()
+            if try clickRenderedLabel("暂无个人提醒",clickWhenFound:false) { break }
+          }
+          try require(try !clickRenderedLabel(label,clickWhenFound:false),"修复后缺口仍然可见")
+          try require(try clickRenderedLabel("暂无个人提醒",clickWhenFound:false),"修复后未恢复空收件箱")
+          try capture("feed-recovered")
+          return
+        }
+        if CommandLine.arguments[2]=="--feed-card" {
+          try await press("查看判断依据")
+          try await press("查看会话原文")
+          try require(try clickRenderedLabel("发布 A 工作群",clickWhenFound:false),"归档原会话名称错误")
+          try require(try clickRenderedLabel("合成审批卡片",clickWhenFound:false),"未定位到感知的审批卡片")
+          try capture("feed-card-source")
+          try await press("返回判断依据")
+          try await press("查看业务查证")
+          try require(try clickRenderedLabel("APR_808",clickWhenFound:false),"业务记录与原卡片不一致")
+          try capture("feed-card-business")
+          return
+        }
         if CommandLine.arguments[2] == "--approval-permissions" {
           var found=false
           for _ in 0..<12 {
@@ -490,7 +533,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

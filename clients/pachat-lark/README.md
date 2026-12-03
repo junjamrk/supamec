@@ -102,3 +102,10 @@ node core/tools/eval/pachat-correction.ts "clients/pachat-lark/build-gallery/Pac
 ```
 
 本人从上一次发布的私人提醒进入同项目的 48 小时约定，核对后手动改成 72 小时。同项目另一次发布已经安排 48 小时核验。测试重启 Core，在第 48、50、72 小时读取真正的私人收件箱，要求累计新提醒为 0、0、1。相同起始库的对照组保留 48 小时约定，三个时点的累计提醒为 1、1、1。再次重启更正组后仍为 1，历史约定可回读，依赖旧版本的人工草稿退回待复核。两组的起始库指纹、投递计数与外发检查记录于截图目录的 `result.json`。
+
+
+### 后台采集的可见状态
+
+配置了 Core 的 `larkx` 来源时，个人提醒会使用原有的状态行显示后台断开、正在核对历史、尚待回补的区间数，或「本地消息待服务端核对」；正常时自动收起。提醒中的原会话、业务查证和知识版本继续在同一右栏打开。生产配置见仓库的 `core/README.md`。
+
+原生回归可用已构建的 `--gallery` 可执行文件设置 `PACHAT_FEED_GALLERY`，通过 `PACHAT_FEED_PICTURES` 指定合成截图目录。先运行 `node --test --test-name-pattern='repairs a previously' core/test/feishu-read.test.ts`，用 `node --test --test-name-pattern='local-only SDK receipt' core/test/feishu-read.test.ts` 验证未确认消息的提示与恢复。再运行 `node --test --test-name-pattern='configured background' core/test/lark-approval.test.ts`。第二项实际打开卡片原文与对应审批记录。真实账号的临时归档对账与这两组截图分别留证。

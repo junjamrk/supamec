@@ -199,3 +199,90 @@ it('discovers an approval with no chat, applies the signed deadline, and display
   assert.equal((await inbox()).sourceIssues,undefined)
   assert.equal((await inbox()).items.length,1)
 })
+
+it('changes actual delivery time through the configured background Feishu card feed when the owner corrects a signed agreement',async t=>{
+  const request=await loopbackClient(t),{input,cleanup}=hostConfig(t)
+  const card={roomId:'222222',authorId:'333333',origin:'https://cases.example.test',pathname:'/approval/detail',parameter:'instance_code'}
+  const larkx={account:'fixture',userId:'111111',region:'feishu',home:'/unused',python:'/unused',roomIds:[card.roomId]}
+  const href=card.origin+card.pathname+'?instance_code=APR_808'
+  const msg={msg_id:'444444',chat_id:card.roomId,from_id:card.authorId,sender_name:'审批助手',msg_type_name:'CARD',position:1,scope:'',anchor:'',
+    create_time:start/1000,content:'[卡片] 合成审批卡片',content_data:{elements:[{tag:'button',text:{tag:'plain_text',content:'查看'},url:href}]}}
+  t.after(cleanup)
+  async function run(corrected:boolean) {
+    const {state,query,calls}=fixture()
+    state.listed=false
+    let currentUser=larkx.userId
+    const sdk:import('../connectors/feishu/connector.ts').FeedClient={
+      me:async()=>({account:larkx.account,userId:currentUser,region:'feishu',hasLogin:true}),
+      chats:async()=>[{chatId:card.roomId,name:"发布 A 工作群",type:2,lastPosition:1}],
+      history:async()=>[msg],messages:async()=>[],
+      async *listen({signal}={}) {if(!signal?.aborted)await new Promise<void>(r=>signal?.addEventListener('abort',()=>r(),{once:true}))},
+    }
+    const root=mkdtempSync(join(tmpdir(),'feishu-card-pair-')), token='fixture'
+    const configured={...input,stateDirectory:root,larkx,projects:input.projects.map(p=>({...p,card}))}
+    let clock=new VirtualClock(start+47*h)
+    const open=()=>approvalEngine(configured,token,clock,query,undefined,sdk,()=>()=>{})
+    let engine=open(),url=await engine.start()
+    const headers={'X-AIU-Token':token}
+    const get=async(path:string)=>(await request(url+path,{headers})).json()
+    const inbox=async()=>personalInboxResponse.parse(await get('/api/notifications'))
+    async function settle() {
+      for(let n=0;n<300;n++){
+        await new Promise<void>(r=>setImmediate(r))
+        await clock.advanceBy(0)
+        const result=await get('/api/account/feed') as {sources:{ready:boolean}[]}
+        if(result.sources[0]?.ready && calls.some(c=>c.kind==='instance'))return
+      }
+      assert.fail('The background card did not reach the business read')
+    }
+    try {
+      await settle()
+      assert.equal((await inbox()).items.length,0)
+      if(corrected){
+        const response=await request(url+'/api/knowledge/'+encodeURIComponent('发布 A/审批提醒时限')+'/revisions',
+          {method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({
+            requestId:'00000000-0000-4000-8000-000000000042',baseRevision:1,value:String(72*h)})})
+        assert.equal(response.status,200)
+      }
+      const counts:number[]=[]
+      for(const hour of [48,50,72]){
+        await engine.stop();clock=new VirtualClock(start+hour*h);engine=open();url=await engine.start()
+        await settle()
+        counts.push((await inbox()).items.length)
+      }
+      const receipt=(await inbox()).items[0]!
+      const decision=personalDecisionResponse.parse(await get('/api/decisions/'+receipt.decisionId))
+      assert.ok(decision.messageAnchors?.some(a=>a.event.endsWith('/444444')))
+      assert.deepEqual(decision.knowledgeRefs,['发布 A/审批提醒时限@'+(corrected?2:1)])
+      assert.equal(decision.asOf,start+(corrected?72:48)*h)
+      if(corrected && process.env.PACHAT_FEED_GALLERY){
+        const destination=process.env.PACHAT_FEED_PICTURES ?? tmpdir()
+        mkdirSync(destination,{recursive:true})
+        const pictures=mkdtempSync(join(destination,'card-'))
+        await promisify(execFile)(process.env.PACHAT_FEED_GALLERY,[pictures,'--feed-card',url],
+          {env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+        t.diagnostic('Pachat background card: '+pictures)
+      }
+      const anchor=decision.messageAnchors![0]!
+      const route='/api/conversations/'+encodeURIComponent(anchor.stream)+'/context?'+new URLSearchParams({event:anchor.event,decision:String(receipt.decisionId)})
+      assert.equal((await request(url+route,{headers})).status,200)
+      const priorHistory=sdk.history
+      for (const replacement of [{...msg,content:'已更正的正文'},{...msg,msg_type_name:'RECALL'}]) {
+        sdk.history=async(_room,range)=>range?.start ? [replacement] : [msg]
+        const withdrawn=personalDecisionResponse.parse(await get('/api/decisions/'+receipt.decisionId))
+        assert.deepEqual(withdrawn.messageAnchors ?? [],[])
+        assert.equal((await request(url+route,{headers})).status,404)
+      }
+      sdk.history=priorHistory
+      currentUser='999999'
+      assert.deepEqual((await inbox()).items,[])
+      return counts
+    }finally{await engine.stop();rmSync(root,{force:true,recursive:true})}
+  }
+  const control=await run(false),corrected=await run(true)
+  assert.deepEqual(control,[1,1,1]);assert.deepEqual(corrected,[0,0,1])
+  if(process.env.FEISHU_FEED_PAIR_REPORT)writeFileSync(process.env.FEISHU_FEED_PAIR_REPORT,
+    JSON.stringify({fixture:true,source:'production larkx feed with synthetic SDK and signed project agreement',
+      initialBusinessDiscoveryReturned:0,cardAnchorVerified:true,observedHours:[48,50,72],control,corrected,
+      revocationHidesPriorReceipt:true,changedOrRecalledSourceHidesStoredBody:true,externalWrites:0},null,2)+'\n')
+})

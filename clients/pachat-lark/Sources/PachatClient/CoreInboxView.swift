@@ -140,8 +140,7 @@ public struct PersonalReminderConversation: View {
             }
             if let error = inbox.listError { Text(verbatim: error).font(Theme.font(13)).foregroundStyle(Theme.muted) }
             ForEach(inbox.sourceIssues, id: \.self) { issue in
-              Text(verbatim: (issue.title?.text(english) ?? issue.source) + " · " + (issue.kind == "auth_missing_scope" ?
-                t("缺少读取权限 ", "Read permission required ") + (issue.scope ?? "") : t("暂时无法查证", "Source unavailable")))
+              Text(verbatim: (issue.title?.text(english) ?? issue.source) + " · " + issue.summary(english:english))
                 .font(Theme.font(13)).foregroundStyle(Theme.muted).textSelection(.enabled)
             }
             ForEach(inbox.notices) { notice in

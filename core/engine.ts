@@ -108,7 +108,11 @@ export function createEngine(options: EngineOptions) {
   async function boot() {
     const store = new Store(options.dbPath)
     let api: ReturnType<typeof createApi> | undefined
-    const publish = (event: ApiEvent) => api?.publish(event)
+    const publish = (event:ApiEvent) => {
+      if (event.type==='connector.status' && options.connectors[event.data.name]?.archiveAccess==='private') {
+        if (options.personalAccess) api?.inboxEvents.changed(options.personalAccess.owner)
+      } else api?.publish(event)
+    }
     let sources: SourceRunner[] = []
     let caps: Capabilities | undefined
     let worker: ReturnType<typeof personalScheduler> | undefined
@@ -130,6 +134,10 @@ export function createEngine(options: EngineOptions) {
     try {
       const config = options.personalWorker
       const access = options.personalAccess
+      if (Object.values(options.connectors).some(connector => connector.archiveAccess === 'private')) {
+        if (!access?.owner || !access.token) throw Error('Personal source requires a private workspace')
+        store.protectArchive()
+      }
       const bound = new ProjectDocuments(store, config?.owner ?? access?.owner ?? '', options.clock,
         config?.documents ?? [], config?.documentRefreshMs ?? 300_000,
         config?.onError ?? (error => console.error('Project document refresh failed', error)))
@@ -149,6 +157,7 @@ export function createEngine(options: EngineOptions) {
       const knowledge = access?.knowledge
       const restricted: PersonalAccess | undefined = access && {
         ...access,
+        feedStatus: () => sources.filter(source => source.isPrivate).map(source => source.feedStatus()),
         canView: (decision, evidence) => evidence.claims.every(bound.permits) && access.canView(decision, evidence),
         ...(knowledge && { knowledge: {
           ...knowledge, canRead: (claim: Claim) => bound.permits(claim) && knowledge.canRead(claim),
@@ -156,9 +165,13 @@ export function createEngine(options: EngineOptions) {
       }
       api = createApi(store, sources, caps, options.clock, restricted, cards)
       await bound.start()
-      await Promise.all([caps.start(), ...sources.map(source => source.start()), discovery ? undefined : worker?.start()])
+      await Promise.all([caps.start(), ...sources.filter(source => !source.isPrivate).map(source => source.start()), discovery ? undefined : worker?.start()])
       if (discovery) { await discovery.refresh(); await worker?.start() }
       const address = await api.listen(options.apiPort)
+      // Private history scans may be long. Pachat and the private inbox must already be reachable.
+      for (const source of sources.filter(source => source.isPrivate)) {
+        void source.start().catch(() => config?.onError?.(Error('Private chat feed start failed')))
+      }
       if (worker) {
         activePersonal = store.personal
         activeDocuments = bound

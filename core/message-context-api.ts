@@ -10,6 +10,7 @@ import { privateReadId } from './capability-evidence.ts'
 export interface MessageAccess {
   resolve?(stream: Ref): Promise<ContextGrant | null>
   mayRead?(event: Change): boolean
+  confirm?(grant:ContextGrant,events:readonly Change[]):Promise<Set<Ref>>
   mayViewObligation?(id: string): boolean
 }
 export class MessageContextAPI {
@@ -21,6 +22,8 @@ export class MessageContextAPI {
   async decisionView(id: number) {
     const decision=this.store.personal.watches.byId(this.access.owner,id), trace=this.store.personal.trace(id,this.access.owner)
     if (!decision || !trace || !this.access.canView(decision,trace)) return null
+    const sourceWatch = this.store.personal.watch(decision.watchId)
+    if (sourceWatch?.cardBinding && this.store.privateArchive() && !await this.cards?.canReadSource(sourceWatch)) return null
     const snapshot=trace.observation
     const readId=snapshot && privateReadId(snapshot.ref)
     if (!snapshot || readId===null || !this.store.hasEvidence(readId)) {
@@ -61,7 +64,11 @@ export class MessageContextAPI {
       const parsed=messageRefSchema.safeParse(ref)
       if (!parsed.success) continue
       const event=this.store.archive.event(parsed.data)
-      if (event && await this.permission(event,decision) && this.store.archive.event(event.id)) anchors.push({stream:event.stream,event:event.id})
+      if (!event) continue
+      const access=await this.permission(event,decision)
+      if (!access || !this.store.archive.event(event.id)) continue
+      const confirm=this.access.messages?.confirm
+      if (!confirm || (await confirm(access.grant,[event])).has(event.id)) anchors.push({stream:event.stream,event:event.id})
     }
     return anchors
   }
@@ -84,6 +91,19 @@ export class MessageContextAPI {
     if (!cited || cited.stream!==canonical || !this.mayRead(cited)) return null
     const window=this.store.archive.window(event.stream,around,permission.grant,this.mayRead,radius,around===ref && permission.legacy)
     if (!window) return null
+    const confirm=this.access.messages?.confirm
+    if (confirm) {
+      const ids=new Set([ref,around,...window.items.map(item=>item.id),window.before,window.after].filter((id):id is Ref=>!!id))
+      const candidates=[...ids].flatMap(id=>{
+        const row=this.store.archive.forAccount(id,permission.grant,permission.legacy && id===ref)
+        return row && row.stream===canonical && this.mayRead(row) ? [row] : []
+      })
+      const allowed=await confirm(permission.grant,candidates)
+      if (!allowed.has(ref) || !allowed.has(around)) return null
+      window.items=window.items.filter(item=>allowed.has(item.id))
+      if (window.before && !allowed.has(window.before)) window.before=null
+      if (window.after && !allowed.has(window.after)) window.after=null
+    }
     const decisions: SavedDecision[]=[]
     for (const id of related) {
       const view=await this.decisionView(id)

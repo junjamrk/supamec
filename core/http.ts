@@ -38,6 +38,9 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const path = url.pathname.split('/').map(decode)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
     if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents)) return
+    if (store.privateArchive() && !(req.method === 'GET' && url.pathname === '/api/health')) {
+      return json(res, schema.error, { error: 'Not found' }, 404)
+    }
     if (req.method !== 'GET') return json(res, schema.error, { error: 'Method not allowed' }, 405)
     if (path.length === 3) {
       switch (path[2]) {
@@ -115,6 +118,11 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     },
     publish(event: ApiEvent) {
       if (!clients.size) return
+      if (store.privateArchive()) {
+        for (const res of clients) res.end()
+        clients.clear()
+        return
+      }
       if (event.type==='change.ingested' && event.data.kind==='message.created' && !store.archive.event(event.data.id)) return
       const message = frame(event)
       for (const res of clients) {

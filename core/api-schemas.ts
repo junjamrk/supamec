@@ -6,6 +6,9 @@ import {
 } from './domain.ts'
 import { gapSchema, linkSchema } from './ports.ts'
 
+export const personalFeedStatusResponse = z.object({sources:z.array(z.object({
+  name:z.string().min(1),link:linkSchema,ready:z.boolean(),openGaps:z.number().int().nonnegative(),localVerification:z.boolean(),
+}))})
 export const healthResponse = z.object({ ok: z.literal(true) })
 export const errorResponse = z.object({ error: z.string() })
 export const conversationsResponse = z.object({ items: z.array(conversationSchema.extend({
@@ -66,7 +69,8 @@ export const personalReceiptResponse = z.object({id:z.string(), owner:z.string()
 export const personalInboxResponse = z.object({
   items:z.array(personalReceiptResponse),
   nextCursor:z.string().nullable(), hasMore:z.boolean(),sourceIssues:z.array(z.object({
-    source:z.string(),title:z.object({zh:z.string(),en:z.string()}).optional(),kind:z.enum(['auth_missing_scope','not_found','timeout','unavailable']),scope:z.string().optional(),
+    source:z.string(),title:z.object({zh:z.string(),en:z.string()}).optional(),kind:z.enum(['auth_missing_scope','not_found','timeout','unavailable','feed_offline','feed_catching_up','history_gap','local_unverified']),
+    scope:z.string().optional(),openGaps:z.number().int().positive().optional(),
   })).optional(),
 })
 export const responseSchemas = {

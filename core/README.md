@@ -137,6 +137,27 @@ const evidence: EvidenceContract = {
 
 可用 `identifierField` 从已注册的文本字段中指定业务编号，这样提醒气泡就能区分同一项目下的具体事项。要从业务待办中心主动发现目标，适配器提供 `discoverKeys(query,{owner,project})`。宿主注册 `personalWorker.discoveryBindings`，指定查询、项目、实体路由、判断条件和知识主题。`getAuthorized(subject)` 在一次真实实例读取的前后核对账号和授权世代，并返回这次读取与授权凭据。用户已经处理或转交的节点在投递前会被拦截。飞书适配器的字段可用本机 `lark-cli schema approval.instances.get` 与 `lark-cli schema approval.tasks.query` 复核。[飞书开放平台审批实例文档](https://open.feishu.cn/document/server-docs/approval-v4/instance/get)
 
+## 飞书后台会话感知
+
+在个人启动配置中增加 `larkx` 后，Core 使用已登录的 `@byted/lark-chat-ops` 0.3.0 账号收取消息。给 `userId` 填该 SDK 的本人数字 ID，给 `roomIds` 填明确关注的数字会话 ID。若需本人 SDK 目录全量及随后到达的新会话，显式设为字符串 `"all"`。SDK 的数据目录和 Python 路径可沿用旧 Spy 的配置。真实账号示例不入库。
+
+```json
+{
+  "account": "work",
+  "region": "feishu",
+  "userId": "100001",
+  "roomIds": ["200001"],
+  "home": "/absolute/path/to/lark-chat-home",
+  "python": "/absolute/path/to/lark-chat-venv/bin/python"
+}
+```
+
+这段 JSON 是 `larkx` 字段的值。需要审批卡片主动关注时，在对应 `projects[]` 项加入 `card`。例如 `{"roomId":"200001","authorId":"300001","origin":"https://cases.example.test","pathname":"/approval/detail","parameter":"instance_code"}`。将地址换成真实卡片打开的 HTTPS 来源及路径，保留项目审批定义和签名约定。当前一个项目可绑定一个卡片入口。业务列表发现和卡片收取共用同一项目、实体与提醒策略。
+
+启动 `npm run core:approvals -- --config FILE` 后，带本人令牌的 `GET /api/account/feed` 可查询连接与覆盖缺口。后台独立运行，可同时启用 `accountChats` 供 Pachat 按需阅读官方会话。启用私有感知会持久关闭该数据库的共享目录、归档与事件流，按归属和当前授权读取的个人入口继续提供提醒、历史证据及收件箱中的来源状态。后台监听与历史读取只调用只读 SDK 接口。本地缓存中有记录、服务端无法证实时会出现待核验区间。Core 只保存区间和待核验状态，缓存正文不会产生主动提醒。
+
+真实账号只读验收可运行 `node core/tools/eval/feishu-feed.ts ACCOUNT SDK_HOME SDK_PYTHON 30 REPORT.json`。它选一个近期的小会话，中断本进程的 SDK 流 60 秒再恢复，全程保留其他应用的网络连接。结束后清除临时归档，报告只有本地／服务端新增 ID 数、缺失数、缺口和时延样本数。运行期间无需打开 Pachat。
+
 ## 回放包
 
 必需文件为 `conversations.json`、`participants.json`（数组）及 `changes.jsonl`（一行一条 Change）。

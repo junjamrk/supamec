@@ -1,5 +1,5 @@
 import type { Clock, Gap, Link, UserSessionConnector } from './ports.ts'
-import { WatchCursorExpired } from './ports.ts'
+import { WatchCursorExpired, unverifiedLocalGap } from './ports.ts'
 import { connectorStatus } from './api-schemas.ts'
 import type { ApiEvent } from './api-schemas.ts'
 import { changeSchema } from './domain.ts'
@@ -11,6 +11,7 @@ const pollMs = 5_000
 interface Session {
   abort: AbortController
   reader: AsyncIterator<Change>
+  catchingUp: boolean
   buffer?: Change[]
   done?: Promise<void>
 }
@@ -31,6 +32,9 @@ export class SourceRunner {
   private expiredCursor = false
   private link: Link = 'offline'
   private error?: string
+  private repairAfter = 0
+  private repairIndex = 0
+  private lostSince?: string
   private lastStatus?: string
   private sessionOwner?: Ref
   private grantVersion?: string
@@ -51,7 +55,13 @@ export class SourceRunner {
     const owner=this.sessionOwner
     return this.store.ingest(this.name,row,canonical,live,at,owner,this.cursorSource,()=>{
       if (owner) this.onArchived?.(this.name,owner,{...row,stream:canonical},Date.parse(at))
-    })
+    }, this.connector.watchResume !== 'history')
+  }
+  get isPrivate() { return this.connector.archiveAccess === 'private' }
+  feedStatus() {
+    const gaps=this.store.gaps(this.cursorSource)
+    return {name:this.name, link:this.link, ready:!!this.session && !this.session.catchingUp && !this.error && this.link==='online',
+      openGaps:gaps.length,localVerification:gaps.some(g=>g.reason===unverifiedLocalGap)}
   }
   status() {
     return connectorStatus.parse({ name: this.name, link: this.link, gaps: this.store.gaps(this.cursorSource), error: this.error })
@@ -77,7 +87,7 @@ export class SourceRunner {
       this.store.participant(person, this.clock.now().toISOString())
       this.store.archive.label({connector:this.name,sessionOwner:this.sessionOwner!},person.ref,person.displayName)
     }
-    this.people.add(ref)
+    if (person || !this.connector.participant) this.people.add(ref)
   }
   private async register(alias: Ref): Promise<Ref> {
     const cached = this.aliases.get(alias)
@@ -96,6 +106,7 @@ export class SourceRunner {
     const stream = await this.register(row.stream)
     await this.registerPerson(row.author)
     await this.verifySession()
+    if (!this.session || this.session.abort.signal.aborted || this.stopped) return
     const at = this.clock.now().toISOString()
     if (this.store.transaction(() => this.ingest(row, stream, true, at))) {
       this.publish({ type: 'change.ingested', data: { ...row, stream } })
@@ -119,9 +130,20 @@ export class SourceRunner {
     } finally {
       if (this.session === session && !session.abort.signal.aborted) {
         this.link = 'degraded'
+        this.recordInterruption()
         this.announce()
       }
     }
+  }
+  private recordInterruption() {
+    if (this.connector.archiveAccess !== 'private' || !this.sessionOwner || !this.aliases.size) return
+    const now = this.clock.now().toISOString()
+    this.lostSince ??= now
+    this.store.transaction(() => {
+      for (const stream of new Set(this.aliases.values())) {
+        this.store.gap(this.cursorSource, stream, {from:this.lostSince!, to:now, reason:'Live feed interrupted'}, now)
+      }
+    })
   }
   private async disconnect() {
     const session = this.session
@@ -132,7 +154,8 @@ export class SourceRunner {
   }
   private async backfill(canonical: Ref, until: string) {
     const saved = this.store.checkpoint(this.cursorSource, canonical)
-    const from = new Date(Math.max(0, saved ? Date.parse(saved.source_updated_at) - overlapMs : 0)).toISOString()
+    const first = this.connector.initialHistoryMs === undefined ? 0 : Date.parse(until) - this.connector.initialHistoryMs
+    const from = new Date(Math.max(0, saved ? Date.parse(saved.source_updated_at) - overlapMs : first)).toISOString()
     const { history } = await this.connector.probe(canonical)
     if (history === 'none') {
       await this.verifySession()
@@ -180,6 +203,8 @@ export class SourceRunner {
     } while (page && !this.stopped)
   }
   private async connect() {
+    if (this.lostSince) this.recordInterruption()
+    this.lostSince = undefined
     const member=await this.connector.me()
     this.sessionOwner=member.owner
     this.grantVersion=member.grantVersion
@@ -194,7 +219,9 @@ export class SourceRunner {
       if (!cursor || !(error instanceof WatchCursorExpired)) throw error
       reader = this.connector.watch(undefined, abort.signal)[Symbol.asyncIterator]()
     }
-    const session: Session = { abort, buffer: [], reader }
+    // A source without a resume token may commit verified pushes while backfill is running.
+    // Only completed history pages advance that stream's coverage checkpoint.
+    const session: Session = { abort, catchingUp:true, buffer:this.connector.watchResume==='history' ? undefined : [], reader }
     this.session = session
     session.done = this.consume(session)
     this.aliases.clear()
@@ -223,11 +250,32 @@ export class SourceRunner {
       await this.scan(gap.stream, gap.from, gap.to)
     }
     // Drain in receive order. New pushes stay buffered across awaits until the handover.
-    for (const row of session.buffer!) {
+    for (const row of session.buffer ?? []) {
       if (this.stopped) return
       await this.live(row)
     }
     session.buffer = undefined
+    session.catchingUp = false
+    this.repairAfter = this.clock.now().getTime() + 60_000
+  }
+  private async repairKnownGap() {
+    if (this.connector.watchResume !== 'history' || !this.session || this.session.catchingUp) return
+    const now = this.clock.now().getTime()
+    if (now < this.repairAfter) return
+    this.repairAfter = now + 60_000
+    const before = new Date(now + 1).toISOString()
+    const windows = [...new Set(this.aliases.values())].flatMap(stream =>
+      this.store.gapWindowsBefore(this.cursorSource,stream,before).map(window => ({stream,...window})))
+    if (!windows.length) return
+    const window = windows[this.repairIndex++ % windows.length]!
+    if ((await this.connector.probe(window.stream)).history === 'none') return
+    const pendingLocal=this.store.gaps(this.cursorSource).some(g=>g.stream===window.stream && g.reason===unverifiedLocalGap &&
+      typeof g.from==='string' && g.from<=window.to && typeof g.to==='string' && g.to>=window.from)
+    if (pendingLocal) {
+      // A local receipt and its later authoritative event can have different timestamps.
+      const floor=now-(this.connector.initialHistoryMs ?? 0)
+      await this.scan(window.stream,new Date(Math.min(Date.parse(window.from),floor)).toISOString(),new Date(now).toISOString())
+    } else await this.scan(window.stream,window.from,window.to)
   }
   private async check() {
     if (this.stopped) return
@@ -236,9 +284,13 @@ export class SourceRunner {
       const retry = this.error !== undefined
       this.link = link
       this.error = undefined
-      if (retry || link === 'offline' || link === 'revoked') await this.disconnect()
+      if (retry || link === 'offline' || link === 'revoked') {
+        if (this.session || this.lostSince) this.recordInterruption()
+        await this.disconnect()
+      }
       if (this.session && !await this.sameSession()) await this.disconnect()
       if (!this.session && !this.stopped && (link === 'online' || link === 'degraded')) await this.connect()
+      else if (this.session && !retry) await this.repairKnownGap()
     } catch (error) {
       this.link = 'degraded'
       this.error = String(error)

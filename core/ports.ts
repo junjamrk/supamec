@@ -6,6 +6,7 @@ import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capabil
 export type { Clock } from './clock.ts'
 export type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
 export const gapSchema = z.object({ from: instantSchema, to: instantSchema, reason: z.string() })
+export const unverifiedLocalGap = 'unverified_local_record'
 export type Gap = z.infer<typeof gapSchema>
 export interface Page<T> { items: T[], next?: string, gaps: Gap[] }
 export const probeSchema = z.object({
@@ -23,6 +24,9 @@ export type WriteResult = z.infer<typeof writeResultSchema>
 // An expired opaque token requires overlapping backfill and a fresh subscription.
 export class WatchCursorExpired extends Error {}
 export interface UserSessionConnector {
+  readonly archiveAccess?: 'private'
+  readonly initialHistoryMs?: number
+  readonly watchResume?: 'history'
   me(): Promise<{ owner: Ref, grantVersion: string }>
   resolve(alias: Ref): Promise<Ref | null>
   streams(page?: string): Promise<Page<Ref>>

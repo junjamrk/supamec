@@ -45,6 +45,9 @@ export class Store {
       this.archive = new MessageArchive(this.db)
     } catch (error) { this.db.close(); throw error }
   }
+  // A private source permanently marks this database, including across config changes and restarts.
+  protectArchive() { this.db.exec('CREATE TABLE IF NOT EXISTS private_source_archive (reserved INTEGER)') }
+  privateArchive() { return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_source_archive'").get() }
   close() { this.db.close() }
   transaction<T>(body: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')
@@ -96,13 +99,13 @@ export class Store {
   }
   // Called inside the page/live transaction; replayed events still acknowledge the watch cursor.
   ingest(source: string, row: Change, canonical: Ref, live: boolean, at: string, sessionOwner?: Ref,
-    cursorSource = source, onFirstReceipt?: () => void) {
+    cursorSource = source, onFirstReceipt?: () => void, advanceStream = true) {
     const inserted = this.db.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING`).run(row.id, row.stream, row.kind, JSON.stringify(row),
       row.content ? plainText(row.content) : '', row.occurredAt, at)
     if (this.archive.record(source,sessionOwner,row,canonical,inserted.changes !== 0)) onFirstReceipt?.()
     if (live) {
-      this.advance(cursorSource, canonical, row.cursor, row.occurredAt, at)
+      if (advanceStream) this.advance(cursorSource, canonical, row.cursor, row.occurredAt, at)
       this.advance(cursorSource, '', row.cursor, row.occurredAt, at)
     }
     return inserted.changes !== 0
@@ -165,7 +168,8 @@ export class Store {
   }
   gaps(source: string) {
     return this.db.prepare(`SELECT nullif(stream,'') AS stream, occurred_at AS "from", until_at AS "to", reason FROM gaps
-      WHERE connector=? ORDER BY occurred_at, stream`).all(source).map(row => ({ ...row, stream: row.stream ?? undefined }))
+      WHERE connector=? ORDER BY occurred_at, stream`).all(source).map(row => ({ from:String(row.from),to:String(row.to),reason:String(row.reason),
+        stream:row.stream ? String(row.stream) as Ref : undefined }))
   }
   conversations() {
     const rows = this.db.prepare(`SELECT c.data, e.id, e.occurred_at, substr(e.plain_text,1,160) AS summary
