@@ -157,3 +157,15 @@ it('rolls back only the failing DDL and its ID together and can retry that ID af
     assert.ok(ids(db).includes(bad.id))
   } finally { db.close() }
 })
+
+it('keeps a longer host busy timeout and rejects corrupt ledgers before executing new migrations', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA busy_timeout=12345')
+    apply(db)
+    assert.equal(db.prepare('PRAGMA busy_timeout').get()?.timeout,12345)
+    db.exec('ALTER TABLE schema_migrations RENAME TO original_ledger; CREATE TABLE schema_migrations(id TEXT); INSERT INTO schema_migrations VALUES (\'001-core\')')
+    assert.throws(() => apply(db,[{id:'011-test',sql:'CREATE TABLE should_not_exist(id INTEGER)'}]), /ledger/i)
+    assert.equal(hasTable(db,'should_not_exist'),false)
+  } finally { db.close() }
+})

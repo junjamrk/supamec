@@ -9,10 +9,40 @@ function atomic<T>(db: DatabaseSync, body: () => T): T {
   catch (error) { db.exec('ROLLBACK'); throw error }
 }
 
+function configureConnectionPragmas(db: DatabaseSync): void {
+  const currentTimeout = Number(db.prepare('PRAGMA busy_timeout').get()?.timeout)
+  if (currentTimeout < 5000) db.exec('PRAGMA busy_timeout=5000')
+  db.exec('PRAGMA foreign_keys=ON')
+  if (db.prepare('PRAGMA foreign_keys').get()?.foreign_keys !== 1) throw Error('Failed to enable SQLite foreign_keys enforcement')
+
+  const main = db.prepare('PRAGMA database_list').all().find(row => row.name === 'main')
+  const mode = db.prepare('PRAGMA main.journal_mode=WAL').get()?.journal_mode
+  if (mode !== 'wal' && !(main?.file === '' && mode === 'memory')) {
+    throw Error('Failed to enable WAL journal mode for this SQLite database')
+  }
+  db.exec('PRAGMA synchronous=NORMAL')
+  if (db.prepare('PRAGMA synchronous').get()?.synchronous !== 1) throw Error('Failed to set SQLite synchronous mode to NORMAL')
+}
+
+function verifyDatabaseQuickCheck(db: DatabaseSync) {
+  const rows = db.prepare('PRAGMA main.quick_check(1)').all()
+  if (rows.length !== 1 || rows[0]?.quick_check !== 'ok') throw Error('Legacy database failed SQLite quick_check')
+}
+
+function verifyExistingLedger(db: DatabaseSync) {
+  const columns = db.prepare('PRAGMA main.table_info(schema_migrations)').all()
+  const [id, applied] = columns
+  if (columns.length !== 2 || id?.name !== 'id' || id.type !== 'TEXT' || id.pk !== 1 ||
+      applied?.name !== 'applied_at' || applied.type !== 'TEXT' || applied.notnull !== 1) {
+    throw Error('Corrupt migration ledger structure')
+  }
+}
+
 // T1 had no ledger. Only adopt an existing database that actually contains the frozen T1 schema.
 function verifyLegacy(db: DatabaseSync, baseSql: string) {
   const reference = new DatabaseSync(':memory:')
   try {
+    verifyDatabaseQuickCheck(db)
     reference.exec(baseSql)
     const lookup = db.prepare('SELECT sql FROM sqlite_schema WHERE type=? AND name=?')
     for (const row of reference.prepare("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").all()) {
@@ -26,9 +56,10 @@ function bootstrap(db: DatabaseSync, baseSql: string) {
   atomic(db, () => {
     const version = db.prepare('PRAGMA user_version').get()?.user_version
     if (version !== 0 && version !== 1) throw Error('Unsupported legacy database version ' + version)
-    const ledger = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_migrations' AND type='table'").get()
+    const ledger = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name='schema_migrations' AND type='table'").get()
     if (ledger) {
-      if (version !== 1 || !db.prepare('SELECT 1 FROM schema_migrations WHERE id=?').get(baseId)) throw Error('Incomplete migration ledger')
+      verifyExistingLedger(db)
+      if (version !== 1 || !db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(baseId)) throw Error('Incomplete migration ledger')
       return
     }
     if (version === 1) verifyLegacy(db, baseSql)
@@ -37,19 +68,19 @@ function bootstrap(db: DatabaseSync, baseSql: string) {
       db.exec(baseSql)
     }
     db.exec('CREATE TABLE schema_migrations(id TEXT PRIMARY KEY, applied_at TEXT NOT NULL); PRAGMA user_version=1')
-    db.prepare("INSERT INTO schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(baseId)
+    db.prepare("INSERT INTO main.schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(baseId)
   })
 }
 
 export function runMigrations(db: DatabaseSync, baseSql: string, additions: readonly Migration[]): void {
-  db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL')
+  configureConnectionPragmas(db)
   bootstrap(db, baseSql)
   const registry = new Map<string, Migration>()
   for (const spec of additions) {
     if (!spec.id.trim() || spec.id === baseId || registry.has(spec.id)) throw Error('Duplicate or invalid migration ID: ' + spec.id)
     registry.set(spec.id, spec)
   }
-  const applied = new Set(db.prepare('SELECT id FROM schema_migrations').all().map(row => String(row.id)))
+  const applied = new Set(db.prepare('SELECT id FROM main.schema_migrations').all().map(row => String(row.id)))
   const ordered: Migration[] = []
   const visiting = new Set<string>()
   function visit(id: string) {
@@ -65,8 +96,8 @@ export function runMigrations(db: DatabaseSync, baseSql: string, additions: read
   }
   for (const id of [...registry.keys()].sort()) visit(id)
   for (const spec of ordered) atomic(db, () => {
-    if (db.prepare('SELECT 1 FROM schema_migrations WHERE id=?').get(spec.id)) return
+    if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) return
     db.exec(spec.sql)
-    db.prepare("INSERT INTO schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(spec.id)
+    db.prepare("INSERT INTO main.schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(spec.id)
   })
 }
