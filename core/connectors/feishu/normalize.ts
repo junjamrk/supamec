@@ -193,8 +193,14 @@ export async function* normalizeFeishuLive(events: AsyncIterable<LiveEvent>, rea
       return feishuId(r.msg_id) === event.messageId && feishuId(r.chat_id) === event.chatId &&
         (!requireRemote || Number.isSafeInteger(event.position) && event.position>0 && feishuId(r.position)===String(event.position))
     }
-    const history = (await reader.history(event.chatId, { start: event.position, count: 1 }).catch(() => [])).find(matches)
-    if (requireRemote && !history) throw new Error('Feishu history permission or event could not be verified')
+    const batch = await reader.history(event.chatId, { start: event.position, count: 1 }).catch(() => [])
+    if (requireRemote) {
+      if (batch.length !== 1 || !matches(batch[0])) throw new Error('Feishu history permission or event could not be verified')
+      // A local echo of the same ID may carry buttons or text the server never returned.
+      yield normalizeFeishuRow(batch[0], ctx)
+      continue
+    }
+    const history = batch.find(matches)
     const remote = record(history)
     // SDK HistoryMessage may omit the timestamp or structured payload; the local
     // mirror can carry both. Never attach another message from the same position.

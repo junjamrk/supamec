@@ -204,3 +204,20 @@ it('orders equal-second rows by position and rejects a conflicting identity befo
   await assert.rejects(buildFeishuReplayBundle(conflicting), /Conflicting message identity/)
   await assert.rejects(readFile(join(conflicting.outputDir, 'changes.jsonl')), { code: 'ENOENT' })
 })
+
+it('uses only the authoritative payload of an online private push even when the local mirror has the same ID', async () => {
+  const server = {...row,content_data:undefined}
+  let mirrors = 0
+  const reader = {
+    async history(): Promise<unknown[]> { return [server] },
+    async messages() { mirrors++; return [row] },
+  }
+  const [current] = await collect(normalizeFeishuLive(events(), reader, ctx, true))
+  assert.deepEqual(current, normalizeFeishuRow(server,ctx))
+  assert.equal(mirrors,0)
+  reader.history = async()=>[{...server,create_time:undefined}]
+  await assert.rejects(collect(normalizeFeishuLive(events(),reader,ctx,true)),/create_time/)
+  reader.history = async()=>[server,{...server,content:'conflicting server row'}]
+  await assert.rejects(collect(normalizeFeishuLive(events(),reader,ctx,true)),/could not be verified/)
+  assert.equal(mirrors,0)
+})
