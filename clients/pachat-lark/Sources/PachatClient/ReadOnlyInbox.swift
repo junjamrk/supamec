@@ -1,0 +1,43 @@
+import Foundation
+import Combine
+
+public enum ReadOnlyLaunchMode: Equatable {
+  case fixture, checkFixture
+
+  public init?(arguments: [String]) {
+    switch arguments {
+    case [], ["--fixture"]: self = .fixture
+    case ["--check-fixture"]: self = .checkFixture
+    default: return nil
+    }
+  }
+}
+
+private struct Fixture: Decodable {
+  let chats: [Chat]
+  let messages: [Message]
+}
+
+@MainActor
+public final class ReadOnlyInbox: ObservableObject {
+  let rooms: [Chat]
+  private let messages: [String: [Message]]
+  @Published private(set) var selected: String?
+
+  public init() throws {
+    guard let url = Bundle.module.url(forResource: "fixture", withExtension: "json")
+    else { throw CocoaError(.fileNoSuchFile) }
+    let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
+    rooms = fixture.chats
+    messages = Dictionary(grouping: fixture.messages, by: \.chatId)
+      .mapValues { Message.merge([], $0) }
+    selected = rooms.first?.id
+  }
+
+  var room: Chat? { rooms.first { $0.id == selected } }
+  var timeline: [Message] { selected.flatMap { messages[$0] } ?? [] }
+  func choose(_ chat: Chat) { selected = chat.id }
+  public var summary: String {
+    "\(rooms.count) fixture conversations, \(messages.values.reduce(0) { $0 + $1.count }) messages"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "chats": [
+    {"id":"sim-alpha","name":"发布 A 演练","preview":"灰度已经开始。","time":"09:01","pinned":true},
+    {"id":"sim-beta","name":"接口联调演练","preview":"合成记录已就绪。","time":"09:05"}
+  ],
+  "messages": [
+    {"id":"sim-a1","chatId":"sim-alpha","sender":"sim-owner","name":"我","own":true,"text":"我们从何时开始计时？","type":"text","position":1,"clock":"09:00"},
+    {"id":"sim-a2","chatId":"sim-alpha","sender":"sim-peer","name":"演练成员","own":false,"text":"灰度已经开始。","type":"text","position":2,"clock":"09:01","role":"Human","replyTo":"sim-a1","replyExcerpt":"我们从何时开始计时？"},
+    {"id":"sim-b1","chatId":"sim-beta","sender":"sim-service","name":"演练服务","own":false,"text":"合成记录已就绪。","type":"text","position":1,"clock":"09:05"}
+  ]
+}
