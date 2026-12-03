@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdtempSync,mkdirSync,rmSync,writeFileSync } from 'node:fs'
+import { mkdtempSync,mkdirSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { it,type TestContext } from 'node:test'
 import { promisify } from 'node:util'
@@ -208,7 +210,8 @@ it('changes actual delivery time through the configured background Feishu card f
   const msg={msg_id:'444444',chat_id:card.roomId,from_id:card.authorId,sender_name:'审批助手',msg_type_name:'CARD',position:1,scope:'',anchor:'',
     create_time:start/1000,content:'[卡片] 合成审批卡片',content_data:{elements:[{tag:'button',text:{tag:'plain_text',content:'查看'},url:href}]}}
   t.after(cleanup)
-  async function run(corrected:boolean) {
+  const initialEvidenceHashes:string[]=[]
+  async function run(corrected:boolean, withoutReads=false) {
     const {state,query,calls}=fixture()
     state.listed=false
     let currentUser=larkx.userId
@@ -221,7 +224,8 @@ it('changes actual delivery time through the configured background Feishu card f
     const root=mkdtempSync(join(tmpdir(),'feishu-card-pair-')), token='fixture'
     const configured={...input,stateDirectory:root,larkx,projects:input.projects.map(p=>({...p,card}))}
     let clock=new VirtualClock(start+47*h)
-    const open=()=>approvalEngine(configured,token,clock,query,undefined,sdk,()=>()=>{})
+    const open=()=>approvalEngine(configured,token,clock,query,undefined,sdk,()=>()=>{},
+      withoutReads ? {knowledgeReads:'off'} : undefined)
     let engine=open(),url=await engine.start()
     const headers={'X-AIU-Token':token}
     const get=async(path:string)=>(await request(url+path,{headers})).json()
@@ -238,6 +242,14 @@ it('changes actual delivery time through the configured background Feishu card f
     try {
       await settle()
       assert.equal((await inbox()).items.length,0)
+      const initial=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'),{readOnly:true})
+      try {
+        const card=initial.prepare('SELECT id,stream,data FROM events ORDER BY id').all()
+        const business=initial.prepare('SELECT contract,fields FROM private_evidence ORDER BY read_id LIMIT 1').get()
+        const document=initial.prepare('SELECT id,data FROM knowledge_claims WHERE revision=1 ORDER BY id').all()
+        assert.equal(card.length,1);assert.ok(business);assert.equal(document.length,1)
+        initialEvidenceHashes.push(createHash('sha256').update(JSON.stringify([card,business,document])).digest('hex'))
+      } finally { initial.close() }
       if(corrected){
         const response=await request(url+'/api/knowledge/'+encodeURIComponent('发布 A/审批提醒时限')+'/revisions',
           {method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({
@@ -249,6 +261,18 @@ it('changes actual delivery time through the configured background Feishu card f
         await engine.stop();clock=new VirtualClock(start+hour*h);engine=open();url=await engine.start()
         await settle()
         counts.push((await inbox()).items.length)
+      }
+      if (withoutReads) {
+        const db=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'),{readOnly:true})
+        try {
+          const key='发布 A/审批提醒时限'
+          assert.equal(db.prepare('SELECT max(revision) AS n FROM knowledge_claims WHERE id=?').get(key)?.n,corrected?2:1)
+          const decided=db.prepare('SELECT data FROM decisions').all().map(row=>JSON.parse(String(row.data)))
+          assert.ok(decided.some(d=>d.choice==='silent'))
+          assert.ok(decided.every(d=>d.choice!=='remind_owner' && d.knowledgeRefs.length===0))
+          assert.equal(db.prepare('SELECT count(*) AS n FROM watch_owner_outputs').get()?.n,0)
+        } finally { db.close() }
+        return counts
       }
       const receipt=(await inbox()).items[0]!
       const decision=personalDecisionResponse.parse(await get('/api/decisions/'+receipt.decisionId))
@@ -280,9 +304,13 @@ it('changes actual delivery time through the configured background Feishu card f
     }finally{await engine.stop();rmSync(root,{force:true,recursive:true})}
   }
   const control=await run(false),corrected=await run(true)
+  const disabledControl=await run(false,true), disabledCorrection=await run(true,true)
   assert.deepEqual(control,[1,1,1]);assert.deepEqual(corrected,[0,0,1])
+  assert.deepEqual(disabledControl,[0,0,0]);assert.deepEqual(disabledCorrection,disabledControl)
+  assert.equal(initialEvidenceHashes.length,4);assert.equal(new Set(initialEvidenceHashes).size,1)
   if(process.env.FEISHU_FEED_PAIR_REPORT)writeFileSync(process.env.FEISHU_FEED_PAIR_REPORT,
     JSON.stringify({fixture:true,source:'production larkx feed with synthetic SDK and signed project agreement',
       initialBusinessDiscoveryReturned:0,cardAnchorVerified:true,observedHours:[48,50,72],control,corrected,
+      matchedInitialEvidenceSHA256:initialEvidenceHashes[0],disabledControl,disabledCorrection,disabledStoredKnowledgeRevisions:[1,2],disabledPrivateOutputs:0,
       revocationHidesPriorReceipt:true,changedOrRecalledSourceHidesStoredBody:true,externalWrites:0},null,2)+'\n')
 })

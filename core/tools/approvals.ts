@@ -33,7 +33,8 @@ export async function approvalAccess(profile:string,transport=approvalCLI(profil
   const user=status.data.identities.user, scopes=new Set(user.scope?.split(/[\s,]+/u))
   return {userAvailable:user.available,taskRead:scopes.has(taskScope),instanceRead:scopes.has(instanceScope)}
 }
-export function approvalEngine(input:unknown,token:string,clock:Clock=new SystemClock(),transport?:ApprovalTransport,chatTransport?:ChatTransport,feedClient?:FeedClient,lease:FeedLease=acquireAccountFeed) {
+export function approvalEngine(input:unknown,token:string,clock:Clock=new SystemClock(),transport?:ApprovalTransport,chatTransport?:ChatTransport,feedClient?:FeedClient,
+  lease:FeedLease=acquireAccountFeed, evaluation?:{knowledgeReads:'off'}) {
   const config=configSchema.parse(input)
   if (!token || /[^\x21-\x7e]/u.test(token)) throw Error('Provide AIU_CORE_TOKEN to Core and Pachat')
   if (new Set(config.projects.map(p=>p.project)).size!==config.projects.length) throw Error('Duplicate approval project')
@@ -78,7 +79,7 @@ export function approvalEngine(input:unknown,token:string,clock:Clock=new System
       canRead:k=>projects.has(k.project),canCorrect:k=>k.owner===owner && projects.has(k.project)}},
     personalWorker:{owner,capabilities:capability?[capability]:[],documents,discoveryIntervalMs:config.discoveryIntervalMs,
       discoveryBindings,cardBindings,
-      policy:{knowledgeEnabled:true,settings:()=>({version:'approval-watch-v1',privateEnabled:true}),
+      policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:()=>({version:'approval-watch-v1',privateEnabled:true}),
         canRead:k=>projects.has(k.project),readSource:async()=>null},
       onError:()=>console.error('Approval or project source unavailable. Check the personal inbox and configured project access.')}})
 }

@@ -237,6 +237,64 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     try capture("cited-original")
     print("PASS · original Pachat controls opened a cited revision, reviewed 48 → 72 hours, confirmed, and reopened history")
   }
+  private func feedWhileTyping(_ url: URL) async throws {
+    let client=try CoreReadClient(baseURL:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "")
+    let reader=CoreInbox(client:client)
+    let workspace=CoreHostWorkspace(reader:reader,demo:try DemoData.load())
+    defer { workspace.finish() }
+    let store=workspace.store
+    window=makeWindow(inbox:store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+    window.makeKeyAndOrderFront(nil)
+    var delivered=0
+    workspace.startReceipts { _ in delivered += 1 }
+    try await settle()
+    let original=store.selected, draft="我还在写这条消息。"
+    guard let field=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    window.makeFirstResponder(field)
+    field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
+    click(193,189)
+    for _ in 0..<20 {
+      try await settle()
+      if try clickRenderedLabel("本地消息待服务端核对",clickWhenFound:false) { break }
+    }
+    try require(try clickRenderedLabel("本地消息待服务端核对",clickWhenFound:false),"未在个人提醒确认原始缺口")
+    click(185,258)
+    try await settle()
+    guard let edit=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    try require(store.selected==original && edit.string==draft,"回原会话时丢失草稿")
+    window.makeFirstResponder(edit)
+    let selection=NSRange(location:2,length:2)
+    edit.setSelectedRange(selection)
+    try await settle()
+    try capture("feed-typing-before")
+    var changes=0
+    let subscription=reader.objectWillChange.sink { changes += 1 }
+    defer { subscription.cancel() }
+    try Data().write(to:path.appendingPathComponent("gap-visible"))
+    for _ in 0..<100 {
+      if changes>0 && FileManager.default.fileExists(atPath:path.appendingPathComponent("repaired").path) { break }
+      try await Task.sleep(nanoseconds:100_000_000)
+    }
+    try require(changes>0 && FileManager.default.fileExists(atPath:path.appendingPathComponent("repaired").path),
+                "未观察到后台修复后客户端刷新")
+    try await settle()
+    try require(store.selected==original && !store.remindersOpen && window.firstResponder===edit &&
+      edit.string==draft && edit.selectedRange()==selection && delivered==0,"来源状态影响了聊天输入或发出了通知")
+    try capture("feed-typing-after")
+    let full=CGRect(x:0,y:0,width:1280,height:820)
+    let unchanged=try region("feed-typing-before",full)==region("feed-typing-after",full)
+    try require(unchanged,"来源状态变化时普通聊天的画面发生变化")
+    click(193,189)
+    for _ in 0..<20 {
+      try await settle()
+      if try clickRenderedLabel("暂无个人提醒",clickWhenFound:false) { break }
+    }
+    try require(try clickRenderedLabel("暂无个人提醒",clickWhenFound:false),"打开个人提醒后未反映修复状态")
+    let result:[String:Any]=["sourceRepairObserved":true,"fullWindowUnchanged":unchanged,"draftAndSelectionPreserved":true,
+                             "firstResponderPreserved":true,"systemNotifications":delivered]
+    try JSONSerialization.data(withJSONObject:result).write(to:path.appendingPathComponent("feed-typing.json"))
+  }
+
   private func receiptRun(_ url: URL, resume: Bool) async throws {
     let env = ProcessInfo.processInfo.environment
     guard let profile = env["PACHAT_RECEIPT_PROFILE"], UUID(uuidString: profile) != nil else { throw CoreHostWorkspace.connectionError }
@@ -384,6 +442,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await accountChatRun(url,showSyntheticWindow:CommandLine.arguments[2]=="--account-chats")
         return
       }
+      if CommandLine.arguments[2]=="--feed-typing" { try await feedWhileTyping(url); return }
       if ["--live-inbox","--resume-inbox"].contains(CommandLine.arguments[2]) {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
@@ -533,7 +592,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

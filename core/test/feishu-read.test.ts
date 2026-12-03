@@ -71,7 +71,8 @@ async function checkCoverageUI(t:TestContext,url:string,mode:string,repair:()=>P
     const destination=process.env.PACHAT_FEED_PICTURES ?? tmpdir()
     mkdirSync(destination,{recursive:true})
     pictures=mkdtempSync(join(destination,'coverage-'))
-    finishGallery=promisify(execFile)(gallery,[pictures,mode,url],
+    const scenario=mode==='--feed-unverified' && process.env.PACHAT_FEED_TYPING==='1' ? '--feed-typing' : mode
+    finishGallery=promisify(execFile)(gallery,[pictures,scenario,url],
       {env:{...process.env,PACHAT_FIXTURE_TOKEN:'only-test'},timeout:60_000})
     for(let i=0;i<200 && !existsSync(join(pictures,'gap-visible'));i++)
       await Promise.race([delay(100),finishGallery.then(()=>{throw Error('Gallery closed before recovery')})])
@@ -252,7 +253,10 @@ it('shares the listener lease between processes and recovers it after the owner 
   const identity='fixture/'+randomUUID()
   const module=new URL('../connectors/feishu/lease.ts',import.meta.url).href
   const program="const {takeFeedLease}=await import(process.argv[1]);const held=takeFeedLease(process.argv[2]);process.on('message',()=>held());process.send('ready')"
-  const child=spawn(process.execPath,['--input-type=module','-e',program,module,identity],{stdio:['ignore','ignore','pipe','ipc']})
+  const isolatedTmp=mkdtempSync(join(tmpdir(),'feishu-lease-child-'))
+  t.after(()=>rmSync(isolatedTmp,{recursive:true,force:true}))
+  const child=spawn(process.execPath,['--input-type=module','-e',program,module,identity],{
+    stdio:['ignore','ignore','pipe','ipc'],env:{...process.env,TMPDIR:isolatedTmp,TEMP:isolatedTmp,TMP:isolatedTmp}})
   t.after(()=>{if(child.exitCode===null && child.signalCode===null)child.kill()})
   const finished=once(child,'exit')
   const ready=await Promise.race([once(child,'message'),finished.then(()=>{throw Error('Lease witness exited early')})])
