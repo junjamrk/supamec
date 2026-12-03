@@ -7,6 +7,18 @@ npm run core:typecheck
 npm run core:test
 ```
 
+## 用 Pachat 查看一条合成私人提醒
+
+让启动器将同一个临时 `AIU_CORE_TOKEN` 注入 Core 与 Pachat 的进程环境。先在仓库根目录启动 Core，再将它输出的回环 URL 交给 Pachat。以下示例使用固定端口，省略 `--port` 或指定 `--port 0` 可自动分配端口。
+
+```sh
+npm --silent run core:personal-fixture -- --port 8765
+# 在另一个具有相同环境的终端，从仓库根目录启动客户端
+swift run --package-path clients/pachat-lark PachatLark --core http://127.0.0.1:8765
+```
+
+示例通过 PersonalAgent 写入一份交接责任约定、本人关注和一条质检签字观测。Core 的私人收件箱会出现一条提醒，打开后可核对 Decision 的知识版本和证据引用。此模式固定使用合成账号 `fixture-engineer`，数据写入临时 SQLite。直接启动 `node core/tools/personal-fixture.ts --port 0` 时，父进程可读取 stdout 的单行 URL，在联测结束后向该子进程发送 SIGTERM。Ctrl-C 或 SIGTERM 会关闭监听并清理临时数据。
+
 ## 目录与端口
 
 | 入口 | 职责 |

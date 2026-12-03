@@ -502,6 +502,8 @@ type Settings = {
 | 008 | K1 | `knowledge_claims` 主键 (id,revision)，记录有效时间与记录时间；`claim_sources` 关联不可变工件 / 事件 / 观测引用；按 owner、scope、subject、recorded_at 检索 |
 | 009 | W1 | `watches`、`watch_dependencies`、`wake_jobs` 和 `decisions`；按待重查时刻、依赖实体或知识版本查找；每条触发版本与关注版本生成唯一工作键，Decision 保留其输入引用 |
 
+实施分支进一步拆出 `009-watch-inputs`，保存实际参与判断的观测与输入快照，依赖 `008-knowledge` 和 `009-watch`。`010-knowledge-boundaries` 保存已获知知识将来生效或到期的时刻。宿主按最早持久化时刻唤醒，跨进程重启时恢复。这样，今天才登记、明天生效的更短约定也会在明天重判。
+
 ### 5.3 迁移机制
 
 T1 用 `PRAGMA user_version` 记录版本。A1 合入时先引入 `schema_migrations(id, applied_at)`：验证已有 v1 库的初始结构后标记 `001-core`；空库执行 001 并登记。每个迁移在一个事务内完成 DDL 与 ID 登记，启动时查已应用 ID 集合，按已注册的依赖和编号依次执行缺失项。故 008 可以先于独立的 002–007 落地；随后补入低编号迁移，重启不漏迁或重跑。009 显式依赖 008。
@@ -1675,6 +1677,8 @@ T1 的回放连接器、虚拟 Clock、消息入档与目录、能力调度、HT
 2. 向旧 `computeCanonicalFingerprint` 分别输入相同实体的 `durationMs=48h` 与 `72h`，得到相同摘要；把字段名改成 `policyHours` 则摘要不同。`engine/src/brain/epistemic-probes.ts:331` 按名字递归删除时长和观测时间。C7 只排除明确声明的采集耗时。知识协议中的等待时长属于 K1；W1 单独记录知识版本、判断时点、触发与 Watch 世代。即使业务观测摘要相同，到期或知识修订仍应唤醒 W1，新鲜度按独立的观测时间更新。
 
 **旧引擎的其余边界。** `engine/src/brain/types.ts:12` 的全局信任排序、`loops.ts:18` 的固定工作时钟与 `engine/src/memory.ts:585` 的本机简报时段均不足以判断项目约定。`brain/cjk-fts.ts:62` 可保留为检索对照，授权与时间过滤先于检索；`brain/projector.ts:74` 仅检查引用标识，原文是否支持结论还需读取对应版本。`dream-engine.ts:73`、`migrator.ts:48`、`memory.ts` 的个人目录和旧库生命周期留在旧系统，`brain/index.ts:1` 仅是重导出。旧 `brain/eval-harness.ts:415` 衡量引用问答准确率和退化题数；G1 以 §20.7 的公开 Decision、时机和实投回执逐案放行，另外核验原账本、独立适配器接入和原生端。
+
+**合成实测（2026-12-04）。** 在本地 `implement/personal-agent-v2` 分支，`core/tools/eval/product-runner.ts` 以独立空库驱动实际知识库、Watch、私人收件箱和手工草稿仓库。首次跑出两例纠正失败：旧草稿仍保留批准。把知识修订与草稿失效放入同一事务后，在原冻结输入上复验，固定案例 12/12、独立保留案例 5/5、知识开关配对 2/2。固定案例的 6 个应提醒窗口与 16 个应静默窗口均符合预期，保留案例相应为 3/3 与 3/3。这里的通知计数是实际写入本地本人收件箱的条数。合成中文条款和关注请求由两个限定格式的确定性提取器读取；真实工作流中的抽取质量、操作系统通知可达性与 G1 的本人标注仍须各自验收。
 
 ## 26. 实施计划摘要
 
