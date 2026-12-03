@@ -41,6 +41,15 @@ macOS 13+ 客户端的会话样例从 Pachat Lark 0.4.0 提取会话列表、原
 
 执行 `sh test-native.sh` 会用 URLProtocol 合成服务覆盖鉴权、分页、详情定位、错误状态和离屏渲染。需要保存合成预览时，可给测试进程设置 `PACHAT_SYNTHETIC_PREVIEW` 为本地 PNG 输出路径。
 
+## 在原生窗口验证卡片触发提醒
+
+审批卡片自动触发的回放使用同一个 `--gallery` 原生宿主。从仓库根目录执行以下命令，使用独立的本机 Core 和合成账号。窗口验收包含从提醒进入右栏、核对引用的知识、用 Esc 返回和恢复普通会话草稿，输出目录保存判断截图、前后对照与回执。
+
+```sh
+PACHAT_CARD_GALLERY="$PWD/clients/pachat-lark/build-gallery/Pachat Core.app/Contents/MacOS/PachatCore" \
+PACHAT_CARD_PICTURES=/tmp/pachat-card-screens node --test core/test/card-source.test.ts
+```
+
 ## 在原生窗口验证更正改变提醒
 
 在仓库根目录执行以下命令，传入以上步骤编译的 `--gallery` 应用。测试创建独立的本机 Core、临时 SQLite、一次性测试凭据和虚拟时钟，运行后输出 JSON 和真实窗口截图。

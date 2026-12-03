@@ -14,6 +14,7 @@ interface Session {
   buffer?: Change[]
   done?: Promise<void>
 }
+export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number) => void
 
 export class SourceRunner {
   private name: string
@@ -31,13 +32,22 @@ export class SourceRunner {
   private link: Link = 'offline'
   private error?: string
   private lastStatus?: string
+  private sessionOwner?: Ref
+  private onArchived?: OnArchivedChange
 
-  constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store, publish: (event: ApiEvent) => void) {
+  constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store,
+    publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange) {
     this.name = name
     this.connector = connector
     this.clock = clock
     this.store = store
     this.publish = publish
+    this.onArchived = onArchived
+  }
+  private ingest(row: Change, canonical: Ref, live: boolean, at: string) {
+    const added = this.store.ingest(this.name, row, canonical, live, at)
+    if (added && this.sessionOwner) this.onArchived?.(this.name, this.sessionOwner, {...row,stream:canonical}, Date.parse(at))
+    return added
   }
   status() {
     return connectorStatus.parse({ name: this.name, link: this.link, gaps: this.store.gaps(this.name), error: this.error })
@@ -69,7 +79,7 @@ export class SourceRunner {
     const stream = await this.register(row.stream)
     await this.registerPerson(row.author)
     const at = this.clock.now().toISOString()
-    if (this.store.transaction(() => this.store.ingest(this.name, row, stream, true, at))) {
+    if (this.store.transaction(() => this.ingest(row, stream, true, at))) {
       this.publish({ type: 'change.ingested', data: { ...row, stream } })
     }
   }
@@ -131,7 +141,7 @@ export class SourceRunner {
         const events: Change[] = []
         rows.forEach((row, i) => {
           const stream = mapped[i]!
-          if (this.store.ingest(this.name, row, stream, false, at)) events.push({ ...row, stream })
+          if (this.ingest(row, stream, false, at)) events.push({ ...row, stream })
           cursor = row.cursor ?? cursor
         })
         const gaps = result.next ? result.gaps : [...reported.values()]
@@ -165,7 +175,8 @@ export class SourceRunner {
     session.done = this.consume(session)
     this.aliases.clear()
     this.people.clear()
-    await this.registerPerson((await this.connector.me()).owner)
+    this.sessionOwner = (await this.connector.me()).owner
+    await this.registerPerson(this.sessionOwner)
     const streams = new Set<Ref>()
     let page: string | undefined
     do {

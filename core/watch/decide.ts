@@ -7,6 +7,8 @@ export interface Watch {
   entity: string
   subject: string
   goalRef: string
+  /** Immutable digest of the host binding that enrolled this Watch from a verified card. */
+  cardBinding?: string
   predicate: { kind: 'elapsed', anchor: string } | { kind: 'assignee' }
   requires: Record<string, Measure>
 }
@@ -58,6 +60,14 @@ export interface WatchDecision {
   nextCheckAt: number | null
 }
 
+function durationText(ms: number) {
+  if (!ms) return '0 毫秒'
+  for (const [unit,scale] of [['小时',3_600_000],['分钟',60_000],['秒',1000]] as const) {
+    if (ms % scale === 0) return (ms / scale) + ' ' + unit
+  }
+  return ms + ' 毫秒'
+}
+
 export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): WatchDecision {
   const { asOf, policy, observation } = input
   if (!Number.isSafeInteger(asOf) || !Number.isSafeInteger(trigger.at) || trigger.at > asOf ||
@@ -94,8 +104,9 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
     if (typeof first.value !== 'number' || !Number.isSafeInteger(first.value) || first.value < 0 ||
         !Number.isSafeInteger(start + first.value)) return decision('silent', '适用约定没有可计算的时长。')
     const due = start + first.value
-    if (asOf < due) return decision('wait', '按已确认起始时间及适用约定，尚未到期。', due)
-    reason = '按来源起始时刻及适用约定，已到期且必需条件已满足。'
+    const period = durationText(first.value)
+    if (asOf < due) return decision('wait', watch.project + ' 约定等待 ' + period + '，到期时再查。', due)
+    reason = watch.project + ' 的等待期已满 ' + period + '。业务来源显示事项仍开放，符合提醒条件。'
   } else {
     if (typeof first.value !== 'string' || !first.value.trim()) return decision('silent', '适用约定没有明确接手人。')
     reason = '当前责任约定指定本人接手，来源已确认所需条件。'

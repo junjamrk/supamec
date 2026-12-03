@@ -135,7 +135,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     throw NSError(domain:"PachatGallery",code:3,userInfo:[NSLocalizedDescriptionKey:"找不到按钮 " + label])
   }
 
-  private func correctionRun(_ url: URL) async throws {
+  private func liveCoreRun(_ url: URL, cardSource: Bool) async throws {
     let token = ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? ""
     let client = try CoreReadClient(baseURL: url, token: token)
     let reader = CoreInbox(client: client)
@@ -144,10 +144,40 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     window = makeWindow(inbox: workspace.store, size: NSSize(width: 1280, height: 820)) { throw CoreHostWorkspace.connectionError }
     window.makeKeyAndOrderFront(nil)
     try await settle()
+    let previousChat = workspace.store.selected
+    let draft = "验收后继续这条会话。"
+    if cardSource {
+      guard let field = editor(in: window.contentView!) else { throw CoreHostWorkspace.connectionError }
+      window.makeFirstResponder(field)
+      field.insertText(draft, replacementRange: NSRange(location: NSNotFound, length: 0))
+      window.makeFirstResponder(nil)
+      try await settle()
+      try capture("card-chat-before")
+    }
     click(193, 189)
     try await settle()
     try require(workspace.store.remindersOpen, "原生导航未打开")
     try await press("查看判断依据")
+    if cardSource {
+      try capture("card-decision")
+      try await press("灰度观察期@1")
+      try capture("card-knowledge")
+      escape()
+      try await settle()
+      escape()
+      try await settle()
+      click(185, 258)
+      try await settle()
+      try require(!workspace.store.remindersOpen && workspace.store.selected == previousChat &&
+        editor(in: window.contentView!)?.string == draft, "原会话或草稿未恢复")
+      try capture("card-chat-returned")
+      for area in [CGRect(x: 0, y: 36, width: 84, height: 784), CGRect(x: 364, y: 0, width: 916, height: 650)] {
+        let before = try region("card-chat-before", area)
+        try require(before == region("card-chat-returned", area), "普通会话固定区域出现像素差异")
+      }
+      print("PASS · connector-created reminder, live Core decision, cited knowledge, original chat and draft")
+      return
+    }
     try await press("发布 A/灰度约定@1")
     try await press("更正这条知识")
     guard let field = window.firstResponder as? NSTextView, field.string == "48" else {
@@ -170,7 +200,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
       "desktop.fontSize": 15.5], forName: UserDefaults.argumentDomain)
     if CommandLine.arguments.count == 4, let url = URL(string: CommandLine.arguments[3]) {
-      try await correctionRun(url)
+      try await liveCoreRun(url, cardSource: CommandLine.arguments[2] == "--card-source")
       return
     }
     let cfg = URLSessionConfiguration.ephemeral
@@ -238,7 +268,8 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
 
 @main enum RunGallery {
   @MainActor static func main() {
-    guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "--correction") else { exit(64) }
+    guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
+      ["--correction", "--card-source"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

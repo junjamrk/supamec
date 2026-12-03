@@ -8,11 +8,15 @@ import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
 import { SourceRunner } from './sources.ts'
 import { Store } from './storage/store.ts'
+import { CardSource, type CardWatchBinding } from './watch/card-source.ts'
 
 export { freshnessOf } from './capabilities.ts'
 interface PersonalWorkerOptions {
   owner: string
   policy: PersonalPolicy
+  cardBindings?: readonly CardWatchBinding[]
+  /** Routed reads available only to this personal worker. */
+  capabilities?: Capability[]
   onError?: (error: unknown) => void
 }
 export interface EngineOptions {
@@ -25,7 +29,7 @@ export interface EngineOptions {
   apiPort: number
 }
 
-function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions) {
+function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions, cards?: CardSource) {
   let stopped = false
   let unsubscribe: (() => void) | undefined
   let cancel: (() => void) | undefined
@@ -57,7 +61,7 @@ function personalScheduler(agent: PersonalAgent, clock: Clock, options: Personal
       arm()
       return Promise.resolve()
     }
-    running = Promise.resolve().then(() => agent.run(options.owner, at, options.policy, now))
+    running = Promise.resolve().then(() => agent.run(options.owner, at, options.policy, now, cards))
       .catch((error: unknown) => {
         retryAt = now() + 5_000
         if (options.onError) options.onError(error)
@@ -91,10 +95,9 @@ export function createEngine(options: EngineOptions) {
     const store = new Store(options.dbPath)
     let api: ReturnType<typeof createApi> | undefined
     const publish = (event: ApiEvent) => api?.publish(event)
-    const sources = Object.entries(options.connectors)
-      .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish))
+    let sources: SourceRunner[] = []
     let caps: Capabilities | undefined
-    const worker = options.personalWorker && personalScheduler(store.personal, options.clock, options.personalWorker)
+    let worker: ReturnType<typeof personalScheduler> | undefined
     shutdown = async () => {
       activePersonal = undefined
       try {
@@ -105,7 +108,13 @@ export function createEngine(options: EngineOptions) {
       } finally { store.close() }
     }
     try {
-      caps = new Capabilities(options.capabilities, options.clock, store, publish)
+      const config = options.personalWorker
+      caps = new Capabilities(options.capabilities, options.clock, store, publish, config?.capabilities)
+      const cards = config?.cardBindings?.length
+        ? new CardSource(config.cardBindings,config.owner,options.connectors,caps,store,options.clock) : undefined
+      sources = Object.entries(options.connectors)
+        .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish, cards?.ingest))
+      if (config) worker = personalScheduler(store.personal, options.clock, config, cards)
       api = createApi(store, sources, caps, options.clock, options.personalAccess)
       await Promise.all([caps.start(), ...sources.map(source => source.start()), worker?.start()])
       const address = await api.listen(options.apiPort)

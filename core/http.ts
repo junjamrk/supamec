@@ -57,7 +57,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     }
     const key = path[3]
     if (key && path[2] === 'entities') {
-      if (path.length === 5 && path[4] === 'observations') return json(res, schema.observations, { items: store.observations(key) })
+      if (path.length === 5 && path[4] === 'observations') return json(res, schema.observations, { items: caps.sharedObservations(key) })
       if (path.length === 4) {
         try {
           const result = await caps.entity(key)

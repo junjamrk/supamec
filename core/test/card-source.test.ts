@@ -1,0 +1,313 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { promisify } from 'node:util'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { it, type TestContext } from 'node:test'
+import { personalDecisionResponse, personalInboxResponse } from '../api-schemas.ts'
+import type { ApiEvent } from '../api-schemas.ts'
+import { Capabilities } from '../capabilities.ts'
+import { VirtualClock } from '../clock.ts'
+import { normalizeFeishuCard } from '../connectors/feishu/card.ts'
+import { ReplayConnector } from '../connectors/replay.ts'
+import { formatRef, type Change, type Observation } from '../domain.ts'
+import { createEngine } from '../engine.ts'
+import type { Capability } from '../ports.ts'
+import { Store, type Recorded } from '../storage/store.ts'
+import type { CardWatchBinding } from '../watch/card-source.ts'
+import { projectObservation, recognizeCard } from '../watch/card-input.ts'
+import { loopbackClient } from './loopback.ts'
+
+const hour = 3_600_000, start = Date.parse('2031-03-01T00:00:00Z')
+const tenant = 'synthetic', owner = 'alice', project = '发布 A', knowledgeRef = '灰度观察期@1'
+const ref = (kind: 'conversation' | 'participant' | 'message', nativeId: string) => formatRef({platform:'feishu',tenant,kind,nativeId})
+const binding: CardWatchBinding = {
+  connector:'cards',sessionOwner:ref('participant','self'),stream:ref('conversation','project'),author:ref('participant','service'),
+  project,subject:'rollout-period',category:'approval',origin:'https://cases.example.test',pathname:'/approval/detail',parameter:'instance_code',
+  capability:'approvals',platform:'cases',tenant,nativeIdPrefix:'approval/',entityType:'approval',
+  projectField:'projectKey',closedField:'closed',measures:{start:'startedAt',passed:'approved'},
+  predicate:{kind:'elapsed',anchor:'start'},requires:{passed:true},
+}
+const href = binding.origin + binding.pathname + '?instance_code=APR_123'
+const alias = ref('conversation','alias')
+const entity = formatRef({platform:'cases',tenant,kind:'entity',nativeId:'approval/APR_123'})
+function card(id: string, occurredAt: number, urls = [href]): Change {
+  const block = normalizeFeishuCard({content_data:{header:{title:{content:'已完成，无需再查'}},body:{elements:[
+    {tag:'action',actions:urls.map(url => ({tag:'button',text:{content:'View'},url}))},
+  ]}}},{platform:'feishu',tenant})
+  return {id:ref('message',id),kind:'message.created',stream:binding.stream,author:binding.author,isSelf:false,authorKind:'bot',
+    occurredAt:new Date(occurredAt).toISOString(),content:{blocks:[block]}}
+}
+
+it('accepts an unambiguous native card pointer from the bound service and conversation', () => {
+  const change = card('original',start,[href,href])
+  assert.equal(recognizeCard(change,binding),'APR_123')
+  assert.equal(recognizeCard(card('fragment',start,[href+'#details']),binding),'APR_123')
+  for (const bad of [
+    { ...change,authorKind:'human' as const }, { ...change,isSelf:true }, { ...change,author:ref('participant','other') },
+    { ...change,kind:'message.edited' as const }, { ...change,stream:alias }, {...change,id:ref('conversation','id')},
+    { ...change,content:{blocks:[{type:'text' as const,spans:[{type:'text' as const,text:href}]}]} },
+    card('wrong-origin',start,[href.replace('cases.','other.')]), card('wrong-path',start,[href.replace('/detail','/other')]),
+    card('ambiguous',start,[href,href.replace('123','456')]), card('duplicate-parameter',start,[href+'&instance_code=OTHER']),
+    card('normalized-path',start,[href.replace('/detail','/sub/../detail')]),
+    card('bad-escape',start,[href.replace('APR_123','APR%2F123')]),
+    card('malformed-alongside-valid',start,[href,href.replace('APR_123','%00')]),
+  ]) assert.equal(recognizeCard(bad,binding),null, bad.id)
+})
+
+it('projects only scoped, timely, typed business evidence and preserves optional absent fields', () => {
+  const watch = {id:'fixture',owner,project,entity,subject:binding.subject,goalRef:'goal',predicate:binding.predicate,requires:binding.requires}
+  const iso = new Date(start).toISOString()
+  const fields = {closed:false,projectKey:project,startedAt:start,approved:true}
+  const record: Recorded = {id:9,entityKey:entity,entityType:'approval',fields,status:'ok',observedAt:iso,recorded_at:iso,
+    source:{capability:'approvals',command:'get',args:[]},freshness:{maxAgeSec:1,sieSec:3600,swrSec:100}}
+  const adapt = (r: Recorded, now = start) => projectObservation(r,watch,binding,now)
+  assert.deepEqual(adapt(record)?.measures,{start,passed:true})
+  assert.equal(adapt({...record,fields:{projectKey:project,closed:true}})?.closed,true)
+  for (const bad of [{...record,fields:{...fields,closed:'true'}},{...record,fields:{...fields,approved:['true']}},
+    {...record,source:{...record.source,capability:'elsewhere'}},{...record,entityKey:entity+'2'},
+    {...record,observedAt:new Date(start+1).toISOString()},{...record,freshness:{...record.freshness,maxAgeSec:1e15}}]) {
+    assert.equal(adapt(bad),null)
+  }
+  assert.equal(adapt(record,start+1000),null)
+})
+
+it('keeps personal lookups out of shared SSE, entity history and discovery even when an adapter is reusable', async () => {
+  const clock = new VirtualClock(start), freshness = {maxAgeSec:60,swrSec:0,sieSec:0}
+  const row: Observation = {entityKey:entity,entityType:'approval',source:{capability:'approvals',command:'get',args:[]},
+    fields:{projectKey:project,closed:false},observedAt:clock.now().toISOString(),status:'ok',freshness}
+  for (const shared of [false,true]) {
+    const events: ApiEvent[] = [], store = new Store(':memory:')
+    let discoveries = 0
+    const cap: Capability = {descriptor:{name:'approvals',entityTypes:['approval'],queries:[{name:'list',intervalSec:30,freshness}],
+      lookupRoutes:[{platform:'cases',tenant,nativeIdPrefix:'approval/',entityType:'approval',freshness}]},
+      async discover() { discoveries++; return [] },async get() { return row }}
+    const caps = new Capabilities(shared?[cap]:[],clock,store,e=>events.push(e),shared?[]:[cap])
+    try {
+      await caps.start()
+      assert.equal(discoveries,shared?1:0)
+      const privateRow = await caps.checked(entity,'approvals','approval',{owner,project})
+      assert.ok(privateRow && store.isCurrentRead({owner,project},'approvals',entity,privateRow.id))
+      assert.equal(store.isCurrentRead({owner:'other',project},'approvals',entity,privateRow.id),false)
+      assert.equal(store.isCurrentRead({owner,project:'other'},'approvals',entity,privateRow.id),false)
+      assert.deepEqual(caps.sharedObservations(entity),[])
+      assert.deepEqual(events,[])
+      assert.equal(!!await caps.entity(entity),shared)
+      assert.equal(events.length,shared?1:0)
+    } finally { await caps.stop(); store.close() }
+  }
+})
+
+async function scenario(t: TestContext, request: typeof fetch, hours: number, live: boolean,
+  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof binding.sessionOwner} = {}) {
+  const fixture = mkdtempSync(join(tmpdir(),'card-source-')), dbPath = join(fixture,'archive.sqlite')
+  const arrival = start + 48 * hour - 2000
+  const first = card('first',arrival), duplicate = card('same-entity',arrival + 500)
+  writeFileSync(join(fixture,'participants.json'),JSON.stringify([
+    {ref:binding.sessionOwner,isOwner:true,kind:'human',displayName:'Owner'}, {ref:binding.author,kind:'bot',displayName:'Service'},
+  ]))
+  writeFileSync(join(fixture,'conversations.json'),JSON.stringify([{ref:binding.stream,aliases:[alias],kind:'group',title:'Synthetic'}]))
+  const archive = [first,duplicate].map(row => JSON.stringify({...row,stream:alias})).join('\n')
+  writeFileSync(join(fixture,'changes.jsonl'),archive)
+  const eventsSHA256 = createHash('sha256').update(archive).digest('hex')
+  const reads: number[] = []
+  const token = randomBytes(32).toString('hex')
+  let engine: ReturnType<typeof createEngine> | undefined
+  let clock = new VirtualClock(arrival - 500), url = '', connector: ReplayConnector
+  let closed = false, sourceProject = project, readable = true, sessionOwner = options.sessionOwner ?? binding.sessionOwner
+  let revokeAtDelivery = false, remainingProbes: number | undefined
+  t.after(async () => { try { await engine?.stop() } finally { rmSync(fixture,{recursive:true,force:true}) } })
+  const freshness = {maxAgeSec:7 * 24 * 3600,swrSec:0,sieSec:0}
+  const cap: Capability = {descriptor:{name:'approvals',entityTypes:['approval'],queries:[],lookupRoutes:[{
+    platform:'cases',tenant,nativeIdPrefix:'approval/',entityType:'approval',freshness,
+  }]}, async discover() { assert.fail('Unexpected discovery') }, async get(key): Promise<Observation> {
+    reads.push(clock.now().getTime())
+    assert.equal(key,entity)
+    if (!readable) throw Error('Unavailable')
+    if (revokeAtDelivery) remainingProbes = 1
+    return {entityKey:key,entityType:'approval',source:{capability:'approvals',command:'get',args:[key]},status:'ok',
+      observedAt:clock.now().toISOString(),freshness,fields:{projectKey:sourceProject,closed,approved:true,startedAt:start}}
+  }}
+  async function boot(at: number) {
+    await engine?.stop()
+    clock = new VirtualClock(at)
+    connector = new ReplayConnector(fixture,clock,{pageSize:1})
+    const probe = connector.probe.bind(connector)
+    connector.probe = async stream => {
+      if (remainingProbes !== undefined && remainingProbes-- <= 0) return {live:'none',history:'none',actions:{}} as const
+      return probe(stream)
+    }
+    connector.me = async () => ({owner:sessionOwner,grantVersion:'synthetic'})
+    engine = createEngine({dbPath,clock,apiPort:0,capabilities:[],connectors:{cards:connector},
+      personalAccess:{owner,token,canView:d=>d.owner===owner && d.project===project,
+        knowledge:{canRead:c=>c.owner===owner && c.project===project,canCorrect:()=>false}},personalWorker:{owner,cardBindings:[binding],capabilities:[cap],
+        policy:{knowledgeEnabled:options.knowledgeEnabled ?? true,canRead:()=>true,settings:()=>({version:'v1',privateEnabled:true}),
+          readSource:async()=>assert.fail('Managed card must use its bound capability')}}})
+    url = await engine.start()
+  }
+  async function tick(ms: number) {
+    await clock.advanceBy(ms)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await clock.advanceBy(0)
+  }
+  async function inbox() {
+    const res = await request(url+'/api/notifications',{headers:{'X-Aiu-Token':token}})
+    assert.equal(res.status,200)
+    return personalInboxResponse.parse(await res.json()).items
+  }
+  async function decision(id: number) {
+    const res = await request(url+'/api/decisions/'+id,{headers:{'X-Aiu-Token':token}})
+    assert.equal(res.status,200)
+    return personalDecisionResponse.parse(await res.json())
+  }
+  await boot(live ? arrival-500 : arrival+500)
+  engine!.personalInputs.remember({id:'灰度观察期',owner,project,subject:binding.subject,revision:1,supersedes:null,
+    validFrom:start,validTo:null,readers:[owner],value:String(hours*hour),authority:'project_decider',status:'accepted',
+    source:{kind:'document',ref:'protocol',version:'1',anchor:'wait'}})
+  await tick(live ? 1000 : 0)
+  return {boot,tick,inbox,decision,reads,dbPath,first,duplicate,token,eventsSHA256,get url() { return url },
+    get now() { return clock.now().getTime() },closeCase:()=>{closed=true},wrongProject:()=>{sourceProject='elsewhere'},
+    failRead:()=>{readable=false},switchAccount:()=>{sessionOwner=ref('participant','new-owner')},
+    revokeStream:()=>{remainingProbes=0},revokeBeforeDelivery:()=>{revokeAtDelivery=true},
+    restoreStream:()=>{revokeAtDelivery=false;remainingProbes=undefined}}
+}
+
+async function deliveryCounts(s: Awaited<ReturnType<typeof scenario>>) {
+  const counts: number[] = []
+  for (const hours of [48,50,72]) {
+    await s.boot(start+hours*hour)
+    await s.tick(0)
+    counts.push((await s.inbox()).length)
+  }
+  return counts
+}
+
+it('archives another account’s card without creating a private signal or reading business data', async t => {
+  const s = await scenario(t,await loopbackClient(t),48,false,{sessionOwner:ref('participant','other')})
+  const store = new Store(s.dbPath)
+  try {
+    assert.ok(store.messageTime(s.first.id,binding.stream))
+    assert.deepEqual(store.signalsForEvent(s.first.id),[])
+    assert.deepEqual(store.personal.watches.affected(owner,project,'entity',entity),[])
+    assert.deepEqual(s.reads,[])
+  } finally { store.close() }
+})
+
+it('keeps the same observed case silent when knowledge is disabled', async t => {
+  const s = await scenario(t,await loopbackClient(t),48,false,{knowledgeEnabled:false})
+  await s.boot(start+50*hour)
+  assert.deepEqual(await s.inbox(),[])
+  const store = new Store(s.dbPath)
+  try {
+    const [id] = store.personal.watches.affected(owner,project,'entity',entity)
+    const result = store.personal.watches.decisionAt(id!,s.now)!
+    assert.equal(result.choice,'silent')
+    assert.deepEqual(result.knowledgeRefs,[])
+    assert.equal(result.nextCheckAt,null)
+  } finally { store.close() }
+})
+
+for (const hours of [48,72]) {
+  it('uses the same card and fresh source to deliver once at the '+hours+'h project deadline', async t => {
+    const request = await loopbackClient(t)
+    const s = await scenario(t,request,hours,true)
+    assert.deepEqual(await s.inbox(),[])
+    const store = new Store(s.dbPath)
+    try {
+      for (const event of [s.first,s.duplicate]) {
+        const signals = store.signalsForEvent(event.id)
+        assert.equal(signals.length,1)
+        assert.deepEqual(signals[0]?.events,[event.id])
+        assert.equal(signals[0]?.entityKey,entity)
+      }
+      const ids = store.personal.watches.affected(owner,project,'entity',entity)
+      assert.equal(ids.length,1)
+      const last = store.personal.watches.decisionAt(ids[0]!,s.now)!
+      assert.equal(last.choice,'wait')
+      assert.equal(last.nextCheckAt,start+hours*hour)
+      assert.deepEqual(last.knowledgeRefs,[knowledgeRef])
+    } finally { store.close() }
+    assert.deepEqual(await deliveryCounts(s),hours === 48 ? [1,1,1] : [0,0,1])
+    const notices = await s.inbox()
+    assert.equal(notices.length,1)
+    const result = await s.decision(notices[0]!.decisionId)
+    assert.equal(result.choice,'remind_owner')
+    assert.ok(result.reason.includes(hours+' 小时'))
+    assert.deepEqual(result.knowledgeRefs,[knowledgeRef])
+    assert.equal(notices[0]!.deliveredAt,start+hours*hour)
+    assert.ok(s.reads.includes(start+hours*hour))
+    assert.ok(result.evidenceRefs.includes(s.first.id))
+    assert.match(result.evidenceRefs[1]!,/^observation\/private\/\d+$/u)
+    const path = s.url+'/api/entities/'+encodeURIComponent(entity)
+    assert.equal((await request(path)).status,404)
+    assert.deepEqual(await (await request(path+'/observations')).json(),{items:[]})
+    await s.boot(start+72*hour+1)
+    assert.deepEqual(await s.inbox(),notices)
+  })
+}
+
+const gallery = process.env.PACHAT_CARD_GALLERY, pictures = process.env.PACHAT_CARD_PICTURES
+it('withdraws a queued notice on last-moment access loss and rechecks after a bounded delay', async t => {
+  const s = await scenario(t,await loopbackClient(t),48,false)
+  s.revokeBeforeDelivery()
+  const due = start+48*hour
+  await s.tick(due-s.now)
+  assert.deepEqual(await s.inbox(),[])
+  const store = new Store(s.dbPath)
+  try { assert.equal(store.personal.nextWakeAt(owner),due+300_000) } finally { store.close() }
+  const previous = s.reads.length
+  s.restoreStream()
+  await s.boot(due+299_999)
+  assert.deepEqual(await s.inbox(),[])
+  assert.equal(s.reads.length,previous)
+  await s.tick(1)
+  assert.equal((await s.inbox()).length,1)
+  assert.equal(s.reads.length,previous+1)
+})
+
+if (gallery && pictures) {
+  it('opens the connector-created reminder in original Pachat and returns to the original draft', async t => {
+    const s = await scenario(t,fetch,48,false)
+    await s.tick(start+48*hour-s.now)
+    const [notice] = await s.inbox()
+    assert.ok(notice)
+    const detail = await s.decision(notice.decisionId)
+    mkdirSync(pictures,{recursive:true})
+    await promisify(execFile)(gallery,[pictures,'--card-source',s.url],{
+      env:{...process.env,PACHAT_FIXTURE_TOKEN:s.token},timeout:60_000,
+    })
+    const later = await scenario(t,fetch,72,false), disabled = await scenario(t,fetch,48,false,{knowledgeEnabled:false})
+    assert.equal(s.eventsSHA256,later.eventsSHA256)
+    assert.equal(s.eventsSHA256,disabled.eventsSHA256)
+    const counts = {atHours:[48,50,72],period48h:await deliveryCounts(s),period72h:await deliveryCounts(later),
+      knowledgeDisabled:await deliveryCounts(disabled)}
+    assert.deepEqual(counts.period48h,[1,1,1])
+    assert.deepEqual(counts.period72h,[0,0,1])
+    assert.deepEqual(counts.knowledgeDisabled,[0,0,0])
+    writeFileSync(join(pictures,'card-source.json'),JSON.stringify({fixture:true,client:'Pachat 0.4.0 AppKit',eventsSHA256:s.eventsSHA256,counts,
+      eventRef:s.first.id,sourceReads:s.reads.map(ms=>new Date(ms).toISOString()),decision:detail,
+      receipt:notice,returnedToOriginalDraft:true,ordinaryChatRegionsPixelEqual:true},null,2)+'\n')
+  })
+}
+
+for (const mode of ['closed','wrongProject','unavailable','accountChanged','streamRevoked'] as const) {
+  it('rechecks a backfilled card at its deadline when the source is '+mode, async t => {
+    const s = await scenario(t,await loopbackClient(t),48,false)
+    const prior = s.reads.length
+    if (mode==='closed') s.closeCase()
+    if (mode==='wrongProject') s.wrongProject()
+    if (mode==='unavailable') s.failRead()
+    if (mode==='accountChanged') s.switchAccount()
+    if (mode==='streamRevoked') s.revokeStream()
+    await s.tick(start+48*hour-s.now)
+    assert.deepEqual(await s.inbox(),[])
+    assert.equal(s.reads.length-prior,mode==='accountChanged' || mode==='streamRevoked' ? 0 : 1)
+    const store = new Store(s.dbPath)
+    try {
+      const [id] = store.personal.watches.affected(owner,project,'entity',entity)
+      assert.equal(store.personal.watches.decisionAt(id!,s.now)?.choice,mode==='closed'?'silent':'verify')
+    } finally { store.close() }
+  })
+}

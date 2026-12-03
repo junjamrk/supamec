@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import type { Change, Conversation, Observation, Obligation, OutboundIntent, Participant, Ref } from '../domain.ts'
+import type { CardSignal, Change, Conversation, Observation, Obligation, OutboundIntent, Participant, Ref } from '../domain.ts'
 import { plainText } from '../domain.ts'
 import type { Gap } from '../ports.ts'
 import type { CapabilityResult } from '../api-schemas.ts'
@@ -8,15 +8,27 @@ import { migrate } from './migrate.ts'
 import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
 
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
-type Recorded = Observation & { id: number, recorded_at: string }
+export type Recorded = Observation & { id: number, recorded_at: string }
+export interface ReadScope { owner: string, project: string }
 type Success = Extract<Observation, { status: 'ok' }>
+
+const signalMigration = { id:'002-signals', dependsOn:['001-core'], sql:`
+  CREATE TABLE signals(id TEXT PRIMARY KEY,kind TEXT NOT NULL,category TEXT,entity_key TEXT NOT NULL,
+    data TEXT NOT NULL,occurred_at TEXT NOT NULL,recorded_at TEXT NOT NULL);
+  CREATE INDEX signals_entity ON signals(entity_key);
+  CREATE TABLE signal_events(signal_id TEXT NOT NULL REFERENCES signals(id),event TEXT NOT NULL REFERENCES events(id),
+    PRIMARY KEY(signal_id,event));
+  CREATE INDEX signals_by_event ON signal_events(event);
+  CREATE TABLE personal_source_reads(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, project TEXT NOT NULL,
+    capability TEXT NOT NULL,entity_key TEXT NOT NULL,occurred_at TEXT NOT NULL,recorded_at TEXT NOT NULL);
+  CREATE INDEX personal_read_version ON personal_source_reads(owner,project,capability,entity_key,occurred_at DESC,id DESC);` }
 
 export class Store {
   private db: DatabaseSync
   readonly personal: PersonalAgent
   constructor(path: string) {
     this.db = new DatabaseSync(path)
-    try { migrate(this.db, personalMigrations); this.personal = new PersonalAgent(this.db) } catch (error) { this.db.close(); throw error }
+    try { migrate(this.db, [signalMigration,...personalMigrations]); this.personal = new PersonalAgent(this.db) } catch (error) { this.db.close(); throw error }
   }
   close() { this.db.close() }
   transaction<T>(body: () => T): T {
@@ -65,6 +77,15 @@ export class Store {
       this.advance(source, '', row.cursor, row.occurredAt, at)
     }
     return inserted.changes !== 0
+  }
+  recordCardSignal(signal: CardSignal, at: string) {
+    this.db.prepare('INSERT INTO signals VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING')
+      .run(signal.id,signal.kind,signal.category,signal.entityKey,JSON.stringify(signal),signal.occurredAt,at)
+    this.db.prepare('INSERT INTO signal_events VALUES(?,?) ON CONFLICT DO NOTHING').run(signal.id,signal.events[0])
+  }
+  signalsForEvent(event: Ref): CardSignal[] {
+    return this.db.prepare('SELECT s.data FROM signals s JOIN signal_events e ON s.id=e.signal_id WHERE e.event=? ORDER BY s.id')
+      .all(event).map(row => JSON.parse(String(row.data)) as CardSignal)
   }
   finishPage(source: string, stream: Ref, gaps: Gap[], watermark: string, cursor: string | undefined, at: string,
     completedFrom?: string) {
@@ -162,6 +183,18 @@ export class Store {
     const latest = JSON.parse(String(r.latest)) as Observation
     return { observation: JSON.parse(String(r.data)) as Success, last_changed_at: String(r.last_changed_at),
       last_confirmed_at: String(r.last_confirmed_at), error: latest.status === 'error' ? latest.error : undefined }
+  }
+  // The scoped decision trace retains the permitted fields. Shared archive APIs cannot enumerate these reads.
+  recordPrivateRead(scope: ReadScope, item: Observation, at: string): Recorded {
+    const {lastInsertRowid} = this.db.prepare(`INSERT INTO personal_source_reads
+      (owner,project,capability,entity_key,occurred_at,recorded_at) VALUES(?,?,?,?,?,?)`)
+      .run(scope.owner,scope.project,item.source.capability,item.entityKey,item.observedAt,at)
+    return {...item,id:Number(lastInsertRowid),recorded_at:at}
+  }
+  isCurrentRead(scope: ReadScope, capability: string, key: string, id: number) {
+    const row = this.db.prepare(`SELECT id FROM personal_source_reads WHERE owner=? AND project=? AND capability=? AND entity_key=?
+      ORDER BY occurred_at DESC,id DESC LIMIT 1`).get(scope.owner,scope.project,capability,key)
+    return row?.id === id
   }
   observations(key: string): Recorded[] {
     return this.db.prepare('SELECT id, data, recorded_at FROM observations WHERE entity_key=? ORDER BY occurred_at DESC,id DESC')

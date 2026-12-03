@@ -37,7 +37,12 @@ export interface PersonalPolicy {
   canRead(claim: Claim): boolean
   readSource(watch: Watch, at: number): Promise<SourceSnapshot | null>
 }
+interface CheckedCardSource {
+  read(watch: Watch): Promise<SourceSnapshot | null>
+  canDeliver(watch: Watch, evidence: SourceSnapshot): Promise<boolean>
+}
 export interface DecisionInputs { claims: readonly Claim[], observation: SourceSnapshot | null }
+const sourceRetryMs = 300_000
 
 /** Coordinates the host-verified personal sources in the same transaction domain as the archive. */
 export class PersonalAgent {
@@ -210,17 +215,20 @@ export class PersonalAgent {
     return this.knowledge.select({ owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at }, policy.canRead)
   }
   private input(watch: Watch, at: number, policy: PersonalPolicy, claims: readonly Claim[], observation: SourceSnapshot | null): WatchInput {
-    return { asOf: at, observation, policy: policy.settings(watch), retryAfterMs: 300_000,
+    return { asOf: at, observation, policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
   }
-  async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at) {
+  async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at, cardSource?: CheckedCardSource) {
+    const verifiedForDelivery = new Set<number>()
     this.activateBoundaries(owner, at)
     for (const job of this.watches.ready(at)) {
       const watch = this.watch(job.watchId)
       if (!watch || watch.owner !== owner) continue
       let read: SourceSnapshot | null = null
-      if (job.kind === 'due' || job.kind === 'verify') {
-        try { read = await policy.readSource(watch, at) } catch { /* An unavailable source remains eligible for bounded retry. */ }
+      if (watch.cardBinding || job.kind === 'due' || job.kind === 'verify') {
+        try {
+          read = watch.cardBinding ? await cardSource?.read(watch) ?? null : await policy.readSource(watch, at)
+        } catch { /* An unavailable source remains eligible for bounded retry. */ }
         at = Math.max(at,now())
         this.activateBoundaries(owner,at)
         if (read && (read.owner !== owner || read.project !== watch.project || read.entity !== watch.entity ||
@@ -229,10 +237,11 @@ export class PersonalAgent {
       this.write(() => {
         // Re-read scoped knowledge after the asynchronous lookup. The queue generation is checked inside commit.
         const claims = this.claims(watch, at, policy)
-        const observation = read ?? this.latest(watch, at)
+        const observation = watch.cardBinding ? read : read ?? this.latest(watch, at)
         const result = this.watches.commit(job, this.input(watch, at, policy, claims, observation))
         if (!result) return
         if (read) this.persistSnapshot(read)
+        if (watch.cardBinding && read && result.choice === 'remind_owner') verifiedForDelivery.add(result.id)
         // Trace the actual inputs read by the policy. A closed observation may end the Watch without consuming any claim.
         const trace: DecisionInputs = { claims: claims.filter(c => result.knowledgeRefs.includes(revisionRef(c))), observation }
         this.db.prepare('INSERT INTO decision_inputs VALUES(?,?,?)').run(result.id,owner,JSON.stringify(trace))
@@ -242,6 +251,21 @@ export class PersonalAgent {
     this.activateBoundaries(owner,at)
     for (const task of this.watches.pendingOwnerNotifications()) {
       if (task.owner !== owner) continue
+      const managed = this.watch(task.watchId)
+      if (managed?.cardBinding) {
+        let authorized = false
+        const evidence = this.trace(task.decisionId,owner)?.observation
+        if (verifiedForDelivery.has(task.decisionId) && evidence) {
+          try { authorized = await cardSource?.canDeliver(managed,evidence) === true } catch { /* Retry with a fresh source read. */ }
+        }
+        at = Math.max(at,now())
+        this.activateBoundaries(owner,at)
+        if (!authorized) {
+          const retryAt = verifiedForDelivery.has(task.decisionId) ? at + sourceRetryMs : at
+          if (this.watches.enqueue(managed.id,'delivery-recheck/'+task.decisionId,at,'change',retryAt)) this.notify()
+          continue
+        }
+      }
       this.inbox.deliver(owner, task, at, (decision: SavedDecision) => {
         const watch = this.watch(decision.watchId)
         if (!watch || watch.owner !== owner) return false

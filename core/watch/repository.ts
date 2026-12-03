@@ -71,11 +71,11 @@ export class WatchRepository {
 
   // Call in the same outer transaction as recording a source event or a knowledge correction.
   // at is the host receipt clock. Historical event timestamps belong to evidence, never the live queue.
-  enqueue(watchId: string, ref: string, at: number, kind: 'change' | 'correction' = 'change'): boolean {
-    if (!ref || !Number.isSafeInteger(at)) throw Error('Invalid trigger')
+  enqueue(watchId: string, ref: string, at: number, kind: 'change' | 'correction' = 'change', runAt = at): boolean {
+    if (!ref || !Number.isSafeInteger(at) || !Number.isSafeInteger(runAt) || runAt < at) throw Error('Invalid trigger')
     return this.write(() => {
       const job = this.db.prepare(`INSERT INTO wake_jobs(watch_id,generation,kind,trigger_ref,run_at,queued_at,status)
-        VALUES (?,0,?,?,?,?,'pending') ON CONFLICT(watch_id,kind,trigger_ref) DO NOTHING`).run(watchId, kind, ref, at, at)
+        VALUES (?,0,?,?,?,?,'pending') ON CONFLICT(watch_id,kind,trigger_ref) DO NOTHING`).run(watchId, kind, ref, runAt, at)
       if (!job.changes) return false
       const watch = this.db.prepare(`UPDATE watches SET generation=generation+1,changed_at=? WHERE id=?
         AND (changed_at IS NULL OR changed_at<=?) RETURNING generation`).get(at, watchId, at)

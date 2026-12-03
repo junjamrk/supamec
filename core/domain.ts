@@ -134,9 +134,19 @@ const doneEvidenceSchema = z.discriminatedUnion('kind', [
 export const obligationHistorySchema = z.object({
   state: z.enum(obligationStates), occurredAt: instantSchema, reason: z.string(), evidence: z.array(evidenceSchema),
 })
+export const categorySchema = z.enum(['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life'])
+export interface CardSignal {
+  id: string
+  events: [Ref]
+  kind: 'notification'
+  category: z.infer<typeof categorySchema>
+  entityKey: Ref
+  via: { recognizer: 'card-url-v1' }
+  occurredAt: string
+}
 const obligationBase = z.object({
   id: z.string(), direction: z.enum(['owe_other', 'owed_by_other', 'waiting']),
-  category: z.enum(['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life']),
+  category: categorySchema,
   conclusion: z.string(), systemOfRecord: z.string(), entityKey: z.string(), dueAt: instantSchema.optional(),
   slaSec: z.number().optional(), pendingSince: instantSchema,
   evidence: z.array(evidenceSchema), streams: z.array(streamSchema),
