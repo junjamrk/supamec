@@ -1,0 +1,50 @@
+# v2 个人账本内核 · P0
+
+在仓库根目录使用 Node 24，直接运行 TypeScript。验证命令为
+
+```sh
+npm run core:typecheck
+npm run core:test
+```
+
+## 目录与端口
+
+| 入口 | 职责 |
+| --- | --- |
+| `domain.ts` | Ref 编解码、消息块、Change、Observation、义务与外发意图的类型和校验。 |
+| `ports.ts` | `UserSessionConnector` 提供身份、会话、探测、实时流、回补、幂等写入、对账及撤销。可选的 `conversation` 和 `participant` 提供目录元数据。 |
+| `ports.ts` | `Capability` 声明发现查询、周期、默认新鲜度与实体类型，提供只读的 `discover` 和 `get`。`ModelPort` 为 P1 预留结构化模型输出接口。 |
+| `clock.ts` | `Clock` 提供当前时间和可取消的定时器。`SystemClock` 使用系统时间，`VirtualClock.advanceBy(ms)` 推进回放。 |
+| `connectors/replay.ts` | 从 fixture 构造参考连接器，按事件时间投递。 |
+| `storage/` | 单文件 SQLite 迁移、只追加 Archive 与FTS5 trigram 全文索引、观测日志与实体投影、义务历史和外发意图。Working 层驻留内存。 |
+| `engine.ts`、`sources.ts`、`capabilities.ts` | 生命周期、流恢复与能力调度。 |
+| `http.ts`、`api-schemas.ts` | 本地 HTTP/SSE 服务与可单独导入前端的 Zod 响应契约。 |
+| `test/` | 可复用的 `runConnectorContract(name, factory)`、HTTP 黑盒测试以及手写合成数据。 |
+
+## 启动与恢复
+
+```ts
+import { createEngine } from './core/engine.ts'
+import { ReplayConnector } from './core/connectors/replay.ts'
+import { VirtualClock } from './core/clock.ts'
+
+const clock = new VirtualClock('2030-01-01T00:00:02Z')
+const replay = new ReplayConnector('./core/test/fixtures/replay', clock)
+const engine = createEngine({ connectors: { replay }, capabilities: [], clock, dbPath: 'ledger.sqlite', apiPort: 0 })
+const url = await engine.start()
+try { console.log(await (await fetch(url + '/api/conversations')).json()) }
+finally { await engine.stop() }
+```
+
+连接器配置名用于定位持久游标。启动时暂存实时推送，按会话水位重叠回补一分钟，再顺序消费推送。变更 ID 去重，游标和水位随事务提交。
+消息按时间和 ID 倒序。路径中的 Ref 或实体键需经 `encodeURIComponent` 编码。`before` 接受上一页的 `next` 或排除边界的 ISO 时间。
+能力启动时执行首次发现。SWR 读取触发后台刷新，EXPIRED 读取等待复查。失败时保留最后查证时间和字段，`usable` 表示缓存窗口是否仍允许使用。
+四组账本已就绪。P1 可用归一化事件和带 ID 的观测生成义务，通过义务、历史与意图存储接入状态机。
+
+## 回放包
+
+必需文件为 `conversations.json`、`participants.json`（数组）及 `changes.jsonl`（一行一条 Change）。
+会话可附 `aliases: Ref[]`。可用 `isOwner: true` 或构造参数 `owner` 指定本人；也可从本人回显或唯一 human 推定。
+可选的 `gaps.json` 为含 stream、from、to、reason 的数组；`probe.json` 与 `write-behavior.json` 均用规范会话 Ref 作键。
+回补窗口两端都包含。watch 从游标后一项继续，支持 AbortSignal。写入结果保存在回放实例内，已入库的回显保存在 Archive。
+常规测试使用真实回环 TCP。执行环境拒绝 bind 时，测试会报告 EPERM，并通过内存连接对验证同一 HTTP 服务和 SSE 字节流。
