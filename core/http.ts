@@ -1,0 +1,118 @@
+import { createServer } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { z } from 'zod'
+import { eventSchema, responseSchemas as schema } from './api-schemas.ts'
+import type { ApiEvent } from './api-schemas.ts'
+import { instantSchema, streamSchema } from './domain.ts'
+import type { Capabilities } from './capabilities.ts'
+import type { SourceRunner } from './sources.ts'
+import type { Store } from './storage/store.ts'
+import type { Clock } from './clock.ts'
+
+class BadRequest extends Error {}
+function decode(part: string) {
+  try { return decodeURIComponent(part) } catch { throw new BadRequest('Invalid path encoding') }
+}
+function json<T>(res: ServerResponse, shape: z.ZodType<T>, data: unknown, code = 200) {
+  const body = JSON.stringify(shape.parse(data))
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+  res.end(body)
+}
+function frame(event: ApiEvent) {
+  const safe = eventSchema.parse(event)
+  return `event: ${safe.type}\ndata: ${JSON.stringify(safe.data)}\n\n`
+}
+
+export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock) {
+  const clients = new Set<ServerResponse>()
+  const active = new Set<Promise<void>>()
+  async function route(req: IncomingMessage, res: ServerResponse) {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const path = url.pathname.split('/').map(decode)
+    if (req.method !== 'GET') return json(res, schema.error, { error: 'Method not allowed' }, 405)
+    if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
+    if (path.length === 3) {
+      switch (path[2]) {
+        case 'health': return json(res, schema.health, { ok: true })
+        case 'conversations': return json(res, schema.conversations, store.conversations())
+        case 'ledger': {
+          const today = clock.now()
+          today.setHours(0, 0, 0, 0)
+          return json(res, schema.ledger, store.ledger(today.toISOString()))
+        }
+        case 'status':
+          await Promise.all(sources.map(source => source.refresh()))
+          return json(res, schema.status, { connectors: sources.map(source => source.status()), capabilities: caps.status() })
+        case 'events':
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
+          res.write(': connected\n\n')
+          for (const source of sources) res.write(frame({ type: 'connector.status', data: source.status() }))
+          clients.add(res)
+          res.on('close', () => clients.delete(res))
+          return
+      }
+    }
+    const key = path[3]
+    if (key && path[2] === 'entities') {
+      if (path.length === 5 && path[4] === 'observations') return json(res, schema.observations, { items: store.observations(key) })
+      if (path.length === 4) {
+        const result = await caps.entity(key)
+        if (result) return json(res, schema.entity, result)
+      }
+    }
+    if (key && path.length === 5 && path[2] === 'conversations' && path[4] === 'messages') {
+      const parsed = streamSchema.safeParse(key)
+      if (!parsed.success) throw new BadRequest('Invalid conversation ref')
+      const canonical = store.canonical(parsed.data)
+      if (!canonical) return json(res, schema.error, { error: 'Unknown conversation' }, 404)
+      const limit = Number(url.searchParams.get('limit') ?? 50)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new BadRequest('limit must be between 1 and 200')
+      const token = url.searchParams.get('before')
+      let before
+      if (token !== null) {
+        const date = instantSchema.safeParse(token)
+        const time = date.success ? date.data : store.messageTime(token, canonical)
+        if (!time) throw new BadRequest('Invalid message cursor or timestamp')
+        before = { time, id: date.success ? '' : token }
+      }
+      return json(res, schema.messages, store.messages(canonical, limit, before))
+    }
+    json(res, schema.error, { error: 'Not found' }, 404)
+  }
+  const server = createServer((req, res) => {
+    const work = route(req, res).catch(error => {
+      json(res, schema.error, { error: error instanceof BadRequest ? error.message : 'Internal server error' },
+        error instanceof BadRequest ? 400 : 500)
+    }).finally(() => active.delete(work))
+    active.add(work)
+  })
+  return {
+    async listen(port: number) {
+      await new Promise<void>((resolve, reject) => {
+        const failed = (e: Error) => { server.off('listening', ready); reject(e) }
+        const ready = () => { server.off('error', failed); resolve() }
+        server.once('error', failed).once('listening', ready).listen(port, '127.0.0.1')
+      })
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('Missing local HTTP address')
+      return `http://127.0.0.1:${address.port}`
+    },
+    publish(event: ApiEvent) {
+      if (!clients.size) return
+      const message = frame(event)
+      for (const res of clients) {
+        if (!res.write(message)) res.destroy()
+      }
+    },
+    async close() {
+      for (const res of clients) res.end()
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close(e => e ? reject(e) : resolve())
+          server.closeAllConnections()
+        })
+      }
+      await Promise.allSettled(active)
+    },
+  }
+}

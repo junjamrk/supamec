@@ -1,0 +1,188 @@
+import type { Clock, Link, UserSessionConnector } from './ports.ts'
+import { connectorStatus } from './api-schemas.ts'
+import type { ApiEvent } from './api-schemas.ts'
+import { changeSchema } from './domain.ts'
+import type { Change, Participant, Ref } from './domain.ts'
+import type { Store } from './storage/store.ts'
+
+const overlapMs = 60_000
+const pollMs = 5_000
+interface Session {
+  abort: AbortController
+  reader: AsyncIterator<Change>
+  buffer?: Change[]
+  done?: Promise<void>
+}
+
+export class SourceRunner {
+  private name: string
+  private connector: UserSessionConnector
+  private clock: Clock
+  private store: Store
+  private publish: (event: ApiEvent) => void
+  private aliases = new Map<Ref, Ref>()
+  private session?: Session
+  private cancelPoll?: () => void
+  private checking?: Promise<void>
+  private stopped = false
+  private link: Link = 'offline'
+  private error?: string
+  private lastStatus?: string
+
+  constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store, publish: (event: ApiEvent) => void) {
+    this.name = name
+    this.connector = connector
+    this.clock = clock
+    this.store = store
+    this.publish = publish
+  }
+  status() {
+    return connectorStatus.parse({ name: this.name, link: this.link, gaps: this.store.gaps(this.name), error: this.error })
+  }
+  private announce() {
+    if (this.stopped) return
+    const data = this.status(), serialized = JSON.stringify(data)
+    if (serialized !== this.lastStatus) this.publish({ type: 'connector.status', data })
+    this.lastStatus = serialized
+  }
+  private async register(alias: Ref): Promise<Ref> {
+    const cached = this.aliases.get(alias)
+    if (cached) return cached
+    const canonical = await this.connector.resolve(alias) ?? alias
+    const known = await this.connector.conversation?.(canonical) ??
+      { ref: canonical, title: canonical, kind: 'group' as const }
+    const people: Participant[] = []
+    for (const ref of known.members ?? []) {
+      const person = await this.connector.participant?.(ref)
+      if (person) people.push(person)
+    }
+    this.store.directory(alias, known, people, this.clock.now().toISOString())
+    this.aliases.set(alias, canonical)
+    return canonical
+  }
+  private async live(row: Change) {
+    const stream = await this.register(row.stream)
+    const at = this.clock.now().toISOString()
+    if (this.store.transaction(() => this.store.ingest(this.name, row, stream, true, at))) {
+      this.publish({ type: 'change.ingested', data: { ...row, stream } })
+    }
+  }
+  private async consume(session: Session) {
+    try {
+      while (!session.abort.signal.aborted) {
+        const item = await session.reader.next()
+        if (item.done || session.abort.signal.aborted) break
+        const row = changeSchema.parse(item.value)
+        if (session.buffer) session.buffer.push(row)
+        else await this.live(row)
+      }
+      if (!session.abort.signal.aborted) this.error = 'Watch ended'
+    } catch (error) {
+      if (!session.abort.signal.aborted) this.error = String(error)
+    } finally {
+      if (this.session === session && !session.abort.signal.aborted) {
+        this.link = 'degraded'
+        this.announce()
+      }
+    }
+  }
+  private async disconnect() {
+    const session = this.session
+    if (!session) return
+    this.session = undefined
+    session.abort.abort()
+    try { await session.reader.return?.() } finally { await session.done }
+  }
+  private async backfill(canonical: Ref, until: string) {
+    const saved = this.store.checkpoint(this.name, canonical)
+    const from = new Date(Math.max(0, saved ? Date.parse(saved.source_updated_at) - overlapMs : 0)).toISOString()
+    const { history } = await this.connector.probe(canonical)
+    if (history === 'none') {
+      this.store.transaction(() => this.store.finishPage(this.name, canonical,
+        [{ from, to: until, reason: 'history unavailable' }], until, undefined, until))
+      return
+    }
+    let page: string | undefined, cursor = saved?.cursor ?? undefined
+    do {
+      const result = await this.connector.backfill(canonical, from, until, page)
+      const rows = result.items.map(row => changeSchema.parse(row))
+      const mapped: Ref[] = []
+      for (const row of rows) mapped.push(await this.register(row.stream))
+      const at = this.clock.now().toISOString()
+      const added = this.store.transaction(() => {
+        const events: Change[] = []
+        rows.forEach((row, i) => {
+          const stream = mapped[i]!
+          if (this.store.ingest(this.name, row, stream, false, at)) events.push({ ...row, stream })
+          cursor = row.cursor ?? cursor
+        })
+        this.store.finishPage(this.name, canonical, result.gaps, result.next ? undefined : until, cursor, at)
+        return events
+      })
+      for (const data of added) this.publish({ type: 'change.ingested', data })
+      page = result.next
+    } while (page && !this.stopped)
+  }
+  private async connect() {
+    const until = this.clock.now().toISOString()
+    const abort = new AbortController()
+    const watchCursor = this.store.checkpoint(this.name)?.cursor
+    const session: Session = { abort, buffer: [],
+      reader: this.connector.watch(watchCursor ?? undefined, abort.signal)[Symbol.asyncIterator]() }
+    this.session = session
+    session.done = this.consume(session)
+    this.aliases.clear()
+    const streams = new Set<Ref>()
+    let page: string | undefined
+    do {
+      const result = await this.connector.streams(page)
+      for (const gap of result.gaps) this.store.gap(this.name, '', gap, until)
+      for (const alias of result.items) streams.add(await this.register(alias))
+      page = result.next
+    } while (page && !this.stopped)
+    for (const stream of streams) {
+      if (this.stopped) return
+      await this.backfill(stream, until)
+    }
+    // Drain in receive order. New pushes stay buffered across awaits until the handover.
+    for (const row of session.buffer!) {
+      if (this.stopped) return
+      await this.live(row)
+    }
+    session.buffer = undefined
+  }
+  private async check() {
+    if (this.stopped) return
+    try {
+      const { link } = await this.connector.status()
+      const retry = this.error !== undefined
+      this.link = link
+      this.error = undefined
+      if (retry || link === 'offline' || link === 'revoked') await this.disconnect()
+      if (!this.session && !this.stopped && (link === 'online' || link === 'degraded')) await this.connect()
+    } catch (error) {
+      this.link = 'degraded'
+      this.error = String(error)
+      await this.disconnect()
+    }
+    this.announce()
+  }
+  refresh() {
+    this.checking ??= this.check().finally(() => { this.checking = undefined })
+    return this.checking
+  }
+  async start() {
+    const tick = async () => {
+      await this.refresh()
+      if (!this.stopped) this.cancelPoll = this.clock.schedule(pollMs, tick)
+    }
+    await tick()
+  }
+  async stop() {
+    this.stopped = true
+    this.cancelPoll?.()
+    this.session?.abort.abort()
+    await this.checking
+    await this.disconnect()
+  }
+}
