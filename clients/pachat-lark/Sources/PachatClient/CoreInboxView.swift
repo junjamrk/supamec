@@ -2,131 +2,197 @@ import SwiftUI
 
 public struct CoreInboxView: View {
   @ObservedObject var inbox: CoreInbox
-  @Environment(\.locale) private var locale
   public init(inbox: CoreInbox) { self.inbox = inbox }
 
-  private func time(_ ms: Int64) -> String {
-    Date(timeIntervalSince1970: Double(ms) / 1000)
-      .formatted(.dateTime.year().month(.abbreviated).day().hour().minute().locale(locale))
-  }
-  private func choiceLabel(_ choice: String) -> String {
-    switch choice {
-    case "silent": return "保持静默"
-    case "wait": return "继续等待"
-    case "verify": return "安排核验"
-    case "digest": return "纳入摘要"
-    case "remind_owner": return "提醒我"
-    default: return choice
-    }
-  }
-
   public var body: some View {
-    HStack(spacing: 0) {
-      VStack(alignment: .leading, spacing: 0) {
-        HStack {
-          Text("个人提醒").font(Theme.font(22, .bold))
-          Spacer()
-          Button { Task { await inbox.refresh() } } label: {
-            Image(systemName: "arrow.clockwise").frame(width: 30, height: 30)
-          }.accessibilityLabel("刷新提醒").help("刷新提醒").disabled(inbox.loading)
-        }.padding(.horizontal, 20).frame(height: 68)
-        if let error = inbox.listError {
-          Text(verbatim: error).foregroundStyle(Theme.muted).padding(.horizontal, 20).padding(.bottom, 12)
-        }
-        InboxScroll {
-          VStack(alignment: .leading, spacing: 5) {
-            ForEach(inbox.notices) { notice in
-              Button {
-                Task { await inbox.select(notice) }
-              } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                  Text(verbatim: time(notice.deliveredAt)).font(Theme.font(11)).foregroundStyle(Theme.muted)
-                  Text(verbatim: notice.reason).font(Theme.font(14, .semibold)).lineLimit(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }.padding(.horizontal, 14).padding(.vertical, 12).contentShape(Rectangle())
-                  .background(inbox.selected?.id == notice.id ? Theme.purple : .clear, in: RoundedRectangle(cornerRadius: 12))
-              }.accessibilityLabel(notice.reason)
-            }
-            if inbox.loading { ProgressView().controlSize(.small).padding() }
-            else if inbox.hasMore {
-              Button("读取更多提醒") { Task { await inbox.loadMore() } }.foregroundStyle(Theme.agent).padding()
-            } else if inbox.notices.isEmpty && inbox.listError == nil {
-              Text("暂无个人提醒").foregroundStyle(Theme.muted).padding()
-            }
-          }.padding(.horizontal, 10).padding(.bottom, 14)
-        }
-      }.frame(width: 290).background(Theme.sidebar)
-      Divider()
-      VStack(alignment: .leading, spacing: 0) {
-        Text("提醒详情").font(Theme.font(19, .semibold)).padding(.horizontal, 26).frame(height: 68)
-        Divider()
-        if let decision = inbox.decision {
-          InboxScroll {
-            VStack(alignment: .leading, spacing: 18) {
-              if let stale = inbox.detailError {
-                Text(verbatim: stale).font(Theme.font(13, .semibold)).foregroundStyle(Theme.muted)
-              } else if inbox.loading || inbox.loadingDetail {
-                Text("正在重新核验可见性…").font(Theme.font(13)).foregroundStyle(Theme.muted)
-              }
-              Text(verbatim: decision.project).font(Theme.font(13, .semibold)).foregroundStyle(Theme.agent)
-              Text(verbatim: decision.reason).font(Theme.font(21, .semibold))
-                .fixedSize(horizontal: false, vertical: true)
-              Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
-                fact("决定", choiceLabel(decision.choice))
-                fact("判断时间", time(decision.asOf))
-                fact("下次核验", decision.nextCheckAt.map(time) ?? "未安排")
-              }
-              Divider()
-              references("来源证据", decision.evidenceRefs)
-              references("知识版本", decision.knowledgeRefs)
-            }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(26)
-          }
-        } else if inbox.loadingDetail {
-          ProgressView("读取判断依据…").controlSize(.small).padding(26)
-        } else if let message = inbox.detailError {
-          VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: message)
-            if let item = inbox.selected {
-              Button("重新读取详情") { Task { await inbox.select(item) } }.foregroundStyle(Theme.agent)
-            }
-          }.padding(26)
-        } else {
-          Text("选择一条提醒查看判断依据。").foregroundStyle(Theme.muted).padding(26)
-        }
-      }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }.frame(minWidth: 740, minHeight: 460).buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
-      .task { if !inbox.loaded { await inbox.refresh() } }
-  }
-
-  private func fact(_ label: String, _ value: String) -> some View {
-    GridRow {
-      Text(verbatim: label).foregroundStyle(Theme.muted)
-      Text(verbatim: value)
-    }.font(Theme.font(13))
-  }
-  private func references(_ title: String, _ values: [String]) -> some View {
-    VStack(alignment: .leading, spacing: 7) {
-      Text(verbatim: title).font(Theme.font(14, .semibold))
-      if values.isEmpty {
-        Text("暂无引用").font(Theme.font(12)).foregroundStyle(Theme.muted)
-      } else {
-        ForEach(Array(values.enumerated()), id: \.offset) { _, reference in
-          Text(verbatim: reference).font(.system(size: 12, design: .monospaced))
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
+    ReaderShell {
+      PersonalReminderRow(selected: true) { inbox.closeDetail() }
+    } content: {
+      PersonalReminderConversation(inbox: inbox)
     }
   }
 }
 
-// Short inboxes and decisions fit directly; longer content keeps native scrolling.
-private struct InboxScroll<Content: View>: View {
-  let content: Content
-  init(@ViewBuilder content: () -> Content) { self.content = content() }
+private struct ReminderAvatar: View {
+  let size: CGFloat
   var body: some View {
-    ViewThatFits(in: .vertical) {
-      content.fixedSize(horizontal: false, vertical: true)
-      ScrollView { content }
-    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    Image(systemName: "bell.fill").font(.system(size: size * 0.40, weight: .medium))
+      .foregroundStyle(Theme.agent).frame(width: size, height: size)
+      .background(Theme.purple, in: Circle()).accessibilityHidden(true)
+  }
+}
+
+public struct PersonalReminderRow: View {
+  let selected: Bool
+  let english: Bool
+  let action: () -> Void
+
+  public init(selected: Bool, english: Bool = false, action: @escaping () -> Void) {
+    self.selected = selected
+    self.english = english
+    self.action = action
+  }
+
+  public var body: some View {
+    Button(action: action) {
+      HStack(spacing: 11) {
+        ReminderAvatar(size: 42)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(english ? "Personal reminders" : "个人提醒").font(Theme.font(14, .bold))
+          Text(english ? "Only visible to you" : "仅自己可见").font(Theme.font(12.5)).foregroundStyle(Theme.muted)
+        }
+        Spacer(minLength: 4)
+        Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.gray)
+      }.padding(.horizontal, 11).frame(height: 66)
+        .background(Color(rgb: selected ? 0xe9e4f8 : 0xf4effe), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(alignment: .leading) {
+          if selected { Capsule().fill(Theme.ink).frame(width: 4).padding(.vertical, 12) }
+        }.contentShape(Rectangle())
+    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+  }
+}
+
+public struct PersonalReminderConversation: View {
+  @ObservedObject var inbox: CoreInbox
+  @Environment(\.accessibilityReduceMotion) private var systemReduced
+  @Environment(\.locale) private var locale
+  @FocusState private var focus: String?
+  @State private var returnFocus: String?
+  private let messageSize: CGFloat
+  private let reduceMotion: Bool
+  private let english: Bool
+
+  public init(inbox: CoreInbox, messageSize: CGFloat = 15.5, reduceMotion: Bool = false, english: Bool = false) {
+    self.inbox = inbox
+    self.messageSize = messageSize
+    self.reduceMotion = reduceMotion
+    self.english = english
+  }
+  private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
+  private func time(_ ms: Int64) -> String {
+    Date(timeIntervalSince1970: Double(ms) / 1000)
+      .formatted(.dateTime.year().month(.abbreviated).day().hour().minute().locale(english ? Locale(identifier: "en") :
+        (locale.language.languageCode?.identifier == "zh" ? locale : Locale(identifier: "zh_CN"))))
+  }
+  private func choice(_ key: String) -> String {
+    switch key {
+    case "silent": return t("保持静默", "Stay silent")
+    case "wait": return t("继续等待", "Wait")
+    case "verify": return t("安排核验", "Verify")
+    case "digest": return t("纳入摘要", "Include in digest")
+    case "remind_owner": return t("提醒我", "Remind me")
+    default: return key
+    }
+  }
+  private func close() {
+    inbox.closeDetail()
+    focus = returnFocus
+  }
+  private var showsDetail: Bool { inbox.selected != nil || inbox.detailError != nil }
+  public var body: some View {
+    VStack(spacing: 0) {
+      ReaderHeader(title: t("个人提醒", "Personal reminders"), subtitle: t("仅自己可见", "Only visible to you")) {
+        Button { Task { await inbox.refresh() } } label: {
+          Image(systemName: "arrow.clockwise").font(.system(size: 15, weight: .medium))
+            .frame(width: 38, height: 38).background(Color(rgb: 0xf4f4f4), in: Circle())
+        }.accessibilityLabel(t("刷新提醒", "Refresh reminders")).help(t("刷新提醒", "Refresh reminders"))
+          .disabled(inbox.loading)
+      }
+      ZStack(alignment: .topTrailing) {
+        InboxScroll {
+          VStack(alignment: .leading, spacing: 16) {
+            if let error = inbox.listError { Text(verbatim: error).font(Theme.font(13)).foregroundStyle(Theme.muted) }
+            ForEach(inbox.notices) { notice in
+              HStack(alignment: .top, spacing: 11) {
+                ReminderAvatar(size: 36)
+                VStack(alignment: .leading, spacing: 4) {
+                  HStack(spacing: 8) {
+                    Text("Chief").font(Theme.font(14, .semibold))
+                    Text(verbatim: time(notice.deliveredAt)).font(Theme.font(11)).foregroundStyle(Theme.muted)
+                  }
+                  Text(verbatim: notice.reason).font(Theme.font(messageSize)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(Color(rgb: 0xf5f5f7), in: Bubble())
+                  Button {
+                    returnFocus = notice.id
+                    Task { await inbox.select(notice) }
+                  } label: {
+                    HStack(spacing: 4) {
+                      Text(t("查看判断依据", "View reasoning"))
+                      Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    }.font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent).padding(.vertical, 3)
+                  }.focused($focus, equals: notice.id)
+                }
+              }
+            }
+            if inbox.loading { ProgressView().controlSize(.small) }
+            else if inbox.hasMore {
+              Button(t("读取更多提醒", "Load more")) { Task { await inbox.loadMore() } }.font(Theme.font(13, .semibold))
+            } else if inbox.notices.isEmpty && inbox.listError == nil {
+              Text(t("暂无个人提醒", "No personal reminders")).font(Theme.font(14)).foregroundStyle(Theme.muted)
+            }
+          }.padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        if showsDetail {
+          drawer.transition(.move(edge: .trailing).combined(with: .opacity))
+        }
+      }
+    }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
+      .animation(systemReduced || reduceMotion ? nil : .easeOut(duration: 0.22), value: showsDetail)
+      .onChange(of: showsDetail) { if $0 { focus = "close-detail" } }
+      .task { await inbox.refresh() }
+  }
+
+  private var drawer: some View {
+    InboxScroll {
+      VStack(alignment: .leading, spacing: 14) {
+        HStack {
+          Text(t("判断依据", "Reasoning")).font(Theme.font(15, .bold))
+          Spacer()
+          Button(action: close) {
+            Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+              .frame(width: 32, height: 32).contentShape(Circle())
+          }.accessibilityLabel(t("关闭判断依据", "Close reasoning")).keyboardShortcut(.cancelAction)
+            .focused($focus, equals: "close-detail")
+        }
+        if let error = inbox.detailError {
+          Text(verbatim: error).font(Theme.font(13)).foregroundStyle(Theme.muted)
+          if let item = inbox.selected {
+            Button(t("重新读取详情", "Retry")) { Task { await inbox.select(item) } }.font(Theme.font(13, .semibold))
+          }
+        } else if inbox.loadingDetail || inbox.loading {
+          ProgressView(t("正在核验", "Checking access")).controlSize(.small)
+        }
+        if let decision = inbox.decision {
+          Text(verbatim: decision.project).font(Theme.font(17, .semibold))
+          Text(verbatim: decision.reason).font(Theme.font(14)).fixedSize(horizontal: false, vertical: true)
+          Divider()
+          fact(t("决定", "Decision"), choice(decision.choice))
+          fact(t("判断时间", "Decision time"), time(decision.asOf))
+          fact(t("下次核验", "Next check"), decision.nextCheckAt.map(time) ?? t("未安排", "Unscheduled"))
+          Divider()
+          references(t("来源证据", "Evidence"), decision.evidenceRefs)
+          references(t("知识版本", "Knowledge revisions"), decision.knowledgeRefs)
+        }
+      }.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 18)
+    }.frame(width: 300)
+      .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.08), radius: 15, x: -5) }
+      .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
+  }
+  private func fact(_ label: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(verbatim: label).font(Theme.font(12)).foregroundStyle(Theme.muted)
+      Text(verbatim: value).font(Theme.font(14)).textSelection(.enabled)
+    }
+  }
+  private func references(_ label: String, _ values: [String]) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(verbatim: label).font(Theme.font(14, .semibold))
+      if values.isEmpty { Text(t("暂无引用", "No references")).font(Theme.font(12)).foregroundStyle(Theme.muted) }
+      ForEach(Array(values.enumerated()), id: \.offset) { _, value in
+        Text(verbatim: value).font(Theme.font(12)).foregroundStyle(Theme.muted)
+          .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+      }
+    }
   }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 extension Color {
@@ -12,14 +13,42 @@ enum Theme {
   static let ink = Color(rgb: 0x141414), muted = Color(rgb: 0x69696e), line = Color(rgb: 0xededee)
   static let agent = Color(rgb: 0x5945c6), purple = Color(rgb: 0xefebff),
     green = Color(rgb: 0x17634e)
+  static let rail = LinearGradient(
+    stops: [
+      .init(color: Color(rgb: 0xfff0e7), location: 0),
+      .init(color: Color(rgb: 0xfeeef2), location: 0.34),
+      .init(color: Color(rgb: 0xf4edfc), location: 0.64),
+      .init(color: Color(rgb: 0xeaedff), location: 1),
+    ], startPoint: .top, endPoint: .bottom)
   static let sidebar = LinearGradient(
     stops: [
       .init(color: Color(rgb: 0xfff7f1), location: 0),
       .init(color: Color(rgb: 0xfcfafb), location: 0.19),
       .init(color: Color(rgb: 0xfafafb), location: 1),
     ], startPoint: .top, endPoint: .bottom)
+  private static let registeredFont: Void = {
+    if let url = Bundle.main.url(forResource: "figtree", withExtension: "ttf", subdirectory: "assets")
+        ?? Bundle.module.url(forResource: "figtree", withExtension: "ttf") {
+      CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+    }
+  }()
+  private static let fontCache = NSCache<NSString, NSFont>()
+  static func nativeFont(_ size: CGFloat, _ weight: Font.Weight = .regular) -> NSFont {
+    _ = registeredFont
+    let value =
+      weight == .bold
+      ? 700 : weight == .semibold ? 600 : weight == .medium ? 500 : weight == .light ? 300 : 400
+    let key = (String(Double(size)) + "-" + String(value)) as NSString
+    if let cached = fontCache.object(forKey: key) { return cached }
+    let descriptor = NSFontDescriptor(fontAttributes: [
+      .name: "Figtree-Light", .variation: [NSNumber(value: 0x7767_6874): NSNumber(value: value)],
+    ])
+    let font = NSFont(descriptor: descriptor, size: size) ?? .systemFont(ofSize: size)
+    fontCache.setObject(font, forKey: key)
+    return font
+  }
   static func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-    .system(size: size, weight: weight)
+    Font(nativeFont(size, weight))
   }
 }
 struct Avatar: View {

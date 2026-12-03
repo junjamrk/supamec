@@ -151,8 +151,10 @@ public final class CoreInbox: ObservableObject {
 
   public init(client: CoreReadClient) { api = client }
 
-  func refresh() async { await load(append: false) }
+  public func refresh() async { await load(append: false) }
   func loadMore() async { if hasMore { await load(append: true) } }
+
+  public func closeDetail() { clearSelection() }
 
   private func clearSelection(_ message: String? = nil) {
     selectionGeneration = UUID()

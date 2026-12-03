@@ -30,9 +30,9 @@ import SwiftUI
 
 @MainActor @Test func nativeConversationRendersOffscreen() throws {
   let inbox = try ReadOnlyInbox()
-  let renderer = ImageRenderer(content: ChatView(inbox: inbox).frame(width: 900, height: 520))
+  let renderer = ImageRenderer(content: ChatView(inbox: inbox).frame(width: 960, height: 600))
   renderer.scale = 1
   let image = try #require(renderer.cgImage)
-  #expect(image.width == 900)
-  #expect(image.height == 520)
+  #expect(image.width == 960)
+  #expect(image.height == 600)
 }

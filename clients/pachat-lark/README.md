@@ -1,16 +1,39 @@
-# Pachat Lark 原生只读起点
+# Pachat Lark 原生客户端
+
+## 在原版 Pachat 窗口中使用个人提醒
+
+`host/build-host.sh` 接收本机 Pachat Lark 0.4.0 工程和一个尚未创建的构建目录。它验证版本和四个修改入口的 SHA-256，在新目录应用增量修改，并用原工程的 `ChatView`、`Window`、`RoomPanels`、`Composer`、设置、字体和资源构建独立的 Core 客户端。旧应用可以继续使用。命令从本目录执行，`PACHAT_SOURCE` 指向含 `native/Sources` 和 `native/Resources` 的原工程。
+
+```sh
+bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
+"./build-host/Pachat Core.app/Contents/MacOS/PachatCore" --core http://127.0.0.1:8765
+```
+
+启动器提供同一个 `AIU_CORE_TOKEN` 给本机 Core 和该客户端。本人会话列表里的「个人提醒」打开私人时间线，「查看判断依据」打开右栏，Esc 或关闭按钮返回。切回原会话可恢复原编辑器、阅读位置和草稿。首次无本机会话时直接展示提醒。会话与附件按启动器的连接地址和令牌隔离；更换令牌会进入另一个本机工作区。正式多账号迁移需要 U3 的稳定 owner 身份。此版本接通 Core 的私人提醒与判断读取，飞书账号会话、知识纠正、主动推送等功能见逐 PR 计划。
+
+以匿名样本核对界面时，生成另一份走查用的应用。它在原 AppKit 窗口中执行点击和 Esc，并在两个尺寸保存截图。合成源只在进程内响应。
+
+```sh
+bash host/build-host.sh "$PACHAT_SOURCE" ./build-gallery --gallery
+mkdir -p ./gallery
+"./build-gallery/Pachat Core.app/Contents/MacOS/PachatCore" ./gallery
+```
+
+`ordinary` 是打开入口前的普通聊天，`returned` 保留原草稿；`reminders`、`decision`、`dismissed` 依次对应提醒、展开和关闭判断依据。`decision-small` 使用 960 × 600 pt 窗口。走查断言返回同一个 NSTextView、相同草稿、身份栏与原会话阅读区域，并比较抽屉打开和关闭时的图像。测试在独立偏好域运行。
+
+## SwiftPM 隔离读取窗口
 
 macOS 13+ 客户端的会话样例从 Pachat Lark 0.4.0 提取会话列表、原生时间线和消息气泡。执行 `swift run PachatLark --fixture` 打开窗口，在左栏切换两组合成会话。`swift build` 编译客户端，`sh test-native.sh` 用 Swift 6 工具链验证原生离屏渲染、会话切换、回显合并及启动参数。测试兼容独立 Command Line Tools。`swift run PachatLark --check-fixture` 在终端读取同一份夹具。
 
 | 原工程路径及 SHA-256 | 本目录中的实现 | 保留的行为 |
 |---|---|---|
-| `native/Sources/ChatView.swift`，`c938c322646724d85a716fc5e5b51996c920cfc8db1fa34c253c41effd3a2bb0` | `ChatView.swift`、`ConversationStyle.swift` | 会话行选中侧标、标题和预览、按时间顺序显示消息、滚动跟随、本人消息左右对齐、气泡轮廓、引用摘录与长文展开。系统字体和首字头像替代原工程的字体和图片资源。 |
+| `native/Sources/ChatView.swift`，`c938c322646724d85a716fc5e5b51996c920cfc8db1fa34c253c41effd3a2bb0` | `ChatView.swift`、`ConversationStyle.swift` | 会话行选中侧标、标题和预览、按时间顺序显示消息、滚动跟随、本人消息左右对齐、气泡轮廓、引用摘录与长文展开。读取窗口使用原 Figtree 可变字体与首字头像；完整宿主读取原工程自带的图形资源。 |
 | `native/Sources/Models.swift`，`3e934e619a41272ab912f819fa53e153fd93c0eeafbb181ee65e8c75e418e9e5` | `Models.swift` | 继承 Chat、Message、时间格式及按消息 ID 合并重复回显并保留元数据的逻辑。 |
 | `native/Sources/RichMessageContent.swift`，`dfdccbce0aceaab952013be95768d696e414eee61afd5218519bd4e7bd5cb805` | `Models.swift` | 保留富文本数据形状，消息可显示文字摘要和图片占位。 |
 
 ## Core 个人提醒
 
-启动器先通过进程环境注入 `AIU_CORE_TOKEN`，再执行 `swift run PachatLark --core http://127.0.0.1:8765`，其中端口取正在运行的 Core 端口。客户端使用 `X-AIU-Token` 请求头。启动器可选择 IPv4 或 IPv6 回环地址，`localhost` 固定解析为 `127.0.0.1`。
+启动器先通过进程环境注入 `AIU_CORE_TOKEN`，再执行 `swift run PachatLark --core http://127.0.0.1:8765`，作为独立协议检查窗口，其中端口取正在运行的 Core 端口。客户端使用 `X-AIU-Token` 请求头。启动器可选择 IPv4 或 IPv6 回环地址，`localhost` 固定解析为 `127.0.0.1`。
 
 个人提醒从 `GET /api/notifications` 读取。“读取更多提醒”沿用服务端的 `after` 游标。刷新从第一页重新核验已展示的提醒和当前选中的决定。撤权、记录不可见或身份变化会移除相关内容，暂时无法连接会标明上次结果尚未核验。选择提醒后，客户端用行内的 `decisionId` 读取 `GET /api/decisions/:id`，核对决定与关注事项的 ID，再显示原因、核验时间、来源证据和知识版本引用。访问被拒绝、记录不可见、Core 离线和协议不匹配时，详情显示对应原因。引用以可选取文本显示。
 

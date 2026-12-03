@@ -1,0 +1,128 @@
+--- a/Application.swift
++++ b/Application.swift
+@@ -9 +9 @@
+-  let service = NodeService()
++  private var coreWorkspace: CoreHostWorkspace?
+@@ -26 +26,3 @@
+-      let store = Inbox(demo: try DemoData.load(), api: service.api)
++      let workspace = try CoreHostWorkspace()
++      coreWorkspace = workspace
++      let store = workspace.store
+@@ -30 +32 @@
+-      let main = makeWindow(inbox: store, size: size) { try await self.service.ensureReady() }
++      let main = makeWindow(inbox: store, size: size) { throw CoreHostWorkspace.connectionError }
+@@ -39,6 +41 @@
+-      Task {
+-        do {
+-          try await service.ensureReady()
+-          await store.restore()
+-        } catch { store.connectionError(error) }
+-      }
++
+@@ -77,3 +74,2 @@
+-        guard let self, let store = self.inbox, store.live else { return }
+-        do { try await self.service.ensureReady(); store.reconnect() }
+-        catch { store.connectionError(error) }
++        guard let reader = self?.inbox?.personalInbox else { return }
++        await reader.refresh()
+@@ -98 +94 @@
+-      && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
++      && inbox?.remindersOpen == false && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
+@@ -158 +154 @@
+-    service.stop()
++    coreWorkspace?.finish()
+@@ -297 +293 @@
+-    guard let store = inbox, let chat = store.room, let window else { return }
++    guard let store = inbox, !store.remindersOpen, let chat = store.room, let window else { return }
+@@ -315 +311 @@
+-    if item.action == #selector(exportChat) { return inbox?.room != nil && window?.attachedSheet == nil }
++    if item.action == #selector(exportChat) { return inbox?.room != nil && inbox?.remindersOpen == false && window?.attachedSheet == nil }
+--- a/Backend.swift
++++ b/Backend.swift
+@@ -34 +34 @@
+-  init(port: Int = 43177) {
++  init(port: Int = 43177, configuration: URLSessionConfiguration = .ephemeral) {
+@@ -36 +36 @@
+-    let config = URLSessionConfiguration.ephemeral
++    let config = configuration
+--- a/ChatView.swift
++++ b/ChatView.swift
+@@ -3,0 +4 @@
++import PachatClient
+@@ -122 +123,6 @@
+-  @StateObject private var actions = MessageActions()
++  @ObservedObject private var actions: MessageActions
++  @MainActor init(inbox: Inbox, prepareConnection: @escaping () async throws -> Void) {
++    self.inbox = inbox
++    self.prepareConnection = prepareConnection
++    self.actions = inbox.messageActions
++  }
+@@ -136,6 +142,15 @@
+-      if let error = inbox.serviceError {
+-        OfflinePage(
+-          detail: error, busy: retrying, retry: { Task { await retry() } },
+-          useLocal: { inbox.switchSource(live: false) })
+-      } else {
+-        conversation
++      ZStack {
++        Group {
++          if let error = inbox.serviceError {
++            OfflinePage(
++              detail: error, busy: retrying, retry: { Task { await retry() } },
++              useLocal: { inbox.switchSource(live: false) })
++          } else {
++            conversation
++          }
++        }.opacity(inbox.remindersOpen ? 0 : 1).disabled(inbox.remindersOpen)
++          .allowsHitTesting(!inbox.remindersOpen).accessibilityHidden(inbox.remindersOpen)
++        if inbox.remindersOpen, inbox.canOpenReminders, let reader = inbox.personalInbox {
++          PersonalReminderConversation(inbox: reader, messageSize: prefs.messageFontSize,
++            reduceMotion: prefs.reduceMotion, english: prefs.text("zh", "en") == "en")
++        }
+@@ -366,0 +382,5 @@
++            if inbox.canOpenReminders {
++              PersonalReminderRow(selected: inbox.remindersOpen, english: prefs.text("zh", "en") == "en") {
++                inbox.openReminders()
++              }
++            }
+@@ -393 +413 @@
+-    let chosen = c.id == inbox.selected
++    let chosen = !inbox.remindersOpen && c.id == inbox.selected
+--- a/Inbox.swift
++++ b/Inbox.swift
+@@ -2,0 +3 @@
++import PachatClient
+@@ -12,0 +14,16 @@
++  // The Core launcher injects the private reader for this local owner workspace.
++  @Published var personalInbox: CoreInbox?
++  @Published private(set) var remindersOpen = false
++  var canOpenReminders: Bool { personalInbox != nil && !live && identity == "me" && !contacts }
++  func openReminders() {
++    guard canOpenReminders else { return }
++    NSApp.keyWindow?.makeFirstResponder(nil)
++    defaults.set(true, forKey: "v2.showPersonalReminders")
++    remindersOpen = true
++  }
++  func leaveReminders() {
++    guard remindersOpen else { return }
++    personalInbox?.closeDetail()
++    defaults.set(false, forKey: "v2.showPersonalReminders")
++    remindersOpen = false
++  }
+@@ -13,0 +31 @@
++  let messageActions: MessageActions
+@@ -38 +56 @@
+-  @Published var contacts = false
++  @Published var contacts = false { didSet { if contacts { leaveReminders() } } }
+@@ -75 +93 @@
+-    localDisplayName: String = NSFullUserName()
++    localDisplayName: String = NSFullUserName(), attachmentDirectory: URL? = nil
+@@ -76,0 +95 @@
++    messageActions = MessageActions(defaults: defaults, storage: attachmentDirectory)
+@@ -243,0 +263 @@
++    leaveReminders()
+@@ -248,0 +269 @@
++    leaveReminders()
+@@ -344,0 +366,2 @@
++    if next, personalInbox != nil { loginNote = CoreHostWorkspace.connectionError.localizedDescription; return }
++    leaveReminders()

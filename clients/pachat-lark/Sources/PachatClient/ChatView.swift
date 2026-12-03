@@ -9,26 +9,16 @@ public struct ChatView: View {
   public init(inbox: ReadOnlyInbox) { self.inbox = inbox }
 
   public var body: some View {
-    HStack(spacing: 0) {
-      VStack(alignment: .leading, spacing: 0) {
-        Text("Pachat Lark").font(Theme.font(22, .bold)).padding(.horizontal, 24).frame(height: 67)
-        Text("会话").font(Theme.font(14, .semibold)).padding(.horizontal, 24).padding(.bottom, 12)
-        ScrollView {
-          VStack(spacing: 0) { ForEach(inbox.rooms) { chat in roomRow(chat) } }
-            .padding(.horizontal, 13).padding(.bottom, 16)
-        }
-      }.frame(width: 280).background(Theme.sidebar).overlay(alignment: .trailing) {
-        Rectangle().fill(Theme.line).frame(width: 1)
-      }
+    ReaderShell {
+      ForEach(inbox.rooms) { chat in roomRow(chat) }
+    } content: {
       VStack(alignment: .leading, spacing: 0) {
         if let room = inbox.room {
-          Text(room.title).font(Theme.font(19, .semibold)).padding(.horizontal, 24).frame(height: 67)
-          Divider()
+          ReaderHeader(title: room.title, subtitle: "本机会话") { EmptyView() }
           timeline.id(room.id)
         } else { Text("没有会话").foregroundStyle(Theme.muted).padding(24) }
       }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
-      .frame(minWidth: 740, minHeight: 460)
+    }
   }
   private func roomRow(_ c: Chat) -> some View {
     let chosen = c.id == inbox.selected
@@ -106,8 +96,8 @@ struct MessageRow: View {
     HStack(spacing: 8) {
       Text(message.title).font(Theme.font(14, .semibold)).lineLimit(1)
       if let role = message.own ? "你" : message.role {
-        Badge(text: role, foreground: human ? Theme.green : Theme.agent,
-              background: human ? Color(rgb: 0xe3f3ec) : Theme.purple)
+        Badge(text: role, foreground: message.own ? .white : (human ? Theme.green : Theme.agent),
+              background: message.own ? Theme.ink : (human ? Color(rgb: 0xe3f3ec) : Theme.purple))
       }
       Text(message.timeLabel).font(Theme.font(11)).foregroundStyle(Theme.muted)
     }.frame(minHeight: 19)
@@ -132,7 +122,7 @@ struct MessageRow: View {
   private var bubble: some View {
     let fold = message.body.count > 1000 || message.body.components(separatedBy: "\n").count > 18
     return VStack(alignment: .leading, spacing: 4) {
-      Text(verbatim: message.body).font(Theme.font(15)).foregroundStyle(Theme.ink)
+      Text(verbatim: message.body).font(Theme.font(15.5)).foregroundStyle(Theme.ink)
         .lineLimit(fold && !expanded ? 12 : nil)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true).frame(minHeight: 22, alignment: .leading)

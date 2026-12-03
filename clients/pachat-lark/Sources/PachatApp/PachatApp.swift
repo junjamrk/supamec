@@ -42,9 +42,18 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate {
   init(controller: NSViewController, title: String) { self.controller = controller; self.title = title }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    let window = NSWindow(contentViewController: controller)
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+    window.contentViewController = controller
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.titlebarSeparatorStyle = .none
+    window.appearance = NSAppearance(named: .aqua)
+    window.contentMinSize = NSSize(width: 960, height: 600)
     window.title = title
-    window.setContentSize(NSSize(width: 1024, height: 650))
+    let available = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
+    window.setContentSize(NSSize(width: min(1280, available.width), height: min(820, available.height)))
     window.center()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)

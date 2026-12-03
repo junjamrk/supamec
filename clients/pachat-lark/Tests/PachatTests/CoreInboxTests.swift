@@ -81,7 +81,7 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
     if port == 21404 { detail["watchId"] = "other-watch" }
     if port == 21405 { detail["id"] = 999 }
     if port == 21406 { detail["asOf"] = "bad-date" }
-    if port == 21408 && id == 71 {
+    if [21408, 21420].contains(port) && id == 71 {
       Self.lock.withLock { Self.delayed[port] = { reply(200, detail) } }
     } else { reply(200, detail) }
   }
@@ -176,6 +176,24 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   #expect(inbox.decision?.id == new.decisionId && inbox.selected?.id == new.id)
 }
 
+@MainActor @Test func closingDetailDuringReadKeepsTimelineAndDropsLateResponse() async throws {
+  let inbox = try CoreInbox(client: synthetic(21420))
+  await inbox.refresh()
+  let notice = try #require(inbox.notices.first)
+  let pending = Task { await inbox.select(notice) }
+  for _ in 0..<1000 {
+    if SyntheticCore.hasDelayed(21420) { break }
+    try await Task.sleep(nanoseconds: 1_000_000)
+  }
+  defer { SyntheticCore.completeDelayed(21420) }
+  try #require(SyntheticCore.hasDelayed(21420))
+  inbox.closeDetail()
+  SyntheticCore.completeDelayed(21420)
+  await pending.value
+  #expect(inbox.selected == nil && inbox.decision == nil && !inbox.loadingDetail)
+  #expect(inbox.notices == [notice])
+}
+
 @MainActor @Test func refreshDropsRevokedNoticesAndDetailsFromPreviouslyVisibleState() async throws {
   for port in [21410, 21411, 21412, 21414, 21416, 21417, 21418] {
     let inbox = try CoreInbox(client: synthetic(port))
@@ -214,27 +232,31 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   await inbox.refresh()
   await inbox.select(try #require(inbox.notices.first))
   try #require(inbox.decision != nil)
-  let view = CoreInboxView(inbox: inbox).environment(\.locale, Locale(identifier: "zh_CN")).frame(width: 980, height: 600)
-  let render = ImageRenderer(content: view)
-  render.scale = 1
-  let image = try #require(render.cgImage)
-  #expect(image.width == 980 && image.height == 600)
-  // Validate painted body text in both panes, excluding the header and divider.
-  let bitmap = NSBitmapImageRep(cgImage: image)
-  func darkSamples(_ xRange: Range<Int>) -> Int {
-    var count = 0
-    for y in stride(from: 80, to: 520, by: 3) {
-      for x in stride(from: xRange.lowerBound, to: xRange.upperBound, by: 3) {
-        if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-           max(color.redComponent, color.greenComponent, color.blueComponent) < 0.55 { count += 1 }
+  for (width, height) in [(1280, 820), (960, 600)] {
+    let view = CoreInboxView(inbox: inbox).environment(\.locale, Locale(identifier: "zh_CN"))
+      .frame(width: CGFloat(width), height: CGFloat(height))
+    let render = ImageRenderer(content: view)
+    render.scale = 1
+    let image = try #require(render.cgImage)
+    #expect(image.width == width && image.height == height)
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    func ink(_ columns: Range<Int>, _ rows: Range<Int>) -> Int {
+      var count = 0
+      for y in stride(from: rows.lowerBound, to: rows.upperBound, by: 2) {
+        for x in stride(from: columns.lowerBound, to: columns.upperBound, by: 2) {
+          if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+             max(c.redComponent, c.greenComponent, c.blueComponent) < 0.55 { count += 1 }
+        }
       }
+      return count
     }
-    return count
-  }
-  #expect(darkSamples(15..<275) > 15)
-  #expect(darkSamples(310..<930) > 60)
-  if let output = ProcessInfo.processInfo.environment["PACHAT_SYNTHETIC_PREVIEW"] {
-    let data = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-    try data.write(to: URL(fileURLWithPath: output))
+    #expect(ink(10..<73, 40..<120) > 35)
+    #expect(ink(100..<345, 115..<190) > 50)
+    #expect(ink(385..<(width - 315), 102..<220) > 40)
+    #expect(ink((width-275)..<(width-15), 105..<500) > 100)
+    if width == 1280, let output = ProcessInfo.processInfo.environment["PACHAT_SYNTHETIC_PREVIEW"] {
+      let data = try #require(bitmap.representation(using: .png, properties: [:]))
+      try data.write(to: URL(fileURLWithPath: output))
+    }
   }
 }

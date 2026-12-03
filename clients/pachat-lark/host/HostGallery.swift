@@ -1,0 +1,161 @@
+import AppKit
+import SwiftUI
+import PachatClient
+
+private final class GalleryResponse: URLProtocol, @unchecked Sendable {
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {}
+  private static let lock = NSLock()
+  private static var reads = 0
+  static var detailReads: Int { lock.withLock { reads } }
+  override func startLoading() {
+    let url = request.url!
+    let common: [String: Any] = ["owner": "fixture-owner", "watchId": "watch/release-A",
+      "reason": "发布 A 的灰度已满 72 小时，审批仍待处理。", "evidenceRefs": ["发布 A · 审批记录 @2"],
+      "knowledgeRefs": ["发布 A · 观察期约定 @3"]]
+    var body: [String: Any]
+    if url.path == "/api/notifications" {
+      var notice = common
+      notice["id"] = "personal-1"
+      notice["decisionId"] = 71
+      notice["deliveredAt"] = 1_790_000_000_000 as Int64
+      body = ["items": [notice], "hasMore": false]
+    } else if url.path == "/api/decisions/71" && request.httpMethod == "GET" {
+      Self.lock.withLock { Self.reads += 1 }
+      body = common
+      body["id"] = 71
+      body["project"] = "发布 A"
+      body["asOf"] = 1_790_000_000_000 as Int64
+      body["choice"] = "remind_owner"
+      body["nextCheckAt"] = 1_790_003_600_000 as Int64
+    } else {
+      client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+      return
+    }
+    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: body))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
+@MainActor private final class Gallery: NSObject, NSApplicationDelegate {
+  private let path = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+  private var window: NSWindow!
+  private func require(_ condition: Bool, _ note: String) throws {
+    guard condition else { throw NSError(domain: "PachatGallery", code: 1,
+      userInfo: [NSLocalizedDescriptionKey: note]) }
+  }
+  private func settle() async throws { try await Task.sleep(nanoseconds: 300_000_000) }
+  private func capture(_ name: String) throws {
+    let view = window.contentView!.superview!
+    view.layoutSubtreeIfNeeded()
+    view.displayIfNeeded()
+    let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    try bitmap.representation(using: .png, properties: [:])!.write(to: path.appendingPathComponent(name + ".png"))
+  }
+  private func region(_ name: String, _ points: CGRect) throws -> Data {
+    let data = try Data(contentsOf: path.appendingPathComponent(name + ".png"))
+    guard let source = NSBitmapImageRep(data: data)?.cgImage else { throw CoreHostWorkspace.connectionError }
+    let scale = CGFloat(source.width) / 1280
+    guard let crop = source.cropping(to: points.applying(CGAffineTransform(scaleX: scale, y: scale))) else {
+      throw CoreHostWorkspace.connectionError
+    }
+    return NSBitmapImageRep(cgImage: crop).representation(using: .png, properties: [:])!
+  }
+  private func click(_ x: CGFloat, _ top: CGFloat) {
+    let p = NSPoint(x: x, y: window.frame.height - top)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      if let event = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1) { window.sendEvent(event) }
+    }
+  }
+  private func escape() {
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+      characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    window.sendEvent(event)
+  }
+  private func editor(in v: NSView) -> NSTextView? {
+    if let e = v as? DraftField.Editor { return e }
+    return v.subviews.lazy.compactMap { self.editor(in: $0) }.first
+  }
+  private func run() async throws {
+    Theme.registerFont()
+    UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
+      "desktop.fontSize": 15.5], forName: UserDefaults.argumentDomain)
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.protocolClasses = [GalleryResponse.self]
+    let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:18765")!, token: "fixture", configuration: cfg)
+    let reader = CoreInbox(client: client)
+    let workspace = CoreHostWorkspace(reader: nil, demo: try DemoData.load())
+    defer { workspace.finish() }
+    let store = workspace.store
+    window = makeWindow(inbox: store, size: NSSize(width: 1280, height: 820)) { throw CoreHostWorkspace.connectionError }
+    window.makeKeyAndOrderFront(nil)
+    try await settle()
+    let original = store.selected
+    guard let field = editor(in: window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    window.makeFirstResponder(field)
+    field.insertText("这条草稿留给原会话。", replacementRange: NSRange(location: NSNotFound, length: 0))
+    window.makeFirstResponder(nil)
+    try await settle()
+    try capture("ordinary")
+    store.personalInbox = reader
+    try await settle()
+    click(193, 189)
+    try await settle()
+    try require(store.remindersOpen, "个人提醒行未打开")
+    try capture("reminders")
+    click(469, 176)
+    try await settle()
+    try require(GalleryResponse.detailReads > 0, "判断详情控件未请求对应 Decision")
+    try capture("decision")
+    escape()
+    try await settle()
+    try capture("dismissed")
+    let detailArea = CGRect(x: 980, y: 88, width: 300, height: 732)
+    let before = try region("reminders", detailArea), open = try region("decision", detailArea)
+    let closed = try region("dismissed", detailArea)
+    try require(before != open && before == closed, "Esc 未恢复抽屉覆盖前的时间线")
+    click(185, 258)
+    try await settle()
+    try require(!store.remindersOpen && store.selected == original, "未返回原会话")
+    try require(editor(in: window.contentView!) === field && field.string == "这条草稿留给原会话。", "编辑器或原有草稿丢失")
+    try capture("returned")
+    for area in [CGRect(x: 0, y: 36, width: 84, height: 784),
+                 CGRect(x: 364, y: 0, width: 916, height: 650)] {
+      let originalPixels = try region("ordinary", area), restoredPixels = try region("returned", area)
+      try require(originalPixels == restoredPixels, "身份栏、会话页头或时间线位置发生变化")
+    }
+    click(193, 189)
+    try await settle()
+    click(469, 176)
+    try await settle()
+    window.setContentSize(NSSize(width: 960, height: 600))
+    try await settle()
+    try capture("decision-small")
+    store.contacts = true
+    try require(!store.remindersOpen && !store.canOpenReminders, "联系人导航未退出提醒")
+    print("PASS · original Pachat host, reminder row, decision GET, return to the same editor and draft, contact isolation, two sizes")
+  }
+  func applicationDidFinishLaunching(_ n: Notification) {
+    Task {
+      do { try await run(); exit(0) }
+      catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+    }
+  }
+}
+
+@main enum RunGallery {
+  @MainActor static func main() {
+    guard CommandLine.arguments.count == 2 else { exit(64) }
+    let app = NSApplication.shared, gallery = Gallery()
+    app.setActivationPolicy(.accessory)
+    app.delegate = gallery
+    withExtendedLifetime(gallery) { app.run() }
+  }
+}
