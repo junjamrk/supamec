@@ -1,0 +1,164 @@
+import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
+import type { Change, Conversation, Observation, Obligation, OutboundIntent, Participant, Ref } from '../domain.ts'
+import { plainText } from '../domain.ts'
+import type { Gap } from '../ports.ts'
+import type { CapabilityResult } from '../api-schemas.ts'
+import { migrate } from './migrate.ts'
+
+export interface Checkpoint { cursor: string | null, source_updated_at: string }
+type Recorded = Observation & { id: number, recorded_at: string }
+type Success = Extract<Observation, { status: 'ok' }>
+
+export class Store {
+  private db: DatabaseSync
+  constructor(path: string) {
+    this.db = new DatabaseSync(path)
+    try { migrate(this.db) } catch (error) { this.db.close(); throw error }
+  }
+  close() { this.db.close() }
+  transaction<T>(body: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try { const result = body(); this.db.exec('COMMIT'); return result }
+    catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+  directory(alias: Ref, conversation: Conversation, people: Participant[], at: string) {
+    const canonical = conversation.ref
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO conversations VALUES (?, ?, ?, ?) ON CONFLICT(ref) DO UPDATE SET
+        data=excluded.data, source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
+        .run(canonical, JSON.stringify(conversation), at, at)
+      const map = this.db.prepare(`INSERT INTO stream_alias VALUES (?, ?, ?, ?) ON CONFLICT(alias) DO UPDATE SET
+        canonical=excluded.canonical, source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
+      map.run(canonical, canonical, at, at)
+      map.run(alias, canonical, at, at)
+      if (alias !== canonical) this.db.prepare(`UPDATE stream_alias SET canonical=?, source_updated_at=?, recorded_at=?
+        WHERE canonical=?`).run(canonical, at, at, alias)
+      for (const person of people) this.db.prepare(`INSERT INTO participants VALUES (?, ?, ?, ?) ON CONFLICT(ref)
+        DO UPDATE SET data=excluded.data, source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
+        .run(person.ref, JSON.stringify(person), at, at)
+    })
+  }
+  canonical(ref: Ref): Ref | undefined {
+    return this.db.prepare('SELECT canonical FROM stream_alias WHERE alias=?').get(ref)?.canonical as Ref | undefined
+  }
+  checkpoint(source: string, stream = ''): Checkpoint | undefined {
+    return this.db.prepare('SELECT cursor, source_updated_at FROM cursors WHERE connector=? AND stream=?')
+      .get(source, stream) as Checkpoint | undefined
+  }
+  private advance(source: string, stream: string, cursor: string | undefined, watermark: string, at: string) {
+    this.db.prepare(`INSERT INTO cursors VALUES (?, ?, ?, ?, ?) ON CONFLICT(connector, stream) DO UPDATE SET
+      cursor=coalesce(excluded.cursor,cursors.cursor), source_updated_at=max(cursors.source_updated_at,excluded.source_updated_at),
+      recorded_at=excluded.recorded_at`).run(source, stream, cursor ?? null, watermark, at)
+  }
+  // Called inside the page/live transaction; replayed events still acknowledge the watch cursor.
+  ingest(source: string, row: Change, canonical: Ref, live: boolean, at: string) {
+    const inserted = this.db.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING`).run(row.id, row.stream, row.kind, JSON.stringify(row),
+      row.content ? plainText(row.content) : '', row.occurredAt, at)
+    if (live) {
+      this.advance(source, canonical, row.cursor, row.occurredAt, at)
+      this.advance(source, '', row.cursor, row.occurredAt, at)
+    }
+    return inserted.changes !== 0
+  }
+  finishPage(source: string, stream: Ref, gaps: Gap[], until: string | undefined, cursor: string | undefined, at: string) {
+    for (const gap of gaps) this.gap(source, stream, gap, at)
+    if (until) this.advance(source, stream, cursor, until, at)
+  }
+  gap(source: string, stream: Ref | '', gap: Gap, at: string) {
+    this.db.prepare('INSERT OR IGNORE INTO gaps VALUES (?, ?, ?, ?, ?, ?)').run(source, stream, gap.from, gap.to, gap.reason, at)
+  }
+  gaps(source: string) {
+    return this.db.prepare(`SELECT nullif(stream,'') AS stream, occurred_at AS "from", until_at AS "to", reason FROM gaps
+      WHERE connector=? ORDER BY occurred_at, stream`).all(source).map(row => ({ ...row, stream: row.stream ?? undefined }))
+  }
+  conversations() {
+    const rows = this.db.prepare(`SELECT c.data, e.id, e.occurred_at, substr(e.plain_text,1,160) AS summary
+      FROM conversations c JOIN stream_alias self ON self.alias=c.ref AND self.canonical=c.ref
+      LEFT JOIN events e ON e.rowid=(SELECT msg.rowid FROM stream_alias a JOIN events msg ON msg.stream=a.alias
+        WHERE a.canonical=c.ref AND msg.kind='message.created' ORDER BY msg.occurred_at DESC,msg.id DESC LIMIT 1)
+      ORDER BY e.occurred_at DESC,c.ref`).all()
+    return { items: rows.map(r => ({ ...JSON.parse(String(r.data)), lastMessage: r.id ?
+      { id: r.id, occurredAt: r.occurred_at, summary: r.summary } : null })) }
+  }
+  messages(canonical: Ref, limit: number, before?: { time: string, id: string }) {
+    const rows = this.db.prepare(`SELECT e.data FROM stream_alias a JOIN events e ON e.stream=a.alias
+      WHERE a.canonical=? AND e.kind='message.created' AND (e.occurred_at,e.id) < (?,?)
+      ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?`)
+      .all(canonical, before?.time ?? '9999-12-31T23:59:59.999Z', before?.id ?? '\uffff', limit + 1)
+    const items: Change[] = rows.slice(0, limit).map(row => ({ ...JSON.parse(String(row.data)), stream: canonical }))
+    return { items, next: rows.length > limit ? items.at(-1)?.id : undefined }
+  }
+  messageTime(id: string, canonical: Ref) {
+    return this.db.prepare(`SELECT e.occurred_at FROM events e JOIN stream_alias a ON e.stream=a.alias
+      WHERE e.id=? AND a.canonical=? AND e.kind='message.created'`).get(id, canonical)?.occurred_at as string | undefined
+  }
+
+  record(obs: Observation, at: string): Recorded {
+    const { lastInsertRowid } = this.db.prepare('INSERT INTO observations(entity_key,data,occurred_at,recorded_at) VALUES (?,?,?,?)')
+      .run(obs.entityKey, JSON.stringify(obs), obs.observedAt, at)
+    if (obs.status === 'ok') {
+      const existing = this.entity(obs.entityKey)
+      if (!existing || existing.last_confirmed_at <= obs.observedAt) {
+        const changedAt = existing && isDeepStrictEqual(existing.observation.fields, obs.fields) ? existing.last_changed_at : obs.observedAt
+        this.db.prepare(`INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(entity_key) DO UPDATE SET
+          confirmed_id=excluded.confirmed_id, last_confirmed_at=excluded.last_confirmed_at, last_changed_at=excluded.last_changed_at,
+          source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
+          .run(obs.entityKey, lastInsertRowid, obs.observedAt, changedAt, obs.observedAt, at)
+      }
+    }
+    return { ...obs, id: Number(lastInsertRowid), recorded_at: at }
+  }
+  entity(key: string) {
+    const r = this.db.prepare(`SELECT e.last_changed_at, e.last_confirmed_at, o.data,
+      (SELECT data FROM observations WHERE entity_key=e.entity_key ORDER BY occurred_at DESC,id DESC LIMIT 1) AS latest
+      FROM entities e JOIN observations o ON o.id=e.confirmed_id WHERE e.entity_key=?`).get(key)
+    if (!r) return undefined
+    const latest = JSON.parse(String(r.latest)) as Observation
+    return { observation: JSON.parse(String(r.data)) as Success, last_changed_at: String(r.last_changed_at),
+      last_confirmed_at: String(r.last_confirmed_at), error: latest.status === 'error' ? latest.error : undefined }
+  }
+  observations(key: string): Recorded[] {
+    return this.db.prepare('SELECT id, data, recorded_at FROM observations WHERE entity_key=? ORDER BY occurred_at DESC,id DESC')
+      .all(key).map(r => ({ ...JSON.parse(String(r.data)), id: r.id, recorded_at: r.recorded_at }))
+  }
+  runResult(name: string, result: CapabilityResult, at: string) {
+    this.db.prepare('INSERT INTO capability_runs(capability,query,data,occurred_at,recorded_at) VALUES (?,?,?,?,?)')
+      .run(name, result.query, JSON.stringify(result), result.at, at)
+  }
+  capabilityStatus(name: string) {
+    const rows = this.db.prepare(`SELECT r.data FROM capability_runs r JOIN (
+      SELECT max(id) id FROM capability_runs WHERE capability=? GROUP BY query) last ON last.id=r.id ORDER BY r.id DESC`).all(name)
+    const queries = rows.map(r => JSON.parse(String(r.data)) as CapabilityResult)
+    return { name, latest: queries[0] ?? null, queries }
+  }
+  saveObligation(obligation: Obligation, updated: string, at: string) {
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO obligations VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        entity_key=excluded.entity_key, state=excluded.state, data=excluded.data,
+        source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
+        .run(obligation.id, obligation.entityKey, obligation.state, JSON.stringify(obligation), updated, at)
+      const history = this.db.prepare(`INSERT INTO obligation_history(obligation_id,data,occurred_at,recorded_at)
+        VALUES (?,?,?,?) ON CONFLICT(obligation_id,data) DO NOTHING`)
+      for (const entry of obligation.history) history.run(obligation.id, JSON.stringify(entry), entry.occurredAt, at)
+    })
+  }
+  saveIntent(intent: OutboundIntent, at: string) {
+    this.db.prepare(`INSERT INTO outbound_intents VALUES (?,?,?,?,?) ON CONFLICT(idempotency_key) DO UPDATE SET
+      state=excluded.state, data=excluded.data, occurred_at=excluded.occurred_at, recorded_at=excluded.recorded_at`)
+      .run(intent.idempotencyKey, intent.state, JSON.stringify(intent), intent.occurredAt, at)
+  }
+  ledger(today: string) {
+    const groups: Record<'pending_me' | 'waiting_other' | 'done_today' | 'life', Obligation[]> =
+      { pending_me: [], waiting_other: [], done_today: [], life: [] }
+    for (const row of this.db.prepare("SELECT data, source_updated_at FROM obligations WHERE state IN ('done','pending_me','waiting_other') ORDER BY id").all()) {
+      const item = JSON.parse(String(row.data)) as Obligation
+      if (item.state === 'done' && String(row.source_updated_at) < today) continue
+      if (item.category === 'life') groups.life.push(item)
+      else if (item.state === 'done') groups.done_today.push(item)
+      else if (item.state === 'pending_me' || item.state === 'waiting_other') groups[item.state].push(item)
+    }
+    return groups
+  }
+}
