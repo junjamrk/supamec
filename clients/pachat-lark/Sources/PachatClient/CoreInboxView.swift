@@ -58,6 +58,7 @@ public struct PersonalReminderConversation: View {
   @Environment(\.locale) private var locale
   @FocusState private var focus: String?
   @State private var returnFocus: String?
+  @State private var knowledge: KnowledgeReference?
   private let messageSize: CGFloat
   private let reduceMotion: Bool
   private let english: Bool
@@ -85,6 +86,11 @@ public struct PersonalReminderConversation: View {
     }
   }
   private func close() {
+    if let item = knowledge {
+      knowledge = nil
+      focus = item.id + "@" + String(item.revision)
+      return
+    }
     inbox.closeDetail()
     focus = returnFocus
   }
@@ -139,20 +145,32 @@ public struct PersonalReminderConversation: View {
       }
     }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
       .animation(systemReduced || reduceMotion ? nil : .easeOut(duration: 0.22), value: showsDetail)
-      .onChange(of: showsDetail) { if $0 { focus = "close-detail" } }
+      .onChange(of: showsDetail) { if $0 { focus = "close-detail" } else { knowledge = nil } }
+      .onChange(of: inbox.selected?.id) { _ in knowledge = nil }
       .task { await inbox.refresh() }
   }
 
   private var drawer: some View {
-    InboxScroll {
+    Group {
+      if knowledge == nil {
+        InboxScroll { drawerContent }
+      } else {
+        ScrollView { drawerContent }
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      }
+    }.frame(width: 300)
+      .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.08), radius: 15, x: -5) }
+      .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
+  }
+  private var drawerContent: some View {
       VStack(alignment: .leading, spacing: 14) {
         HStack {
-          Text(t("判断依据", "Reasoning")).font(Theme.font(15, .bold))
+          Text(knowledge == nil ? t("判断依据", "Reasoning") : t("知识详情", "Knowledge")).font(Theme.font(15, .bold))
           Spacer()
           Button(action: close) {
-            Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+            Image(systemName: knowledge == nil ? "xmark" : "chevron.backward").font(.system(size: 13, weight: .semibold))
               .frame(width: 32, height: 32).contentShape(Circle())
-          }.accessibilityLabel(t("关闭判断依据", "Close reasoning")).keyboardShortcut(.cancelAction)
+          }.accessibilityLabel(knowledge == nil ? t("关闭判断依据", "Close reasoning") : t("返回判断依据", "Back to reasoning")).keyboardShortcut(.cancelAction)
             .focused($focus, equals: "close-detail")
         }
         if let error = inbox.detailError {
@@ -163,7 +181,11 @@ public struct PersonalReminderConversation: View {
         } else if inbox.loadingDetail || inbox.loading {
           ProgressView(t("正在核验", "Checking access")).controlSize(.small)
         }
-        if let decision = inbox.decision {
+        if let item = knowledge, let decision = inbox.decision, decision.knowledgeRefs.contains(item.id + "@" + String(item.revision)) {
+          if !inbox.loading && !inbox.loadingDetail && inbox.detailError == nil {
+            KnowledgeInspector(item, api: inbox.api, english: english).id(item)
+          }
+        } else if let decision = inbox.decision {
           Text(verbatim: decision.project).font(Theme.font(17, .semibold))
           Text(verbatim: decision.reason).font(Theme.font(14)).fixedSize(horizontal: false, vertical: true)
           Divider()
@@ -172,12 +194,9 @@ public struct PersonalReminderConversation: View {
           fact(t("下次核验", "Next check"), decision.nextCheckAt.map(time) ?? t("未安排", "Unscheduled"))
           Divider()
           references(t("来源证据", "Evidence"), decision.evidenceRefs)
-          references(t("知识版本", "Knowledge revisions"), decision.knowledgeRefs)
+          references(t("知识版本", "Knowledge revisions"), decision.knowledgeRefs, openKnowledge: true)
         }
       }.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 18)
-    }.frame(width: 300)
-      .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.08), radius: 15, x: -5) }
-      .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
   }
   private func fact(_ label: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 3) {
@@ -185,13 +204,25 @@ public struct PersonalReminderConversation: View {
       Text(verbatim: value).font(Theme.font(14)).textSelection(.enabled)
     }
   }
-  private func references(_ label: String, _ values: [String]) -> some View {
+  private func references(_ label: String, _ values: [String], openKnowledge: Bool = false) -> some View {
     VStack(alignment: .leading, spacing: 5) {
       Text(verbatim: label).font(Theme.font(14, .semibold))
       if values.isEmpty { Text(t("暂无引用", "No references")).font(Theme.font(12)).foregroundStyle(Theme.muted) }
       ForEach(Array(values.enumerated()), id: \.offset) { _, value in
-        Text(verbatim: value).font(Theme.font(12)).foregroundStyle(Theme.muted)
-          .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        if openKnowledge, let ref = KnowledgeReference(value) {
+          Button {
+            knowledge = ref
+            focus = "close-detail"
+          } label: {
+            HStack(spacing: 4) {
+              Text(verbatim: value).fixedSize(horizontal: false, vertical: true)
+              Image(systemName: "chevron.right").font(.system(size: 9))
+            }.font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          }.focused($focus, equals: value)
+        } else {
+          Text(verbatim: value).font(Theme.font(12)).foregroundStyle(Theme.muted)
+            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
       }
     }
   }

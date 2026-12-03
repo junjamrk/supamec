@@ -47,6 +47,7 @@ enum CoreReadError: LocalizedError, Equatable {
     case .missing: return "这条记录当前不可见。"
     case .unavailable: return "无法连接本机 Core。"
     case .badResponse: return "Core 响应与当前客户端的读取协议不符。"
+    case .badStatus(409): return "知识版本已经变化，请查看当前版本再编辑。"
     case .badStatus(let status): return "Core 返回 HTTP " + String(status) + "。"
     }
   }
@@ -92,16 +93,27 @@ public final class CoreReadClient {
   }
   deinit { session.invalidateAndCancel() }
 
-  private func read<T: Decodable>(_ path: String, after: String? = nil) async throws -> T {
+  private func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
     guard var endpoint = URLComponents(url: origin, resolvingAgainstBaseURL: false) else { throw CoreReadError.invalidOrigin }
-    endpoint.path = path
-    if let after {
-      endpoint.queryItems = [URLQueryItem(name: "after", value: after)]
+    let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+    var encoded: [String] = []
+    for segment in segments {
+      guard !segment.isEmpty, segment != ".", segment != "..",
+            let part = segment.addingPercentEncoding(withAllowedCharacters: unreserved) else { throw CoreReadError.badResponse }
+      encoded.append(part)
+    }
+    endpoint.percentEncodedPath = "/" + encoded.joined(separator: "/")
+    if !query.isEmpty {
+      endpoint.queryItems = query
       endpoint.percentEncodedQuery = endpoint.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     }
     guard let url = endpoint.url else { throw CoreReadError.badResponse }
     var request = URLRequest(url: url)
-    request.httpMethod = "GET"
+    request.httpMethod = body == nil ? "GET" : "POST"
+    if let body {
+      request.httpBody = body
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
     request.setValue(token, forHTTPHeaderField: "X-AIU-Token")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     let data: Data
@@ -118,12 +130,29 @@ public final class CoreReadClient {
     do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
   }
 
+  func knowledge(_ id: String, revision: Int?) async throws -> KnowledgeDetail {
+    let query = revision.map { [URLQueryItem(name: "revision", value: String($0))] } ?? []
+    let detail: KnowledgeDetail = try await request(["api", "knowledge", id], query: query)
+    guard detail.version.id == id, detail.version.revision > 0,
+          revision == nil || revision == detail.version.revision else { throw CoreReadError.badResponse }
+    return detail
+  }
+
+  func correct(_ original: KnowledgeVersion, value: String, requestId: UUID) async throws -> KnowledgeReceipt {
+    let body = try JSONEncoder().encode(KnowledgeEdit(baseRevision: original.revision, value: value, requestId: requestId))
+    let receipt: KnowledgeReceipt = try await request(["api", "knowledge", original.id, "revisions"], body: body)
+    guard original.revision < Int.max, receipt.version.id == original.id, receipt.version.revision == original.revision + 1,
+          receipt.version.project == original.project, receipt.version.subject == original.subject,
+          receipt.version.value == value else { throw CoreReadError.badResponse }
+    return receipt
+  }
+
   func notifications(after: String?) async throws -> NoticePage {
-    try await read("/api/notifications", after: after)
+    try await request(["api", "notifications"], query: after.map { [URLQueryItem(name: "after", value: $0)] } ?? [])
   }
   func decision(for item: CoreNotice) async throws -> CoreDecision {
     guard item.decisionId > 0 else { throw CoreReadError.badResponse }
-    let result: CoreDecision = try await read("/api/decisions/" + String(item.decisionId))
+    let result: CoreDecision = try await request(["api", "decisions", String(item.decisionId)])
     guard result.id == item.decisionId, result.watchId == item.watchId else { throw CoreReadError.badResponse }
     if let owner = item.owner, result.owner != owner { throw CoreReadError.identityChanged }
     return result

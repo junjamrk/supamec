@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Vision
 import PachatClient
 
 private final class GalleryResponse: URLProtocol, @unchecked Sendable {
@@ -83,10 +84,95 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     if let e = v as? DraftField.Editor { return e }
     return v.subviews.lazy.compactMap { self.editor(in: $0) }.first
   }
+  // Some SwiftUI virtual controls are only exposed to an external accessibility client.
+  // Locate their rendered labels in our own test window and send a normal AppKit click.
+  private func clickRenderedLabel(_ label: String) throws -> Bool {
+    guard let view = window.contentView?.superview, let pixels = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
+    view.layoutSubtreeIfNeeded()
+    view.cacheDisplay(in: view.bounds, to: pixels)
+    guard let bitmap = pixels.cgImage else { return false }
+    let scan = VNRecognizeTextRequest()
+    scan.recognitionLanguages = ["zh-Hans", "en-US"]
+    scan.recognitionLevel = .accurate
+    scan.usesLanguageCorrection = false
+    try VNImageRequestHandler(cgImage: bitmap).perform([scan])
+    let key = label.filter { $0.isLetter || $0.isNumber }.lowercased()
+    for item in scan.results ?? [] {
+      for candidate in item.topCandidates(3) {
+        let text = candidate.string
+        let letters = text.indices.filter { text[$0].isLetter || text[$0].isNumber }
+        let normalized = String(letters.map { text[$0] }).lowercased()
+        guard let range = normalized.range(of: key) else { continue }
+        let start = normalized.distance(from: normalized.startIndex, to: range.lowerBound)
+        let end = normalized.distance(from: normalized.startIndex, to: range.upperBound)
+        guard start < end, end <= letters.count else { continue }
+        let original = letters[start]..<text.index(after: letters[end-1])
+        let bounds = (try? candidate.boundingBox(for: original))?.boundingBox ?? item.boundingBox
+        click(bounds.midX * view.bounds.width, (1 - bounds.midY) * view.bounds.height)
+        return true
+      }
+    }
+    return false
+  }
+  private func press(_ label: String) async throws {
+    for attempt in 0..<10 {
+      var visited = Set<ObjectIdentifier>()
+      func find(_ node: NSAccessibilityProtocol) -> NSAccessibilityProtocol? {
+        guard visited.insert(ObjectIdentifier(node)).inserted else { return nil }
+        if node.accessibilityRole() == .button && (node.accessibilityLabel() == label || node.accessibilityTitle() == label) {
+          return node
+        }
+        for child in node.accessibilityChildren() ?? [] {
+          if let item = child as? NSAccessibilityProtocol, let match = find(item) { return match }
+        }
+        return nil
+      }
+      if let item = find(window), item.accessibilityPerformPress() { try await settle(); return }
+      if [2,6,9].contains(attempt), try clickRenderedLabel(label) { try await settle(); return }
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    try capture("failed-control")
+    throw NSError(domain:"PachatGallery",code:3,userInfo:[NSLocalizedDescriptionKey:"找不到按钮 " + label])
+  }
+
+  private func correctionRun(_ url: URL) async throws {
+    let token = ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? ""
+    let client = try CoreReadClient(baseURL: url, token: token)
+    let reader = CoreInbox(client: client)
+    let workspace = CoreHostWorkspace(reader: reader, demo: try DemoData.load())
+    defer { workspace.finish() }
+    window = makeWindow(inbox: workspace.store, size: NSSize(width: 1280, height: 820)) { throw CoreHostWorkspace.connectionError }
+    window.makeKeyAndOrderFront(nil)
+    try await settle()
+    click(193, 189)
+    try await settle()
+    try require(workspace.store.remindersOpen, "原生导航未打开")
+    try await press("查看判断依据")
+    try await press("发布 A/灰度约定@1")
+    try await press("更正这条知识")
+    guard let field = window.firstResponder as? NSTextView, field.string == "48" else {
+      try capture("failed-field")
+      throw NSError(domain:"PachatGallery",code:4,userInfo:[NSLocalizedDescriptionKey:"未获得 48 小时输入框"])
+    }
+    field.selectAll(nil)
+    field.insertText("72",replacementRange:field.selectedRange())
+    try await press("核对修改")
+    try capture("correction-review")
+    try await press("确认更正")
+    try await press("查看当前版本")
+    try capture("corrected")
+    try await press("查看上一版 · v1")
+    try capture("cited-original")
+    print("PASS · original Pachat controls opened a cited revision, reviewed 48 → 72 hours, confirmed, and reopened history")
+  }
   private func run() async throws {
     Theme.registerFont()
     UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
       "desktop.fontSize": 15.5], forName: UserDefaults.argumentDomain)
+    if CommandLine.arguments.count == 4, let url = URL(string: CommandLine.arguments[3]) {
+      try await correctionRun(url)
+      return
+    }
     let cfg = URLSessionConfiguration.ephemeral
     cfg.protocolClasses = [GalleryResponse.self]
     let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:18765")!, token: "fixture", configuration: cfg)
@@ -152,7 +238,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
 
 @main enum RunGallery {
   @MainActor static func main() {
-    guard CommandLine.arguments.count == 2 else { exit(64) }
+    guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "--correction") else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

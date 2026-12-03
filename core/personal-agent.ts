@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { knowledgeMigration, KnowledgeRepository } from './knowledge/repository.ts'
 import type { Claim } from './knowledge/select.ts'
+import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from './knowledge/correction.ts'
 import { DraftRepository, intentMigration } from './intents/drafts.ts'
 import { notificationMigration, OwnerInbox } from './notifications/inbox.ts'
 import { watchMigration, WatchRepository, type SavedDecision } from './watch/repository.ts'
@@ -23,7 +24,13 @@ export const personalMigrations = [intentMigration, notificationMigration, knowl
       WHERE json_extract(data,'$.validFrom')>recorded_at AND json_extract(data,'$.status')!='candidate';
     INSERT OR IGNORE INTO knowledge_boundaries SELECT owner,project,subject,json_extract(data,'$.validTo') FROM knowledge_claims
       WHERE json_extract(data,'$.validTo')>recorded_at AND json_extract(data,'$.status')!='candidate';`,
+}, {
+  id: '011-owner-corrections', dependsOn: ['010-knowledge-boundaries'], sql: `
+    CREATE TABLE owner_corrections(owner TEXT NOT NULL, request_id TEXT NOT NULL, claim_id TEXT NOT NULL,
+      base_revision INTEGER NOT NULL, value TEXT NOT NULL, revision INTEGER NOT NULL, impact TEXT NOT NULL,
+      PRIMARY KEY(owner, request_id), FOREIGN KEY(claim_id,revision) REFERENCES knowledge_claims(id,revision));`,
 }]
+export interface CorrectionImpact { watches: string[], decisions: number[], drafts: string[] }
 export interface PersonalPolicy {
   knowledgeEnabled: boolean
   settings(watch: Watch): WatchInput['policy']
@@ -31,7 +38,6 @@ export interface PersonalPolicy {
   readSource(watch: Watch, at: number): Promise<SourceSnapshot | null>
 }
 export interface DecisionInputs { claims: readonly Claim[], observation: SourceSnapshot | null }
-const revisionRef = (claim: Claim) => `${claim.id}@${claim.revision}`
 
 /** Coordinates the host-verified personal sources in the same transaction domain as the archive. */
 export class PersonalAgent {
@@ -105,6 +111,7 @@ export class PersonalAgent {
       const scope = { owner:input.owner, reader:input.owner, project:input.project, subject:input.subject, asOf:at, validAt:at }
       const before = this.knowledge.select(scope)
       const saved = this.knowledge.append(input, at)
+      const impact: CorrectionImpact = { watches: [], decisions: [], drafts: [] }
       if (saved.added && saved.claim.status !== 'candidate') {
         for (const boundary of [input.validFrom,input.validTo]) {
           if (boundary !== null && boundary > at) this.db.prepare('INSERT OR IGNORE INTO knowledge_boundaries VALUES(?,?,?,?)')
@@ -112,16 +119,59 @@ export class PersonalAgent {
         }
         const active = new Set(this.knowledge.select(scope).map(revisionRef))
         for (const previous of before) {
-          if (!active.has(revisionRef(previous))) this.drafts.invalidateKnowledge(input.owner, input.project, revisionRef(previous), at)
+          if (!active.has(revisionRef(previous))) {
+            impact.drafts.push(...this.drafts.invalidateKnowledge(input.owner, input.project, revisionRef(previous), at))
+          }
         }
         for (const id of this.watches.affected(input.owner, input.project, 'subject', input.subject)) {
           this.watches.enqueue(id, revisionRef(saved.claim), at, 'correction')
+          impact.watches.push(id)
         }
       }
       if (saved.added) this.notify()
-      return saved
+      return { ...saved, impact }
     })
   }
+
+  knowledgeValueKind(claim: Claim): 'duration_ms' | 'text' | 'mixed' {
+    const ids = this.watches.affected(claim.owner, claim.project, 'subject', claim.subject)
+    const kinds = new Set(ids.map(id => this.watch(id)?.predicate.kind))
+    if (!kinds.has('elapsed')) return 'text'
+    return kinds.size === 1 ? 'duration_ms' : 'mixed'
+  }
+
+  correct(owner: string, id: string, edit: OwnerEdit, at: number, allowed: (claim: Claim) => boolean, readable: (claim: Claim) => boolean) {
+    return this.write(() => {
+      const head = this.knowledge.revision(owner, id, at)
+      const base = this.knowledge.revision(owner, id, at, edit.baseRevision)
+      if (!head || !base || !allowed(head) || !allowed(base)) throw new CorrectionError(404, 'Not found')
+      const receipt = this.db.prepare('SELECT * FROM owner_corrections WHERE owner=? AND request_id=?').get(owner, edit.requestId)
+      if (receipt) {
+        if (receipt.claim_id !== id || receipt.base_revision !== edit.baseRevision || receipt.value !== edit.value) {
+          throw new CorrectionError(409, 'Request already used')
+        }
+        const version = this.knowledge.revision(owner, id, at, Number(receipt.revision))
+        if (!version || !readable(version)) throw new CorrectionError(404, 'Not found')
+        return { version, impact: JSON.parse(String(receipt.impact)) as CorrectionImpact }
+      }
+      const next = buildCorrection(head, edit, at)
+      const kind = this.knowledgeValueKind(head)
+      if (kind === 'mixed') throw new CorrectionError(409, 'Ambiguous knowledge units')
+      if (kind === 'duration_ms' && (!/^(0|[1-9]\d*)$/.test(edit.value) || !Number.isSafeInteger(Number(edit.value)) ||
+        !Number.isSafeInteger(at + Number(edit.value)))) throw new CorrectionError(400, 'Invalid duration in milliseconds')
+      if (!readable({ ...next, recordedAt: at })) throw new CorrectionError(403, 'Correction outside authorized scope')
+      const { claim: version, impact } = this.remember(next, at)
+      impact.drafts = [...new Set(impact.drafts)]
+      impact.decisions = this.db.prepare(`SELECT d.id FROM decisions d JOIN watches w ON d.watch_id=w.id
+        WHERE w.owner=? AND w.project=? AND EXISTS (
+          SELECT 1 FROM json_each(d.data,'$.knowledgeRefs') WHERE value=?) ORDER BY d.id`)
+        .all(owner, head.project, revisionRef(base)).map(row => Number(row.id))
+      this.db.prepare('INSERT INTO owner_corrections VALUES(?,?,?,?,?,?,?)')
+        .run(owner, edit.requestId, id, edit.baseRevision, edit.value, version.revision, JSON.stringify(impact))
+      return { version, impact }
+    })
+  }
+
   private persistSnapshot(snapshot: SourceSnapshot): boolean {
     if (!Number.isSafeInteger(snapshot.observedAt) || !Number.isSafeInteger(snapshot.recordedAt) || snapshot.observedAt > snapshot.recordedAt ||
         !Number.isSafeInteger(snapshot.freshUntil) || ![snapshot.ref,snapshot.owner,snapshot.project,snapshot.entity].every(s => s.trim())) {

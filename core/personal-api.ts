@@ -3,10 +3,20 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DecisionInputs, PersonalAgent } from './personal-agent.ts'
 import type { OwnerNotification } from './notifications/inbox.ts'
 import type { SavedDecision } from './watch/repository.ts'
-import { personalDecisionResponse, personalInboxResponse } from './api-schemas.ts'
+import { personalDecisionResponse, personalInboxResponse, personalKnowledgeResponse, personalCorrectionRequest,
+  personalCorrectionResponse } from './api-schemas.ts'
+import type { Claim } from './knowledge/select.ts'
+import { CorrectionError } from './knowledge/correction.ts'
+import type { Clock } from './clock.ts'
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
+  knowledge?: {
+    canRead(claim: Claim): boolean
+    canCorrect(claim: Claim): boolean
+    canViewWatch?(id: string): boolean
+    canViewDraft?(id: string): boolean
+  }
   owner: string
   token: string
   canView(decision: SavedDecision, evidence: DecisionInputs): boolean
@@ -20,9 +30,9 @@ function respond(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
   res.end(JSON.stringify(value))
 }
-export function readPersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
-  core: PersonalAgent, access: PersonalAccess | undefined): boolean {
-  if (path[2] !== 'decisions' && path[2] !== 'notifications') return false
+export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
+  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock): Promise<boolean> {
+  if (path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
@@ -35,6 +45,52 @@ export function readPersonalResource(req: IncomingMessage, res: ServerResponse, 
     const evidence = core.trace(id, access.owner)
     return evidence && access.canView(decision, evidence) ? decision : null
   }
+  if (path[2] === 'knowledge') {
+    const policy = access.knowledge
+    const id = path[3]
+    if (!policy || !id) { respond(res,404,{ error:'Not found' }); return true }
+    const canRead = (claim: Claim) => claim.owner === access.owner && claim.readers.includes(access.owner) && policy.canRead(claim)
+    const canCorrect = (claim: Claim) => canRead(claim) && policy.canCorrect(claim)
+    try {
+      if (req.method === 'GET' && path.length === 4) {
+        const version = url.searchParams.get('revision')
+        if (version !== null && (!/^[1-9]\d*$/.test(version) || !Number.isSafeInteger(Number(version)))) {
+          throw new CorrectionError(400, 'Invalid revision')
+        }
+        const at = clock.now().getTime()
+        const head = core.knowledge.revision(access.owner,id,at)
+        const record = version === null ? head : core.knowledge.revision(access.owner,id,at,Number(version))
+        if (!head || !record || !canRead(head) || !canRead(record)) throw new CorrectionError(404,'Not found')
+        const predecessor = record.supersedes === null ? null : core.knowledge.revision(access.owner,id,at,record.supersedes)
+        const previousRevision = predecessor && canRead(predecessor) ? predecessor.revision : null
+        const valueKind = core.knowledgeValueKind(record)
+        respond(res,200,personalKnowledgeResponse.parse({ version:record, valueKind, previousRevision, currentRevision:head.revision,
+          canEdit: valueKind !== 'mixed' && record.revision === head.revision && canCorrect(head) && head.status === 'accepted' &&
+            head.validFrom <= at && (head.validTo === null || at < head.validTo) }))
+        return true
+      }
+      if (req.method === 'POST' && path.length === 5 && path[4] === 'revisions') {
+        if (req.headers.origin !== undefined && req.headers.origin !== 'http://' + req.headers.host) {
+          throw new CorrectionError(403,'Forbidden')
+        }
+        const body = personalCorrectionRequest.safeParse(await readCorrectionBody(req))
+        if (!body.success) throw new CorrectionError(400,'Invalid correction')
+        const {version, impact} = core.correct(access.owner,id,body.data,clock.now().getTime(),canCorrect,canRead)
+        respond(res,200,personalCorrectionResponse.parse({version,impact:{
+          watches:impact.watches.filter(w => policy.canViewWatch?.(w) === true),
+          decisions:impact.decisions.filter(id => visible(id) !== null),
+          drafts:impact.drafts.filter(d => policy.canViewDraft?.(d) === true),
+        }}))
+        return true
+      }
+      throw new CorrectionError(req.method === 'GET' ? 404 : 405, req.method === 'GET' ? 'Not found' : 'Method not allowed')
+    } catch (error) {
+      if (!(error instanceof CorrectionError)) throw error
+      respond(res,error.status,{error:error.message})
+      return true
+    }
+  }
+  if (req.method !== 'GET') { respond(res,405,{error:'Method not allowed'}); return true }
   if (path[2] === 'decisions' && path.length === 4 && /^\d+$/.test(path[3]!)) {
     const decision = visible(Number(path[3]))
     respond(res, decision ? 200 : 404, decision ? personalDecisionResponse.parse(decision) : { error:'Not found' }); return true
@@ -60,4 +116,21 @@ export function readPersonalResource(req: IncomingMessage, res: ServerResponse, 
     respond(res,200,personalInboxResponse.parse({ items:shown, nextCursor:shown.at(-1)?.id ?? after, hasMore:items.length > limit })); return true
   }
   respond(res,404,{ error:'Not found' }); return true
+}
+
+async function readCorrectionBody(req: IncomingMessage): Promise<unknown> {
+  if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+    throw new CorrectionError(415,'Expected application/json')
+  }
+  const limit = 32 * 1024
+  if (Number(req.headers['content-length']) > limit) throw new CorrectionError(413,'Request too large')
+  let size = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req.iterator({destroyOnReturn:false})) {
+    size += chunk.length
+    if (size > limit) { req.resume(); throw new CorrectionError(413,'Request too large') }
+    chunks.push(chunk)
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  catch { throw new CorrectionError(400,'Invalid JSON') }
 }

@@ -78,6 +78,12 @@ export class KnowledgeRepository {
     return { added: true, claim }
   }
 
+  revision(owner: string, id: string, asOf: number, revision?: number): Claim | null {
+    const row = this.db.prepare(`SELECT data FROM knowledge_claims WHERE owner=? AND id=? AND recorded_at<=?
+      AND (? IS NULL OR revision=?) ORDER BY revision DESC LIMIT 1`).get(owner, id, asOf, revision ?? null, revision ?? null)
+    return row ? JSON.parse(String(row.data)) as Claim : null
+  }
+
   select(query: Query, canRead?: (claim: Claim) => boolean): readonly Claim[] {
     const rows = this.db.prepare(`SELECT data FROM knowledge_claims WHERE owner=? AND project=? AND subject=? AND recorded_at<=?
       ORDER BY id,revision`).all(query.owner, query.project, query.subject, time.parse(query.asOf))

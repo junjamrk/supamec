@@ -1,4 +1,4 @@
-import { get, Server } from 'node:http'
+import { request, Server } from 'node:http'
 import { createServer } from 'node:net'
 import type { Socket } from 'node:net'
 import { duplexPair, Readable } from 'node:stream'
@@ -37,7 +37,8 @@ export async function loopbackClient(t: TestContext): Promise<typeof fetch> {
     const server = listeners.get(Number(url.port))
     if (!server || url.hostname !== '127.0.0.1') throw new Error('Unknown loopback listener')
     return new Promise<Response>((resolve, reject) => {
-      const req = get(url, {
+      const req = request(url, {
+        method: init?.method ?? 'GET',
         signal: init?.signal ?? undefined,
         headers: Object.fromEntries(new Headers(init?.headers).entries()),
         createConnection: () => {
@@ -55,6 +56,8 @@ export async function loopbackClient(t: TestContext): Promise<typeof fetch> {
         }))
       })
       req.on('error', reject)
+      if (init?.body != null && typeof init.body !== 'string') throw Error('Expected a string HTTP body in loopback fixture')
+      req.end(init?.body ?? undefined)
     })
   }
 }

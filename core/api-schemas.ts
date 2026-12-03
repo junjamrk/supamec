@@ -60,3 +60,18 @@ export const responseSchemas = {
   health: healthResponse, conversations: conversationsResponse, messages: messagesResponse, entity: entityResponse,
   observations: observationsResponse, ledger: ledgerResponse, status: statusResponse, events: eventSchema, error: errorResponse,
 }
+
+export const knowledgeVersionResponse = z.object({
+  id: z.string(), revision: z.number().int().positive().safe(), project: z.string(), subject: z.string(),
+  value: z.string(), validFrom: tick, validTo: tick.nullable(), recordedAt: tick,
+  source: z.object({kind:z.enum(['document','message','observation']), ref:z.string(), version:z.string(), anchor:z.string()}),
+})
+export const personalKnowledgeResponse = z.object({
+  version: knowledgeVersionResponse, valueKind: z.enum(['duration_ms','text','mixed']), previousRevision: z.number().int().positive().safe().nullable(), currentRevision: z.number().int().positive().safe().nullable(), canEdit: z.boolean(),
+})
+export const personalCorrectionRequest = z.object({
+  requestId: z.string().uuid().transform(id => id.toLowerCase()), baseRevision: z.number().int().positive().safe(), value: z.string().min(1).max(4096),
+}).strict()
+export const personalCorrectionResponse = z.object({
+  version: knowledgeVersionResponse, impact: z.object({ watches:refs, decisions:z.array(z.number().int().positive()), drafts:refs }),
+})

@@ -2,9 +2,10 @@ import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { VirtualClock } from '../clock.ts'
+import { SystemClock, type Clock } from '../clock.ts'
 import { createEngine } from '../engine.ts'
 import { Store } from '../storage/store.ts'
+import type { PersonalPolicy } from '../personal-agent.ts'
 import type { Claim } from '../knowledge/select.ts'
 
 const owner = 'fixture-engineer'
@@ -20,6 +21,9 @@ function canRead(claim: Claim): boolean {
   return claim.owner === owner && claim.project === project && claim.readers.includes(owner)
 }
 
+const policy: PersonalPolicy = { knowledgeEnabled: true, canRead,
+  settings: () => ({ version: 'fixture-private-v1', privateEnabled: true }), readSource: async () => null }
+
 async function seed(path: string) {
   const store = new Store(path)
   try {
@@ -32,8 +36,7 @@ async function seed(path: string) {
     store.personal.observe({ owner, project, entity, ref: observed, observedAt: now,
       recordedAt: now, checkedAt: null, freshUntil: now + 300_000, closed: false,
       measures: { 'quality.signed': true, 'quality.role': 'reviewer' } })
-    await store.personal.run(owner, now, { knowledgeEnabled: true, canRead,
-      settings: () => ({ version: 'fixture-private-v1', privateEnabled: true }), readSource: async () => null })
+    await store.personal.run(owner, now, policy)
     const page = store.personal.inbox.page(owner)
     if (page.items.length !== 1 || !page.items[0]!.evidenceRefs.includes(observed)) throw Error('Synthetic handoff did not yield its private notice')
   } finally { store.close() }
@@ -53,8 +56,14 @@ async function main() {
   if (!token?.trim()) throw Error('The launcher must supply AIU_CORE_TOKEN in the environment')
   const dir = mkdtempSync(join(tmpdir(), 'aiu-personal-fixture-'))
   const path = join(dir, 'core.sqlite')
+  const wall = new SystemClock(), started = performance.now()
+  const clock: Clock = {
+    now: () => new Date(now + Math.floor(performance.now() - started)),
+    schedule: (delay, task) => wall.schedule(delay, task),
+  }
   const engine = createEngine({ connectors: {}, capabilities: [], dbPath: path, apiPort: port,
-    clock: new VirtualClock(new Date(now)), personalAccess: {
+    clock, personalWorker: {owner,policy}, personalAccess: {
+      knowledge: {canRead, canCorrect:canRead, canViewWatch:id => id === 'fixture/track-signoff'},
       owner, token, canView: (decision, evidence) => decision.owner === owner && decision.project === project &&
         evidence.claims.every(canRead) && evidence.observation?.owner === owner && evidence.observation.project === project,
     } })
