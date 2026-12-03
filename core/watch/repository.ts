@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { decideWatch, type Trigger, type Watch, type WatchDecision, type WatchInput } from './decide.ts'
 
 export const watchMigration = {
-  id: '009-watch', dependsOn: ['001-core'], sql: `
+  id: '009-watch', dependsOn: ['008-knowledge'], sql: `
     CREATE TABLE watches (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, project TEXT NOT NULL, data TEXT NOT NULL,
       generation INTEGER NOT NULL DEFAULT 0, changed_at INTEGER
@@ -123,6 +123,13 @@ export class WatchRepository {
       }
       return { ...result, id, generation: job.generation }
     })
+  }
+
+  byId(owner: string, id: number): SavedDecision | null {
+    if (!Number.isSafeInteger(id)) return null
+    const row = this.db.prepare(`SELECT d.id,d.generation,d.data FROM decisions d JOIN watches w ON d.watch_id=w.id
+      WHERE d.id=? AND w.owner=?`).get(id,owner)
+    return row ? { ...JSON.parse(String(row.data)) as WatchDecision, id:Number(row.id), generation:Number(row.generation) } : null
   }
 
   decisionAt(watchId: string, asOf: number): SavedDecision | null {

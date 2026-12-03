@@ -43,6 +43,19 @@ export const eventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('connector.status'), data: connectorStatus }),
 ])
 export type ApiEvent = z.infer<typeof eventSchema>
+const refs = z.array(z.string())
+const tick = z.number().int().safe()
+export const personalDecisionResponse = z.object({
+  id:z.number().int().positive(), watchId:z.string(), owner:z.string(), project:z.string(), generation:z.number().int(),
+  choice:z.enum(['silent','wait','verify','digest','remind_owner']), reason:z.string(), at:tick.optional(),
+  asOf:tick, nextCheckAt:tick.nullable(), policyVersion:z.string(), triggerRef:z.string(), evidenceRefs:refs, knowledgeRefs:refs,
+})
+export const personalInboxResponse = z.object({
+  items:z.array(z.object({id:z.string(), owner:z.string(), watchId:z.string(), project:z.string(), decisionId:z.number().int().positive(),
+    generation:z.number().int(), obligationId:z.string().nullable(), channel:z.literal('private-inbox'), level:z.literal('watch'),
+    deliveredAt:tick, dedupeKey:z.string(), reason:z.string(), evidenceRefs:refs, knowledgeRefs:refs})),
+  nextCursor:z.string().nullable(), hasMore:z.boolean(),
+})
 export const responseSchemas = {
   health: healthResponse, conversations: conversationsResponse, messages: messagesResponse, entity: entityResponse,
   observations: observationsResponse, ledger: ledgerResponse, status: statusResponse, events: eventSchema, error: errorResponse,

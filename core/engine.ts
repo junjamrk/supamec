@@ -1,6 +1,7 @@
 import type { ApiEvent } from './api-schemas.ts'
 import { Capabilities } from './capabilities.ts'
 import { createApi } from './http.ts'
+import type { PersonalAccess } from './personal-api.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
 import { SourceRunner } from './sources.ts'
 import { Store } from './storage/store.ts'
@@ -11,6 +12,7 @@ export interface EngineOptions {
   capabilities: Capability[]
   clock: Clock
   dbPath: string
+  personalAccess?: PersonalAccess
   apiPort: number
 }
 export function createEngine(options: EngineOptions) {
@@ -33,7 +35,7 @@ export function createEngine(options: EngineOptions) {
     }
     try {
       caps = new Capabilities(options.capabilities, options.clock, store, publish)
-      api = createApi(store, sources, caps, options.clock)
+      api = createApi(store, sources, caps, options.clock, options.personalAccess)
       await Promise.all([caps.start(), ...sources.map(source => source.start())])
       return await api.listen(options.apiPort)
     } catch (error) { await shutdown(); shutdown = undefined; throw error }

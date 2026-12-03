@@ -39,6 +39,7 @@ export async function loopbackClient(t: TestContext): Promise<typeof fetch> {
     return new Promise<Response>((resolve, reject) => {
       const req = get(url, {
         signal: init?.signal ?? undefined,
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
         createConnection: () => {
           const [client, peer] = duplexPair()
           server.emit('connection', peer)

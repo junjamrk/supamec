@@ -5,6 +5,7 @@ import { plainText } from '../domain.ts'
 import type { Gap } from '../ports.ts'
 import type { CapabilityResult } from '../api-schemas.ts'
 import { migrate } from './migrate.ts'
+import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
 
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
 type Recorded = Observation & { id: number, recorded_at: string }
@@ -12,9 +13,10 @@ type Success = Extract<Observation, { status: 'ok' }>
 
 export class Store {
   private db: DatabaseSync
+  readonly personal: PersonalAgent
   constructor(path: string) {
     this.db = new DatabaseSync(path)
-    try { migrate(this.db) } catch (error) { this.db.close(); throw error }
+    try { migrate(this.db, personalMigrations); this.personal = new PersonalAgent(this.db) } catch (error) { this.db.close(); throw error }
   }
   close() { this.db.close() }
   transaction<T>(body: () => T): T {

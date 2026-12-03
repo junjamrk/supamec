@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { readPersonalResource, type PersonalAccess } from './personal-api.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { eventSchema, responseSchemas as schema } from './api-schemas.ts'
@@ -24,7 +25,7 @@ function frame(event: ApiEvent) {
   return `event: ${safe.type}\ndata: ${JSON.stringify(safe.data)}\n\n`
 }
 
-export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock) {
+export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess) {
   const clients = new Set<ServerResponse>()
   const active = new Set<Promise<void>>()
   async function route(req: IncomingMessage, res: ServerResponse) {
@@ -32,6 +33,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const path = url.pathname.split('/').map(decode)
     if (req.method !== 'GET') return json(res, schema.error, { error: 'Method not allowed' }, 405)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
+    if (readPersonalResource(req, res, path, url, store.personal, personal)) return
     if (path.length === 3) {
       switch (path[2]) {
         case 'health': return json(res, schema.health, { ok: true })
