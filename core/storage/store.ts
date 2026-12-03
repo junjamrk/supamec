@@ -85,12 +85,12 @@ export class Store {
     for (const gap of gaps) this.gap(source, stream, gap, at)
   }
   gapWindowsBefore(source: string, stream: Ref, before: string): { from: string, to: string }[] {
-    const rows = this.db.prepare(`SELECT occurred_at, until_at FROM gaps
-      WHERE connector=? AND stream=? AND occurred_at<? ORDER BY occurred_at`).all(source, stream, before)
     const last = new Date(Date.parse(before) - 1).toISOString()
+    const rows = this.db.prepare(`SELECT occurred_at AS "from", min(until_at, ?) AS "to" FROM gaps
+      WHERE connector=? AND stream=? AND occurred_at<? ORDER BY occurred_at`)
+      .all(last, source, stream, before) as { from: string, to: string }[]
     const windows: { from: string, to: string }[] = []
-    for (const row of rows) {
-      const from = String(row.occurred_at), to = String(row.until_at) < last ? String(row.until_at) : last
+    for (const { from, to } of rows) {
       const previous = windows.at(-1)
       if (previous && from <= previous.to) {
         if (previous.to < to) previous.to = to

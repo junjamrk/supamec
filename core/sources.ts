@@ -109,14 +109,10 @@ export class SourceRunner {
     if (history === 'none') {
       this.store.transaction(() => this.store.finishPage(this.name, canonical,
         [{ from, to: until, reason: 'history unavailable' }], until, undefined, until, from))
-      return
+      return []
     }
     await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined })
-    // The forward scan covers the overlap. Retry only still-missing, older intervals on this stream.
-    for (const gap of this.store.gapWindowsBefore(this.name, canonical, from)) {
-      if (this.stopped) return
-      await this.scan(canonical, gap.from, gap.to)
-    }
+    return this.store.gapWindowsBefore(this.name, canonical, from)
   }
   private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }) {
     const reported = new Map<string, Gap>()
@@ -180,9 +176,16 @@ export class SourceRunner {
       for (const alias of result.items) streams.add(await this.register(alias))
       page = result.next
     } while (page && !this.stopped)
+    const repairs: { stream: Ref, from: string, to: string }[] = []
     for (const stream of streams) {
       if (this.stopped) return
-      await this.backfill(stream, until)
+      const olderGaps = await this.backfill(stream, until)
+      for (const gap of olderGaps) repairs.push({ stream, ...gap })
+    }
+    // Refresh every forward checkpoint before retrying older holes on their respective streams.
+    for (const gap of repairs) {
+      if (this.stopped) return
+      await this.scan(gap.stream, gap.from, gap.to)
     }
     // Drain in receive order. New pushes stay buffered across awaits until the handover.
     for (const row of session.buffer!) {
