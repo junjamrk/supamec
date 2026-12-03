@@ -1,11 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { knowledgeMigration, KnowledgeRepository } from './knowledge/repository.ts'
 import type { Claim } from './knowledge/select.ts'
 import { DraftRepository, intentMigration } from './intents/drafts.ts'
 import { notificationMigration, OwnerInbox } from './notifications/inbox.ts'
 import { watchMigration, WatchRepository, type SavedDecision } from './watch/repository.ts'
-import type { Watch, WatchInput, SourceSnapshot } from './watch/decide.ts'
+import { decideWatch, type Watch, type WatchInput, type SourceSnapshot } from './watch/decide.ts'
 
 export const personalMigrations = [intentMigration, notificationMigration, knowledgeMigration, watchMigration, {
   id: '009-watch-inputs', dependsOn: [knowledgeMigration.id, watchMigration.id], sql: `
@@ -13,6 +14,15 @@ export const personalMigrations = [intentMigration, notificationMigration, knowl
       observed_at INTEGER NOT NULL,recorded_at INTEGER NOT NULL,data TEXT NOT NULL, PRIMARY KEY(owner,project,entity,ref,recorded_at));
     CREATE INDEX watch_observation_time ON watch_observations(owner,project,entity,observed_at DESC,recorded_at DESC);
     CREATE TABLE decision_inputs(decision_id INTEGER PRIMARY KEY REFERENCES decisions(id),owner TEXT NOT NULL,data TEXT NOT NULL);`,
+}, {
+  id: '010-knowledge-boundaries', dependsOn: [knowledgeMigration.id], sql: `
+    CREATE TABLE knowledge_boundaries(owner TEXT NOT NULL, project TEXT NOT NULL, subject TEXT NOT NULL, boundary_at INTEGER NOT NULL,
+      PRIMARY KEY(owner,project,subject,boundary_at));
+    CREATE INDEX knowledge_boundaries_due ON knowledge_boundaries(owner,boundary_at);
+    INSERT OR IGNORE INTO knowledge_boundaries SELECT owner,project,subject,json_extract(data,'$.validFrom') FROM knowledge_claims
+      WHERE json_extract(data,'$.validFrom')>recorded_at AND json_extract(data,'$.status')!='candidate';
+    INSERT OR IGNORE INTO knowledge_boundaries SELECT owner,project,subject,json_extract(data,'$.validTo') FROM knowledge_claims
+      WHERE json_extract(data,'$.validTo')>recorded_at AND json_extract(data,'$.status')!='candidate';`,
 }]
 export interface PersonalPolicy {
   knowledgeEnabled: boolean
@@ -29,6 +39,7 @@ export class PersonalAgent {
   readonly watches: WatchRepository
   readonly drafts: DraftRepository
   readonly inbox: OwnerInbox
+  private listeners = new Set<() => void>()
   private db: DatabaseSync
   constructor(db: DatabaseSync) {
     this.db = db
@@ -36,6 +47,41 @@ export class PersonalAgent {
     this.watches = new WatchRepository(db)
     this.inbox = new OwnerInbox(db)
     this.drafts = new DraftRepository(db)
+  }
+  onWorkCommitted(listener: () => void) {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+  private notify() {
+    if (this.listeners.size) queueMicrotask(() => { for (const listener of this.listeners) listener() })
+  }
+  nextWakeAt(owner: string): number | null {
+    const row = this.db.prepare(`SELECT min(at) AS at FROM (
+      SELECT MIN(j.run_at) AS at FROM wake_jobs j JOIN watches w ON w.id=j.watch_id WHERE w.owner=? AND j.status='pending'
+      UNION ALL SELECT MIN(d.as_of) FROM watch_owner_outputs o JOIN decisions d ON d.id=o.decision_id JOIN watches w ON w.id=o.watch_id
+        WHERE w.owner=? AND w.generation=o.generation AND o.status='pending'
+      UNION ALL SELECT MIN(boundary_at) FROM knowledge_boundaries WHERE owner=?)`).get(owner,owner,owner)
+    return row?.at == null ? null : Number(row.at)
+  }
+  private activateBoundaries(owner: string, at: number) {
+    this.write(() => {
+      const rows = this.db.prepare(`SELECT project,subject,boundary_at FROM knowledge_boundaries WHERE owner=? AND boundary_at<=?
+        ORDER BY boundary_at,project,subject`).all(owner,at)
+      for (const row of rows) {
+        const boundary = Number(row.boundary_at), project = String(row.project), subject = String(row.subject)
+        const scope = {owner,reader:owner,project,subject,asOf:at,validAt:boundary}
+        const previous = this.knowledge.select({...scope, validAt:boundary-1}).map(revisionRef)
+        const active = this.knowledge.select(scope).map(revisionRef)
+        if (!isDeepStrictEqual(active,previous)) {
+          for (const old of previous) if (!active.includes(old)) this.drafts.invalidateKnowledge(owner,project,old,at)
+          for (const id of this.watches.affected(owner,project,'subject',subject)) {
+            this.watches.enqueue(id, 'knowledge-boundary/'+boundary, at, 'correction')
+          }
+        }
+        this.db.prepare('DELETE FROM knowledge_boundaries WHERE owner=? AND project=? AND subject=? AND boundary_at=?')
+          .run(owner,project,subject,boundary)
+      }
+    })
   }
   private write<T>(action: () => T): T {
     this.db.exec('SAVEPOINT personal_turn')
@@ -49,16 +95,30 @@ export class PersonalAgent {
     const row = this.db.prepare('SELECT data FROM watches WHERE id=?').get(id)
     return row ? JSON.parse(String(row.data)) as Watch : undefined
   }
-  signal(watchId: string, ref: string, at: number) { return this.watches.enqueue(watchId, ref, at) }
+  signal(watchId: string, ref: string, at: number) {
+    const added = this.watches.enqueue(watchId,ref,at)
+    if (added) this.notify()
+    return added
+  }
   remember(input: Omit<Claim,'recordedAt'>, at: number) {
     return this.write(() => {
+      const scope = { owner:input.owner, reader:input.owner, project:input.project, subject:input.subject, asOf:at, validAt:at }
+      const before = this.knowledge.select(scope)
       const saved = this.knowledge.append(input, at)
       if (saved.added && saved.claim.status !== 'candidate') {
-        if (saved.claim.supersedes !== null) this.drafts.invalidateKnowledge(input.owner, input.project, `${input.id}@${saved.claim.supersedes}`, at)
+        for (const boundary of [input.validFrom,input.validTo]) {
+          if (boundary !== null && boundary > at) this.db.prepare('INSERT OR IGNORE INTO knowledge_boundaries VALUES(?,?,?,?)')
+            .run(input.owner,input.project,input.subject,boundary)
+        }
+        const active = new Set(this.knowledge.select(scope).map(revisionRef))
+        for (const previous of before) {
+          if (!active.has(revisionRef(previous))) this.drafts.invalidateKnowledge(input.owner, input.project, revisionRef(previous), at)
+        }
         for (const id of this.watches.affected(input.owner, input.project, 'subject', input.subject)) {
           this.watches.enqueue(id, revisionRef(saved.claim), at, 'correction')
         }
       }
+      if (saved.added) this.notify()
       return saved
     })
   }
@@ -79,7 +139,11 @@ export class PersonalAgent {
   observe(snapshot: SourceSnapshot) {
     this.write(() => {
       if (!this.persistSnapshot(snapshot)) return
-      for (const id of this.watches.affected(snapshot.owner,snapshot.project,'entity',snapshot.entity)) this.signal(id,snapshot.ref,snapshot.recordedAt)
+      // Preserve the business times and declared measure values, dropping transport receipt time only.
+      const payload = [snapshot.ref,snapshot.observedAt,snapshot.freshUntil,snapshot.closed,
+        Object.keys(snapshot.measures).sort().map(k => [k,snapshot.measures[k]])]
+      const version = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+      for (const id of this.watches.affected(snapshot.owner,snapshot.project,'entity',snapshot.entity)) this.signal(id,`observation/${version}`,snapshot.recordedAt)
     })
   }
   private latest(watch: Watch, at: number): SourceSnapshot | null {
@@ -93,25 +157,30 @@ export class PersonalAgent {
   }
   private claims(watch: Watch, at: number, policy: PersonalPolicy) {
     if (!policy.knowledgeEnabled) return []
-    return this.knowledge.select({ owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at })
-      .filter(claim => policy.canRead(claim))
+    return this.knowledge.select({ owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at }, policy.canRead)
   }
-  async run(owner: string, at: number, policy: PersonalPolicy) {
+  private input(watch: Watch, at: number, policy: PersonalPolicy, claims: readonly Claim[], observation: SourceSnapshot | null): WatchInput {
+    return { asOf: at, observation, policy: policy.settings(watch), retryAfterMs: 300_000,
+      claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
+  }
+  async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at) {
+    this.activateBoundaries(owner, at)
     for (const job of this.watches.ready(at)) {
       const watch = this.watch(job.watchId)
       if (!watch || watch.owner !== owner) continue
       let read: SourceSnapshot | null = null
       if (job.kind === 'due' || job.kind === 'verify') {
         try { read = await policy.readSource(watch, at) } catch { /* An unavailable source remains eligible for bounded retry. */ }
+        at = Math.max(at,now())
+        this.activateBoundaries(owner,at)
         if (read && (read.owner !== owner || read.project !== watch.project || read.entity !== watch.entity ||
-          read.recordedAt > at || read.checkedAt !== at)) read = null
+          read.recordedAt > at || read.checkedAt === null || read.checkedAt < job.at || read.checkedAt > at)) read = null
       }
       this.write(() => {
         // Re-read scoped knowledge after the asynchronous lookup. The queue generation is checked inside commit.
         const claims = this.claims(watch, at, policy)
         const observation = read ?? this.latest(watch, at)
-        const result = this.watches.commit(job, { asOf: at, observation, policy: policy.settings(watch), retryAfterMs: 300_000,
-          claims: claims.map(c => ({...c, revisionRef:revisionRef(c), value:watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value})) })
+        const result = this.watches.commit(job, this.input(watch, at, policy, claims, observation))
         if (!result) return
         if (read) this.persistSnapshot(read)
         // Trace the actual inputs read by the policy. A closed observation may end the Watch without consuming any claim.
@@ -119,15 +188,19 @@ export class PersonalAgent {
         this.db.prepare('INSERT INTO decision_inputs VALUES(?,?,?)').run(result.id,owner,JSON.stringify(trace))
       })
     }
+    at = Math.max(at,now())
+    this.activateBoundaries(owner,at)
     for (const task of this.watches.pendingOwnerNotifications()) {
       if (task.owner !== owner) continue
       this.inbox.deliver(owner, task, at, (decision: SavedDecision) => {
         const watch = this.watch(decision.watchId)
         if (!watch || watch.owner !== owner) return false
-        const settings = policy.settings(watch)
-        if (!settings.privateEnabled || settings.digestOnly || (settings.quietUntil !== undefined && settings.quietUntil > at) || settings.version !== decision.policyVersion) return false
-        const visible = this.claims(watch,at,policy).map(revisionRef)
-        return decision.knowledgeRefs.length > 0 && decision.knowledgeRefs.every(id => visible.includes(id))
+        const check = decideWatch(watch, this.input(watch, at, policy, this.claims(watch, at, policy), this.latest(watch, at)),
+          { kind:'change', ref:decision.triggerRef, at })
+        const eligible = check.choice === 'remind_owner' && check.policyVersion === decision.policyVersion &&
+          isDeepStrictEqual(check.knowledgeRefs, decision.knowledgeRefs) && isDeepStrictEqual(check.evidenceRefs, decision.evidenceRefs)
+        if (!eligible) this.signal(watch.id, `delivery-recheck/${decision.id}`, at)
+        return eligible
       })
     }
   }

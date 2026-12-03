@@ -2,23 +2,90 @@ import type { ApiEvent } from './api-schemas.ts'
 import { Capabilities } from './capabilities.ts'
 import { createApi } from './http.ts'
 import type { PersonalAccess } from './personal-api.ts'
+import type { PersonalAgent, PersonalPolicy } from './personal-agent.ts'
+import type { Claim } from './knowledge/select.ts'
+import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
 import { SourceRunner } from './sources.ts'
 import { Store } from './storage/store.ts'
 
 export { freshnessOf } from './capabilities.ts'
+interface PersonalWorkerOptions {
+  owner: string
+  policy: PersonalPolicy
+  onError?: (error: unknown) => void
+}
 export interface EngineOptions {
   connectors: Record<string, UserSessionConnector>
   capabilities: Capability[]
   clock: Clock
   dbPath: string
   personalAccess?: PersonalAccess
+  personalWorker?: PersonalWorkerOptions
   apiPort: number
 }
+
+function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions) {
+  let stopped = false
+  let unsubscribe: (() => void) | undefined
+  let cancel: (() => void) | undefined
+  let scheduledAt: number | undefined
+  let running: Promise<void> | undefined
+  let retryAt = -Infinity
+  const now = () => clock.now().getTime()
+
+  function arm() {
+    if (stopped || running) return
+    const due = agent.nextWakeAt(options.owner)
+    const current = now()
+    // Node timers can wait at most a signed 32-bit millisecond interval.
+    const at = due === null ? undefined : Math.min(current + 2_147_483_647, Math.max(current, due, retryAt))
+    if (at === scheduledAt) return
+    cancel?.()
+    scheduledAt = at
+    cancel = at === undefined ? undefined : clock.schedule(at - current, async () => {
+      scheduledAt = undefined
+      cancel = undefined
+      await consume()
+    })
+  }
+  function consume(): Promise<void> {
+    if (running) return running
+    if (stopped) return Promise.resolve()
+    const at = now(), due = agent.nextWakeAt(options.owner)
+    if (due === null || due > at || at < retryAt) {
+      arm()
+      return Promise.resolve()
+    }
+    running = Promise.resolve().then(() => agent.run(options.owner, at, options.policy, now))
+      .catch((error: unknown) => {
+        retryAt = now() + 5_000
+        if (options.onError) options.onError(error)
+        else console.error('Personal Watch worker failed', error)
+      }).finally(() => { running = undefined; arm() })
+    return running
+  }
+  return {
+    start() { unsubscribe = agent.onWorkCommitted(arm); return consume() },
+    async stop() {
+      stopped = true
+      unsubscribe?.()
+      cancel?.()
+      await running
+    },
+  }
+}
+
 export function createEngine(options: EngineOptions) {
   let starting: Promise<string> | undefined
   let stopping: Promise<void> | undefined
   let shutdown: (() => Promise<void>) | undefined
+  let activePersonal: PersonalAgent | undefined
+  function personal(owner?: string) {
+    if (!activePersonal || stopping || !options.personalWorker) throw Error('Personal worker is not running')
+    if (owner !== undefined && owner !== options.personalWorker.owner) throw Error('Unexpected personal input owner')
+    return activePersonal
+  }
 
   async function boot() {
     const store = new Store(options.dbPath)
@@ -27,20 +94,40 @@ export function createEngine(options: EngineOptions) {
     const sources = Object.entries(options.connectors)
       .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish))
     let caps: Capabilities | undefined
+    const worker = options.personalWorker && personalScheduler(store.personal, options.clock, options.personalWorker)
     shutdown = async () => {
+      activePersonal = undefined
       try {
-        await api?.close()
-        await Promise.all([...sources.map(source => source.stop()), caps?.stop()])
+        try { await worker?.stop() } finally {
+          await api?.close()
+          await Promise.all([...sources.map(source => source.stop()), caps?.stop()])
+        }
       } finally { store.close() }
     }
     try {
       caps = new Capabilities(options.capabilities, options.clock, store, publish)
       api = createApi(store, sources, caps, options.clock, options.personalAccess)
-      await Promise.all([caps.start(), ...sources.map(source => source.start())])
-      return await api.listen(options.apiPort)
+      await Promise.all([caps.start(), ...sources.map(source => source.start()), worker?.start()])
+      const address = await api.listen(options.apiPort)
+      if (worker) activePersonal = store.personal
+      return address
     } catch (error) { await shutdown(); shutdown = undefined; throw error }
   }
   return {
+    // Local trusted adapters supply normalized, verified inputs. A pushed observation is
+    // stamped on receipt. Only the worker's readSource port can produce a checked read.
+    personalInputs: {
+      create(watch: Watch) { personal(watch.owner).create(watch, options.clock.now().getTime()) },
+      remember(claim: Omit<Claim, 'recordedAt'>) { return personal(claim.owner).remember(claim, options.clock.now().getTime()) },
+      observe(snapshot: Omit<SourceSnapshot, 'recordedAt' | 'checkedAt'>) {
+        personal(snapshot.owner).observe({ ...snapshot, recordedAt: options.clock.now().getTime(), checkedAt: null })
+      },
+      signal(watchId: string, ref: string) {
+        const agent = personal()
+        if (agent.watch(watchId)?.owner !== options.personalWorker?.owner) throw Error('Unknown personal watch')
+        return agent.signal(watchId, ref, options.clock.now().getTime())
+      },
+    },
     start(): Promise<string> {
       if (stopping) return stopping.then(() => this.start())
       starting ??= boot().catch(error => { starting = undefined; throw error })
