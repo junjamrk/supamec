@@ -54,6 +54,11 @@ struct KnowledgeCorrectionEditor: View {
   let english: Bool
   let onSubmit: (String) -> Void
   let isSaving: Bool
+  var documentState: String? = nil
+  var excerpt: DocumentExcerpt? = nil
+  var visibleExcerpt: DocumentExcerpt? = nil
+  var checkingExcerpt = false
+  var toggleExcerpt: () -> Void = {}
   @State private var mode: Mode = .viewing
   @State private var draft = ""
   @State private var unit = DurationUnit.hours
@@ -80,6 +85,12 @@ struct KnowledgeCorrectionEditor: View {
       .formatted(.dateTime.year().month().day().hour().minute().locale(language))
   }
   private var sourceID: String { version.source.ref + " · " + version.source.version + " · " + version.source.anchor }
+  static func displayedRevision(_ id: String) -> String {
+    if [40, 64].contains(id.utf8.count), id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+      return String(id.prefix(12))
+    }
+    return id
+  }
 
   private func fact(_ title: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 3) {
@@ -107,12 +118,41 @@ struct KnowledgeCorrectionEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       fact(t("项目与事项", "Project and subject"), version.project + " · " + version.subject)
-      fact(t("此版本的约定", "Agreement in this revision"), display(version.value))
+      switch documentState {
+      case "ambiguous": fact(t("此版本的约定","Agreement in this revision"),t("条款待核对，已暂停采用","Unclear wording. This agreement is on hold."))
+      case "absent": fact(t("此版本的约定","Agreement in this revision"),t("此版本已移除约定","This version removed the agreement."))
+      case "candidate": fact(t("待核对的条款","Candidate agreement"),display(version.value))
+      default: fact(t("此版本的约定", "Agreement in this revision"),display(version.value))
+      }
       if version.source.kind == "observation" && version.source.ref == "host:owner-correction" {
         fact(t("来源", "Source"), t("本人确认的更正", "Owner-confirmed correction"))
         DisclosureGroup(t("来源标识", "Source reference")) {
           Text(verbatim: sourceID).font(Theme.font(12)).foregroundStyle(Theme.muted).textSelection(.enabled)
         }.font(Theme.font(12))
+      } else if let excerpt {
+        fact(t("来源", "Source"), version.source.ref)
+        Button(action: toggleExcerpt) {
+          Label(t("查看文档原文", "Document excerpt"), systemImage: visibleExcerpt == nil ? "chevron.forward" : "chevron.down")
+            .font(Theme.font(13, .semibold)).foregroundStyle(Theme.agent)
+        }.buttonStyle(.plain)
+          .accessibilityValue(visibleExcerpt == nil ? t("已折叠","Collapsed") : t("已展开","Expanded"))
+        if checkingExcerpt { ProgressView().controlSize(.small) }
+        if let passage = visibleExcerpt {
+          VStack(alignment: .leading, spacing: 5) {
+            Text(verbatim: passage.heading + " · " + excerpt.lineRange(english: english))
+              .font(Theme.font(12, .semibold)).foregroundStyle(Theme.muted)
+            Text(verbatim: passage.text).font(Theme.font(14)).foregroundStyle(Theme.ink)
+            Text(verbatim: t("版本 · ", "Version · ") + Self.displayedRevision(version.source.version)).font(Theme.font(12)).foregroundStyle(Theme.muted)
+              .help(version.source.version)
+              .accessibilityLabel(t("文档版本","Document version") + " " + version.source.version)
+              .contextMenu {
+                Button(t("复制完整版本号","Copy full revision")) {
+                  NSPasteboard.general.clearContents()
+                  NSPasteboard.general.setString(version.source.version,forType:.string)
+                }
+              }
+          }.frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
       } else {
         fact(t("来源", "Source"), sourceID)
       }

@@ -5,6 +5,7 @@ import Testing
 private final class KnowledgeService: URLProtocol, @unchecked Sendable {
   private static let lock = NSLock()
   private static var posts: [Int: [[String: Any]]] = [:]
+  private static var gets: [Int: Int] = [:]
   static func writes(_ port: Int) -> [[String: Any]] { lock.withLock { posts[port] ?? [] } }
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -26,6 +27,14 @@ private final class KnowledgeService: URLProtocol, @unchecked Sendable {
     guard encoded == path || encoded == path + "/revisions" else { reply(404); return }
     if request.httpMethod == "GET" {
       guard url.query == "revision=1" || url.query == nil else { reply(404); return }
+      if port == 21504 || port == 21505 {
+        let count = Self.lock.withLock { Self.gets[port,default:0] += 1; return Self.gets[port]! }
+        if count > 2 { reply(403); return }
+        var item = version
+        item["source"] = ["kind":"document","ref":"doc/A","version":"commit-1","anchor":"L5-L5"]
+        let excerpt: [String:Any] = ["heading":"灰度观察","text":"观察期为 48 小时。","startLine":5,"endLine":port == 21504 ? 5 : 2]
+        reply(200,["version":item,"canEdit":false,"valueKind":"duration_ms","currentRevision":1,"excerpt":excerpt]); return
+      }
       reply(200,["version":version,"canEdit":true,"valueKind":"duration_ms","currentRevision":1,"previousRevision":NSNull()]); return
     }
     guard encoded == path + "/revisions", request.httpMethod == "POST",
@@ -51,6 +60,24 @@ private final class KnowledgeService: URLProtocol, @unchecked Sendable {
     newVersion["value"] = body["value"]
     reply(200,["version":newVersion,"impact":["watches":["watch-A"],"drafts":[],"decisions":[42]]])
   }
+}
+
+@MainActor @Test func documentDisclosureChecksTheCitedRevisionAgainAndDropsRevokedPassages() async throws {
+  #expect(KnowledgeCorrectionEditor.displayedRevision(String(repeating:"1234abcd",count:5)) == "1234abcd1234")
+  #expect(KnowledgeCorrectionEditor.displayedRevision("signed-release-7") == "signed-release-7")
+  let model = try inspection(21504)
+  await model.load()
+  #expect(model.visibleExcerpt == nil && model.detail?.excerpt?.startLine == 5)
+  await model.toggleExcerpt()
+  #expect(model.visibleExcerpt?.text == "观察期为 48 小时。")
+  #expect(model.visibleExcerpt?.lineRange(english:false) == "第 5 行")
+  model.hideExcerpt()
+  #expect(model.visibleExcerpt == nil)
+  await model.toggleExcerpt()
+  #expect(model.visibleExcerpt == nil && model.detail == nil && model.error == .forbidden)
+  let invalid = try inspection(21505)
+  await invalid.load()
+  #expect(invalid.detail == nil && invalid.error == .badResponse)
 }
 
 @MainActor private func inspection(_ port: Int) throws -> KnowledgeInspection {

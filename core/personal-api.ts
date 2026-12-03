@@ -68,7 +68,8 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
         const predecessor = record.supersedes === null ? null : core.knowledge.revision(access.owner,id,at,record.supersedes)
         const previousRevision = predecessor && canRead(predecessor) ? predecessor.revision : null
         const valueKind = core.knowledgeValueKind(record)
-        respond(res,200,personalKnowledgeResponse.parse({ version:record, valueKind, previousRevision, currentRevision:head.revision,
+        respond(res,200,personalKnowledgeResponse.parse({ version:record, ...core.knowledge.documentEdition(record.id,record.revision),
+          valueKind, previousRevision, currentRevision:head.revision,
           canEdit: valueKind !== 'mixed' && record.revision === head.revision && canCorrect(head) && head.status === 'accepted' &&
             head.validFrom <= at && (head.validTo === null || at < head.validTo) }))
         return true

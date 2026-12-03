@@ -3,13 +3,14 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { knowledgeMigration, KnowledgeRepository } from './knowledge/repository.ts'
 import type { Claim } from './knowledge/select.ts'
+import { documentMigration } from './knowledge/project-document.ts'
 import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from './knowledge/correction.ts'
 import { DraftRepository, intentMigration } from './intents/drafts.ts'
 import { notificationMigration, OwnerInbox } from './notifications/inbox.ts'
 import { watchMigration, WatchRepository, type SavedDecision } from './watch/repository.ts'
 import { decideWatch, type Watch, type WatchInput, type SourceSnapshot } from './watch/decide.ts'
 
-export const personalMigrations = [intentMigration, notificationMigration, knowledgeMigration, watchMigration, {
+export const personalMigrations = [intentMigration, notificationMigration, knowledgeMigration, watchMigration, documentMigration, {
   id: '009-watch-inputs', dependsOn: [knowledgeMigration.id, watchMigration.id], sql: `
     CREATE TABLE watch_observations(owner TEXT NOT NULL,project TEXT NOT NULL,entity TEXT NOT NULL,ref TEXT NOT NULL,
       observed_at INTEGER NOT NULL,recorded_at INTEGER NOT NULL,data TEXT NOT NULL, PRIMARY KEY(owner,project,entity,ref,recorded_at));

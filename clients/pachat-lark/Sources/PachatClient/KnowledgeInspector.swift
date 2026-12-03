@@ -3,10 +3,20 @@ import SwiftUI
 
 struct KnowledgeDetail: Decodable {
   let version: KnowledgeVersion
+  let excerpt: DocumentExcerpt?
+  let documentState: String?
   let valueKind: String
   let previousRevision: Int?
   let currentRevision: Int?
   let canEdit: Bool
+}
+struct DocumentExcerpt: Decodable, Equatable {
+  let heading, text: String
+  let startLine, endLine: Int
+  func lineRange(english: Bool) -> String {
+    if startLine == endLine { return english ? "Line \(startLine)" : "第 \(startLine) 行" }
+    return english ? "Lines \(startLine)–\(endLine)" : "第 \(startLine)–\(endLine) 行"
+  }
 }
 struct KnowledgeEdit: Encodable {
   let baseRevision: Int
@@ -44,6 +54,9 @@ final class KnowledgeInspection: ObservableObject {
   @Published private(set) var receipt: KnowledgeReceipt?
   @Published private(set) var error: CoreReadError?
   @Published private(set) var loading = false
+  @Published private(set) var visibleExcerpt: DocumentExcerpt?
+  @Published private(set) var checkingExcerpt = false
+  private var excerptGeneration = UUID()
   @Published private(set) var saving = false
   @Published private(set) var conflictedValue: String?
   private var generation = UUID()
@@ -55,6 +68,7 @@ final class KnowledgeInspection: ObservableObject {
   }
   func clear() {
     generation = UUID()
+    hideExcerpt()
     detail = nil
     error = nil
     receipt = nil
@@ -62,6 +76,32 @@ final class KnowledgeInspection: ObservableObject {
     conflictedValue = nil
     loading = false
     saving = false
+  }
+  func hideExcerpt() {
+    excerptGeneration = UUID()
+    visibleExcerpt = nil
+    checkingExcerpt = false
+  }
+  func toggleExcerpt() async {
+    guard visibleExcerpt == nil, !checkingExcerpt else { hideExcerpt(); return }
+    guard let version = detail?.version, detail?.excerpt != nil else { return }
+    hideExcerpt()
+    let turn = excerptGeneration
+    checkingExcerpt = true
+    defer { if turn == excerptGeneration { checkingExcerpt = false } }
+    do {
+      let fresh = try await api.knowledge(version.id, revision: version.revision)
+      guard turn == excerptGeneration, !Task.isCancelled else { return }
+      guard fresh.version.project == version.project, fresh.version.source == version.source else { throw CoreReadError.identityChanged }
+      detail = fresh
+      visibleExcerpt = fresh.excerpt
+      error = nil
+    } catch {
+      guard turn == excerptGeneration else { return }
+      let failure = error as? CoreReadError ?? .badResponse
+      if [.missing,.forbidden,.identityChanged].contains(failure) { clear() }
+      self.error = failure
+    }
   }
   func load(current: Bool = false, revision: Int? = nil) async {
     let proposed = current ? conflictedValue : nil
@@ -125,7 +165,9 @@ struct KnowledgeInspector: View {
           .font(Theme.font(15, .bold))
         KnowledgeCorrectionEditor(version: detail.version, valueKind: detail.valueKind, suggested: model.conflictedValue,
           canEdit: detail.canEdit && model.receipt == nil && model.error != .badStatus(409),
-          english: english, onSubmit: { value in Task { await model.save(value) } }, isSaving: model.saving)
+          english: english, onSubmit: { value in Task { await model.save(value) } }, isSaving: model.saving,
+          documentState: detail.documentState, excerpt: detail.excerpt, visibleExcerpt: model.visibleExcerpt, checkingExcerpt: model.checkingExcerpt,
+          toggleExcerpt: { Task { await model.toggleExcerpt() } })
           .id(detail.version.revision)
         if let receipt = model.receipt {
           Text(t("已保存", "Saved") + " · v" + String(receipt.version.revision)).font(Theme.font(14, .semibold))
@@ -158,5 +200,6 @@ struct KnowledgeInspector: View {
         }
       }
     }.task { await model.load() }.onDisappear { model.clear() }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in model.hideExcerpt() }
   }
 }

@@ -50,6 +50,10 @@ PACHAT_CARD_GALLERY="$PWD/clients/pachat-lark/build-gallery/Pachat Core.app/Cont
 PACHAT_CARD_PICTURES=/tmp/pachat-card-screens node --test core/test/card-source.test.ts
 ```
 
+上述卡片回放会创建临时 Git 仓库及合成的签名人，Core 对发布手册的两次提交验签。展开知识右栏的「查看文档原文」可核对章节、原始第 5 行及提交号。`card-document.png` 保存原生点击后的窗口；`card-source.json` 的 `document` 和 `counts` 记录同一签名人、来源版本与第 48、50、72 小时的实际投递数。另一个 `document-change.json` 保存等待中的同一 Watch 在收到新版前后的决定与原文。
+
+右栏显示 Git 提交号的前 12 位。悬停能查看完整提交号，使用该行的原生上下文菜单可复制完整值。
+
 ## 在原生窗口验证更正改变提醒
 
 在仓库根目录执行以下命令，传入以上步骤编译的 `--gallery` 应用。测试创建独立的本机 Core、临时 SQLite、一次性测试凭据和虚拟时钟，运行后输出 JSON 和真实窗口截图。

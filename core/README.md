@@ -55,6 +55,26 @@ finally { await engine.stop() }
 能力启动时执行首次发现。SWR 读取触发后台刷新，EXPIRED 读取等待复查。失败时保留最后查证时间和字段，`usable` 表示缓存窗口是否仍允许使用。
 四组账本已就绪。P1 可用归一化事件和带 ID 的观测生成义务，通过义务、历史与意图存储接入状态机。
 
+## 让私人 Watch 采用已选项目的文档约定
+
+将 `gitProjectDocument` 返回的来源放入 `createEngine` 的 `personalWorker.documents`。下面的 `projectDecisionPublicKeys` 返回宿主为该项目配置的签名公钥，每项由算法和 Base64 公钥两部分组成。`canReadProject` 独立检查当前账号的读取权限。Core 首次启动读取绑定版本，默认每五分钟刷新，宿主收到来源更新也可以等待 `engine.personalInputs.refreshDocuments()`。
+
+```ts
+import { gitProjectDocument } from './knowledge/git-document.ts'
+
+const agreement = gitProjectDocument({
+  repository: selectedRepository, path: '发布约定.md', refspec: 'refs/heads/main',
+  ref: 'release-handbook/发布约定.md', claimId: '发布 A/灰度观察期', project: '发布 A',
+  subject: 'rollout-period', heading: '灰度观察', field: '观察期',
+  canRead: () => canReadProject(owner, '发布 A'),
+  decisionSigners: () => projectDecisionPublicKeys('发布 A'),
+})
+```
+
+例如在 `## 灰度观察` 下写 `- 观察期：48 小时`。需要识别接件人等枚举时，可绑定 `choices: [{label:'值班同学', value:'duty-owner'}]`。来源限定为本地 Git 中的普通 UTF-8 文件，最大 1 MiB。首次选择以当前版本为准，随后沿首父历史补读，分支改写或读取失败保留原游标并交给宿主的 `onError`。本地工作区中的编辑要提交后才可被收取。
+
+Core 对实际修改该文件的提交运行 `git verify-commit`，使用本次宿主公钥列表生成只含公钥的临时 allowed-signers 文件。移出已授权公钥会重新判定该版本的资格。已有独立版本核验服务的宿主也可提供 `authority(commit)` 适配器，按确切提交返回项目决策人、代写或未采信来源。[Git 的签名信任配置](https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgsshallowedSignersFile)
+
 ## 回放包
 
 必需文件为 `conversations.json`、`participants.json`（数组）及 `changes.jsonl`（一行一条 Change）。

@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
-import { messageContextResponse, messagesResponse, personalDecisionResponse, personalInboxResponse } from '../api-schemas.ts'
+import { messageContextResponse, messagesResponse, personalDecisionResponse, personalInboxResponse, personalKnowledgeResponse } from '../api-schemas.ts'
 import type { ApiEvent } from '../api-schemas.ts'
 import { Capabilities } from '../capabilities.ts'
 import { VirtualClock } from '../clock.ts'
@@ -19,6 +19,8 @@ import { Store, type Recorded } from '../storage/store.ts'
 import type { CardWatchBinding } from '../watch/card-source.ts'
 import { projectObservation, recognizeCard } from '../watch/card-input.ts'
 import { loopbackClient } from './loopback.ts'
+import { fixtureDocument } from './document-fixture.ts'
+import type { ProjectDocument } from '../knowledge/project-document.ts'
 
 const hour = 3_600_000, start = Date.parse('2031-03-01T00:00:00Z')
 const tenant = 'synthetic', owner = 'alice', project = '发布 A', knowledgeRef = '灰度观察期@1'
@@ -101,7 +103,7 @@ it('keeps personal lookups out of shared SSE, entity history and discovery even 
 })
 
 async function scenario(t: TestContext, request: typeof fetch, hours: number, live: boolean,
-  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof binding.sessionOwner, contextHistory?: boolean} = {}) {
+  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof binding.sessionOwner, contextHistory?: boolean,document?:ProjectDocument} = {}) {
   const fixture = mkdtempSync(join(tmpdir(),'card-source-')), dbPath = join(fixture,'archive.sqlite')
   const arrival = start + 48 * hour - 2000
   const first = card('first',arrival), duplicate = card('same-entity',arrival + 500)
@@ -150,7 +152,7 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
     engine = createEngine({dbPath,clock,apiPort:0,capabilities:[],connectors:{cards:connector},
       personalAccess:{owner,token,canView:d=>d.owner===owner && d.project===project,
         knowledge:{canRead:c=>c.owner===owner && c.project===project,canCorrect:()=>false}},personalWorker:{owner,cardBindings:[binding],capabilities:[cap],
-        policy:{knowledgeEnabled:options.knowledgeEnabled ?? true,canRead:()=>true,settings:()=>({version:'v1',privateEnabled:true}),
+        documents:options.document?[options.document]:[],policy:{knowledgeEnabled:options.knowledgeEnabled ?? true,canRead:()=>true,settings:()=>({version:'v1',privateEnabled:true}),
           readSource:async()=>assert.fail('Managed card must use its bound capability')}}})
     url = await engine.start()
   }
@@ -170,11 +172,11 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
     return personalDecisionResponse.parse(await res.json())
   }
   await boot(live ? arrival-500 : arrival+500)
-  engine!.personalInputs.remember({id:'灰度观察期',owner,project,subject:binding.subject,revision:1,supersedes:null,
+  if (!options.document) engine!.personalInputs.remember({id:'灰度观察期',owner,project,subject:binding.subject,revision:1,supersedes:null,
     validFrom:start,validTo:null,readers:[owner],value:String(hours*hour),authority:'project_decider',status:'accepted',
     source:{kind:'document',ref:'protocol',version:'1',anchor:'wait'}})
   await tick(live ? 1000 : 0)
-  return {boot,tick,inbox,decision,reads,dbPath,first,duplicate,token,eventsSHA256,get url() { return url },
+  return {boot,tick,inbox,decision,reads,dbPath,first,duplicate,token,eventsSHA256,refreshDocuments:()=>engine!.personalInputs.refreshDocuments(),get url() { return url },
     get now() { return clock.now().getTime() },closeCase:()=>{closed=true},wrongProject:()=>{sourceProject='elsewhere'},
     failRead:()=>{readable=false},switchAccount:()=>{sessionOwner=ref('participant','new-owner')},
     revokeStream:()=>{remainingProbes=0},revokeBeforeDelivery:()=>{revokeAtDelivery=true},
@@ -256,6 +258,62 @@ for (const hours of [48,72]) {
 }
 
 const gallery = process.env.PACHAT_CARD_GALLERY, pictures = process.env.PACHAT_CARD_PICTURES
+it('reads a selected Git agreement, replaces a waiting deadline on committed revision, and reopens the exact historical passage', async t => {
+  const file=fixtureDocument(t,48,true), request=await loopbackClient(t)
+  const s=await scenario(t,request,48,false,{document:file.source})
+  const headers={'X-Aiu-Token':s.token}
+  const route=()=>s.url+'/api/knowledge/'+encodeURIComponent(file.source.claimId)
+  const get=(version:number)=>request(route()+'?revision='+version,{headers})
+  const read=async(version:number)=>personalKnowledgeResponse.parse(await (await get(version)).json())
+  async function waitingDecision() {
+    const store=new Store(s.dbPath)
+    try {
+      const [watch]=store.personal.watches.affected(owner,project,'entity',entity)
+      assert.ok(watch)
+      const id=store.personal.watches.decisionAt(watch,s.now)?.id
+      assert.ok(id)
+      return await s.decision(id)
+    } finally { store.close() }
+  }
+  const original=await read(1)
+  const before=await waitingDecision()
+  assert.equal(before.choice,'wait')
+  assert.equal(before.nextCheckAt,start+48*hour)
+  assert.equal(original.version.source.version,file.version)
+  assert.equal(original.version.value,String(48*hour))
+  assert.deepEqual(original.excerpt,{heading:'灰度观察',text:'- 观察期：48 小时',startLine:5,endLine:5})
+  writeFileSync(file.file,file.contents(12))
+  await s.refreshDocuments()
+  assert.equal((await get(2)).status,404)
+  const next=file.commit(file.contents(72))
+  await s.refreshDocuments()
+  await s.refreshDocuments()
+  await s.tick(0)
+  const after=await waitingDecision()
+  assert.equal(after.watchId,before.watchId)
+  assert.equal(after.choice,'wait')
+  assert.equal(after.nextCheckAt,start+72*hour)
+  assert.deepEqual(before.knowledgeRefs,['灰度观察期@1'])
+  assert.deepEqual(after.knowledgeRefs,['灰度观察期@2'])
+  assert.equal((await get(3)).status,404)
+  const revised=await read(2)
+  assert.equal(revised.version.source.version,next)
+  assert.equal(revised.excerpt?.text,'- 观察期：72 小时')
+  const receipts=await deliveryCounts(s)
+  assert.deepEqual(receipts,[0,0,1])
+  const [notice]=await s.inbox()
+  assert.deepEqual((await s.decision(notice!.decisionId)).knowledgeRefs,['灰度观察期@2'])
+  assert.deepEqual((await read(1)).excerpt,original.excerpt)
+  file.grant(false)
+  assert.equal((await get(1)).status,404)
+  assert.deepEqual(await s.inbox(),[])
+  if (pictures) {
+    mkdirSync(pictures,{recursive:true})
+    writeFileSync(join(pictures,'document-change.json'),JSON.stringify({fixture:true,source:file.source.ref,
+      cardArchiveSHA256:s.eventsSHA256,editions:[original,revised],decisions:[before,after],atHours:[48,50,72],
+      cumulativePrivateDeliveries:receipts,receipt:notice,revokedHistoryStatus:404},null,2)+'\n')
+  }
+})
 it('opens an off-page card by exact ID and alias, reverses to the same visible decision, and revalidates on every open', async t => {
   const request=await loopbackClient(t)
   const s=await scenario(t,request,48,false,{contextHistory:true})
@@ -293,6 +351,24 @@ it('opens an off-page card by exact ID and alias, reverses to the same visible d
   assert.equal((await request(url,{headers})).status,404)
   assert.equal((await s.decision(decision.id)).messageAnchors,undefined)
 })
+
+it('reconsiders a silent watch after project access returns with the same document commit',async t=>{
+  const file=fixtureDocument(t,48,true)
+  const s=await scenario(t,await loopbackClient(t),48,false,{document:file.source})
+  file.grant(false)
+  await s.refreshDocuments()
+  await s.boot(start+50*hour)
+  assert.deepEqual(await s.inbox(),[])
+  file.grant(true)
+  await s.refreshDocuments()
+  await s.tick(0)
+  const [notice]=await s.inbox()
+  assert.ok(notice)
+  assert.deepEqual((await s.decision(notice.decisionId)).knowledgeRefs,['灰度观察期@1'])
+  await s.refreshDocuments()
+  await s.boot(start+50*hour+1)
+  assert.deepEqual(await s.inbox(),[notice])
+})
 it('withdraws a queued notice on last-moment access loss and rechecks after a bounded delay', async t => {
   const s = await scenario(t,await loopbackClient(t),48,false)
   s.revokeBeforeDelivery()
@@ -313,11 +389,19 @@ it('withdraws a queued notice on last-moment access loss and rechecks after a bo
 
 if (gallery && pictures) {
   it('opens the connector-created reminder in original Pachat and returns to the original draft', async t => {
-    const s = await scenario(t,fetch,48,false,{contextHistory:true})
+    const file=fixtureDocument(t,48,true), commit72=file.commit(file.contents(72))
+    const shorter=file.atVersion(file.version), longer=file.atVersion(commit72)
+    const body=(commit:string)=>file.git('show',commit+':发布约定.md')
+    assert.equal(body(file.version).replace('- 观察期：48 小时','- 观察期：72 小时'),body(commit72))
+    const s = await scenario(t,fetch,48,false,{contextHistory:true,document:shorter})
     await s.tick(start+48*hour-s.now)
     const [notice] = await s.inbox()
     assert.ok(notice)
     const detail = await s.decision(notice.decisionId)
+    const knowledge=personalKnowledgeResponse.parse(await (await fetch(s.url+'/api/knowledge/'+encodeURIComponent(file.source.claimId)+'?revision=1',
+      {headers:{'X-Aiu-Token':s.token}})).json())
+    assert.equal(knowledge.version.source.version,file.version)
+    assert.equal(knowledge.excerpt?.text,'- 观察期：48 小时')
     const endpoint=s.url+'/api/conversations/'+encodeURIComponent(binding.stream)
     const headers={'X-Aiu-Token':s.token}
     const latest=messagesResponse.parse(await (await fetch(endpoint+'/messages?limit=50')).json())
@@ -337,7 +421,8 @@ if (gallery && pictures) {
     await promisify(execFile)(gallery,[pictures,'--card-source',s.url],{
       env:{...process.env,PACHAT_FIXTURE_TOKEN:s.token},timeout:60_000,
     })
-    const later = await scenario(t,fetch,72,false,{contextHistory:true}), disabled = await scenario(t,fetch,48,false,{knowledgeEnabled:false,contextHistory:true})
+    const later = await scenario(t,fetch,48,false,{contextHistory:true,document:longer})
+    const disabled = await scenario(t,fetch,48,false,{knowledgeEnabled:false,contextHistory:true,document:shorter})
     assert.equal(s.eventsSHA256,later.eventsSHA256)
     assert.equal(s.eventsSHA256,disabled.eventsSHA256)
     const counts = {atHours:[48,50,72],period48h:await deliveryCounts(s),period72h:await deliveryCounts(later),
@@ -348,6 +433,7 @@ if (gallery && pictures) {
     writeFileSync(join(pictures,'card-source.json'),JSON.stringify({fixture:true,client:'Pachat 0.4.0 AppKit',eventsSHA256:s.eventsSHA256,counts,
       eventRef:s.first.id,sourceReads:s.reads.map(ms=>new Date(ms).toISOString()),decision:detail,
       receipt:notice,sourceAnchor:detail.messageAnchors?.[0],openedSourceInNativeConversation:true,
+      document:{source:knowledge.version.source,excerpt:knowledge.excerpt,commit48:file.version,commit72,sameSigner:true},
       sourceWindow:{title:original.title,latestPageSize:latest.items.length,citedOnLatestPage:false,
         items:original.items.map(m=>m.id),focus:original.focus,nextFocus:next.focus,originalCitationOnNextPage:next.event,related:original.related},
       returnedToOriginalDraft:true,ordinaryChatRegionsPixelEqual:true},null,2)+'\n')

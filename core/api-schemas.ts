@@ -76,6 +76,8 @@ export const knowledgeVersionResponse = z.object({
   source: z.object({kind:z.enum(['document','message','observation']), ref:z.string(), version:z.string(), anchor:z.string()}),
 })
 export const personalKnowledgeResponse = z.object({
+  documentState:z.enum(['accepted','candidate','absent','ambiguous']).optional(),
+  excerpt:z.object({heading:z.string(),text:z.string(),startLine:z.number().int().positive(),endLine:z.number().int().positive()}).optional(),
   version: knowledgeVersionResponse, valueKind: z.enum(['duration_ms','text','mixed']), previousRevision: z.number().int().positive().safe().nullable(), currentRevision: z.number().int().positive().safe().nullable(), canEdit: z.boolean(),
 })
 export const personalCorrectionRequest = z.object({

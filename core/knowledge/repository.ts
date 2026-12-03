@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { selectClaims } from './select.ts'
 import type { Claim, Query } from './select.ts'
+import type { DocumentAuthority, DocumentPosition } from './project-document.ts'
+import type { DocumentExcerpt } from './markdown-agreement.ts'
 
 export const knowledgeMigration = {
   id: '008-knowledge', dependsOn: ['001-core'], sql: `
@@ -32,6 +34,40 @@ const inputSchema = z.object({
 export class KnowledgeRepository {
   private db: DatabaseSync
   constructor(db: DatabaseSync) { this.db = db }
+
+  has(id:string) {
+    return !!this.db.prepare('SELECT 1 FROM knowledge_claims WHERE id=? LIMIT 1').get(id)
+  }
+  document(id:string) {
+    const r=this.db.prepare('SELECT * FROM project_documents WHERE claim_id=? OR candidate_id=?').get(id,id)
+    return r?{claimId:String(r.claim_id),scope:String(r.scope),owner:String(r.owner),
+      position:{version:String(r.source_version),authority:r.authority as DocumentAuthority}}:null
+  }
+  acceptDocumentPosition(id:string,candidate:string,owner:string,scope:string,position:DocumentPosition) {
+    this.db.prepare(`INSERT INTO project_documents(claim_id,candidate_id,owner,scope,source_version,authority) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(claim_id) DO UPDATE
+      SET source_version=excluded.source_version,authority=excluded.authority`)
+      .run(id,candidate,owner,scope,position.version,position.authority)
+  }
+  documentIds(owner:string) {
+    return this.db.prepare('SELECT claim_id FROM project_documents WHERE owner=?').all(owner).map(row=>String(row.claim_id))
+  }
+  updateDocumentAccess(id:string,readable:boolean):number|null {
+    const current=this.db.prepare('SELECT readable,grant_generation FROM project_documents WHERE claim_id=?').get(id)
+    if (!current || current.readable===Number(readable)) return null
+    const generation=Number(current.grant_generation)+1
+    this.db.prepare('UPDATE project_documents SET readable=?,grant_generation=? WHERE claim_id=?').run(Number(readable),generation,id)
+    return current.readable===null?null:generation
+  }
+  recordDocumentEdition(id:string,position:DocumentPosition,at:number,outcome:'accepted'|'candidate'|'absent'|'ambiguous',claim?:Claim,excerpt?:DocumentExcerpt) {
+    this.db.prepare(`INSERT INTO document_editions(binding,source_version,authority,recorded_at,outcome,claim_id,revision,excerpt)
+      VALUES(?,?,?,?,?,?,?,?)`).run(id,position.version,position.authority,at,outcome,claim?.id ?? null,claim?.revision ?? null,
+        excerpt?JSON.stringify(excerpt):null)
+  }
+  documentEdition(id:string,rev:number) {
+    const row=this.db.prepare('SELECT outcome,excerpt FROM document_editions WHERE claim_id=? AND revision=?').get(id,rev)
+    return row?{documentState:String(row.outcome),excerpt:row.excerpt?JSON.parse(String(row.excerpt)) as DocumentExcerpt:undefined}:undefined
+  }
 
   append(input: Omit<Claim, 'recordedAt'>, receivedAt: number): { claim: Claim, added: boolean } {
     const data = inputSchema.parse(input)

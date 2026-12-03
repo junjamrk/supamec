@@ -136,6 +136,11 @@ public final class CoreReadClient {
     let detail: KnowledgeDetail = try await request(["api", "knowledge", id], query: query)
     guard detail.version.id == id, detail.version.revision > 0,
           revision == nil || revision == detail.version.revision else { throw CoreReadError.badResponse }
+    if let excerpt = detail.excerpt {
+      guard detail.version.source.kind == "document", !excerpt.heading.isEmpty, !excerpt.text.isEmpty,
+            excerpt.startLine > 0, excerpt.endLine >= excerpt.startLine,
+            detail.version.source.anchor == "L\(excerpt.startLine)-L\(excerpt.endLine)" else { throw CoreReadError.badResponse }
+    }
     return detail
   }
 
