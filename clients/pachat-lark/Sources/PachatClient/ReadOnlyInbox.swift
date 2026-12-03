@@ -2,13 +2,16 @@ import Foundation
 import Combine
 
 public enum ReadOnlyLaunchMode: Equatable {
-  case fixture, checkFixture
+  case fixture, checkFixture, core(URL)
 
   public init?(arguments: [String]) {
     switch arguments {
     case [], ["--fixture"]: self = .fixture
     case ["--check-fixture"]: self = .checkFixture
-    default: return nil
+    default:
+      guard arguments.count == 2, arguments[0] == "--core", let input = URL(string: arguments[1]),
+            let origin = CoreReadClient.loopbackOrigin(input) else { return nil }
+      self = .core(origin)
     }
   }
 }

@@ -1,0 +1,240 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import PachatClient
+
+private final class SyntheticCore: URLProtocol, @unchecked Sendable {
+  // Every session in this suite installs this protocol for all URLs. No socket is opened.
+  private static let lock = NSLock()
+  private static var requests: [Int: [URLRequest]] = [:]
+  private static var delayed: [Int: () -> Void] = [:]
+  static func log(_ port: Int) -> [URLRequest] { lock.withLock { requests[port] ?? [] } }
+  static func hasDelayed(_ port: Int) -> Bool { lock.withLock { delayed[port] != nil } }
+  static func completeDelayed(_ port: Int) { lock.withLock { delayed.removeValue(forKey: port) }?() }
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {}
+
+  override func startLoading() {
+    let url = request.url!, port = url.port!
+    Self.lock.withLock { Self.requests[port, default: []].append(request) }
+    func reply(_ status: Int, _ object: Any) {
+      let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                     headerFields: ["Content-Type": "application/json"])!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: object))
+      client?.urlProtocolDidFinishLoading(self)
+    }
+    guard request.httpMethod == "GET", request.httpBody == nil,
+          request.value(forHTTPHeaderField: "X-AIU-Token") == "synthetic-launch-token"
+    else { reply(403, [:]); return }
+    if port == 21409 && url.host == "127.0.0.1" {
+      let elsewhere = URL(string: "https://offbox.invalid:21409/new-location")!
+      let redirect = HTTPURLResponse(url: url, statusCode: 307, httpVersion: "HTTP/1.1",
+                                     headerFields: ["Location": elsewhere.absoluteString])!
+      client?.urlProtocol(self, didReceive: redirect, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
+    if port == 21403 { reply(403, ["error": "stub-raw-detail"]); return }
+    guard url.host == "127.0.0.1" else { reply(404, [:]); return }
+    let reads = Self.log(port).filter { $0.url?.path == url.path }.count
+    if reads >= 2 {
+      if port == 21417 && url.path == "/api/notifications" { reply(404, [:]); return }
+      if port == 21418 && url.path == "/api/decisions/71" { reply(403, [:]); return }
+      if port == 21419 && url.path == "/api/notifications" && reads == 2 {
+        client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return
+      }
+      if port == 21410 && url.path == "/api/notifications" { reply(403, [:]); return }
+      if port == 21411 && url.path == "/api/decisions/71" { reply(404, [:]); return }
+      if port == 21412 && url.path == "/api/notifications" {
+        reply(200, ["items": [], "nextCursor": NSNull(), "hasMore": false]); return
+      }
+      if reads == 2 && ((port == 21413 && url.path == "/api/decisions/71") ||
+                         (port == 21415 && url.path == "/api/notifications")) { reply(503, [:]); return }
+    }
+    let owner = port == 21414 && reads >= 2 ? "different-owner" : "synthetic-owner"
+    let base: [String: Any] = ["owner": owner, "watchId": "watch-sim", "deliveredAt": 1_900_000_100_000 as Int64,
+                               "evidenceRefs": ["event/sim-04"], "knowledgeRefs": ["revision/sim-02"]]
+    func notice(_ id: String, _ decision: Int, _ reason: String) -> [String: Any] {
+      var n = base; n["id"] = id; n["decisionId"] = decision; n["reason"] = reason; return n
+    }
+    if url.path == "/api/notifications" {
+      let after = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "after" })?.value
+      if after == nil {
+        reply(200, ["items": [notice("notice-1", 71, "发布窗口已接近，核验结果仍未返回。")],
+                    "nextCursor": "opaque +/#&", "hasMore": true])
+      } else if after == "opaque +/#&" {
+        reply(200, ["items": [notice("notice-1", 71, "重复"), notice("notice-2", 86, "另一条提醒")],
+                    "nextCursor": "notice-2", "hasMore": false])
+      } else { reply(400, [:]) }
+      return
+    }
+    guard url.path.hasPrefix("/api/decisions/"), let id = Int(url.lastPathComponent) else { reply(404, [:]); return }
+    if id == 86 && port != 21408 { reply(404, [:]); return }
+    var detail: [String: Any] = ["id": id, "watchId": "watch-sim", "owner": "synthetic-owner", "project": "演示项目",
+                                 "choice": "remind_owner", "reason": "发布窗口接近，来源仍显示审批待处理。",
+                                 "asOf": 1_900_000_000_000 as Int64, "nextCheckAt": 1_900_003_600_000 as Int64,
+                                 "evidenceRefs": ["observation/synthetic-approval@2", "event/sim-04"],
+                                 "knowledgeRefs": ["revision/release-window@1"]]
+    if port == 21416 && reads >= 2 { detail["owner"] = "different-owner" }
+    if port == 21404 { detail["watchId"] = "other-watch" }
+    if port == 21405 { detail["id"] = 999 }
+    if port == 21406 { detail["asOf"] = "bad-date" }
+    if port == 21408 && id == 71 {
+      Self.lock.withLock { Self.delayed[port] = { reply(200, detail) } }
+    } else { reply(200, detail) }
+  }
+}
+
+private func synthetic(_ port: Int, token: String = "synthetic-launch-token") throws -> CoreReadClient {
+  let configuration = URLSessionConfiguration.ephemeral
+  configuration.protocolClasses = [SyntheticCore.self]
+  return try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: token, configuration: configuration)
+}
+
+@Test func coreLaunchIsLoopbackOnlyAndTokenComesFromCaller() throws {
+  for bad in ["https://example.invalid", "http://127.0.0.1.e.invalid", "http://name@127.0.0.1",
+              "file:///tmp", "http://127.0.0.1/api", "http://127.0.0.1?token=x", "http://[::2]", "http://127.0.0.1:0"] {
+    #expect(ReadOnlyLaunchMode(arguments: ["--core", bad]) == nil)
+  }
+  #expect(ReadOnlyLaunchMode(arguments: ["--core", "http://localhost:8100"]) == .core(URL(string: "http://127.0.0.1:8100")!))
+  #expect(ReadOnlyLaunchMode(arguments: ["--core", "http://[::1]:8100"]) != nil)
+  #expect(ReadOnlyLaunchMode(arguments: ["--core", "http://127.0.0.1", "secret"]) == nil)
+  #expect(throws: CoreReadError.missingToken) { try synthetic(21401, token: "") }
+  #expect(throws: CoreReadError.missingToken) { try synthetic(21401, token: "line\nvalue") }
+}
+
+@MainActor @Test func listAndDetailUseSeparateIDsAndPassOnlyTheReadToken() async throws {
+  let inbox = try CoreInbox(client: synthetic(21401))
+  await inbox.refresh()
+  let first = try #require(inbox.notices.first)
+  #expect(first.id == "notice-1" && first.decisionId == 71 && inbox.hasMore)
+  await inbox.select(first)
+  let detail = try #require(inbox.decision)
+  #expect(detail.watchId == first.watchId && detail.id == 71)
+  #expect(detail.evidenceRefs == ["observation/synthetic-approval@2", "event/sim-04"])
+  #expect(detail.knowledgeRefs == ["revision/release-window@1"])
+  #expect(detail.nextCheckAt == 1_900_003_600_000)
+  await inbox.loadMore()
+  #expect(inbox.notices.map(\.id) == ["notice-2", "notice-1"] && !inbox.hasMore)
+  await inbox.select(try #require(inbox.notices.first))
+  #expect(inbox.decision == nil && inbox.detailError == CoreReadError.missing.localizedDescription)
+  let requests = SyntheticCore.log(21401)
+  #expect(requests.compactMap { $0.url?.path } == ["/api/notifications", "/api/decisions/71", "/api/notifications", "/api/decisions/86"])
+  #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.httpBody == nil && $0.value(forHTTPHeaderField: "X-AIU-Token") == "synthetic-launch-token" })
+  #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && !($0.url?.absoluteString.contains("token") ?? true) })
+  #expect(requests[2].url?.absoluteString.contains("%2B") == true)
+}
+
+@MainActor @Test func authorizationAndIncompatibleDetailsHaveExplicitStates() async throws {
+  let denied = try CoreInbox(client: synthetic(21403))
+  await denied.refresh()
+  #expect(denied.notices.isEmpty && denied.listError == CoreReadError.forbidden.localizedDescription)
+  for port in [21404, 21405, 21406] {
+    let inbox = try CoreInbox(client: synthetic(port))
+    await inbox.refresh()
+    await inbox.select(try #require(inbox.notices.first))
+    #expect(inbox.decision == nil && inbox.detailError == CoreReadError.badResponse.localizedDescription)
+    #expect(inbox.notices.count == 1)
+  }
+}
+
+@MainActor @Test func redirectCannotLeaveTheLoopbackOrigin() async throws {
+  let inbox = try CoreInbox(client: synthetic(21409))
+  await inbox.refresh()
+  #expect(inbox.notices.isEmpty && inbox.listError == CoreReadError.badStatus(307).localizedDescription)
+  // Exercise the URLSession redirect delegate without opening a socket.
+  let session = URLSession(configuration: .ephemeral)
+  defer { session.invalidateAndCancel() }
+  let original = URL(string: "http://127.0.0.1:21409/api/notifications")!
+  let request = URLRequest(url: URL(string: "https://offbox.invalid:21409/new-location")!)
+  let response = HTTPURLResponse(url: original, statusCode: 307, httpVersion: "HTTP/1.1",
+                                 headerFields: ["Location": request.url!.absoluteString])!
+  var called = false
+  LocalCoreDelegate().urlSession(session, task: session.dataTask(with: original), willPerformHTTPRedirection: response,
+                                 newRequest: request) { proposed in called = true; #expect(proposed == nil) }
+  #expect(called)
+  #expect(SyntheticCore.log(21409).compactMap { $0.url?.host } == ["127.0.0.1"])
+}
+
+@MainActor @Test func slowerPreviousSelectionCannotReplaceTheCurrentDecision() async throws {
+  let inbox = try CoreInbox(client: synthetic(21408))
+  await inbox.refresh()
+  await inbox.loadMore()
+  let old = try #require(inbox.notices.last), new = try #require(inbox.notices.first)
+  let waiting = Task { await inbox.select(old) }
+  for _ in 0..<1000 {
+    if SyntheticCore.hasDelayed(21408) { break }
+    try await Task.sleep(nanoseconds: 1_000_000)
+  }
+  try #require(SyntheticCore.hasDelayed(21408))
+  defer { SyntheticCore.completeDelayed(21408) }
+  await inbox.select(new)
+  SyntheticCore.completeDelayed(21408)
+  await waiting.value
+  #expect(inbox.decision?.id == new.decisionId && inbox.selected?.id == new.id)
+}
+
+@MainActor @Test func refreshDropsRevokedNoticesAndDetailsFromPreviouslyVisibleState() async throws {
+  for port in [21410, 21411, 21412, 21414, 21416, 21417, 21418] {
+    let inbox = try CoreInbox(client: synthetic(port))
+    await inbox.refresh()
+    await inbox.select(try #require(inbox.notices.first))
+    try #require(inbox.decision?.reason.isEmpty == false)
+    await inbox.refresh()
+    #expect(inbox.selected == nil && inbox.decision == nil && inbox.notices.isEmpty)
+    #expect(inbox.detailError != nil)
+    let lists = SyntheticCore.log(port).filter { $0.url?.path == "/api/notifications" }
+    #expect(lists.count == 2 && lists.allSatisfy { $0.url?.query == nil })
+    if port == 21411 {
+      // Even if a list repeats a removed notice, do not restore its private summary
+      // until that decision is independently visible again.
+      await inbox.refresh()
+      #expect(inbox.notices.isEmpty && inbox.decision == nil)
+    }
+  }
+}
+
+@MainActor @Test func ordinaryReadFailureMarksPreviouslyVisibleDataStaleUntilTheNextVerification() async throws {
+  for port in [21413, 21415, 21419] {
+    let inbox = try CoreInbox(client: synthetic(port))
+    await inbox.refresh()
+    await inbox.select(try #require(inbox.notices.first))
+    await inbox.refresh()
+    #expect(inbox.decision?.id == 71 && inbox.detailError?.contains("未核验") == true)
+    #expect(inbox.listError?.contains("未核验") == (port != 21413 ? true : nil))
+    await inbox.refresh()
+    #expect(inbox.decision?.id == 71 && inbox.detailError == nil && inbox.listError == nil)
+  }
+}
+
+@MainActor @Test func coreDecisionRendersOffscreen() async throws {
+  let inbox = try CoreInbox(client: synthetic(21407))
+  await inbox.refresh()
+  await inbox.select(try #require(inbox.notices.first))
+  try #require(inbox.decision != nil)
+  let view = CoreInboxView(inbox: inbox).environment(\.locale, Locale(identifier: "zh_CN")).frame(width: 980, height: 600)
+  let render = ImageRenderer(content: view)
+  render.scale = 1
+  let image = try #require(render.cgImage)
+  #expect(image.width == 980 && image.height == 600)
+  // Validate painted body text in both panes, excluding the header and divider.
+  let bitmap = NSBitmapImageRep(cgImage: image)
+  func darkSamples(_ xRange: Range<Int>) -> Int {
+    var count = 0
+    for y in stride(from: 80, to: 520, by: 3) {
+      for x in stride(from: xRange.lowerBound, to: xRange.upperBound, by: 3) {
+        if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+           max(color.redComponent, color.greenComponent, color.blueComponent) < 0.55 { count += 1 }
+      }
+    }
+    return count
+  }
+  #expect(darkSamples(15..<275) > 15)
+  #expect(darkSamples(310..<930) > 60)
+  if let output = ProcessInfo.processInfo.environment["PACHAT_SYNTHETIC_PREVIEW"] {
+    let data = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+    try data.write(to: URL(fileURLWithPath: output))
+  }
+}

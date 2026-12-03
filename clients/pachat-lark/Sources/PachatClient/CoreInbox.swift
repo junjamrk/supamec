@@ -1,0 +1,275 @@
+import Combine
+import Foundation
+
+struct CoreNotice: Decodable, Identifiable, Equatable {
+  let id: String
+  let owner: String?
+  let decisionId: Int
+  let watchId: String
+  let deliveredAt: Int64
+  let reason: String
+  let evidenceRefs: [String]
+  let knowledgeRefs: [String]
+}
+struct NoticePage: Decodable {
+  let items: [CoreNotice]
+  let nextCursor: String?
+  let hasMore: Bool
+}
+struct CoreDecision: Decodable, Equatable {
+  let id: Int
+  let watchId: String
+  let owner: String
+  let project: String
+  let choice: String
+  let reason: String
+  let asOf: Int64
+  let nextCheckAt: Int64?
+  let evidenceRefs: [String]
+  let knowledgeRefs: [String]
+}
+
+enum CoreReadError: LocalizedError, Equatable {
+  case invalidOrigin, missingToken, forbidden, missing, identityChanged, unavailable, badResponse, badStatus(Int)
+  var temporary: Bool {
+    switch self {
+    case .unavailable: return true
+    case .badStatus(let status): return status >= 500
+    default: return false
+    }
+  }
+  var errorDescription: String? {
+    switch self {
+    case .invalidOrigin: return "Core 地址必须是本机回环地址。"
+    case .missingToken: return "启动器需要提供 AIU_CORE_TOKEN。"
+    case .forbidden: return "Core 未授权此访问。请核对启动器提供的令牌。"
+    case .identityChanged: return "Core 身份已变化，请刷新个人提醒。"
+    case .missing: return "这条记录当前不可见。"
+    case .unavailable: return "无法连接本机 Core。"
+    case .badResponse: return "Core 响应与当前客户端的读取协议不符。"
+    case .badStatus(let status): return "Core 返回 HTTP " + String(status) + "。"
+    }
+  }
+}
+
+final class LocalCoreDelegate: NSObject, URLSessionTaskDelegate {
+  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                  newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+    completionHandler(nil)
+  }
+}
+
+public final class CoreReadClient {
+  private let origin: URL
+  private let token: String
+  private let session: URLSession
+
+  static func loopbackOrigin(_ input: URL) -> URL? {
+    guard var url = URLComponents(url: input, resolvingAgainstBaseURL: false),
+          ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+          ["127.0.0.1", "[::1]", "::1", "localhost"].contains(url.host?.lowercased() ?? ""),
+          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+          url.path.isEmpty || url.path == "/", url.port.map({ (1...65535).contains($0) }) ?? true
+    else { return nil }
+    // Avoid resolving even a loopback hostname through the system resolver.
+    if url.host?.lowercased() == "localhost" { url.host = "127.0.0.1" }
+    return url.url
+  }
+
+  public init(baseURL: URL, token: String, configuration: URLSessionConfiguration = .ephemeral) throws {
+    guard let origin = Self.loopbackOrigin(baseURL) else { throw CoreReadError.invalidOrigin }
+    guard !token.isEmpty, token.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 })
+    else { throw CoreReadError.missingToken }
+    self.origin = origin
+    self.token = token
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieStorage = nil
+    configuration.urlCredentialStorage = nil
+    configuration.urlCache = nil
+    configuration.connectionProxyDictionary = [:]
+    configuration.timeoutIntervalForRequest = 10
+    session = URLSession(configuration: configuration, delegate: LocalCoreDelegate(), delegateQueue: nil)
+  }
+  deinit { session.invalidateAndCancel() }
+
+  private func read<T: Decodable>(_ path: String, after: String? = nil) async throws -> T {
+    guard var endpoint = URLComponents(url: origin, resolvingAgainstBaseURL: false) else { throw CoreReadError.invalidOrigin }
+    endpoint.path = path
+    if let after {
+      endpoint.queryItems = [URLQueryItem(name: "after", value: after)]
+      endpoint.percentEncodedQuery = endpoint.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    }
+    guard let url = endpoint.url else { throw CoreReadError.badResponse }
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.setValue(token, forHTTPHeaderField: "X-AIU-Token")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    let data: Data
+    let response: URLResponse
+    do { (data, response) = try await session.data(for: request) }
+    catch { throw CoreReadError.unavailable }
+    guard let http = response as? HTTPURLResponse else { throw CoreReadError.badResponse }
+    switch http.statusCode {
+    case 200: break
+    case 401, 403: throw CoreReadError.forbidden
+    case 404: throw CoreReadError.missing
+    default: throw CoreReadError.badStatus(http.statusCode)
+    }
+    do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
+  }
+
+  func notifications(after: String?) async throws -> NoticePage {
+    try await read("/api/notifications", after: after)
+  }
+  func decision(for item: CoreNotice) async throws -> CoreDecision {
+    guard item.decisionId > 0 else { throw CoreReadError.badResponse }
+    let result: CoreDecision = try await read("/api/decisions/" + String(item.decisionId))
+    guard result.id == item.decisionId, result.watchId == item.watchId else { throw CoreReadError.badResponse }
+    if let owner = item.owner, result.owner != owner { throw CoreReadError.identityChanged }
+    return result
+  }
+}
+
+@MainActor
+public final class CoreInbox: ObservableObject {
+  let api: CoreReadClient
+  @Published private(set) var notices: [CoreNotice] = []
+  @Published private(set) var selected: CoreNotice?
+  @Published private(set) var decision: CoreDecision?
+  @Published private(set) var listError: String?
+  @Published private(set) var detailError: String?
+  @Published private(set) var loading = false
+  @Published private(set) var loadingDetail = false
+  @Published private(set) var hasMore = false
+  private(set) var loaded = false
+  private var owner: String?
+  private var pages = 0
+  private var visibilityGeneration = UUID()
+  private var hiddenDecisions = Set<Int>()
+  private var cursor: String?
+  private var selectionGeneration = UUID()
+
+  public init(client: CoreReadClient) { api = client }
+
+  func refresh() async { await load(append: false) }
+  func loadMore() async { if hasMore { await load(append: true) } }
+
+  private func clearSelection(_ message: String? = nil) {
+    selectionGeneration = UUID()
+    selected = nil
+    decision = nil
+    detailError = message
+    loadingDetail = false
+  }
+
+  private func clearInbox(_ message: String) {
+    visibilityGeneration = UUID()
+    clearSelection(message)
+    owner = nil
+    hiddenDecisions.removeAll()
+    notices = []
+    pages = 0
+    cursor = nil
+    hasMore = false
+    listError = message
+  }
+
+  private func verifyOwner(_ identities: [String]) throws {
+    let observed = Set(identities)
+    guard observed.count <= 1 else { throw CoreReadError.identityChanged }
+    if let next = observed.first {
+      guard !next.isEmpty, owner == nil || owner == next else { throw CoreReadError.identityChanged }
+      owner = next
+    }
+  }
+
+  private func load(append: Bool) async {
+    guard !loading else { return }
+    let generation = visibilityGeneration
+    loading = true
+    listError = nil
+    defer { loading = false }
+    do {
+      // A delta cannot report removed rows. A refresh replaces the visible pages
+      // from their first cursor, then revalidates the currently selected decision.
+      var fetched = append ? Array(notices.reversed()) : []
+      var seen = Set(fetched.map(\.id))
+      var next = append ? cursor : nil
+      var count = append ? pages : 0
+      var more = false
+      for _ in 0..<(append ? 1 : max(1, pages)) {
+        let page = try await api.notifications(after: next)
+        guard generation == visibilityGeneration else { return }
+        try verifyOwner(page.items.compactMap(\.owner))
+        if page.hasMore && (page.nextCursor == nil || page.nextCursor == next) { throw CoreReadError.badResponse }
+        for notice in page.items where seen.insert(notice.id).inserted {
+          if hiddenDecisions.contains(notice.decisionId) {
+            do {
+              let detail = try await api.decision(for: notice)
+              guard generation == visibilityGeneration else { return }
+              try verifyOwner([detail.owner])
+              hiddenDecisions.remove(notice.decisionId)
+            } catch CoreReadError.missing { continue }
+          }
+          fetched.append(notice)
+        }
+        next = page.nextCursor
+        more = page.hasMore
+        count += 1
+        if !more { break }
+      }
+      notices = Array(fetched.reversed())
+      cursor = next
+      pages = count
+      hasMore = more
+      loaded = true
+      if !append, let previous = selected {
+        if let current = notices.first(where: { $0.id == previous.id && $0.decisionId == previous.decisionId && $0.watchId == previous.watchId }) {
+          await select(current)
+        } else { clearSelection(CoreReadError.missing.localizedDescription) }
+      }
+    } catch {
+      guard generation == visibilityGeneration else { return }
+      if let failure = error as? CoreReadError, [.forbidden, .missing, .identityChanged].contains(failure) {
+        clearInbox(error.localizedDescription)
+      } else {
+        let message = notices.isEmpty ? error.localizedDescription : "提醒为上次读取的结果，本次未核验。" + error.localizedDescription
+        listError = message
+        if decision != nil { detailError = "判断依据为上次读取的结果，本次未核验。" }
+      }
+    }
+  }
+
+  func select(_ item: CoreNotice) async {
+    guard notices.contains(where: { $0 == item }) else { return }
+    let generation = UUID()
+    selectionGeneration = generation
+    if selected?.decisionId != item.decisionId || selected?.watchId != item.watchId { decision = nil }
+    selected = item
+    detailError = nil
+    loadingDetail = true
+    defer { if selectionGeneration == generation { loadingDetail = false } }
+    do {
+      let detail = try await api.decision(for: item)
+      guard selectionGeneration == generation else { return }
+      try verifyOwner([detail.owner])
+      decision = detail
+    } catch {
+      guard selectionGeneration == generation else { return }
+      let failure = error as? CoreReadError
+      if failure == .forbidden || failure == .identityChanged {
+        clearInbox(error.localizedDescription)
+      } else if failure == .missing {
+        visibilityGeneration = UUID()
+        hiddenDecisions.insert(item.decisionId)
+        notices.removeAll { $0.decisionId == item.decisionId && $0.watchId == item.watchId }
+        clearSelection(error.localizedDescription)
+      } else if decision != nil && failure?.temporary == true {
+        detailError = "判断依据为上次读取的结果，本次未核验。" + error.localizedDescription
+      } else {
+        decision = nil
+        detailError = error.localizedDescription
+      }
+    }
+  }
+}
