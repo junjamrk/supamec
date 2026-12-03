@@ -1,0 +1,114 @@
+// Capability adapters normalize their declared measures before they reach a Watch.
+export type Measure = string | number | boolean
+export interface Watch {
+  id: string
+  owner: string
+  project: string
+  entity: string
+  subject: string
+  goalRef: string
+  predicate: { kind: 'elapsed', anchor: string } | { kind: 'assignee' }
+  requires: Record<string, Measure>
+}
+export interface WatchClaim {
+  revisionRef: string
+  owner: string
+  project: string
+  subject: string
+  recordedAt: number
+  validFrom: number
+  validTo: number | null
+  value: string | number
+}
+export interface SourceSnapshot {
+  ref: string
+  owner: string
+  project: string
+  entity: string
+  recordedAt: number
+  observedAt: number
+  freshUntil: number
+  // Receipt time of an actual read from this source, null for a cached or pushed event.
+  checkedAt: number | null
+  closed: boolean
+  measures: Record<string, Measure>
+}
+export interface WatchInput {
+  asOf: number
+  // K1 returns only authorized and accepted revisions available for this reader at this instant.
+  claims: readonly WatchClaim[]
+  observation: SourceSnapshot | null
+  policy: { version: string, privateEnabled: boolean, quietUntil?: number, digestOnly?: boolean }
+  retryAfterMs: number
+}
+export type WakeKind = 'change' | 'correction' | 'due' | 'verify'
+export interface Trigger { kind: WakeKind, ref: string, at: number }
+export type Choice = 'silent' | 'wait' | 'verify' | 'digest' | 'remind_owner'
+export interface WatchDecision {
+  watchId: string
+  owner: string
+  project: string
+  asOf: number
+  triggerRef: string
+  policyVersion: string
+  choice: Choice
+  reason: string
+  evidenceRefs: string[]
+  knowledgeRefs: string[]
+  nextCheckAt: number | null
+}
+
+export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): WatchDecision {
+  const { asOf, policy, observation } = input
+  if (!Number.isSafeInteger(asOf) || !Number.isSafeInteger(trigger.at) || trigger.at > asOf ||
+      !Number.isSafeInteger(input.retryAfterMs) || input.retryAfterMs <= 0 || !Number.isSafeInteger(asOf + input.retryAfterMs) ||
+      (policy.quietUntil !== undefined && !Number.isSafeInteger(policy.quietUntil))) {
+    throw Error('Invalid watch clock or retry interval')
+  }
+  const evidenceRefs = [watch.goalRef]
+  let knowledgeRefs: string[] = []
+  function decision(choice: Choice, reason: string, nextCheckAt: number | null = null): WatchDecision {
+    return { watchId: watch.id, owner: watch.owner, project: watch.project, asOf, triggerRef: trigger.ref,
+      policyVersion: policy.version, choice, reason, nextCheckAt, evidenceRefs, knowledgeRefs }
+  }
+  function verify(reason: string) { return decision('verify', reason, asOf + input.retryAfterMs) }
+  const visible = observation && observation.owner === watch.owner && observation.project === watch.project &&
+    observation.entity === watch.entity && Number.isSafeInteger(observation.observedAt) && observation.observedAt <= asOf &&
+    Number.isSafeInteger(observation.recordedAt) && observation.recordedAt <= asOf && Number.isSafeInteger(observation.freshUntil)
+  if (visible) evidenceRefs.push(observation.ref)
+  if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', '来源记录显示关注事项已关闭。')
+  const claims = input.claims.filter(c => c.owner === watch.owner && c.project === watch.project &&
+    c.subject === watch.subject && c.recordedAt <= asOf && c.validFrom <= asOf && (c.validTo === null || asOf < c.validTo))
+  const first = claims[0]
+  if (!first || claims.some(c => c.value !== first.value)) return decision('silent', '截至判断时点没有足以支持该关注的适用约定。')
+  knowledgeRefs = [...new Set(claims.map(c => c.revisionRef))].sort()
+  if (!visible || observation.freshUntil <= asOf) return verify('需要取得当前事项的新鲜来源记录。')
+  if ((trigger.kind === 'due' || trigger.kind === 'verify') &&
+      (observation.checkedAt === null || !Number.isSafeInteger(observation.checkedAt) || observation.checkedAt < trigger.at || observation.checkedAt > asOf)) {
+    return verify('到期后需要从来源重新查证。')
+  }
+  let reason: string
+  if (watch.predicate.kind === 'elapsed') {
+    const start = observation.measures[watch.predicate.anchor]
+    if (typeof start !== 'number' || !Number.isSafeInteger(start)) return verify('需要从来源确认起始时刻。')
+    if (typeof first.value !== 'number' || !Number.isSafeInteger(first.value) || first.value < 0 ||
+        !Number.isSafeInteger(start + first.value)) return decision('silent', '适用约定没有可计算的时长。')
+    const due = start + first.value
+    if (asOf < due) return decision('wait', '按已确认起始时间及适用约定，尚未到期。', due)
+    reason = '按来源起始时刻及适用约定，已到期且必需条件已满足。'
+  } else {
+    if (typeof first.value !== 'string' || !first.value.trim()) return decision('silent', '适用约定没有明确接手人。')
+    reason = '当前责任约定指定本人接手，来源已确认所需条件。'
+  }
+  for (const [field, required] of Object.entries(watch.requires)) {
+    if (!Object.hasOwn(observation.measures, field)) return verify('来源还缺少关注要求的已核验条件。')
+    if (observation.measures[field] !== required) return decision('silent', '已核验的来源条件尚未满足。')
+  }
+  if (watch.predicate.kind === 'assignee' && first.value !== watch.owner) {
+    return decision('silent', '当前责任约定将这项已核验的交接分配给其他人。')
+  }
+  if (!policy.privateEnabled) return decision('silent', '本人已关闭私人提醒。')
+  if (policy.quietUntil !== undefined && policy.quietUntil > asOf) return decision('wait', '本人处于免打扰时段。', policy.quietUntil)
+  if (policy.digestOnly) return decision('digest', '本人设定将此项列入简报。')
+  return decision('remind_owner', reason)
+}
