@@ -16,7 +16,7 @@ function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
-function safeUrl(value: unknown): string | undefined {
+export function safeFeishuUrl(value: unknown): string | undefined {
   if (typeof value !== 'string') return
   const text = value.trim()
   if (!/^(https?|lark):\/\//i.test(text) || /[\s\\\u0000-\u001f\u007f]/u.test(text)) return
@@ -28,9 +28,9 @@ function safeUrl(value: unknown): string | undefined {
 
 function bestUrl(value: unknown): string | undefined {
   const urls = object(value)
-  if (!urls) return safeUrl(value)
+  if (!urls) return safeFeishuUrl(value)
   for (const field of ['pcURL', 'pc_url', 'default_url', 'url', 'href', 'web_url', 'iosURL', 'ios_url', 'androidURL', 'android_url']) {
-    const valid = safeUrl(urls[field])
+    const valid = safeFeishuUrl(urls[field])
     if (valid) return valid
   }
 }
@@ -42,7 +42,7 @@ function markdownSpans(value: string): Span[] {
   for (const match of value.matchAll(link)) {
     if (match.index > cursor) spans.push({ type: 'text', text: value.slice(cursor, match.index) })
     const label = match[1]!
-    const url = safeUrl(match[2])
+    const url = safeFeishuUrl(match[2])
     spans.push(url ? { type: 'link', label, url } : { type: 'text', text: label })
     cursor = match.index + match[0].length
   }
@@ -98,7 +98,7 @@ function recoverContent(input: string): string[] {
   for (const { 0: token } of input.matchAll(tokens)) {
     if (token === ':') { afterColon = true; continue }
     if (token === '{' || token === '[') {
-      hidden.push(hidden.at(-1) === true || (afterColon && ['action', 'actions', 'behaviors', 'callback', 'value', 'payload'].includes(key ?? '')))
+      hidden.push(hidden.at(-1) === true || (afterColon && ['action', 'actions', 'behaviors', 'callback', 'callback_data', 'params', 'value', 'payload', 'rawJson'].includes(key ?? '')))
     } else if (token === '}' || token === ']') hidden.pop()
     else if (token !== ',') {
       let decoded: string
@@ -122,7 +122,7 @@ export function normalizeFeishuCard(
   row: { content?: string, content_data?: unknown }, context: Context,
 ): Card {
   const content = (row.content ?? '').trim().replace(/^\[卡片\]\s*/, '')
-  const start = content.indexOf('{')
+  const start = content.search(/\{|\[\s*(?=["{\[])/u)
   const prefix = start < 0 ? content : content.slice(0, start)
   const raw = start < 0 ? '' : content.slice(start)
   const root = readCard(row.content_data) ?? readCard(raw)
@@ -233,7 +233,11 @@ export function normalizeFeishuCard(
     for (const element of list(object(root.body)?.elements ?? root.elements)) visit(element)
   } else {
     const candidate = typeof row.content_data === 'string' ? row.content_data : ''
-    for (const line of recoverContent(candidate || raw)) paragraph(line)
+    const archival = candidate || raw
+    try { JSON.parse(archival) } catch {
+      // A well-formed but unknown shape may contain arbitrary private metadata.
+      for (const line of recoverContent(archival)) paragraph(line)
+    }
   }
   return card
 }
