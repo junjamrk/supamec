@@ -40,7 +40,7 @@ export interface UserSessionConnector {
   conversation?(ref: Ref): Promise<Conversation | null>
   participant?(ref: Ref): Promise<Participant | null>
 }
-export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness }
+export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness, slowScanMs?:number }
 export const entityLookupRouteSchema = z.object({
   platform: z.string().regex(/\S/u), tenant: z.string().regex(/\S/u),
   nativeIdPrefix: z.string().regex(/\S/u), entityType: z.string().min(1), freshness: freshnessSchema,
@@ -52,7 +52,7 @@ export interface Capability {
   authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
   /** One live object read, bracketed by source-side principal and grant checks. */
   getAuthorized?(subject: EvidenceSubject): Promise<{observation:Observation,grant:BusinessGrant}>
-  discoverKeys?(query:string,scope:{owner:string,project:string}):Promise<string[]>
+  discoverKeys?(query:string,scope:{owner:string,project:string,nativeIdPrefix?:string}):Promise<string[]>
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>
 }

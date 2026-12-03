@@ -1,4 +1,4 @@
-import { accessSync,constants,mkdirSync,readFileSync } from 'node:fs'
+import { mkdirSync,readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { isAbsolute,join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -12,21 +12,22 @@ import { AccountChats } from '../adapters/account-chats.ts'
 import { LarkApproval } from '../adapters/lark-approval.ts'
 import { SystemClock,type Clock } from '../clock.ts'
 import { createEngine } from '../engine.ts'
-import { gitProjectDocument } from '../knowledge/git-document.ts'
+import { installedSources } from '../adapters/installed.ts'
+import { agreementSchema,installSources,signedAgreement,sourceEntry,type SourceRegistration } from '../adapters/personal-source.ts'
 
 const text=z.string().trim().min(1),path=text.refine(isAbsolute)
 const configSchema=z.object({
-  profile:text,tenant:text,owner:text,appId:text,openId:text,stateDirectory:path,port:z.number().int().min(0).max(65535).default(7477),
-  discoveryIntervalMs:z.number().int().positive().max(2_147_483_647).default(900_000),
+  profile:text.optional(),tenant:text.optional(),owner:text,appId:text.optional(),openId:text.optional(),stateDirectory:path,port:z.number().int().min(0).max(65535).default(7477),
+  discoveryIntervalMs:z.number().int().positive().max(2_147_483_647).optional(),
+  capabilities:z.array(sourceEntry).default([]),
   accountChats:z.boolean().default(false),
   larkx:feedConfig.extend({home:path,python:path}).strict().optional(),
   accountChatPageSize:z.number().int().min(1).max(50).default(50),
   projects:z.array(z.object({project:text,definitions:z.array(approvalCode).min(1),
     card:z.object({roomId:z.string().regex(/^[1-9]\d*$/u),authorId:z.string().regex(/^[1-9]\d*$/u),
-      origin:text,pathname:text,parameter:text}).strict().optional(),agreement:z.object({
-    repository:path,path:text,refspec:text,ref:text,heading:text,field:text,signers:z.array(text).min(1),
-  }).strict()}).strict()).default([]),
-}).strict().refine(c=>c.accountChats || c.larkx || c.projects.length>0,'Configure an account chat or approval source')
+      origin:text,pathname:text,parameter:text}).strict().optional(),agreement:agreementSchema}).strict()).default([]),
+}).strict().refine(c=>c.accountChats || c.larkx || c.projects.length>0 || c.capabilities.length>0,'Configure a personal source')
+  .refine(c=>!(c.accountChats || c.larkx || c.projects.length) || !!(c.profile && c.tenant && c.appId && c.openId),'A Feishu source requires its pinned account')
 export async function approvalAccess(profile:string,transport=approvalCLI(profile)) {
   const status=z.object({identities:z.object({user:z.object({available:z.boolean(),scope:z.string().optional()})})}).safeParse(await transport({kind:'status'}))
   if (!status.success) return {userAvailable:false,taskRead:false,instanceRead:false}
@@ -35,21 +36,34 @@ export async function approvalAccess(profile:string,transport=approvalCLI(profil
 }
 export function approvalEngine(input:unknown,token:string,clock:Clock=new SystemClock(),transport?:ApprovalTransport,chatTransport?:ChatTransport,feedClient?:FeedClient,
   lease:FeedLease=acquireAccountFeed, evaluation?:{knowledgeReads:'off'}) {
+  return createPersonalHost(input,{token,clock,transport,chatTransport,feedClient,lease,evaluation})
+}
+export interface PersonalHostOptions {
+  token:string
+  clock?:Clock
+  transport?:ApprovalTransport
+  chatTransport?:ChatTransport
+  feedClient?:FeedClient
+  lease?:FeedLease
+  evaluation?:{knowledgeReads:'off'}
+  registry?:readonly SourceRegistration[]
+}
+export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),transport,chatTransport,feedClient,
+  lease=acquireAccountFeed,evaluation,registry=installedSources}:PersonalHostOptions) {
   const config=configSchema.parse(input)
   if (!token || /[^\x21-\x7e]/u.test(token)) throw Error('Provide AIU_CORE_TOKEN to Core and Pachat')
   if (new Set(config.projects.map(p=>p.project)).size!==config.projects.length) throw Error('Duplicate approval project')
-  const {profile,tenant,owner,appId,openId}=config
+  const {owner}=config
+  const {profile="",tenant="",appId="",openId=""}=config
+  const sources=installSources(config.capabilities,registry,owner,clock), enabledSources=sources.filter(s=>s.enabled)
   const capability=config.projects.length ? new LarkApproval({profile,tenant,owner,appId,openId,
     definitions:config.projects.flatMap(p=>p.definitions.map(code=>({code,project:p.project})))},clock,transport) : undefined
   const subject='approval-deadline'
-  const documents=config.projects.map(({project,agreement})=>{
-    const {signers,...binding}=agreement
-    return gitProjectDocument({...binding,project,subject,claimId:project+'/审批提醒时限',decisionSigners:()=>signers,canRead:()=>{
-      try { accessSync(binding.repository,constants.R_OK|constants.X_OK); return true } catch { return false }
-    }})
-  })
-  const projects=new Set(config.projects.map(p=>p.project))
-  const identity=createHash('sha256').update(JSON.stringify([profile,tenant,owner,appId,openId])).digest('hex')
+  const documents=[...config.projects.map(p=>signedAgreement(p.project,subject,'审批提醒时限',p.agreement)),...enabledSources.flatMap(s=>s.documents)]
+  const projects=new Set([...config.projects.map(p=>p.project),...enabledSources.flatMap(s=>s.bindings.map(b=>b.project))])
+  const account=(config.accountChats || config.larkx || config.projects.length || profile && tenant && appId && openId)
+    ? [profile,tenant,owner,appId,openId] : [owner,...sources.map(s=>s.accountKey).sort()]
+  const identity=createHash('sha256').update(JSON.stringify(account)).digest('hex')
   const directory=join(config.stateDirectory,identity)
   mkdirSync(directory,{mode:0o700,recursive:true})
   const discoveryBindings:DiscoveryWatchBinding[]=config.projects.map(p=>({project:p.project,subject,query:'approvals',capability:capability!.descriptor.name,
@@ -74,14 +88,14 @@ export function approvalEngine(input:unknown,token:string,clock:Clock=new System
   return createEngine({clock,dbPath:join(directory,'approvals.sqlite'),apiPort:config.port,connectors:connector ? {larkx:connector} : {},capabilities:[],
     personalAccess:{owner,token,messages:connector && {
       confirm:(grant,events)=>grant.connector==='larkx' ? connector.confirmMessages(grant.sessionOwner,events) : Promise.resolve(new Set()),
-    },accountChats:config.accountChats ? new AccountChats(config,chatTransport ?? chatCLI(profile,config.accountChatPageSize)) : undefined,
+    },accountChats:config.accountChats ? new AccountChats({profile,tenant,owner,appId,openId},chatTransport ?? chatCLI(profile,config.accountChatPageSize)) : undefined,
       canView:d=>d.owner===owner && projects.has(d.project),knowledge:{
       canRead:k=>projects.has(k.project),canCorrect:k=>k.owner===owner && projects.has(k.project)}},
-    personalWorker:{owner,capabilities:capability?[capability]:[],documents,discoveryIntervalMs:config.discoveryIntervalMs,
-      discoveryBindings,cardBindings,
+    personalWorker:{owner,capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
+      discoveryBindings:[...discoveryBindings,...enabledSources.flatMap(s=>s.bindings)],cardBindings,
       policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:()=>({version:'approval-watch-v1',privateEnabled:true}),
         canRead:k=>projects.has(k.project),readSource:async()=>null},
-      onError:()=>console.error('Approval or project source unavailable. Check the personal inbox and configured project access.')}})
+      onError:()=>console.error('Personal or project source unavailable. Check the personal inbox and configured project access.')}})
 }
 async function main(args:string[]) {
   if (args.length===2 && args[0]==='--check-profile') {
@@ -89,11 +103,11 @@ async function main(args:string[]) {
     return
   }
   if (args.length!==2 || args[0]!=='--config') throw Error('Usage: core:approvals -- --config FILE | --check-profile PROFILE')
-  const engine=approvalEngine(JSON.parse(readFileSync(args[1]!,'utf8')),process.env.AIU_CORE_TOKEN ?? '')
+  const engine=createPersonalHost(JSON.parse(readFileSync(args[1]!,'utf8')),{token:process.env.AIU_CORE_TOKEN ?? ''})
   for (const signal of ['SIGINT','SIGTERM'] as const) process.once(signal,()=>{void engine.stop()})
   console.log(await engine.start())
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   process.umask(0o077)
-  main(process.argv.slice(2)).catch(()=>{console.error('Approval Core failed. Check profile, configuration, read permissions and loopback port.');process.exitCode=1})
+  main(process.argv.slice(2)).catch(()=>{console.error('Personal Core failed. Check profile, configuration, read permissions and loopback port.');process.exitCode=1})
 }

@@ -145,7 +145,7 @@ export function createEngine(options: EngineOptions) {
       caps = new Capabilities(options.capabilities, options.clock, store, publish, config?.capabilities)
       const cards = config && (config.cardBindings?.length || config.discoveryBindings?.length)
         ? new CardSource(config.cardBindings ?? [],config.owner,options.connectors,caps,store,options.clock,config.discoveryBindings) : undefined
-      if (cards && config?.discoveryBindings?.length) discovery=cards.scheduleDiscovery(config.discoveryIntervalMs ?? 900_000,
+      if (cards && config?.discoveryBindings?.length) discovery=cards.scheduleDiscovery(config.discoveryIntervalMs,
         config.onError ?? (error=>console.error('Private business discovery failed',error)))
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish, cards?.ingest))

@@ -1,3 +1,4 @@
+import { withReadSlot } from './read-slot.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { z } from 'zod'
@@ -65,25 +66,12 @@ function classified(raw:unknown,command:ReadCommand) {
 }
 const success=z.object({ok:z.literal(true),identity:z.literal('user'),data:z.unknown()})
 const run=promisify(execFile)
-let active=0
-const waiting:Array<()=>void>=[]
-async function enter() {
-  if (active<3) { active++; return }
-  if (waiting.length>=128) throw unavailable()
-  await new Promise<void>(resolve=>waiting.push(resolve))
-}
-function leave() {
-  const next=waiting.shift()
-  if (next) next()
-  else active--
-}
 /** Only typed, pinned-profile reads can reach a process. Never attach CLI output to an error. */
 function readCLI(profile:string, chatPageSize=50) {
   profileName.parse(profile)
   return async (command:ReadCommand)=>{
     const args=larkReadArgs(profile,command,chatPageSize)
-    await enter()
-    try {
+    return withReadSlot(async()=>{
       let stdout:string
       try { ({stdout}=await run('lark-cli',args,{encoding:'utf8',timeout:8_000,maxBuffer:2*1024*1024,killSignal:'SIGKILL'})) }
       catch (error) {
@@ -114,7 +102,7 @@ function readCLI(profile:string, chatPageSize=50) {
       const envelope=success.safeParse(json)
       if (!envelope.success || !Object.hasOwn(json as object,'data')) throw classified(json,command)
       return envelope.data.data
-    } finally { leave() }
+    })
   }
 }
 export function approvalCLI(profile:string):ApprovalTransport { return readCLI(profile) }

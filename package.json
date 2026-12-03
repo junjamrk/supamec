@@ -11,6 +11,7 @@
   "scripts": {
     "core:typecheck": "tsc -p core/tsconfig.json",
     "core:personal-fixture": "node core/tools/personal-fixture.ts",
+    "core:personal": "node core/tools/approvals.ts",
     "core:approvals": "node core/tools/approvals.ts",
     "core:test": "node --test 'core/test/**/*.test.ts'",
     "build:web": "tsc -p tsconfig.web.json && vite build",

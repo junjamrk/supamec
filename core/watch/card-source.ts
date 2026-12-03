@@ -85,12 +85,13 @@ export class CardSource {
       this.discoveries.set(digest([match(binding),rule(binding),binding.query]),binding)
     }
   }
-  async discover(stopped:()=>boolean,onError:(error:unknown)=>void) {
-    for (const [version,binding] of this.discoveries) {
+  async discover(stopped:()=>boolean,onError:(error:unknown)=>void,versions:ReadonlySet<string>) {
+    for (const version of versions) {
+      const binding=this.discoveries.get(version)!
       if (stopped()) return
       const scope={owner:this.owner,project:binding.project}
       try {
-        const keys=await this.caps.discoverPrivate(binding.capability,binding.query,binding.entityType,scope)
+        const keys=await this.caps.discoverPrivate(binding.capability,binding.query,binding.entityType,{...scope,nativeIdPrefix:binding.nativeIdPrefix})
         if (stopped()) return
         if (keys.some(key=>!this.matchesEntity(key,binding))) throw Error('Out-of-scope discovered entity')
         const at=this.clock.now().getTime()
@@ -117,21 +118,32 @@ export class CardSource {
       }
     }
   }
-  scheduleDiscovery(intervalMs:number,onError:(error:unknown)=>void) {
-    if (!Number.isSafeInteger(intervalMs) || intervalMs<=0 || intervalMs>2_147_483_647) throw Error('Invalid discovery interval')
-    let stopped=false, cancel:(()=>void)|undefined, running:Promise<void>|undefined
-    const refresh=()=>{
-      if (stopped) return Promise.resolve()
-      if (!running) {
-        cancel?.()
-        running=this.discover(()=>stopped,onError).finally(()=>{
-          running=undefined
-          if (!stopped) cancel=this.clock.schedule(intervalMs,refresh)
-        })
+  scheduleDiscovery(overrideMs:number|undefined,onError:(error:unknown)=>void) {
+    let stopped=false
+    const jobs=[...this.discoveries].map(([id,b])=>{
+      const query=this.caps.discoveryQuery(b.capability,b.query)
+      const ms=overrideMs ?? Math.ceil(1000*(query?.intervalSec ?? 900))
+      if(!Number.isSafeInteger(ms) || ms<=0 || ms>2_147_483_647)throw Error('Invalid discovery interval')
+      const versions=new Set([id])
+      let cancel:(()=>void)|undefined,running:Promise<void>|undefined
+      const refresh=()=>{
+        if(stopped)return Promise.resolve()
+        if(!running){
+          cancel?.()
+          const started=this.clock.now().getTime()
+          running=this.discover(()=>stopped,onError,versions).finally(()=>{
+            running=undefined
+            const elapsed=this.clock.now().getTime()-started
+            const slow=query?.slowScanMs!==undefined && elapsed>query.slowScanMs
+            if(!stopped)cancel=this.clock.schedule(slow ? Math.min(2_147_483_647,2*ms) : ms,refresh)
+          })
+        }
+        return running
       }
-      return running
-    }
-    return {refresh,async stop(){ stopped=true; cancel?.(); await running }}
+      return {refresh,async stop(){cancel?.();await running}}
+    })
+    return {async refresh(){for(const job of jobs)await job.refresh()},
+      async stop(){stopped=true;await Promise.all(jobs.map(job=>job.stop()))}}
   }
   // Runs within the archive + checkpoint transaction. No network call belongs in this hook.
   ingest: OnArchivedChange = (source, sessionOwner, row, at) => {

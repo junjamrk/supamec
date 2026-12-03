@@ -68,6 +68,7 @@ export class Capabilities {
       for (const q of descriptor.queries) {
         if (!q.name || names.has(q.name) || !Number.isFinite(q.intervalSec) || q.intervalSec <= 0)
           throw new RangeError('Invalid discovery query')
+        if(q.slowScanMs!==undefined && (!Number.isSafeInteger(q.slowScanMs) || q.slowScanMs<=0))throw new RangeError('Invalid discovery time budget')
         freshnessSchema.parse(q.freshness)
         names.add(q.name)
       }
@@ -177,7 +178,10 @@ export class Capabilities {
     const cap = this.adapters.get(capability)
     return !this.stopped && cap !== undefined && cap.descriptor.enabled !== false
   }
-  async discoverPrivate(name:string,query:string,type:string,scope:ReadScope) {
+  discoveryQuery(name:string,query:string) {
+    return this.adapters.get(name)?.descriptor.queries.find(q=>q.name===query)
+  }
+  async discoverPrivate(name:string,query:string,type:string,scope:ReadScope & {nativeIdPrefix?:string}) {
     const cap=this.adapters.get(name)
     if (!this.enabled(name) || !this.privateNames.has(name) || !cap?.discoverKeys || !cap.descriptor.queries.some(q=>q.name===query) ||
         !this.contracts.get(name)?.has(type)) throw Error('Private discovery unavailable')

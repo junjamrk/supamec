@@ -447,7 +447,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
@@ -511,6 +511,22 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         }
         try await press("查看判断依据")
         try await press("查看业务查证")
+        if CommandLine.arguments[2] == "--mr-source" {
+          try require(try clickRenderedLabel("demo/work!17",clickWhenFound:false),"未显示当前合并请求")
+          try require(try clickRenderedLabel("待我评审",clickWhenFound:false),"未显示按人核验的评审状态")
+          try capture("mr-evidence")
+          window.setContentSize(NSSize(width:960,height:600))
+          try await settle()
+          try require(try clickRenderedLabel("demo/work!17",clickWhenFound:false),"窄窗丢失业务编号")
+          try capture("mr-compact")
+          escape()
+          try await settle()
+          try await press("研发项目/合并请求评审时限@2")
+          try await press("查看文档原文")
+          try require(try clickRenderedLabel("提醒时限72小时",clickWhenFound:false),"未显示当时生效的评审约定")
+          try capture("mr-agreement")
+          return
+        }
         try require(try clickRenderedLabel("APR_808",clickWhenFound:false),"未看到来自审批中心的实例")
         try require(try clickRenderedLabel("本人节点",clickWhenFound:false),"未看到本人节点")
         try capture("approval-center")
@@ -591,7 +607,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
 @main enum RunGallery {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
-      ["--correction", "--card-source","--approval-source","--approval-permissions","--live-inbox","--resume-inbox",
+      ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
        "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)

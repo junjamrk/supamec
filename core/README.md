@@ -167,3 +167,38 @@ const evidence: EvidenceContract = {
 可选的 `gaps.json` 为含 stream、from、to、reason 的数组；`probe.json` 与 `write-behavior.json` 均用规范会话 Ref 作键。
 回补窗口两端都包含。watch 从游标后一项继续，支持 AbortSignal。写入结果保存在回放实例内，已入库的回显保存在 Archive。
 常规测试使用真实回环 TCP。执行环境拒绝 bind 时，测试会报告 EPERM，并通过内存连接对验证同一 HTTP 服务和 SSE 字节流。
+
+## Codebase 合并请求
+
+`npm run core:personal -- --config FILE` 是个人宿主入口。原审批配置可继续使用 `core:approvals`。只使用 Codebase 时，准备已登录本机个人账号的 `bytedcli`，用 `bytedcli --json codebase user get` 确认 `data.User.Id` 与 `TenantId`，用 `bytedcli --json codebase mr get -R REPO IID` 确认 `data.repository` 的路径与 ID。将示例替换为本人项目，Core 与 Pachat 进程使用同一个 `AIU_CORE_TOKEN`。
+
+```json
+{
+  "owner": "local-owner",
+  "stateDirectory": "/absolute/path/to/personal-state",
+  "capabilities": [{
+    "name": "codebase-mr",
+    "version": "1",
+    "settings": {"userId": "10", "tenantId": "0"},
+    "projects": [{
+      "project": "研发项目",
+      "repositories": [{"path": "demo/work", "id": "101"}],
+      "review": {
+        "repository": "/absolute/path/to/policy-git",
+        "refspec": "refs/heads/project",
+        "path": "项目约定.md",
+        "ref": "project-handbook",
+        "heading": "评审跟进",
+        "field": "提醒时限",
+        "signers": ["ssh-ed25519 REPLACE_WITH_PROJECT_DECIDER_PUBLIC_KEY"]
+      }
+    }]
+  }]
+}
+```
+
+在签名 Git 版本的「评审跟进」标题下写入一行 `- 提醒时限：48 小时`。该约定从 MR 创建时计时，到点再确认本人是否仍待评审。需要跟进自己创建的 MR 时，在同个项目加上 `authored` 并指定该角色的约定。已启用审批的配置可在原根对象追加同样的 `capabilities`。将条目的 `enabled` 设为 `false` 并重启 Core 即停用。
+
+打开 Pachat 的「个人提醒 → 查看判断依据 → 查看业务查证」阅读 MR，再按 Esc 打开决定引用的知识版本。复验 `node --test core/test/codebase-mr.test.ts` 会执行合成 CLI、切换授权、重启和四组记忆对照；有本机验收宿主时，设置 `PACHAT_MR_GALLERY` 为宿主可执行文件，`PACHAT_MR_PICTURES` 为已有空目录即可截图。
+
+默认每 15 分钟发现待本人评审的 MR，每 30 分钟发现本人正在等评审的 MR。扫描超过 20 秒时，该项目仓库的这一条查询将下一轮间隔加倍；恢复正常后回到原周期。
