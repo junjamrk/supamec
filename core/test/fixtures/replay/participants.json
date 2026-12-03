@@ -1,0 +1,4 @@
+[
+  {"ref":"ref:sim/lab/participant/unit-0","displayName":"测试单元零","kind":"human","isOwner":true},
+  {"ref":"ref:sim/lab/participant/unit-1","displayName":"测试发生器","kind":"bot"}
+]
