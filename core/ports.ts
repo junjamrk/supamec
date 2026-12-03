@@ -1,0 +1,43 @@
+import { z } from 'zod'
+import { instantSchema, refSchema } from './domain.ts'
+import type { Change, Conversation, Freshness, Observation, Op, Participant, Ref } from './domain.ts'
+
+export type { Clock } from './clock.ts'
+export const gapSchema = z.object({ from: instantSchema, to: instantSchema, reason: z.string() })
+export type Gap = z.infer<typeof gapSchema>
+export interface Page<T> { items: T[], next?: string, gaps: Gap[] }
+export const probeSchema = z.object({
+  live: z.enum(['push', 'poll', 'none']), history: z.enum(['range', 'snapshot', 'none']),
+  actions: z.record(z.enum(['send', 'reply', 'edit', 'react', 'markRead']), z.enum(['user', 'deeplink'])),
+})
+export type Probe = z.infer<typeof probeSchema>
+export const linkSchema = z.enum(['online', 'degraded', 'offline', 'revoked'])
+export type Link = z.infer<typeof linkSchema>
+export const writeResultSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('confirmed'), receipt: refSchema }),
+  z.object({ state: z.enum(['unknown', 'denied', 'unsupported']), deeplink: z.string().optional() }),
+])
+export type WriteResult = z.infer<typeof writeResultSchema>
+export interface UserSessionConnector {
+  me(): Promise<{ owner: Ref, grantVersion: string }>
+  resolve(alias: Ref): Promise<Ref | null>
+  streams(page?: string): Promise<Page<Ref>>
+  probe(target: Ref): Promise<Probe>
+  status(): Promise<{ link: Link }>
+  watch(cursor?: string, signal?: AbortSignal): AsyncIterable<Change>
+  backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>>
+  write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult>
+  reconcile(idempotencyKey: string): Promise<WriteResult>
+  revoke(): Promise<void>
+  conversation?(ref: Ref): Promise<Conversation | null>
+  participant?(ref: Ref): Promise<Participant | null>
+}
+export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness }
+export interface Capability {
+  descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[] }
+  discover(queryName: string): Promise<Observation[]>
+  get(entityKey: string): Promise<Observation>
+}
+export interface ModelPort {
+  generate<T>(request: { instructions: string, context: string, output: z.ZodType<T> }): Promise<T>
+}

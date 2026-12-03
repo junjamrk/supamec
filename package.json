@@ -9,6 +9,8 @@
   },
   "main": "engine/dist/src/main.js",
   "scripts": {
+    "core:typecheck": "tsc -p core/tsconfig.json",
+    "core:test": "node --test 'core/test/**/*.test.ts'",
     "build:web": "tsc -p tsconfig.web.json && vite build",
     "build": "tsc -p tsconfig.json && node engine/scripts/render-launchagent.mjs --no-mkdir",
     "typecheck": "tsc -p tsconfig.json --noEmit",

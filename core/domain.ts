@@ -1,0 +1,162 @@
+import { z } from 'zod'
+
+const refKinds = ['conversation', 'message', 'participant', 'entity'] as const
+type RefKind = typeof refKinds[number]
+export type Ref = `ref:${string}/${string}/${RefKind}/${string}`
+export interface RefParts {
+  platform: string
+  tenant: string
+  kind: RefKind
+  nativeId: string
+}
+
+export function parseRef(value: string): RefParts {
+  const match = /^ref:([^/\s]+)\/([^/\s]+)\/(conversation|message|participant|entity)\/([^/\s]+)$/u.exec(value)
+  if (!match) throw new TypeError('Invalid ref')
+  return {
+    platform: decodeURIComponent(match[1]!), tenant: decodeURIComponent(match[2]!),
+    kind: match[3] as RefKind, nativeId: decodeURIComponent(match[4]!),
+  }
+}
+
+export function formatRef({ platform, tenant, kind, nativeId }: RefParts): Ref {
+  if (!platform || !tenant || !nativeId || !refKinds.includes(kind)) throw new TypeError('Invalid ref components')
+  return `ref:${encodeURIComponent(platform)}/${encodeURIComponent(tenant)}/${kind}/${encodeURIComponent(nativeId)}`
+}
+
+function refOf(kind?: RefKind) {
+  return z.custom<Ref>(value => {
+    if (typeof value !== 'string') return false
+    try {
+      const parts = parseRef(value)
+      return kind === undefined || parts.kind === kind
+    } catch { return false }
+  }, 'Invalid ref')
+}
+
+export const refSchema = refOf()
+export const streamSchema = refOf('conversation')
+export const participantRefSchema = refOf('participant')
+export const instantSchema = z.string().datetime({ offset: true }).transform(value => new Date(value).toISOString())
+const authorKind = z.enum(['human', 'bot', 'agent'])
+const inlineSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('text'), text: z.string() }).strict(),
+  z.object({ type: z.literal('mention'), ref: participantRefSchema, label: z.string() }).strict(),
+  z.object({ type: z.literal('link'), label: z.string(), url: z.string() }).strict(),
+])
+const leafSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('text'), spans: z.array(inlineSchema) }).strict(),
+  z.object({ type: z.literal('image'), ref: refSchema, alt: z.string().optional() }).strict(),
+  z.object({ type: z.literal('file'), ref: refSchema, name: z.string() }).strict(),
+  z.object({ type: z.literal('quote'), ref: refSchema, text: z.string() }).strict(),
+  z.object({ type: z.literal('system'), text: z.string() }).strict(),
+])
+export type Block = z.infer<typeof leafSchema> | {
+  type: 'card'
+  title: string
+  body: Block[]
+  fields: { label: string, value: string }[]
+  links: { label: string, url: string }[]
+}
+export const blockSchema: z.ZodType<Block> = z.lazy(() => z.union([leafSchema, z.object({
+  type: z.literal('card'), title: z.string(), body: z.array(blockSchema),
+  fields: z.array(z.object({ label: z.string(), value: z.string() }).strict()),
+  links: z.array(z.object({ label: z.string(), url: z.string() }).strict()),
+}).strict()]))
+export const contentSchema = z.object({ blocks: z.array(blockSchema) }).strict()
+export type MessageContent = z.infer<typeof contentSchema>
+
+export function plainText({ blocks }: MessageContent): string {
+  function render(block: Block): string {
+    switch (block.type) {
+      case 'text': return block.spans.map(span => span.type === 'text' ? span.text : span.label).join('')
+      case 'card': return [block.title, ...block.body.map(render),
+        ...block.fields.map(f => `${f.label} ${f.value}`), ...block.links.map(link => link.label)].join(' ')
+      case 'image': return block.alt ?? ''
+      case 'file': return block.name
+      case 'quote': case 'system': return block.text
+    }
+  }
+  return blocks.map(render).join('\n')
+}
+
+export const publicChangeSchema = z.object({
+  id: refSchema, kind: z.enum(['message.created', 'message.recalled', 'reaction.added', 'read.updated', 'message.edited']),
+  stream: streamSchema, author: participantRefSchema, occurredAt: instantSchema,
+  thread: refSchema.optional(), rev: z.string().optional(), cursor: z.string().min(1).optional(),
+  isSelf: z.boolean(), authorKind, content: contentSchema.optional(),
+})
+export const changeSchema = publicChangeSchema.extend({ raw: z.unknown().optional() })
+export type Change = z.infer<typeof changeSchema>
+export const conversationSchema = z.object({
+  ref: streamSchema, kind: z.enum(['dm', 'group', 'topic', 'agent']), title: z.string(),
+  members: z.array(participantRefSchema).optional(),
+})
+export type Conversation = z.infer<typeof conversationSchema>
+export const participantSchema = z.object({ ref: participantRefSchema, displayName: z.string(), kind: authorKind })
+export type Participant = z.infer<typeof participantSchema>
+
+type Json = null | string | boolean | number | Json[] | { [key: string]: Json }
+const jsonSchema: z.ZodType<Json> = z.lazy(() => z.union([
+  z.null(), z.string(), z.boolean(), z.number().finite(), z.array(jsonSchema), z.record(jsonSchema),
+]))
+export const fieldsSchema = z.record(jsonSchema)
+export const freshnessSchema = z.object({
+  maxAgeSec: z.number().nonnegative().finite(), swrSec: z.number().nonnegative().finite(),
+  sieSec: z.number().nonnegative().finite(),
+})
+export type Freshness = z.infer<typeof freshnessSchema>
+export const observationErrorSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('auth_missing_scope'), scope: z.string().min(1), message: z.string() }),
+  z.object({ kind: z.literal('not_found'), message: z.string() }),
+  z.object({ kind: z.literal('timeout'), message: z.string() }),
+  z.object({ kind: z.literal('unavailable'), message: z.string() }),
+])
+export type ObservationError = z.infer<typeof observationErrorSchema>
+const observationBase = z.object({
+  entityKey: z.string().min(1), entityType: z.string().min(1), fields: fieldsSchema, observedAt: instantSchema,
+  source: z.object({ capability: z.string(), command: z.string(), args: z.array(z.string()) }),
+  freshness: freshnessSchema,
+})
+export const observationSchema = z.discriminatedUnion('status', [
+  observationBase.extend({ status: z.literal('ok') }),
+  observationBase.extend({ status: z.literal('error'), error: observationErrorSchema }),
+])
+export type Observation = z.infer<typeof observationSchema>
+
+export const obligationStates = ['pending_me', 'waiting_other', 'done', 'ignored', 'snoozed'] as const
+const evidenceSchema = z.object({ kind: z.enum(['event', 'observation', 'reply', 'manual']), ref: z.string() })
+const doneEvidenceSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('observation'), ref: z.string(), terminal: z.literal(true) }),
+  z.object({ kind: z.literal('reply'), ref: refSchema }),
+  z.object({ kind: z.literal('manual'), ref: z.string() }),
+])
+export const obligationHistorySchema = z.object({
+  state: z.enum(obligationStates), occurredAt: instantSchema, reason: z.string(), evidence: z.array(evidenceSchema),
+})
+const obligationBase = z.object({
+  id: z.string(), direction: z.enum(['owe_other', 'owed_by_other', 'waiting']),
+  category: z.enum(['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life']),
+  conclusion: z.string(), systemOfRecord: z.string(), entityKey: z.string(), dueAt: instantSchema.optional(),
+  slaSec: z.number().optional(), pendingSince: instantSchema,
+  evidence: z.array(evidenceSchema), streams: z.array(streamSchema),
+  priority: z.enum(['P0', 'P1', 'P2', 'P3']), priorityReason: z.string(), history: z.array(obligationHistorySchema),
+})
+export const obligationSchema = z.discriminatedUnion('state', [
+  obligationBase.extend({ state: z.enum(['pending_me', 'waiting_other', 'ignored']) }),
+  obligationBase.extend({ state: z.literal('done'), resolution: doneEvidenceSchema }),
+  obligationBase.extend({ state: z.literal('snoozed'), resumeState: z.enum(['pending_me', 'waiting_other']),
+    until: z.union([z.object({ time: instantSchema }), z.object({ condition: z.string() })]) }),
+])
+export type Obligation = z.infer<typeof obligationSchema>
+export const opSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.enum(['send', 'reply', 'edit']), text: z.string() }),
+  z.object({ kind: z.literal('react'), emoji: z.string() }), z.object({ kind: z.literal('markRead') }),
+])
+export type Op = z.infer<typeof opSchema>
+export const outboundStates = ['draft', 'approved', 'submitted', 'confirmed', 'unknown', 'denied', 'unsupported'] as const
+export const outboundIntentSchema = z.object({
+  idempotencyKey: z.string().min(1), target: streamSchema, op: opSchema, grant: z.string(), state: z.enum(outboundStates),
+  occurredAt: instantSchema, receipt: refSchema.optional(), deeplink: z.string().optional(),
+})
+export type OutboundIntent = z.infer<typeof outboundIntentSchema>
