@@ -39,6 +39,15 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
     if port == 21403 { reply(403, ["error": "stub-raw-detail"]); return }
     guard url.host == "127.0.0.1" else { reply(404, [:]); return }
     let reads = Self.log(port).filter { $0.url?.path == url.path }.count
+    if port == 21451 || port == 21452 {
+      let item: [String:Any] = ["id":"one","state":"waiting_other","conclusion":"demo/work!17","systemOfRecord":"codebase-mr","history":[]]
+      if url.path == "/api/ledger" {
+        reply(200,["pending_me":[],"waiting_other":(port == 21452 || reads == 1 ? [item] : []),"done_today":[],"life":[]])
+      } else if url.path == "/api/obligations/one" {
+        Self.lock.withLock { Self.delayed[port] = { reply(200,item) } }
+      } else { reply(404,[:]) }
+      return
+    }
     if reads >= 2 {
       if port == 21417 && url.path == "/api/notifications" { reply(404, [:]); return }
       if port == 21418 && url.path == "/api/decisions/71" { reply(403, [:]); return }
@@ -343,5 +352,25 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
       let data = try #require(bitmap.representation(using: .png, properties: [:]))
       try data.write(to: URL(fileURLWithPath: output))
     }
+  }
+}
+
+
+@MainActor @Test func lateLedgerDetailCannotReappearAfterRevocationOrLeavingTheConversation() async throws {
+  for port in [21451,21452] {
+    let reader = LedgerReader(try synthetic(port))
+    await reader.refresh()
+    #expect(reader.page?.waiting_other.first?.id == "one")
+    let request = Task { await reader.open("one") }
+    for _ in 0..<80 {
+      if SyntheticCore.hasDelayed(port) { break }
+      try await Task.sleep(nanoseconds:5_000_000)
+    }
+    try #require(SyntheticCore.hasDelayed(port))
+    if port == 21451 { await reader.refresh() } else { reader.hide() }
+    SyntheticCore.completeDelayed(port)
+    await request.value
+    #expect(reader.detail == nil)
+    #expect(reader.page?.items.isEmpty ?? true)
   }
 }

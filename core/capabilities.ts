@@ -82,6 +82,7 @@ export class Capabilities {
     const name = cap.descriptor.name
     const contract = scope && this.contracts.get(name)?.get(fallback.entityType)
     const subject = scope && {owner:scope.owner,project:scope.project,entityKey:fallback.entityKey,entityType:fallback.entityType}
+    const ticket=scope && cap.responsibility ? this.store.responsibilities.ticket(scope,name,fallback.entityKey) : undefined
     let receipt: EvidenceReceipt | undefined
     let records: Observation[]
     try {
@@ -113,7 +114,12 @@ export class Capabilities {
         status: 'error', error: failure(e) }]
     }
     const at = this.clock.now().toISOString()
-    if (scope) return this.store.transaction(() => records.map(record => this.store.recordPrivateRead(scope,record,at,receipt)))
+    if (scope) return this.store.transaction(() => records.map(record => {
+      const saved=this.store.recordPrivateRead(scope,record,at,receipt)
+      const fact=receipt && cap.responsibility?.(record)
+      if (fact && receipt && ticket!==undefined) this.store.responsibilities.record(scope,saved,receipt,fact,ticket)
+      return saved
+    }))
     const failed = records.find(obs => obs.status === 'error')
     const events = this.store.transaction(() => {
       const added = records.map(obs => this.store.record(obs, at))
@@ -192,6 +198,8 @@ export class Capabilities {
     })) throw Error('Private discovery returned an incompatible result')
     return [...new Set(keys)]
   }
+  tracksResponsibilities(name:string) { return !!this.adapters.get(name)?.responsibility }
+  responsibility(name:string,item:Observation) { return this.adapters.get(name)?.responsibility?.(item) }
   title(name:string,type:string) { return this.contracts.get(name)?.get(type)?.title }
   recordLabel(name:string,type:string,readId:number) {
     const contract=this.contracts.get(name)?.get(type)

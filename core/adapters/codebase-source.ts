@@ -16,7 +16,7 @@ const policies={review:{subject:'mr-review-age',title:'合并请求评审时限'
 export function codebaseSource(transport?:MRTransport):SourceRegistration {
   return {name:mrName,version:'1',install(input,scope,owner,clock){
     const config=settings.parse(input),projects=z.array(project).min(1).parse(scope)
-    const repositories=projects.flatMap(p=>p.repositories.map(r=>({...r,project:p.project})))
+    const repositories=projects.flatMap(p=>p.repositories.map(r=>({...r,project:p.project,review:!!p.review,authored:!!p.authored})))
     const capability=new CodebaseMR({...config,repositories,owner},clock,transport)
     const bindings:DiscoveryWatchBinding[]=[],documents:ProjectDocument[]=[]
     const cardRoutes:NonNullable<SourcePackage['cardRoutes']>=[]

@@ -134,7 +134,7 @@ const doneEvidenceSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('manual'), ref: z.string() }),
 ])
 export const obligationHistorySchema = z.object({
-  state: z.enum(obligationStates), occurredAt: instantSchema, reason: z.string(), evidence: z.array(evidenceSchema),
+  state: z.enum([...obligationStates, 'released']), occurredAt: instantSchema, reason: z.string(), evidence: z.array(evidenceSchema),
 })
 export const categorySchema = z.enum(['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life'])
 export interface CardSignal {

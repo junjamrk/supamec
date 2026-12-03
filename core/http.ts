@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { PersonalLedger } from './personal-ledger.ts'
 import { handlePersonalResource, type PersonalAccess } from './personal-api.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -29,6 +30,7 @@ function frame(event: ApiEvent) {
 }
 
 export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource) {
+  const ledger=personal && new PersonalLedger(store,caps)
   const messages = personal && new MessageContextAPI(store,personal,cards)
   const clients = new Set<ServerResponse>()
   const inboxEvents = new InboxEvents()
@@ -37,7 +39,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const path = url.pathname.split('/').map(decode)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
-    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents)) return
+    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger)) return
     if (store.privateArchive() && !(req.method === 'GET' && url.pathname === '/api/health')) {
       return json(res, schema.error, { error: 'Not found' }, 404)
     }

@@ -10,6 +10,8 @@ import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
 import { availableMessageSQL, contextMigration, MessageArchive } from './message-context.ts'
 import type { EvidenceReceipt } from '../capability-evidence.ts'
 
+import { Responsibilities,responsibilityMigration } from './responsibilities.ts'
+
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
 export type Recorded = Observation & { id: number, recorded_at: string }
 export interface ReadScope { owner: string, project: string }
@@ -38,12 +40,14 @@ const discoveryHints={id:'016-discovery-hints',dependsOn:[discoveryMigration.id]
 
 export class Store {
   private db: DatabaseSync
+  readonly responsibilities: Responsibilities
   readonly personal: PersonalAgent
   readonly archive: MessageArchive
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,...personalMigrations])
+      this.responsibilities = new Responsibilities(this.db)
       this.personal = new PersonalAgent(this.db)
       this.archive = new MessageArchive(this.db)
     } catch (error) { this.db.close(); throw error }

@@ -287,7 +287,8 @@ public final class CoreInbox: ObservableObject {
   private var receiptClick = UUID()
   private var live: LiveInbox?
 
-  public init(client: CoreReadClient) { api = client }
+  let ledger: LedgerReader
+  public init(client: CoreReadClient) { api = client; ledger = LedgerReader(client) }
 
   public func refresh() async {
     if let live { await live.refresh() } else { await load(append: false) }

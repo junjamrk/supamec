@@ -13,6 +13,8 @@ import { personalFeedStatusResponse } from './api-schemas.ts'
 import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
 import { observationDetail } from './capability-evidence.ts'
 import type { InboxEvents } from './notifications/events.ts'
+import { ledgerResponse } from './api-schemas.ts'
+import type { PersonalLedger } from './personal-ledger.ts'
 import { ChatReadError, type AccountChats } from './adapters/account-chats.ts'
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
@@ -40,18 +42,32 @@ function respond(res: ServerResponse, status: number, value: unknown) {
   res.end(JSON.stringify(value))
 }
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
-  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents): Promise<boolean> {
+  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents, ledger?:PersonalLedger): Promise<boolean> {
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
   const feed = path.length===4 && path[2]==='account' && path[3]==='feed'
   const chats = path[2] === 'account' && path[3] === 'chats'
-  if (!context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
+  const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations')
+  if (!ledgerRequest && !context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
   if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-aiu-token'], access.token)) {
-    respond(res,403,{ error:'Forbidden' }); return true
+    if (ledgerRequest) respond(res,404,{error:'Not found'})
+    else respond(res,403,{error:'Forbidden'})
+    return true
   }
   const visible = (id: number) => messages?.decisionView(id)
+  if (ledgerRequest) {
+    const detail=path[2]==='obligations'
+    if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
+    else if (!ledger || (detail ? path.length!==4 || !/^[a-f0-9]{64}$/.test(path[3] ?? '') : path.length!==3)) respond(res,404,{error:'Not found'})
+    else {
+      const view=await ledger.read(access.owner,clock.now(),detail?path[3]:undefined)
+      if (detail) respond(res,view.detail?200:404,view.detail ?? {error:'Not found'})
+      else respond(res,200,ledgerResponse.parse({...view.groups,verificationIncomplete:view.verificationIncomplete}))
+    }
+    return true
+  }
   if (feed) {
     if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
     else respond(res,200,personalFeedStatusResponse.parse({sources:access.feedStatus?.() ?? []}))

@@ -7,7 +7,7 @@ import { codebaseCLI,decimalId,repositoryPath,tenantId,unavailable,verifyAccount
 export const mrName='codebase-mr',mrType='codebase.merge_request'
 export const mrRoute={platform:'bytedance',tenant:'codebase'} as const
 export const repoSchema=z.object({path:repositoryPath,id:decimalId}).strict()
-type Repository=z.infer<typeof repoSchema> & {project:string}
+type Repository=z.infer<typeof repoSchema> & {project:string,review?:boolean,authored?:boolean}
 type Settings={userId:string,tenantId:string,owner:string,repositories:Repository[]}
 const repo=z.object({path:repositoryPath,id:decimalId})
 const row=z.object({Id:decimalId,Number:z.number().int().positive().safe(),TargetRepoId:decimalId,Status:z.enum(['open','merged','closed']),CreatedBy:z.object({Id:decimalId})})
@@ -85,12 +85,26 @@ export class CodebaseMR implements Capability {
     await this.grant()
     const now=this.clock.now(),createdAt=Date.parse(mr.CreatedAt)
     if(!Number.isSafeInteger(createdAt) || createdAt<=0 || createdAt>now.getTime())throw unavailable()
+    const updatedAt=Date.parse(mr.UpdatedAt)
+    if (!Number.isSafeInteger(updatedAt) || updatedAt<createdAt || updatedAt>now.getTime())throw unavailable()
     const maxAge=mr.Status==='merged'?604800:mr.Status==='closed'?86400:myReview?900:1800
     const observation:Observation={entityKey:key,entityType:mrType,evidenceVersion:display.version,source:{capability:mrName,command:'mr',args:[repo.path,iid]},
       observedAt:now.toISOString(),status:'ok',freshness:ttl(maxAge),fields:{project:repo.project,identifier:repo.path+'!'+iid,
         state:mr.Status,lifecycle:mr.Status==='open'?'active':'terminal',waitingOn:myReview?'me':waitingForReviewer?'other':'nobody',
-        createdAt,myReview,waitingForReviewer,reviewClosed:!myReview,authoredClosed:!waitingForReviewer}}
+        createdAt,updatedAt,myReview,waitingForReviewer,reviewClosed:!myReview,authoredClosed:!waitingForReviewer}}
     return {observation,grant}
+  }
+  responsibility(item:Observation): import('../storage/responsibilities.ts').ResponsibilityFact | null {
+    if (item.status!=='ok')return null
+    const {repo}=this.location(item.entityKey)
+    const {state,updatedAt,identifier,myReview,waitingForReviewer}=item.fields
+    if (typeof updatedAt!=='number' || typeof identifier!=='string' || (!repo.review && !repo.authored))return null
+    const policy=JSON.stringify([!!repo.review,!!repo.authored])
+    const phase=state==='closed' || state==='merged'?'done':repo.review && myReview===true?'pending_me':
+      repo.authored && waitingForReviewer===true?'waiting_other':'released'
+    const label=phase==='pending_me'?'待我评审':phase==='waiting_other'?'我在等评审':
+      state==='merged'?'已合入':state==='closed'?'已关闭':'当前没有评审责任'
+    return {phase,policy,revision:updatedAt,category:'mr',conclusion:identifier+' · '+label}
   }
   async get(key:string){return (await this.one(key)).observation}
   async getAuthorized(s:EvidenceSubject){

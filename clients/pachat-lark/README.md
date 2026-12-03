@@ -115,3 +115,16 @@ node core/tools/eval/pachat-correction.ts "clients/pachat-lark/build-gallery/Pac
 在原生后台感知验收中，`PACHAT_FEED_GALLERY` 指向 gallery 可执行文件。`PACHAT_FEED_TYPING=1` 让 `core/test/feishu-read.test.ts` 的待核验样本在普通聊天选字时恢复，校验焦点、草稿、选区、系统通知数和整窗像素。
 
 Argus 的原生走查使用 `PACHAT_ARGUS_GALLERY` 指向验收宿主可执行文件，`PACHAT_ARGUS_PICTURES` 指向已有的截图目录。在仓库根目录运行 `node --test --test-name-pattern='configured Argus.*card first' core/test/codebase-mr.test.ts`。宿主点击合成账号的原卡片及其业务查证，并在 960 × 600 pt 窗口核对同一 MR 编号。
+
+## 私人事项账本
+
+在本人的会话列表打开「事项账本」，点合并请求打开右侧状态历史，Esc 返回列表。启用 Codebase 的项目评审或作者跟进策略后，Core 在当前业务账号下查证责任。失焦收起私有数据，重新激活时再核验。原生验收使用合成账号与同一套生产读取接口。
+
+```bash
+mkdir -p "$PICTURES"
+PACHAT_LEDGER_GALLERY="$GALLERY_BUILD/Pachat Core.app/Contents/MacOS/PachatCore" \
+PACHAT_LEDGER_PICTURES="$PICTURES" \
+node --test --test-name-pattern='keeps one private MR' core/test/codebase-mr.test.ts
+```
+
+该回放核对原生宽窄窗口、Esc、返回普通聊天后的草稿及编辑器身份。运行整个 `core/test/codebase-mr.test.ts` 还会检查作者与评审人两种视角、卡片到达顺序、重启、撤权和记忆对照。

@@ -47,6 +47,7 @@ export const entityLookupRouteSchema = z.object({
 }).strict()
 export type EntityLookupRoute = z.infer<typeof entityLookupRouteSchema>
 export interface Capability {
+  responsibility?(item: Observation): import('./storage/responsibilities.ts').ResponsibilityFact | null
   descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
     evidence?: EvidenceContract[] }
   authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>

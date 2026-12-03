@@ -192,7 +192,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       try await settle()
       escape()
       try await settle()
-      click(185, 258)
+      click(185, 324)
       try await settle()
       try require(!workspace.store.remindersOpen && workspace.store.selected == previousChat &&
         editor(in: window.contentView!)?.string == draft, "原会话或草稿未恢复")
@@ -258,7 +258,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       if try clickRenderedLabel("本地消息待服务端核对",clickWhenFound:false) { break }
     }
     try require(try clickRenderedLabel("本地消息待服务端核对",clickWhenFound:false),"未在个人提醒确认原始缺口")
-    click(185,258)
+    click(185,324)
     try await settle()
     guard let edit=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
     try require(store.selected==original && edit.string==draft,"回原会话时丢失草稿")
@@ -359,7 +359,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       try capture("opened-from-notification")
       escape()
       try await settle()
-      click(185,258)
+      click(185,324)
       try await settle()
       try require(!store.remindersOpen && store.selected == original && editor(in:window.contentView!) === field &&
         field.string == draft,"返回原会话时丢失了编辑器或草稿")
@@ -433,6 +433,31 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     print("PASS · native list, paging, original editor, no false send, scoped drafts and revocation")
   }
 
+  private func verifyLedgerReturnsToChat(_ url:URL) async throws {
+    let client=try CoreReadClient(baseURL:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "")
+    let workspace=CoreHostWorkspace(reader:CoreInbox(client:client),demo:try DemoData.load())
+    defer { workspace.finish() }
+    window.orderOut(nil)
+    window=makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+    window.makeKeyAndOrderFront(nil)
+    try await settle()
+    let previous=workspace.store.selected, draft="回到账本原来的草稿。"
+    guard let field=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    window.makeFirstResponder(field)
+    field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
+    window.makeFirstResponder(nil)
+    try await settle();try capture("ledger-chat-before")
+    try await press("事项账本")
+    try await press("demo/work!17 · 我在等评审")
+    escape();try await settle();click(185,324);try await settle()
+    try require(!workspace.store.remindersOpen && workspace.store.selected==previous &&
+      editor(in:window.contentView!)===field && field.string==draft,"切回聊天后编辑器或草稿发生变化")
+    try capture("ledger-chat-returned")
+    for area in [CGRect(x:0,y:36,width:84,height:784),CGRect(x:364,y:0,width:916,height:650)] {
+      try require(try region("ledger-chat-before",area)==region("ledger-chat-returned",area),"往返账本后普通聊天像素发生变化")
+    }
+  }
+
   private func run() async throws {
     Theme.registerFont()
     UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
@@ -447,13 +472,33 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
         window.makeKeyAndOrderFront(nil)
         try await settle()
         try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
+        if CommandLine.arguments[2]=="--ledger" {
+          try await press("事项账本")
+          try require(workspace.store.ledgerOpen,"原生会话列表未选中事项账本")
+          try await press("demo/work!17 · 我在等评审")
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"状态历史未打开")
+          try require(try clickRenderedLabel("待我评审",clickWhenFound:false),"之前的评审责任未显示")
+          try capture("ledger-history")
+          window.setContentSize(NSSize(width:960,height:600))
+          try await settle()
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"紧凑窗口丢失状态历史")
+          try capture("ledger-compact")
+          escape();try await settle()
+          try require(try !clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未关闭详情")
+          try require(try clickRenderedLabel("等别人",clickWhenFound:false),"Esc 未回到账本分组")
+          try capture("ledger-list")
+          try await press("个人提醒")
+          try require(!workspace.store.ledgerOpen && workspace.store.remindersOpen,"未返回个人提醒")
+          try await verifyLedgerReturnsToChat(url)
+          return
+        }
         if ["--feed-coverage","--feed-unverified"].contains(CommandLine.arguments[2]) {
           let local=CommandLine.arguments[2]=="--feed-unverified"
           let label=local ? "本地消息待服务端核对" : "段历史待补"
@@ -485,7 +530,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try capture("feed-recovered")
           return
         }
-        if ["--feed-card","--argus-card"].contains(CommandLine.arguments[2]) {
+        if ["--feed-card","--argus-card","--ledger"].contains(CommandLine.arguments[2]) {
           let argus=CommandLine.arguments[2]=="--argus-card"
           let room=argus ? "代码评审" : "发布 A 工作群"
           let title=argus ? "Argus 自动修复 MR 待合入提醒" : "合成审批卡片"
@@ -586,7 +631,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     let before = try region("reminders", detailArea), open = try region("decision", detailArea)
     let closed = try region("dismissed", detailArea)
     try require(before != open && before == closed, "Esc 未恢复抽屉覆盖前的时间线")
-    click(185, 258)
+    click(185, 324)
     try await settle()
     try require(!store.remindersOpen && store.selected == original, "未返回原会话")
     try require(editor(in: window.contentView!) === field && field.string == "这条草稿留给原会话。", "编辑器或原有草稿丢失")
@@ -619,7 +664,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

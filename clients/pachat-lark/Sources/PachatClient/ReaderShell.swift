@@ -58,3 +58,11 @@ struct InboxScroll<Content: View>: View {
     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 }
+
+struct ReaderInspectorStyle: ViewModifier {
+  func body(content: Content) -> some View {
+    content.frame(width: 300)
+      .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.08), radius: 15, x: -5) }
+      .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
+  }
+}

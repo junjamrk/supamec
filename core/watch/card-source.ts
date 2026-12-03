@@ -106,8 +106,11 @@ export class CardSource {
         if (keys.some(key=>!this.matchesEntity(key,binding))) throw Error('Out-of-scope discovered entity')
         const at=this.clock.now().getTime()
         this.store.transaction(()=>{
+          if (this.caps.tracksResponsibilities(binding.capability))
+            this.store.responsibilities.restore(version,scope,binding.capability,new Set(keys))
           for (const change of this.store.reconcileMembers(version,scope,keys)) {
             const {entity}=change
+            if (!change.listed) this.store.responsibilities.schedule(version,scope,binding.capability,entity,change.revision)
             const id='card/'+digest([this.owner,binding.project,binding.subject,entity])
             const watch=this.store.personal.watch(id)
             const source='discovery/'+digest([version,entity,change.revision])
@@ -125,6 +128,14 @@ export class CardSource {
         this.issues.set(version,{source:binding.capability,title:this.caps.title(binding.capability,binding.entityType),kind,
           ...(known.success && known.data.kind==='auth_missing_scope' && {scope:known.data.scope})})
         onError(error)
+      }
+      // A disappearing search result can be a role transfer, a terminal MR, or an access failure.
+      const retry=this.store.responsibilities.pending(version,scope)
+      for (let i=0;i<retry.length && !stopped();i+=3) {
+        await Promise.all(retry.slice(i,i+3).map(async ({entity,revision})=>{
+          const read=await this.caps.checked(entity,binding.capability,binding.entityType,scope)
+          if (!stopped()) this.store.responsibilities.finish(version,scope,entity,revision,!!read)
+        }))
       }
     }
   }

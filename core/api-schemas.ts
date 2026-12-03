@@ -25,7 +25,7 @@ export const recordedObservation = observationSchema.and(z.object({ id: z.number
 export const observationsResponse = z.object({ items: z.array(recordedObservation) })
 export const ledgerResponse = z.object({
   pending_me: z.array(obligationSchema), waiting_other: z.array(obligationSchema),
-  done_today: z.array(obligationSchema), life: z.array(obligationSchema),
+  done_today: z.array(obligationSchema), life: z.array(obligationSchema), verificationIncomplete:z.boolean().optional(),
 })
 export const capabilityResult = z.object({
   query: z.string(), at: instantSchema, status: z.enum(['ok', 'error']), count: z.number().int(),

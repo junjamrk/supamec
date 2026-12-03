@@ -15,8 +15,9 @@ public struct CoreInboxView: View {
 
 private struct ReminderAvatar: View {
   let size: CGFloat
+  var symbol = "bell.fill"
   var body: some View {
-    Image(systemName: "bell.fill").font(.system(size: size * 0.40, weight: .medium))
+    Image(systemName: symbol).font(.system(size: size * 0.40, weight: .medium))
       .foregroundStyle(Theme.agent).frame(width: size, height: size)
       .background(Theme.purple, in: Circle()).accessibilityHidden(true)
   }
@@ -24,10 +25,12 @@ private struct ReminderAvatar: View {
 
 public struct PersonalReminderRow: View {
   let selected: Bool
+  let ledger: Bool
   let english: Bool
   let action: () -> Void
 
-  public init(selected: Bool, english: Bool = false, action: @escaping () -> Void) {
+  public init(selected: Bool, english: Bool = false, ledger: Bool = false, action: @escaping () -> Void) {
+    self.ledger = ledger
     self.selected = selected
     self.english = english
     self.action = action
@@ -36,9 +39,9 @@ public struct PersonalReminderRow: View {
   public var body: some View {
     Button(action: action) {
       HStack(spacing: 11) {
-        ReminderAvatar(size: 42)
+        ReminderAvatar(size: 42,symbol: ledger ? "checklist" : "bell.fill")
         VStack(alignment: .leading, spacing: 3) {
-          Text(english ? "Personal reminders" : "个人提醒").font(Theme.font(14, .bold))
+          Text(ledger ? (english ? "My ledger" : "事项账本") : (english ? "Personal reminders" : "个人提醒")).font(Theme.font(14, .bold))
           Text(english ? "Only visible to you" : "仅自己可见").font(Theme.font(12.5)).foregroundStyle(Theme.muted)
         }
         Spacer(minLength: 4)
@@ -193,9 +196,7 @@ public struct PersonalReminderConversation: View {
         ScrollView { drawerContent }
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-    }.frame(width: 300)
-      .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.08), radius: 15, x: -5) }
-      .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
+    }.modifier(ReaderInspectorStyle())
   }
   private var drawerTitle: String {
     switch inspection {
