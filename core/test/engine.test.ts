@@ -233,3 +233,33 @@ it('rescans an offline window, removes a repaired gap and keeps watches deduplic
   const { items } = await get(messages('alpha'), schema.messages)
   assert.deepEqual(items.map(row => row.id), [message('m4'), message('m3'), message('m1')])
 })
+
+it('serves SWR during a shared refresh and exposes changed fields after revalidation', { timeout: 5000 }, async t => {
+  const gate = Promise.withResolvers<void>()
+  const { boot, clock } = await setup(t, 0, clock => {
+    const cap = fake(clock)
+    cap.get = async entityKey => {
+      await gate.promise
+      return { status: 'ok', entityKey, entityType: 'case', observedAt: clock.now().toISOString(), fields: { stage: 'closed' },
+        freshness: ttl, source: { capability: 'cases', command: 'get', args: [entityKey] } }
+    }
+    return [cap]
+  })
+  const { get } = await boot()
+  try {
+    await clock.advanceBy(2000)
+    const replies = await Promise.all([get(entityPath, schema.entity), get(entityPath, schema.entity)])
+    for (const reply of replies) {
+      assert.deepEqual([reply.freshness, reply.fields], ['SWR', { stage: 'open' }])
+    }
+    await clock.advanceBy(2000)
+    const expiredRead = get(entityPath, schema.entity)
+    assert.equal((await get(entityPath + '/observations', schema.observations)).items.length, 1)
+    gate.resolve()
+    const renewed = await expiredRead
+    assert.deepEqual([renewed.freshness, renewed.fields, renewed.last_changed_at, renewed.last_confirmed_at],
+      ['FRESH', { stage: 'closed' }, at(4), at(4)])
+    const history = await get(entityPath + '/observations', schema.observations)
+    assert.deepEqual(history.items.map(row => row.fields.stage), ['closed', 'open'])
+  } finally { gate.resolve() }
+})

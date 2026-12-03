@@ -17,9 +17,11 @@ const migrations = [`
   CREATE TABLE events (id TEXT PRIMARY KEY, stream TEXT NOT NULL, kind TEXT NOT NULL,
     data TEXT NOT NULL, plain_text TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
   CREATE INDEX stream_messages ON events(stream, kind, occurred_at DESC, id DESC);
-  CREATE VIRTUAL TABLE events_fts USING fts5(plain_text, content='events', content_rowid='rowid', tokenize='trigram');
+  CREATE VIRTUAL TABLE events_fts USING fts5(plain_text, occurred_at UNINDEXED, recorded_at UNINDEXED,
+    content='events', content_rowid='rowid', tokenize='trigram');
   CREATE TRIGGER index_event AFTER INSERT ON events BEGIN
-    INSERT INTO events_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text);
+    INSERT INTO events_fts(rowid, plain_text, occurred_at, recorded_at)
+      VALUES (new.rowid, new.plain_text, new.occurred_at, new.recorded_at);
   END;
 
   CREATE TABLE observations (id INTEGER PRIMARY KEY, entity_key TEXT NOT NULL, data TEXT NOT NULL,
