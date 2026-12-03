@@ -38,6 +38,9 @@ export const observationDetail = z.object({
   fields:z.array(field.extend({value:z.union([z.string(),z.number().finite(),z.boolean()])}).strict()).min(1).max(16),
 }).strict()
 
+export const obligationObservationDetail=observationDetail.omit({decisionId:true,asOf:true,freshUntil:true})
+  .extend({obligationId:z.string().regex(/^[a-f0-9]{64}$/u),transitionAt:tick}).strict()
+
 // This projection is the only part of the business response retained for the inspector.
 export function projectFields(c: EvidenceContract, values: Record<string,unknown>): EvidenceField[] | null {
   const prototype=Object.getPrototypeOf(values)

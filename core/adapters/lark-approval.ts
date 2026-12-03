@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { formatRef,parseRef,type Observation } from '../domain.ts'
-import type { BusinessGrant,Capability,Clock,EvidenceContract,EvidenceSubject } from '../ports.ts'
+import type { BusinessGrant,Capability,Clock,ResponsibilityFact,EvidenceContract,EvidenceSubject } from '../ports.ts'
 import { approvalCLI,approvalCode,instanceScope,missingScope,notFound,taskScope,unavailable,type ApprovalTransport } from './approval-cli.ts'
 
 const text=z.string().trim().min(1)
@@ -12,8 +12,10 @@ const identity=z.object({appId:text,identities:z.object({user:z.object({availabl
   grantedAt:text,scope:z.string()})})})
 const states=['PENDING','APPROVED','REJECTED','CANCELED','DELETED'] as const
 const taskStates=['PENDING','APPROVED','REJECTED','TRANSFERRED','DONE'] as const
+const timestamp=z.string().regex(/^(0|[0-9]{13})$/u)
 const instance=z.object({instance_code:approvalCode,definition_code:approvalCode,status:z.enum(states),start_time:z.string().regex(/^\d{13}$/u),
-  reverted:z.boolean().optional(),tasks:z.array(z.object({user_id:z.string(),status:z.string()})).optional()})
+  end_time:timestamp.optional(),reverted:z.boolean().optional(),tasks:z.array(z.object({id:text.optional(),user_id:z.string(),status:z.string(),
+    start_time:timestamp.optional(),end_time:timestamp.optional()})).optional()})
 const list=z.object({has_more:z.boolean(),page_token:z.string().optional(),tasks:z.array(z.object({
   instance_code:approvalCode,definition_code:approvalCode,topic:z.string().optional(),status:z.string(),user_id:z.string().optional(),
 })).max(100)})
@@ -76,6 +78,16 @@ export class LarkApproval implements Capability {
     if (data.instance_code!==code || !actualProject || (project!==undefined && actualProject!==project)) throw notFound()
     const own=data.tasks?.filter(t=>t.user_id===this.config.openId) ?? []
     const ongoing=data.status==='PENDING' && data.reverted!==true
+    if (ongoing) {
+      const ownIds=new Set(own.flatMap(task=>task.id ? [task.id] : []))
+      const versions=new Map<string,string>()
+      for(const task of data.tasks ?? []) {
+        if(!task.id || !ownIds.has(task.id))continue
+        const version=JSON.stringify([task.user_id,task.status,task.start_time,task.end_time])
+        if(versions.has(task.id) && versions.get(task.id)!==version)throw unavailable()
+        versions.set(task.id,version)
+      }
+    }
     const pending=own.some(t=>t.status==='PENDING')
     const unknown=!data.tasks || own.some(t=>!taskStates.some(s=>t.status===s))
     const ownNode=pending?'PENDING':unknown?'UNKNOWN':own.length?'SETTLED':'NONE'
@@ -84,11 +96,47 @@ export class LarkApproval implements Capability {
     const closedForSelf=!ongoing || ownNode==='SETTLED'
     const now=this.clock.now(), startedAt=Number(data.start_time)
     if (!Number.isSafeInteger(startedAt) || startedAt<=0 || startedAt>now.getTime()) throw unavailable()
+    // The CLI exposes business times for the instance and its tasks, not an overall monotonic revision.
+    // Only this owner's task boundaries and the instance boundaries can date an assignment or completion.
+    let revision=startedAt
+    for (const value of [data.end_time,...own.flatMap(task=>[task.start_time,task.end_time])]) {
+      if (!value || value==='0')continue
+      const time=Number(value)
+      if(time<startedAt || time>now.getTime())throw unavailable()
+      revision=Math.max(revision,time)
+    }
+    for(const task of own) {
+      if(!task.end_time || task.end_time==='0')continue
+      if((ongoing && task.status==='PENDING') || Number(task.end_time)<Number(task.start_time ?? startedAt))throw unavailable()
+    }
+    const pendingSince=own.reduce((latest,task)=>task.status==='PENDING' ? Math.max(latest,Number(task.start_time ?? 0)) : latest,0)
+    const ownResult=ownNode==='SETTLED' && own.every(task=>task.status===own[0]?.status) ? own[0]!.status : ownNode
     const observation:Observation={entityKey:key,entityType:type,evidenceVersion:display.version,
       source:{capability:name,command:'instance',args:[code]},observedAt:now.toISOString(),status:'ok',
-      freshness:ongoing?active:terminal,fields:{project:actualProject,instanceCode:code,startedAt,instanceStatus:data.status,
-        ownNode,actionRequired,closedForSelf}}
+      freshness:ongoing?active:terminal,fields:{project:actualProject,instanceCode:code,startedAt,instanceStatus:data.reverted===true ? data.status+' (REVERTED)' : data.status,
+        ownNode:ownResult,pendingSince,reportedStatus:data.status,reverted:data.reverted===true,revision,actionRequired,closedForSelf}}
     return {observation,grant}
+  }
+  responsibility(item:Observation):ResponsibilityFact|null {
+    if (item.status!=='ok')return null
+    const {instanceCode,reportedStatus:instanceStatus,ownNode:ownResult,reverted,revision,pendingSince}=item.fields
+    if(typeof instanceCode!=='string' || typeof revision!=='number' || typeof instanceStatus!=='string')return null
+    const policy='own-approval-step-v1'
+    const outcomes:Record<string,[string,string]>={
+      APPROVED:['单据已通过','Request approved'], REJECTED:['单据已拒绝','Request rejected'],
+      CANCELED:['单据已撤回','Request canceled'], DELETED:['单据已删除','Request deleted']}
+    const terminal=reverted===true ? ['单据已撤销','Request reverted'] : outcomes[instanceStatus]
+    const own:Record<string,[string,string]>={
+      TRANSFERRED:['本人已转交，单据流转中','My step was transferred. The request is pending.'],
+      APPROVED:['本人已通过，单据流转中','I approved my step. The request is pending.'],
+      REJECTED:['本人已拒绝，单据流转中','I rejected my step. The request is pending.'],
+      DONE:['本人节点已结束，单据流转中','My step ended. The request is pending.'],
+      SETTLED:['本人节点已结束，单据流转中','My step ended. The request is pending.']}
+    const settled=typeof ownResult==='string' ? own[ownResult] : undefined
+    const phase=terminal || settled ? 'done' : ownResult==='PENDING' ? 'pending_me' : 'released'
+    const label=terminal ?? settled ?? (phase==='pending_me'?['待我审批','My approval is due']:['当前没有本人审批节点','No current approval step'])
+    return {phase,policy,revision,reopenAt:typeof pendingSince==='number'?pendingSince:0,category:'approval',conclusion:instanceCode+' · '+label[0],conclusionEn:instanceCode+' · '+label[1],
+      resolutionScope:terminal?'final-instance':settled?'personal-step':undefined}
   }
   async get(key:string) { return (await this.read(key)).observation }
   async getAuthorized(s:EvidenceSubject) {
@@ -99,10 +147,10 @@ export class LarkApproval implements Capability {
     // The instance API checks the business ACL on every opening, even when account scopes are unchanged.
     try { return (await this.getAuthorized(s)).grant } catch { return null }
   }
-  async pending(project:string) {
+  private async listed(project:string) {
     const definitions=this.config.definitions.filter(d=>d.project===project)
     if (!definitions.length) throw notFound()
-    const {result}=await this.checked(taskScope,async()=>{
+    return this.checked(taskScope,async()=>{
       const keys=new Set<string>()
       for (const definition of definitions) {
         const seen=new Set<string>()
@@ -123,8 +171,8 @@ export class LarkApproval implements Capability {
       }
       return [...keys]
     })
-    return result
   }
+  async pending(project:string) { return (await this.listed(project)).result }
   async discover(query:string) {
     if (query!=='approvals') throw unavailable()
     const result:Observation[]=[]
@@ -136,10 +184,14 @@ export class LarkApproval implements Capability {
     }
     return result
   }
-  async discoverKeys(query:string,scope:{owner:string,project:string}) {
+  async discoverAuthorized(query:string,scope:{owner:string,project:string}) {
     if (query!=='approvals' || scope.owner!==this.config.owner) throw notFound()
-    const keys=await this.pending(scope.project)
-    if (keys.length) await this.grant(instanceScope)
-    return keys
+    const {result:keys,grant}=await this.listed(scope.project)
+    if (keys.length) {
+      const current=await this.grant(instanceScope)
+      if(grant.principal!==current.principal || grant.generation!==current.generation)throw unavailable()
+    }
+    return {keys,grant}
   }
+  async discoverKeys(query:string,scope:{owner:string,project:string}) { return (await this.discoverAuthorized(query,scope)).keys }
 }

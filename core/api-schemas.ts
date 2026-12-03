@@ -27,6 +27,10 @@ export const ledgerResponse = z.object({
   pending_me: z.array(obligationSchema), waiting_other: z.array(obligationSchema),
   done_today: z.array(obligationSchema), life: z.array(obligationSchema), verificationIncomplete:z.boolean().optional(),
 })
+const privateObligation=obligationSchema.and(z.object({owner:z.string(),project:z.string(),sourceTitle:z.object({zh:z.string(),en:z.string()})}))
+export const personalLedgerResponse=ledgerResponse.extend({
+  pending_me:z.array(privateObligation),waiting_other:z.array(privateObligation),done_today:z.array(privateObligation),life:z.array(privateObligation),
+})
 export const capabilityResult = z.object({
   query: z.string(), at: instantSchema, status: z.enum(['ok', 'error']), count: z.number().int(),
   error: observationErrorSchema.optional(),

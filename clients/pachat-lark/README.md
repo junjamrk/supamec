@@ -128,3 +128,12 @@ node --test --test-name-pattern='keeps one private MR' core/test/codebase-mr.tes
 ```
 
 该回放核对原生宽窄窗口、Esc、返回普通聊天后的草稿及编辑器身份。运行整个 `core/test/codebase-mr.test.ts` 还会检查作者与评审人两种视角、卡片到达顺序、重启、撤权和记忆对照。
+
+飞书审批使用同一账本、责任历史与业务查证组件。审批或合并请求的历史记录都可以点「查看当时查证」。在审批转交例子中，先看转交记录，再回到转交前的待审记录，两条记录各自保留当时的字段。查看权限以打开时的业务账号为准。用新的空目录运行原生撤权验收，测试将在旧证据展示期间撤回合成账号的读取权限。
+
+```bash
+mkdir -p "$PICTURES"
+PACHAT_APPROVAL_LEDGER_GALLERY="$GALLERY_BUILD/Pachat Core.app/Contents/MacOS/PachatCore" \
+PACHAT_APPROVAL_LEDGER_PICTURES="$PICTURES" \
+node --test --test-name-pattern='keeps the original private proof' core/test/lark-approval.test.ts
+```

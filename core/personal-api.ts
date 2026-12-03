@@ -11,9 +11,9 @@ import type { Clock } from './clock.ts'
 import { messageRefSchema, streamSchema } from './domain.ts'
 import { personalFeedStatusResponse } from './api-schemas.ts'
 import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
-import { observationDetail } from './capability-evidence.ts'
+import { observationDetail,obligationObservationDetail } from './capability-evidence.ts'
 import type { InboxEvents } from './notifications/events.ts'
-import { ledgerResponse } from './api-schemas.ts'
+import { personalLedgerResponse } from './api-schemas.ts'
 import type { PersonalLedger } from './personal-ledger.ts'
 import { ChatReadError, type AccountChats } from './adapters/account-chats.ts'
 
@@ -59,12 +59,16 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   const visible = (id: number) => messages?.decisionView(id)
   if (ledgerRequest) {
     const detail=path[2]==='obligations'
+    const observation=detail && path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5] ?? '') && Number.isSafeInteger(Number(path[5]))
     if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
-    else if (!ledger || (detail ? path.length!==4 || !/^[a-f0-9]{64}$/.test(path[3] ?? '') : path.length!==3)) respond(res,404,{error:'Not found'})
-    else {
+    else if (!ledger || (detail ? !observation && path.length!==4 || !/^[a-f0-9]{64}$/.test(path[3] ?? '') : path.length!==3)) respond(res,404,{error:'Not found'})
+    else if (observation) {
+      const proof=await ledger.observation(access.owner,clock.now(),path[3]!,'observation/private/'+path[5])
+      respond(res,proof?200:404,proof?obligationObservationDetail.parse(proof):{error:'Not found'})
+    } else {
       const view=await ledger.read(access.owner,clock.now(),detail?path[3]:undefined)
       if (detail) respond(res,view.detail?200:404,view.detail ?? {error:'Not found'})
-      else respond(res,200,ledgerResponse.parse({...view.groups,verificationIncomplete:view.verificationIncomplete}))
+      else respond(res,200,personalLedgerResponse.parse({...view.groups,verificationIncomplete:view.verificationIncomplete}))
     }
     return true
   }

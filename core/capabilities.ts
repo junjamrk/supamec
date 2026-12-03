@@ -189,14 +189,22 @@ export class Capabilities {
   }
   async discoverPrivate(name:string,query:string,type:string,scope:ReadScope & {nativeIdPrefix?:string}) {
     const cap=this.adapters.get(name)
-    if (!this.enabled(name) || !this.privateNames.has(name) || !cap?.discoverKeys || !cap.descriptor.queries.some(q=>q.name===query) ||
+    if (!this.enabled(name) || !this.privateNames.has(name) || (!cap || !cap.discoverAuthorized && !cap.discoverKeys) || !cap.descriptor.queries.some(q=>q.name===query) ||
         !this.contracts.get(name)?.has(type)) throw Error('Private discovery unavailable')
-    const keys=await cap.discoverKeys(query,scope)
+    const page=cap.discoverAuthorized ? await cap.discoverAuthorized(query,scope) : undefined
+    const grant=page ? grantDigest(page.grant) : undefined
+    if(grant===null)throw Error('Private discovery returned an invalid grant')
+    const keys=page ? page.keys : await cap.discoverKeys!(query,scope)
     if (!Array.isArray(keys) || keys.length>10000 || !this.enabled(name) || keys.some(key=>{
       const route=typeof key==='string' && this.route(key)
       return !route || route.capability!==cap || route.entityType!==type
     })) throw Error('Private discovery returned an incompatible result')
-    return [...new Set(keys)]
+    return {keys:[...new Set(keys)],grant}
+  }
+  legacyConclusionEn(name:string,value:string) { return this.adapters.get(name)?.legacyConclusionEn?.(value) }
+  evidenceMetadata(name:string,type:string,digest:string) {
+    const contract=this.contracts.get(name)?.get(type)
+    return this.enabled(name) && contract && contractDigest(name,contract)===digest ? {title:contract.title,version:contract.version} : null
   }
   tracksResponsibilities(name:string) { return !!this.adapters.get(name)?.responsibility }
   responsibility(name:string,item:Observation) { return this.adapters.get(name)?.responsibility?.(item) }

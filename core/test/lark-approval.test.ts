@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdtempSync,mkdirSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
+import { mkdtempSync,mkdirSync,existsSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -12,8 +12,8 @@ import { approvalArgs,approvalCLI,instanceScope,taskScope,type ApprovalCommand }
 import { approvalAccess,approvalEngine } from '../tools/approvals.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
-import { personalDecisionResponse,personalInboxResponse } from '../api-schemas.ts'
-import { observationDetail } from '../capability-evidence.ts'
+import { personalDecisionResponse,personalInboxResponse,personalLedgerResponse } from '../api-schemas.ts'
+import { observationDetail,obligationObservationDetail } from '../capability-evidence.ts'
 import { loopbackClient } from './loopback.ts'
 import { fixtureDocument } from './document-fixture.ts'
 
@@ -23,7 +23,7 @@ const key=formatRef({platform:'feishu',tenant:config.tenant,kind:'entity',native
 const subject={entityKey:key,entityType:'lark.approval_task',owner:config.owner,project:'发布 A'}
 function fixture() {
   const state={account:config.openId,grant:'synthetic-grant',scopes:[taskScope,instanceScope],status:'PENDING',definition:'DEF',
-    code:'APR_808',started:String(start),tasks:[{user_id:config.openId,status:'PENDING'}],listed:true,repeatPage:false,failList:false,
+    code:'APR_808',started:String(start),end:'0',reverted:false,tasks:[{user_id:config.openId,status:'PENDING'}] as {id?:string,user_id:string,status:string,start_time?:string,end_time?:string}[],listed:true,repeatPage:false,failList:false,
     switchInRead:false,objectVisible:true,settleOnRead:0}
   const calls:ApprovalCommand[]=[]
   let instanceReads=0
@@ -35,7 +35,7 @@ function fixture() {
       if (!state.objectVisible) throw {kind:'not_found',message:'Object not visible'}
       if (state.switchInRead) state.account='ou_other'
       return {instance_code:state.code,definition_code:state.definition,status:state.status,start_time:state.started,
-        form:'DO NOT PROJECT',comments:[{user_id:'ou_other'}],tasks:state.tasks}
+        end_time:state.end,reverted:state.reverted,form:'DO NOT PROJECT',comments:[{user_id:'ou_other'}],tasks:state.tasks}
     }
     if (state.failList) throw {kind:'timeout',message:'Timeout'}
     return {has_more:!command.page || state.repeatPage,page_token:'next',tasks:state.listed?[
@@ -91,6 +91,10 @@ it('maps instance and own task separately, verifies grants and rejects incomplet
   assert.equal(original.freshness.maxAgeSec,900)
   state.tasks=[{user_id:'ou_other',status:'PENDING'}]
   assert.equal((await read()).fields.actionRequired,false)
+  state.tasks=[{id:'node-1',user_id:'ou_self',status:'PENDING'},{id:'node-1',user_id:'ou_other',status:'TRANSFERRED'}]
+  await assert.rejects(read,{kind:'unavailable'})
+  state.tasks=[{id:'node-1',user_id:'ou_self',status:'PENDING',end_time:String(start)}]
+  await assert.rejects(read,{kind:'unavailable'})
   state.tasks=[{user_id:'ou_self',status:'unknown'}]
   await assert.rejects(read,{kind:'unavailable'})
   state.status='APPROVED'
@@ -313,4 +317,113 @@ it('changes actual delivery time through the configured background Feishu card f
       initialBusinessDiscoveryReturned:0,cardAnchorVerified:true,observedHours:[48,50,72],control,corrected,
       matchedInitialEvidenceSHA256:initialEvidenceHashes[0],disabledControl,disabledCorrection,disabledStoredKnowledgeRevisions:[1,2],disabledPrivateOutputs:0,
       revocationHidesPriorReceipt:true,changedOrRecalledSourceHidesStoredBody:true,externalWrites:0},null,2)+'\n')
+})
+
+it('keeps the original private proof across approval transfer, return, final closure, restart and revocation',async t=>{
+  const {input,cleanup}=hostConfig(t),request=await loopbackClient(t),{state,query}=fixture()
+  const token='approval-ledger-test', clock=new VirtualClock(start+4*h), current=()=>clock.now().getTime()
+  state.tasks=[{user_id:config.openId,status:'PENDING',start_time:String(start)}]
+  const readBoth=async (command:ApprovalCommand)=>{
+    const value=await query(command)
+    if(command.kind==='instance' && command.code==='APR_809')return {...value,instance_code:'APR_809'}
+    if(command.kind==='pending' && value.tasks)return {...value,tasks:[...value.tasks,{instance_code:'APR_809',definition_code:'DEF',user_id:config.openId,topic:'1',status:'1'}]}
+    return value
+  }
+  const open=()=>approvalEngine(input,token,clock,readBoth)
+  let engine=open(),url=await engine.start()
+  t.after(async()=>{await engine.stop();cleanup()})
+  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const groups=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
+  const initial=await groups()
+  const mine=initial.pending_me.find(row=>row.entityKey===key)!, other=initial.pending_me.find(row=>row.entityKey!==key)!
+  assert.equal(initial.pending_me.length,2);assert.equal(mine.owner,config.owner);assert.equal(mine.project,subject.project)
+  assert.equal(mine.sourceTitle.en,'Feishu approval')
+  const endpoint='/api/obligations/'+mine.id+'/observations/'
+  const readProof=async (ref:string)=>obligationObservationDetail.parse(await (await get(endpoint+ref.split('/').at(-1))).json())
+  const initialRef=mine.history[0]!.evidence[0]!.ref
+  assert.equal((await get(endpoint+other.history[0]!.evidence[0]!.ref.split('/').at(-1))).status,404)
+  assert.equal((await get(endpoint+'9007199254740992')).status,404)
+  assert.equal((await request(url+endpoint+initialRef.split('/').at(-1))).status,404)
+  await clock.advanceBy(h)
+  state.tasks=[{user_id:config.openId,status:'TRANSFERRED',start_time:String(start),end_time:String(current())},
+    {user_id:'ou_other',status:'PENDING',start_time:String(current())}]
+  state.listed=false
+  await engine.personalInputs.refreshDiscovery()
+  const transferred=(await groups()).done_today.find(row=>row.id===mine.id)!
+  assert.ok(transferred.state==='done' && transferred.resolution.kind==='observation')
+  assert.equal(transferred.resolution.scope,'personal-step');assert.match(transferred.conclusion,/本人已转交，单据流转中/)
+  const endRef=transferred.history.at(-1)!.evidence[0]!.ref
+  const before=await readProof(initialRef),after=await readProof(endRef)
+  assert.equal(before.fields.find(f=>f.key==='ownNode')?.value,'PENDING')
+  assert.equal(after.fields.find(f=>f.key==='ownNode')?.value,'TRANSFERRED')
+  assert.equal(after.fields.find(f=>f.key==='instanceStatus')?.value,'PENDING')
+  assert.equal(after.fields.find(f=>f.key==='actionRequired')?.value,false)
+  assert.equal(before.transitionAt,start+4*h);assert.equal(after.transitionAt,current())
+  assert.equal('decisionId' in after,false);assert.equal('freshUntil' in after,false)
+  assert.ok(!JSON.stringify(after).includes('ou_other') && !JSON.stringify(after).includes('DO NOT PROJECT'))
+  const gallery=process.env.PACHAT_APPROVAL_LEDGER_GALLERY,pictures=process.env.PACHAT_APPROVAL_LEDGER_PICTURES
+  if(gallery && pictures){
+    const marker=join(pictures,'proof-open')
+    assert.equal(existsSync(marker),false,'Use a fresh gallery output directory')
+    let finished=false
+    const child=promisify(execFile)(gallery,[pictures,'--approval-ledger',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+      .finally(()=>{finished=true})
+    await Promise.all([child,(async()=>{
+      while(!finished && !existsSync(marker))await new Promise(r=>setTimeout(r,50))
+      if (!finished)state.objectVisible=false
+    })()])
+    assert.ok(existsSync(marker))
+    state.objectVisible=true
+  }
+  await engine.stop();engine=open();url=await engine.start()
+  assert.deepEqual(await readProof(initialRef),before)
+  await clock.advanceBy(h)
+  state.tasks=[{user_id:config.openId,status:'PENDING',start_time:String(start)},
+    {user_id:config.openId,status:'DONE',start_time:String(start),end_time:String(current())}]
+  assert.equal((await groups()).pending_me.some(row=>row.id===mine.id),false)
+  state.tasks=[{user_id:config.openId,status:'PENDING',start_time:String(current())}]
+  const reopened=(await groups()).pending_me.find(row=>row.id===mine.id)!
+  assert.deepEqual(reopened.history.map(h=>h.state),['pending_me','done','pending_me'])
+  await clock.advanceBy(h)
+  state.status='APPROVED';state.end=String(current())
+  const done=(await groups()).done_today.find(row=>row.id===mine.id)!
+  assert.ok(done.state==='done' && done.resolution.kind==='observation')
+  assert.equal(done.resolution.scope,'final-instance')
+  await clock.advanceBy(h)
+  state.status='PENDING';state.end='0';state.tasks=[{user_id:config.openId,status:'PENDING',start_time:String(current())}]
+  assert.equal((await groups()).pending_me.some(row=>row.id===mine.id),false)
+  state.status='APPROVED';state.end=String(current())
+  state.grant='renewed'
+  assert.equal((await get(endpoint+initialRef.split('/').at(-1))).status,404)
+  state.grant='synthetic-grant';state.objectVisible=false
+  assert.equal((await get(endpoint+endRef.split('/').at(-1))).status,404)
+  state.objectVisible=true;state.account='ou_other'
+  assert.equal((await get(endpoint+initialRef.split('/').at(-1))).status,404)
+})
+
+it('re-enrolls an unchanged pending approval after a grant rotation without carrying old private evidence',async t=>{
+  const {input,cleanup}=hostConfig(t),request=await loopbackClient(t),{state,query}=fixture()
+  let clock=new VirtualClock(start+h)
+  const token='renewal-fixture',open=()=>approvalEngine(input,token,clock,query)
+  let engine=open(),url=await engine.start()
+  t.after(async()=>{await engine.stop();cleanup()})
+  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const items=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json()).pending_me
+  const old=(await items())[0]!
+  const ref=old.history[0]!.evidence[0]!.ref.split('/').at(-1),endpoint='/api/obligations/'+old.id+'/observations/'+ref
+  state.grant='new-authorization'
+  assert.equal((await get(endpoint)).status,404)
+  assert.deepEqual(await items(),[])
+  await engine.personalInputs.refreshDiscovery();await clock.advanceBy(0)
+  const renewed=await items()
+  assert.equal(renewed.length,1);assert.notEqual(renewed[0]?.id,old.id)
+  assert.equal(renewed[0]?.history.length,1)
+  const newRef=renewed[0]!.history[0]!.evidence[0]!.ref.split('/').at(-1);assert.notEqual(newRef,ref)
+  assert.equal((await get('/api/obligations/'+renewed[0]!.id+'/observations/'+ref)).status,404)
+  await engine.stop();engine=open();url=await engine.start()
+  assert.equal((await items())[0]?.id,renewed[0]?.id)
+  assert.equal((await get(endpoint)).status,404)
+  await engine.stop();clock=new VirtualClock(start+48*h);engine=open();url=await engine.start()
+  const inbox=personalInboxResponse.parse(await (await get('/api/notifications')).json())
+  assert.equal(inbox.items.length,1);assert.deepEqual(inbox.items[0]?.knowledgeRefs,['发布 A/审批提醒时限@1'])
 })

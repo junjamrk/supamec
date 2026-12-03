@@ -227,7 +227,7 @@ public struct PersonalReminderConversation: View {
         }
         if case .observation(let ref) = inspection, let decision = inbox.decision, decision.observationRef == ref {
           if !inbox.loading && !inbox.loadingDetail && inbox.detailError == nil {
-            ObservationInspector(ref: ref, decision: decision, api: inbox.api, english: english) {
+            ObservationInspector(ref: ref, subject: .decision(decision), api: inbox.api, english: english) {
               inspection = nil
               inbox.closeDetail()
               await inbox.refresh()

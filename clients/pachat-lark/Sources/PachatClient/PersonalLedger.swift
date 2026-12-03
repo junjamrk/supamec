@@ -2,7 +2,14 @@ import SwiftUI
 import AppKit
 
 struct LedgerItem: Decodable, Identifiable, Equatable {
-  struct Entry: Decodable, Equatable { let state, occurredAt, reason: String }
+  struct Evidence: Decodable, Equatable { let kind, ref: String }
+  struct Entry: Decodable, Equatable {
+    let state, occurredAt, reason: String
+    let reasonEn: String?
+    let evidence: [Evidence]?
+  }
+  let owner, project, entityKey, conclusionEn: String?
+  let sourceTitle: EvidenceLabel?
   let id, state, conclusion, systemOfRecord: String
   let history: [Entry]
 }
@@ -19,7 +26,7 @@ struct LedgerPage: Decodable {
   private var listRequest = UUID()
   private var detailRequest = UUID()
   private var opening: String?
-  private let api: CoreReadClient
+  let api: CoreReadClient
   init(_ api: CoreReadClient) { self.api = api }
 
   func close() { detailRequest = UUID(); opening = nil; detail = nil }
@@ -64,6 +71,7 @@ public struct PersonalLedgerConversation: View {
   @Environment(\.accessibilityReduceMotion) private var osReduceMotion
   @FocusState private var focus: String?
   @State private var selected: String?
+  @State private var observation: String?
   @State private var active = true
   private let messageSize: CGFloat
   private let english, reduceMotion: Bool
@@ -71,12 +79,6 @@ public struct PersonalLedgerConversation: View {
     ledger = inbox.ledger; self.messageSize = messageSize; self.english = english; self.reduceMotion = reduceMotion
   }
   private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
-  private func title(_ item: String) -> String {
-    guard english, let divider = item.range(of:" · ", options:.backwards) else { return item }
-    let suffix = String(item[divider.upperBound...])
-    let names = ["待我评审":"My review is due","我在等评审":"Waiting for a reviewer","已合入":"Merged","已关闭":"Closed","当前没有评审责任":"No current review responsibility"]
-    return String(item[..<divider.lowerBound]) + " · " + (names[suffix] ?? suffix)
-  }
   private func date(_ raw: String) -> String {
     let format = ISO8601DateFormatter()
     format.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
@@ -90,7 +92,7 @@ public struct PersonalLedgerConversation: View {
         ForEach(items) { item in
           Button { selected = item.id; Task { await ledger.open(item.id) } } label: {
             HStack(spacing:8) {
-              Text(verbatim:title(item.conclusion)).font(Theme.font(messageSize))
+              Text(verbatim:english ? item.conclusionEn ?? item.conclusion : item.conclusion).font(Theme.font(messageSize))
                 .multilineTextAlignment(.leading)
               Spacer(minLength:4)
               Image(systemName:"chevron.right").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
@@ -101,7 +103,10 @@ public struct PersonalLedgerConversation: View {
       }
     }
   }
-  private func dismiss() { ledger.close(); focus = selected }
+  private func dismiss() {
+    if let ref=observation { observation=nil; focus=ref }
+    else { ledger.close(); focus=selected }
+  }
   public var body: some View {
     VStack(spacing:0) {
       ReaderHeader(title:t("事项账本","My ledger"),subtitle:t("仅自己可见","Only visible to you")) {
@@ -129,19 +134,37 @@ public struct PersonalLedgerConversation: View {
           ScrollView {
             VStack(alignment:.leading,spacing:14) {
               HStack {
-                Text(t("事项详情","Item details")).font(Theme.font(15,.bold))
+                Text(observation==nil ? t("事项详情","Item details") : t("业务查证","Business evidence")).font(Theme.font(15,.bold))
                 Spacer()
-                Button(action:dismiss) { Image(systemName:"xmark").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
-                  .accessibilityLabel(t("关闭详情","Close details")).help(t("关闭详情","Close details"))
+                Button(action:dismiss) { Image(systemName:observation==nil ? "xmark" : "chevron.backward").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
+                  .accessibilityLabel(observation==nil ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
+                  .help(observation==nil ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
                   .keyboardShortcut(.cancelAction).focused($focus,equals:"close")
               }
-              Text(verbatim:title(item.conclusion)).font(Theme.font(messageSize,.semibold)).textSelection(.enabled)
-              Text(verbatim:item.systemOfRecord == "codebase-mr" ? "Codebase" : item.systemOfRecord).font(Theme.font(12)).foregroundStyle(Theme.muted)
-              Text(t("状态历史","State history")).font(Theme.font(13,.semibold))
-              ForEach(Array(item.history.reversed().enumerated()), id:\.offset) { _, entry in
-                VStack(alignment:.leading,spacing:4) {
-                  Text(verbatim:title(entry.reason)).font(Theme.font(14)).textSelection(.enabled)
-                  Text(verbatim:date(entry.occurredAt)).font(Theme.font(12)).foregroundStyle(Theme.muted)
+              if let ref=observation,let entry=item.history.first(where: { $0.evidence?.contains(where: { $0.kind=="observation" && $0.ref==ref })==true }) {
+                ObservationInspector(ref:ref,subject:.obligation(item,entry),api:ledger.api,english:english) {
+                  observation=nil; ledger.hide(); await ledger.refresh()
+                }
+              } else {
+                Text(verbatim:english ? item.conclusionEn ?? item.conclusion : item.conclusion)
+                  .font(Theme.font(messageSize,.semibold)).textSelection(.enabled)
+                Text(verbatim:item.sourceTitle?.text(english) ?? item.systemOfRecord).font(Theme.font(12)).foregroundStyle(Theme.muted)
+                Text(t("状态历史","State history")).font(Theme.font(13,.semibold))
+                ForEach(Array(item.history.reversed().enumerated()), id:\.offset) { _, entry in
+                  VStack(alignment:.leading,spacing:4) {
+                    Text(verbatim:english ? entry.reasonEn ?? entry.reason : entry.reason).font(Theme.font(14)).textSelection(.enabled)
+                    Text(verbatim:date(entry.occurredAt)).font(Theme.font(12)).foregroundStyle(Theme.muted)
+                    if item.owner != nil && item.project != nil {
+                      ForEach(entry.evidence?.filter { $0.kind=="observation" } ?? [],id:\.ref) { evidence in
+                        Button { observation=evidence.ref; focus="close" } label: {
+                          HStack(spacing:4) {
+                            Text(t("查看当时查证","View recorded evidence"))
+                            Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
+                          }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
+                        }.focused($focus,equals:evidence.ref)
+                      }
+                    }
+                  }
                 }
               }
             }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
@@ -151,9 +174,9 @@ public struct PersonalLedgerConversation: View {
       }
     }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
       .animation(osReduceMotion || reduceMotion ? nil : .easeOut(duration:0.22),value:ledger.detail != nil)
-      .onChange(of:ledger.detail?.id) { if $0 != nil { focus = "close" } }
+      .onChange(of:ledger.detail?.id) { observation=nil; if $0 != nil { focus = "close" } }
       .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in
-        active = false; ledger.hide()
+        active = false; observation=nil; ledger.hide()
       }.onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in active = true }
       .task(id:active) {
         guard active else { return }

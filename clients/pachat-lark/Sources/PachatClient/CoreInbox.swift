@@ -195,15 +195,39 @@ public final class CoreReadClient {
     return item
   }
 
-  func observation(_ ref: String, for decision: CoreDecision) async throws -> HistoricalObservation {
+  private func observationNumber(_ ref: String) throws -> String {
     let prefix = "observation/private/"
-    guard ref == decision.observationRef, decision.evidenceRefs.contains(ref), ref.hasPrefix(prefix),
-          let id = Int(ref.dropFirst(prefix.count)), id > 0, ref == prefix + String(id) else { throw CoreReadError.missing }
-    let detail: HistoricalObservation = try await request(["api","decisions",String(decision.id),"observations",String(id)])
+    guard ref.hasPrefix(prefix), let id = Int(ref.dropFirst(prefix.count)), id > 0,
+          ref == prefix + String(id) else { throw CoreReadError.missing }
+    return String(id)
+  }
+  private func validFields(_ detail: HistoricalObservation) -> Bool {
+    detail.observedAt <= detail.checkedAt && (1...16).contains(detail.fields.count) &&
+      Set(detail.fields.map(\.key)).count == detail.fields.count
+  }
+  func observation(_ ref: String, for item: LedgerItem, entry: LedgerItem.Entry) async throws -> HistoricalObservation {
+    guard let owner=item.owner,let project=item.project,let entity=item.entityKey,item.history.contains(entry),
+          entry.evidence?.contains(where:{ $0.kind=="observation" && $0.ref==ref }) == true else { throw CoreReadError.missing }
+    let id=try observationNumber(ref)
+    let detail:HistoricalObservation=try await request(["api","obligations",item.id,"observations",id])
+    guard detail.owner==owner else { throw CoreReadError.identityChanged }
+    let iso=ISO8601DateFormatter()
+    iso.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+    guard let at=iso.date(from:entry.occurredAt),detail.obligationId==item.id,detail.ref==ref,detail.entity==entity,
+          detail.project==project,detail.capability==item.systemOfRecord,detail.decisionId==nil,detail.asOf==nil,detail.freshUntil==nil,
+          detail.transitionAt==Int64((at.timeIntervalSince1970*1000).rounded()),detail.transitionAt==detail.observedAt,
+          validFields(detail) else { throw CoreReadError.badResponse }
+    return detail
+  }
+
+  func observation(_ ref: String, for decision: CoreDecision) async throws -> HistoricalObservation {
+    guard ref == decision.observationRef, decision.evidenceRefs.contains(ref) else { throw CoreReadError.missing }
+    let id=try observationNumber(ref)
+    let detail: HistoricalObservation = try await request(["api","decisions",String(decision.id),"observations",id])
     guard detail.owner == decision.owner else { throw CoreReadError.identityChanged }
     guard detail.decisionId == decision.id, detail.ref == ref, detail.project == decision.project, detail.asOf == decision.asOf,
-          detail.observedAt <= detail.checkedAt, detail.checkedAt <= detail.asOf, detail.freshUntil >= detail.observedAt,
-          (1...16).contains(detail.fields.count), Set(detail.fields.map(\.key)).count == detail.fields.count
+          detail.obligationId==nil,detail.transitionAt==nil,let until=detail.freshUntil,detail.checkedAt<=decision.asOf,
+          until>=detail.observedAt,validFields(detail)
     else { throw CoreReadError.badResponse }
     return detail
   }

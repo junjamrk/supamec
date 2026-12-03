@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
-import type { Change, Conversation, Freshness, Observation, Op, Participant, Ref } from './domain.ts'
+import type { Change, Conversation, Freshness, Obligation, Observation, Op, Participant, Ref } from './domain.ts'
 import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
 
 export type { Clock } from './clock.ts'
@@ -46,13 +46,29 @@ export const entityLookupRouteSchema = z.object({
   nativeIdPrefix: z.string().regex(/\S/u), entityType: z.string().min(1), freshness: freshnessSchema,
 }).strict()
 export type EntityLookupRoute = z.infer<typeof entityLookupRouteSchema>
+export type ResponsibilityFact = {
+  phase: 'pending_me' | 'waiting_other' | 'released' | 'done'
+  revision: number
+  /** Optional business time of the new assignment needed to reopen a personally completed step. */
+  reopenAt?: number
+  policy: string
+  conclusion: string
+  conclusionEn?: string
+  resolutionScope?: 'personal-step' | 'final-instance'
+  category: Obligation['category']
+}
+
 export interface Capability {
-  responsibility?(item: Observation): import('./storage/responsibilities.ts').ResponsibilityFact | null
+  /** Reads labels from archives created before responsibilities had bilingual conclusions. */
+  legacyConclusionEn?(value:string):string | undefined
+  responsibility?(item: Observation): ResponsibilityFact | null
   descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
     evidence?: EvidenceContract[] }
   authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
   /** One live object read, bracketed by source-side principal and grant checks. */
   getAuthorized?(subject: EvidenceSubject): Promise<{observation:Observation,grant:BusinessGrant}>
+  /** An adapter may attest the grant used to enumerate membership. Object access still needs getAuthorized. */
+  discoverAuthorized?(query:string,scope:{owner:string,project:string,nativeIdPrefix?:string}):Promise<{keys:string[],grant:BusinessGrant}>
   discoverKeys?(query:string,scope:{owner:string,project:string,nativeIdPrefix?:string}):Promise<string[]>
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>

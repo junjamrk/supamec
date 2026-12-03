@@ -87,7 +87,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   }
   // Some SwiftUI virtual controls are only exposed to an external accessibility client.
   // Locate their rendered labels in our own test window and send a normal AppKit click.
-  private func clickRenderedLabel(_ label: String, clickWhenFound: Bool = true) throws -> Bool {
+  private func clickRenderedLabel(_ label: String, clickWhenFound: Bool = true, occurrence: Int? = nil) throws -> Bool {
     guard let view = window.contentView?.superview, let pixels = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
     view.layoutSubtreeIfNeeded()
     view.cacheDisplay(in: view.bounds, to: pixels)
@@ -98,12 +98,16 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     scan.usesLanguageCorrection = false
     try VNImageRequestHandler(cgImage: bitmap).perform([scan])
     let key = label.filter { $0.isLetter || $0.isNumber }.lowercased()
-    for item in scan.results ?? [] {
+    var seen=0
+    let raw=scan.results ?? []
+    let results=occurrence==nil ? raw : raw.sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+    for item in results {
       for candidate in item.topCandidates(3) {
         let text = candidate.string
         let letters = text.indices.filter { text[$0].isLetter || text[$0].isNumber }
         let normalized = String(letters.map { text[$0] }).lowercased()
         guard let range = normalized.range(of: key) else { continue }
+        if seen<(occurrence ?? 0) { seen+=1; break }
         if !clickWhenFound { return true }
         let start = normalized.distance(from: normalized.startIndex, to: range.lowerBound)
         let end = normalized.distance(from: normalized.startIndex, to: range.upperBound)
@@ -472,13 +476,50 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
         window.makeKeyAndOrderFront(nil)
         try await settle()
         try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
+        if CommandLine.arguments[2]=="--approval-ledger" {
+          try await press("事项账本")
+          try await press("APR_808")
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"未打开审批责任历史")
+          try capture("approval-ledger-history")
+          try require(try clickRenderedLabel("查看当时查证",occurrence:0),"找不到转交时的证据")
+          try await settle()
+          try require(try clickRenderedLabel("TRANSFERRED",clickWhenFound:false),"未显示转交时的本人节点证据")
+          try require(try clickRenderedLabel("PENDING",clickWhenFound:false),"错误地把单据流转判为结束")
+          try capture("approval-ledger-transferred")
+          escape();try await settle()
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未退回历史")
+          try require(try clickRenderedLabel("查看当时查证",occurrence:1),"找不到此前待审时的证据")
+          try await settle()
+          try require(try clickRenderedLabel("PENDING",clickWhenFound:false),"未展示此前的待审节点")
+          try require(try !clickRenderedLabel("TRANSFERRED",clickWhenFound:false),"用了现在的节点覆盖历史证据")
+          window.setContentSize(NSSize(width:960,height:600));try await settle()
+          try require(try clickRenderedLabel("APR_808",clickWhenFound:false),"窄窗丢失审批编号")
+          try capture("approval-ledger-pending-compact")
+          escape();try await settle();escape();try await settle()
+          try require(try clickRenderedLabel("今天已了结",clickWhenFound:false),"未从证据经历史返回分组")
+          try await press("APR_808")
+          try require(try clickRenderedLabel("查看当时查证",occurrence:1),"无法重新打开同一条历史查证")
+          try await settle()
+          try require(try clickRenderedLabel("PENDING",clickWhenFound:false),"撤权前查证未打开")
+          try Data().write(to:path.appendingPathComponent("proof-open"))
+          var hidden=false
+          for _ in 0..<60 {
+            try await Task.sleep(nanoseconds:500_000_000)
+            if try clickRenderedLabel("暂无事项",clickWhenFound:false) { hidden=true;break }
+          }
+          try require(hidden,"实时撤权后账本仍显示事项")
+          try require(try !clickRenderedLabel("APR_808",clickWhenFound:false),"撤权后仍显示审批编号")
+          try require(try !clickRenderedLabel("PENDING",clickWhenFound:false),"撤权后仍显示查证字段")
+          try capture("approval-ledger-revoked")
+          return
+        }
         if CommandLine.arguments[2]=="--ledger" {
           try await press("事项账本")
           try require(workspace.store.ledgerOpen,"原生会话列表未选中事项账本")
@@ -486,6 +527,13 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"状态历史未打开")
           try require(try clickRenderedLabel("待我评审",clickWhenFound:false),"之前的评审责任未显示")
           try capture("ledger-history")
+          try require(try clickRenderedLabel("查看当时查证",occurrence:1),"未找到早一版 MR 查证")
+          try await settle()
+          try require(try clickRenderedLabel("合并请求编号",clickWhenFound:false),"通用查证缺少 MR 的已登记字段")
+          try require(try clickRenderedLabel("待我评审",clickWhenFound:false),"未显示历史上的 MR 责任字段")
+          try capture("mr-ledger-proof")
+          escape();try await settle()
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"MR 查证未返回历史")
           window.setContentSize(NSSize(width:960,height:600))
           try await settle()
           try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"紧凑窗口丢失状态历史")
@@ -530,7 +578,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try capture("feed-recovered")
           return
         }
-        if ["--feed-card","--argus-card","--ledger"].contains(CommandLine.arguments[2]) {
+        if ["--feed-card","--argus-card","--ledger","--approval-ledger"].contains(CommandLine.arguments[2]) {
           let argus=CommandLine.arguments[2]=="--argus-card"
           let room=argus ? "代码评审" : "发布 A 工作群"
           let title=argus ? "Argus 自动修复 MR 待合入提醒" : "合成审批卡片"
@@ -664,7 +712,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

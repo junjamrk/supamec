@@ -39,6 +39,23 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
     if port == 21403 { reply(403, ["error": "stub-raw-detail"]); return }
     guard url.host == "127.0.0.1" else { reply(404, [:]); return }
     let reads = Self.log(port).filter { $0.url?.path == url.path }.count
+    if (21460...21465).contains(port) {
+      let ref="observation/private/4", id=String(repeating:"b",count:64)
+      let entry:[String:Any]=["state":"pending_me","occurredAt":"2031-03-01T00:00:00.000Z","reason":"审核",
+        "evidence":[["kind":"observation","ref":ref]]]
+      let item:[String:Any]=["id":id,"owner":"owner","project":"Project","entityKey":"example/record","sourceTitle":["zh":"示例","en":"Example"],
+        "state":"pending_me","conclusion":"审核","conclusionEn":"Review due","systemOfRecord":"example","history":[entry]]
+      if url.path=="/api/ledger" { reply(200,["pending_me":[item],"waiting_other":[],"done_today":[],"life":[]]);return }
+      guard url.path=="/api/obligations/"+id+"/observations/4" else { reply(404,[:]);return }
+      if port==21465 { reply(404,[:]);return }
+      let at:Int64=1930089600000
+      var proof:[String:Any]=["obligationId":id,"ref":ref,"owner":port==21461 ? "other" : "owner","project":"Project","entity":"example/record",
+        "capability":"example","version":"1","title":["zh":"示例","en":"Example"],"observedAt":at,"checkedAt":at,
+        "transitionAt":port==21463 ? at+1 : at,"fields":[["key":"ok","kind":"boolean","label":["zh":"待核对","en":"Verify"],"value":false]]]
+      if port==21462 { proof["obligationId"]="other-id" }
+      if port==21464 { proof["decisionId"]=8 }
+      reply(200,proof); return
+    }
     if port == 21451 || port == 21452 {
       let item: [String:Any] = ["id":"one","state":"waiting_other","conclusion":"demo/work!17","systemOfRecord":"codebase-mr","history":[]]
       if url.path == "/api/ledger" {
@@ -372,5 +389,23 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
     await request.value
     #expect(reader.detail == nil)
     #expect(reader.page?.items.isEmpty ?? true)
+  }
+}
+
+@MainActor @Test func ledgerHistoryValidatesTheExactObligationTransitionAndLiveGrant() async throws {
+  for port in 21460...21465 {
+    let api=try synthetic(port),reader=LedgerReader(api)
+    await reader.refresh()
+    let item=try #require(reader.page?.items.first),entry=try #require(item.history.first)
+    let ref=try #require(entry.evidence?.first?.ref)
+    await #expect(throws:CoreReadError.missing) { try await api.observation("observation/private/14",for:item,entry:entry) }
+    switch port {
+    case 21461: await #expect(throws:CoreReadError.identityChanged) { try await api.observation(ref,for:item,entry:entry) }
+    case 21462...21464: await #expect(throws:CoreReadError.badResponse) { try await api.observation(ref,for:item,entry:entry) }
+    case 21465: await #expect(throws:CoreReadError.missing) { try await api.observation(ref,for:item,entry:entry) }
+    default:
+      let proof=try await api.observation(ref,for:item,entry:entry)
+      #expect(proof.obligationId==item.id && proof.decisionId==nil && proof.freshUntil==nil)
+    }
   }
 }

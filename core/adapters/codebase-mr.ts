@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { formatRef,parseRef,type Observation } from '../domain.ts'
-import type { Capability,Clock,EvidenceContract,EvidenceSubject } from '../ports.ts'
+import type { Capability,Clock,ResponsibilityFact,EvidenceContract,EvidenceSubject } from '../ports.ts'
 import { codebaseCLI,decimalId,repositoryPath,tenantId,unavailable,verifyAccount,type MRQuery,type MRTransport } from './codebase-cli.ts'
 
 export const mrName='codebase-mr',mrType='codebase.merge_request'
@@ -94,7 +94,13 @@ export class CodebaseMR implements Capability {
         createdAt,updatedAt,myReview,waitingForReviewer,reviewClosed:!myReview,authoredClosed:!waitingForReviewer}}
     return {observation,grant}
   }
-  responsibility(item:Observation): import('../storage/responsibilities.ts').ResponsibilityFact | null {
+  legacyConclusionEn(value:string) {
+    const labels:Record<string,string>={'待我评审':'My review is due','我在等评审':'Waiting for a reviewer','已合入':'Merged',
+      '已关闭':'Closed','当前没有评审责任':'No current review responsibility'}
+    const parts=value.split(' · ')
+    return parts.length===2 && labels[parts[1]!] ? parts[0]+' · '+labels[parts[1]!] : undefined
+  }
+  responsibility(item:Observation): ResponsibilityFact | null {
     if (item.status!=='ok')return null
     const {repo}=this.location(item.entityKey)
     const {state,updatedAt,identifier,myReview,waitingForReviewer}=item.fields
@@ -104,7 +110,8 @@ export class CodebaseMR implements Capability {
       repo.authored && waitingForReviewer===true?'waiting_other':'released'
     const label=phase==='pending_me'?'待我评审':phase==='waiting_other'?'我在等评审':
       state==='merged'?'已合入':state==='closed'?'已关闭':'当前没有评审责任'
-    return {phase,policy,revision:updatedAt,category:'mr',conclusion:identifier+' · '+label}
+    const conclusion=identifier+' · '+label
+    return {phase,policy,revision:updatedAt,category:'mr',conclusion,conclusionEn:this.legacyConclusionEn(conclusion)}
   }
   async get(key:string){return (await this.one(key)).observation}
   async getAuthorized(s:EvidenceSubject){

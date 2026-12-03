@@ -12,8 +12,8 @@ import { taskScope,instanceScope,type ApprovalTransport } from '../adapters/appr
 import { CodebaseMR,mrRoute,mrType } from '../adapters/codebase-mr.ts'
 import { codebaseSource } from '../adapters/codebase-source.ts'
 import { createPersonalHost } from '../tools/approvals.ts'
-import { ledgerResponse,personalDecisionResponse,personalInboxResponse } from '../api-schemas.ts'
-import { observationDetail } from '../capability-evidence.ts'
+import { ledgerResponse,personalLedgerResponse,personalDecisionResponse,personalInboxResponse } from '../api-schemas.ts'
+import { obligationObservationDetail,observationDetail } from '../capability-evidence.ts'
 import { Store } from '../storage/store.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
@@ -409,6 +409,13 @@ it('keeps one private MR across review handoff, disappearance, failed verificati
   engine=open();url=await engine.start()
   assert.equal(checkDb().items.length,1)
   assert.equal((await ledger()).pending_me[0]?.id,id)
+  const previous=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'))
+  try {
+    previous.prepare("UPDATE personal_obligations SET data=json_remove(data,'$.conclusionEn','$.history[0].reasonEn') WHERE id=?").run(id)
+  } finally {previous.close()}
+  const bilingual=personalLedgerResponse.parse(await (await get('/api/ledger')).json()).pending_me[0]!
+  assert.equal(bilingual.conclusionEn,'demo/work!17 · My review is due')
+  assert.equal(bilingual.history[0]?.reasonEn,bilingual.conclusionEn)
   state.listed=false
   assert.equal((await ledger()).pending_me[0]?.id,id)
   state.current=false;state.author='10';state.other=true;state.listed=true
@@ -416,6 +423,12 @@ it('keeps one private MR across review handoff, disappearance, failed verificati
   const waiting=(await ledger()).waiting_other
   assert.equal(waiting.length,1);assert.equal(waiting[0]?.id,id)
   assert.deepEqual(waiting[0]?.history.map(h=>h.state),['pending_me','waiting_other'])
+  const [reviewReceipt,authorReceipt]=await Promise.all(waiting[0]!.history.map(async entry=>{
+    const n=entry.evidence[0]!.ref.split('/').at(-1)
+    const proof=obligationObservationDetail.parse(await (await get(detail+'/observations/'+n)).json())
+    return proof.fields.filter(f=>f.key==='myReview' || f.key==='waitingForReviewer').map(f=>f.value)
+  }))
+  assert.deepEqual(reviewReceipt,[true,false]);assert.deepEqual(authorReceipt,[false,true])
   const gallery=process.env.PACHAT_LEDGER_GALLERY,pictures=process.env.PACHAT_LEDGER_PICTURES
   if(gallery && pictures)await promisify(execFile)(gallery,[pictures,'--ledger',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90000})
   await engine.personalInputs.refreshDiscovery()

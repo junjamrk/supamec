@@ -101,13 +101,18 @@ export class CardSource {
       if (stopped()) return
       const scope={owner:this.owner,project:binding.project}
       try {
-        const keys=await this.caps.discoverPrivate(binding.capability,binding.query,binding.entityType,{...scope,nativeIdPrefix:binding.nativeIdPrefix})
+        const {keys,grant}=await this.caps.discoverPrivate(binding.capability,binding.query,binding.entityType,{...scope,nativeIdPrefix:binding.nativeIdPrefix})
         if (stopped()) return
         if (keys.some(key=>!this.matchesEntity(key,binding))) throw Error('Out-of-scope discovered entity')
         const at=this.clock.now().getTime()
         this.store.transaction(()=>{
-          if (this.caps.tracksResponsibilities(binding.capability))
-            this.store.responsibilities.restore(version,scope,binding.capability,new Set(keys))
+          if (this.caps.tracksResponsibilities(binding.capability)) {
+            const rechecked=this.store.responsibilities.restore(version,scope,binding.capability,new Set(keys),grant)
+            for(const entity of rechecked) {
+              const watch='card/'+digest([this.owner,binding.project,binding.subject,entity])
+              if(this.store.personal.watch(watch))this.store.personal.signal(watch,'discovery-grant/'+digest([version,entity,grant!]),at)
+            }
+          }
           for (const change of this.store.reconcileMembers(version,scope,keys)) {
             const {entity}=change
             if (!change.listed) this.store.responsibilities.schedule(version,scope,binding.capability,entity,change.revision)

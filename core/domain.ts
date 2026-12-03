@@ -129,12 +129,12 @@ export type Observation = z.infer<typeof observationSchema>
 export const obligationStates = ['pending_me', 'waiting_other', 'done', 'ignored', 'snoozed'] as const
 const evidenceSchema = z.object({ kind: z.enum(['event', 'observation', 'reply', 'manual']), ref: z.string() })
 const doneEvidenceSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('observation'), ref: z.string(), terminal: z.literal(true) }),
+  z.object({ kind: z.literal('observation'), ref: z.string(), terminal: z.literal(true), scope:z.enum(['personal-step','final-instance']).optional() }),
   z.object({ kind: z.literal('reply'), ref: refSchema }),
   z.object({ kind: z.literal('manual'), ref: z.string() }),
 ])
 export const obligationHistorySchema = z.object({
-  state: z.enum([...obligationStates, 'released']), occurredAt: instantSchema, reason: z.string(), evidence: z.array(evidenceSchema),
+  state: z.enum([...obligationStates, 'released']), occurredAt: instantSchema, reason: z.string(), reasonEn:z.string().optional(), evidence: z.array(evidenceSchema),
 })
 export const categorySchema = z.enum(['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life'])
 export interface CardSignal {
@@ -149,7 +149,7 @@ export interface CardSignal {
 const obligationBase = z.object({
   id: z.string(), direction: z.enum(['owe_other', 'owed_by_other', 'waiting']),
   category: categorySchema,
-  conclusion: z.string(), systemOfRecord: z.string(), entityKey: z.string(), dueAt: instantSchema.optional(),
+  conclusion: z.string(), conclusionEn:z.string().optional(), systemOfRecord: z.string(), entityKey: z.string(), dueAt: instantSchema.optional(),
   slaSec: z.number().optional(), pendingSince: instantSchema,
   evidence: z.array(evidenceSchema), streams: z.array(streamSchema),
   priority: z.enum(['P0', 'P1', 'P2', 'P3']), priorityReason: z.string(), history: z.array(obligationHistorySchema),

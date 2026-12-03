@@ -1,19 +1,44 @@
 import { responsibilityId } from './storage/responsibilities.ts'
+import { privateReadId } from './capability-evidence.ts'
 import type { Store } from './storage/store.ts'
 import type { Capabilities } from './capabilities.ts'
 import type { Obligation } from './domain.ts'
 
+type PrivateObligation=Obligation & {owner:string,project:string,sourceTitle:{zh:string,en:string}}
 export class PersonalLedger {
   private store:Store
   private caps:Capabilities
   constructor(store:Store,caps:Capabilities) { this.store=store; this.caps=caps }
+  async observation(owner:string,now:Date,obligationId:string,ref:string) {
+    const id=privateReadId(ref)
+    if(id===null)return
+    // Check the current object's grant and its responsibility before disclosing even an old field.
+    const {detail}=await this.read(owner,now,obligationId)
+    const event=detail?.history.find(entry=>entry.evidence.some(e=>e.kind==='observation' && e.ref===ref))
+    if(!detail || !event)return
+    const row=this.store.responsibilities.candidates(owner,now.toISOString(),obligationId)[0]
+    const proof=this.store.evidence(id), head=row && this.store.evidence(row.readId)
+    if(!row || !proof || !head || proof.owner!==owner || proof.project!==row.project || proof.capability!==row.capability ||
+        proof.entityKey!==row.entity || proof.grant!==head.grant || proof.contract!==head.contract ||
+        proof.observedAt!==Date.parse(event.occurredAt) || proof.checkedAt<proof.observedAt)return
+    const metadata=this.caps.evidenceMetadata(row.capability,row.type,proof.contract)
+    return metadata && {...metadata,obligationId,ref,owner,project:row.project,entity:row.entity,capability:row.capability,
+      transitionAt:Date.parse(event.occurredAt),observedAt:proof.observedAt,checkedAt:proof.checkedAt,fields:proof.fields}
+  }
   async read(owner:string, now:Date, id?:string) {
     const midnight=new Date(now); midnight.setHours(0,0,0,0)
     const start=midnight.toISOString()
     const rows=this.store.responsibilities.candidates(owner,start,id)
-    const groups:{pending_me:Obligation[],waiting_other:Obligation[],done_today:Obligation[],life:Obligation[]}=
+    const groups:{pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
       {pending_me:[],waiting_other:[],done_today:[],life:[]}
-    let detail:Obligation|undefined, verificationIncomplete=false
+    let detail:PrivateObligation|undefined, verificationIncomplete=false
+    const present=(row:typeof rows[number]):PrivateObligation|undefined=>{
+      const sourceTitle=this.caps.title(row.capability,row.type)
+      if (!sourceTitle)return
+      const data=row.data, legacy=(value:string)=>this.caps.legacyConclusionEn(row.capability,value)
+      return {...data,owner,project:row.project,sourceTitle,conclusionEn:data.conclusionEn ?? legacy(data.conclusion),
+        history:data.history.map(h=>({...h,reasonEn:h.reasonEn ?? legacy(h.reason)}))}
+    }
     const verify=async (row:typeof rows[number])=>{
       const receipt=this.store.evidence(row.readId)
       if (!receipt || !this.caps.enabled(row.capability))return
@@ -34,11 +59,13 @@ export class PersonalLedger {
           const proof=this.store.evidence(updated.id), fact=this.caps.responsibility(row.capability,updated)
           if (!proof || !fact || responsibilityId(subject,row.capability,row.entity,proof,fact.policy)!==row.id || fact.phase==='released')return
           const latest=this.store.responsibilities.candidates(owner,start,row.id)[0]
-          if (latest?.readId!==updated.id || latest.phase!==fact.phase) { verificationIncomplete=true; return }
-          return latest.data
+          if (!latest || latest.phase!==fact.phase || latest.revision!==fact.revision || latest.data.conclusion!==fact.conclusion) { verificationIncomplete=true; return }
+          return present(latest)
         }
         const latest=this.store.responsibilities.candidates(owner,start,row.id)[0]
-        if (latest?.readId===row.readId) return latest.data
+        if (latest && latest.phase===row.phase && latest.revision===row.revision && latest.data.conclusion===row.data.conclusion)
+          return present(latest)
+        verificationIncomplete=true
       } catch(error) {
         if (!(error && typeof error==='object' && 'kind' in error &&
             ['not_found','auth_required','auth_missing_scope'].includes(String(error.kind)))) verificationIncomplete=true

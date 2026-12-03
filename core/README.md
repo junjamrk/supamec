@@ -137,6 +137,22 @@ const evidence: EvidenceContract = {
 
 可用 `identifierField` 从已注册的文本字段中指定业务编号，这样提醒气泡就能区分同一项目下的具体事项。要从业务待办中心主动发现目标，适配器提供 `discoverKeys(query,{owner,project})`。宿主注册 `personalWorker.discoveryBindings`，指定查询、项目、实体路由、判断条件和知识主题。`getAuthorized(subject)` 在一次真实实例读取的前后核对账号和授权世代，并返回这次读取与授权凭据。用户已经处理或转交的节点在投递前会被拦截。飞书适配器的字段可用本机 `lark-cli schema approval.instances.get` 与 `lark-cli schema approval.tasks.query` 复核。[飞书开放平台审批实例文档](https://open.feishu.cn/document/server-docs/approval-v4/instance/get)
 
+### 让新能力进入个人账本
+
+在已有只读能力上实现 `Capability.responsibility(observation): ResponsibilityFact | null`，契约位于 `core/ports.ts`。适配器提供业务状态和双语结论，宿主负责合并同一事项、保存当次证据、读取前复核当前授权。飞书审批与 Codebase MR 共用这条路径及 Pachat 历史查证侧栏。
+
+| 输入 | 含义 |
+|---|---|
+| `policy`、`category` | 本人责任的策略范围与业务类别。宿主将范围与 owner、项目、实体和业务授权绑定 |
+| `phase` | 本人需处理为 `pending_me`，有业务证据表明正在等他人为 `waiting_other`，解除责任为 `released`，已确认了结为 `done` |
+| `revision`、可选 `reopenAt` | 适配器提供可排序的业务版本或时间。已完成个人节点若需重开，可用新任务开始时间作为额外依据 |
+| `conclusion`、`conclusionEn` | 经过该次观测核实、可直接向用户展示的结论。旧库仍可读取原语言文本 |
+| 可选 `resolutionScope` | 明确终结的是个人节点（`personal-step`）或整个不可重开的实例（`final-instance`） |
+
+在黑盒验证中先从 `GET /api/ledger` 读取事项，再从 `GET /api/obligations/:id` 的历史取得观测引用，最后请求 `GET /api/obligations/:id/observations/:readId`。测试交接前后字段、另一事项的有效观测引用及查看时业务撤权。客户端从接口读取来源名称、字段标签和类型。可参照 `core/test/lark-approval.test.ts` 的 `keeps the original private proof`。
+
+若同一连接器的授权会轮换，能力可实现 `discoverAuthorized(query, scope)`，返回 `{keys,grant}`。其中 grant 绑定本次扫描使用的业务身份与授权世代。即使服务端待办列表成员未变，宿主也能发现新授权还缺少个人事项，重新读取实例并唤醒 Watch。详情和历史字段仍需通过当前实例权限检查。
+
 ## 飞书后台会话感知
 
 在个人启动配置中增加 `larkx` 后，Core 使用已登录的 `@byted/lark-chat-ops` 0.3.0 账号收取消息。给 `userId` 填该 SDK 的本人数字 ID，给 `roomIds` 填明确关注的数字会话 ID。若需本人 SDK 目录全量及随后到达的新会话，显式设为字符串 `"all"`。SDK 的数据目录和 Python 路径可沿用旧 Spy 的配置。真实账号示例不入库。
