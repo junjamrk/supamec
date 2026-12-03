@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { eventSchema, responseSchemas as schema } from './api-schemas.ts'
 import type { ApiEvent } from './api-schemas.ts'
 import { instantSchema, streamSchema } from './domain.ts'
+import { EntityLookupFailed } from './capabilities.ts'
 import type { Capabilities } from './capabilities.ts'
 import type { SourceRunner } from './sources.ts'
 import type { Store } from './storage/store.ts'
@@ -56,8 +57,15 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     if (key && path[2] === 'entities') {
       if (path.length === 5 && path[4] === 'observations') return json(res, schema.observations, { items: store.observations(key) })
       if (path.length === 4) {
-        const result = await caps.entity(key)
-        if (result) return json(res, schema.entity, result)
+        try {
+          const result = await caps.entity(key)
+          if (result) return json(res, schema.entity, result)
+          return json(res, schema.error, { error: 'not_found' }, 404)
+        } catch (error) {
+          if (!(error instanceof EntityLookupFailed)) throw error
+          const code = { auth_missing_scope: 403, not_found: 404, timeout: 504, unavailable: 503 }[error.reason.kind]
+          return json(res, schema.error, { error: error.reason.kind }, code)
+        }
       }
     }
     if (key && path.length === 5 && path[2] === 'conversations' && path[4] === 'messages') {

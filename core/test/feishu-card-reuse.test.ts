@@ -87,4 +87,8 @@ it('handles title-only, unknown and unusable structured cards', () => {
   assert.equal(normalizeFeishuCard({ content: '[卡片] Sidebar', content_data: null }, account).title, 'Sidebar')
   const value = normalizeFeishuCard({ content_data: { body: { elements: [{ tag: 'unknown', params: { content: 'secret' } }] } } }, account)
   assert.deepEqual(value, { type: 'card', title: '飞书卡片', body: [], fields: [], links: [] })
+  for (const opaque of ['{"metadata":{"content":"private-opaque"}}', '["private-opaque"]']) {
+    assert.deepEqual(normalizeFeishuCard({ content: '[卡片] Fallback ' + opaque }, account),
+      { type: 'card', title: 'Fallback', body: [], fields: [], links: [] })
+  }
 })

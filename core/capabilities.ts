@@ -1,7 +1,8 @@
 import type { ApiEvent } from './api-schemas.ts'
-import { formatRef, freshnessSchema, observationErrorSchema, observationSchema } from './domain.ts'
+import { formatRef, freshnessSchema, observationErrorSchema, observationSchema, parseRef } from './domain.ts'
 import type { Freshness, Observation, ObservationError } from './domain.ts'
-import type { Capability, Clock, DiscoveryQuery } from './ports.ts'
+import { entityLookupRouteSchema } from './ports.ts'
+import type { Capability, Clock, DiscoveryQuery, EntityLookupRoute } from './ports.ts'
 import type { Store } from './storage/store.ts'
 
 export function freshnessOf(entity: { last_confirmed_at: string, freshness: Freshness }, now: Date) {
@@ -15,20 +16,41 @@ function failure(error: unknown): ObservationError {
   return typed.success ? typed.data : { kind: 'unavailable', message: error instanceof Error ? error.message : String(error) }
 }
 
+export class EntityLookupFailed extends Error {
+  readonly reason: ObservationError
+  constructor(reason: ObservationError) { super(reason.kind); this.reason = reason }
+}
+
+type EntityTarget = Pick<Observation, 'entityKey' | 'entityType' | 'freshness'>
+type RegisteredRoute = EntityLookupRoute & { capability: Capability }
+
 export class Capabilities {
   private adapters: Map<string, Capability>
   private clock: Clock
   private store: Store
   private publish: (event: ApiEvent) => void
-  private running = new Set<Promise<void>>()
-  private refreshes = new Map<string, Promise<void>>()
+  private routes: RegisteredRoute[] = []
+  private routedAdapters = new Set<Capability>()
+  private running = new Set<Promise<unknown>>()
+  private refreshes = new Map<string, Promise<ObservationError | undefined>>()
   private timers = new Set<() => void>()
   private stopped = false
 
   constructor(adapters: Capability[], clock: Clock, store: Store, publish: (event: ApiEvent) => void) {
-    this.adapters = new Map(adapters.map(cap => [cap.descriptor.name, cap]))
-    if (this.adapters.size !== adapters.length) throw new Error('Duplicate capability name')
-    for (const { descriptor } of adapters) {
+    if (new Set(adapters.map(cap => cap.descriptor.name)).size !== adapters.length) throw new Error('Duplicate capability name')
+    this.adapters = new Map(adapters.filter(cap => cap.descriptor.enabled !== false).map(cap => [cap.descriptor.name, cap]))
+    for (const capability of this.adapters.values()) {
+      const { descriptor } = capability
+      if (descriptor.lookupRoutes !== undefined) {
+        this.routedAdapters.add(capability)
+        for (const route of entityLookupRouteSchema.array().parse(descriptor.lookupRoutes)) {
+          if (!descriptor.entityTypes.includes(route.entityType)) throw new TypeError('Lookup route has undeclared entity type')
+          const conflict = this.routes.some(r => r.platform === route.platform && r.tenant === route.tenant &&
+            (r.nativeIdPrefix.startsWith(route.nativeIdPrefix) || route.nativeIdPrefix.startsWith(r.nativeIdPrefix)))
+          if (conflict) throw new TypeError('Overlapping entity lookup routes')
+          this.routes.push({ ...route, capability })
+        }
+      }
       const names = new Set<string>()
       for (const q of descriptor.queries) {
         if (!q.name || names.has(q.name) || !Number.isFinite(q.intervalSec) || q.intervalSec <= 0)
@@ -42,7 +64,7 @@ export class Capabilities {
     this.publish = publish
   }
   private async run(cap: Capability, query: string, load: () => Promise<Observation[]>,
-    fallback: Pick<Observation, 'entityKey' | 'entityType' | 'freshness'>, args: string[]) {
+    fallback: EntityTarget, args: string[]) {
     const name = cap.descriptor.name
     let records: Observation[]
     try {
@@ -54,15 +76,17 @@ export class Capabilities {
         status: 'error', error: failure(e) }]
     }
     const at = this.clock.now().toISOString()
+    const failed = records.find(obs => obs.status === 'error')
     const events = this.store.transaction(() => {
       const added = records.map(obs => this.store.record(obs, at))
-      const failed = records.find(obs => obs.status === 'error')
       this.store.runResult(name, { at, query, count: added.length, status: failed ? 'error' : 'ok', error: failed?.error }, at)
       return added
     })
     for (const data of events) this.publish({ type: 'observation.recorded', data })
+    return failed?.error
   }
   private async schedule(cap: Capability, query: DiscoveryQuery) {
+    if (this.stopped || cap.descriptor.enabled === false) return
     const task = this.run(cap, query.name, () => cap.discover(query.name), {
       entityKey: formatRef({ platform: 'core', tenant: cap.descriptor.name, kind: 'entity', nativeId: `discovery/${query.name}` }),
       entityType: 'discovery', freshness: query.freshness,
@@ -80,34 +104,51 @@ export class Capabilities {
     await Promise.all([...this.adapters.values()].flatMap(cap => cap.descriptor.queries.map(query => this.schedule(cap, query))))
   }
   status() { return [...this.adapters.keys()].map(name => this.store.capabilityStatus(name)) }
-  private refresh(cap: Capability, old: Observation) {
-    const key = old.entityKey
+  private route(key: string) {
+    try {
+      const ref = parseRef(key)
+      if (ref.kind !== 'entity' || formatRef(ref) !== key) return
+      return this.routes.find(r => r.platform === ref.platform && r.tenant === ref.tenant && ref.nativeId.startsWith(r.nativeIdPrefix))
+    } catch { return }
+  }
+  private refresh(cap: Capability, target: EntityTarget, route?: RegisteredRoute) {
+    const key = target.entityKey
     let task = this.refreshes.get(key)
     if (!task) {
       task = this.run(cap, 'get', async () => {
         const item = await cap.get(key)
-        if (item.entityKey !== key) throw new Error('Observation does not match requested entity')
-        return [item]
-      }, { entityKey: key, entityType: old.entityType, freshness: old.freshness }, [key])
-        .finally(() => this.refreshes.delete(key))
+        if (item.entityKey !== key || item.entityType !== target.entityType) throw new Error('Observation does not match requested entity')
+        return [route ? { ...item, freshness: route.freshness } : item]
+      }, target, [key]).finally(() => this.refreshes.delete(key))
       this.refreshes.set(key, task)
     }
     return task
   }
   async entity(key: string) {
     let projection = this.store.entity(key)
-    if (!projection) return undefined
-    const state = () => freshnessOf({ last_confirmed_at: projection!.last_confirmed_at,
-      freshness: projection!.observation.freshness }, this.clock.now())
-    const cap = this.adapters.get(projection.observation.source.capability)
-    const original = state()
-    if (cap && original !== 'FRESH' && !this.stopped) {
-      const refresh = this.refresh(cap, projection.observation)
-      if (original === 'EXPIRED') { await refresh; projection = this.store.entity(key)! }
+    const route = this.route(key)
+    if (!projection) {
+      if (!route || route.capability.descriptor.enabled === false || this.stopped) return undefined
+      const error = await this.refresh(route.capability, { entityKey: key, entityType: route.entityType, freshness: route.freshness }, route)
+      if (error) throw new EntityLookupFailed(error)
+      projection = this.store.entity(key)
+      if (!projection) return undefined
+    } else {
+      const cap = this.adapters.get(projection.observation.source.capability)
+      const original = freshnessOf({ last_confirmed_at: projection.last_confirmed_at, freshness: projection.observation.freshness }, this.clock.now())
+      // Legacy adapters can still refresh projections they discovered. For routed
+      // adapters a cached key cannot grant access to another tenant after restart.
+      const inScope = cap && ((!this.routedAdapters.has(cap) && !route) ||
+        (route?.capability === cap && route.entityType === projection.observation.entityType))
+      if (inScope && cap.descriptor.enabled !== false && original !== 'FRESH' && !this.stopped) {
+        const obs = projection.observation
+        const task = this.refresh(cap, { entityKey: key, entityType: obs.entityType, freshness: route?.freshness ?? obs.freshness }, route)
+        if (original === 'EXPIRED') { await task; projection = this.store.entity(key)! }
+      }
     }
     const { observation, last_confirmed_at, last_changed_at, error } = projection
     const age = (this.clock.now().getTime() - Date.parse(last_confirmed_at)) / 1000
-    const freshness = state()
+    const freshness = freshnessOf({ last_confirmed_at, freshness: observation.freshness }, this.clock.now())
     return { entityKey: key, entityType: observation.entityType, fields: observation.fields, last_confirmed_at, last_changed_at,
       freshness, error, usable: freshness !== 'EXPIRED' || (!!error && age < observation.freshness.maxAgeSec + observation.freshness.sieSec) }
   }

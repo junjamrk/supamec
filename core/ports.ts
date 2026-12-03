@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { instantSchema, refSchema } from './domain.ts'
+import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
 import type { Change, Conversation, Freshness, Observation, Op, Participant, Ref } from './domain.ts'
 
 export type { Clock } from './clock.ts'
@@ -35,8 +35,13 @@ export interface UserSessionConnector {
   participant?(ref: Ref): Promise<Participant | null>
 }
 export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness }
+export const entityLookupRouteSchema = z.object({
+  platform: z.string().regex(/\S/u), tenant: z.string().regex(/\S/u),
+  nativeIdPrefix: z.string().regex(/\S/u), entityType: z.string().min(1), freshness: freshnessSchema,
+}).strict()
+export type EntityLookupRoute = z.infer<typeof entityLookupRouteSchema>
 export interface Capability {
-  descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[] }
+  descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[] }
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>
 }
