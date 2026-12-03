@@ -66,20 +66,39 @@ export class Store {
   }
   finishPage(source: string, stream: Ref, gaps: Gap[], watermark: string, cursor: string | undefined, at: string,
     completedFrom?: string) {
+    this.recordPageGaps(source, stream, gaps, watermark, at, completedFrom)
+    this.advance(source, stream, cursor, watermark, at)
+  }
+  recordPageGaps(source: string, stream: Ref, gaps: Gap[], until: string, at: string, completedFrom?: string) {
     if (completedFrom !== undefined) {
       // A completed scan supersedes earlier reports only inside its closed window.
       const old = this.db.prepare(`DELETE FROM gaps WHERE connector=? AND stream=?
-        AND occurred_at<=? AND until_at>=? RETURNING occurred_at,until_at,reason`).all(source, stream, watermark, completedFrom)
+        AND occurred_at<=? AND until_at>=? RETURNING occurred_at,until_at,reason`).all(source, stream, until, completedFrom)
       for (const row of old) {
         const from = String(row.occurred_at), to = String(row.until_at), reason = String(row.reason)
         if (from < completedFrom) this.gap(source, stream,
           { from, to: new Date(Date.parse(completedFrom) - 1).toISOString(), reason }, at)
-        if (to > watermark) this.gap(source, stream,
-          { from: new Date(Date.parse(watermark) + 1).toISOString(), to, reason }, at)
+        if (to > until) this.gap(source, stream,
+          { from: new Date(Date.parse(until) + 1).toISOString(), to, reason }, at)
       }
     }
     for (const gap of gaps) this.gap(source, stream, gap, at)
-    this.advance(source, stream, cursor, watermark, at)
+  }
+  gapWindowsBefore(source: string, stream: Ref, before: string): { from: string, to: string }[] {
+    const rows = this.db.prepare(`SELECT occurred_at, until_at FROM gaps
+      WHERE connector=? AND stream=? AND occurred_at<? ORDER BY occurred_at`).all(source, stream, before)
+    const last = new Date(Date.parse(before) - 1).toISOString()
+    const windows: { from: string, to: string }[] = []
+    for (const row of rows) {
+      const from = String(row.occurred_at), to = String(row.until_at) < last ? String(row.until_at) : last
+      const previous = windows.at(-1)
+      if (previous && from <= previous.to) {
+        if (previous.to < to) previous.to = to
+      } else {
+        windows.push({ from, to })
+      }
+    }
+    return windows
   }
   gap(source: string, stream: Ref | '', gap: Gap, at: string) {
     let { from, to } = gap

@@ -111,8 +111,16 @@ export class SourceRunner {
         [{ from, to: until, reason: 'history unavailable' }], until, undefined, until, from))
       return
     }
+    await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined })
+    // The forward scan covers the overlap. Retry only still-missing, older intervals on this stream.
+    for (const gap of this.store.gapWindowsBefore(this.name, canonical, from)) {
+      if (this.stopped) return
+      await this.scan(canonical, gap.from, gap.to)
+    }
+  }
+  private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }) {
     const reported = new Map<string, Gap>()
-    let page: string | undefined, cursor = saved?.cursor ?? undefined
+    let page: string | undefined, cursor = forward?.cursor
     do {
       const result = await this.connector.backfill(canonical, from, until, page)
       for (const gap of result.gaps) reported.set(JSON.stringify([gap.from, gap.to, gap.reason]), gap)
@@ -130,10 +138,15 @@ export class SourceRunner {
           if (this.store.ingest(this.name, row, stream, false, at)) events.push({ ...row, stream })
           cursor = row.cursor ?? cursor
         })
-        // Until the last page succeeds only the previous window is known complete.
-        const watermark = result.next ? saved?.source_updated_at ?? from : until
-        this.store.finishPage(this.name, canonical, result.next ? result.gaps : [...reported.values()],
-          watermark, cursor, at, result.next ? undefined : from)
+        const gaps = result.next ? result.gaps : [...reported.values()]
+        const completedFrom = result.next ? undefined : from
+        if (forward) {
+          // Until the last page succeeds only the previous window is known complete.
+          this.store.finishPage(this.name, canonical, gaps, result.next ? forward.watermark : until, cursor, at, completedFrom)
+        } else {
+          // A historical row's opaque cursor cannot supersede the forward checkpoint.
+          this.store.recordPageGaps(this.name, canonical, gaps, until, at, completedFrom)
+        }
         return events
       })
       for (const data of added) this.publish({ type: 'change.ingested', data })
