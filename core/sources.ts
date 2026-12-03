@@ -1,8 +1,9 @@
-import type { Clock, Link, UserSessionConnector } from './ports.ts'
+import type { Clock, Gap, Link, UserSessionConnector } from './ports.ts'
+import { WatchCursorExpired } from './ports.ts'
 import { connectorStatus } from './api-schemas.ts'
 import type { ApiEvent } from './api-schemas.ts'
 import { changeSchema } from './domain.ts'
-import type { Change, Participant, Ref } from './domain.ts'
+import type { Change, Ref } from './domain.ts'
 import type { Store } from './storage/store.ts'
 
 const overlapMs = 60_000
@@ -21,10 +22,12 @@ export class SourceRunner {
   private store: Store
   private publish: (event: ApiEvent) => void
   private aliases = new Map<Ref, Ref>()
+  private people = new Set<Ref>()
   private session?: Session
   private cancelPoll?: () => void
   private checking?: Promise<void>
   private stopped = false
+  private expiredCursor = false
   private link: Link = 'offline'
   private error?: string
   private lastStatus?: string
@@ -45,23 +48,26 @@ export class SourceRunner {
     if (serialized !== this.lastStatus) this.publish({ type: 'connector.status', data })
     this.lastStatus = serialized
   }
+  private async registerPerson(ref: Ref) {
+    if (this.people.has(ref)) return
+    const person = await this.connector.participant?.(ref)
+    if (person) this.store.participant(person, this.clock.now().toISOString())
+    this.people.add(ref)
+  }
   private async register(alias: Ref): Promise<Ref> {
     const cached = this.aliases.get(alias)
     if (cached) return cached
     const canonical = await this.connector.resolve(alias) ?? alias
     const known = await this.connector.conversation?.(canonical) ??
       { ref: canonical, title: canonical, kind: 'group' as const }
-    const people: Participant[] = []
-    for (const ref of known.members ?? []) {
-      const person = await this.connector.participant?.(ref)
-      if (person) people.push(person)
-    }
-    this.store.directory(alias, known, people, this.clock.now().toISOString())
+    for (const ref of known.members ?? []) await this.registerPerson(ref)
+    this.store.directory(alias, known, this.clock.now().toISOString())
     this.aliases.set(alias, canonical)
     return canonical
   }
   private async live(row: Change) {
     const stream = await this.register(row.stream)
+    await this.registerPerson(row.author)
     const at = this.clock.now().toISOString()
     if (this.store.transaction(() => this.store.ingest(this.name, row, stream, true, at))) {
       this.publish({ type: 'change.ingested', data: { ...row, stream } })
@@ -78,7 +84,10 @@ export class SourceRunner {
       }
       if (!session.abort.signal.aborted) this.error = 'Watch ended'
     } catch (error) {
-      if (!session.abort.signal.aborted) this.error = String(error)
+      if (!session.abort.signal.aborted) {
+        this.error = String(error)
+        this.expiredCursor = error instanceof WatchCursorExpired
+      }
     } finally {
       if (this.session === session && !session.abort.signal.aborted) {
         this.link = 'degraded'
@@ -99,15 +108,20 @@ export class SourceRunner {
     const { history } = await this.connector.probe(canonical)
     if (history === 'none') {
       this.store.transaction(() => this.store.finishPage(this.name, canonical,
-        [{ from, to: until, reason: 'history unavailable' }], until, undefined, until))
+        [{ from, to: until, reason: 'history unavailable' }], until, undefined, until, from))
       return
     }
+    const reported = new Map<string, Gap>()
     let page: string | undefined, cursor = saved?.cursor ?? undefined
     do {
       const result = await this.connector.backfill(canonical, from, until, page)
+      for (const gap of result.gaps) reported.set(JSON.stringify([gap.from, gap.to, gap.reason]), gap)
       const rows = result.items.map(row => changeSchema.parse(row))
       const mapped: Ref[] = []
-      for (const row of rows) mapped.push(await this.register(row.stream))
+      for (const row of rows) {
+        mapped.push(await this.register(row.stream))
+        await this.registerPerson(row.author)
+      }
       const at = this.clock.now().toISOString()
       const added = this.store.transaction(() => {
         const events: Change[] = []
@@ -116,7 +130,10 @@ export class SourceRunner {
           if (this.store.ingest(this.name, row, stream, false, at)) events.push({ ...row, stream })
           cursor = row.cursor ?? cursor
         })
-        this.store.finishPage(this.name, canonical, result.gaps, result.next ? undefined : until, cursor, at)
+        // Until the last page succeeds only the previous window is known complete.
+        const watermark = result.next ? saved?.source_updated_at ?? from : until
+        this.store.finishPage(this.name, canonical, result.next ? result.gaps : [...reported.values()],
+          watermark, cursor, at, result.next ? undefined : from)
         return events
       })
       for (const data of added) this.publish({ type: 'change.ingested', data })
@@ -126,17 +143,27 @@ export class SourceRunner {
   private async connect() {
     const until = this.clock.now().toISOString()
     const abort = new AbortController()
-    const watchCursor = this.store.checkpoint(this.name)?.cursor
-    const session: Session = { abort, buffer: [],
-      reader: this.connector.watch(watchCursor ?? undefined, abort.signal)[Symbol.asyncIterator]() }
+    const cursor = this.expiredCursor ? undefined : this.store.checkpoint(this.name)?.cursor ?? undefined
+    this.expiredCursor = false
+    let reader: AsyncIterator<Change>
+    try { reader = this.connector.watch(cursor, abort.signal)[Symbol.asyncIterator]() }
+    catch (error) {
+      if (!cursor || !(error instanceof WatchCursorExpired)) throw error
+      reader = this.connector.watch(undefined, abort.signal)[Symbol.asyncIterator]()
+    }
+    const session: Session = { abort, buffer: [], reader }
     this.session = session
     session.done = this.consume(session)
     this.aliases.clear()
+    this.people.clear()
+    await this.registerPerson((await this.connector.me()).owner)
     const streams = new Set<Ref>()
     let page: string | undefined
     do {
       const result = await this.connector.streams(page)
-      for (const gap of result.gaps) this.store.gap(this.name, '', gap, until)
+      if (result.gaps.length) this.store.transaction(() => {
+        for (const gap of result.gaps) this.store.gap(this.name, '', gap, until)
+      })
       for (const alias of result.items) streams.add(await this.register(alias))
       page = result.next
     } while (page && !this.stopped)

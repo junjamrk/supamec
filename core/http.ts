@@ -106,6 +106,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     },
     async close() {
       for (const res of clients) res.end()
+      clients.clear()
       if (server.listening) {
         await new Promise<void>((resolve, reject) => {
           server.close(e => e ? reject(e) : resolve())

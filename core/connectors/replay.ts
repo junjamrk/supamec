@@ -6,7 +6,7 @@ import {
 } from '../domain.ts'
 import type { Change, Conversation, Op, Participant, Ref } from '../domain.ts'
 import type { Clock, Link, Page, Probe, UserSessionConnector, WriteResult } from '../ports.ts'
-import { gapSchema, probeSchema } from '../ports.ts'
+import { gapSchema, probeSchema, WatchCursorExpired } from '../ports.ts'
 
 const fixtureConversation = conversationSchema.extend({ aliases: z.array(streamSchema).default([]) })
 const fixtureParticipant = participantSchema.extend({ isOwner: z.boolean().optional() })
@@ -66,8 +66,12 @@ export class ReplayConnector implements UserSessionConnector {
       this.cursors.set(change.cursor, change)
       return change
     }).sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))
-    const owner = options.owner ?? people.find(person => person.isOwner)?.ref ?? this.entries.find(change => change.isSelf)?.author
-    if (!owner || !this.participants.has(owner)) throw new Error('Replay needs an owner in participants')
+    const owners = people.filter(person => person.isOwner)
+    if (owners.length > 1) throw new Error('Replay has multiple owners')
+    const humans = people.filter(person => person.kind === 'human')
+    const owner = options.owner ?? owners[0]?.ref ?? this.entries.find(change => change.isSelf)?.author ??
+      (humans.length === 1 ? humans[0]?.ref : undefined)
+    if (!owner || !this.participants.has(owner)) throw new Error('Specify the replay owner in participants or options')
     this.owner = owner
     this.gaps = fixtureGap.array().parse(load(dir, 'gaps.json', []))
     this.probes = z.record(probeSchema).parse(load(dir, 'probe.json', {}))
@@ -102,7 +106,7 @@ export class ReplayConnector implements UserSessionConnector {
 
   watch(cursor?: string, signal?: AbortSignal): AsyncIterableIterator<Change> {
     const after = cursor === undefined ? undefined : this.cursors.get(cursor)
-    if (cursor !== undefined && !after) throw new RangeError('Unknown watch cursor')
+    if (cursor !== undefined && !after) throw new WatchCursorExpired('Unknown watch cursor')
     let index = after ? this.entries.indexOf(after) + 1 : 0
     let closed = false
     let wake: (() => void) | undefined
@@ -131,7 +135,10 @@ export class ReplayConnector implements UserSessionConnector {
   }
 
   async write(target: Ref, op: Op, key: string, grant: string): Promise<WriteResult> {
-    if (this.link === 'revoked' || grant !== this.grant) return { state: 'denied' }
+    if (this.link === 'revoked' || grant !== this.grant) {
+      if (!this.writes.has(key)) this.writes.set(key, { state: 'denied' })
+      return { state: 'denied' }
+    }
     const previous = this.writes.get(key)
     if (previous) return previous
     const stream = this.aliases.get(target)

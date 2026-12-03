@@ -18,6 +18,8 @@ export const writeResultSchema = z.discriminatedUnion('state', [
   z.object({ state: z.enum(['unknown', 'denied', 'unsupported']), deeplink: z.string().optional() }),
 ])
 export type WriteResult = z.infer<typeof writeResultSchema>
+// An expired opaque token requires overlapping backfill and a fresh subscription.
+export class WatchCursorExpired extends Error {}
 export interface UserSessionConnector {
   me(): Promise<{ owner: Ref, grantVersion: string }>
   resolve(alias: Ref): Promise<Ref | null>

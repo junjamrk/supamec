@@ -22,7 +22,7 @@ export class Store {
     try { const result = body(); this.db.exec('COMMIT'); return result }
     catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
-  directory(alias: Ref, conversation: Conversation, people: Participant[], at: string) {
+  directory(alias: Ref, conversation: Conversation, at: string) {
     const canonical = conversation.ref
     this.transaction(() => {
       this.db.prepare(`INSERT INTO conversations VALUES (?, ?, ?, ?) ON CONFLICT(ref) DO UPDATE SET
@@ -34,10 +34,12 @@ export class Store {
       map.run(alias, canonical, at, at)
       if (alias !== canonical) this.db.prepare(`UPDATE stream_alias SET canonical=?, source_updated_at=?, recorded_at=?
         WHERE canonical=?`).run(canonical, at, at, alias)
-      for (const person of people) this.db.prepare(`INSERT INTO participants VALUES (?, ?, ?, ?) ON CONFLICT(ref)
-        DO UPDATE SET data=excluded.data, source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
-        .run(person.ref, JSON.stringify(person), at, at)
     })
+  }
+  participant(person: Participant, at: string) {
+    this.db.prepare(`INSERT INTO participants VALUES (?, ?, ?, ?) ON CONFLICT(ref) DO UPDATE SET
+      data=excluded.data, source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
+      .run(person.ref, JSON.stringify(person), at, at)
   }
   canonical(ref: Ref): Ref | undefined {
     return this.db.prepare('SELECT canonical FROM stream_alias WHERE alias=?').get(ref)?.canonical as Ref | undefined
@@ -62,12 +64,33 @@ export class Store {
     }
     return inserted.changes !== 0
   }
-  finishPage(source: string, stream: Ref, gaps: Gap[], until: string | undefined, cursor: string | undefined, at: string) {
+  finishPage(source: string, stream: Ref, gaps: Gap[], watermark: string, cursor: string | undefined, at: string,
+    completedFrom?: string) {
+    if (completedFrom !== undefined) {
+      // A completed scan supersedes earlier reports only inside its closed window.
+      const old = this.db.prepare(`DELETE FROM gaps WHERE connector=? AND stream=?
+        AND occurred_at<=? AND until_at>=? RETURNING occurred_at,until_at,reason`).all(source, stream, watermark, completedFrom)
+      for (const row of old) {
+        const from = String(row.occurred_at), to = String(row.until_at), reason = String(row.reason)
+        if (from < completedFrom) this.gap(source, stream,
+          { from, to: new Date(Date.parse(completedFrom) - 1).toISOString(), reason }, at)
+        if (to > watermark) this.gap(source, stream,
+          { from: new Date(Date.parse(watermark) + 1).toISOString(), to, reason }, at)
+      }
+    }
     for (const gap of gaps) this.gap(source, stream, gap, at)
-    if (until) this.advance(source, stream, cursor, until, at)
+    this.advance(source, stream, cursor, watermark, at)
   }
   gap(source: string, stream: Ref | '', gap: Gap, at: string) {
-    this.db.prepare('INSERT OR IGNORE INTO gaps VALUES (?, ?, ?, ?, ?, ?)').run(source, stream, gap.from, gap.to, gap.reason, at)
+    let { from, to } = gap
+    const neighbors = this.db.prepare(`DELETE FROM gaps WHERE connector=? AND stream=? AND reason=?
+      AND occurred_at<=? AND until_at>=? RETURNING occurred_at,until_at`).all(source, stream, gap.reason,
+      new Date(Date.parse(to) + 1).toISOString(), new Date(Date.parse(from) - 1).toISOString())
+    for (const row of neighbors) {
+      if (String(row.occurred_at) < from) from = String(row.occurred_at)
+      if (String(row.until_at) > to) to = String(row.until_at)
+    }
+    this.db.prepare('INSERT INTO gaps VALUES (?, ?, ?, ?, ?, ?)').run(source, stream, from, to, gap.reason, at)
   }
   gaps(source: string) {
     return this.db.prepare(`SELECT nullif(stream,'') AS stream, occurred_at AS "from", until_at AS "to", reason FROM gaps
