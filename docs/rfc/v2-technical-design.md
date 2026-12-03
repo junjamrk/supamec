@@ -1468,6 +1468,8 @@ Core 依据当前 owner、账号、知识作用域和受众过滤返回的记录
 | GET | `/api/rules` | 规则列表 | E3 |
 | GET | `/api/notifications?after=` | 按当前 owner 和稳定游标分页取私人提醒，含通知 ID、decisionId 和可选 obligationId；用于恢复完全退出期间错过的提示 | E2 |
 | GET | `/api/notifications/events` | 同一回环地址和本人令牌。建立订阅后发送 `ready`，提交新回执后发送 `inbox.changed`；两个事件的数据字段均为空 | U3 |
+| GET | `/api/account/chats` | 按启动配置的飞书用户身份取一页群聊／单聊，按最近活跃排列。返回仅供该账号使用的会话范围、授权代次和下一页游标 | D5、U1 |
+| GET | `/api/account/chats/:id/messages` | 在同一授权代次内取最新或较早的历史。Core 按官方接口返回的会话、发送者、撤回及编辑标记投影；客户端显示文本和媒体类型占位 | D5、U1 |
 | GET | `/api/notifications/:id` | 用编码后的完整通知 ID 定位。按当前 owner 和来源权限复核，随后由判断接口复核 Decision | U3 |
 | POST | `/api/rules/propose` | 由一条义务提出规则，返回可读描述与触发例子 | E3 |
 | POST | `/api/rules/dry-run` | 干跑谓词，返回预期命中和待处理的波及项 | E3 |
@@ -1526,6 +1528,26 @@ Core 在事务提交后校验事件 schema，再写入 SSE。慢客户端写缓�
 5. **Chief 与设置。** ⌘K 进入命令面板或 `ref:aiu/local/conversation/chief`。Chief 回答用同一会话组件呈现，可跳回证据。设置包含推送时间、P0 阈值、主动性与准出档位、规则、连接器与能力状态。P1 的私人判断可以安排查证和本人提醒；草稿由本人要求起草，外发由本人审阅。
 
 #### Pachat 0.4.0 的界面与交互基线
+
+已接通的账号阅读入口使用 Pachat 原版的 `roomRow`、`MessageRow`、`ComposerView` 和 `DraftField`。启动配置启用 `accountChats` 后，群聊与单聊出现在本人的会话列表。点击会话读取历史，在原时间线上翻页；草稿归属启动工作区、飞书账号与会话三者，返回后恢复。当前账号阅读模式允许编辑草稿，发送按钮随原组件显示禁用态。目标中的发送、回复、富媒体附件、话题展开和后台实时采集分别按后续 B1/B2、E1 与 U2 验收。
+
+```mermaid
+sequenceDiagram
+    participant P as Pachat 原生会话列表与时间线
+    participant C as 本机 Core 的账号读取接口
+    participant L as 飞书官方 CLI · 当前用户
+    P->>C: 请求一页群聊和单聊
+    C->>L: 核对配置的应用、用户和授权代次
+    C->>L: 按最近活跃时间读取会话
+    C->>L: 复核同一身份与授权代次
+    C-->>P: 当前可见的会话、账号范围及续页游标
+    P->>C: 选择会话或加载较早的消息
+    C->>L: 以同一身份读取该会话并复核
+    C-->>P: 可见消息和撤回标记，或访问已变化
+    P->>P: 在当前会话合并已核验的页，过期响应丢弃
+```
+
+每个续页游标绑定账号授权代次、操作类型和目标会话，过期后从第一页重建。账号内容仅经鉴权的私人读取接口进入原生窗口；公共归档、公共 SSE 和主动判断的摄入流水线沿用各自的来源。Pachat 失焦后释放这份账号内容，回到前台再核验。普通文本使用原消息行，其他类型当前显示本地化占位。官方历史接口对单聊和群聊分别检查用户身份的读取权限。[飞书官方会话历史接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)
 
 以原工程的 `DESIGN.md`、`ChatView`、`RoomInfo`、`ComposerView` 与 `Window` 为准。尺寸使用 macOS 逻辑点。选择个人提醒后，中栏呈现私人时间线，点击「查看判断依据」在当前窗口展开详情。关闭详情时回到刚才的触发控件；选择原会话时恢复其阅读位置、草稿和输入体验。原“会话／联系人”分段、身份切换、设置及快捷键继续走各自的原组件。
 

@@ -12,9 +12,11 @@ import { messageRefSchema, streamSchema } from './domain.ts'
 import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
 import { observationDetail } from './capability-evidence.ts'
 import type { InboxEvents } from './notifications/events.ts'
+import { ChatReadError, type AccountChats } from './adapters/account-chats.ts'
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
+  accountChats?: AccountChats
   messages?: MessageAccess
   knowledge?: {
     canRead(claim: Claim): boolean
@@ -38,7 +40,8 @@ function respond(res: ServerResponse, status: number, value: unknown) {
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
   core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents): Promise<boolean> {
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
-  if (!context && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
+  const chats = path[2] === 'account' && path[3] === 'chats'
+  if (!context && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
@@ -46,6 +49,22 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     respond(res,403,{ error:'Forbidden' }); return true
   }
   const visible = (id: number) => messages?.decisionView(id)
+  if (chats) {
+    if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
+    else if (path.length!==4 && !(path.length===6 && path[5]==='messages')) respond(res,404,{error:'Not found'})
+    else if (!access.accountChats) {
+      if (path.length===4) respond(res,200,{enabled:false,items:[],next:null})
+      else respond(res,404,{error:'Not found'})
+    } else {
+      try {
+        respond(res,200,await access.accountChats.read(access.owner,path[4] ?? null,url.searchParams.get('cursor'),url.searchParams.get('session')))
+      } catch (error) {
+        if (!(error instanceof ChatReadError)) throw error
+        respond(res,error.status,{error:error.code,scope:error.scope})
+      }
+    }
+    return true
+  }
   if (path[2] === 'knowledge') {
     const policy = access.knowledge
     const id = path[3]

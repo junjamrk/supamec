@@ -13,7 +13,7 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 "./build-host/Pachat Core.app/Contents/MacOS/PachatCore" --core http://127.0.0.1:8765
 ```
 
-启动器提供同一个 `AIU_CORE_TOKEN` 给本机 Core 和该客户端。本人会话列表里的「个人提醒」打开私人时间线，「查看判断依据」打开右栏，Esc 或关闭按钮返回。切回原会话可恢复原编辑器、阅读位置和草稿。首次无本机会话时直接展示提醒。会话与附件按启动器的连接地址和令牌隔离；更换令牌会进入另一个本机工作区。正式多账号迁移需要 U3 的稳定 owner 身份。此版本接通 Core 的私人提醒、判断及知识历史版本。点知识引用可查看当时的项目约定；本人有修订权限时可编辑、核对新旧值并确认。等待期支持小时、分钟、秒和毫秒。飞书账号会话与主动推送按逐 PR 计划推进。
+启动器提供同一个 `AIU_CORE_TOKEN` 给本机 Core 和该客户端。本人会话列表里的「个人提醒」打开私人时间线，「查看判断依据」打开右栏，Esc 或关闭按钮返回。切回原会话可恢复原编辑器、阅读位置和草稿。首次无本机会话时直接展示提醒。会话与附件按启动器的连接地址和令牌隔离；更换令牌会进入另一个本机工作区。正式多账号迁移需要 U3 的稳定 owner 身份。此版本接通 Core 的私人提醒、判断及知识历史版本。点知识引用可查看当时的项目约定；本人有修订权限时可编辑、核对新旧值并确认。等待期支持小时、分钟、秒和毫秒。本人系统提醒支持断线补收。启用下述账号源后，原生会话列表也能显示飞书群聊与单聊。
 
 以匿名样本核对界面时，生成另一份走查用的应用。它在原 AppKit 窗口中执行点击和 Esc，并在两个尺寸保存截图。合成源只在进程内响应。
 
@@ -44,6 +44,18 @@ macOS 13+ 客户端的会话样例从 Pachat Lark 0.4.0 提取会话列表、原
 `--fixture` 与 `--check-fixture` 继续只使用 SwiftPM 随包分发的合成 `fixture.json`。`PachatApp.swift` 由 AppKit 管理窗口，通过 NSHostingController 承载 SwiftUI。Core 使用临时 URLSession 和启动器令牌。知识 GET 固定到引用版本；本人核对并点击确认后，POST 只传原版本、新值与幂等请求 ID。服务端按当前授权检查，冲突时重新核对当前版本。原 Node 服务、账号目录和发送通道均不属于此 target。
 
 执行 `sh test-native.sh` 会用 URLProtocol 合成服务覆盖鉴权、分页、详情定位、错误状态和离屏渲染。需要保存合成预览时，可给测试进程设置 `PACHAT_SYNTHETIC_PREVIEW` 为本地 PNG 输出路径。
+
+## 在原会话中阅读飞书历史
+
+Core 启动配置增加 `"accountChats": true` 即可和个人审批提醒并用。只使用聊天时可省略 `projects`，保留 `profile`、`tenant`、`owner`、`appId`、`openId` 和 `stateDirectory`。使用固定的 `AIU_CORE_TOKEN` 启动 Core 与 Pachat。用户身份查询使用所选 profile 的官方 `im +chat-list --types=p2p,group --sort active_time` 和 `im +chat-messages-list --order desc`。每页默认 50 条，`accountChatPageSize` 可设 1 到 50。
+
+会话里的文本、发言者、自己发送的消息和时间进入原版消息行。新增的「更多飞书会话」和「加载较早的消息」各自补取下一页。草稿在原编辑器保存，按账号和会话隔离。当前账号源提供历史读取，发送和媒体展开继续按 v2 计划接入。应用重新激活时，以及本人工作区打开期间每 45 秒，会重新检查已加载的目录和选中会话。断线、换号、撤权和旧请求迟到时，客户端清除失效的内容。官方按需读取和 B1 常驻消息监听分别验收。
+
+合成账号重放使用 `PACHAT_ACCOUNT_GALLERY` 指向 `--gallery` 编译的应用可执行文件，`PACHAT_ACCOUNT_PICTURES` 指向截图目录，再执行 `node --test core/test/account-chats.test.ts`。真实账号只读冒烟可运行下列命令；它固定所选 profile，使用一页一条的限制和临时 Core，走原生宿主数据模型，输出布尔结果。截图仅来自合成账号。
+
+```sh
+node core/tools/eval/pachat-account.ts "$GALLERY_BUILD/Pachat Core.app/Contents/MacOS/PachatCore" "$PROFILE" "$CAPTURES/real-account.json"
+```
 
 ## 原生窗口的端到端验收
 

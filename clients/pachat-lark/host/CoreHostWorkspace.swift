@@ -3,6 +3,7 @@ import Foundation
 import CryptoKit
 import PachatClient
 import UserNotifications
+import Combine
 
 // The genuine Pachat shell can be attached before the v2 account adapter is ready.
 // Legacy controls cannot reach the old account service from this process.
@@ -19,12 +20,15 @@ final class UnavailableAccountTransport: URLProtocol, @unchecked Sendable {
 final class CoreHostWorkspace {
   nonisolated static var connectionError: NSError {
     NSError(domain: "PachatCore", code: 1, userInfo: [NSLocalizedDescriptionKey:
-      "此 Core 工作区已接入个人提醒。飞书账号会话的接入仍在进行中。"])
+      "请在 Core 的账号配置中启用飞书会话。"])
   }
   let store: Inbox
   private let domain: String
   private let temporary: Bool
   private let defaults: UserDefaults
+  private var feedUpdates:AnyCancellable?
+  private var accountRefresh:Task<Void,Never>?
+  private var accountObservers:[NSObjectProtocol]=[]
 
   convenience init() throws {
     let env = ProcessInfo.processInfo.environment
@@ -44,7 +48,48 @@ final class CoreHostWorkspace {
     let owner = Identity(label: DesktopPreferences.shared.text("我", "Me"), icon: "me")
     self.init(reader: CoreInbox(client: api), demo: DemoData(chats: [], messages: [], identities: [owner]), profile: temporary ? nil : profile)
     if defaults.object(forKey: "v2.showPersonalReminders") as? Bool ?? (store.selected == nil) {
-      store.openReminders()
+      store.openReminders(persist:false)
+    }
+    installAccountFeed(AccountChatFeed(client:api))
+  }
+
+  func installAccountFeed(_ feed:AccountChatFeed) {
+    store.accountFeed=feed
+    feedUpdates=feed.objectWillChange.sink { [weak store] _ in store?.objectWillChange.send() }
+  }
+
+  func startAccountChats() {
+    guard store.accountFeed != nil,accountObservers.isEmpty else { return }
+    let center=NotificationCenter.default
+    accountObservers.append(center.addObserver(forName:NSApplication.didResignActiveNotification,object:NSApp,queue:.main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.suspendAccountChats() }
+    })
+    accountObservers.append(center.addObserver(forName:NSApplication.didBecomeActiveNotification,object:NSApp,queue:.main) { [weak self] _ in
+      MainActor.assumeIsolated { self?.resumeAccountChats() }
+    })
+    resumeAccountChats()
+  }
+  private func suspendAccountChats() {
+    accountRefresh?.cancel()
+    if store.isAccountRoom(store.details?.id) { store.details=nil }
+    store.accountFeed?.suspend()
+  }
+  private func resumeAccountChats() {
+    accountRefresh?.cancel()
+    accountRefresh=Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self,let feed=store.accountFeed else { return }
+        if store.identity=="me" && !store.contacts {
+          await feed.directory()
+          guard !Task.isCancelled else { return }
+          if let details=store.details,store.isAccountRoom(details.id),!store.accountRooms.contains(where:{$0.id==details.id}) { store.details=nil }
+          if defaults.object(forKey:"v2.showPersonalReminders")==nil, store.selected==nil,let first=store.accountRooms.first {
+            store.choose(first)
+          } else { await store.readSelectedAccountRoom() }
+          if !feed.enabled && feed.directoryError==nil { return }
+        }
+        try? await Task.sleep(nanoseconds:45_000_000_000)
+      }
     }
   }
 
@@ -100,6 +145,11 @@ final class CoreHostWorkspace {
   }
 
   func finish() {
+    accountRefresh?.cancel()
+    for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
+    accountObservers.removeAll()
+    store.accountFeed?.suspend()
+    feedUpdates=nil
     store.personalInbox?.stopLive()
     if temporary { defaults.removePersistentDomain(forName: domain) }
   }

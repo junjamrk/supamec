@@ -317,11 +317,73 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       "count":received.count,"draftPreserved":true,"resume":resume]).write(to:path.appendingPathComponent(resume ? "resumed.json" : "active.json"))
   }
 
+  private func accountChatRun(_ url:URL,showSyntheticWindow:Bool) async throws {
+    let workspace=try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
+    defer { workspace.finish() }
+    let store=workspace.store
+    guard let feed=store.accountFeed else { throw CoreHostWorkspace.connectionError }
+    func until(_ test:()->Bool) async throws {
+      for _ in 0..<200 {
+        if test() { return }
+        try await Task.sleep(nanoseconds:100_000_000)
+      }
+      throw NSError(domain:"AccountGallery",code:1,userInfo:[NSLocalizedDescriptionKey:"等待账号会话超时"])
+    }
+    if showSyntheticWindow {
+      window=makeWindow(inbox:store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+      window.makeKeyAndOrderFront(nil)
+    }
+    workspace.startAccountChats()
+    try await until { !store.accountTimeline.isEmpty || feed.directoryError != nil || feed.historyError != nil }
+    guard let first=store.room,let original=store.selectedAccountRoom, !store.accountTimeline.isEmpty else {
+      throw NSError(domain:"AccountGallery",code:2,userInfo:[NSLocalizedDescriptionKey:"未取得经账号校验的会话和消息"])
+    }
+    // The account smoke never opens a window or emits IDs, text, titles, screenshots or drafts.
+    if !showSyntheticWindow { print("PASS · pinned account, native room and nonempty authorized history"); return }
+    try require(first.title=="项目交接群" && store.timeline.contains(where:{$0.text=="这条消息刚到。"}),"原生会话没有显示最近的消息")
+    try await settle()
+    try await press("加载较早的消息")
+    try await until { store.timeline.first?.text=="最早的交接记录。" }
+    try require(store.timeline.map(\.id)==["om_early","om_mid","om_latest"],"翻历史顺序错误或重复")
+    guard let field=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    window.makeFirstResponder(field)
+    let draft="这条草稿留在项目交接群。"
+    field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
+    let send=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:ProcessInfo.processInfo.systemUptime,
+      windowNumber:window.windowNumber,context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
+    window.sendEvent(send)
+    try await settle()
+    try require(field.string==draft && store.timeline.count==3 && store.local.added[first.id,default:[]].isEmpty,
+                "只读会话的发送快捷键清空草稿或产生了假回显")
+    try capture("account-chat")
+    try await press("更多飞书会话")
+    try await press("设计协调")
+    try await until { store.selectedAccountRoom=="oc_pair" && store.timeline.contains(where:{$0.text=="在这里确认。"}) }
+    try require(editor(in:window.contentView!)?.string.isEmpty==true,"不同会话共用了草稿")
+    try await press("项目交接群")
+    try await until { store.selectedAccountRoom==original && !store.timeline.isEmpty }
+    try require(editor(in:window.contentView!)?.string==draft,"切回原会话未恢复草稿")
+    window.setContentSize(NSSize(width:960,height:600))
+    try await settle()
+    try capture("account-chat-compact")
+    try Data().write(to:path.appendingPathComponent("before-revoke"))
+    try await until { FileManager.default.fileExists(atPath:path.appendingPathComponent("revoked").path) }
+    await store.readSelectedAccountRoom()
+    try require(store.room==nil && store.accountTimeline.isEmpty && feed.directoryError != nil,"账号更换后仍能看到旧会话")
+    try await settle()
+    try capture("account-changed")
+    print("PASS · native list, paging, original editor, no false send, scoped drafts and revocation")
+  }
+
   private func run() async throws {
     Theme.registerFont()
     UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
       "desktop.fontSize": 15.5], forName: UserDefaults.argumentDomain)
     if CommandLine.arguments.count == 4, let url = URL(string: CommandLine.arguments[3]) {
+      if ["--account-chats","--account-contract"].contains(CommandLine.arguments[2]) {
+        try await accountChatRun(url,showSyntheticWindow:CommandLine.arguments[2]=="--account-chats")
+        return
+      }
       if ["--live-inbox","--resume-inbox"].contains(CommandLine.arguments[2]) {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
@@ -427,7 +489,8 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
 @main enum RunGallery {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
-      ["--correction", "--card-source","--approval-source","--approval-permissions","--live-inbox","--resume-inbox"].contains(CommandLine.arguments[2])) else { exit(64) }
+      ["--correction", "--card-source","--approval-source","--approval-permissions","--live-inbox","--resume-inbox",
+       "--account-chats","--account-contract"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

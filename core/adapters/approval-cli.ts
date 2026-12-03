@@ -9,24 +9,45 @@ const pageToken=z.string().min(1).max(2048).refine(s=>!/[\p{Cc}\p{Cs}]/u.test(s)
 export const taskScope='approval:task:read', instanceScope='approval:instance:read'
 export type ApprovalCommand={kind:'status'} | {kind:'instance',code:string} | {kind:'pending',definition:string,page?:string}
 export type ApprovalTransport=(command:ApprovalCommand)=>Promise<unknown>
+export const chatID = z.string().regex(/^oc_[A-Za-z0-9_-]{1,180}$/u)
+export type ChatCommand = {kind:'status'} | {kind:'rooms',page?:string} | {kind:'history',room:string,page?:string}
+export type ChatTransport = (command:ChatCommand)=>Promise<unknown>
 export const unavailable = (): ObservationError => ({kind:'unavailable',message:'Approval source unavailable'})
 export const missingScope = (scope:string): ObservationError => ({kind:'auth_missing_scope',scope,message:'Approval read permission required'})
 export const notFound = (): ObservationError => ({kind:'not_found',message:'Approval is unavailable in this project'})
 
-export function approvalArgs(profile:string, cmd:ApprovalCommand) {
+export function larkReadArgs(profile:string, cmd:ApprovalCommand | ChatCommand, chatPageSize=50) {
   const args=['--profile='+profileName.parse(profile)]
   switch (cmd.kind) {
     case 'status': return [...args,'auth','status','--json']
+    case 'rooms':
+    case 'history': {
+      const query = cmd.kind === 'rooms' ? ['+chat-list','--types=p2p,group','--sort','active_time'] :
+        ['+chat-messages-list','--chat-id',chatID.parse(cmd.room),'--order','desc']
+      const size=z.number().int().min(1).max(50).parse(chatPageSize)
+      return [...args,'im',...query,'--page-size',String(size),...(cmd.page ? ['--page-token='+pageToken.parse(cmd.page)] : []),
+        '--as','user','--format','json']
+    }
     case 'instance': return [...args,'approval','instances','get','--instance-code',approvalCode.parse(cmd.code),'--user-id-type','open_id','--as','user','--json']
     case 'pending': return [...args,'approval','tasks','query','--topic','1','--definition-code',approvalCode.parse(cmd.definition),
       '--page-size','100',...(cmd.page ? ['--page-token='+pageToken.parse(cmd.page)] : []),'--user-id-type','open_id','--as','user','--json']
     default: throw unavailable()
   }
 }
+export const approvalArgs = (profile:string,cmd:ApprovalCommand) => larkReadArgs(profile,cmd)
 const failure=z.object({ok:z.literal(false),error:z.object({type:z.string().optional(),subtype:z.string().optional(),
   missing_scopes:z.array(z.string()).optional(),code:z.number().optional()})})
-function classified(raw:unknown,command:ApprovalCommand) {
+function classified(raw:unknown,command:ApprovalCommand|ChatCommand) {
   const parsed=failure.safeParse(raw)
+  if (command.kind === 'rooms' || command.kind === 'history') {
+    const error=parsed.success ? parsed.data.error : undefined
+    if (error?.type === 'authorization' || error?.type === 'authentication' || error?.subtype === 'missing_scope') {
+      const scope=error.missing_scopes?.find(s=>/^im:[a-z_.:]+$/u.test(s))
+      return {kind:'auth_missing_scope',scope,message:'Chat access unavailable'}
+    }
+    if (error?.type === 'not_found' || error?.subtype === 'not_found') return {kind:'not_found',message:'Chat not found'}
+    return {kind:'unavailable',message:'Chat source unavailable'}
+  }
   if (parsed.success && command.kind!=='status') {
     const expected=command.kind==='instance'?instanceScope:taskScope
     if (parsed.data.error.subtype==='missing_scope' || parsed.data.error.missing_scopes?.includes(expected)) return missingScope(expected)
@@ -48,11 +69,11 @@ function leave() {
   if (next) next()
   else active--
 }
-/** Only these three pinned-profile reads can reach a process. Never attach CLI output to an error. */
-export function approvalCLI(profile:string): ApprovalTransport {
+/** Only typed, pinned-profile reads can reach a process. Never attach CLI output to an error. */
+function readCLI(profile:string, chatPageSize=50) {
   profileName.parse(profile)
-  return async command=>{
-    const args=approvalArgs(profile,command)
+  return async (command:ApprovalCommand|ChatCommand)=>{
+    const args=larkReadArgs(profile,command,chatPageSize)
     await enter()
     try {
       let stdout:string
@@ -73,3 +94,5 @@ export function approvalCLI(profile:string): ApprovalTransport {
     } finally { leave() }
   }
 }
+export function approvalCLI(profile:string):ApprovalTransport { return readCLI(profile) }
+export function chatCLI(profile:string,pageSize=50):ChatTransport { return readCLI(profile,pageSize) }

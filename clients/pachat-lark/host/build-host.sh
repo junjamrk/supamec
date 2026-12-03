@@ -25,6 +25,7 @@ if [[ "$gallery" == --upstream-gallery ]]; then
 else
   (cd "$sources" && patch -p1 --fuzz=0 < "$here/Pachat-0.4.0.patch")
   cp "$here/CoreHostWorkspace.swift" "$sources/"
+  cp "$here/AccountChatWorkspace.swift" "$sources/"
   cd "$here/.."
   swift build --product PachatClient
   compiled=$(swift build --show-bin-path)

@@ -40,7 +40,7 @@ struct CoreDecision: Decodable, Equatable {
 }
 
 enum CoreReadError: LocalizedError, Equatable {
-  case invalidOrigin, missingToken, forbidden, missing, identityChanged, unavailable, badResponse, badStatus(Int)
+  case invalidOrigin, missingToken, forbidden, missing, identityChanged, unavailable, badResponse, badStatus(Int), chatAccess(String?), chatPageExpired
   var temporary: Bool {
     switch self {
     case .unavailable: return true
@@ -54,6 +54,8 @@ enum CoreReadError: LocalizedError, Equatable {
     case .missingToken: return "启动器需要提供 AIU_CORE_TOKEN。"
     case .forbidden: return "Core 未授权此访问。请核对启动器提供的令牌。"
     case .identityChanged: return "Core 身份已变化，请刷新个人提醒。"
+    case .chatAccess(let scope): return scope.map { "飞书会话缺少读取权限 " + $0 } ?? "当前飞书身份无法读取此会话，请核对账号与权限。"
+    case .chatPageExpired: return "飞书会话的翻页位置已失效，请刷新会话。"
     case .missing: return "这条记录当前不可见。"
     case .unavailable: return "无法连接本机 Core。"
     case .badResponse: return "Core 响应与当前客户端的读取协议不符。"
@@ -129,12 +131,21 @@ public final class CoreReadClient {
     return request
   }
 
-  private func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
+  func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
     let request = try makeRequest(segments, query: query, body: body)
     let data: Data
     let response: URLResponse
     do { (data, response) = try await session.data(for: request) }
     catch { throw CoreReadError.unavailable }
+    if segments.starts(with:["api","account","chats"]), (response as? HTTPURLResponse)?.statusCode == 409 {
+      throw CoreReadError.chatPageExpired
+    }
+    if segments.starts(with:["api","account","chats"]), (response as? HTTPURLResponse)?.statusCode == 403,
+       let detail = try? JSONDecoder().decode([String:String].self,from:data),
+       ["chat_access_required","account_access_changed"].contains(detail["error"] ?? "") {
+      let scope = detail["scope"].flatMap { $0.range(of:"^im:[a-z_.:]{1,100}$",options:.regularExpression) != nil ? $0 : nil }
+      throw CoreReadError.chatAccess(scope)
+    }
     try validate(response)
     do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
   }
