@@ -84,31 +84,40 @@ export class CardSource {
 
   private binding(watch: Watch) {
     const binding = watch.cardBinding && this.bindings.get(watch.cardBinding)
-    if (!binding || watch.owner !== this.owner || watch.project !== binding.project || watch.subject !== binding.subject ||
-        !this.caps.enabled(binding.capability)) return null
+    if (!binding || watch.owner !== this.owner || watch.project !== binding.project || watch.subject !== binding.subject) return null
     const ref = parseRef(watch.entity)
     return ref.kind === 'entity' && ref.platform === binding.platform && ref.tenant === binding.tenant &&
       ref.nativeId.startsWith(binding.nativeIdPrefix) ? binding : null
   }
-  private async authorized(watch: Watch) {
+  private async authorized(watch: Watch, history = false) {
     const binding = this.binding(watch)
     if (!binding) return false
     const connector = this.connectors[binding.connector]!
     const {link} = await connector.status()
-    if ((link !== 'online' && link !== 'degraded') || (await connector.me()).owner !== binding.sessionOwner) return false
+    if (link !== 'online' && link !== 'degraded') return false
+    const member=await connector.me()
+    if (member.owner !== binding.sessionOwner) return false
     const probe = await connector.probe(binding.stream)
-    return probe.live !== 'none' || probe.history !== 'none'
+    const current=await connector.me()
+    return current.owner===member.owner && current.grantVersion===member.grantVersion &&
+      (probe.history !== 'none' || (!history && probe.live !== 'none'))
   }
   async read(watch: Watch) {
     const binding = this.binding(watch)
-    if (!binding || !await this.authorized(watch)) return null
+    if (!binding || !this.caps.enabled(binding.capability) || !await this.authorized(watch)) return null
     const record = await this.caps.checked(watch.entity,binding.capability,binding.entityType,watch)
     if (!record || !await this.authorized(watch) || !this.store.isCurrentRead(watch,binding.capability,watch.entity,record.id)) return null
     return projectObservation(record,watch,binding,this.clock.now().getTime())
   }
+  async contextGrant(watch: Watch, stream: string) {
+    const binding = this.binding(watch)
+    if (!binding || binding.stream !== stream || !await this.authorized(watch,true)) return null
+    return {connector:binding.connector,sessionOwner:binding.sessionOwner}
+  }
   async canDeliver(watch: Watch, evidence: SourceSnapshot) {
     const id = /^observation\/private\/([1-9]\d*)$/u.exec(evidence.ref)?.[1]
     const binding = this.binding(watch)
-    return !!binding && id !== undefined && await this.authorized(watch) && this.store.isCurrentRead(watch,binding.capability,watch.entity,Number(id))
+    return !!binding && id !== undefined && await this.authorized(watch) && this.caps.enabled(binding.capability) &&
+      this.store.isCurrentRead(watch,binding.capability,watch.entity,Number(id))
   }
 }

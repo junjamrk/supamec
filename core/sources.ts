@@ -33,11 +33,14 @@ export class SourceRunner {
   private error?: string
   private lastStatus?: string
   private sessionOwner?: Ref
+  private grantVersion?: string
+  private cursorSource: string
   private onArchived?: OnArchivedChange
 
   constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store,
     publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange) {
     this.name = name
+    this.cursorSource = name
     this.connector = connector
     this.clock = clock
     this.store = store
@@ -45,12 +48,20 @@ export class SourceRunner {
     this.onArchived = onArchived
   }
   private ingest(row: Change, canonical: Ref, live: boolean, at: string) {
-    const added = this.store.ingest(this.name, row, canonical, live, at)
-    if (added && this.sessionOwner) this.onArchived?.(this.name, this.sessionOwner, {...row,stream:canonical}, Date.parse(at))
-    return added
+    const owner=this.sessionOwner
+    return this.store.ingest(this.name,row,canonical,live,at,owner,this.cursorSource,()=>{
+      if (owner) this.onArchived?.(this.name,owner,{...row,stream:canonical},Date.parse(at))
+    })
   }
   status() {
-    return connectorStatus.parse({ name: this.name, link: this.link, gaps: this.store.gaps(this.name), error: this.error })
+    return connectorStatus.parse({ name: this.name, link: this.link, gaps: this.store.gaps(this.cursorSource), error: this.error })
+  }
+  private async sameSession() {
+    const member=await this.connector.me()
+    return member.owner===this.sessionOwner && member.grantVersion===this.grantVersion
+  }
+  private async verifySession() {
+    if (!await this.sameSession()) throw new WatchCursorExpired('Connector session changed during receipt')
   }
   private announce() {
     if (this.stopped) return
@@ -61,7 +72,11 @@ export class SourceRunner {
   private async registerPerson(ref: Ref) {
     if (this.people.has(ref)) return
     const person = await this.connector.participant?.(ref)
-    if (person) this.store.participant(person, this.clock.now().toISOString())
+    if (person) {
+      await this.verifySession()
+      this.store.participant(person, this.clock.now().toISOString())
+      this.store.archive.label({connector:this.name,sessionOwner:this.sessionOwner!},person.ref,person.displayName)
+    }
     this.people.add(ref)
   }
   private async register(alias: Ref): Promise<Ref> {
@@ -71,13 +86,16 @@ export class SourceRunner {
     const known = await this.connector.conversation?.(canonical) ??
       { ref: canonical, title: canonical, kind: 'group' as const }
     for (const ref of known.members ?? []) await this.registerPerson(ref)
+    await this.verifySession()
     this.store.directory(alias, known, this.clock.now().toISOString())
+    this.store.archive.label({connector:this.name,sessionOwner:this.sessionOwner!},known.ref,known.title)
     this.aliases.set(alias, canonical)
     return canonical
   }
   private async live(row: Change) {
     const stream = await this.register(row.stream)
     await this.registerPerson(row.author)
+    await this.verifySession()
     const at = this.clock.now().toISOString()
     if (this.store.transaction(() => this.ingest(row, stream, true, at))) {
       this.publish({ type: 'change.ingested', data: { ...row, stream } })
@@ -113,16 +131,17 @@ export class SourceRunner {
     try { await session.reader.return?.() } finally { await session.done }
   }
   private async backfill(canonical: Ref, until: string) {
-    const saved = this.store.checkpoint(this.name, canonical)
+    const saved = this.store.checkpoint(this.cursorSource, canonical)
     const from = new Date(Math.max(0, saved ? Date.parse(saved.source_updated_at) - overlapMs : 0)).toISOString()
     const { history } = await this.connector.probe(canonical)
     if (history === 'none') {
-      this.store.transaction(() => this.store.finishPage(this.name, canonical,
+      await this.verifySession()
+      this.store.transaction(() => this.store.finishPage(this.cursorSource, canonical,
         [{ from, to: until, reason: 'history unavailable' }], until, undefined, until, from))
       return []
     }
     await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined })
-    return this.store.gapWindowsBefore(this.name, canonical, from)
+    return this.store.gapWindowsBefore(this.cursorSource, canonical, from)
   }
   private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }) {
     const reported = new Map<string, Gap>()
@@ -136,6 +155,7 @@ export class SourceRunner {
         mapped.push(await this.register(row.stream))
         await this.registerPerson(row.author)
       }
+      await this.verifySession()
       const at = this.clock.now().toISOString()
       const added = this.store.transaction(() => {
         const events: Change[] = []
@@ -148,10 +168,10 @@ export class SourceRunner {
         const completedFrom = result.next ? undefined : from
         if (forward) {
           // Until the last page succeeds only the previous window is known complete.
-          this.store.finishPage(this.name, canonical, gaps, result.next ? forward.watermark : until, cursor, at, completedFrom)
+          this.store.finishPage(this.cursorSource, canonical, gaps, result.next ? forward.watermark : until, cursor, at, completedFrom)
         } else {
           // A historical row's opaque cursor cannot supersede the forward checkpoint.
-          this.store.recordPageGaps(this.name, canonical, gaps, until, at, completedFrom)
+          this.store.recordPageGaps(this.cursorSource, canonical, gaps, until, at, completedFrom)
         }
         return events
       })
@@ -160,9 +180,13 @@ export class SourceRunner {
     } while (page && !this.stopped)
   }
   private async connect() {
+    const member=await this.connector.me()
+    this.sessionOwner=member.owner
+    this.grantVersion=member.grantVersion
+    this.cursorSource=this.store.accountCheckpoint(this.name,member.owner)
     const until = this.clock.now().toISOString()
     const abort = new AbortController()
-    const cursor = this.expiredCursor ? undefined : this.store.checkpoint(this.name)?.cursor ?? undefined
+    const cursor = this.expiredCursor ? undefined : this.store.checkpoint(this.cursorSource)?.cursor ?? undefined
     this.expiredCursor = false
     let reader: AsyncIterator<Change>
     try { reader = this.connector.watch(cursor, abort.signal)[Symbol.asyncIterator]() }
@@ -175,14 +199,14 @@ export class SourceRunner {
     session.done = this.consume(session)
     this.aliases.clear()
     this.people.clear()
-    this.sessionOwner = (await this.connector.me()).owner
     await this.registerPerson(this.sessionOwner)
     const streams = new Set<Ref>()
     let page: string | undefined
     do {
       const result = await this.connector.streams(page)
+      await this.verifySession()
       if (result.gaps.length) this.store.transaction(() => {
-        for (const gap of result.gaps) this.store.gap(this.name, '', gap, until)
+        for (const gap of result.gaps) this.store.gap(this.cursorSource, '', gap, until)
       })
       for (const alias of result.items) streams.add(await this.register(alias))
       page = result.next
@@ -213,6 +237,7 @@ export class SourceRunner {
       this.link = link
       this.error = undefined
       if (retry || link === 'offline' || link === 'revoked') await this.disconnect()
+      if (this.session && !await this.sameSession()) await this.disconnect()
       if (!this.session && !this.stopped && (link === 'online' || link === 'degraded')) await this.connect()
     } catch (error) {
       this.link = 'degraded'

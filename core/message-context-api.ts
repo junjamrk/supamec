@@ -1,0 +1,89 @@
+import { messageRefSchema, type Change, type Ref } from './domain.ts'
+import type { PersonalAccess } from './personal-api.ts'
+import type { Store } from './storage/store.ts'
+import type { ContextGrant } from './storage/message-context.ts'
+import type { CardSource } from './watch/card-source.ts'
+import type { SavedDecision } from './watch/repository.ts'
+import { parseRevisionRef } from './knowledge/correction.ts'
+
+export interface MessageAccess {
+  resolve?(stream: Ref): Promise<ContextGrant | null>
+  mayRead?(event: Change): boolean
+  mayViewObligation?(id: string): boolean
+}
+export class MessageContextAPI {
+  private store: Store
+  private access: PersonalAccess
+  private cards?: CardSource
+  constructor(store: Store, access: PersonalAccess, cards?: CardSource) { this.store=store; this.access=access; this.cards=cards }
+  private visible(id: number) {
+    const decision=this.store.personal.watches.byId(this.access.owner,id), trace=this.store.personal.trace(id,this.access.owner)
+    return decision && trace && this.access.canView(decision,trace) ? decision : null
+  }
+  private mayRead = (event: Change) => this.access.messages?.mayRead?.(event) ?? true
+  private async permission(event: Change, decision?: SavedDecision) {
+    const watch=decision && this.store.personal.watch(decision.watchId)
+    let grant: ContextGrant | null = null, legacy = false
+    try {
+      if (watch?.cardBinding) {
+        grant=await this.cards?.contextGrant(watch,event.stream) ?? null
+        if (!grant) return null
+        // Older releases atomically saved this exact signed-in card's signal and Watch, before per-event receipts existed.
+        legacy=watch.goalRef===event.id && this.store.signalsForEvent(event.id).some(s=>s.entityKey===watch.entity)
+      }
+      if (this.access.messages?.resolve) {
+        const current=await this.access.messages.resolve(event.stream)
+        if (!current || (grant && (current.connector!==grant.connector || current.sessionOwner!==grant.sessionOwner))) return null
+        grant=current
+      }
+    } catch { return null }
+    if (!grant || (decision && !this.visible(decision.id))) return null
+    const scoped=this.store.archive.forAccount(event.id,grant,legacy)
+    if (!scoped || scoped.stream!==event.stream || !this.mayRead(scoped)) return null
+    return {grant,legacy}
+  }
+  async anchors(decision: SavedDecision) {
+    const anchors: {stream:Ref,event:Ref}[]=[]
+    for (const ref of decision.evidenceRefs) {
+      const parsed=messageRefSchema.safeParse(ref)
+      if (!parsed.success) continue
+      const event=this.store.archive.event(parsed.data)
+      if (event && await this.permission(event,decision) && this.store.archive.event(event.id)) anchors.push({stream:event.stream,event:event.id})
+    }
+    return anchors
+  }
+  async context(stream: Ref, ref: Ref, fromDecision: number | undefined, radius: number, now: () => number, around = ref) {
+    const canonical=this.store.canonical(stream), event=this.store.archive.event(ref)
+    if (!event || event.stream!==canonical) return null
+    const related=this.store.archive.related(ref,this.access.owner)
+    if (fromDecision!==undefined && !related.includes(fromDecision)) return null
+    let permission
+    for (const id of fromDecision===undefined ? related : [fromDecision]) {
+      const decision=this.visible(id)
+      if (decision) permission=await this.permission(event,decision)
+      if (permission) break
+    }
+    if (!permission && fromDecision===undefined) permission=await this.permission(event)
+    if (!permission) return null
+    const at=now()
+    // The original citation remains the authority boundary when moving through a long transcript.
+    const cited=this.store.archive.forAccount(ref,permission.grant,permission.legacy)
+    if (!cited || cited.stream!==canonical || !this.mayRead(cited)) return null
+    const window=this.store.archive.window(event.stream,around,permission.grant,this.mayRead,radius,around===ref && permission.legacy)
+    if (!window) return null
+    const decisions=related.map(id=>this.visible(id)).filter((d): d is SavedDecision=>!!d)
+    if (fromDecision!==undefined && !decisions.some(d=>d.id===fromDecision)) return null
+    const knowledge=this.access.knowledge
+    const knowledgeRefs=[...new Set(decisions.flatMap(d=>d.knowledgeRefs))].filter(value=>{
+      const key=parseRevisionRef(value)
+      if (!key || !knowledge) return false
+      const repo=this.store.personal.knowledge
+      const version=repo.revision(this.access.owner,key.id,at,key.revision), head=repo.revision(this.access.owner,key.id,at)
+      return [version,head].every(c=>!!c && c.readers.includes(this.access.owner) && knowledge.canRead(c))
+    })
+    const mayView=this.access.messages?.mayViewObligation
+    return {...window,event:ref,focus:around,owner:this.access.owner,checkedAt:at,related:{decisions:decisions.map(d=>d.id),
+      watches:[...new Set(decisions.map(d=>d.watchId))],knowledge:knowledgeRefs,
+      obligations:mayView?this.store.archive.obligations(ref,canonical,mayView):[]}}
+  }
+}

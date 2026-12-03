@@ -3,14 +3,17 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DecisionInputs, PersonalAgent } from './personal-agent.ts'
 import type { OwnerNotification } from './notifications/inbox.ts'
 import type { SavedDecision } from './watch/repository.ts'
-import { personalDecisionResponse, personalInboxResponse, personalKnowledgeResponse, personalCorrectionRequest,
+import { messageContextResponse, personalDecisionResponse, personalInboxResponse, personalKnowledgeResponse, personalCorrectionRequest,
   personalCorrectionResponse } from './api-schemas.ts'
 import type { Claim } from './knowledge/select.ts'
 import { CorrectionError } from './knowledge/correction.ts'
 import type { Clock } from './clock.ts'
+import { messageRefSchema, streamSchema } from './domain.ts'
+import type { MessageContextAPI, MessageAccess } from './message-context-api.ts'
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
+  messages?: MessageAccess
   knowledge?: {
     canRead(claim: Claim): boolean
     canCorrect(claim: Claim): boolean
@@ -31,8 +34,9 @@ function respond(res: ServerResponse, status: number, value: unknown) {
   res.end(JSON.stringify(value))
 }
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
-  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock): Promise<boolean> {
-  if (path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
+  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI): Promise<boolean> {
+  const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
+  if (!context && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
@@ -91,9 +95,23 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     }
   }
   if (req.method !== 'GET') { respond(res,405,{error:'Method not allowed'}); return true }
+  if (context) {
+    const stream=streamSchema.safeParse(path[3]), event=messageRefSchema.safeParse(url.searchParams.get('event'))
+    const around=messageRefSchema.optional().safeParse(url.searchParams.get('around') ?? undefined)
+    const radius=Number(url.searchParams.get('radius') ?? 6), origin=url.searchParams.get('decision')
+    if (!stream.success || !event.success || !around.success || !Number.isInteger(radius) || radius<0 || radius>25 ||
+        (origin!==null && (!/^[1-9]\d*$/.test(origin) || !Number.isSafeInteger(Number(origin))))) {
+      respond(res,400,{error:'Invalid message context'}); return true
+    }
+    const result=await messages?.context(stream.data,event.data,origin===null?undefined:Number(origin),radius,()=>clock.now().getTime(),around.data)
+    respond(res,result?200:404,result?messageContextResponse.parse(result):{error:'Not found'}); return true
+  }
   if (path[2] === 'decisions' && path.length === 4 && /^\d+$/.test(path[3]!)) {
-    const decision = visible(Number(path[3]))
-    respond(res, decision ? 200 : 404, decision ? personalDecisionResponse.parse(decision) : { error:'Not found' }); return true
+    const id=Number(path[3]), decision=visible(id)
+    const anchors=decision && await messages?.anchors(decision)
+    const current=decision && visible(id)
+    respond(res,current?200:404,current?personalDecisionResponse.parse({...current,messageAnchors:anchors?.length?anchors:undefined}):{error:'Not found'})
+    return true
   }
   if (path[2] === 'notifications' && path.length === 3) {
     const limit = Number(url.searchParams.get('limit') ?? 50)

@@ -35,6 +35,7 @@ function refOf(kind?: RefKind) {
 }
 
 export const refSchema = refOf()
+export const messageRefSchema = refOf('message')
 export const streamSchema = refOf('conversation')
 export const participantRefSchema = refOf('participant')
 export const instantSchema = z.string().datetime({ offset: true }).transform(value => new Date(value).toISOString())
@@ -83,7 +84,7 @@ export function plainText({ blocks }: MessageContent): string {
 export const publicChangeSchema = z.object({
   id: refSchema, kind: z.enum(['message.created', 'message.recalled', 'reaction.added', 'read.updated', 'message.edited']),
   stream: streamSchema, author: participantRefSchema, occurredAt: instantSchema,
-  thread: refSchema.optional(), rev: z.string().optional(), cursor: z.string().min(1).optional(),
+  thread: refSchema.optional(), target: messageRefSchema.optional(), rev: z.string().optional(), cursor: z.string().min(1).optional(),
   isSelf: z.boolean(), authorKind, content: contentSchema.optional(),
 })
 export const changeSchema = publicChangeSchema.extend({ raw: z.unknown().optional() })

@@ -59,15 +59,18 @@ public struct PersonalReminderConversation: View {
   @FocusState private var focus: String?
   @State private var returnFocus: String?
   @State private var knowledge: KnowledgeReference?
+  private let sourceRow: ((SourceMessage, CGFloat) -> AnyView)?
   private let messageSize: CGFloat
   private let reduceMotion: Bool
   private let english: Bool
 
-  public init(inbox: CoreInbox, messageSize: CGFloat = 15.5, reduceMotion: Bool = false, english: Bool = false) {
+  public init(inbox: CoreInbox, messageSize: CGFloat = 15.5, reduceMotion: Bool = false, english: Bool = false,
+              sourceRow: ((SourceMessage, CGFloat) -> AnyView)? = nil) {
     self.inbox = inbox
     self.messageSize = messageSize
     self.reduceMotion = reduceMotion
     self.english = english
+    self.sourceRow = sourceRow
   }
   private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
   private func time(_ ms: Int64) -> String {
@@ -96,6 +99,18 @@ public struct PersonalReminderConversation: View {
   }
   private var showsDetail: Bool { inbox.selected != nil || inbox.detailError != nil }
   public var body: some View {
+    ZStack {
+      reminders.opacity(inbox.sourceAnchor == nil ? 1 : 0)
+        .disabled(inbox.sourceAnchor != nil).accessibilityHidden(inbox.sourceAnchor != nil)
+      if let anchor = inbox.sourceAnchor {
+        SourceConversation(inbox:inbox,english:english,row:sourceRow) {
+          Task { await inbox.returnFromSource(); focus=anchor.event }
+        }
+      }
+    }.onDisappear { inbox.closeSource() }
+      .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in inbox.closeSource() }
+  }
+  private var reminders: some View {
     VStack(spacing: 0) {
       ReaderHeader(title: t("个人提醒", "Personal reminders"), subtitle: t("仅自己可见", "Only visible to you")) {
         Button { Task { await inbox.refresh() } } label: {
@@ -209,7 +224,12 @@ public struct PersonalReminderConversation: View {
       Text(verbatim: label).font(Theme.font(14, .semibold))
       if values.isEmpty { Text(t("暂无引用", "No references")).font(Theme.font(12)).foregroundStyle(Theme.muted) }
       ForEach(Array(values.enumerated()), id: \.offset) { _, value in
-        if openKnowledge, let ref = KnowledgeReference(value) {
+        if !openKnowledge, let anchor=inbox.decision?.messageAnchors?.first(where: { $0.event == value }) {
+          Button { Task { await inbox.openSource(anchor) } } label: {
+            Label(t("查看会话原文","Open source conversation"),systemImage:"text.bubble")
+              .font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
+          }.focused($focus,equals:value).help(value)
+        } else if openKnowledge, let ref = KnowledgeReference(value) {
           Button {
             knowledge = ref
             focus = "close-detail"

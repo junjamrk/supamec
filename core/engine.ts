@@ -115,7 +115,7 @@ export function createEngine(options: EngineOptions) {
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish, cards?.ingest))
       if (config) worker = personalScheduler(store.personal, options.clock, config, cards)
-      api = createApi(store, sources, caps, options.clock, options.personalAccess)
+      api = createApi(store, sources, caps, options.clock, options.personalAccess, cards)
       await Promise.all([caps.start(), ...sources.map(source => source.start()), worker?.start()])
       const address = await api.listen(options.apiPort)
       if (worker) activePersonal = store.personal

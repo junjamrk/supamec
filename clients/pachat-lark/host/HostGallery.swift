@@ -86,7 +86,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   }
   // Some SwiftUI virtual controls are only exposed to an external accessibility client.
   // Locate their rendered labels in our own test window and send a normal AppKit click.
-  private func clickRenderedLabel(_ label: String) throws -> Bool {
+  private func clickRenderedLabel(_ label: String, clickWhenFound: Bool = true) throws -> Bool {
     guard let view = window.contentView?.superview, let pixels = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
     view.layoutSubtreeIfNeeded()
     view.cacheDisplay(in: view.bounds, to: pixels)
@@ -103,6 +103,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         let letters = text.indices.filter { text[$0].isLetter || text[$0].isNumber }
         let normalized = String(letters.map { text[$0] }).lowercased()
         guard let range = normalized.range(of: key) else { continue }
+        if !clickWhenFound { return true }
         let start = normalized.distance(from: normalized.startIndex, to: range.lowerBound)
         let end = normalized.distance(from: normalized.startIndex, to: range.upperBound)
         guard start < end, end <= letters.count else { continue }
@@ -160,6 +161,11 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     try await press("查看判断依据")
     if cardSource {
       try capture("card-decision")
+      try await press("查看会话原文")
+      try require(try clickRenderedLabel("发布 A 工作群",clickWhenFound:false),"未显示来源会话")
+      try require(try clickRenderedLabel("已完成",clickWhenFound:false),"原卡片未滚入可见区域")
+      try capture("card-original-message")
+      try await press("返回判断依据")
       try await press("灰度观察期@1")
       try capture("card-knowledge")
       escape()

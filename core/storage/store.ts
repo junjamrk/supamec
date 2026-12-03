@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { CardSignal, Change, Conversation, Observation, Obligation, OutboundIntent, Participant, Ref } from '../domain.ts'
 import { plainText } from '../domain.ts'
@@ -6,6 +7,7 @@ import type { Gap } from '../ports.ts'
 import type { CapabilityResult } from '../api-schemas.ts'
 import { migrate } from './migrate.ts'
 import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
+import { availableMessageSQL, contextMigration, MessageArchive } from './message-context.ts'
 
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
 export type Recorded = Observation & { id: number, recorded_at: string }
@@ -26,9 +28,14 @@ const signalMigration = { id:'002-signals', dependsOn:['001-core'], sql:`
 export class Store {
   private db: DatabaseSync
   readonly personal: PersonalAgent
+  readonly archive: MessageArchive
   constructor(path: string) {
     this.db = new DatabaseSync(path)
-    try { migrate(this.db, [signalMigration,...personalMigrations]); this.personal = new PersonalAgent(this.db) } catch (error) { this.db.close(); throw error }
+    try {
+      migrate(this.db, [signalMigration,contextMigration,...personalMigrations])
+      this.personal = new PersonalAgent(this.db)
+      this.archive = new MessageArchive(this.db)
+    } catch (error) { this.db.close(); throw error }
   }
   close() { this.db.close() }
   transaction<T>(body: () => T): T {
@@ -62,19 +69,33 @@ export class Store {
     return this.db.prepare('SELECT cursor, source_updated_at FROM cursors WHERE connector=? AND stream=?')
       .get(source, stream) as Checkpoint | undefined
   }
+  accountCheckpoint(source: string, owner: Ref): string {
+    return this.transaction(()=>{
+      const known=this.db.prepare('SELECT storage_key FROM account_checkpoints WHERE connector=? AND session_owner=?').get(source,owner)
+      if (known) return String(known.storage_key)
+      const occupied=this.db.prepare(`SELECT 1 FROM account_checkpoints WHERE storage_key=?
+        UNION ALL SELECT 1 FROM cursors WHERE connector=? UNION ALL SELECT 1 FROM gaps WHERE connector=? LIMIT 1`).get(source,source,source)
+      // Unattributed legacy checkpoints cannot establish what a newly attached account has already seen.
+      const key=occupied?'account/'+randomUUID():source
+      this.db.prepare('INSERT INTO account_checkpoints VALUES(?,?,?)').run(source,owner,key)
+      return key
+    })
+  }
   private advance(source: string, stream: string, cursor: string | undefined, watermark: string, at: string) {
     this.db.prepare(`INSERT INTO cursors VALUES (?, ?, ?, ?, ?) ON CONFLICT(connector, stream) DO UPDATE SET
       cursor=coalesce(excluded.cursor,cursors.cursor), source_updated_at=max(cursors.source_updated_at,excluded.source_updated_at),
       recorded_at=excluded.recorded_at`).run(source, stream, cursor ?? null, watermark, at)
   }
   // Called inside the page/live transaction; replayed events still acknowledge the watch cursor.
-  ingest(source: string, row: Change, canonical: Ref, live: boolean, at: string) {
+  ingest(source: string, row: Change, canonical: Ref, live: boolean, at: string, sessionOwner?: Ref,
+    cursorSource = source, onFirstReceipt?: () => void) {
     const inserted = this.db.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING`).run(row.id, row.stream, row.kind, JSON.stringify(row),
       row.content ? plainText(row.content) : '', row.occurredAt, at)
+    if (this.archive.record(source,sessionOwner,row,canonical,inserted.changes !== 0)) onFirstReceipt?.()
     if (live) {
-      this.advance(source, canonical, row.cursor, row.occurredAt, at)
-      this.advance(source, '', row.cursor, row.occurredAt, at)
+      this.advance(cursorSource, canonical, row.cursor, row.occurredAt, at)
+      this.advance(cursorSource, '', row.cursor, row.occurredAt, at)
     }
     return inserted.changes !== 0
   }
@@ -141,15 +162,15 @@ export class Store {
   conversations() {
     const rows = this.db.prepare(`SELECT c.data, e.id, e.occurred_at, substr(e.plain_text,1,160) AS summary
       FROM conversations c JOIN stream_alias self ON self.alias=c.ref AND self.canonical=c.ref
-      LEFT JOIN events e ON e.rowid=(SELECT msg.rowid FROM stream_alias a JOIN events msg ON msg.stream=a.alias
-        WHERE a.canonical=c.ref AND msg.kind='message.created' ORDER BY msg.occurred_at DESC,msg.id DESC LIMIT 1)
+      LEFT JOIN events e ON e.rowid=(SELECT e.rowid FROM stream_alias a JOIN events e ON e.stream=a.alias
+        WHERE a.canonical=c.ref AND e.kind='message.created' AND ${availableMessageSQL} ORDER BY e.occurred_at DESC,e.id DESC LIMIT 1)
       ORDER BY e.occurred_at DESC,c.ref`).all()
     return { items: rows.map(r => ({ ...JSON.parse(String(r.data)), lastMessage: r.id ?
       { id: r.id, occurredAt: r.occurred_at, summary: r.summary } : null })) }
   }
   messages(canonical: Ref, limit: number, before?: { time: string, id: string }) {
     const rows = this.db.prepare(`SELECT e.data FROM stream_alias a JOIN events e ON e.stream=a.alias
-      WHERE a.canonical=? AND e.kind='message.created' AND (e.occurred_at,e.id) < (?,?)
+      WHERE a.canonical=? AND e.kind='message.created' AND ${availableMessageSQL} AND (e.occurred_at,e.id) < (?,?)
       ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?`)
       .all(canonical, before?.time ?? '9999-12-31T23:59:59.999Z', before?.id ?? '\uffff', limit + 1)
     const items: Change[] = rows.slice(0, limit).map(row => ({ ...JSON.parse(String(row.data)), stream: canonical }))

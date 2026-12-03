@@ -70,6 +70,20 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
       } else { reply(400, [:]) }
       return
     }
+    let event = "ref:demo/tenant/message/a%2Fb+%23", stream = "ref:demo/tenant/conversation/room"
+    if url.path.hasSuffix("/context") {
+      let query = URLComponents(url:url,resolvingAgainstBaseURL:false)!.queryItems!
+      guard query.contains(URLQueryItem(name:"event",value:event)), query.contains(URLQueryItem(name:"decision",value:"71"))
+      else { reply(404,[:]); return }
+      if port == 21433 && SyntheticCore.log(port).filter({ $0.url?.path.hasSuffix("/context") == true }).count == 1 { return }
+      if port == 21434 { reply(403,[:]); return }
+      let row:[String:Any] = ["id":event,"stream":stream,"author":"service","name":"Service","role":"bot",
+        "own":false,"at":5,"text":"可见的原文"]
+      reply(200,["event":event,"stream":stream,"focus":event,"title":"来源会话","checkedAt":10,"gaps":[],
+                 "owner":port == 21432 ? "other" : "synthetic-owner","related":["decisions":[71]],
+                 "items":port == 21431 ? [row,row]:[row]])
+      return
+    }
     guard url.path.hasPrefix("/api/decisions/"), let id = Int(url.lastPathComponent) else { reply(404, [:]); return }
     if id == 86 && port != 21408 { reply(404, [:]); return }
     var detail: [String: Any] = ["id": id, "watchId": "watch-sim", "owner": "synthetic-owner", "project": "演示项目",
@@ -77,6 +91,10 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
                                  "asOf": 1_900_000_000_000 as Int64, "nextCheckAt": 1_900_003_600_000 as Int64,
                                  "evidenceRefs": ["observation/synthetic-approval@2", "event/sim-04"],
                                  "knowledgeRefs": ["revision/release-window@1"]]
+    if (21430...21434).contains(port) {
+      detail["evidenceRefs"]=[event]
+      detail["messageAnchors"]=[["event":event,"stream":stream]]
+    }
     if port == 21416 && reads >= 2 { detail["owner"] = "different-owner" }
     if port == 21404 { detail["watchId"] = "other-watch" }
     if port == 21405 { detail["id"] = 999 }
@@ -91,6 +109,41 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   let configuration = URLSessionConfiguration.ephemeral
   configuration.protocolClasses = [SyntheticCore.self]
   return try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: token, configuration: configuration)
+}
+
+@MainActor @Test func sourceNavigationChecksWindowIdentityAndReloadsTheOriginalDecision() async throws {
+  for port in [21430,21431,21432,21434] {
+    let inbox=try CoreInbox(client:synthetic(port))
+    await inbox.refresh()
+    await inbox.select(try #require(inbox.notices.first))
+    let anchor=try #require(inbox.decision?.messageAnchors?.first)
+    await inbox.openSource(anchor)
+    if port == 21430 {
+      #expect(inbox.sourceWindow?.items.first?.text == "可见的原文")
+      await inbox.returnFromSource()
+      #expect(inbox.sourceWindow == nil && inbox.decision?.id == 71)
+      #expect(SyntheticCore.log(port).filter({ $0.url?.path == "/api/decisions/71" }).count == 2)
+    } else if port == 21431 {
+      #expect(inbox.sourceWindow == nil && inbox.sourceError == CoreReadError.badResponse.localizedDescription)
+    } else { #expect(inbox.sourceWindow == nil && inbox.notices.isEmpty && inbox.decision == nil) }
+  }
+}
+
+@MainActor @Test func replacingAnInFlightSourceReadCannotRestoreOldContent() async throws {
+  let inbox=try CoreInbox(client:synthetic(21433))
+  await inbox.refresh()
+  await inbox.select(try #require(inbox.notices.first))
+  let anchor=try #require(inbox.decision?.messageAnchors?.first)
+  let old=Task { await inbox.openSource(anchor) }
+  for _ in 0..<100 where !SyntheticCore.log(21433).contains(where: { $0.url?.path.hasSuffix("/context") == true }) {
+    try await Task.sleep(nanoseconds:10_000_000)
+  }
+  #expect(inbox.sourceAnchor == anchor && inbox.sourceWindow == nil)
+  await inbox.openSource(anchor)
+  await old.value
+  #expect(inbox.sourceWindow?.event == anchor.event && inbox.sourceError == nil)
+  inbox.closeDetail()
+  #expect(inbox.sourceWindow == nil && inbox.sourceAnchor == nil)
 }
 
 @Test func coreLaunchIsLoopbackOnlyAndTokenComesFromCaller() throws {

@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
-import { personalDecisionResponse, personalInboxResponse } from '../api-schemas.ts'
+import { messageContextResponse, messagesResponse, personalDecisionResponse, personalInboxResponse } from '../api-schemas.ts'
 import type { ApiEvent } from '../api-schemas.ts'
 import { Capabilities } from '../capabilities.ts'
 import { VirtualClock } from '../clock.ts'
@@ -101,15 +101,22 @@ it('keeps personal lookups out of shared SSE, entity history and discovery even 
 })
 
 async function scenario(t: TestContext, request: typeof fetch, hours: number, live: boolean,
-  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof binding.sessionOwner} = {}) {
+  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof binding.sessionOwner, contextHistory?: boolean} = {}) {
   const fixture = mkdtempSync(join(tmpdir(),'card-source-')), dbPath = join(fixture,'archive.sqlite')
   const arrival = start + 48 * hour - 2000
   const first = card('first',arrival), duplicate = card('same-entity',arrival + 500)
+  const followUp=duplicate.content?.blocks[0]
+  if (options.contextHistory && followUp?.type==='card') followUp.title='后续同步'
   writeFileSync(join(fixture,'participants.json'),JSON.stringify([
     {ref:binding.sessionOwner,isOwner:true,kind:'human',displayName:'Owner'}, {ref:binding.author,kind:'bot',displayName:'Service'},
   ]))
-  writeFileSync(join(fixture,'conversations.json'),JSON.stringify([{ref:binding.stream,aliases:[alias],kind:'group',title:'Synthetic'}]))
-  const archive = [first,duplicate].map(row => JSON.stringify({...row,stream:alias})).join('\n')
+  writeFileSync(join(fixture,'conversations.json'),JSON.stringify([{ref:binding.stream,aliases:[alias],kind:'group',title:'发布 A 工作群'}]))
+  const surrounding: Change[] = options.contextHistory ? Array.from({length:80},(_,i)=>({
+    ...first,id:ref('message','note-'+String(i).padStart(2,'0')),author:binding.sessionOwner,isSelf:true,authorKind:'human',
+    occurredAt:new Date(arrival+(i<10?i-12:i+500)).toISOString(),
+    content:{blocks:[{type:'text',spans:[{type:'text',text:'发布记录 '+String(i)}]}]},
+  })) : []
+  const archive = [first,duplicate,...surrounding].map(row => JSON.stringify({...row,stream:alias})).join('\n')
   writeFileSync(join(fixture,'changes.jsonl'),archive)
   const eventsSHA256 = createHash('sha256').update(archive).digest('hex')
   const reads: number[] = []
@@ -249,6 +256,43 @@ for (const hours of [48,72]) {
 }
 
 const gallery = process.env.PACHAT_CARD_GALLERY, pictures = process.env.PACHAT_CARD_PICTURES
+it('opens an off-page card by exact ID and alias, reverses to the same visible decision, and revalidates on every open', async t => {
+  const request=await loopbackClient(t)
+  const s=await scenario(t,request,48,false,{contextHistory:true})
+  await s.tick(start+48*hour-s.now)
+  const [notice]=await s.inbox()
+  const decision=await s.decision(notice!.decisionId)
+  assert.deepEqual(decision.messageAnchors,[{event:s.first.id,stream:binding.stream}])
+  const route=(room:string,event:string,d?:number)=>s.url+'/api/conversations/'+encodeURIComponent(room)+'/context?'+
+    new URLSearchParams({event,...(d===undefined?{}:{decision:String(d)})})
+  const headers={'X-Aiu-Token':s.token}
+  const url=route(alias,s.first.id,decision.id)
+  const latest=messagesResponse.parse(await (await request(s.url+'/api/conversations/'+encodeURIComponent(binding.stream)+'/messages?limit=50')).json())
+  assert.equal(latest.items.length,50)
+  assert.ok(!latest.items.some((m:Change)=>m.id===s.first.id))
+  assert.equal((await request(url)).status,403)
+  const context=messageContextResponse.parse(await (await request(url,{headers})).json())
+  assert.equal(context.items.length,13)
+  assert.equal(context.items[6]?.id,s.first.id)
+  assert.equal(context.stream,binding.stream)
+  assert.equal(context.before,context.items[0]!.id)
+  assert.equal(context.after,context.items.at(-1)!.id)
+  assert.ok(context.related.decisions.includes(decision.id))
+  assert.deepEqual(context.related.knowledge,[knowledgeRef])
+  const later=messageContextResponse.parse(await (await request(url+'&around='+encodeURIComponent(context.after!),{headers})).json())
+  assert.equal(later.event,s.first.id)
+  assert.equal(later.focus,context.after)
+  assert.deepEqual(later.related,context.related)
+  assert.ok(later.items.some(m=>!context.items.some(old=>old.id===m.id)))
+  assert.equal((await request(url+'&around='+encodeURIComponent(ref('message','missing')),{headers})).status,404)
+  const reverse=messageContextResponse.parse(await (await request(route(binding.stream,s.first.id),{headers})).json())
+  assert.deepEqual(reverse.related,context.related)
+  assert.equal((await request(route(ref('conversation','elsewhere'),s.first.id,decision.id),{headers})).status,404)
+  assert.equal((await request(route(binding.stream,s.first.id,99999),{headers})).status,404)
+  s.switchAccount()
+  assert.equal((await request(url,{headers})).status,404)
+  assert.equal((await s.decision(decision.id)).messageAnchors,undefined)
+})
 it('withdraws a queued notice on last-moment access loss and rechecks after a bounded delay', async t => {
   const s = await scenario(t,await loopbackClient(t),48,false)
   s.revokeBeforeDelivery()
@@ -269,16 +313,31 @@ it('withdraws a queued notice on last-moment access loss and rechecks after a bo
 
 if (gallery && pictures) {
   it('opens the connector-created reminder in original Pachat and returns to the original draft', async t => {
-    const s = await scenario(t,fetch,48,false)
+    const s = await scenario(t,fetch,48,false,{contextHistory:true})
     await s.tick(start+48*hour-s.now)
     const [notice] = await s.inbox()
     assert.ok(notice)
     const detail = await s.decision(notice.decisionId)
+    const endpoint=s.url+'/api/conversations/'+encodeURIComponent(binding.stream)
+    const headers={'X-Aiu-Token':s.token}
+    const latest=messagesResponse.parse(await (await fetch(endpoint+'/messages?limit=50')).json())
+    const url=endpoint+'/context?'+new URLSearchParams({event:s.first.id,decision:String(detail.id)})
+    const original=messageContextResponse.parse(await (await fetch(url,{headers})).json())
+    assert.equal(latest.items.length,50)
+    assert.ok(!latest.items.some(m=>m.id===original.event))
+    assert.equal(original.items[6]?.id,s.first.id)
+    assert.deepEqual(original.items.filter(m=>m.text.includes('已完成')).map(m=>m.id),[s.first.id])
+    assert.ok(original.related.decisions.includes(detail.id))
+    assert.ok(original.after)
+    const next=messageContextResponse.parse(await (await fetch(url+'&around='+encodeURIComponent(original.after),{headers})).json())
+    assert.equal(next.focus,original.after)
+    assert.equal(next.event,original.event)
+    assert.deepEqual(original.related,next.related)
     mkdirSync(pictures,{recursive:true})
     await promisify(execFile)(gallery,[pictures,'--card-source',s.url],{
       env:{...process.env,PACHAT_FIXTURE_TOKEN:s.token},timeout:60_000,
     })
-    const later = await scenario(t,fetch,72,false), disabled = await scenario(t,fetch,48,false,{knowledgeEnabled:false})
+    const later = await scenario(t,fetch,72,false,{contextHistory:true}), disabled = await scenario(t,fetch,48,false,{knowledgeEnabled:false,contextHistory:true})
     assert.equal(s.eventsSHA256,later.eventsSHA256)
     assert.equal(s.eventsSHA256,disabled.eventsSHA256)
     const counts = {atHours:[48,50,72],period48h:await deliveryCounts(s),period72h:await deliveryCounts(later),
@@ -288,7 +347,10 @@ if (gallery && pictures) {
     assert.deepEqual(counts.knowledgeDisabled,[0,0,0])
     writeFileSync(join(pictures,'card-source.json'),JSON.stringify({fixture:true,client:'Pachat 0.4.0 AppKit',eventsSHA256:s.eventsSHA256,counts,
       eventRef:s.first.id,sourceReads:s.reads.map(ms=>new Date(ms).toISOString()),decision:detail,
-      receipt:notice,returnedToOriginalDraft:true,ordinaryChatRegionsPixelEqual:true},null,2)+'\n')
+      receipt:notice,sourceAnchor:detail.messageAnchors?.[0],openedSourceInNativeConversation:true,
+      sourceWindow:{title:original.title,latestPageSize:latest.items.length,citedOnLatestPage:false,
+        items:original.items.map(m=>m.id),focus:original.focus,nextFocus:next.focus,originalCitationOnNextPage:next.event,related:original.related},
+      returnedToOriginalDraft:true,ordinaryChatRegionsPixelEqual:true},null,2)+'\n')
   })
 }
 

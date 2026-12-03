@@ -27,6 +27,7 @@ struct CoreDecision: Decodable, Equatable {
   let nextCheckAt: Int64?
   let evidenceRefs: [String]
   let knowledgeRefs: [String]
+  let messageAnchors: [SourceAnchor]?
 }
 
 enum CoreReadError: LocalizedError, Equatable {
@@ -150,6 +151,22 @@ public final class CoreReadClient {
   func notifications(after: String?) async throws -> NoticePage {
     try await request(["api", "notifications"], query: after.map { [URLQueryItem(name: "after", value: $0)] } ?? [])
   }
+  func source(_ anchor: SourceAnchor, for decision: CoreDecision, around: String?) async throws -> SourceWindow {
+    guard decision.evidenceRefs.contains(anchor.event), decision.messageAnchors?.contains(anchor) == true else { throw CoreReadError.missing }
+    let result: SourceWindow = try await request(["api","conversations",anchor.stream,"context"],
+      query: [URLQueryItem(name:"event",value:anchor.event),URLQueryItem(name:"decision",value:String(decision.id))]
+        + (around.map { [URLQueryItem(name:"around",value:$0)] } ?? []))
+    guard result.owner == decision.owner else { throw CoreReadError.identityChanged }
+    let ordered = zip(result.items,result.items.dropFirst()).allSatisfy { a,b in
+      a.at < b.at || (a.at == b.at && a.id.utf8.lexicographicallyPrecedes(b.id.utf8))
+    }
+    guard ordered, result.stream == anchor.stream, result.event == anchor.event, result.focus == (around ?? anchor.event),
+          result.related.decisions.contains(decision.id),
+          Set(result.items.map(\.id)).count == result.items.count,
+          result.items.allSatisfy({ $0.stream == anchor.stream }), result.items.contains(where: { $0.id == result.focus })
+    else { throw CoreReadError.badResponse }
+    return result
+  }
   func decision(for item: CoreNotice) async throws -> CoreDecision {
     guard item.decisionId > 0 else { throw CoreReadError.badResponse }
     let result: CoreDecision = try await request(["api", "decisions", String(item.decisionId)])
@@ -165,6 +182,11 @@ public final class CoreInbox: ObservableObject {
   @Published private(set) var notices: [CoreNotice] = []
   @Published private(set) var selected: CoreNotice?
   @Published private(set) var decision: CoreDecision?
+  @Published private(set) var sourceAnchor: SourceAnchor?
+  @Published private(set) var sourceWindow: SourceWindow?
+  @Published private(set) var sourceError: String?
+  private var sourceGeneration = UUID()
+  private var sourceRequest: Task<SourceWindow, Error>?
   @Published private(set) var listError: String?
   @Published private(set) var detailError: String?
   @Published private(set) var loading = false
@@ -185,7 +207,45 @@ public final class CoreInbox: ObservableObject {
 
   public func closeDetail() { clearSelection() }
 
+  func closeSource() {
+    sourceRequest?.cancel()
+    sourceRequest = nil
+    sourceGeneration = UUID()
+    sourceWindow = nil
+    sourceError = nil
+    sourceAnchor = nil
+  }
+  func returnFromSource() async {
+    decision = nil
+    closeSource()
+    guard let selected else { return }
+    await select(selected)
+  }
+  func openSource(_ anchor: SourceAnchor, around: String? = nil) async {
+    guard !loading, !loadingDetail, detailError == nil, let decision, decision.evidenceRefs.contains(anchor.event),
+          decision.messageAnchors?.contains(anchor) == true else { return }
+    closeSource()
+    sourceAnchor = anchor
+    let turn = sourceGeneration
+    let request = Task { try await api.source(anchor,for:decision,around:around) }
+    sourceRequest = request
+    defer { if sourceGeneration == turn { sourceRequest = nil } }
+    do {
+      let result = try await withTaskCancellationHandler(operation: { try await request.value }, onCancel: { request.cancel() })
+      guard sourceGeneration == turn, self.decision?.id == decision.id else { return }
+      guard !Task.isCancelled, !request.isCancelled else { closeSource(); return }
+      sourceWindow = result
+    } catch {
+      guard sourceGeneration == turn else { return }
+      guard !Task.isCancelled, !request.isCancelled else { closeSource(); return }
+      if let failure = error as? CoreReadError, failure == .identityChanged || failure == .forbidden {
+        clearInbox(failure.localizedDescription)
+      } else { sourceError = error.localizedDescription }
+    }
+  }
+
   private func clearSelection(_ message: String? = nil) {
+    closeSource()
     selectionGeneration = UUID()
     selected = nil
     decision = nil
@@ -216,6 +276,7 @@ public final class CoreInbox: ObservableObject {
 
   private func load(append: Bool) async {
     guard !loading else { return }
+    if !append { closeSource() }
     let generation = visibilityGeneration
     loading = true
     listError = nil
@@ -273,6 +334,7 @@ public final class CoreInbox: ObservableObject {
 
   func select(_ item: CoreNotice) async {
     guard notices.contains(where: { $0 == item }) else { return }
+    closeSource()
     let generation = UUID()
     selectionGeneration = generation
     if selected?.decisionId != item.decisionId || selected?.watchId != item.watchId { decision = nil }

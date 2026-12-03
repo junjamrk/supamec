@@ -57,7 +57,7 @@
 +    self.prepareConnection = prepareConnection
 +    self.actions = inbox.messageActions
 +  }
-@@ -136,6 +142,15 @@
+@@ -136,6 +142,22 @@
 -      if let error = inbox.serviceError {
 -        OfflinePage(
 -          detail: error, busy: retrying, retry: { Task { await retry() } },
@@ -77,17 +77,35 @@
 +          .allowsHitTesting(!inbox.remindersOpen).accessibilityHidden(inbox.remindersOpen)
 +        if inbox.remindersOpen, inbox.canOpenReminders, let reader = inbox.personalInbox {
 +          PersonalReminderConversation(inbox: reader, messageSize: prefs.messageFontSize,
-+            reduceMotion: prefs.reduceMotion, english: prefs.text("zh", "en") == "en")
++            reduceMotion: prefs.reduceMotion, english: prefs.text("zh", "en") == "en",
++            sourceRow: { item, width in
++              let role = item.role == "human" ? "Human" : item.role == "bot" ? prefs.text("机器人", "Bot") : "Agent"
++              let message = Message(id:item.id,chatId:item.stream,sender:item.author,name:item.name,own:item.own,
++                text:item.text,type:"text",position:0,time:Double(item.at),role:role)
++              return AnyView(MessageRow(message:message,sample:true,maxMessageWidth:width,api:inbox.api,actions:actions,
++                accountID:nil,ownerName:inbox.ownerName,readOnlySource:true))
++            })
 +        }
-@@ -366,0 +382,5 @@
+@@ -366,0 +389,5 @@
 +            if inbox.canOpenReminders {
 +              PersonalReminderRow(selected: inbox.remindersOpen, english: prefs.text("zh", "en") == "en") {
 +                inbox.openReminders()
 +              }
 +            }
-@@ -393 +413 @@
+@@ -393 +420 @@
 -    let chosen = c.id == inbox.selected
 +    let chosen = !inbox.remindersOpen && c.id == inbox.selected
+@@ -810,0 +838 @@
++  var readOnlySource = false
+@@ -822 +850 @@
+-      if !message.own && (sample || hover) {
++      if !readOnlySource && !message.own && (sample || hover) {
+@@ -847 +875 @@
+-    let body = message.body
++    let body = readOnlySource ? message.text : message.body
+@@ -879 +907 @@
+-    if let content = message.richContent {
++    if !readOnlySource, let content = message.richContent {
 --- a/Inbox.swift
 +++ b/Inbox.swift
 @@ -2,0 +3 @@

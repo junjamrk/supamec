@@ -1,7 +1,7 @@
 // Browser-safe response contracts. This module and its imports have no Node runtime dependencies.
 import { z } from 'zod'
 import {
-  conversationSchema, fieldsSchema, instantSchema, obligationSchema, observationErrorSchema,
+  conversationSchema, fieldsSchema, instantSchema, messageRefSchema, participantRefSchema, obligationSchema, observationErrorSchema,
   observationSchema, publicChangeSchema, streamSchema,
 } from './domain.ts'
 import { gapSchema, linkSchema } from './ports.ts'
@@ -45,10 +45,19 @@ export const eventSchema = z.discriminatedUnion('type', [
 export type ApiEvent = z.infer<typeof eventSchema>
 const refs = z.array(z.string())
 const tick = z.number().int().safe()
+const anchorRef = z.object({event:messageRefSchema,stream:streamSchema})
+export const messageContextResponse = anchorRef.extend({
+  owner:z.string(),title:z.string(),focus:messageRefSchema,checkedAt:tick,
+  items:z.array(z.object({id:messageRefSchema,stream:streamSchema,author:participantRefSchema,name:z.string(),own:z.boolean(),
+    role:z.enum(['human','bot','agent']),at:tick,text:z.string()})),
+  before:messageRefSchema.nullable(),after:messageRefSchema.nullable(),gaps:z.array(z.object({from:instantSchema,to:instantSchema})),
+  related:z.object({decisions:z.array(z.number().int().positive()),watches:refs,knowledge:refs,obligations:refs}),
+})
 export const personalDecisionResponse = z.object({
   id:z.number().int().positive(), watchId:z.string(), owner:z.string(), project:z.string(), generation:z.number().int(),
   choice:z.enum(['silent','wait','verify','digest','remind_owner']), reason:z.string(), at:tick.optional(),
   asOf:tick, nextCheckAt:tick.nullable(), policyVersion:z.string(), triggerRef:z.string(), evidenceRefs:refs, knowledgeRefs:refs,
+  messageAnchors:z.array(anchorRef).optional(),
 })
 export const personalInboxResponse = z.object({
   items:z.array(z.object({id:z.string(), owner:z.string(), watchId:z.string(), project:z.string(), decisionId:z.number().int().positive(),
