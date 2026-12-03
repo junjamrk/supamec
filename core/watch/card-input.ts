@@ -38,7 +38,8 @@ function isMeasure(value: unknown): value is Measure {
   return typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
 }
 
-export function projectObservation(record: Recorded, watch: Watch, binding: CardWatchBinding, now: number): SourceSnapshot | null {
+export function projectObservation(record: Recorded, watch: Watch, binding: Pick<CardWatchBinding,
+  'capability'|'project'|'entityType'|'projectField'|'closedField'|'measures'>, now: number): SourceSnapshot | null {
   const fields = record.fields
   if (record.status !== 'ok' || record.source.capability !== binding.capability || watch.project !== binding.project ||
       record.entityKey !== watch.entity || record.entityType !== binding.entityType ||

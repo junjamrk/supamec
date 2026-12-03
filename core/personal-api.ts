@@ -115,10 +115,13 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       return true
     }
     if (path.length!==4) { respond(res,404,{error:'Not found'}); return true }
-    const view=await visible(id), anchors=view && await messages?.anchors(view.decision)
-    const current=view && await visible(id)
+    const view=await visible(id)
+    // Business-only decisions have no conversation to resolve. Keep the single current ACL check.
+    const needsAnchors=view?.decision.evidenceRefs.some(ref=>messageRefSchema.safeParse(ref).success)
+    const anchors=view && needsAnchors ? await messages?.anchors(view.decision) : undefined
+    const current=needsAnchors ? await visible(id) : view
     respond(res,current?200:404,current?personalDecisionResponse.parse({...current.decision,
-      observationRef:current.observation?.ref,messageAnchors:anchors?.length?anchors:undefined}):{error:'Not found'})
+      observationRef:current.observation?.ref,discoveryRef:current.discoveryRef,messageAnchors:anchors?.length?anchors:undefined}):{error:'Not found'})
     return true
   }
   if (path[2] === 'notifications' && path.length === 3) {
@@ -134,12 +137,18 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
         if (!(err instanceof Error) || !err.message.startsWith('Unknown notification cursor')) throw err
         respond(res,400,{ error:'Invalid cursor' }); return true
       }
-      for (const row of page.items) if (await visible(row.decisionId)) items.push(row)
+      for (let i=0;i<page.items.length;i+=3) {
+        const group=page.items.slice(i,i+3), allowed=await Promise.all(group.map(row=>visible(row.decisionId)))
+        group.forEach((row,j)=>{ if (allowed[j]) items.push(row) })
+        if (items.length>limit) break
+      }
       if (!page.hasMore || items.length > limit) break
       cursor = page.nextCursor
     } while (cursor)
     const shown = items.slice(0,limit)
-    respond(res,200,personalInboxResponse.parse({ items:shown, nextCursor:shown.at(-1)?.id ?? after, hasMore:items.length > limit })); return true
+    const issues=messages?.discoveryIssues()
+    respond(res,200,personalInboxResponse.parse({ items:shown, nextCursor:shown.at(-1)?.id ?? after, hasMore:items.length > limit,
+      sourceIssues:issues?.length?issues:undefined })); return true
   }
   respond(res,404,{ error:'Not found' }); return true
 }

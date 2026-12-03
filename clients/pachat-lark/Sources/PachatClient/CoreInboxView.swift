@@ -135,6 +135,11 @@ public struct PersonalReminderConversation: View {
         InboxScroll {
           VStack(alignment: .leading, spacing: 16) {
             if let error = inbox.listError { Text(verbatim: error).font(Theme.font(13)).foregroundStyle(Theme.muted) }
+            ForEach(inbox.sourceIssues, id: \.self) { issue in
+              Text(verbatim: (issue.title?.text(english) ?? issue.source) + " · " + (issue.kind == "auth_missing_scope" ?
+                t("缺少读取权限 ", "Read permission required ") + (issue.scope ?? "") : t("暂时无法查证", "Source unavailable")))
+                .font(Theme.font(13)).foregroundStyle(Theme.muted).textSelection(.enabled)
+            }
             ForEach(inbox.notices) { notice in
               HStack(alignment: .top, spacing: 11) {
                 ReminderAvatar(size: 36)
@@ -161,7 +166,7 @@ public struct PersonalReminderConversation: View {
             if inbox.loading { ProgressView().controlSize(.small) }
             else if inbox.hasMore {
               Button(t("读取更多提醒", "Load more")) { Task { await inbox.loadMore() } }.font(Theme.font(13, .semibold))
-            } else if inbox.notices.isEmpty && inbox.listError == nil {
+            } else if inbox.notices.isEmpty && inbox.listError == nil && inbox.sourceIssues.isEmpty {
               Text(t("暂无个人提醒", "No personal reminders")).font(Theme.font(14)).foregroundStyle(Theme.muted)
             }
           }.padding(.horizontal, 24).padding(.vertical, 16).frame(maxWidth: .infinity, alignment: .topLeading)
@@ -257,6 +262,8 @@ public struct PersonalReminderConversation: View {
             Label(t("查看会话原文","Open source conversation"),systemImage:"text.bubble")
               .font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
           }.focused($focus,equals:value).help(value)
+        } else if !openKnowledge, inbox.decision?.discoveryRef == value {
+          Text(t("本人业务待办列表","My pending work")).font(Theme.font(12)).foregroundStyle(Theme.muted)
         } else if !openKnowledge, inbox.decision?.observationRef == value {
           Button { inspection = .observation(value); focus = "close-detail" } label: {
             Label(t("查看业务查证","View business evidence"),systemImage:"doc.text.magnifyingglass")

@@ -119,7 +119,8 @@ function businessFixture(kind: Business) {
 }
 
 async function scenario(t: TestContext, request: typeof fetch, hours: number, live: boolean,
-  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof approvalBinding.sessionOwner, contextHistory?: boolean, document?:ProjectDocument, business?:Business} = {}) {
+  options: {knowledgeEnabled?: boolean, sessionOwner?: typeof approvalBinding.sessionOwner, contextHistory?: boolean, document?:ProjectDocument,
+    business?:Business,discoveries?:boolean} = {}) {
   const {binding,id,contract,href,entity}=businessFixture(options.business ?? 'approval')
   const fixture = mkdtempSync(join(tmpdir(),'card-source-')), dbPath = join(fixture,'archive.sqlite')
   const arrival = start + 48 * hour - 2000
@@ -147,9 +148,11 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
   t.after(async () => { try { await engine?.stop() } finally { rmSync(fixture,{recursive:true,force:true}) } })
   const freshness = {maxAgeSec:7 * 24 * 3600,swrSec:0,sieSec:0}
   let businessPrincipal='synthetic-reader', revision='1', label=id, switchDuringRead=false, sourceVersion=contract.version
-  const cap: Capability = {descriptor:{name:binding.capability,entityTypes:[binding.entityType],queries:[],lookupRoutes:[{
+  const cap: Capability = {descriptor:{name:binding.capability,entityTypes:[binding.entityType],
+    queries:options.discoveries?[{name:'pending',freshness,intervalSec:900}]:[],lookupRoutes:[{
     platform:binding.platform,tenant,nativeIdPrefix:binding.nativeIdPrefix,entityType:binding.entityType,freshness,
   }],evidence:options.business?[contract]:[]},
+    async discoverKeys(){return [entity,entity]},
     async authorizeEvidence(s) { return s.owner===owner && s.entityType===binding.entityType && s.project===sourceProject && s.entityKey===entity &&
       businessPrincipal ? {principal:businessPrincipal,generation:revision} : null },
     async discover() { assert.fail('Unexpected discovery') }, async get(key): Promise<Observation> {
@@ -176,6 +179,9 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
     engine = createEngine({dbPath,clock,apiPort:0,capabilities:[],connectors:{cards:connector},
       personalAccess:{owner,token,canView:d=>d.owner===owner && d.project===project,
         knowledge:{canRead:c=>c.owner===owner && c.project===project,canCorrect:()=>false}},personalWorker:{owner,cardBindings:[binding],capabilities:[cap],
+        discoveryBindings:options.discoveries?[{project,subject:binding.subject,capability:binding.capability,platform:binding.platform,
+          tenant,nativeIdPrefix:binding.nativeIdPrefix,entityType:binding.entityType,projectField:binding.projectField,
+          closedField:binding.closedField,measures:binding.measures,predicate:binding.predicate,requires:binding.requires,query:'pending'}]:[],
         documents:options.document?[options.document]:[],policy:{knowledgeEnabled:options.knowledgeEnabled ?? true,canRead:()=>true,settings:()=>({version:'v1',privateEnabled:true}),
           readSource:async()=>assert.fail('Managed card must use its bound capability')}}})
     url = await engine.start()
@@ -217,6 +223,25 @@ async function deliveryCounts(s: Awaited<ReturnType<typeof scenario>>) {
     counts.push((await s.inbox()).length)
   }
   return counts
+}
+for (const cardFirst of [true,false]) {
+  it('keeps one Watch and inbox delivery when the '+(cardFirst?'card':'private discovery')+' arrives first',async t=>{
+    const s=await scenario(t,await loopbackClient(t),48,!cardFirst,{business:'approval',discoveries:true})
+    const store=new Store(s.dbPath)
+    try {
+      const ids=store.personal.watches.affected(owner,project,'entity',entity)
+      assert.equal(ids.length,1)
+      const origin=store.personal.watch(ids[0]!)!
+      assert.equal(!!origin.cardBinding,cardFirst)
+      assert.equal(!!origin.discoveryBinding,!cardFirst)
+      await s.boot(start+48*hour)
+      const [receipt,...more]=await s.inbox()
+      assert.ok(receipt);assert.deepEqual(more,[])
+      const details=await s.decision(receipt.decisionId)
+      assert.equal(details.watchId,ids[0])
+      assert.ok(details.evidenceRefs.includes(origin.goalRef))
+    } finally { store.close() }
+  })
 }
 
 it('accepts strict scalar presentation fields and discards everything outside the contract', () => {

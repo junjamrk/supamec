@@ -226,9 +226,10 @@ export class PersonalAgent {
       const watch = this.watch(job.watchId)
       if (!watch || watch.owner !== owner) continue
       let read: SourceSnapshot | null = null
-      if (watch.cardBinding || job.kind === 'due' || job.kind === 'verify') {
+      const managed=watch.cardBinding || watch.discoveryBinding
+      if (managed || job.kind === 'due' || job.kind === 'verify') {
         try {
-          read = watch.cardBinding ? await cardSource?.read(watch) ?? null : await policy.readSource(watch, at)
+          read = managed ? await cardSource?.read(watch) ?? null : await policy.readSource(watch, at)
         } catch { /* An unavailable source remains eligible for bounded retry. */ }
         at = Math.max(at,now())
         this.activateBoundaries(owner,at)
@@ -238,11 +239,11 @@ export class PersonalAgent {
       this.write(() => {
         // Re-read scoped knowledge after the asynchronous lookup. The queue generation is checked inside commit.
         const claims = this.claims(watch, at, policy)
-        const observation = watch.cardBinding ? read : read ?? this.latest(watch, at)
+        const observation = managed ? read : read ?? this.latest(watch, at)
         const result = this.watches.commit(job, this.input(watch, at, policy, claims, observation))
         if (!result) return
         if (read) this.persistSnapshot(read)
-        if (watch.cardBinding && read && result.choice === 'remind_owner') verifiedForDelivery.add(result.id)
+        if (managed && read && result.choice === 'remind_owner') verifiedForDelivery.add(result.id)
         // Trace the actual inputs read by the policy. A closed observation may end the Watch without consuming any claim.
         const trace: DecisionInputs = { claims: claims.filter(c => result.knowledgeRefs.includes(revisionRef(c))), observation }
         this.db.prepare('INSERT INTO decision_inputs VALUES(?,?,?)').run(result.id,owner,JSON.stringify(trace))
@@ -253,7 +254,7 @@ export class PersonalAgent {
     for (const task of this.watches.pendingOwnerNotifications()) {
       if (task.owner !== owner) continue
       const managed = this.watch(task.watchId)
-      if (managed?.cardBinding) {
+      if (managed?.cardBinding || managed?.discoveryBinding) {
         let authorized = false
         const evidence = this.trace(task.decisionId,owner)?.observation
         if (verifiedForDelivery.has(task.decisionId) && evidence) {

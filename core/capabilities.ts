@@ -84,18 +84,28 @@ export class Capabilities {
     let receipt: EvidenceReceipt | undefined
     let records: Observation[]
     try {
-      const before = contract && subject && await this.businessGrant(cap,subject)
-      if (contract && !before) throw Error('Business evidence unavailable')
-      records = observationSchema.array().parse(await load())
+      let grant:string|null=null
+      if (contract && subject && cap.getAuthorized) {
+        const verified=await cap.getAuthorized(subject)
+        const item=observationSchema.parse(verified.observation)
+        if (item.entityKey!==subject.entityKey || item.entityType!==subject.entityType) throw Error('Business evidence target mismatch')
+        const freshness={...item.freshness,maxAgeSec:Math.min(item.freshness.maxAgeSec,fallback.freshness.maxAgeSec)}
+        records=[{...item,freshness}]
+        grant=grantDigest(verified.grant)
+      } else {
+        const before=contract && subject && await this.businessGrant(cap,subject)
+        if (contract && !before) throw Error('Business evidence unavailable')
+        records = observationSchema.array().parse(await load())
+        if (contract && subject && before && before===await this.businessGrant(cap,subject)) grant=before
+      }
       if (records.some(row => row.source.capability !== name || !cap.descriptor.entityTypes.includes(row.entityType)))
         throw new Error('Observation does not match capability descriptor')
-      if (contract && subject && before) {
-        const after = await this.businessGrant(cap,subject)
+      if (contract && subject) {
         const item=records[0]
         const fields = records.length === 1 && item?.status === 'ok' && item.evidenceVersion===contract.version &&
           projectFields(contract,item.fields)
-        if (!fields || before !== after) throw Error('Business evidence unavailable')
-        receipt={contract:contractDigest(name,contract),grant:before,fields}
+        if (!fields || !grant || !this.enabled(name)) throw Error('Business evidence unavailable')
+        receipt={contract:contractDigest(name,contract),grant,fields}
       }
     } catch (e) {
       records = [{ ...fallback, observedAt: this.clock.now().toISOString(), fields: {}, source: { capability: name, command: query, args },
@@ -167,6 +177,24 @@ export class Capabilities {
     const cap = this.adapters.get(capability)
     return !this.stopped && cap !== undefined && cap.descriptor.enabled !== false
   }
+  async discoverPrivate(name:string,query:string,type:string,scope:ReadScope) {
+    const cap=this.adapters.get(name)
+    if (!this.enabled(name) || !this.privateNames.has(name) || !cap?.discoverKeys || !cap.descriptor.queries.some(q=>q.name===query) ||
+        !this.contracts.get(name)?.has(type)) throw Error('Private discovery unavailable')
+    const keys=await cap.discoverKeys(query,scope)
+    if (!Array.isArray(keys) || keys.length>10000 || !this.enabled(name) || keys.some(key=>{
+      const route=typeof key==='string' && this.route(key)
+      return !route || route.capability!==cap || route.entityType!==type
+    })) throw Error('Private discovery returned an incompatible result')
+    return [...new Set(keys)]
+  }
+  title(name:string,type:string) { return this.contracts.get(name)?.get(type)?.title }
+  recordLabel(name:string,type:string,readId:number) {
+    const contract=this.contracts.get(name)?.get(type)
+    if (!contract?.identifierField) return undefined
+    const value=this.store.evidence(readId)?.fields.find(f=>f.key===contract.identifierField)?.value
+    return typeof value==='string' ? contract.title.zh+' '+value : undefined
+  }
   private async businessGrant(cap: Capability, subject: EvidenceSubject) {
     if (!this.enabled(cap.descriptor.name) || !cap.authorizeEvidence) return null
     try { return grantDigest(await cap.authorizeEvidence(subject)) } catch { return null }
@@ -176,6 +204,16 @@ export class Capabilities {
     if (!cap || !contract || contractDigest(name,contract)!==receipt.contract ||
         await this.businessGrant(cap,subject)!==receipt.grant || !this.enabled(name)) return null
     return {title:contract.title,version:contract.version}
+  }
+  async confirmEvidence(name:string,subject:EvidenceSubject,receipt:Pick<EvidenceReceipt,'contract'|'grant'>,matches:(item:Observation)=>boolean) {
+    const cap=this.adapters.get(name), contract=this.contracts.get(name)?.get(subject.entityType)
+    if (!this.enabled(name) || !cap || !contract || contractDigest(name,contract)!==receipt.contract) return false
+    if (!cap.getAuthorized) return (await this.evidenceTitle(name,subject,receipt))!==null
+    const {observation,grant}=await cap.getAuthorized(subject)
+    const item=observationSchema.parse(observation)
+    return item.status==='ok' && this.enabled(name) && grantDigest(grant)===receipt.grant && item.evidenceVersion===contract.version &&
+      item.source.capability===name && item.entityType===subject.entityType && item.entityKey===subject.entityKey &&
+      projectFields(contract,item.fields)!==null && matches(item)
   }
   private refresh(cap: Capability, target: EntityTarget, route?: RegisteredRoute) {
     const key = target.entityKey

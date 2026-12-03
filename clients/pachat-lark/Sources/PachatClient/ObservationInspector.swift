@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct EvidenceLabel: Decodable {
+struct EvidenceLabel: Decodable, Hashable {
   let zh: String
   let en: String
   func text(_ english: Bool) -> String { english ? en : zh }

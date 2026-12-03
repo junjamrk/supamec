@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { Capabilities } from '../capabilities.ts'
-import { categorySchema, formatRef, parseRef, participantRefSchema, streamSchema, type CardSignal } from '../domain.ts'
+import { categorySchema, formatRef, parseRef, participantRefSchema, streamSchema, observationErrorSchema, type CardSignal, type ObservationError } from '../domain.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { OnArchivedChange } from '../sources.ts'
@@ -22,10 +23,19 @@ const schema = z.object({
   ]), requires: z.record(field,measure),
 }).strict()
 export type CardWatchBinding = z.infer<typeof schema>
+const discoverySchema=schema.omit({connector:true,sessionOwner:true,stream:true,author:true,origin:true,pathname:true,parameter:true,category:true})
+  .extend({query:name}).strict()
+export type DiscoveryWatchBinding=z.infer<typeof discoverySchema>
+type Binding=CardWatchBinding|DiscoveryWatchBinding
 const digest = (parts: unknown) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 
 export class CardSource {
   private bindings = new Map<string, CardWatchBinding>()
+  private discoveries = new Map<string,DiscoveryWatchBinding>()
+  private issues=new Map<string,{source:string,kind:ObservationError['kind'],title?:{zh:string,en:string},scope?:string}>()
+  discoveryIssues() {
+    return [...new Map([...this.issues.values()].map(i=>[JSON.stringify([i.source,i.kind,i.scope]),i])).values()]
+  }
   private owner: string
   private connectors: Record<string, UserSessionConnector>
   private caps: Capabilities
@@ -33,7 +43,7 @@ export class CardSource {
   private clock: Clock
 
   constructor(inputs: readonly CardWatchBinding[], owner: string, connectors: Record<string, UserSessionConnector>,
-    caps: Capabilities, store: Store, clock: Clock) {
+    caps: Capabilities, store: Store, clock: Clock, discoveries:readonly DiscoveryWatchBinding[]=[]) {
     this.owner = owner
     this.connectors = connectors
     this.caps = caps
@@ -60,6 +70,68 @@ export class CardSource {
       binding.requires = Object.fromEntries(Object.entries(binding.requires).sort(([a],[b]) => a < b ? -1 : 1))
       this.bindings.set(digest(binding), binding)
     }
+    const registered=new Set<string>()
+    for (const item of discoveries) {
+      const binding=discoverySchema.parse(item)
+      const needed=Object.keys(binding.requires)
+      if (binding.predicate.kind==='elapsed') needed.push(binding.predicate.anchor)
+      if (needed.some(k=>!Object.hasOwn(binding.measures,k))) throw Error('Missing discovery measure')
+      const match=(b:Binding)=>digest([b.project,b.subject,b.platform,b.tenant,b.nativeIdPrefix])
+      const rule=(b:Binding)=>digest([b.capability,b.entityType,b.projectField,b.closedField,b.predicate,
+        Object.entries(b.requires).sort(),Object.entries(b.measures).sort()])
+      if (registered.has(match(binding)) || [...this.bindings.values()].some(b=>match(b)===match(binding) && rule(b)!==rule(binding)))
+        throw Error('Ambiguous discovery watch binding')
+      registered.add(match(binding))
+      this.discoveries.set(digest([match(binding),rule(binding),binding.query]),binding)
+    }
+  }
+  async discover(stopped:()=>boolean,onError:(error:unknown)=>void) {
+    for (const [version,binding] of this.discoveries) {
+      if (stopped()) return
+      const scope={owner:this.owner,project:binding.project}
+      try {
+        const keys=await this.caps.discoverPrivate(binding.capability,binding.query,binding.entityType,scope)
+        if (stopped()) return
+        if (keys.some(key=>!this.matchesEntity(key,binding))) throw Error('Out-of-scope discovered entity')
+        const at=this.clock.now().getTime()
+        this.store.transaction(()=>{
+          for (const change of this.store.reconcileMembers(version,scope,keys)) {
+            const {entity}=change
+            const id='card/'+digest([this.owner,binding.project,binding.subject,entity])
+            const watch=this.store.personal.watch(id)
+            const source='discovery/'+digest([version,entity,change.revision])
+            if (!watch && change.listed) this.store.personal.create({...scope,id,entity,subject:binding.subject,
+              predicate:binding.predicate,requires:binding.requires,discoveryBinding:version,goalRef:source},at)
+            else if (watch?.discoveryBinding===version || (watch?.cardBinding && this.bindings.has(watch.cardBinding)))
+              this.store.personal.signal(id,source,at)
+          }
+        })
+        this.issues.delete(version)
+      } catch (error) {
+        if (stopped()) return
+        const known=observationErrorSchema.safeParse(error)
+        const kind=known.success ? known.data.kind : 'unavailable'
+        this.issues.set(version,{source:binding.capability,title:this.caps.title(binding.capability,binding.entityType),kind,
+          ...(known.success && known.data.kind==='auth_missing_scope' && {scope:known.data.scope})})
+        onError(error)
+      }
+    }
+  }
+  scheduleDiscovery(intervalMs:number,onError:(error:unknown)=>void) {
+    if (!Number.isSafeInteger(intervalMs) || intervalMs<=0 || intervalMs>2_147_483_647) throw Error('Invalid discovery interval')
+    let stopped=false, cancel:(()=>void)|undefined, running:Promise<void>|undefined
+    const refresh=()=>{
+      if (stopped) return Promise.resolve()
+      if (!running) {
+        cancel?.()
+        running=this.discover(()=>stopped,onError).finally(()=>{
+          running=undefined
+          if (!stopped) cancel=this.clock.schedule(intervalMs,refresh)
+        })
+      }
+      return running
+    }
+    return {refresh,async stop(){ stopped=true; cancel?.(); await running }}
   }
   // Runs within the archive + checkpoint transaction. No network call belongs in this hook.
   ingest: OnArchivedChange = (source, sessionOwner, row, at) => {
@@ -83,16 +155,21 @@ export class CardSource {
     }
   }
 
+  private matchesEntity(entity:string,binding:Binding) {
+    const ref=parseRef(entity)
+    return ref.kind==='entity' && ref.platform===binding.platform && ref.tenant===binding.tenant &&
+      ref.nativeId.startsWith(binding.nativeIdPrefix)
+  }
   private binding(watch: Watch) {
-    const binding = watch.cardBinding && this.bindings.get(watch.cardBinding)
+    const binding = watch.cardBinding ? this.bindings.get(watch.cardBinding) : watch.discoveryBinding && this.discoveries.get(watch.discoveryBinding)
     if (!binding || watch.owner !== this.owner || watch.project !== binding.project || watch.subject !== binding.subject) return null
-    const ref = parseRef(watch.entity)
-    return ref.kind === 'entity' && ref.platform === binding.platform && ref.tenant === binding.tenant &&
-      ref.nativeId.startsWith(binding.nativeIdPrefix) ? binding : null
+    return this.matchesEntity(watch.entity,binding) ? binding : null
   }
   private async authorized(watch: Watch, history = false) {
     const binding = this.binding(watch)
     if (!binding) return false
+    // Discovery Watches originate in the business account. Their object ACL is checked by the capability.
+    if (!('connector' in binding)) return true
     const connector = this.connectors[binding.connector]!
     const {link} = await connector.status()
     if (link !== 'online' && link !== 'degraded') return false
@@ -108,19 +185,30 @@ export class CardSource {
     if (!binding || !this.caps.enabled(binding.capability) || !await this.authorized(watch)) return null
     const record = await this.caps.checked(watch.entity,binding.capability,binding.entityType,watch)
     if (!record || !await this.authorized(watch) || !this.store.isCurrentRead(watch,binding.capability,watch.entity,record.id)) return null
-    return projectObservation(record,watch,binding,this.clock.now().getTime())
+    const snapshot=projectObservation(record,watch,binding,this.clock.now().getTime())
+    const label=snapshot && this.caps.recordLabel(binding.capability,binding.entityType,record.id)
+    return snapshot && label ? {...snapshot,entityLabel:label} : snapshot
   }
   async contextGrant(watch: Watch, stream: string) {
     const binding = this.binding(watch)
-    if (!binding || binding.stream !== stream || !await this.authorized(watch,true)) return null
+    if (!binding || !('connector' in binding) || binding.stream !== stream || !await this.authorized(watch,true)) return null
     return {connector:binding.connector,sessionOwner:binding.sessionOwner}
   }
   async canDeliver(watch: Watch, evidence: SourceSnapshot) {
     const id = privateReadId(evidence.ref)
     const binding = this.binding(watch)
-    return !!binding && id !== null && await this.authorized(watch) && this.caps.enabled(binding.capability) &&
-      (!this.store.hasEvidence(id) || !!await this.inspect(watch,evidence)) &&
-      this.store.isCurrentRead(watch,binding.capability,watch.entity,id)
+    if (!binding || id===null || !this.caps.enabled(binding.capability) || !await this.authorized(watch)) return false
+    const receipt=this.store.evidence(id)
+    if (receipt) {
+      const valid=await this.caps.confirmEvidence(binding.capability,{owner:watch.owner,project:watch.project,entityKey:watch.entity,entityType:binding.entityType},
+        receipt,item=>{
+          const now=this.clock.now()
+          const latest=projectObservation({...item,id,recorded_at:now.toISOString()},watch,binding,now.getTime())
+          return !!latest && latest.observedAt>=evidence.observedAt && latest.closed===evidence.closed && isDeepStrictEqual(latest.measures,evidence.measures)
+        })
+      if (!valid || !await this.authorized(watch,true)) return false
+    } else if (watch.discoveryBinding) return false
+    return this.store.isCurrentRead(watch,binding.capability,watch.entity,id)
   }
   async inspect(watch: Watch, snapshot: SourceSnapshot) {
     const id=privateReadId(snapshot.ref)

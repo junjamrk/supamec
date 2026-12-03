@@ -77,6 +77,45 @@ Core 对实际修改该文件的提交运行 `git verify-commit`，使用本次�
 
 ## 为私人能力提供历史查证
 
+### 从飞书审批中心启动个人提醒
+
+这条启动路径通过本机 `lark-cli` 轮询已选定义的本人审批待办。即使没有聊天消息也可以形成关注。配置中 `owner` 标识本机私人工作区，`appId` 和 `openId` 固定业务身份，可从所选 profile 的 `lark-cli whoami --as user` 核对。每个审批定义显式对应一个项目。以下各值为示例，两个目录须用本机的绝对路径。
+
+```json
+{
+  "profile": "work",
+  "tenant": "my-tenant",
+  "owner": "my-workspace",
+  "appId": "cli_example",
+  "openId": "ou_example",
+  "stateDirectory": "/absolute/path/to/private-core-state",
+  "projects": [{
+    "project": "发布 A",
+    "definitions": ["YOUR_APPROVAL_DEFINITION"],
+    "agreement": {
+      "repository": "/absolute/path/to/project",
+      "path": "审批约定.md",
+      "refspec": "refs/heads/main",
+      "ref": "项目手册/审批约定",
+      "heading": "审批",
+      "field": "提醒时限",
+      "signers": ["ssh-ed25519 BASE64_PUBLIC_KEY"]
+    }
+  }]
+}
+```
+
+本机 Git 文档在 `## 审批` 下写 `- 提醒时限：48 小时`，由配置中的项目决策人签名提交。Core 会在实例发起时间加上该时限时重新查证。系统默认每 15 分钟扫描本人待办，每 5 分钟检查约定。可选的 `discoveryIntervalMs` 控制业务扫描周期。本人在 Pachat 更正时限会写入私人的知识修订。
+
+```sh
+npm run core:approvals -- --check-profile work
+npm run core:approvals -- --config /absolute/path/to/approvals.json
+```
+
+启动器给 Core 与 Pachat 传入同一 `AIU_CORE_TOKEN`。第二条命令输出实际的回环地址，使用 Pachat Core 的 `--core` 参数连接。默认端口 7477，可在配置中设 `port`。程序按账号隔离 SQLite 工作区，展现已声明的字段；表单、评论和其他人的身份不进入私人查证。权限检查只返回用户可用性和两个读取权限的布尔值。Pachat 权限提示中的 `approval:task:read` 对应列表，`approval:instance:read` 对应实例。每次投递都复核当前的业务条件，历史抽屉另按当前账号与对象权限读取已有快照。
+
+### 注册其他私人能力
+
 把业务能力注册在 `personalWorker.capabilities`，通过 `cardBindings` 绑定可信卡片的会话、发送者、项目、实体路由和判断字段。审批与发布两种能力都通过以下端口向原生右栏提供证据。可运行的合成实例见 `core/test/card-source.test.ts` 的 `businessFixture` 和 `scenario`。
 
 ```ts
@@ -95,6 +134,8 @@ const evidence: EvidenceContract = {
 将此对象加入 `descriptor.evidence`。实现 `authorizeEvidence({owner, project, entityKey, entityType})`，检查**当前已登录业务账号**对此对象的权限，有权时返回稳定的 `{principal, generation}`，失权时返回 `null`。权限世代在撤权或账号绑定改变时更新。实现 `get(entityKey)` 返回标准 Observation。已声明的字段都须存在且类型精确，`instant` 用整数 Unix 毫秒，`number` 用有限数值；文本和字段数受限。仅登记可在本人客户端展示的字段。Core 会在业务读取两侧核对授权，任何缺项、错误或主体切换均使该次读取不可用于提醒。
 
 适配器完成字段映射后在 Observation 顶层返回 `evidenceVersion`。它标识这次实际输出采用的字段语义，须与 `descriptor.evidence` 中该实体类型的版本一致。缺少版本或版本不符时，该次查证进入重试，不能产生提醒。用户打开历史决定时，Core 再核对会话与业务权限，使用当时的编号、查证时间、展示版本和字段。字段语义或名称改变时增加版本号。旧版编号缺少展示快照时继续显示为普通引用。
+
+可用 `identifierField` 从已注册的文本字段中指定业务编号，这样提醒气泡就能区分同一项目下的具体事项。要从业务待办中心主动发现目标，适配器提供 `discoverKeys(query,{owner,project})`。宿主注册 `personalWorker.discoveryBindings`，指定查询、项目、实体路由、判断条件和知识主题。`getAuthorized(subject)` 在一次真实实例读取的前后核对账号和授权世代，并返回这次读取与授权凭据。用户已经处理或转交的节点在投递前会被拦截。飞书适配器的字段可用本机 `lark-cli schema approval.instances.get` 与 `lark-cli schema approval.tasks.query` 复核。[飞书开放平台审批实例文档](https://open.feishu.cn/document/server-docs/approval-v4/instance/get)
 
 ## 回放包
 

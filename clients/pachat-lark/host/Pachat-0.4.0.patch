@@ -86,6 +86,9 @@
 +                accountID:nil,ownerName:inbox.ownerName,readOnlySource:true))
 +            })
 +        }
+@@ -355 +377 @@
+-            if inbox.rooms.isEmpty {
++            if inbox.rooms.isEmpty && (!inbox.canOpenReminders || inbox.found != nil || inbox.listError) {
 @@ -366,0 +389,5 @@
 +            if inbox.canOpenReminders {
 +              PersonalReminderRow(selected: inbox.remindersOpen, english: prefs.text("zh", "en") == "en") {

@@ -14,8 +14,9 @@ const key = z.string().max(64).regex(/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z
   .refine(s => s.split('.').every(part => !Object.hasOwn(Object.prototype,part) && part !== 'prototype'))
 const field = z.object({key,label,kind:z.enum(['text','number','boolean','instant'])}).strict()
 export const evidenceContract = z.object({
-  entityType:safeText(80),version:safeText(64),title:label,fields:z.array(field).min(1).max(16),
-}).strict().refine(c => new Set(c.fields.map(f => f.key)).size === c.fields.length)
+  entityType:safeText(80),version:safeText(64),title:label,fields:z.array(field).min(1).max(16),identifierField:key.optional(),
+}).strict().refine(c => new Set(c.fields.map(f => f.key)).size === c.fields.length &&
+  (!c.identifierField || c.fields.some(f=>f.key===c.identifierField && f.kind==='text')))
 export type EvidenceContract = z.infer<typeof evidenceContract>
 export interface EvidenceSubject { owner:string, project:string, entityKey:string, entityType:string }
 export interface BusinessGrant { principal:string, generation:string }
@@ -25,7 +26,8 @@ export const grantDigest = (g: BusinessGrant | null) => g && grantPart(g.princip
   digest([g.principal,g.generation]) : null
 export function contractDigest(capability: string, c: EvidenceContract) {
   const fields=[...c.fields].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0)
-  return digest([capability,c.entityType,c.version,c.title.zh,c.title.en,fields.map(f=>[f.key,f.kind,f.label.zh,f.label.en])])
+  return digest([capability,c.entityType,c.version,c.title.zh,c.title.en,fields.map(f=>[f.key,f.kind,f.label.zh,f.label.en]),
+    ...(c.identifierField?[c.identifierField]:[])])
 }
 export type EvidenceField = EvidenceContract['fields'][number] & {value:string | number | boolean}
 export interface EvidenceReceipt { contract:string, grant:string, fields:EvidenceField[] }

@@ -58,12 +58,15 @@ export const personalDecisionResponse = z.object({
   choice:z.enum(['silent','wait','verify','digest','remind_owner']), reason:z.string(), at:tick.optional(),
   asOf:tick, nextCheckAt:tick.nullable(), policyVersion:z.string(), triggerRef:z.string(), evidenceRefs:refs, knowledgeRefs:refs,
   messageAnchors:z.array(anchorRef).optional(),observationRef:z.string().regex(/^observation\/private\/[1-9]\d*$/u).optional(),
+  discoveryRef:z.string().regex(/^discovery\/[a-f0-9]{64}$/u).optional(),
 })
 export const personalInboxResponse = z.object({
   items:z.array(z.object({id:z.string(), owner:z.string(), watchId:z.string(), project:z.string(), decisionId:z.number().int().positive(),
     generation:z.number().int(), obligationId:z.string().nullable(), channel:z.literal('private-inbox'), level:z.literal('watch'),
     deliveredAt:tick, dedupeKey:z.string(), reason:z.string(), evidenceRefs:refs, knowledgeRefs:refs})),
-  nextCursor:z.string().nullable(), hasMore:z.boolean(),
+  nextCursor:z.string().nullable(), hasMore:z.boolean(),sourceIssues:z.array(z.object({
+    source:z.string(),title:z.object({zh:z.string(),en:z.string()}).optional(),kind:z.enum(['auth_missing_scope','not_found','timeout','unavailable']),scope:z.string().optional(),
+  })).optional(),
 })
 export const responseSchemas = {
   health: healthResponse, conversations: conversationsResponse, messages: messagesResponse, entity: entityResponse,

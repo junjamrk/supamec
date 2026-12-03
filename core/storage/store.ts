@@ -29,6 +29,9 @@ const signalMigration = { id:'002-signals', dependsOn:['001-core'], sql:`
 const evidenceMigration = {id:'014-private-evidence',dependsOn:[signalMigration.id],sql:`
   CREATE TABLE private_evidence(read_id INTEGER PRIMARY KEY REFERENCES personal_source_reads(id),
     contract TEXT NOT NULL, grant_digest TEXT NOT NULL, fields TEXT NOT NULL);`}
+const discoveryMigration={id:'015-private-discovery',dependsOn:['009-watch'],sql:`
+  CREATE TABLE private_discovery_members(binding TEXT NOT NULL,owner TEXT NOT NULL,project TEXT NOT NULL,entity TEXT NOT NULL,
+    listed INTEGER NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(binding,owner,project,entity));`}
 
 export class Store {
   private db: DatabaseSync
@@ -37,7 +40,7 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,...personalMigrations])
       this.personal = new PersonalAgent(this.db)
       this.archive = new MessageArchive(this.db)
     } catch (error) { this.db.close(); throw error }
@@ -227,6 +230,23 @@ export class Store {
       contract:String(row.contract),fields:JSON.parse(String(row.fields)) as EvidenceReceipt['fields']}
   }
   hasEvidence(id: number) { return !!this.db.prepare('SELECT 1 FROM private_evidence WHERE read_id=?').get(id) }
+  // The caller commits membership transitions and Watch wakeups in one transaction.
+  reconcileMembers(binding:string,scope:ReadScope,keys:readonly string[]) {
+    const previous=this.db.prepare('SELECT entity,listed,revision FROM private_discovery_members WHERE binding=? AND owner=? AND project=?')
+      .all(binding,scope.owner,scope.project)
+    const old=new Map(previous.map(row=>[String(row.entity),row]))
+    const listed=new Set(keys), changes:{entity:string,listed:boolean,revision:number}[]=[]
+    for (const entity of new Set([...listed,...old.keys()])) {
+      const entry=old.get(entity), now=listed.has(entity)
+      if (entry && Boolean(entry.listed)===now) continue
+      const revision=Number(entry?.revision ?? 0)+1
+      this.db.prepare(`INSERT INTO private_discovery_members VALUES(?,?,?,?,?,?)
+        ON CONFLICT(binding,owner,project,entity) DO UPDATE SET listed=excluded.listed,revision=excluded.revision`)
+        .run(binding,scope.owner,scope.project,entity,Number(now),revision)
+      changes.push({entity,listed:now,revision})
+    }
+    return changes
+  }
   isCurrentRead(scope: ReadScope, capability: string, key: string, id: number) {
     const row = this.db.prepare(`SELECT id FROM personal_source_reads WHERE owner=? AND project=? AND capability=? AND entity_key=?
       ORDER BY occurred_at DESC,id DESC LIMIT 1`).get(scope.owner,scope.project,capability,key)

@@ -33,12 +33,15 @@ final class CoreHostWorkspace {
       throw NSError(domain: "PachatCore", code: 2, userInfo: [NSLocalizedDescriptionKey:
         "请通过启动器传入 --core 和本机 Core 地址，或设置 AIU_CORE_URL。"])
     }
-    let token = env["AIU_CORE_TOKEN"] ?? ""
+    try self.init(url: url, token: env["AIU_CORE_TOKEN"] ?? "")
+  }
+
+  convenience init(url: URL, token: String, temporary: Bool = false) throws {
     let api = try CoreReadClient(baseURL: url, token: token)
     let profile = SHA256.hash(data: Data((url.absoluteString + "\n" + token).utf8))
       .map { String(format: "%02x", $0) }.joined()
     let owner = Identity(label: DesktopPreferences.shared.text("我", "Me"), icon: "me")
-    self.init(reader: CoreInbox(client: api), demo: DemoData(chats: [], messages: [], identities: [owner]), profile: profile)
+    self.init(reader: CoreInbox(client: api), demo: DemoData(chats: [], messages: [], identities: [owner]), profile: temporary ? nil : profile)
     if defaults.object(forKey: "v2.showPersonalReminders") as? Bool ?? (store.selected == nil) {
       store.openReminders()
     }

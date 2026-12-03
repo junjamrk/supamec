@@ -45,6 +45,6 @@ export function fixtureDocument(t:TestContext,hours:number,signed=false) {
   const atVersion=(refspec:string)=>gitProjectDocument({repository,path,refspec,claimId:'灰度观察期',project:'发布 A',
     subject:'rollout-period',ref:'release-handbook/'+path,heading:'灰度观察',field:'观察期',
     ...(signed?{decisionSigners:()=>publicKeys}:{authority:(hash:string)=>known.get(hash) ?? 'inferred'}),canRead:()=>allowed})
-  return {source:atVersion('refs/heads/project'),atVersion,version,file,contents,commit,unrelated,grant:(v:boolean)=>{allowed=v},git,attest:(v:string,a:DocumentAuthority)=>known.set(v,a),
+  return {source:atVersion('refs/heads/project'),repository,publicKeys,atVersion,version,file,contents,commit,unrelated,grant:(v:boolean)=>{allowed=v},git,attest:(v:string,a:DocumentAuthority)=>known.set(v,a),
     removeSigners:()=>{publicKeys=[]}}
 }

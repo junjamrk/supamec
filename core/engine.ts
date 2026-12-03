@@ -8,7 +8,7 @@ import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
 import { SourceRunner } from './sources.ts'
 import { Store } from './storage/store.ts'
-import { CardSource, type CardWatchBinding } from './watch/card-source.ts'
+import { CardSource, type CardWatchBinding, type DiscoveryWatchBinding } from './watch/card-source.ts'
 import { ProjectDocuments, type ProjectDocument } from './knowledge/project-document.ts'
 
 export { freshnessOf } from './capabilities.ts'
@@ -16,6 +16,8 @@ interface PersonalWorkerOptions {
   owner: string
   policy: PersonalPolicy
   cardBindings?: readonly CardWatchBinding[]
+  discoveryBindings?: readonly DiscoveryWatchBinding[]
+  discoveryIntervalMs?:number
   documents?: readonly ProjectDocument[]
   documentRefreshMs?: number
   /** Routed reads available only to this personal worker. */
@@ -89,6 +91,7 @@ export function createEngine(options: EngineOptions) {
   let shutdown: (() => Promise<void>) | undefined
   let activePersonal: PersonalAgent | undefined
   let activeDocuments: ProjectDocuments | undefined
+  let activeDiscovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
   function personal(owner?: string) {
     if (!activePersonal || stopping || !options.personalWorker) throw Error('Personal worker is not running')
     if (owner !== undefined && owner !== options.personalWorker.owner) throw Error('Unexpected personal input owner')
@@ -103,12 +106,14 @@ export function createEngine(options: EngineOptions) {
     let caps: Capabilities | undefined
     let worker: ReturnType<typeof personalScheduler> | undefined
     let documents:ProjectDocuments | undefined
+    let discovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
     shutdown = async () => {
       activePersonal = undefined
       activeDocuments = undefined
+      activeDiscovery = undefined
       try {
         try {
-          try { await documents?.stop() } finally { await worker?.stop() }
+          try { await Promise.all([documents?.stop(),discovery?.stop()]) } finally { await worker?.stop() }
         } finally {
           await api?.close()
           await Promise.all([...sources.map(source => source.stop()), caps?.stop()])
@@ -123,8 +128,10 @@ export function createEngine(options: EngineOptions) {
         config?.onError ?? (error => console.error('Project document refresh failed', error)))
       documents = bound
       caps = new Capabilities(options.capabilities, options.clock, store, publish, config?.capabilities)
-      const cards = config?.cardBindings?.length
-        ? new CardSource(config.cardBindings,config.owner,options.connectors,caps,store,options.clock) : undefined
+      const cards = config && (config.cardBindings?.length || config.discoveryBindings?.length)
+        ? new CardSource(config.cardBindings ?? [],config.owner,options.connectors,caps,store,options.clock,config.discoveryBindings) : undefined
+      if (cards && config?.discoveryBindings?.length) discovery=cards.scheduleDiscovery(config.discoveryIntervalMs ?? 900_000,
+        config.onError ?? (error=>console.error('Private business discovery failed',error)))
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish, cards?.ingest))
       if (config) {
@@ -141,11 +148,13 @@ export function createEngine(options: EngineOptions) {
       }
       api = createApi(store, sources, caps, options.clock, restricted, cards)
       await bound.start()
-      await Promise.all([caps.start(), ...sources.map(source => source.start()), worker?.start()])
+      await Promise.all([caps.start(), ...sources.map(source => source.start()), discovery ? undefined : worker?.start()])
+      if (discovery) { await discovery.refresh(); await worker?.start() }
       const address = await api.listen(options.apiPort)
       if (worker) {
         activePersonal = store.personal
         activeDocuments = bound
+        activeDiscovery = discovery
       }
       return address
     } catch (error) { await shutdown(); shutdown = undefined; throw error }
@@ -154,6 +163,10 @@ export function createEngine(options: EngineOptions) {
     // Local trusted adapters supply normalized, verified inputs. A pushed observation is
     // stamped on receipt. Only the worker's readSource port can produce a checked read.
     personalInputs: {
+      refreshDiscovery() {
+        if (!activeDiscovery || stopping) throw Error('Private discovery is not running')
+        return activeDiscovery.refresh()
+      },
       refreshDocuments() {
         if (!activeDocuments || stopping) throw Error('Personal worker is not running')
         return activeDocuments.refresh()

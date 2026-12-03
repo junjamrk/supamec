@@ -15,6 +15,13 @@ struct NoticePage: Decodable {
   let items: [CoreNotice]
   let nextCursor: String?
   let hasMore: Bool
+  let sourceIssues: [SourceIssue]?
+}
+struct SourceIssue: Decodable, Hashable {
+  let source: String
+  let title: EvidenceLabel?
+  let kind: String
+  let scope: String?
 }
 struct CoreDecision: Decodable, Equatable {
   let id: Int
@@ -29,6 +36,7 @@ struct CoreDecision: Decodable, Equatable {
   let knowledgeRefs: [String]
   let messageAnchors: [SourceAnchor]?
   let observationRef: String?
+  let discoveryRef: String?
 }
 
 enum CoreReadError: LocalizedError, Equatable {
@@ -207,6 +215,7 @@ public final class CoreInbox: ObservableObject {
   private var sourceGeneration = UUID()
   private var sourceRequest: Task<SourceWindow, Error>?
   @Published private(set) var listError: String?
+  @Published private(set) var sourceIssues: [SourceIssue] = []
   @Published private(set) var detailError: String?
   @Published private(set) var loading = false
   @Published private(set) var loadingDetail = false
@@ -278,6 +287,7 @@ public final class CoreInbox: ObservableObject {
     owner = nil
     hiddenDecisions.removeAll()
     notices = []
+    sourceIssues = []
     pages = 0
     cursor = nil
     hasMore = false
@@ -308,8 +318,10 @@ public final class CoreInbox: ObservableObject {
       var next = append ? cursor : nil
       var count = append ? pages : 0
       var more = false
+      var issues: [SourceIssue] = []
       for _ in 0..<(append ? 1 : max(1, pages)) {
         let page = try await api.notifications(after: next)
+        issues = page.sourceIssues ?? []
         guard generation == visibilityGeneration else { return }
         try verifyOwner(page.items.compactMap(\.owner))
         if page.hasMore && (page.nextCursor == nil || page.nextCursor == next) { throw CoreReadError.badResponse }
@@ -330,6 +342,7 @@ public final class CoreInbox: ObservableObject {
         if !more { break }
       }
       notices = Array(fetched.reversed())
+      sourceIssues = issues
       cursor = next
       pages = count
       hasMore = more

@@ -17,17 +17,21 @@ export class MessageContextAPI {
   private access: PersonalAccess
   private cards?: CardSource
   constructor(store: Store, access: PersonalAccess, cards?: CardSource) { this.store=store; this.access=access; this.cards=cards }
+  discoveryIssues() { return this.cards?.discoveryIssues() ?? [] }
   async decisionView(id: number) {
     const decision=this.store.personal.watches.byId(this.access.owner,id), trace=this.store.personal.trace(id,this.access.owner)
     if (!decision || !trace || !this.access.canView(decision,trace)) return null
     const snapshot=trace.observation
     const readId=snapshot && privateReadId(snapshot.ref)
-    if (!snapshot || readId===null || !this.store.hasEvidence(readId)) return {decision,observation:null}
+    if (!snapshot || readId===null || !this.store.hasEvidence(readId)) {
+      if (this.store.personal.watch(decision.watchId)?.discoveryBinding) return null
+      return {decision,observation:null,discoveryRef:undefined}
+    }
     const watch=this.store.personal.watch(decision.watchId)
     const inspection=watch && await this.cards?.inspect(watch,snapshot)
     if (!inspection || !this.access.canView(decision,trace)) return null
     const observation=decision.evidenceRefs.includes(inspection.ref) ? inspection : null
-    return {decision,observation}
+    return {decision,observation,discoveryRef:watch?.discoveryBinding && decision.evidenceRefs.includes(watch.goalRef) ? watch.goalRef : undefined}
   }
   private mayRead = (event: Change) => this.access.messages?.mayRead?.(event) ?? true
   private async permission(event: Change, decision?: SavedDecision) {

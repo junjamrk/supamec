@@ -9,6 +9,7 @@ export interface Watch {
   goalRef: string
   /** Immutable digest of the host binding that enrolled this Watch from a verified card. */
   cardBinding?: string
+  discoveryBinding?: string
   predicate: { kind: 'elapsed', anchor: string } | { kind: 'assignee' }
   requires: Record<string, Measure>
 }
@@ -23,6 +24,7 @@ export interface WatchClaim {
   value: string | number
 }
 export interface SourceSnapshot {
+  entityLabel?:string
   ref: string
   owner: string
   project: string
@@ -106,7 +108,8 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
     const due = start + first.value
     const period = durationText(first.value)
     if (asOf < due) return decision('wait', watch.project + ' 约定等待 ' + period + '，到期时再查。', due)
-    reason = watch.project + ' 的等待期已满 ' + period + '。业务来源显示事项仍开放，符合提醒条件。'
+    reason = observation.entityLabel ? watch.project+' · '+observation.entityLabel+' 已达到约定的 '+period+'，查证时仍未办结。' :
+      watch.project + ' 的等待期已满 ' + period + '。业务来源显示事项仍开放，符合提醒条件。'
   } else {
     if (typeof first.value !== 'string' || !first.value.trim()) return decision('silent', '适用约定没有明确接手人。')
     reason = '当前责任约定指定本人接手，来源已确认所需条件。'

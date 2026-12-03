@@ -241,6 +241,38 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     UserDefaults.standard.setVolatileDomain(["desktop.language": "zh", "desktop.reduceMotion": true,
       "desktop.fontSize": 15.5], forName: UserDefaults.argumentDomain)
     if CommandLine.arguments.count == 4, let url = URL(string: CommandLine.arguments[3]) {
+      if ["--approval-source","--approval-permissions"].contains(CommandLine.arguments[2]) {
+        let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
+        defer { workspace.finish() }
+        window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+        window.makeKeyAndOrderFront(nil)
+        try await settle()
+        try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
+        if CommandLine.arguments[2] == "--approval-permissions" {
+          var found=false
+          for _ in 0..<12 {
+            found=try clickRenderedLabel("缺少读取权限",clickWhenFound:false)
+            if found { break }
+            try await Task.sleep(nanoseconds:250_000_000)
+          }
+          try require(found,"未显示读取权限状态")
+          try require(try !clickRenderedLabel("暂无个人提醒",clickWhenFound:false),"将权限缺失显示为空收件箱")
+          try capture("approval-permissions")
+          return
+        }
+        try await press("查看判断依据")
+        try await press("查看业务查证")
+        try require(try clickRenderedLabel("APR_808",clickWhenFound:false),"未看到来自审批中心的实例")
+        try require(try clickRenderedLabel("本人节点",clickWhenFound:false),"未看到本人节点")
+        try capture("approval-center")
+        escape()
+        try await settle()
+        try await press("发布 A/审批提醒时限@2")
+        try await press("查看文档原文")
+        try require(try clickRenderedLabel("观察期72小时",clickWhenFound:false),"未看到生效的 72 小时约定")
+        try capture("approval-deadline")
+        return
+      }
       try await liveCoreRun(url, cardSource: CommandLine.arguments[2] == "--card-source")
       return
     }
@@ -310,7 +342,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
 @main enum RunGallery {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
-      ["--correction", "--card-source"].contains(CommandLine.arguments[2])) else { exit(64) }
+      ["--correction", "--card-source","--approval-source","--approval-permissions"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

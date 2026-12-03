@@ -46,6 +46,9 @@ export interface Capability {
   descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
     evidence?: EvidenceContract[] }
   authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
+  /** One live object read, bracketed by source-side principal and grant checks. */
+  getAuthorized?(subject: EvidenceSubject): Promise<{observation:Observation,grant:BusinessGrant}>
+  discoverKeys?(query:string,scope:{owner:string,project:string}):Promise<string[]>
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>
 }
