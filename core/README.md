@@ -158,6 +158,8 @@ const evidence: EvidenceContract = {
 
 真实账号只读验收可运行 `node core/tools/eval/feishu-feed.ts ACCOUNT SDK_HOME SDK_PYTHON 30 REPORT.json`。它选一个近期的小会话，中断本进程的 SDK 流 60 秒再恢复，全程保留其他应用的网络连接。结束后清除临时归档，报告只有本地／服务端新增 ID 数、缺失数、缺口和时延样本数。运行期间无需打开 Pachat。
 
+使用 `node core/tools/eval/feishu-alias.ts CLI_PROFILE SDK_ACCOUNT SDK_HOME SDK_PYTHON REPORT.json` 可复核两个已授权读取接口的时间与 ID 差异。程序最多选择一个小会话候选，在两端各读一页。官方原始历史给出毫秒时间，同一官方 ID 的展示记录可补充正数位置。仅统计同秒、同文字、两端各出现一次的未编辑普通消息，并单列位置吻合、冲突和重复。目录截断与历史截断在报告中各有字段。没有匹配文本也会如实输出；同名会话、局部吻合和旧 Spy 的同名私聊元数据均不能用于写入永久别名。
+
 ## 回放包
 
 必需文件为 `conversations.json`、`participants.json`（数组）及 `changes.jsonl`（一行一条 Change）。

@@ -11,15 +11,23 @@ export type ApprovalCommand={kind:'status'} | {kind:'instance',code:string} | {k
 export type ApprovalTransport=(command:ApprovalCommand)=>Promise<unknown>
 export const chatID = z.string().regex(/^oc_[A-Za-z0-9_-]{1,180}$/u)
 export type ChatCommand = {kind:'status'} | {kind:'rooms',page?:string} | {kind:'history',room:string,page?:string}
+type ExactHistory = {kind:'serverHistory',room:string,page?:string}
+type ReadCommand = ApprovalCommand | ChatCommand | ExactHistory
 export type ChatTransport = (command:ChatCommand)=>Promise<unknown>
 export const unavailable = (): ObservationError => ({kind:'unavailable',message:'Approval source unavailable'})
 export const missingScope = (scope:string): ObservationError => ({kind:'auth_missing_scope',scope,message:'Approval read permission required'})
 export const notFound = (): ObservationError => ({kind:'not_found',message:'Approval is unavailable in this project'})
 
-export function larkReadArgs(profile:string, cmd:ApprovalCommand | ChatCommand, chatPageSize=50) {
+export function larkReadArgs(profile:string, cmd:ReadCommand, chatPageSize=50) {
   const args=['--profile='+profileName.parse(profile)]
   switch (cmd.kind) {
     case 'status': return [...args,'auth','status','--json']
+    case 'serverHistory': {
+      const size=z.number().int().min(1).max(50).parse(chatPageSize)
+      const params={container_id_type:'chat',container_id:chatID.parse(cmd.room),sort_type:'ByCreateTimeDesc',page_size:size,
+        ...(cmd.page ? {page_token:pageToken.parse(cmd.page)} : {})}
+      return [...args,'api','GET','/open-apis/im/v1/messages','--as','user','--params',JSON.stringify(params),'--format','json']
+    }
     case 'rooms':
     case 'history': {
       const query = cmd.kind === 'rooms' ? ['+chat-list','--types=p2p,group','--sort','active_time'] :
@@ -37,9 +45,9 @@ export function larkReadArgs(profile:string, cmd:ApprovalCommand | ChatCommand, 
 export const approvalArgs = (profile:string,cmd:ApprovalCommand) => larkReadArgs(profile,cmd)
 const failure=z.object({ok:z.literal(false),error:z.object({type:z.string().optional(),subtype:z.string().optional(),
   missing_scopes:z.array(z.string()).optional(),code:z.number().optional()})})
-function classified(raw:unknown,command:ApprovalCommand|ChatCommand) {
+function classified(raw:unknown,command:ReadCommand) {
   const parsed=failure.safeParse(raw)
-  if (command.kind === 'rooms' || command.kind === 'history') {
+  if (command.kind === 'rooms' || command.kind === 'history' || command.kind === 'serverHistory') {
     const error=parsed.success ? parsed.data.error : undefined
     if (error?.type === 'authorization' || error?.type === 'authentication' || error?.subtype === 'missing_scope') {
       const scope=error.missing_scopes?.find(s=>/^im:[a-z_.:]+$/u.test(s))
@@ -72,7 +80,7 @@ function leave() {
 /** Only typed, pinned-profile reads can reach a process. Never attach CLI output to an error. */
 function readCLI(profile:string, chatPageSize=50) {
   profileName.parse(profile)
-  return async (command:ApprovalCommand|ChatCommand)=>{
+  return async (command:ReadCommand)=>{
     const args=larkReadArgs(profile,command,chatPageSize)
     await enter()
     try {
@@ -88,6 +96,21 @@ function readCLI(profile:string, chatPageSize=50) {
       let json:unknown
       try { json=JSON.parse(stdout) } catch { throw unavailable() }
       if (command.kind==='status') return json
+      if (command.kind==='serverHistory') {
+        const page=z.object({items:z.array(z.unknown()).max(chatPageSize),has_more:z.boolean()}).passthrough()
+        const official=z.object({code:z.literal(0),data:page})
+        const envelope=success.safeParse(json)
+        if (envelope.success) {
+          const direct=page.safeParse(envelope.data.data)
+          if (direct.success) return direct.data
+          const wrapped=official.safeParse(envelope.data.data)
+          if (wrapped.success) return wrapped.data.data
+        } else {
+          const direct=official.safeParse(json)
+          if (direct.success) return direct.data.data
+        }
+        throw classified(json,command)
+      }
       const envelope=success.safeParse(json)
       if (!envelope.success || !Object.hasOwn(json as object,'data')) throw classified(json,command)
       return envelope.data.data
@@ -96,3 +119,9 @@ function readCLI(profile:string, chatPageSize=50) {
 }
 export function approvalCLI(profile:string):ApprovalTransport { return readCLI(profile) }
 export function chatCLI(profile:string,pageSize=50):ChatTransport { return readCLI(profile,pageSize) }
+
+/** Preserve official millisecond timestamps and original text for cross-source evidence checks. */
+export function exactChatHistory(profile:string,pageSize=50) {
+  const query=readCLI(profile,pageSize)
+  return (room:string,page?:string)=>query({kind:'serverHistory',room,page})
+}
