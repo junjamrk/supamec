@@ -1,8 +1,7 @@
 import { createHash,randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 import type { Lark } from '@byted/lark-chat-ops'
 import { z } from 'zod'
-import { parseRef, type Change, type Conversation, type Participant, type Ref } from '../../domain.ts'
+import { matchesSourceMessage,parseRef, type Change, type Conversation, type Participant, type Ref } from '../../domain.ts'
 import { WatchCursorExpired, type Link, type Page, type Probe, type UserSessionConnector } from '../../ports.ts'
 import { feishuRef, normalizeFeishuLive, normalizeFeishuRow } from './normalize.ts'
 import { PositionHistory } from './history.ts'
@@ -189,6 +188,23 @@ export class FeishuReadConnector implements UserSessionConnector {
     return actual.owner===sessionOwner && actual.grantVersion===grantVersion && tail.length===1 && head?.chat_id===room &&
       Number.isSafeInteger(head.position) && head.position>0 ? head.position:null
   }
+  async verifyHistoryWindow(stream:Ref,owner:Ref,version:string,first:number,last:number,matches:(row:Change)=>boolean) {
+    const room=this.room(stream)
+    if(!room || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first<1 || last<first)return false
+    for(let start=first;start<=last;start+=100) {
+      const member=await this.me()
+      if(member.owner!==owner || member.grantVersion!==version)return false
+      const count=Math.min(last-start+1,100),page=await this.client.history(room,{start,count})
+      if(page.length!==count)return false
+      const seen=new Set<number>()
+      for(const raw of page) {
+        if(raw.chat_id!==room || !Number.isSafeInteger(raw.position) || raw.position<start ||
+          raw.position>=start+count || seen.has(raw.position) || !matches(normalizeFeishuRow(raw,this.context)))return false
+        seen.add(raw.position)
+      }
+    }
+    return await this.historyHead(stream,owner,version)===last
+  }
   /** Recheck the currently displayed historical rows, including withdrawals, at their actual SDK positions. */
   async confirmMessages(expectedOwner:Ref, rows:readonly Change[]):Promise<Set<Ref>> {
     const visible=new Set<Ref>()
@@ -217,9 +233,7 @@ export class FeishuReadConnector implements UserSessionConnector {
           if (seen.has(raw.position)) {ambiguous.add(raw.position);continue}
           seen.add(raw.position)
           const current=normalizeFeishuRow(raw,this.context)
-          if (current.id===prior.id && current.kind==='message.created' && current.author===prior.author &&
-              current.occurredAt===prior.occurredAt && (!prior.replyTo || current.replyTo===prior.replyTo) &&
-              current.isSelf===prior.isSelf && current.authorKind===prior.authorKind && isDeepStrictEqual(current.content,prior.content)) visible.add(prior.id)
+          if (matchesSourceMessage(prior,current)) visible.add(prior.id)
         }
         for (const pos of ambiguous) visible.delete(byPosition.get(pos)!.id)
       }

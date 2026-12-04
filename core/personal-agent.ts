@@ -247,6 +247,13 @@ export class PersonalAgent {
         this.activateBoundaries(owner,at)
         if (read && (read.owner !== owner || read.project !== watch.project || read.entity !== watch.entity ||
           read.recordedAt > at || read.checkedAt === null || read.checkedAt < job.at || read.checkedAt > at)) read = null
+        if (watch.chatBinding && read) {
+          const proposed=decideWatch(watch,this.input(watch,at,policy,this.claims(watch,at,policy),read),job)
+          if (proposed.choice==='remind_owner') {
+            try { if(!await source?.canDeliver(watch,read))read=null } catch { read=null }
+            at=Math.max(at,now());this.activateBoundaries(owner,at)
+          }
+        }
       }
       this.write(() => {
         // Re-read scoped knowledge after the asynchronous lookup. The queue generation is checked inside commit.

@@ -140,6 +140,20 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
   assert.deepEqual(before,[1,1,1]);assert.deepEqual(after,[0,0,1])
   assert.deepEqual(disabled,[0,0,0]);assert.deepEqual(disabledCorrection,disabled)
   assert.equal(modelCalls,1)
+  // The tail ordinal and message ID can stay the same when a source changes its historical text.
+  for(const laterNoise of [false,true]){
+    rows.push({...original,msg_id:'300009',from_id:me,position:2,content:'收到',parent_id:original.msg_id,create_time:(start+46*hour)/1000})
+    if(laterNoise)rows.push({...original,msg_id:'300010',position:3,content:'办公室开门了',create_time:(start+46*hour)/1000+1})
+    await clone('replaced-'+(laterNoise?'middle':'tail'));await clock.advanceBy(120_000)
+    assert.equal(personalLedgerResponse.parse(await(await get('/api/ledger')).json()).pending_me.length,1)
+    rows[1]={...rows[1]!,content:'周报已经核对完了'}
+    await clock.advanceBy(hour-120_000)
+    const changed=new DatabaseSync(join(directory,relative),{readOnly:true})
+    try {
+      assert.equal(changed.prepare('SELECT count(*) AS n FROM push_log').get()?.n,0,'Changed source text must hold delivery')
+      assert.equal(changed.prepare("SELECT json_extract(data,'$.choice') AS choice FROM decisions ORDER BY id DESC LIMIT 1").get()?.choice,'verify')
+    } finally{changed.close();await engine.stop();rows.splice(1)}
+  }
   // Change source access after the policy chose a reminder, before its private receipt commits.
   await clone('revoke')
   const observed=new DatabaseSync(join(directory,relative),{readOnly:true})
@@ -181,5 +195,5 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
   if(process.env.PACHAT_CHAT_WATCH_PAIR)writeFileSync(process.env.PACHAT_CHAT_WATCH_PAIR,JSON.stringify({
     hours:[48,50,72],before,after,disabled,disabledCorrection,initialSQLiteSHA256:initial,identicalSeedCopies:4,
     evidence:'private-inbox receipt, original message, signed agreement or owner revision',source:'synthetic Feishu account history',
-    lateCompletionReceipts:0,revokedDuringDeliveryReceipts:0,completedWhileIntakePausedReceipts:0,classificationCallsForSharedSeed:1,externalWrites:0},null,2)+'\n')
+    lateCompletionReceipts:0,changedTailReceipts:0,changedEarlierMessageReceipts:0,revokedDuringDeliveryReceipts:0,completedWhileIntakePausedReceipts:0,classificationCallsForSharedSeed:1,externalWrites:0},null,2)+'\n')
 })

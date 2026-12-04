@@ -1,5 +1,6 @@
 import type { SourceSnapshot,Watch } from '../watch/decide.ts'
-import type { Change, Ref } from '../domain.ts'
+import { matchesSourceMessage,type Change,type Ref } from '../domain.ts'
+import { withdrawal } from '../storage/message-context.ts'
 import type { Clock,ModelPort,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { SavedChatSignal } from '../storage/chat-intake.ts'
@@ -91,7 +92,7 @@ export class ChatWorker {
       return item?.anchor===watch.goalRef && refs.every(r=>history.has(r))?l.scope:null
     } catch { return null }
   }
-  async observation(watch:Watch):Promise<SourceSnapshot|null> {
+  async observation(watch:Watch,verifyInterval=false):Promise<SourceSnapshot|null> {
     const bound=this.binding(watch)
     if(!bound)return null
     const {l,b}=bound,access=await this.access(l)
@@ -105,6 +106,16 @@ export class ChatWorker {
     const head=await l.client.historyHead?.(l.scope.stream,l.scope.sessionOwner,b.version)
     if(head==null || !this.available(l,b.version,root.at) || this.store.chats.hasUnclassified(l.key,b.version) ||
       !this.store.chats.covered(l.key,b.version,l.scope.connector,l.scope.sessionOwner,l.scope.stream,root.position,head))return null
+    // A remote edit can keep both its message ID and ordinal. Reconcile the whole relevant interval before sending.
+    if(verifyInterval) {
+      const checked=await l.client.verifyHistoryWindow?.(l.scope.stream,l.scope.sessionOwner,b.version,root.position,head,row=>{
+        const target=withdrawal(row)
+        if(target)return this.store.archive.withdrawn(target,l.scope.stream) && this.store.archive.received(target,l.scope)
+        const prior=this.store.archive.forAccount(row.id,l.scope)
+        return !!prior && prior.cursor===row.cursor && prior.replyTo===row.replyTo && prior.thread===row.thread && matchesSourceMessage(prior,row)
+      })
+      if(!checked || this.store.chats.hasUnclassified(l.key,b.version) || !this.available(l,b.version,root.at))return null
+    }
     const messages=item.data.evidence.map(e=>e.ref),last=messages.at(-1)!,at=this.clock.now().getTime()
     return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:item.data.conclusion,ref:last,sourceMessages:messages,
       checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,
@@ -119,7 +130,7 @@ export class ChatWorker {
       prior.sourceMessages?.every(ref=>this.store.archive.forAccount(ref as Ref,l.scope)?.stream===l.scope.stream)===true
   }
   async canDeliver(watch:Watch,previous:SourceSnapshot) {
-    const current=await this.observation(watch)
+    const current=await this.observation(watch,true)
     return !!current && !current.closed && current.ref===previous.ref && current.measures.content===previous.measures.content
   }
   ingest(source:string,owner:Ref,row:Change,received:number,version:string) {
