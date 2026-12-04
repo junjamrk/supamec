@@ -22,23 +22,24 @@
 -        } catch { store.connectionError(error) }
 -      }
 +
-@@ -77,3 +76,2 @@
+@@ -77,3 +76,3 @@
 -        guard let self, let store = self.inbox, store.live else { return }
 -        do { try await self.service.ensureReady(); store.reconnect() }
 -        catch { store.connectionError(error) }
 +        guard let reader = self?.inbox?.personalInbox else { return }
 +        await reader.refresh()
-@@ -98 +96 @@
++        await reader.desk.refresh()
+@@ -98 +97 @@
 -      && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
 +      && inbox?.remindersOpen == false && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
-@@ -158 +156 @@
+@@ -158 +157 @@
 -    service.stop()
 +    coreWorkspace?.finish()
-@@ -251 +249,2 @@
+@@ -251 +250,2 @@
 -    let id = response.notification.request.content.userInfo["chat"] as? String
 +    let info = response.notification.request.content.userInfo
 +    let clicked = response.actionIdentifier == UNNotificationDefaultActionIdentifier
-@@ -253 +252,6 @@
+@@ -253 +253,6 @@
 -      if let id { self.openChat(id) }
 +      if clicked, info["receipt"] != nil {
 +        if await self.coreWorkspace?.openReceipt(info) == true {
@@ -46,10 +47,10 @@
 +          self.showMain()
 +        }
 +      } else if let id = info["chat"] as? String { self.openChat(id) }
-@@ -297 +301 @@
+@@ -297 +302 @@
 -    guard let store = inbox, let chat = store.room, let window else { return }
 +    guard let store = inbox, !store.remindersOpen, let chat = store.room, let window else { return }
-@@ -315 +319 @@
+@@ -315 +320 @@
 -    if item.action == #selector(exportChat) { return inbox?.room != nil && window?.attachedSheet == nil }
 +    if item.action == #selector(exportChat) { return inbox?.room != nil && inbox?.remindersOpen == false && window?.attachedSheet == nil }
 --- a/Backend.swift
@@ -72,13 +73,15 @@
 +    self.prepareConnection = prepareConnection
 +    self.actions = inbox.messageActions
 +  }
-@@ -136,6 +142,28 @@
+@@ -136,6 +142,46 @@
 -      if let error = inbox.serviceError {
 -        OfflinePage(
 -          detail: error, busy: retrying, retry: { Task { await retry() } },
 -          useLocal: { inbox.switchSource(live: false) })
 -      } else {
 -        conversation
++      let activeWorker = (!inbox.live && inbox.personalInbox != nil && inbox.identity != "me") ? DeskWorker(rawValue: inbox.identity) : nil
++      let hideConversation = inbox.remindersOpen || activeWorker != nil
 +      ZStack {
 +        Group {
 +          if let error = inbox.serviceError {
@@ -88,9 +91,18 @@
 +          } else {
 +            conversation
 +          }
-+        }.opacity(inbox.remindersOpen ? 0 : 1).disabled(inbox.remindersOpen)
-+          .allowsHitTesting(!inbox.remindersOpen).accessibilityHidden(inbox.remindersOpen)
-+        if inbox.remindersOpen, inbox.canOpenReminders, let reader = inbox.personalInbox {
++        }.opacity(hideConversation ? 0 : 1).disabled(hideConversation)
++          .allowsHitTesting(!hideConversation).accessibilityHidden(hideConversation)
++        if let worker = activeWorker, let reader = inbox.personalInbox {
++          WorkerAgentThreadView(worker: worker, inbox: reader) { epId in
++            withAnimation(motion) {
++              inbox.selectIdentity("me")
++              reader.desk.selectedId = epId
++              reader.desk.subView = .queue
++              inbox.openReminders(ledger: true)
++            }
++          }
++        } else if inbox.remindersOpen, inbox.canOpenReminders, let reader = inbox.personalInbox {
 +          let sourceRow: (SourceMessage, CGFloat) -> AnyView = { item, width in
 +              let role = item.role == "human" ? "Human" : item.role == "bot" ? prefs.text("机器人", "Bot") : "Agent"
 +              let message = Message(id:item.id,chatId:item.stream,sender:item.author,name:item.name,own:item.own,
@@ -99,30 +111,80 @@
 +                accountID:nil,ownerName:inbox.ownerName,readOnlySource:true))
 +          }
 +          if inbox.ledgerOpen {
-+            PersonalLedgerConversation(inbox:reader, messageSize:prefs.messageFontSize,
-+              english:prefs.text("zh","en") == "en", reduceMotion:prefs.reduceMotion, sourceRow:sourceRow)
-+          } else {
-+          PersonalReminderConversation(inbox: reader, messageSize: prefs.messageFontSize,
-+            reduceMotion: prefs.reduceMotion, english: prefs.text("zh", "en") == "en",
-+            sourceRow:sourceRow)
-+          }
-+        }
-@@ -351 +379 @@
--                inbox.live
-+                (inbox.live || inbox.accountFeed?.enabled == true)
-@@ -355 +383 @@
--            if inbox.rooms.isEmpty {
-+            if inbox.rooms.isEmpty && (!inbox.canOpenReminders || inbox.found != nil || inbox.listError) {
-@@ -366,0 +395,8 @@
-+            if inbox.canOpenReminders {
-+              PersonalReminderRow(selected: inbox.remindersOpen && !inbox.ledgerOpen, english: prefs.text("zh", "en") == "en") {
-+                inbox.openReminders()
++            PersonalDeskConversation(inbox: reader, messageSize: prefs.messageFontSize,
++              english: prefs.text("zh", "en") == "en", reduceMotion: prefs.reduceMotion,
++              sourceRow: sourceRow) { worker in
++                withAnimation(motion) { inbox.selectIdentity(worker.rawValue) }
 +              }
-+              PersonalReminderRow(selected: inbox.ledgerOpen, english: prefs.text("zh", "en") == "en", ledger: true) {
-+                inbox.openReminders(ledger:true)
++          } else {
++            PersonalAgentChatView(inbox: reader, english: prefs.text("zh", "en") == "en") { epId, sub in
++              withAnimation(motion) {
++                if let epId { reader.desk.selectedId = epId }
++                reader.desk.subView = sub
++                inbox.openReminders(ledger: true)
 +              }
 +            }
-@@ -367,0 +404,9 @@
++          }
++        }
+@@ -162,0 +209,5 @@
++    .background {
++      if !inbox.live, let reader = inbox.personalInbox {
++        DeskHostOverlays(inbox: inbox, desk: reader.desk, reader: reader)
++      }
++    }
+@@ -298,0 +350,10 @@
++            if !inbox.live, let reader = inbox.personalInbox {
++              Button(prefs.text("问 Personal Agent (⌘K)", "Ask Personal Agent (⌘K)")) { reader.desk.paletteOpen = true }
++              Button(prefs.text("本地演示 WAL 记录", "Local WAL log")) { reader.desk.walSheetOpen = true }
++              Button(inbox.strictHideOnResign
++                ? prefs.text("失焦时保持可见（关闭严格隐藏）", "Keep visible when unfocused")
++                : prefs.text("失焦时自动隐藏会话", "Hide chats when unfocused")) {
++                inbox.toggleStrictHideOnResign()
++              }
++              Divider()
++            }
+@@ -347,9 +408,27 @@
+-            Button {
+-              inbox.groupEditor = GroupDestination(chat: nil)
+-            } label: {
+-              listAction(
+-                inbox.live
+-                  ? prefs.text("创建本机群组", "Create local group")
+-                  : prefs.text("创建群组", "Create group"))
+-            }.padding(.horizontal, 3).padding(.bottom, 6)
+-            if inbox.rooms.isEmpty {
++            if inbox.hasPersonalDesk, let reader = inbox.personalInbox {
++              DeskPaletteButton(title: prefs.text("问 Personal Agent", "Ask Personal Agent")) {
++                reader.desk.paletteOpen = true
++              }
++              DeskPinnedRow(kind: .desk, selected: inbox.identity == "me" && inbox.remindersOpen && inbox.ledgerOpen, inbox: reader) {
++                withAnimation(motion) {
++                  if inbox.identity != "me" { inbox.selectIdentity("me") }
++                  inbox.openReminders(ledger: true)
++                }
++              }
++              DeskPinnedRow(kind: .agent, selected: inbox.identity == "me" && inbox.remindersOpen && !inbox.ledgerOpen, inbox: reader) {
++                withAnimation(motion) {
++                  if inbox.identity != "me" { inbox.selectIdentity("me") }
++                  inbox.openReminders(ledger: false)
++                }
++              }
++            } else {
++              Button {
++                inbox.groupEditor = GroupDestination(chat: nil)
++              } label: {
++                listAction(
++                  (inbox.live || inbox.accountFeed?.enabled == true)
++                    ? prefs.text("创建本机群组", "Create local group")
++                    : prefs.text("创建群组", "Create group"))
++              }.padding(.horizontal, 3).padding(.bottom, 6)
++            }
++            if inbox.rooms.isEmpty && (!inbox.hasPersonalDesk || inbox.found != nil || inbox.listError) {
+@@ -366,0 +446,3 @@
++            if inbox.hasPersonalDesk && !inbox.rooms.isEmpty {
++              DeskSidebarLabel(text: prefs.text("飞书会话", "Lark chats"))
++            }
+@@ -367,0 +450,17 @@
 +            if let feed=inbox.accountFeed, inbox.canOpenReminders, feed.enabled || feed.directoryError != nil {
 +              if let problem=feed.directoryError { hint(problem) }
 +              if feed.hasMoreRooms {
@@ -130,20 +192,28 @@
 +                  .font(Theme.font(12)).foregroundStyle(Theme.agent).padding(.top,8).disabled(feed.loadingRooms)
 +              }
 +              Button(prefs.text("刷新会话", "Refresh chats")) { Task { await feed.directory(); await inbox.readSelectedAccountRoom() } }
-+                .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top,12).disabled(feed.loadingRooms)
++                .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top,8).disabled(feed.loadingRooms)
 +            }
-@@ -393 +438 @@
++            if inbox.hasPersonalDesk, let reader = inbox.personalInbox {
++              DeskSidebarLabel(text: prefs.text("Agent 执行会话", "Agent threads"))
++              ForEach(DeskWorker.allCases) { worker in
++                DeskWorkerSidebarRow(worker: worker, selected: inbox.identity == worker.rawValue, inbox: reader) {
++                  withAnimation(motion) { inbox.selectIdentity(worker.rawValue) }
++                }
++              }
++            }
+@@ -393 +492 @@
 -    let chosen = c.id == inbox.selected
 +    let chosen = !inbox.remindersOpen && c.id == inbox.selected
-@@ -556 +601 @@
+@@ -556 +655 @@
 -          localPeople: inbox.people.filter {
 +          draftOnly: inbox.isAccountRoom(chat.id), localPeople: inbox.people.filter {
-@@ -564 +609 @@
+@@ -564 +663 @@
 -        if let room = inbox.details {
 +        if let room = inbox.details, !inbox.isAccountRoom(room.id) || inbox.accountRooms.contains(where:{$0.id==room.id}) {
-@@ -571,0 +617 @@
+@@ -571,0 +671 @@
 +    if inbox.isAccountRoom(inbox.selected) { return prefs.text("飞书 · 可阅读与保存草稿","Lark · history and drafts") }
-@@ -594 +640,7 @@
+@@ -594 +694,7 @@
 -    if inbox.timeline.isEmpty
 +    if inbox.selectedAccountRoom != nil,let feed=inbox.accountFeed,feed.historyError != nil {
 +      VStack { Text(verbatim:feed.historyError ?? "").font(Theme.font(13)).foregroundStyle(Theme.muted)
@@ -152,20 +222,20 @@
 +    } else if inbox.selectedAccountRoom != nil, inbox.accountFeed?.loadingHistory == true, inbox.timeline.isEmpty {
 +      LoadingRows(compact:false).padding(24).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
 +    } else if inbox.timeline.isEmpty
-@@ -620 +672,2 @@
+@@ -620 +726,2 @@
 -            : prefs.text("发送第一条消息，开始这段对话。", "Send the first message to start this conversation."))
 +            : inbox.isAccountRoom(inbox.selected) ? prefs.text("此会话当前没有可读的历史消息。","There are no visible messages in this chat.")
 +              : prefs.text("发送第一条消息，开始这段对话。", "Send the first message to start this conversation."))
-@@ -628 +681,4 @@
+@@ -628 +735,4 @@
 -              if inbox.live, let id = inbox.selected, (inbox.timeline.first?.position ?? 0) > 1,
 +              if inbox.selectedAccountRoom != nil, inbox.accountFeed?.hasOlderMessages == true {
 +                Button(prefs.text("加载较早的消息", "Load earlier messages")) { Task { await inbox.readSelectedAccountRoom(older:true) } }
 +                  .font(Theme.font(12)).foregroundStyle(Theme.agent).disabled(inbox.accountFeed?.loadingHistory == true)
 +              } else if inbox.live, let id = inbox.selected, (inbox.timeline.first?.position ?? 0) > 1,
-@@ -648 +704 @@
+@@ -648 +758 @@
 -                  }
 +                  }, readOnlySource: inbox.isAccountRoom(m.chatId)
-@@ -651,5 +707,11 @@
+@@ -651,5 +761,11 @@
 -                  MessageActionMenu(
 -                    actions: actions, message: m, live: inbox.live, api: inbox.api,
 -                    rooms: inbox.allRooms, commit: inbox.commit)
@@ -182,28 +252,34 @@
 +                    Divider()
 +                    Button(prefs.text("交给本机 Agent…", "Open in local agent…")) { openAgents(m.body) }
 +                  }
-@@ -810,0 +873 @@
+@@ -810,0 +927 @@
 +  var readOnlySource = false
-@@ -822 +885 @@
+@@ -822 +939 @@
 -      if !message.own && (sample || hover) {
 +      if !readOnlySource && !message.own && (sample || hover) {
-@@ -847 +910 @@
+@@ -847 +964 @@
 -    let body = message.body
 +    let body = readOnlySource ? message.text : message.body
-@@ -879 +942 @@
+@@ -879 +996 @@
 -    if let content = message.richContent {
 +    if !readOnlySource, let content = message.richContent {
 --- a/Inbox.swift
 +++ b/Inbox.swift
 @@ -2,0 +3 @@
 +import PachatClient
-@@ -12,0 +14,24 @@
+@@ -12,0 +14,30 @@
 +  // The Core launcher injects the private reader for this local owner workspace.
 +  @Published var personalInbox: CoreInbox?
 +  @Published var accountFeed: AccountChatFeed?
 +  @Published private(set) var ledgerOpen = false
 +  @Published private(set) var remindersOpen = false
 +  var canOpenReminders: Bool { personalInbox != nil && !live && identity == "me" && !contacts }
++  var hasPersonalDesk: Bool { personalInbox != nil && !live && !contacts }
++  var strictHideOnResign: Bool { defaults.bool(forKey: "v2.strictHideOnResign") }
++  func toggleStrictHideOnResign() {
++    defaults.set(!strictHideOnResign, forKey: "v2.strictHideOnResign")
++    objectWillChange.send()
++  }
 +  func openReminders(persist: Bool = true, ledger: Bool = false) {
 +    guard canOpenReminders else { return }
 +    NSApp.keyWindow?.makeFirstResponder(nil)
@@ -222,42 +298,55 @@
 +    remindersOpen = false
 +    ledgerOpen = false
 +  }
-@@ -13,0 +39 @@
+@@ -13,0 +45 @@
 +  let messageActions: MessageActions
-@@ -38 +64,4 @@
+@@ -38 +70,4 @@
 -  @Published var contacts = false
 +  @Published var contacts = false { didSet {
 +    if contacts { leaveReminders(); accountFeed?.hideHistory(); if isAccountRoom(details?.id) { details=nil } }
 +    else if oldValue && isAccountRoom(selected) { Task { await readSelectedAccountRoom() } }
 +  } }
-@@ -75 +104 @@
+@@ -75 +110 @@
 -    localDisplayName: String = NSFullUserName()
 +    localDisplayName: String = NSFullUserName(), attachmentDirectory: URL? = nil
-@@ -76,0 +106 @@
+@@ -76,0 +112 @@
 +    messageActions = MessageActions(defaults: defaults, storage: attachmentDirectory)
-@@ -88 +118 @@
+@@ -88 +124 @@
 -  var allRooms: [Chat] { live ? liveChats : local.chats + demo.chats }
 +  var allRooms: [Chat] { live ? liveChats : accountRooms + local.chats + demo.chats }
-@@ -119,0 +150 @@
+@@ -119,0 +156 @@
 +    if isAccountRoom(selected) { return accountTimeline }
-@@ -169,0 +201 @@
+@@ -169,0 +207 @@
 +      guard !isAccountRoom(m.chatId) else { return }
-@@ -186,0 +219 @@
+@@ -186,0 +225 @@
 +      guard !isAccountRoom(chatId) else { return }
-@@ -199,0 +233 @@
+@@ -199,0 +239 @@
 +    if isAccountRoom(chatID) { return nil }
-@@ -243,0 +278,2 @@
-+    leaveReminders()
+@@ -243,0 +284,9 @@
++    let returningToOwner = identity != "me" && id == "me"
++    if id != "me" {
++      personalInbox?.closeDetail()
++      remindersOpen = false
++      ledgerOpen = false
++    } else if !returningToOwner {
++      leaveReminders()
++    }
 +    if identity != id { accountFeed?.hideHistory(); if isAccountRoom(details?.id) { details=nil } }
-@@ -246,0 +283 @@
+@@ -245,0 +295,5 @@
++    if returningToOwner, canOpenReminders, defaults.object(forKey: "v2.showPersonalReminders") as? Bool ?? true {
++      let showLedger = defaults.object(forKey: "v2.showPersonalLedger") as? Bool ?? true
++      openReminders(persist: false, ledger: showLedger)
++      return
++    }
+@@ -246,0 +301 @@
 +    if isAccountRoom(selected) { Task { await readSelectedAccountRoom() } }
-@@ -248,0 +286 @@
+@@ -248,0 +304 @@
 +    leaveReminders()
-@@ -251,0 +290 @@
+@@ -251,0 +308 @@
 +    if selected != chat.id { accountFeed?.hideHistory(); details=nil }
-@@ -252,0 +292 @@
+@@ -252,0 +310 @@
 +    if isAccountRoom(chat.id) { Task { await readSelectedAccountRoom() } }
-@@ -344,0 +385,2 @@
+@@ -344,0 +403,2 @@
 +    if next, personalInbox != nil { loginNote = CoreHostWorkspace.connectionError.localizedDescription; return }
 +    leaveReminders()
 --- a/Composer.swift

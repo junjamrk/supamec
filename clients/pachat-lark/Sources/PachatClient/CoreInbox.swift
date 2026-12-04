@@ -321,6 +321,7 @@ public final class CoreInbox: ObservableObject {
   private var live: LiveInbox?
 
   let ledger: LedgerReader
+  public lazy var desk: DeskStore = DeskStore(client: api, inbox: self)
   public init(client: CoreReadClient) { api = client; ledger = LedgerReader(client) }
 
   public func refresh() async {

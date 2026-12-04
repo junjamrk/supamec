@@ -1,0 +1,1109 @@
+import AppKit
+import SwiftUI
+
+/// Simple macOS 13+ wrapping layout for badges and clickable draft tokens.
+struct DeskFlowLayout: Layout {
+  var spacing: CGFloat = 6
+  var lineSpacing: CGFloat = 6
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let maxW = proposal.width ?? .infinity
+    var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
+    for view in subviews {
+      let s = view.sizeThatFits(ProposedViewSize(width: maxW, height: nil))
+      if x > 0 && x + s.width > maxW {
+        y += rowH + lineSpacing
+        x = 0
+        rowH = 0
+      }
+      x += s.width + spacing
+      usedW = max(usedW, x - spacing)
+      rowH = max(rowH, s.height)
+    }
+    return CGSize(width: min(maxW, usedW), height: y + rowH)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
+    for view in subviews {
+      let s = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+      if x > bounds.minX && x + s.width > bounds.maxX {
+        y += rowH + lineSpacing
+        x = bounds.minX
+        rowH = 0
+      }
+      view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
+      x += s.width + spacing
+      rowH = max(rowH, s.height)
+    }
+  }
+}
+
+enum DeskDrawerContent: Equatable {
+  case observation(item: LedgerItem, entry: LedgerItem.Entry, ref: String)
+  case message(item: LedgerItem, ref: String)
+  case knowledge(KnowledgeReference)
+  case ruleEditor(itemId: String)
+  case rulesManager
+  case ruleDetail(id: String)
+  case externalHint(title: String, note: String)
+}
+
+/// Pure SwiftUI Chief's Desk (default main stage inside Pachat Core), embedding Queue & Spatial Canvas.
+public struct PersonalDeskConversation: View {
+  @ObservedObject private var desk: DeskStore
+  private let messageSize: CGFloat
+  private let english: Bool
+  private let reduceMotion: Bool
+  private let sourceRow: ((SourceMessage, CGFloat) -> AnyView)?
+  private let onOpenWorker: ((DeskWorker) -> Void)?
+
+  @State private var activeCiteId: String?
+  @State private var drawer: DeskDrawerContent?
+  @State private var inlinePrompt = ""
+  @State private var customDraftBuffer = ""
+  @State private var editingCustom = false
+
+  public init(
+    inbox: CoreInbox,
+    messageSize: CGFloat = 15,
+    english: Bool = false,
+    reduceMotion: Bool = false,
+    sourceRow: ((SourceMessage, CGFloat) -> AnyView)? = nil,
+    onOpenWorker: ((DeskWorker) -> Void)? = nil
+  ) {
+    self.desk = inbox.desk
+    self.messageSize = messageSize
+    self.english = english
+    self.reduceMotion = reduceMotion
+    self.sourceRow = sourceRow
+    self.onOpenWorker = onOpenWorker
+  }
+
+  public var body: some View {
+    ZStack {
+      VStack(spacing: 0) {
+        if desk.frozen {
+          DeskFrozenBanner(desk: desk)
+        }
+        if let err = desk.errorMessage {
+          HStack {
+            Text(verbatim: err).font(Theme.font(12)).foregroundStyle(Color(rgb: 0x9a5b13))
+            Spacer()
+            Button("重试") { Task { await desk.refresh() } }
+              .font(Theme.font(12, .semibold)).foregroundStyle(Color(rgb: 0x9a5b13))
+          }
+          .padding(.horizontal, 18).padding(.vertical, 7)
+          .background(Color(rgb: 0xfef6e7))
+          .overlay(alignment: .bottom) { Rectangle().fill(Color(rgb: 0x9a5b13).opacity(0.2)).frame(height: 1) }
+        }
+        header
+        ZStack(alignment: .topTrailing) {
+          if desk.subView == .queue {
+            HStack(spacing: 0) {
+              queueColumn.frame(width: 306)
+              Rectangle().fill(Theme.line).frame(width: 1)
+              detailPane
+            }
+          } else {
+            DeskCanvasView(
+              desk: desk,
+              onOpenEpisode: { id in
+                desk.selectedId = id
+                desk.subView = .queue
+              },
+              onOpenRuleEditor: { itemId in
+                drawer = .ruleEditor(itemId: itemId)
+              }
+            )
+          }
+          if let drawer {
+            inspectorDrawer(drawer)
+              .transition(.move(edge: .trailing).combined(with: .opacity))
+          }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+      .blur(radius: desk.privacyMasked ? 12 : 0)
+      .allowsHitTesting(!desk.privacyMasked)
+
+      if desk.privacyMasked {
+        DeskPrivacyOverlay(desk: desk)
+      }
+
+      if let undo = desk.pendingUndo {
+        VStack {
+          Spacer()
+          HStack {
+            Spacer()
+            DeskUndoToast(undo: undo, progress: desk.undoProgress) {
+              desk.cancelUndo(runCancel: true)
+            }
+          }
+        }.padding(18)
+      }
+    }
+    .background(.white)
+    .foregroundStyle(Theme.ink)
+    .buttonStyle(.plain)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: drawer != nil)
+    .onChange(of: desk.selectedId) { _ in
+      activeCiteId = nil
+      inlinePrompt = ""
+      syncDraftBuffer()
+    }
+    .onChange(of: desk.selectedEpisode?.customDraft) { _ in syncDraftBuffer() }
+    .task {
+      while !Task.isCancelled {
+        await desk.refresh()
+        do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+      }
+    }
+  }
+
+  private func syncDraftBuffer() {
+    if let custom = desk.selectedEpisode?.customDraft {
+      customDraftBuffer = custom
+      editingCustom = true
+    } else {
+      customDraftBuffer = ""
+      editingCustom = false
+    }
+  }
+
+  private var header: some View {
+    HStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 8) {
+          Text("幕僚台").font(Theme.font(18, .bold)).tracking(-0.3)
+          HStack(spacing: 5) {
+            Circle().fill(desk.verificationIncomplete ? Color(rgb: 0x9a5b13) : Theme.green).frame(width: 7, height: 7)
+            Text(desk.verificationIncomplete ? "部分待核验" : "直连 Core · SoR 已核验")
+              .font(Theme.font(11.5, .semibold))
+          }
+          .foregroundStyle(desk.verificationIncomplete ? Color(rgb: 0x9a5b13) : Theme.green)
+          .padding(.horizontal, 9).padding(.vertical, 3)
+          .background(desk.verificationIncomplete ? Color(rgb: 0xfef6e7) : Color(rgb: 0xe8f3ec), in: Capsule())
+        }
+        let saved = desk.mergedSaved > 0 ? " · 智能合并省去 \(desk.mergedSaved) 条" : ""
+        Text(verbatim: "原始待办 \(desk.rawPendingCount) 条\(saved) · 早晚报见左侧 Personal Agent")
+          .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
+      }
+      Spacer(minLength: 8)
+
+      // Secondary switcher inside 幕僚台: 队列 | 空间画布
+      HStack(spacing: 2) {
+        subSwitchButton("队列", active: desk.subView == .queue) { desk.subView = .queue }
+        subSwitchButton("空间画布", active: desk.subView == .canvas) { desk.subView = .canvas }
+      }
+      .padding(3)
+      .background(Color(rgb: 0xf0edea), in: Capsule())
+
+      Button {
+        desk.simulateIncomingChange()
+      } label: {
+        Text("模拟新消息打断")
+          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          .padding(.horizontal, 12).frame(height: 30)
+          .background(Theme.purple, in: Capsule())
+      }.help("模拟收到新消息，观察感知过时保护")
+
+      Button {
+        Task { await desk.refresh() }
+      } label: {
+        Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium))
+          .frame(width: 30, height: 30).background(Color(rgb: 0xf4f4f4), in: Circle())
+      }.disabled(desk.loading).help("刷新本机 Core 数据")
+
+      DeskStopButton(desk: desk)
+      DeskPrivacyButton(desk: desk)
+    }
+    .padding(.horizontal, 20).frame(height: 68)
+    .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+  }
+
+  private func subSwitchButton(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(label).font(Theme.font(12, .semibold))
+        .foregroundStyle(active ? Theme.ink : Theme.muted)
+        .padding(.horizontal, 13).frame(height: 26)
+        .background(active ? Color.white : Color.clear, in: Capsule())
+        .shadow(color: active ? .black.opacity(0.07) : .clear, radius: 2, y: 1)
+    }
+  }
+
+  // MARK: - Intelligent Left Queue Column
+  private var queueColumn: some View {
+    let pending = desk.rankedPending
+    let strat = desk.currentStrategy
+    let watching = desk.watchingEpisodes
+    let done = desk.doneEpisodes
+    let shielded = desk.mergedSaved + watching.count + done.count
+    let mergedEp = pending.first(where: { $0.mergedCount > 1 && $0.systemOfRecord == "chat" })
+    let showTip = !desk.ruleTipDismissed && mergedEp != nil && desk.rules.filter({ $0.status == "active" }).isEmpty
+
+    return ScrollView {
+      VStack(alignment: .leading, spacing: 11) {
+        // Dynamic Chief Strategy Card
+        VStack(alignment: .leading, spacing: 7) {
+          HStack(spacing: 6) {
+            DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 20)
+            Text("幕僚编排").font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
+            Spacer()
+            Text(verbatim: "\(pending.count) 项待拍板").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+          }
+          Text(verbatim: strat.headline).font(Theme.font(14, .bold)).fixedSize(horizontal: false, vertical: true)
+          Text(verbatim: strat.body).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+          if strat.batchIds.count >= 2 {
+            Button {
+              desk.runBatchPrep()
+            } label: {
+              Text(verbatim: "一键并行预跑 \(strat.batchIds.count) 项只读备料")
+                .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+                .frame(maxWidth: .infinity).frame(height: 30)
+                .background(Theme.agent, in: Capsule())
+            }.padding(.top, 2)
+          }
+        }
+        .padding(13)
+        .background(Color(rgb: 0xf4effe), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.agent.opacity(0.16), lineWidth: 1))
+
+        // Sort rationale switcher
+        HStack {
+          Text("排序依据").font(Theme.font(12)).foregroundStyle(Theme.muted)
+          Spacer()
+          HStack(spacing: 2) {
+            ForEach(DeskSortMode.allCases) { mode in
+              Button {
+                desk.sortMode = mode
+              } label: {
+                Text(mode.label).font(Theme.font(11.5, desk.sortMode == mode ? .semibold : .regular))
+                  .foregroundStyle(desk.sortMode == mode ? Theme.ink : Theme.muted)
+                  .padding(.horizontal, 8).frame(height: 22)
+                  .background(desk.sortMode == mode ? Color.white : Color.clear, in: Capsule())
+              }
+            }
+          }.padding(2).background(Color(rgb: 0xf0edea), in: Capsule())
+        }
+
+        // Ranked Smart Queue Cards
+        if pending.isEmpty {
+          Text("当前待拍板已全部清空")
+            .font(Theme.font(12)).foregroundStyle(Theme.muted)
+            .frame(maxWidth: .infinity).padding(.vertical, 22)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        } else {
+          ForEach(Array(pending.enumerated()), id: \.element.id) { idx, ep in
+            smartQueueCard(ep: ep, rank: idx + 1, allPending: pending)
+          }
+        }
+
+        // Auditable Silent-Triage Funnel
+        VStack(alignment: .leading, spacing: 8) {
+          Button {
+            desk.shieldOpen.toggle()
+          } label: {
+            HStack(spacing: 6) {
+              Circle().fill(Theme.green).frame(width: 7, height: 7)
+              Text(verbatim: "已静默消化 \(shielded) 项").font(Theme.font(12, .semibold))
+              Spacer()
+              Text(desk.shieldOpen ? "收起 ▾" : "核验 ▸").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            }.contentShape(Rectangle())
+          }
+          DeskFlowLayout(spacing: 5, lineSpacing: 5) {
+            if desk.mergedSaved > 0 { neutralPill("合并省 \(desk.mergedSaved)") }
+            neutralPill("完结 \(done.count)")
+            neutralPill("等待/推迟 \(watching.count)")
+          }
+          if desk.shieldOpen {
+            Divider()
+            if !watching.isEmpty {
+              Text("等待对方 / 已推迟 / 前置条件").font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted)
+              ForEach(watching) { ep in compactQueueRow(ep) }
+            }
+            if !done.isEmpty {
+              Text("今日已自动完结（SoR / WAL）").font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted).padding(.top, watching.isEmpty ? 0 : 4)
+              ForEach(done) { ep in compactQueueRow(ep) }
+            }
+          }
+        }
+        .padding(11)
+        .background(.white, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+
+        // Subtle Rule Proposal
+        if showTip, let mergedEp {
+          VStack(alignment: .leading, spacing: 6) {
+            HStack {
+              Text("规则提案 · 真实干跑").font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+              Spacer()
+              Button("忽略") { desk.ruleTipDismissed = true }
+                .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            }
+            Text(verbatim: "\(mergedEp.person) 有 \(mergedEp.mergedCount) 条同类聊天核对，是否用 Core 预览 7 天忽略规则干跑？")
+              .font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            Button {
+              drawer = .ruleEditor(itemId: mergedEp.primary.id)
+            } label: {
+              Text("预览 7 天干跑").font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
+                .padding(.horizontal, 10).frame(height: 24)
+                .background(Theme.purple, in: Capsule())
+            }
+          }
+          .padding(11)
+          .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(rgb: 0xccc8d8), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        }
+
+        // Rules manager & overlay reset footer
+        HStack {
+          Text("Core 忽略规则").font(Theme.font(12)).foregroundStyle(Theme.muted)
+          Spacer()
+          Button { drawer = .rulesManager } label: { Text(verbatim: "\(desk.rules.count) 条 · 管理") }
+            .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          Text("·").foregroundStyle(Theme.muted)
+          Button("重置叠加") { desk.resetOverlays() }
+            .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            .help("重置本地模拟叠加态（不影响 Core 真实数据）")
+        }.padding(.horizontal, 4).padding(.top, 2)
+      }.padding(12)
+    }.background(Color(rgb: 0xfbfafa))
+  }
+
+  private func smartQueueCard(ep: DeskEpisode, rank: Int, allPending: [DeskEpisode]) -> some View {
+    let active = ep.id == desk.selectedId
+    let intel = DeskProjection.intel(for: ep, allPending: allPending, mode: desk.sortMode, frozen: desk.frozen)
+    let toneColors: (Color, Color) = {
+      switch intel.tone {
+      case .purple: return (Theme.agent, Theme.purple)
+      case .green: return (Theme.green, Color(rgb: 0xe8f3ec))
+      case .warn: return (Color(rgb: 0x9a5b13), Color(rgb: 0xfef6e7))
+      case .neutral: return (Theme.muted, Color(rgb: 0xf4f4f4))
+      }
+    }()
+
+    return VStack(alignment: .leading, spacing: 7) {
+      HStack(spacing: 6) {
+        Text(verbatim: String(format: "%02d", rank))
+          .font(.system(size: 11.5, weight: .bold, design: .monospaced)).foregroundStyle(Theme.muted)
+        Text(verbatim: intel.signal)
+          .font(Theme.font(11.5, .semibold)).foregroundStyle(toneColors.0)
+          .padding(.horizontal, 8).padding(.vertical, 2)
+          .background(toneColors.1, in: Capsule()).lineLimit(1)
+        Spacer(minLength: 4)
+        Text(verbatim: ep.person).font(Theme.font(11.5)).foregroundStyle(Theme.muted).lineLimit(1)
+      }
+      Text(verbatim: ep.title).font(Theme.font(14, .bold)).lineLimit(2)
+      Text(verbatim: intel.why).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+      if ep.job?.status == .running {
+        ProgressView().controlSize(.small).frame(maxWidth: .infinity, alignment: .leading)
+      }
+      HStack {
+        Button {
+          handleQuickAction(intel.quickAction, episode: ep)
+        } label: {
+          HStack(spacing: 5) {
+            if case .dispatch(let w) = intel.quickAction {
+              DeskAssetAvatar(assetName: w.assetName, label: w.name, color: Theme.agent, size: 15)
+            }
+            Text(verbatim: intel.quickLabel).font(Theme.font(11.5, .semibold))
+          }
+          .padding(.horizontal, 10).frame(height: 25)
+          .foregroundStyle(intel.quickAction == .approve ? (desk.frozen ? Theme.muted : .white) : (isDispatch(intel.quickAction) ? Theme.agent : Theme.ink))
+          .background(intel.quickAction == .approve ? (desk.frozen ? Color(rgb: 0xf0f0f2) : Theme.ink) : .white, in: Capsule())
+          .overlay(Capsule().stroke(intel.quickAction == .approve ? .clear : (isDispatch(intel.quickAction) ? Theme.agent.opacity(0.32) : Theme.line), lineWidth: 1))
+        }.disabled(intel.quickAction == .approve && desk.frozen)
+        Spacer()
+        Text(verbatim: "\(ep.ageHours)h").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
+      }
+    }
+    .padding(12)
+    .background(active ? Color(rgb: 0xf4effe) : .white, in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(active ? Theme.agent : Theme.line, lineWidth: active ? 1.3 : 1))
+    .shadow(color: active ? Theme.agent.opacity(0.08) : .clear, radius: 8, y: 2)
+    .contentShape(RoundedRectangle(cornerRadius: 16))
+    .onTapGesture { desk.selectedId = ep.id }
+  }
+
+  private func isDispatch(_ a: DeskCardIntel.QuickAction) -> Bool {
+    if case .dispatch = a { return true }
+    return false
+  }
+
+  private func handleQuickAction(_ action: DeskCardIntel.QuickAction, episode: DeskEpisode) {
+    switch action {
+    case .dispatch(let w):
+      desk.selectedId = episode.id
+      desk.dispatch(worker: w, episodeId: episode.id, episodeTitle: episode.title)
+    case .openWorker(let w):
+      onOpenWorker?(w)
+    case .approve:
+      desk.selectedId = episode.id
+      desk.startApproveBuffer(for: episode)
+    case .watchPrerequisite(let fromId):
+      desk.addWatch(from: fromId, to: episode.id, kind: .watch)
+    }
+  }
+
+  private func compactQueueRow(_ ep: DeskEpisode) -> some View {
+    let active = ep.id == desk.selectedId
+    return Button {
+      desk.selectedId = ep.id
+    } label: {
+      HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: ep.title).font(Theme.font(12, .semibold)).lineLimit(1)
+          Text(verbatim: ep.tag).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
+        }
+        Spacer(minLength: 4)
+        Text(verbatim: ep.stageLabel)
+          .font(Theme.font(10.5, .semibold))
+          .foregroundStyle(ep.status == .done ? Theme.green : Theme.muted)
+          .padding(.horizontal, 7).padding(.vertical, 2)
+          .background(ep.status == .done ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf4f4f4), in: Capsule())
+      }
+      .padding(.horizontal, 8).padding(.vertical, 6)
+      .background(active ? Color(rgb: 0xf4effe) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+      .overlay(RoundedRectangle(cornerRadius: 10).stroke(active ? Theme.agent : .clear, lineWidth: 1))
+      .contentShape(Rectangle())
+    }
+  }
+
+  private func neutralPill(_ text: String) -> some View {
+    Text(verbatim: text).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+      .padding(.horizontal, 8).padding(.vertical, 2)
+      .background(Color(rgb: 0xf4f4f4), in: Capsule())
+  }
+
+  // MARK: - Unified Right Detail Workspace
+  @ViewBuilder private var detailPane: some View {
+    if let ep = desk.selectedEpisode {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          // Title & ownership
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+              Text(verbatim: ep.stageLabel)
+                .font(Theme.font(12, .semibold))
+                .foregroundStyle(ep.status == .pending ? Theme.agent : ep.status == .done ? Theme.green : Theme.muted)
+                .padding(.horizontal, 10).padding(.vertical, 3)
+                .background(ep.status == .pending ? Theme.purple : ep.status == .done ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf4f4f4), in: Capsule())
+              Text(verbatim: ep.ownerLabel).font(Theme.font(12)).foregroundStyle(Theme.muted)
+              ForEach(ep.subBadges, id: \.self) { b in neutralPill(b) }
+              if ep.isManualMerge {
+                Button("拆分合并") { desk.unmerge(ep.id) }
+                  .font(Theme.font(12)).foregroundStyle(Theme.muted)
+              }
+              Spacer()
+              Button("在空间画布中定位 →") { desk.jumpToCanvas(episodeId: ep.id) }
+                .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+            }
+            Text(verbatim: ep.title).font(Theme.font(22, .bold)).tracking(-0.3)
+          }
+
+          // Perception invalidation banner
+          if let stale = ep.staleReason {
+            HStack(spacing: 12) {
+              Text(verbatim: "感知联动保护 · \(stale)")
+                .font(Theme.font(12, .medium)).foregroundStyle(Color(rgb: 0x9a5b13))
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer()
+              let w = ep.suggestedWorker ?? .claude
+              Button("用新消息重跑 \(w.name)") {
+                desk.dispatch(worker: w, episodeId: ep.id, episodeTitle: ep.title)
+              }
+              .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+              .padding(.horizontal, 12).frame(height: 28)
+              .background(Color(rgb: 0x9a5b13), in: Capsule())
+            }
+            .padding(14)
+            .background(Color(rgb: 0xfef6e7), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(rgb: 0x9a5b13).opacity(0.28), lineWidth: 1))
+          }
+
+          // Living Wiki Summary
+          VStack(alignment: .leading, spacing: 9) {
+            HStack {
+              Text("活体百科 · 现状摘要").font(Theme.font(12, .bold))
+              Spacer()
+              Text("逐句绑定真实 Core 观测与消息锚点").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            }
+            ForEach(Array(ep.wiki.enumerated()), id: \.element.id) { idx, line in
+              DeskFlowLayout(spacing: 6, lineSpacing: 4) {
+                Text(verbatim: line.text).font(Theme.font(13.5)).fixedSize(horizontal: false, vertical: true)
+                if let item = line.item, let entry = line.entry, let obs = line.observationRef {
+                  Button("[\(idx + 1)] \(line.refLabel)") {
+                    drawer = .observation(item: item, entry: entry, ref: obs)
+                  }.modifier(DeskRefButtonStyle())
+                } else if let item = line.item, let msg = line.messageRef {
+                  Button("[\(idx + 1)] \(line.refLabel)") {
+                    drawer = .message(item: item, ref: msg)
+                  }.modifier(DeskRefButtonStyle())
+                } else {
+                  Text(verbatim: "[\(idx + 1)] \(line.refLabel)").modifier(DeskRefButtonStyle())
+                }
+              }
+            }
+          }
+          .padding(16)
+          .background(Color(rgb: 0xf5f5f7), in: RoundedRectangle(cornerRadius: 16))
+          .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+
+          if ep.status == .pending {
+            delegationCard(ep)
+            if let segments = ep.draftSegments {
+              ghostDraftCard(ep, segments: segments)
+            }
+          } else {
+            settledStatusCard(ep)
+          }
+
+          // Progress & Handoff Timeline
+          VStack(alignment: .leading, spacing: 11) {
+            HStack {
+              Text(verbatim: "进展与交接（\(ep.timeline.count)）").font(Theme.font(12, .bold))
+              Spacer()
+              Text("来源真实 Core obligation_history").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            }
+            VStack(alignment: .leading, spacing: 14) {
+              ForEach(ep.timeline) { row in
+                HStack(alignment: .top, spacing: 12) {
+                  Circle().stroke(Theme.agent, lineWidth: 2).background(Circle().fill(.white))
+                    .frame(width: 9, height: 9).padding(.top, 4)
+                  VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                      Text(verbatim: DeskProjection.shortTime(row.at))
+                        .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
+                      Text(verbatim: row.actor).font(Theme.font(12, .semibold))
+                      neutralPill(row.kind)
+                      if let item = row.item, let entry = row.entry, let obs = row.observationRef {
+                        Button("查看业务查证") { drawer = .observation(item: item, entry: entry, ref: obs) }
+                          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+                      }
+                      if let item = row.item, let msg = row.messageRef {
+                        Button("查看原对话") { drawer = .message(item: item, ref: msg) }
+                          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+                      }
+                    }
+                    Text(verbatim: row.text).font(Theme.font(13.5)).textSelection(.enabled)
+                      .fixedSize(horizontal: false, vertical: true)
+                  }
+                }
+              }
+            }
+            .padding(.leading, 4)
+            .overlay(alignment: .leading) {
+              Rectangle().fill(Theme.line).frame(width: 2).padding(.leading, 7.5).padding(.vertical, 6)
+            }
+          }
+        }
+        .frame(maxWidth: 740, alignment: .leading)
+        .padding(.horizontal, 26).padding(.vertical, 22)
+        .frame(maxWidth: .infinity, alignment: .center)
+      }
+    } else if desk.loading {
+      ProgressView("正在读取本机 Core…").controlSize(.small)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      Text("暂无选中事态").font(Theme.font(14)).foregroundStyle(Theme.muted)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+
+  private func delegationCard(_ ep: DeskEpisode) -> some View {
+    VStack(alignment: .leading, spacing: 11) {
+      HStack {
+        Text("① 执行与委派（谁来做 · 在哪做）").font(Theme.font(12, .bold))
+        Spacer()
+        Text("阶段 1 模拟只读 Worker · 产出自动回填草稿").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+      }
+      DeskFlowLayout(spacing: 8, lineSpacing: 8) {
+        ForEach(DeskWorker.allCases) { worker in
+          let rec = ep.suggestedWorker == worker
+          Button {
+            desk.dispatch(worker: worker, episodeId: ep.id, episodeTitle: ep.title)
+          } label: {
+            HStack(spacing: 6) {
+              DeskAssetAvatar(assetName: worker.assetName, label: worker.name, color: Theme.agent, size: 18)
+              Text(verbatim: "交给 \(worker.name)\(rec ? "（推荐）" : "")")
+                .font(Theme.font(12, rec ? .semibold : .medium))
+            }
+            .foregroundStyle(rec ? Theme.agent : Theme.ink)
+            .padding(.horizontal, 11).frame(height: 30)
+            .background(rec ? Theme.purple : .white, in: Capsule())
+            .overlay(Capsule().stroke(rec ? Theme.agent.opacity(0.32) : Theme.line, lineWidth: 1))
+          }
+        }
+        if let ext = ep.externalLink {
+          Button {
+            drawer = .externalHint(title: ext.label, note: ext.note)
+          } label: {
+            Text(verbatim: ext.label).font(Theme.font(12, .semibold)).foregroundStyle(.white)
+              .padding(.horizontal, 12).frame(height: 30)
+              .background(Theme.ink, in: Capsule())
+          }
+        }
+      }
+      if let job = ep.job {
+        VStack(alignment: .leading, spacing: 7) {
+          HStack(spacing: 8) {
+            DeskAssetAvatar(assetName: job.worker.assetName, label: job.worker.name, color: Theme.agent, size: 20)
+            Text(verbatim: job.summary).font(Theme.font(12, .semibold)).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            if let onOpenWorker {
+              Button("打开执行会话 →") { onOpenWorker(job.worker) }
+                .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+            }
+          }
+          if job.status == .running {
+            ProgressView().controlSize(.small)
+          }
+          ForEach(job.bullets, id: \.self) { b in
+            Text(verbatim: "• \(b)").font(Theme.font(12)).foregroundStyle(Theme.muted)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        .padding(12)
+        .background(job.status == .stale ? Color(rgb: 0xfef6e7) : Color(rgb: 0xf4effe), in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke((job.status == .stale ? Color(rgb: 0x9a5b13) : Theme.agent).opacity(0.24), lineWidth: 1))
+      } else {
+        Text("点击上方推荐 Agent 即可启动只读备料；完整日志归档在左侧对应 Agent 会话中。")
+          .font(Theme.font(12)).foregroundStyle(Theme.muted)
+      }
+    }
+    .padding(16)
+    .background(.white, in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+  }
+
+  private func ghostDraftCard(_ ep: DeskEpisode, segments: [DeskDraftSegment]) -> some View {
+    let citations = segments.compactMap(\.citation)
+    let activeCite = citations.first(where: { $0.id == activeCiteId })
+    let canSend = !desk.frozen && ep.staleReason == nil
+
+    return VStack(alignment: .leading, spacing: 11) {
+      // Single-line crisp header
+      HStack(spacing: 8) {
+        Text("② 幽灵草稿").font(Theme.font(12, .bold)).fixedSize()
+        Text(verbatim: ep.targetLabel).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
+        Spacer(minLength: 6)
+        Text("点击虚线核对或修订依据").font(Theme.font(11.5)).foregroundStyle(Theme.muted).fixedSize()
+      }
+
+      if editingCustom {
+        TextEditor(text: $customDraftBuffer)
+          .font(Theme.font(14))
+          .frame(minHeight: 72, maxHeight: 110)
+          .padding(10)
+          .background(.white, in: RoundedRectangle(cornerRadius: 16))
+          .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.ink, lineWidth: 1.15))
+          .onChange(of: customDraftBuffer) { val in
+            desk.setCustomDraft(val, for: ep.id, feedback: ep.feedback)
+          }
+      } else {
+        VStack(alignment: .leading, spacing: 9) {
+          styledDraftText(segments)
+            .font(Theme.font(14)).lineSpacing(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .opacity(ep.staleReason == nil ? 1 : 0.5)
+          if !citations.isEmpty {
+            DeskFlowLayout(spacing: 6, lineSpacing: 5) {
+              ForEach(citations) { cite in
+                let isSel = activeCiteId == cite.id
+                Button {
+                  activeCiteId = isSel ? nil : cite.id
+                } label: {
+                  HStack(spacing: 4) {
+                    Image(systemName: cite.knowledge != nil ? "doc.text" : "checkmark.seal")
+                      .font(.system(size: 10))
+                    Text(verbatim: "\(cite.kind) · \(cite.label)").font(Theme.font(11.5, .medium))
+                  }
+                  .foregroundStyle(Theme.agent)
+                  .padding(.horizontal, 8).padding(.vertical, 3)
+                  .background(Theme.agent.opacity(isSel ? 0.2 : 0.09), in: RoundedRectangle(cornerRadius: 6))
+                  .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.agent, style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                }
+              }
+              Button("手工编辑") {
+                customDraftBuffer = ep.plainDraftText
+                editingCustom = true
+                desk.setCustomDraft(customDraftBuffer, for: ep.id)
+              }.font(Theme.font(11.5)).foregroundStyle(Theme.muted).padding(.horizontal, 6)
+            }
+          }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.ink, lineWidth: 1.15))
+      }
+
+      if let cite = activeCite {
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: "\(cite.kind) · \(cite.label)").font(Theme.font(12, .semibold))
+            Text(verbatim: cite.detail).font(Theme.font(12)).foregroundStyle(Theme.muted)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          Spacer()
+          if let kw = cite.knowledge, kw.canEdit {
+            let nextH = Int(kw.hours) == 48 ? 72 : 48
+            Button("真实修订为 \(nextH) 小时") {
+              activeCiteId = nil
+              Task { await desk.reviseKnowledge(kw, hours: nextH, episodeId: ep.id) }
+            }
+            .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 12).frame(height: 28)
+            .background(Theme.agent, in: Capsule())
+          }
+          if let item = cite.obligationItem, let entry = cite.historyEntry, let obs = cite.observationRef {
+            Button("查看业务查证") { drawer = .observation(item: item, entry: entry, ref: obs) }
+              .font(Theme.font(12, .medium)).padding(.horizontal, 10).frame(height: 28)
+              .background(.white, in: Capsule()).overlay(Capsule().stroke(Theme.line, lineWidth: 1))
+          }
+          if let item = cite.obligationItem, let msg = cite.messageRef {
+            Button("定位原消息") { drawer = .message(item: item, ref: msg) }
+              .font(Theme.font(12, .medium)).padding(.horizontal, 10).frame(height: 28)
+              .background(.white, in: Capsule()).overlay(Capsule().stroke(Theme.line, lineWidth: 1))
+          }
+        }
+        .padding(11)
+        .background(Color(rgb: 0xf4effe), in: RoundedRectangle(cornerRadius: 12))
+      }
+
+      if let fb = ep.feedback {
+        Text(verbatim: fb).font(Theme.font(12, .semibold)).foregroundStyle(Theme.green)
+      }
+
+      // Inline rewrite strip
+      HStack(spacing: 7) {
+        TextField("吩咐改稿，如「语气更温和」", text: $inlinePrompt)
+          .textFieldStyle(.plain).font(Theme.font(12))
+          .padding(.horizontal, 12).frame(height: 30)
+          .overlay(Capsule().stroke(Theme.line, lineWidth: 1))
+          .onSubmit {
+            let cmd = inlinePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cmd.isEmpty else { return }
+            let short = ep.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? ep.title
+            desk.setCustomDraft("（按「\(cmd)」调整）\(ep.person)，关于「\(short)」我已核对最新状态，稍后同步明确结论。", for: ep.id, feedback: "已按「\(cmd)」原地改稿。")
+            inlinePrompt = ""
+          }
+        Button("语气更温和") {
+          let short = ep.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? ep.title
+          desk.setCustomDraft("\(ep.person)辛苦！关于「\(short)」我这边已核对最新进展，稍后同步你确认结论～", for: ep.id, feedback: "Personal Agent 已按「语气更温和」原地改稿。")
+        }.modifier(DeskPillStyle())
+        Button("压成一句话") {
+          let short = ep.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? ep.title
+          desk.setCustomDraft("收到，\(short) 我已安排核查，稍后同步结论。", for: ep.id, feedback: "Personal Agent 已按「压成一句话」原地改稿。")
+        }.modifier(DeskPillStyle())
+        if editingCustom {
+          Button("恢复引用版") {
+            desk.setCustomDraft(nil, for: ep.id)
+          }.modifier(DeskPillStyle())
+        }
+      }
+
+      Divider()
+
+      // Primary decision actions
+      HStack(spacing: 8) {
+        Button {
+          desk.startApproveBuffer(for: ep)
+        } label: {
+          Text(ep.staleReason != nil ? "上下文已过期 · 请先重跑" : "批准外发 ⌘↵")
+            .font(Theme.font(12, .semibold))
+            .foregroundStyle(canSend ? .white : Theme.muted)
+            .padding(.horizontal, 15).frame(height: 32)
+            .background(canSend ? Theme.ink : Color(rgb: 0xf0f0f2), in: Capsule())
+        }
+        .disabled(!canSend)
+        .keyboardShortcut(.return, modifiers: .command)
+
+        Menu {
+          Button("1 小时后提醒（Core）") { Task { await desk.applyCoreSnooze(ep, choice: .hour, label: "推迟 1 小时") } }
+          Button("明早 09:30（Core）") { Task { await desk.applyCoreSnooze(ep, choice: .tomorrow, label: "推迟至明早 09:30") } }
+          Button("等这件事办结（Core）") { Task { await desk.applyCoreSnooze(ep, choice: .completion, label: "等办结再唤醒") } }
+          ForEach(ep.primary.offeredReplies) { target in
+            Button("等回复：\(target.label)") {
+              Task { await desk.applyCoreSnooze(ep, choice: .reply(target.token), label: "等\(target.label)回复") }
+            }
+          }
+          Divider()
+          Button("收进今晚晚报") { Task { await desk.deferToEvening(ep) } }
+        } label: {
+          HStack(spacing: 4) {
+            Text("推迟（写 Core）")
+            Image(systemName: "chevron.down").font(.system(size: 9))
+          }
+          .font(Theme.font(12, .medium)).foregroundStyle(Theme.ink)
+          .padding(.horizontal, 12).frame(height: 32)
+          .background(Color(rgb: 0xf4f4f4), in: Capsule())
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+
+        Button("以后这类不用管…") {
+          drawer = .ruleEditor(itemId: ep.primary.id)
+        }
+        .font(Theme.font(12, .medium)).foregroundStyle(Theme.muted)
+        .padding(.horizontal, 12).frame(height: 32)
+        .background(Color(rgb: 0xf4f4f4), in: Capsule())
+
+        Spacer()
+        Text("5s 撤回 · 仅落本地 WAL").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+      }
+    }
+    .padding(16)
+    .background(.white, in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+    .shadow(color: .black.opacity(0.035), radius: 10, y: 2)
+  }
+
+  private func styledDraftText(_ segments: [DeskDraftSegment]) -> Text {
+    segments.reduce(Text("")) { acc, seg in
+      if seg.citation != nil {
+        return acc + Text(verbatim: seg.text).foregroundColor(Theme.agent).underline(true, pattern: .dash, color: Theme.agent)
+      }
+      return acc + Text(verbatim: seg.text)
+    }
+  }
+
+  private func settledStatusCard(_ ep: DeskEpisode) -> some View {
+    let summary: String
+    if let blocker = ep.blockedBy {
+      summary = "条件 Watch 生效中：等待「\(blocker.title)」完结后自动唤醒。"
+    } else if let wal = ep.walReceipt {
+      summary = "已于 \(DeskProjection.shortTime(wal.recordedAt)) 登记本地演示 WAL（幂等键 \(wal.idempotencyKey.prefix(8))，未真发飞书）。"
+    } else if ep.coreBucket == .snoozed {
+      summary = "已在 Core 真实推迟（\(ep.tag)）。"
+    } else if ep.status == .done {
+      summary = "已由记录系统实查确认完结并归入简报。"
+    } else {
+      summary = "Core 正在静默盯盘，到期前不打扰。"
+    }
+    let canUndo = DeskProjection.parseISO(ep.primary.undoUntil).map { $0 > Date() } ?? false
+
+    return HStack(spacing: 10) {
+      Text(verbatim: summary).font(Theme.font(12)).foregroundStyle(Theme.muted)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer()
+      if canUndo {
+        Button("撤销推迟（Core）") { Task { await desk.applyCoreAction(ep, choice: .undo) } }
+          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          .padding(.horizontal, 11).frame(height: 28).background(Theme.purple, in: Capsule())
+      }
+      if ep.coreBucket == .snoozed {
+        Button("立即恢复（Core）") { Task { await desk.applyCoreAction(ep, choice: .resume) } }
+          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 11).frame(height: 28).background(Theme.ink, in: Capsule())
+      }
+      if ep.blockedBy != nil {
+        Button("解除前置 Watch") { desk.removeWatch(to: ep.id) }.modifier(DeskPillStyle())
+      }
+      if ep.walReceipt != nil {
+        Button("撤回演示 WAL") { desk.reopenWal(for: ep.id) }.modifier(DeskPillStyle())
+      }
+    }
+    .padding(14)
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+  }
+
+  // MARK: - Slide-over Inspector Drawer (reusing tested PachatClient views!)
+  private func inspectorDrawer(_ content: DeskDrawerContent) -> some View {
+    let title: String = {
+      switch content {
+      case .observation: return "业务查证"
+      case .message: return "消息原文"
+      case .knowledge: return "知识详情"
+      case .ruleEditor: return "新建忽略规则"
+      case .rulesManager: return "本机 Core 忽略规则"
+      case .ruleDetail: return "规则详情"
+      case .externalHint: return "外部系统亲办"
+      }
+    }()
+
+    return ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        HStack {
+          Text(title).font(Theme.font(15, .bold))
+          Spacer()
+          Button {
+            if case .ruleDetail = content { drawer = .rulesManager }
+            else { drawer = nil }
+          } label: {
+            Image(systemName: { if case .ruleDetail = content { return "chevron.backward" } else { return "xmark" } }())
+              .font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30)
+          }.keyboardShortcut(.cancelAction)
+        }
+        switch content {
+        case .observation(let item, let entry, let ref):
+          ObservationInspector(ref: ref, subject: .obligation(item, entry), api: desk.api, english: english) {
+            drawer = nil
+            await desk.refresh()
+          }.id(ref)
+        case .message(let item, let ref):
+          LedgerMessageInspector(api: desk.api, item: item, ref: ref, english: english, row: sourceRow)
+            .id(item.id + "/" + ref)
+        case .knowledge(let ref):
+          KnowledgeInspector(ref, api: desk.api, english: english).id(ref)
+        case .ruleEditor(let itemId):
+          IgnoreRuleEditor(api: desk.api, item: itemId, english: english, messageSize: 13.5) { _ in
+            drawer = nil
+            Task { await desk.refresh() }
+          }.id(itemId)
+        case .rulesManager:
+          if desk.rules.isEmpty {
+            Text("暂无已启用规则。可在事态中点「以后这类不用管…」或在画布拖入忽略槽创建。")
+              .font(Theme.font(12.5)).foregroundStyle(Theme.muted)
+          } else {
+            ForEach(desk.rules) { rule in
+              Button {
+                drawer = .ruleDetail(id: rule.id)
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: rule.description).font(Theme.font(13, .semibold)).multilineTextAlignment(.leading)
+                    Text(verbatim: (rule.status == "active" ? "生效中" : "已停用") + " · 已忽略 \(rule.effects) 项")
+                      .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+                  }
+                  Spacer()
+                  Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                }
+                .padding(11).background(.white, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+              }
+            }
+          }
+        case .ruleDetail(let id):
+          RuleDetailView(api: desk.api, id: id, english: english, messageSize: 13.5) {
+            Task {
+              await desk.refresh()
+              if !desk.rules.contains(where: { $0.id == id }) { drawer = .rulesManager }
+            }
+          }.id(id)
+        case .externalHint(let heading, let note):
+          Text(verbatim: heading).font(Theme.font(14, .semibold))
+          Text(verbatim: note).font(Theme.font(13)).foregroundStyle(Theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+    }.frame(width: 340)
+      .background { Color(rgb: 0xfbfbfc).shadow(color: Color(rgb: 0x1e1446).opacity(0.1), radius: 16, x: -5) }
+      .overlay(alignment: .leading) { Rectangle().fill(Theme.line).frame(width: 1) }
+  }
+}
+
+private struct DeskRefButtonStyle: ViewModifier {
+  func body(content: Content) -> some View {
+    content.font(.system(size: 11.5, design: .monospaced))
+      .foregroundStyle(Theme.agent)
+      .padding(.horizontal, 6).padding(.vertical, 2)
+      .background(Theme.purple, in: RoundedRectangle(cornerRadius: 6))
+  }
+}
+
+struct DeskPillStyle: ViewModifier {
+  func body(content: Content) -> some View {
+    content.font(Theme.font(12, .medium)).foregroundStyle(Theme.ink)
+      .padding(.horizontal, 11).frame(height: 30)
+      .background(Color(rgb: 0xf4f4f4), in: Capsule())
+  }
+}
+
+struct DeskStopButton: View {
+  @ObservedObject var desk: DeskStore
+  var body: some View {
+    Button {
+      desk.setFrozen(!desk.frozen)
+    } label: {
+      HStack(spacing: 5) {
+        Circle().fill(desk.frozen ? .white : Color(rgb: 0xc0352b)).frame(width: 7, height: 7)
+        Text(desk.frozen ? "已冻结" : "Stop").font(Theme.font(12, .semibold))
+      }
+      .foregroundStyle(desk.frozen ? .white : Theme.ink)
+      .padding(.horizontal, 12).frame(height: 30)
+      .background(desk.frozen ? Color(rgb: 0xc0352b) : Color(rgb: 0xf4f4f4), in: Capsule())
+    }.help("紧急冻结全部待发外发意图")
+  }
+}
+
+struct DeskPrivacyButton: View {
+  @ObservedObject var desk: DeskStore
+  var body: some View {
+    Button {
+      desk.privacyMasked.toggle()
+    } label: {
+      Image(systemName: desk.privacyMasked ? "eye.slash" : "eye")
+        .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.muted)
+        .frame(width: 30, height: 30).background(Color(rgb: 0xf4f4f4), in: Circle())
+    }.help("手动隐私遮罩（默认窗口失焦保留画面）")
+  }
+}
+
+struct DeskFrozenBanner: View {
+  @ObservedObject var desk: DeskStore
+  var body: some View {
+    HStack {
+      Text("外发门禁已由 Stop 冻结。全部 5 秒缓冲队列已取消，仅保留只读查证、本地执行与改稿。")
+        .font(Theme.font(12, .medium)).foregroundStyle(Color(rgb: 0xc0352b))
+      Spacer()
+      Button("恢复放行") { desk.setFrozen(false) }
+        .font(Theme.font(12, .semibold)).foregroundStyle(Color(rgb: 0xc0352b))
+        .padding(.horizontal, 11).frame(height: 24)
+        .overlay(Capsule().stroke(Color(rgb: 0xc0352b), lineWidth: 1))
+    }
+    .padding(.horizontal, 18).padding(.vertical, 8)
+    .background(Color(rgb: 0xfdeeed))
+    .overlay(alignment: .bottom) { Rectangle().fill(Color(rgb: 0xc0352b).opacity(0.22)).frame(height: 1) }
+  }
+}
+
+struct DeskPrivacyOverlay: View {
+  @ObservedObject var desk: DeskStore
+  var body: some View {
+    ZStack {
+      Color.white.opacity(0.65)
+      VStack(spacing: 12) {
+        Text("隐私遮罩已开启").font(Theme.font(15, .bold))
+        Text("窗口失焦时默认保留画面便于多屏对照。仅在锁屏、休眠或手动点击隐私按钮时遮罩。")
+          .font(Theme.font(12.5)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+        Button("恢复显示") { desk.privacyMasked = false }
+          .font(Theme.font(12.5, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 18).frame(height: 32)
+          .background(Theme.ink, in: Capsule())
+      }
+      .padding(24).frame(maxWidth: 340)
+      .background(.white, in: RoundedRectangle(cornerRadius: 18))
+      .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.line, lineWidth: 1))
+      .shadow(color: .black.opacity(0.12), radius: 22, y: 8)
+    }
+  }
+}
+
+struct DeskUndoToast: View {
+  let undo: DeskPendingUndo
+  let progress: Double
+  let onUndo: () -> Void
+  var body: some View {
+    let leftSec = max(1, Int(ceil(progress * undo.duration)))
+    VStack(spacing: 8) {
+      HStack(spacing: 12) {
+        Text(verbatim: "\(undo.text)（\(leftSec)s）").font(Theme.font(12, .semibold))
+        Spacer(minLength: 8)
+        Button("撤回", action: onUndo)
+          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 12).frame(height: 26)
+          .background(Theme.ink, in: Capsule())
+      }
+      GeometryReader { geo in
+        ZStack(alignment: .leading) {
+          Capsule().fill(Color.black.opacity(0.08))
+          Capsule().fill(Theme.agent).frame(width: max(0, geo.size.width * progress))
+        }
+      }.frame(height: 4)
+    }
+    .padding(.horizontal, 15).padding(.vertical, 12)
+    .frame(width: 340)
+    .background(.white, in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+    .shadow(color: .black.opacity(0.14), radius: 20, y: 8)
+  }
+}
