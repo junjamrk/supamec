@@ -43,6 +43,8 @@ export interface WatchInput {
   asOf: number
   // K1 returns only authorized and accepted revisions available for this reader at this instant.
   snooze?: {ref:string,waitUntil:number|null,replyProof?:string} | undefined
+  // An owner rule already ignored the item this Watch follows. Recorded effects never lapse when the rule is disabled.
+  ignored?: {ref:string,description:string} | undefined
   claims: readonly WatchClaim[]
   observation: SourceSnapshot | null
   policy: { version: string, privateEnabled: boolean, quietUntil?: number, digestOnly?: boolean }
@@ -95,6 +97,10 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
     if (!evidenceRefs.includes(ref)) evidenceRefs.push(ref)
   }
   if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', watch.chatBinding && observation.measures.merged===true?'已核验到同一请求，沿用原事项的提醒。':'来源记录显示关注事项已关闭。')
+  if (input.ignored) {
+    evidenceRefs.push(input.ignored.ref)
+    return decision('silent', '本人规则「' + input.ignored.description + '」已忽略此事项，不再提醒。')
+  }
   if (visible && input.snooze) {
     evidenceRefs.push(input.snooze.ref)
     if(input.snooze.replyProof)evidenceRefs.push(input.snooze.replyProof)

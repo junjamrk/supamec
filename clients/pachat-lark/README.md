@@ -137,3 +137,20 @@ PACHAT_APPROVAL_LEDGER_GALLERY="$GALLERY_BUILD/Pachat Core.app/Contents/MacOS/Pa
 PACHAT_APPROVAL_LEDGER_PICTURES="$PICTURES" \
 node --test --test-name-pattern='keeps the original private proof' core/test/lark-approval.test.ts
 ```
+
+### 以后这类不用管
+
+在事项账本打开一条待处理事项，点「以后这类不用管…」。原右栏会列出候选条件，并按最近 7 天干跑。勾选或取消条件后重新干跑，此前的确认清空。有待处理事项会被一并忽略时，需逐条勾选才能点「启用规则」。启用后账本分组下方出现「我的规则」。规则详情列出被忽略的事项及原因（启用时确认／规则启用后出现）。停用或删除后不再忽略新事项，已忽略的保持原样。规则只作用于起点事项所在的项目，启用时已存在但未确认的事项不受影响。
+
+原生走查用合成的两人单聊和 48 小时请求约定，从同一 Core 的 HTTP 接口完成启用、查看和停用，再回读规则状态：
+
+```bash
+mkdir -p "$PICTURES" "$REPORTS"
+PACHAT_RULE_GALLERY="$GALLERY_BUILD/Pachat Core.app/Contents/MacOS/PachatCore" \
+PACHAT_RULE_PICTURES="$PICTURES" PACHAT_RULE_REPORTS="$REPORTS" \
+node --test core/test/ignore-rules-host.test.ts
+```
+
+截图为 `rule-{draft,confirm,enabled,detail,detail-compact,disabled}.png`。`ignore-rule.json` 记录干跑写入数、过期 proof 与漏确认的状态码、启用时和入库时忽略的项数，以及第 48、100 小时的提醒数。`ignore-rule-control.json` 是无规则对照，`ignore-rule-native.json` 是原生窗口点击后的回读。
+
+做普通聊天像素对照时，原版窗口与 gallery 共用 `local.pachat.core.gallery` 的草稿存储。先运行 `defaults delete local.pachat.core.gallery conversationDrafts.v1`，再生成 `original-chat.png`，避免把上一次走查留下的草稿算进差异。

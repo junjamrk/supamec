@@ -542,7 +542,7 @@ type Settings = {
 | 004 | D5 | `settings(key 主键, data, recorded_at)`；`episodes` 增加 (stream, to) 索引 |
 | 005 | E1 | `outbound_intents` 增加 (state, occurred_at) 索引与 obligation 列 |
 | 006 | E2 | `push_log` 按 owner 和稳定通知 ID/游标分页；持久化 decisionId、可选 obligationId、渠道、级别和去重键 |
-| 007 | E3 | `rule_matches(rule_id, obligation_id, occurred_at)`，记录规则作用过哪些义务 |
+| 007 | E3 | 已实现为 `024-ignore-rules`（依赖 017）。`ignore_rules` 保存版本、状态和规范谓词，删除只隐藏；`ignore_rule_baseline` 记录启用时该项目已知的全部事项 ID；`ignore_rule_effects` 以 (owner, item) 为主键，只记首个作用；`ignore_rule_requests` 按 requestId 保存回执，用于重放 |
 | 008 | K1 | `knowledge_claims` 主键 (id,revision)，记录有效时间与记录时间；`claim_sources` 关联不可变工件 / 事件 / 观测引用；按 owner、scope、subject、recorded_at 检索 |
 | 009 | W1 | `watches`、`watch_dependencies`、`wake_jobs` 和 `decisions`；按待重查时刻、依赖实体或知识版本查找；每条触发版本与关注版本生成唯一工作键，Decision 保留其输入引用 |
 
@@ -1671,33 +1671,38 @@ flowchart LR
 ### 17.2 规则的形状
 
 ```ts
-type Predicate =
-  | { all: Predicate[] } | { any: Predicate[] } | { not: Predicate }
-  | { field: 'category' | 'counterparty' | 'conversation' | 'recognizer' | 'entityType' | 'title';
-      op: 'eq' | 'in' | 'contains'; value: string | string[] }
+type Leaf =
+  | { field: RuleField; op: 'eq' | 'contains'; value: string; scope?: 'any' | 'all' }
+  | { field: RuleField; op: 'in'; value: string[]; scope?: 'any' | 'all' }
+type RuleField = 'category' | 'counterparty' | 'conversation' | 'recognizer' | 'entityType' | 'title'
+type Predicate = Leaf | { all: Predicate[] } | { any: Predicate[] } | { not: Predicate }
 
-type Rule = {
-  id: string
-  description: string        // 可读描述，经第 12 节校验
-  predicate: Predicate
-  effect: 'ignore'           // P1 只有这一种效果
-  examples: string[]         // 触发它的义务 id
-  origin: { obligation: string; at: string }
-  enabled: boolean
+type RuleView = {
+  id: string                 // 'rule_' + sha256([owner, requestId]) 前 24 位
+  version: number            // 每次停用或删除加 1，作为比较并交换的基线
+  status: 'active' | 'disabled'
+  project: string            // 一条规则只属于一个项目
+  description: string        // Core 按谓词和可见标签生成，≤ 200 字
+  predicate: Predicate       // 规范化后的谓词
+  origin: string             // 触发它的事项 id
+  activatedAt: number
+  updatedAt: number
+  effects: number            // 这条规则忽略过的事项数
 }
 ```
 
-条件是数据，不是代码。字符串匹配只有 contains，不支持正则，避免灾难性回溯。
+条件是数据，不是代码。字符串匹配只有 contains，不支持正则，避免灾难性回溯。谓词深度 ≤ 5、节点 ≤ 16、每组 ≤ 8 项、`in` ≤ 10 个值、单值 ≤ 128 字。求值采用三值逻辑：事项缺少某个字段时该条件为「未知」，只有结果确定为真才命中，干跑单独计数未知项。规则只看得到事项的类别、来源、业务类型、对方、会话和标题。对方与会话以不透明引用匹配，名字只用于描述。
 
 ### 17.3 流程
 
-1. 我在某条义务上点「以后这类不用管」。
-2. 模型拿到这条义务、它的信号，以及 5 条相似的义务，提出一个谓词和一句描述。
-3. 校验谓词。字段必须存在，值不能为空，命中的义务不能超过全部义务的一半。
-4. 干跑。开发时在 gold 回放包上跑，正式运行时在最近 7 天的数据上跑。结果分两组，一组是本来就已忽略或已了结的（预期命中），另一组是当前待处理的（波及项）。
-5. UI 显示干跑结果。我可以用简单的表单改条件，改完重新干跑。有波及项时，我必须逐条勾选确认才能启用。
-6. 启用。之后新建的义务命中就直接 ignored，证据是规则 id。启用时我勾选过的波及项转为 ignored。所有作用记录写进 `rule_matches`。
-7. 停用。之后不再作用。已经忽略的保持原样，设置页提供「恢复这些」的列表。删除等于停用加隐藏。
+1. 我在某条待处理事项上点「以后这类不用管」。
+2. Core 按这条事项及同项目可见事项给出候选条件：来源、业务类型、类别默认勾选；对方在同类事项中出现过才默认勾选；会话和标题只作可选项。当前实现是确定性的提案，模型提案待 Q3 确定端点后接入。
+3. 校验谓词。字段和形状按 §17.2，值不能为空。干跑的 7 天样本不少于 4 项时，命中不能超过一半（`over_half`）；起点事项本身必须命中（`example_missing`）。样本少于 4 项只提示「结果仅供参考」。
+4. 干跑。开发时在 gold 回放包上跑，正式运行时在最近 7 天的数据上跑，起点事项总是计入。结果分两组：已了结或已忽略的为预期命中，当前待处理的为波及项。干跑不写任何表，返回的 proof 绑定本人、项目、起点、规范谓词、窗口内每项的版本和状态，以及项目全部已知事项 ID。
+5. UI 在原事项右栏显示干跑结果。勾选或取消条件后重新干跑并清空确认。有波及项时，我必须逐条勾选确认才能启用。
+6. 启用。Core 在同一事务内重算干跑：proof 不一致时返回 409，确认集合必须与波及项完全相同。启用时该项目已知的全部事项 ID（含本人当前看不到的）写入基线，规则不追溯基线里未经确认的事项。之后新出现并命中的事项在创建事务内即被忽略：业务责任在 `Responsibilities.record` 内，聊天请求在 ChatWorker 建根时。账本读取时再补应用一次作为兜底。Watch 只读取已有作用，命中时决定为 silent，证据为 `rule/<id>@<version>`。被忽略的事项在状态历史中写明「本人规则「…」忽略了这项」。同一 requestId 重放返回原回执，载荷不同时返回 409。
+7. 停用。停用前先把规则生效期间已出现、尚未读取的命中项补记为忽略，然后不再作用。已忽略的保持原样，每项只保留首个作用，停用或删除后仍能说出原规则。删除等于停用加隐藏。不支持重新启用，需要时新建一条。「恢复这些」的列表尚未实现。
+8. 停用和删除都以 requestId 和 baseVersion 比较并交换，版本过期返回 409；主机时钟早于上次规则变更时同样拒绝写入。
 
 
 ## 18. 本地 API
@@ -1737,16 +1742,17 @@ Core 依据当前 owner、账号、知识作用域和受众过滤返回的记录
 | POST | `/api/intents/:key/discard` | 放弃草稿 | E1 |
 | POST | `/api/intents/:key/resolve` | 本人处置 unknown，可标为已发送、另建意图重发或放弃 | E1 |
 | POST | `/api/stop` | `{ on: boolean }`，设置或解除持久化的外发冻结 | E1 |
-| GET | `/api/rules` | 规则列表 | E3 |
+| GET | `/api/rules` | 本人未删除的规则，按启用时间倒序，含各自已忽略的事项数 | E3 已接入 |
 | GET | `/api/notifications?after=` | 按当前 owner 和稳定游标分页取私人提醒，含通知 ID、decisionId 和可选 obligationId；用于恢复完全退出期间错过的提示 | E2 |
 | GET | `/api/notifications/events` | 同一回环地址和本人令牌。建立订阅后发送 `ready`，提交新回执后发送 `inbox.changed`；两个事件的数据字段均为空 | U3 |
 | GET | `/api/account/chats` | 按启动配置的飞书用户身份取一页群聊／单聊，按最近活跃排列。返回仅供该账号使用的会话范围、授权代次和下一页游标 | D5、U1 |
 | GET | `/api/account/chats/:id/messages` | 在同一授权代次内取最新或较早的历史。Core 按官方接口返回的会话、发送者、撤回及编辑标记投影；客户端显示文本和媒体类型占位 | D5、U1 |
 | GET | `/api/notifications/:id` | 用编码后的完整通知 ID 定位。按当前 owner 和来源权限复核，随后由判断接口复核 Decision | U3 |
-| POST | `/api/rules/propose` | 由一条义务提出规则，返回可读描述与触发例子 | E3 |
-| POST | `/api/rules/dry-run` | 干跑谓词，返回预期命中和待处理的波及项 | E3 |
-| POST | `/api/rules` | 以本人确认的条件和波及项启用规则 | E3 |
-| PATCH、DELETE | `/api/rules/:id` | 停用或删除规则 | E3 |
+| GET | `/api/obligations/:id/rule` | 由一条待处理事项给出候选条件、默认勾选和中文标签 | E3 已接入 |
+| POST | `/api/rules/dry-run` | `{origin, predicate}`。干跑最近 7 天，返回预期命中、波及项、未知数、阻止原因、样本提示、描述和 proof，不写任何表 | E3 已接入 |
+| POST | `/api/rules` | `{requestId, origin, predicate, proof, acknowledged}`。proof 过期或确认集合不符返回 409；同一 requestId 重放返回原回执 | E3 已接入 |
+| GET | `/api/rules/:id` | 规则、被忽略的事项（本人可见时带标题）、原因（启用时确认／启用后出现）和不可见项数 | E3 已接入 |
+| POST | `/api/rules/:id/disable`、`/api/rules/:id/delete` | `{requestId, baseVersion}`，比较并交换；已忽略的事项不恢复 | E3 已接入 |
 | POST | `/api/chief/messages` | 向 Chief 提问，回答经 SSE 推送并写入 Chief 会话 | E4 |
 
 **证据锚点。** `event` 传规范事件 Ref。Core 解析会话别名后核对事件归属，再返回包含目标消息的窗口。缺少访问权、事件已移除或两者不匹配时返回 404。客户端保留义务详情或已保存的可见证据摘要，提示原文当前不可定位。若目标可见但相邻历史尚未补齐，仍定位目标，显示缺口及查证时间。

@@ -6,6 +6,8 @@ import type { ReadScope, Recorded } from './store.ts'
 
 import type { ResponsibilityFact } from '../ports.ts'
 
+export interface CreatedResponsibility { owner:string, project:string, id:string, capability:string, type:string, data:Obligation, at:number }
+
 export const responsibilityMigration = {id:'017-personal-obligations', dependsOn:['014-private-evidence','015-private-discovery'], sql:`
   CREATE TABLE personal_obligations(id TEXT PRIMARY KEY, owner TEXT NOT NULL, project TEXT NOT NULL,
     capability TEXT NOT NULL, entity TEXT NOT NULL, type TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -21,7 +23,12 @@ export function responsibilityId(scope:ReadScope, capability:string, entity:stri
 }
 export class Responsibilities {
   private db: DatabaseSync
-  constructor(db: DatabaseSync) { this.db = db }
+  private created?: (row: CreatedResponsibility) => void
+  constructor(db: DatabaseSync, created?: (row: CreatedResponsibility) => void) { this.db = db; this.created = created }
+  /** Every item ID ever recorded for this owner and project, including items the owner can no longer view. */
+  ids(owner:string, project:string) {
+    return this.db.prepare('SELECT id FROM personal_obligations WHERE owner=? AND project=?').all(owner,project).map(row=>String(row.id))
+  }
   ticket(scope:ReadScope, capability:string, entity:string) {
     return Number(this.db.prepare(`INSERT INTO responsibility_requests VALUES(?,?,?,?,1)
       ON CONFLICT(owner,project,capability,entity) DO UPDATE SET ticket=ticket+1 RETURNING ticket`)
@@ -59,6 +66,9 @@ export class Responsibilities {
       ON CONFLICT(id) DO UPDATE SET phase=excluded.phase,revision=excluded.revision,ticket=excluded.ticket,changed=excluded.changed,
       read_id=excluded.read_id,data=excluded.data`).run(id,scope.owner,scope.project,item.source.capability,item.entityKey,item.entityType,
       state,fact.revision,ticket,at,item.id,JSON.stringify(data))
+    // Owner rules see a new item in the same transaction that creates it, before any Watch can remind about it.
+    if (!prev && (state==='pending_me' || state==='waiting_other')) this.created?.({owner:scope.owner,project:scope.project,id,
+      capability:item.source.capability,type:item.entityType,data,at:Date.parse(item.recorded_at)})
   }
   restore(binding:string,scope:ReadScope,capability:string,keys:ReadonlySet<string>,grant?:string) {
     const known=this.db.prepare(`SELECT m.entity,m.revision FROM private_discovery_members m WHERE m.binding=? AND m.owner=? AND m.project=?

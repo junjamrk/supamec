@@ -53,6 +53,36 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
       }
       reply(409,[:]);return
     }
+    if port==21490 {
+      // Owner rule draft: three dry runs, then activation answers 503, 409 and finally 200.
+      var bytes=request.httpBody ?? Data()
+      if bytes.isEmpty,let stream=request.httpBodyStream {
+        stream.open(); defer { stream.close() }
+        var buf=[UInt8](repeating:0,count:1024)
+        while true { let n=stream.read(&buf,maxLength:buf.count); if n<=0 { break }; bytes.append(contentsOf:buf.prefix(n)) }
+      }
+      if request.httpMethod=="POST" { Self.lock.withLock { Self.posts[port,default:[]].append(bytes) } }
+      let hit={ (id:String,title:String) -> [String:Any] in ["id":id,"title":title,"state":"pending_me"] }
+      if url.path=="/api/obligations/one/rule" {
+        reply(200,["origin":"one","project":"sample","conditions":[
+          ["leaf":["field":"recognizer","op":"eq","value":"chat"],"label":"来源是「会话」","selected":true],
+          ["leaf":["field":"counterparty","op":"in","value":["u1"],"scope":"any"],"label":"对方是「小林」","selected":false]]]);return
+      }
+      if url.path=="/api/rules/dry-run" {
+        let runs=Self.log(port).filter { $0.url?.path==url.path }.count
+        let affected=runs==1 ? [hit("one","核对周报"),hit("two","看下发布单")] : runs==2 ? [hit("one","核对周报")] : [hit("one","核对周报"),hit("three","整理会议纪要")]
+        reply(200,["description":"规则","total":affected.count,"unknown":0,"expected":[],"affected":affected,
+          "blocked":NSNull(),"sample":"small","proof":"proof-\(runs)"]);return
+      }
+      if url.path=="/api/rules" && request.httpMethod=="POST" {
+        let tries=Self.log(port).filter { $0.url?.path==url.path }.count
+        if tries==1 { reply(503,[:]);return }
+        if tries==2 { reply(409,["error":"Dry run is stale"]);return }
+        reply(200,["rule":["id":"rule_1","project":"sample","description":"规则","origin":"one","version":1,"status":"active",
+          "activatedAt":1,"updatedAt":1,"effects":2],"ignored":["one","three"],"replayed":false]);return
+      }
+      reply(404,[:]);return
+    }
     if (21470...21472).contains(port) {
       guard request.value(forHTTPHeaderField:"X-AIU-Token")=="synthetic-launch-token" else { reply(403,[:]);return }
       let log=Self.log(port), writes=log.filter { $0.httpMethod=="POST" }
@@ -555,4 +585,37 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
       #expect(ledger.briefings?.windows.count==0)
     }
   }
+}
+
+@MainActor @Test func ruleDraftBindsTheShownProofAndRetriesWithOneRequest() async throws {
+  let port=21490,draft=IgnoreRuleDraft(api:try synthetic(port),item:"one")
+  await draft.load(english:false)
+  let proposal=try #require(draft.proposal)
+  #expect(draft.leaves.map(\.field)==["recognizer"])
+  #expect(draft.dryRun?.affected.map(\.id)==["one","two"] && !draft.canActivate)
+  let person=try #require(proposal.conditions.first { $0.leaf.field=="counterparty" })
+  await draft.toggle(person,english:false)
+  #expect(draft.dryRun?.affected.map(\.id)==["one"] && draft.confirmed.isEmpty && !draft.canActivate)
+  draft.confirmed=["one"]
+  #expect(draft.canActivate)
+  // A lost answer is retried with the very same request, so Core can replay it.
+  #expect(await draft.activate(english:false)==nil)
+  #expect(draft.failure != nil && draft.dryRun?.proof=="proof-2")
+  // A stale proof re-runs the dry run and clears every confirmation.
+  #expect(await draft.activate(english:false)==nil)
+  #expect(draft.dryRun?.proof=="proof-3" && draft.confirmed.isEmpty && !draft.canActivate)
+  #expect(draft.failure=="事项已变化，请重新核对干跑结果。")
+  draft.confirmed=["one","three"]
+  let enabled=await draft.activate(english:false)
+  #expect(enabled?.ignored==["one","three"])
+  let fields=try SyntheticCore.bodies(port).compactMap { try JSONSerialization.jsonObject(with:$0) as? [String:Any] }
+  let activations=fields.filter { $0["requestId"] != nil }
+  #expect(activations.count==3)
+  let first=try #require(activations.first),retry=activations[1],last=activations[2]
+  #expect(NSDictionary(dictionary:first).isEqual(to:retry))
+  #expect(first["proof"] as? String=="proof-2" && first["acknowledged"] as? [String]==["one"])
+  #expect(last["proof"] as? String=="proof-3" && last["acknowledged"] as? [String]==["one","three"])
+  #expect(last["requestId"] as? String != first["requestId"] as? String)
+  let narrowed=try #require(fields.filter { $0["requestId"]==nil }.dropFirst().first)
+  #expect(((narrowed["predicate"] as? [String:Any])?["all"] as? [[String:Any]])?.map { $0["field"] as? String }==["recognizer","counterparty"])
 }

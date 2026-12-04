@@ -10,8 +10,15 @@ import type { ReplyBinding } from './storage/reply-waits.ts'
 import { parseRef,type Obligation } from './domain.ts'
 
 import type { ChatWorker } from './derive/chat-worker.ts'
+import { describe, parsePredicate, propose } from './rules/predicate.ts'
+import { baselineOnly, RuleLabels, ruleItem, type RuleSubject } from './rules/facts.ts'
+import type { RuleItem } from './rules/ignore-rules.ts'
 
-type PrivateObligation=Obligation & {actionVersion?:string,owner:string,project:string,sourceTitle:{zh:string,en:string}}
+const week=7*86_400_000
+const open=(state:string)=>state==='pending_me' || state==='waiting_other' || state==='snoozed'
+
+type PrivateObligation=Obligation & {actionVersion?:string,owner:string,project:string,sourceTitle:{zh:string,en:string},
+  ignoredBy?:{rule:string,version:number,description:string,reason:'confirmed'|'new_item'}}
 export class PersonalLedger {
   private store:Store
   private caps:Capabilities
@@ -55,6 +62,72 @@ export class PersonalLedger {
     return metadata && {...metadata,obligationId,ref,owner,project:row.project,entity:row.entity,capability:row.capability,
       transitionAt:Date.parse(event.occurredAt),observedAt:proof.observedAt,checkedAt:proof.checkedAt,fields:proof.fields}
   }
+  /** Shows an item as ignored once an owner rule has recorded an effect for it. The effect outlives the rule. */
+  private ignore(owner:string,item:PrivateObligation,now:Date):PrivateObligation {
+    const effect=this.store.personal.rules.apply(owner,ruleItem(item as RuleSubject),now.getTime())
+    if(!effect)return item
+    const {until:_until,resumeState:_resume,undoUntil:_undo,...rest}=item as PrivateObligation & {undoUntil?:string,until?:unknown,resumeState?:unknown}
+    const entry={state:'ignored' as const,occurredAt:new Date(effect.at).toISOString(),reason:'本人规则「'+effect.description+'」忽略了这项。',
+      reasonEn:'Ignored by your rule: '+effect.description,evidence:[{kind:'manual' as const,ref:'rule/'+effect.ruleId+'@'+effect.ruleVersion}]}
+    const history=[...item.history,entry].sort((a,b)=>Date.parse(a.occurredAt)-Date.parse(b.occurredAt))
+    return {...rest,state:'ignored',history,ignoredBy:{rule:effect.ruleId,version:effect.ruleVersion,description:effect.description,reason:effect.reason}} as unknown as PrivateObligation
+  }
+  /** Items for a dry run or activation: what the owner can see now, plus every known ID of the project for the baseline. */
+  private async ruleScope(owner:string,now:Date,project?:string) {
+    const view=await this.read(owner,now,undefined,now.getTime()-week)
+    const visible=[...Object.values(view.groups).flat(),...view.ignored]
+    const labels=new RuleLabels()
+    for(const item of visible)labels.add(item as RuleSubject)
+    const items=(project:string)=>{
+      const rows:RuleItem[]=visible.filter(i=>i.project===project).map(i=>ruleItem(i as RuleSubject))
+      const seen=new Set(rows.map(r=>r.id))
+      for(const id of [...this.store.responsibilities.ids(owner,project),...(this.chats?.knownItems(owner,project) ?? [])]) {
+        if(!seen.has(id)){seen.add(id);rows.push(baselineOnly(id,project))}
+      }
+      return rows
+    }
+    return {visible,labels,items,incomplete:view.verificationIncomplete,project}
+  }
+  async ruleProposal(owner:string,id:string,clock:()=>Date) {
+    const scope=await this.ruleScope(owner,clock())
+    const origin=scope.visible.find(i=>i.id===id)
+    if(!origin || !open(origin.state))throw new CorrectionError(404,'Not found')
+    const similar=scope.visible.filter(i=>i.id!==id && i.project===origin.project).map(i=>ruleItem(i as RuleSubject).facts)
+    const {conditions}=propose(ruleItem(origin as RuleSubject).facts,similar)
+    return {origin:id,project:origin.project,conditions:conditions.map(c=>({leaf:c.leaf,selected:c.selected,label:describe(c.leaf,scope.labels.label)}))}
+  }
+  async dryRunRule(owner:string,input:{origin:string,predicate?:unknown},clock:()=>Date) {
+    const now=clock(), scope=await this.ruleScope(owner,now)
+    const origin=scope.visible.find(i=>i.id===input.origin)
+    if(!origin || !open(origin.state))throw new CorrectionError(404,'Not found')
+    const run=this.store.personal.rules.dryRun(owner,origin.project,{origin:input.origin,predicate:input.predicate},scope.items(origin.project),now.getTime())
+    return {...run,description:describe(run.predicate,scope.labels.label),verificationIncomplete:scope.incomplete}
+  }
+  async activateRule(owner:string,input:{requestId:string,origin:string,predicate?:unknown,proof:string,acknowledged:string[]},clock:()=>Date) {
+    const now=clock(), scope=await this.ruleScope(owner,now)
+    // A retried request finds its origin already ignored by this very rule.
+    const origin=scope.visible.find(i=>i.id===input.origin)
+    if(!origin)throw new CorrectionError(404,'Not found')
+    const description=describe(parsePredicate(input.predicate),scope.labels.label)
+    // Known IDs are re-read inside the transaction: an item recorded after the dry run changes the proof and is never swept in unconfirmed.
+    return this.store.transaction(()=>this.store.personal.rules.activate(owner,{...input,predicate:input.predicate,project:origin.project,description},
+      scope.items(origin.project),now.getTime()))
+  }
+  async changeRule(owner:string,id:string,kind:'disable'|'delete',input:{requestId:string,baseVersion:number},clock:()=>Date) {
+    const now=clock(), rule=this.store.personal.rules.view(owner,id)
+    const items=rule ? (await this.ruleScope(owner,now)).items(rule.project) : []
+    const rules=this.store.personal.rules
+    return this.store.transaction(()=>kind==='disable' ? rules.disable(owner,{...input,id},items,now.getTime()) : rules.remove(owner,{...input,id},items,now.getTime()))
+  }
+  rules(owner:string) { return {items:this.store.personal.rules.list(owner)} }
+  async rule(owner:string,id:string,clock:()=>Date) {
+    const view=this.store.personal.rules.view(owner,id)
+    if(!view)throw new CorrectionError(404,'Not found')
+    const titles=new Map((await this.ruleScope(owner,clock())).visible.map(i=>[i.id,i.conclusion]))
+    const {items,...rule}=view
+    const shown=items.map(i=>({...i,...(titles.has(i.id) && {title:titles.get(i.id)})}))
+    return {rule,items:shown,hidden:shown.filter(i=>!('title' in i)).length}
+  }
   async act(owner:string, id:string, input:z.infer<typeof actionRequest>, clock:()=>Date) {
     const {detail,verificationIncomplete}=await this.read(owner,clock(),id)
     if(!detail)throw new CorrectionError(verificationIncomplete?503:404,verificationIncomplete?'Verification temporarily unavailable':'Not found')
@@ -89,7 +162,7 @@ export class PersonalLedger {
     if (!sourceTitle)return
     const data=this.store.personal.snoozes.project(row.data,now.getTime())
     const legacy=(value:string)=>this.caps.legacyConclusionEn(row.capability,value)
-    return {...data,owner,project:row.project,sourceTitle,conclusionEn:data.conclusionEn ?? legacy(data.conclusion),
+    return {...data,owner,project:row.project,entityType:row.type,sourceTitle,conclusionEn:data.conclusionEn ?? legacy(data.conclusion),
       history:data.history.map(h=>({...h,reasonEn:h.reasonEn ?? legacy(h.reason)}))}
   }
   async read(owner:string, now:Date, id?:string, completedSince?:number) {
@@ -99,6 +172,7 @@ export class PersonalLedger {
     const groups:{snoozed:PrivateObligation[],pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
       {snoozed:[],pending_me:[],waiting_other:[],done_today:[],life:[]}
     let detail:PrivateObligation|undefined, verificationIncomplete=false
+    const ignored:PrivateObligation[]=[]
     const verify=async (row:typeof rows[number])=>{
       const receipt=this.store.evidence(row.readId)
       if (!receipt || !this.caps.enabled(row.capability))return
@@ -132,9 +206,11 @@ export class PersonalLedger {
       }
     }
     for(let i=0;i<rows.length;i+=3){
-      for(const item of await Promise.all(rows.slice(i,i+3).map(verify))){
-        if(!item)continue
+      for(const found of await Promise.all(rows.slice(i,i+3).map(verify))){
+        if(!found)continue
+        const item=this.ignore(owner,found,now)
         if (id) detail=item
+        else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)
         else if(item.category==='life')groups.life.push(item)
         else if(item.state==='done')groups.done_today.push(item)
@@ -144,14 +220,16 @@ export class PersonalLedger {
     if(this.chats) {
       const chat=await this.chats.read(owner,id)
       verificationIncomplete ||= chat.incomplete
-      for(const item of chat.rows){
+      for(const row of chat.rows){
+        const item=this.ignore(owner,row,now)
         if(id)detail=item
+        else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)
         else if(item.category==='life')groups.life.push(item)
         else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)
         else if(item.state==='done' && item.history.at(-1)!.occurredAt>=start)groups.done_today.push(item)
       }
     }
-    return {groups,detail,verificationIncomplete}
+    return {groups,detail,verificationIncomplete,ignored}
   }
 }

@@ -75,6 +75,11 @@ export class ChatQueue {
   needsRetry(scope:string,version:string) {
     return !!this.db.prepare('SELECT 1 FROM chat_work WHERE scope=? AND version=? AND done=0 AND retry_at>0 LIMIT 1').get(scope,version)
   }
+  items(scopes:readonly string[]) {
+    if(!scopes.length)return []
+    return this.db.prepare('SELECT DISTINCT item FROM chat_signals WHERE scope IN ('+scopes.map(()=>'?').join(',')+')')
+      .all(...scopes).map(row=>String(row.item))
+  }
   hasItem(scope:string,item:string) {
     return !!this.db.prepare('SELECT 1 FROM chat_signals WHERE scope=? AND item=? LIMIT 1').get(scope,item)
   }

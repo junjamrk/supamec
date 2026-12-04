@@ -49,6 +49,9 @@ struct LedgerPage: Decodable {
   @Published private(set) var failed = false
   @Published private(set) var saving = false
   @Published private(set) var actionError: String?
+  @Published private(set) var rules: [RuleSummary] = []
+  @Published private(set) var ruleDetail: String?
+  @Published var notice: String?
   private var pending: (id:String, version:String, choice:LedgerChoice, payload:Data)?
   private var listRequest = UUID()
   private var detailRequest = UUID()
@@ -56,8 +59,15 @@ struct LedgerPage: Decodable {
   let api: CoreReadClient
   init(_ api: CoreReadClient) { self.api = api }
 
-  func close() { focusDecision=nil; detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
-  func hide() { listRequest = UUID(); close(); page = nil; briefings=nil; failed = false }
+  func close() { focusDecision=nil; ruleDetail=nil; notice=nil; detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
+  func hide() { listRequest = UUID(); close(); page = nil; briefings=nil; rules=[]; failed = false }
+  func openRule(_ id:String) { close(); guard rules.contains(where:{$0.id==id}) else { return }; ruleDetail=id }
+  func ruleEnabled(_ result:RuleActivation, english:Bool) async {
+    close()
+    notice=english ? "Rule enabled: \(result.rule.description). Ignored \(result.ignored.count) open items." :
+      "已启用规则：\(result.rule.description)。一并忽略 \(result.ignored.count) 项待处理事项。"
+    await refresh()
+  }
   func toggleBriefings() {
     hide(); showingBriefings.toggle()
   }
@@ -96,7 +106,11 @@ struct LedgerPage: Decodable {
       let result: LedgerPage = try await api.request(["api","ledger"])
       guard listRequest == key, !Task.isCancelled else { return }
       guard Set(result.items.map(\.id)).count == result.items.count else { throw CoreReadError.badResponse }
-      page = result; failed = false
+      // Rules are optional: an older Core without the rule API keeps the ledger readable.
+      let ruleList:RuleList?=try? await api.request(["api","rules"])
+      guard listRequest == key, !Task.isCancelled else { return }
+      page = result; failed = false; rules = ruleList?.items ?? []
+      if let id=ruleDetail, !rules.contains(where:{$0.id==id}) { close() }
       if let opening, !result.items.contains(where: { $0.id == opening }) { close() }
       if let selected = detail {
         if let fresh = result.items.first(where: { $0.id == selected.id }) {
@@ -178,6 +192,7 @@ public struct PersonalLedgerConversation: View {
   @State private var selected: String?
   @State private var observation: String?
   @State private var active = true
+  @State private var ruleEditor = false
   private let sourceRow: ((SourceMessage,CGFloat)->AnyView)?
   private let messageSize: CGFloat
   private let english, reduceMotion: Bool
@@ -211,7 +226,8 @@ public struct PersonalLedgerConversation: View {
     }
   }
   private func dismiss() {
-    if let ref=observation { observation=nil; focus=ref }
+    if ruleEditor { ruleEditor=false; focus="rule" }
+    else if let ref=observation { observation=nil; focus=ref }
     else { ledger.close(); focus=selected }
   }
   public var body: some View {
@@ -260,11 +276,31 @@ public struct PersonalLedgerConversation: View {
               } else if ledger.failed { Text(t("暂时无法读取简报","Briefings unavailable")) }
               else { ProgressView().controlSize(.small) }
             } else if let page = ledger.page {
+              if let notice=ledger.notice { Text(verbatim:notice).font(Theme.font(13)).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true) }
               group(t("需要我","Needs me"),page.pending_me)
               group(t("等别人","Waiting on others"),page.waiting_other)
               group(t("已推迟","Snoozed"),page.snoozed ?? [])
               group(t("今天已了结","Completed today"),page.done_today)
               group(t("生活","Personal"),page.life)
+              if !ledger.rules.isEmpty {
+                VStack(alignment:.leading,spacing:9) {
+                  Text(t("我的规则","My rules")).font(Theme.font(13,.semibold)).foregroundStyle(Theme.muted)
+                  ForEach(ledger.rules) { rule in
+                    Button { ledger.openRule(rule.id) } label: {
+                      HStack(spacing:8) {
+                        VStack(alignment:.leading,spacing:3) {
+                          Text(verbatim:rule.description).font(Theme.font(messageSize)).multilineTextAlignment(.leading)
+                          Text(verbatim:(rule.status=="active" ? "" : t("已停用 · ","Disabled · "))+(english ? "Ignored \(rule.effects)" : "已忽略 \(rule.effects) 项"))
+                            .font(Theme.font(12)).foregroundStyle(Theme.muted)
+                        }
+                        Spacer(minLength:4)
+                        Image(systemName:"chevron.right").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
+                      }.padding(.horizontal,14).padding(.vertical,10)
+                        .background(Color(rgb:0xf5f5f7),in:RoundedRectangle(cornerRadius:12))
+                    }.focused($focus,equals:"rule/"+rule.id)
+                  }
+                }
+              }
               if page.verificationIncomplete == true { Text(t("部分事项暂时无法查证","Some items could not be verified")) }
               else if page.items.isEmpty { Text(t("暂无事项","No items")) }
             } else if ledger.failed { Text(t("暂时无法读取账本","Ledger unavailable")) }
@@ -275,18 +311,38 @@ public struct PersonalLedgerConversation: View {
         if let decision=ledger.focusDecision {
           BriefingReason(decision:decision,api:ledger.api,english:english) { ledger.close() }.id(decision.id)
         }
+        if let id=ledger.ruleDetail {
+          ScrollView {
+            VStack(alignment:.leading,spacing:14) {
+              HStack {
+                Text(t("规则详情","Rule details")).font(Theme.font(15,.bold))
+                Spacer()
+                Button { ledger.close(); focus="rule/"+id } label: { Image(systemName:"xmark").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
+                  .accessibilityLabel(t("关闭规则详情","Close rule details")).help(t("关闭规则详情","Close rule details"))
+                  .keyboardShortcut(.cancelAction).focused($focus,equals:"close")
+              }
+              RuleDetailView(api:ledger.api,id:id,english:english,messageSize:messageSize) { Task { await ledger.refresh() } }.id(id)
+            }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
+          }.modifier(ReaderInspectorStyle())
+            .transition(.move(edge:.trailing).combined(with:.opacity))
+        }
         if let item = ledger.detail {
           ScrollView {
             VStack(alignment:.leading,spacing:14) {
               HStack {
-                Text(observation==nil ? t("事项详情","Item details") : item.systemOfRecord=="chat" ? t("消息原文","Original message") : t("业务查证","Business evidence")).font(Theme.font(15,.bold))
+                Text(ruleEditor ? t("新建规则","New rule") : observation==nil ? t("事项详情","Item details") : item.systemOfRecord=="chat" ? t("消息原文","Original message") : t("业务查证","Business evidence")).font(Theme.font(15,.bold))
                 Spacer()
-                Button(action:dismiss) { Image(systemName:observation==nil ? "xmark" : "chevron.backward").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
-                  .accessibilityLabel(observation==nil ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
-                  .help(observation==nil ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
+                Button(action:dismiss) { Image(systemName:observation==nil && !ruleEditor ? "xmark" : "chevron.backward").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
+                  .accessibilityLabel(observation==nil && !ruleEditor ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
+                  .help(observation==nil && !ruleEditor ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
                   .keyboardShortcut(.cancelAction).focused($focus,equals:"close")
               }
-              if let ref=observation, item.systemOfRecord=="chat", item.history.contains(where:{ $0.evidence?.contains(where:{$0.ref==ref})==true }) {
+              if ruleEditor {
+                IgnoreRuleEditor(api:ledger.api,item:item.id,english:english,messageSize:messageSize) { result in
+                  ruleEditor=false
+                  Task { await ledger.ruleEnabled(result,english:english) }
+                }.id(item.id+"/rule")
+              } else if let ref=observation, item.systemOfRecord=="chat", item.history.contains(where:{ $0.evidence?.contains(where:{$0.ref==ref})==true }) {
                 LedgerMessageInspector(api:ledger.api,item:item,ref:ref,english:english,row:sourceRow)
                   .id(item.id+"/"+ref)
               } else if let ref=observation,let entry=item.history.first(where: { $0.evidence?.contains(where: { $0.kind=="observation" && $0.ref==ref })==true }) {
@@ -305,6 +361,12 @@ public struct PersonalLedgerConversation: View {
                     Task { await ledger.apply(choice,item:item,english:english) }
                   }
                   if let error=ledger.actionError { Text(verbatim:error).font(Theme.font(12)).foregroundStyle(Theme.muted) }
+                  Button { ruleEditor=true; focus="close" } label: {
+                    HStack(spacing:4) {
+                      Text(t("以后这类不用管…","Ignore items like this…"))
+                      Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
+                    }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
+                  }.focused($focus,equals:"rule").disabled(ledger.saving)
                 }
                 Text(t("状态历史","State history")).font(Theme.font(13,.semibold))
                 ForEach(Array(item.history.reversed().enumerated()), id:\.offset) { _, entry in
@@ -338,7 +400,7 @@ public struct PersonalLedgerConversation: View {
       .onChange(of:ledger.detail?.history) { history in
         if let ref=observation, history?.contains(where: { $0.evidence?.contains(where: { $0.ref==ref })==true }) != true { observation=nil }
       }
-      .onChange(of:ledger.detail?.id) { observation=nil; if $0 != nil { focus = "close" } }
+      .onChange(of:ledger.detail?.id) { observation=nil; ruleEditor=false; if $0 != nil { focus = "close" } }
       .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in
         active = false; observation=nil; ledger.hide()
       }.onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in active = true }

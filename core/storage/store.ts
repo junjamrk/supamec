@@ -13,6 +13,8 @@ import type { EvidenceReceipt } from '../capability-evidence.ts'
 import { ReplyWaits,replyWaitMigration } from './reply-waits.ts'
 import { snoozeMigration } from './snoozes.ts'
 import { Responsibilities,responsibilityMigration } from './responsibilities.ts'
+import { ignoreRuleMigration } from '../rules/ignore-rules.ts'
+import { ruleItem } from '../rules/facts.ts'
 
 export interface Checkpoint { cursor: string | null, source_updated_at: string }
 export type Recorded = Observation & { id: number, recorded_at: string }
@@ -57,10 +59,12 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,ignoreRuleMigration,...personalMigrations])
       this.briefings=new BriefingStore(this.db)
-      this.responsibilities = new Responsibilities(this.db)
       this.personal = new PersonalAgent(this.db)
+      this.responsibilities = new Responsibilities(this.db,row=>{
+        this.personal.rules.apply(row.owner,ruleItem({...row.data,project:row.project,systemOfRecord:row.capability,entityType:row.type}),row.at)
+      })
       this.replies = new ReplyWaits(this.db)
       this.archive = new MessageArchive(this.db)
       this.links=new ChatLinks(this.db)

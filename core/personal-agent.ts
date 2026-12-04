@@ -9,6 +9,7 @@ import { DraftRepository, intentMigration } from './intents/drafts.ts'
 import { notificationMigration, OwnerInbox } from './notifications/inbox.ts'
 import { watchMigration, WatchRepository, type SavedDecision } from './watch/repository.ts'
 import { Snoozes } from './storage/snoozes.ts'
+import { IgnoreRules } from './rules/ignore-rules.ts'
 import { decideWatch, type Watch, type WatchInput, type SourceSnapshot } from './watch/decide.ts'
 
 export const personalMigrations = [intentMigration, notificationMigration, knowledgeMigration, watchMigration, documentMigration, {
@@ -53,12 +54,14 @@ export class PersonalAgent {
   readonly watches: WatchRepository
   readonly drafts: DraftRepository
   readonly snoozes: Snoozes
+  readonly rules: IgnoreRules
   readonly inbox: OwnerInbox
   private listeners = new Set<() => void>()
   private db: DatabaseSync
   constructor(db: DatabaseSync) {
     this.db = db
     this.snoozes = new Snoozes(db)
+    this.rules = new IgnoreRules(db)
     this.knowledge = new KnowledgeRepository(db)
     this.watches = new WatchRepository(db)
     this.inbox = new OwnerInbox(db)
@@ -228,8 +231,15 @@ export class PersonalAgent {
     return this.knowledge.select({ owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at }, policy.canRead)
   }
   private input(watch: Watch, at: number, policy: PersonalPolicy, claims: readonly Claim[], observation: SourceSnapshot | null): WatchInput {
-    return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
+    return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), ignored:this.ignoredInput(watch,observation),
+      policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
+  }
+  /** Reads only recorded rule effects. Items get their effect when they are created or first shown, never from a Watch. */
+  private ignoredInput(watch: Watch, observation: SourceSnapshot | null) {
+    const item = watch.chatBinding?.item ?? (observation ? this.snoozes.binding(watch, observation.ref)?.id : undefined)
+    const effect = item == null ? undefined : this.rules.effect(watch.owner, String(item))
+    return effect && { ref: 'rule/' + effect.ruleId + '@' + effect.ruleVersion, description: effect.description }
   }
   refreshDeliveryPolicy(owner:string,policy:PersonalPolicy,at:number) {
     this.write(()=>{

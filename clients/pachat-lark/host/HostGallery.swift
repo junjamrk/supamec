@@ -125,7 +125,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       var visited = Set<ObjectIdentifier>()
       func find(_ node: NSAccessibilityProtocol) -> NSAccessibilityProtocol? {
         guard visited.insert(ObjectIdentifier(node)).inserted else { return nil }
-        if node.accessibilityRole() == .button && (node.accessibilityLabel() == label || node.accessibilityTitle() == label) {
+        if [NSAccessibility.Role.button,.checkBox].contains(node.accessibilityRole()) && (node.accessibilityLabel() == label || node.accessibilityTitle() == label) {
           return node
         }
         for child in node.accessibilityChildren() ?? [] {
@@ -476,7 +476,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--briefing","--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
+      if ["--briefing","--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done","--rules"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
@@ -501,6 +501,41 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try require(try !clickRenderedLabel("判断依据",clickWhenFound:false),"Esc 未关闭原生右栏")
           try await press("账本")
           try require(workspace.store.ledgerOpen,"未返回事项账本")
+          return
+        }
+        if CommandLine.arguments[2]=="--rules" {
+          func shown(_ label:String) async throws -> Bool {
+            for _ in 0..<20 { if try clickRenderedLabel(label,clickWhenFound:false) { return true }; try await Task.sleep(nanoseconds:150_000_000) }
+            return false
+          }
+          try await press("事项账本"); try await press("核对周报")
+          try require(try await shown("状态历史"),"缺少原有事项详情")
+          try await press("以后这类不用管…")
+          try require(try await shown("新建规则"),"未在原右栏打开规则草稿")
+          try require(try await shown("按最近 7 天"),"干跑结果未显示")
+          try capture("rule-draft")
+          try await press("对方是「小林」")
+          try require(try await shown("请逐条确认"),"缩小条件后未重新干跑")
+          // The confirm checkbox shows only the item title: the third 核对周报 from the top, after the ledger row and the title condition.
+          try require(try clickRenderedLabel("核对周报",occurrence:2),"缺少逐条确认的事项");try await settle()
+          try capture("rule-confirm")
+          try await press("启用规则")
+          try require(try await shown("已启用规则"),"启用后未返回账本")
+          try require(try await shown("我的规则"),"账本缺少规则分组")
+          try require(try !clickRenderedLabel("状态历史",clickWhenFound:false),"启用后详情未收起")
+          try capture("rule-enabled")
+          try require(try clickRenderedLabel("已忽略 1 项"),"无法打开规则")
+          try require(try await shown("规则详情"),"未在原右栏打开规则详情")
+          try require(try !clickRenderedLabel("已启用规则",clickWhenFound:false),"打开规则后启用提示未收起")
+          try require(try await shown("启用时确认忽略"),"规则详情缺少被忽略的事项")
+          try capture("rule-detail")
+          window.setContentSize(NSSize(width:960,height:600));try await settle()
+          try capture("rule-detail-compact")
+          try await press("停用规则")
+          try require(try await shown("已停用"),"停用后状态未更新")
+          try capture("rule-disabled")
+          escape();try await settle()
+          try require(try !clickRenderedLabel("规则详情",clickWhenFound:false),"Esc 未关闭规则详情")
           return
         }
         if ["--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
@@ -839,7 +874,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--briefing","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing","--rules"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

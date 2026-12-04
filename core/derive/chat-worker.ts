@@ -11,6 +11,7 @@ import type { Store } from '../storage/store.ts'
 import type { ReplyBinding } from '../storage/reply-waits.ts'
 import type { SavedChatSignal } from '../storage/chat-intake.ts'
 import { accepted,chatEntity,digest,directed,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
+import { ruleItem } from '../rules/facts.ts'
 
 export interface ChatIntakeConfig {scopes:ChatScope[],model:ModelPort}
 type Lane=ChatLane
@@ -303,6 +304,10 @@ export class ChatWorker {
     }
     return {rows,incomplete}
   }
+  /** Every request item recorded in this owner's lanes for the project, readable or not. */
+  knownItems(owner:string,project:string) {
+    return this.store.chats.items(this.lanes.filter(l=>l.scope.owner===owner && l.scope.project===project).map(l=>l.key))
+  }
   async targets(owner:string,id:string) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && this.store.chats.hasItem(l.key,id))) {
       try {
@@ -368,7 +373,9 @@ export class ChatWorker {
       const row=this.store.archive.forAccount(e.ref as Ref,l.scope)
       return row && data.streams.includes(row.stream)?[[e.ref,this.store.archive.accountName(l.scope,row.stream)]]:[]
     })):undefined
-    return {...data,sourceNames,waitingFor,deadlineBasis:item.deadlineBasis,owner:l.scope.owner,project:l.scope.project,sourceTitle:{zh:'会话原文',en:'Conversation'}}
+    const counterparty={ref:item.peer as string,name:this.replies.peerLabel(l,item)}
+    const rooms=Object.fromEntries(data.streams.map(s=>[s,this.store.archive.accountName(l.scope,s)]))
+    return {...data,sourceNames,waitingFor,deadlineBasis:item.deadlineBasis,owner:l.scope.owner,project:l.scope.project,counterparty,rooms,sourceTitle:{zh:'会话原文',en:'Conversation'}}
   }
   async messageGrant(owner:string,event:Change) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && l.scope.stream===event.stream)){
@@ -475,6 +482,12 @@ export class ChatWorker {
           const saved={signal:s,root,proofs}
           const newRoot=root===s.anchor && !this.store.chats.atAnchor(l.key,version,root)
           this.store.chats.save(l.key,version,saved)
+          if(newRoot) {
+            // Owner rules see a new request in the transaction that records it, before its Watch exists.
+            const created=transition(l.scope,s,source)
+            if(created && created.data.state!=='done')this.store.personal.rules.apply(l.scope.owner,
+              ruleItem({...created.data,project:l.scope.project,counterparty:{ref:s.peer,name:''}}),this.clock.now().getTime())
+          }
           if(newRoot)for(const id of this.store.links.forwards(root)){
             const bridge=this.store.archive.forAccount(id,l.scope)
             const other=bridge && this.lanes.find(o=>sameProject(l,o) && o.scope.stream===bridge.stream)

@@ -18,6 +18,14 @@ import { personalLedgerResponse } from './api-schemas.ts'
 import { actionRequest } from './storage/snoozes.ts'
 import type { PersonalLedger } from './personal-ledger.ts'
 import { ChatReadError, type AccountChats } from './adapters/account-chats.ts'
+import { z } from 'zod'
+
+const itemId=z.string().regex(/^[a-f0-9]{64}$/u)
+const ruleDryRunRequest=z.object({origin:itemId,predicate:z.unknown()}).strict()
+const ruleActivationRequest=z.object({requestId:z.string().uuid(),origin:itemId,predicate:z.unknown(),
+  proof:z.string().regex(/^[a-f0-9]{64}$/u),acknowledged:z.array(itemId).max(200)}).strict()
+const ruleChangeRequest=z.object({requestId:z.string().uuid(),baseVersion:z.number().int().positive().safe()}).strict()
+const ruleId=/^rule_[a-f0-9]{24}$/u
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
@@ -48,7 +56,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
   const feed = path.length===4 && path[2]==='account' && path[3]==='feed'
   const chats = path[2] === 'account' && path[3] === 'chats'
-  const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations')
+  const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations' || path[2]==='rules')
   if (path[2]!=='briefings' && !ledgerRequest && !context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
@@ -65,6 +73,29 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     else respond(res,200,personalBriefingsResponse.parse({windows:await readBriefings?.() ?? []}))
     return true
   }
+  if (ledgerRequest && path[2]==='rules') {
+    try {
+      const post=req.method==='POST', now=()=>clock.now()
+      if(post && req.headers.origin!==undefined && req.headers.origin!=='http://'+req.headers.host)throw new CorrectionError(403,'Forbidden')
+      const body=async <T>(schema:z.ZodType<T>)=>{
+        const parsed=schema.safeParse(await readCorrectionBody(req))
+        if(!parsed.success)throw new CorrectionError(400,'Invalid rule request')
+        return parsed.data
+      }
+      if(!ledger)throw new CorrectionError(404,'Not found')
+      else if(path.length===3 && req.method==='GET')respond(res,200,ledger.rules(access.owner))
+      else if(path.length===3 && post)respond(res,200,await ledger.activateRule(access.owner,await body(ruleActivationRequest),now))
+      else if(path.length===4 && path[3]==='dry-run' && post)respond(res,200,await ledger.dryRunRule(access.owner,await body(ruleDryRunRequest),now))
+      else if(path.length===4 && ruleId.test(path[3]!) && req.method==='GET')respond(res,200,await ledger.rule(access.owner,path[3]!,now))
+      else if(path.length===5 && ruleId.test(path[3]!) && (path[4]==='disable' || path[4]==='delete') && post)
+        respond(res,200,await ledger.changeRule(access.owner,path[3]!,path[4],await body(ruleChangeRequest),now))
+      else throw new CorrectionError(post || req.method==='GET' ? 404 : 405,post || req.method==='GET' ? 'Not found' : 'Method not allowed')
+    } catch(error) {
+      if(!(error instanceof CorrectionError))throw error
+      respond(res,error.status,{error:error.message})
+    }
+    return true
+  }
   if (ledgerRequest) {
     const detail=path[2]==='obligations'
     const original=detail && path.length===5 && path[4]==='message'
@@ -77,6 +108,12 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
         const result=await ledger.act(access.owner,path[3]!,body.data,()=>clock.now())
         respond(res,200,result)
       } catch(error) {
+        if(!(error instanceof CorrectionError))throw error
+        respond(res,error.status,{error:error.message})
+      }
+    } else if (detail && ledger && path.length===5 && path[4]==='rule' && /^[a-f0-9]{64}$/.test(path[3] ?? '') && req.method==='GET') {
+      try { respond(res,200,await ledger.ruleProposal(access.owner,path[3]!,()=>clock.now())) }
+      catch(error) {
         if(!(error instanceof CorrectionError))throw error
         respond(res,error.status,{error:error.message})
       }
