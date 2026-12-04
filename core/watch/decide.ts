@@ -138,6 +138,5 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
   }
   if (!policy.privateEnabled) return decision('silent', '本人已关闭私人提醒。')
   if (policy.quietUntil !== undefined && policy.quietUntil > asOf) return decision('wait', '本人处于免打扰时段。', policy.quietUntil)
-  if (policy.digestOnly) return decision('digest', '本人设定将此项列入简报。')
-  return {...decision('remind_owner', reason), ...(input.snooze && {reminderCycle:input.snooze.ref})}
+  return {...decision(policy.digestOnly ? 'digest' : 'remind_owner', reason), ...(input.snooze && {reminderCycle:input.snooze.ref})}
 }

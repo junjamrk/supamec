@@ -1,6 +1,7 @@
 import { createServer } from 'node:http'
 import type { ChatWorker } from './derive/chat-worker.ts'
 import { PersonalLedger } from './personal-ledger.ts'
+import type { PersonalAgent } from './personal-agent.ts'
 import { handlePersonalResource, type PersonalAccess } from './personal-api.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -30,9 +31,17 @@ function frame(event: ApiEvent) {
   return `event: ${safe.type}\ndata: ${JSON.stringify(safe.data)}\n\n`
 }
 
-export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker) {
+export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker,
+  verifyBriefing?:(id:number)=>ReturnType<PersonalAgent["checkDigest"]>) {
   const ledger=personal && new PersonalLedger(store,caps,cards?.replies,chats)
   const messages = personal && new MessageContextAPI(store,personal,cards,chats)
+  const checkBriefing=async(id:number)=>{
+    try {
+      if(!await messages?.decisionView(id))return
+      return await verifyBriefing?.(id)
+    } catch { return undefined }
+  }
+  const readBriefings=async()=>personal && ledger && verifyBriefing ? store.briefings.recent(personal.owner,ledger,clock,checkBriefing) : []
   const clients = new Set<ServerResponse>()
   const inboxEvents = new InboxEvents()
   const active = new Set<Promise<void>>()
@@ -40,7 +49,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const path = url.pathname.split('/').map(decode)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
-    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger)) return
+    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger,readBriefings)) return
     if (store.privateArchive() && !(req.method === 'GET' && url.pathname === '/api/health')) {
       return json(res, schema.error, { error: 'Not found' }, 404)
     }
@@ -108,7 +117,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     active.add(work)
   })
   return {
-    inboxEvents,
+    ledger,checkBriefing,inboxEvents,
     async listen(port: number) {
       await new Promise<void>((resolve, reject) => {
         const failed = (e: Error) => { server.off('listening', ready); reject(e) }

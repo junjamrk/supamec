@@ -8,6 +8,8 @@ import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
 import { ChatWorker,type ChatIntakeConfig } from './derive/chat-worker.ts'
 import { SourceRunner } from './sources.ts'
+import type { BriefingSchedule } from './notifications/briefing-time.ts'
+import { scheduleBriefings } from './notifications/briefings.ts'
 import { Store } from './storage/store.ts'
 import { CardSource, type CardWatchBinding, type DiscoveryWatchBinding } from './watch/card-source.ts'
 import { ProjectDocuments, type ProjectDocument } from './knowledge/project-document.ts'
@@ -15,6 +17,7 @@ import { ProjectDocuments, type ProjectDocument } from './knowledge/project-docu
 export { freshnessOf } from './capabilities.ts'
 interface PersonalWorkerOptions {
   owner: string
+  briefing?:BriefingSchedule
   policy: PersonalPolicy
   chatIntake?:ChatIntakeConfig
   cardBindings?: readonly CardWatchBinding[]
@@ -84,6 +87,7 @@ function personalScheduler(agent: PersonalAgent, clock: Clock, options: Personal
     return running
   }
   return {
+    drain:consume,
     start() { unsubscribe = agent.onWorkCommitted(arm); return consume() },
     async stop() {
       stopped = true
@@ -118,6 +122,8 @@ export function createEngine(options: EngineOptions) {
     let sources: SourceRunner[] = []
     let caps: Capabilities | undefined
     let worker: ReturnType<typeof personalScheduler> | undefined
+    let briefings:ReturnType<typeof scheduleBriefings>|undefined
+    let verifyBriefing:((id:number)=>ReturnType<PersonalAgent["checkDigest"]>)|undefined
     let chats:ChatWorker|undefined
     let documents:ProjectDocuments | undefined
     let discovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
@@ -127,6 +133,7 @@ export function createEngine(options: EngineOptions) {
       activeDiscovery = undefined
       try {
         try {
+          await briefings?.stop()
           try { await Promise.all([documents?.stop(),discovery?.stop(),chats?.stop()]) } finally { await worker?.stop() }
         } finally {
           await api?.close()
@@ -163,11 +170,14 @@ export function createEngine(options: EngineOptions) {
             withdrawn:(...args)=>chats?.withdrawn(...args),ready:(...args)=>chats?.ready(...args)}))
       if (config) {
         const policy = { ...config.policy, canRead: (claim: Claim) => bound.permits(claim) && config.policy.canRead(claim) }
-        worker = personalScheduler(store.personal, options.clock, { ...config, policy },
-          () => api?.inboxEvents.changed(config.owner), {
+        store.personal.refreshDeliveryPolicy(config.owner,policy,options.clock.now().getTime())
+        const source:CheckedWatchSource={
             read:async watch=>(watch.chatBinding?chats?.observation(watch):cards?.read(watch)) ?? null,
             canDeliver:async (watch,prior)=>(watch.chatBinding?chats?.canDeliver(watch,prior):cards?.canDeliver(watch,prior)) ?? false,
-            current:(watch,prior)=>!watch.chatBinding || chats?.locallyCurrent(watch,prior)===true})
+            current:(watch,prior)=>!watch.chatBinding || chats?.locallyCurrent(watch,prior)===true}
+        verifyBriefing=id=>store.personal.checkDigest(config.owner,id,policy,()=>options.clock.now().getTime(),source)
+        worker = personalScheduler(store.personal, options.clock, { ...config, policy },
+          () => api?.inboxEvents.changed(config.owner),source)
       }
       const knowledge = access?.knowledge
       const restricted: PersonalAccess | undefined = access && {
@@ -178,7 +188,7 @@ export function createEngine(options: EngineOptions) {
           ...knowledge, canRead: (claim: Claim) => bound.permits(claim) && knowledge.canRead(claim),
         } }),
       }
-      api = createApi(store, sources, caps, options.clock, restricted, cards,chats)
+      api = createApi(store, sources, caps, options.clock, restricted, cards,chats,verifyBriefing)
       await bound.start()
       await Promise.all([caps.start(), ...sources.filter(source => !source.isPrivate).map(source => source.start()), discovery ? undefined : worker?.start()])
       if (discovery) { await discovery.refresh(); await worker?.start() }
@@ -192,6 +202,10 @@ export function createEngine(options: EngineOptions) {
         activePersonal = store.personal
         activeDocuments = bound
         activeDiscovery = discovery
+      }
+      if(config?.briefing && config.briefing.times.length && api.ledger && access?.owner===config.owner && worker){
+        briefings=scheduleBriefings(config.owner,options.clock,config.briefing,store.briefings,api.ledger,api.checkBriefing,worker.drain,config.onError)
+        await briefings.start()
       }
       return address
     } catch (error) { await shutdown(); shutdown = undefined; throw error }

@@ -80,6 +80,22 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 
 运行 `node --test core/test/chat-cross-room.test.ts`，覆盖不同项目、明确转发、后续回复链、部分撤权、迁移与四组记忆对照。用 `PACHAT_CROSS_GALLERY` 指向验收宿主可执行文件，`PACHAT_CROSS_PICTURES` 指向截图目录，`PACHAT_CROSS_REPORTS` 指向验收数据目录即可复现。
 
+### 在 Pachat 看分时简报
+
+从「事项账本」点顶栏「简报」。列表按期显示新增、升级、已了结以及本人关注。点事项看历史，点关注看判断、来源与知识版本，Esc 收起右栏。应用只展示目前还能核验的条目。
+
+Core 按本机时区默认在 09:30、14:00、19:00 生成应用内简报。在个人 Core 配置顶层加入下面的字段可指定时区、时点及只进简报的项目。项目名应与已配置来源一致。修改配置后重启 Core。
+
+```json
+"briefing": {
+  "timeZone": "Asia/Taipei",
+  "times": ["09:30", "14:00", "19:00"],
+  "watchProjects": ["研发项目"]
+}
+```
+
+`times` 为空数组时关闭排程，`watchProjects` 中的项目保持静默。其他项目继续使用已有的个人提醒设置。首次启动开始积累差异，纯空窗只记录进度；关机跨过时点后采用最近的一个时点补算。只读接口为 `GET /api/briefings`，与账本使用同一个本人令牌。
+
 ## 目录与端口
 
 | 入口 | 职责 |

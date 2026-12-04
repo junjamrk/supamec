@@ -92,9 +92,9 @@ export class PersonalLedger {
     return {...data,owner,project:row.project,sourceTitle,conclusionEn:data.conclusionEn ?? legacy(data.conclusion),
       history:data.history.map(h=>({...h,reasonEn:h.reasonEn ?? legacy(h.reason)}))}
   }
-  async read(owner:string, now:Date, id?:string) {
+  async read(owner:string, now:Date, id?:string, completedSince?:number) {
     const midnight=new Date(now); midnight.setHours(0,0,0,0)
-    const start=midnight.toISOString()
+    const start=completedSince===undefined ? midnight.toISOString() : new Date(completedSince).toISOString()
     const rows=this.store.responsibilities.candidates(owner,start,id)
     const groups:{snoozed:PrivateObligation[],pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
       {snoozed:[],pending_me:[],waiting_other:[],done_today:[],life:[]}

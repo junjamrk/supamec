@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { execFile } from 'node:child_process'
-import { chmodSync,copyFileSync,mkdtempSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
+import { chmodSync,copyFileSync,cpSync,mkdtempSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
@@ -505,4 +505,58 @@ it('fences overlapping MR reads and retains the observed release and return of a
     assert.deepEqual(current()?.data.history.map(h=>h.state),['pending_me','released','pending_me'])
     assert.equal(store.responsibilities.candidates('someone-else','2000-01-01').length,0)
   } finally { store.close() }
+})
+
+it('delivers scheduled private briefings from the same SQLite seed only when the applicable memory supports the watch',async t=>{
+  const request=await loopbackClient(t),signed=fixtureDocument(t,48,true),token='synthetic',headers={'X-AIU-Token':token}
+  const root=mkdtempSync(join(tmpdir(),'briefing-clones-')),seed=join(root,'seed')
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const agreement={repository:signed.repository,path:'发布约定.md',refspec:'refs/heads/project',ref:'reviews',heading:'灰度观察',field:'观察期',signers:signed.publicKeys}
+  const config={owner,port:0,discoveryIntervalMs:7*24*hour,briefing:{times:['00:00','00:01','02:00'],timeZone:'UTC',watchProjects:[project]},
+    capabilities:[{name:'codebase-mr',version:'1',settings:{userId:'10',tenantId:'0'},projects:[{project,repositories:[repository],review:agreement}]}]}
+  const base=fixture(),seedClock=new VirtualClock(start)
+  const first=createPersonalHost({...config,stateDirectory:seed},{token,clock:seedClock,registry:[codebaseSource(base.read)]})
+  const seedUrl=await first.start()
+  try{
+    await seedClock.advanceBy(60_000)
+    const page=await(await request(seedUrl+'/api/briefings',{headers})).json()
+    assert.equal(page.windows[0].items[0].group,'added')
+    assert.match(page.windows[0].items[0].item.conclusion,/待我评审/)
+    assert.equal((await request(seedUrl+'/api/briefings')).status,403)
+  }finally{await first.stop()}
+  const relative=join(readdirSync(seed)[0]!,'approvals.sqlite')
+  const cases=[]
+  for(const [corrected,disabled] of [[false,false],[true,false],[false,true],[true,true]] as const){
+    const directory=join(root,'case-'+cases.length);cpSync(seed,directory,{recursive:true})
+    let clock=new VirtualClock(start+47*hour)
+    const {read,state}=fixture()
+    const open=()=>createPersonalHost({...config,stateDirectory:directory},{clock,token,registry:[codebaseSource(read)],evaluation:disabled?{knowledgeReads:'off'}:undefined})
+    let engine=open(),url=await engine.start()
+    const db=new DatabaseSync(join(directory,relative),{readOnly:true})
+    const page=async()=> (await(await request(url+'/api/briefings',{headers})).json()).windows as {watches:{id:number,knowledgeRefs:string[]}[],items:{group:string,item:{id:string}}[]}[]
+    const counts=[],refs:string[][]=[]
+    try{
+      if(corrected){
+        const res=await request(url+'/api/knowledge/'+encodeURIComponent(project+'/合并请求评审时限')+'/revisions',{method:'POST',
+          headers:{...headers,'content-type':'application/json'},body:JSON.stringify({value:String(72*hour),baseRevision:1,requestId:'11111111-1111-4111-8111-111111111111'})})
+        assert.equal(res.status,200)
+      }
+      for(const h of [48,50,72]){
+        await engine.stop();clock=new VirtualClock(start+h*hour);engine=open();url=await engine.start()
+        const windows=await page(),watches=windows.flatMap(w=>w.watches)
+        counts.push(Number(db.prepare("SELECT COUNT(*) AS n FROM briefing_watches").get()!.n))
+        assert.equal(watches.length,counts.at(-1))
+        refs.push(watches.flatMap(w=>w.knowledgeRefs))
+        if(h===48 && !corrected && !disabled && process.env.PACHAT_BRIEFING_GALLERY && process.env.PACHAT_BRIEFING_PICTURES)
+          await promisify(execFile)(process.env.PACHAT_BRIEFING_GALLERY,[process.env.PACHAT_BRIEFING_PICTURES,'--briefing',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+      }
+      assert.deepEqual(counts,disabled?[0,0,0]:corrected?[0,0,1]:[1,1,1])
+      assert.ok(refs.flat().every(s=>s.endsWith(corrected?'@2':'@1')))
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM push_log').get()!.n,0)
+      state.visible=false
+      assert.deepEqual(await page(),[])
+      cases.push({corrected,knowledgeReads:disabled?'off':'on',counts,knowledgeRefs:refs})
+    }finally{db.close();await engine.stop()}
+  }
+  if(process.env.PACHAT_BRIEFING_REPORT)writeFileSync(process.env.PACHAT_BRIEFING_REPORT,JSON.stringify({hours:[48,50,72],clonedSeed:true,cases},null,2)+'\n')
 })

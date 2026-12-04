@@ -10,6 +10,7 @@ import type { DiscoveryWatchBinding, CardWatchBinding } from '../watch/card-sour
 import { approvalCLI,approvalCode,chatCLI,instanceScope,taskScope,type ApprovalTransport,type ChatTransport } from '../adapters/approval-cli.ts'
 import { AccountChats } from '../adapters/account-chats.ts'
 import { LarkApproval } from '../adapters/lark-approval.ts'
+import { briefingConfig } from '../notifications/briefing-time.ts'
 import { SystemClock,type Clock } from '../clock.ts'
 import { createEngine } from '../engine.ts'
 import { chatAgreement } from '../derive/chat-worker.ts'
@@ -22,6 +23,7 @@ const text=z.string().trim().min(1),path=text.refine(isAbsolute)
 const configSchema=z.object({
   profile:text.optional(),tenant:text.optional(),owner:text,appId:text.optional(),openId:text.optional(),stateDirectory:path,port:z.number().int().min(0).max(65535).default(7477),
   discoveryIntervalMs:z.number().int().positive().max(2_147_483_647).optional(),
+  briefing:briefingConfig,
   capabilities:z.array(sourceEntry).default([]),
   chatIntake:z.object({model:approvedModel,agreements:z.array(z.object({project:text,agreement:agreementSchema}).strict()).default([]),rooms:z.array(z.object({roomId:z.string().regex(/^[1-9]\d*$/u),project:text,
     aliases:z.array(text.min(2)).default([]),sensitivity:z.enum(['normal','l4','unknown']).default('unknown')}).strict()).min(1)}).strict().optional(),
@@ -111,12 +113,16 @@ export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),
     },accountChats:config.accountChats ? new AccountChats({profile,tenant,owner,appId,openId},chatTransport ?? chatCLI(profile,config.accountChatPageSize)) : undefined,
       canView:d=>d.owner===owner && (d.watchId.startsWith('chat/')?chatProjects:projects).has(d.project),knowledge:{
       canRead,canCorrect:k=>k.owner===owner && canRead(k)}},
-    personalWorker:{owner,chatIntake:config.chatIntake && {model:classifier ?? new HttpModel(config.chatIntake.model),
+    personalWorker:{owner,briefing:config.briefing,chatIntake:config.chatIntake && {model:classifier ?? new HttpModel(config.chatIntake.model),
       scopes:config.chatIntake.rooms.map(r=>({owner,project:r.project,aliases:r.aliases,sensitivity:r.sensitivity,reminders:rules.some(a=>a.project===r.project),connector:'larkx',
         stream:formatRef({platform:'feishu',tenant,kind:'conversation',nativeId:r.roomId}),
         sessionOwner:formatRef({platform:'feishu',tenant,kind:'participant',nativeId:config.larkx!.userId})}))},capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
       discoveryBindings:[...discoveryBindings,...enabledSources.flatMap(s=>s.bindings)],cardBindings,
-      policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:()=>({version:'approval-watch-v1',privateEnabled:true}),
+      policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:watch=>{
+        const digestOnly=config.briefing.watchProjects.includes(watch.project)
+        const privateEnabled=!digestOnly || config.briefing.times.length>0
+        return {version:digestOnly ? (privateEnabled?'briefing-v1':'briefing-off-v1') : 'approval-watch-v1',privateEnabled,digestOnly}
+      },
         canRead,readSource:async()=>null},
       onError:()=>console.error('Personal or project source unavailable. Check the personal inbox and configured project access.')}})
 }

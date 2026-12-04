@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DecisionInputs, PersonalAgent } from './personal-agent.ts'
+import { personalBriefingsResponse } from './api-schemas.ts'
 import type { OwnerNotification } from './notifications/inbox.ts'
 import type { SavedDecision } from './watch/repository.ts'
 import { messageContextResponse, personalDecisionResponse, personalInboxResponse, personalKnowledgeResponse, personalCorrectionRequest,
@@ -43,12 +44,12 @@ function respond(res: ServerResponse, status: number, value: unknown) {
   res.end(JSON.stringify(value))
 }
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
-  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents, ledger?:PersonalLedger): Promise<boolean> {
+  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents, ledger?:PersonalLedger, readBriefings?:()=>Promise<unknown>): Promise<boolean> {
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
   const feed = path.length===4 && path[2]==='account' && path[3]==='feed'
   const chats = path[2] === 'account' && path[3] === 'chats'
   const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations')
-  if (!ledgerRequest && !context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
+  if (path[2]!=='briefings' && !ledgerRequest && !context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
@@ -58,6 +59,12 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     return true
   }
   const visible = (id: number) => messages?.decisionView(id)
+  if(path[2]==='briefings'){
+    if(path.length!==3)respond(res,404,{error:'Not found'})
+    else if(req.method!=='GET')respond(res,405,{error:'Method not allowed'})
+    else respond(res,200,personalBriefingsResponse.parse({windows:await readBriefings?.() ?? []}))
+    return true
+  }
   if (ledgerRequest) {
     const detail=path[2]==='obligations'
     const original=detail && path.length===5 && path[4]==='message'

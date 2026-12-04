@@ -231,6 +231,38 @@ export class PersonalAgent {
     return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
   }
+  refreshDeliveryPolicy(owner:string,policy:PersonalPolicy,at:number) {
+    this.write(()=>{
+      const rows=this.db.prepare(`SELECT w.id,d.id AS decision,json_extract(d.data,'$.policyVersion') AS version
+        FROM watches w JOIN decisions d ON d.id=(SELECT MAX(x.id) FROM decisions x WHERE x.watch_id=w.id)
+        WHERE w.owner=? AND d.generation=w.generation`).all(owner)
+      for(const row of rows){
+        const watch=this.watch(String(row.id))!
+        if(policy.settings(watch).version!==row.version)this.signal(watch.id,'delivery-policy/'+row.decision,at)
+      }
+    })
+  }
+  async checkDigest(owner:string, id:number, policy:PersonalPolicy, now:()=>number, source?:CheckedWatchSource) {
+    const decision=this.watches.byId(owner,id)
+    if(!decision || decision.choice!=='digest')return
+    const watch=this.watch(decision.watchId), prior=this.trace(id,owner)?.observation
+    if(!watch || !prior)return
+    const managed=!!(watch.chatBinding || watch.cardBinding || watch.discoveryBinding)
+    if(managed && !await source?.canDeliver(watch,prior))return
+    // Managed sources have just verified the original fact and its grant. Reuse its evidence ID.
+    const at=now(), verified=managed ? {...prior,freshUntil:at+30_000,checkedAt:at} : null
+    const valid=()=>{
+      if(!this.db.prepare(`SELECT 1 FROM watches w WHERE owner=? AND id=? AND generation=?
+        AND (SELECT MAX(d.id) FROM decisions d WHERE d.watch_id=w.id)=?`).get(owner,watch.id,decision.generation,id) ||
+        (managed && source?.current && !source.current(watch,prior)))return false
+      const time=now()
+      const checked=decideWatch(watch,this.input(watch,time,policy,this.claims(watch,time,policy),
+        verified ?? this.latest(watch,time)),{kind:'change',ref:decision.triggerRef,at:time})
+      return checked.choice==='digest' && checked.policyVersion===decision.policyVersion &&
+        isDeepStrictEqual(checked.knowledgeRefs,decision.knowledgeRefs) && isDeepStrictEqual(checked.evidenceRefs,decision.evidenceRefs)
+    }
+    return valid() ? {decision,valid} : undefined
+  }
   async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at, source?: CheckedWatchSource) {
     const verifiedForDelivery = new Set<number>()
     this.activateBoundaries(owner, at)

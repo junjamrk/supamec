@@ -67,6 +67,10 @@ export const personalDecisionResponse = z.object({
   messageAnchors:z.array(anchorRef.extend({evidenceRef:z.string().regex(/^reply-check\/[1-9]\d*$/u).optional()})).optional(),observationRef:z.string().regex(/^observation\/private\/[1-9]\d*$/u).optional(),
   discoveryRef:z.string().regex(/^discovery\/[a-f0-9]{64}$/u).optional(),
 })
+export const personalBriefingsResponse=z.object({windows:z.array(z.object({
+  slot:tick,since:tick,cut:tick,timeZone:z.string(),items:z.array(z.object({group:z.enum(['added','escalated','completed']),item:privateObligation})),
+  watches:z.array(personalDecisionResponse),
+}))})
 export const personalReceiptResponse = z.object({id:z.string(), owner:z.string(), watchId:z.string(), project:z.string(), decisionId:z.number().int().positive(),
     generation:z.number().int(), obligationId:z.string().nullable(), channel:z.literal('private-inbox'), level:z.literal('watch'),
     deliveredAt:tick, dedupeKey:z.string(), reason:z.string(), evidenceRefs:refs, knowledgeRefs:refs})

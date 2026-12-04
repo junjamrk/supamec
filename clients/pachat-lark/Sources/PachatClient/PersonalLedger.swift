@@ -40,6 +40,10 @@ struct LedgerPage: Decodable {
 }
 
 @MainActor final class LedgerReader: ObservableObject {
+  @Published private(set) var showingBriefings=false
+  @Published private(set) var briefings:BriefingPage?
+  @Published private(set) var focusDecision:CoreDecision?
+  private var visibleItems:[LedgerItem] { showingBriefings ? briefings?.items ?? [] : page?.items ?? [] }
   @Published private(set) var page: LedgerPage?
   @Published private(set) var detail: LedgerItem?
   @Published private(set) var failed = false
@@ -52,12 +56,43 @@ struct LedgerPage: Decodable {
   let api: CoreReadClient
   init(_ api: CoreReadClient) { self.api = api }
 
-  func close() { detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
-  func hide() { listRequest = UUID(); close(); page = nil; failed = false }
+  func close() { focusDecision=nil; detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
+  func hide() { listRequest = UUID(); close(); page = nil; briefings=nil; failed = false }
+  func toggleBriefings() {
+    hide(); showingBriefings.toggle()
+  }
+  func openWatch(_ id:Int) async {
+    close()
+    let key=detailRequest
+    guard let target=briefings?.watch(id) else { return }
+    do {
+      let value:CoreDecision=try await api.request(["api","decisions",String(id)])
+      guard key==detailRequest, showingBriefings, !Task.isCancelled else { return }
+      await refresh()
+      guard key==detailRequest, !Task.isCancelled, briefings?.watch(id)==target,
+            value.id==id, value.owner==target.owner, value.watchId==target.watchId, value.choice=="digest" else { return }
+      focusDecision=value
+    } catch {
+      guard key==detailRequest else { return }
+      await refresh()
+    }
+  }
   func refresh() async {
     let key = UUID()
     listRequest = key
     do {
+      if showingBriefings {
+        let result:BriefingPage=try await api.request(["api","briefings"])
+        guard listRequest==key, !Task.isCancelled else { return }
+        briefings=result; failed=false
+        if let decision=focusDecision, result.watch(decision.id)==nil { close() }
+        if let item=detail {
+          if let visible=result.items.first(where:{$0.id==item.id && $0.owner==item.owner && $0.project==item.project}) {
+            if visible.actionVersion != item.actionVersion { close() }
+          } else { close() }
+        }
+        return
+      }
       let result: LedgerPage = try await api.request(["api","ledger"])
       guard listRequest == key, !Task.isCancelled else { return }
       guard Set(result.items.map(\.id)).count == result.items.count else { throw CoreReadError.badResponse }
@@ -121,12 +156,12 @@ struct LedgerPage: Decodable {
   func open(_ id: String) async {
     close()
     let key = detailRequest
-    guard let expected=page?.items.first(where: { $0.id == id }) else { return }
+    guard let expected=visibleItems.first(where: { $0.id == id }) else { return }
     opening = id
     do {
       let item: LedgerItem = try await api.request(["api","obligations",id])
       guard detailRequest == key, !Task.isCancelled, item.id == id,
-            page?.items.contains(where: { $0.id == id }) == true else { return }
+            visibleItems.contains(where: { $0.id == id }) else { return }
       guard item.owner==expected.owner, item.project==expected.project else { throw CoreReadError.identityChanged }
       detail = item
     } catch {
@@ -157,9 +192,9 @@ public struct PersonalLedgerConversation: View {
     guard let date = format.date(from:raw) else { return raw }
     return date.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier:english ? "en" : "zh_CN")))
   }
-  private func group(_ name: String, _ items: [LedgerItem]) -> some View {
-    VStack(alignment:.leading,spacing:9) {
-      if !items.isEmpty {
+  @ViewBuilder private func group(_ name: String, _ items: [LedgerItem]) -> some View {
+    if !items.isEmpty {
+      VStack(alignment:.leading,spacing:9) {
         Text(verbatim:name).font(Theme.font(13,.semibold)).foregroundStyle(Theme.muted)
         ForEach(items) { item in
           Button { selected = item.id; Task { await ledger.open(item.id) } } label: {
@@ -181,7 +216,14 @@ public struct PersonalLedgerConversation: View {
   }
   public var body: some View {
     VStack(spacing:0) {
-      ReaderHeader(title:t("事项账本","My ledger"),subtitle:t("仅自己可见","Only visible to you")) {
+      ReaderHeader(title:ledger.showingBriefings ? t("个人简报","My briefings") : t("事项账本","My ledger"),subtitle:t("仅自己可见","Only visible to you")) {
+        Button { ledger.toggleBriefings(); observation=nil; Task { await ledger.refresh() } } label: {
+          HStack(spacing:5) {
+            Image(systemName:ledger.showingBriefings ? "chevron.backward" : "text.book.closed").font(.system(size:12,weight:.medium))
+            Text(ledger.showingBriefings ? t("账本","Ledger") : t("简报","Briefings")).font(Theme.font(13,.semibold))
+          }.padding(.horizontal,12).frame(height:36).background(Color(rgb:0xf4f4f4),in:Capsule())
+        }.accessibilityLabel(ledger.showingBriefings ? t("返回事项账本","Back to ledger") : t("个人简报","My briefings"))
+          .help(ledger.showingBriefings ? t("返回事项账本","Back to ledger") : t("个人简报","My briefings"))
         Button { Task { await ledger.refresh() } } label: {
           Image(systemName:"arrow.clockwise").font(.system(size:15,weight:.medium))
             .frame(width:38,height:38).background(Color(rgb:0xf4f4f4),in:Circle())
@@ -190,7 +232,34 @@ public struct PersonalLedgerConversation: View {
       ZStack(alignment:.topTrailing) {
         InboxScroll {
           VStack(alignment:.leading,spacing:14) {
-            if let page = ledger.page {
+            if ledger.showingBriefings {
+              if let result=ledger.briefings {
+                ForEach(result.windows) { window in
+                  VStack(alignment:.leading,spacing:3) {
+                    Text(verbatim:window.stamp(window.slot,english:english)).font(Theme.font(15,.semibold))
+                    Text(verbatim:window.stamp(window.since,english:english)+" – "+window.stamp(window.cut,english:english)+" · "+window.timeZone)
+                      .font(Theme.font(12)).foregroundStyle(Theme.muted)
+                  }
+                  group(t("新增","Added"),window.items.filter{$0.group=="added"}.map(\.item))
+                  group(t("升级","Escalated"),window.items.filter{$0.group=="escalated"}.map(\.item))
+                  group(t("已了结","Completed"),window.items.filter{$0.group=="completed"}.map(\.item))
+                  if !window.watches.isEmpty {
+                    Text(t("本人关注","My watches")).font(Theme.font(13,.semibold)).foregroundStyle(Theme.muted)
+                    ForEach(window.watches,id:\.id) { watch in
+                      Button { Task { await ledger.openWatch(watch.id) } } label: {
+                        HStack {
+                          Text(verbatim:watch.reason).multilineTextAlignment(.leading).font(Theme.font(messageSize))
+                          Spacer(minLength:4)
+                          Image(systemName:"chevron.right").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
+                        }.padding(.horizontal,14).padding(.vertical,10).background(Color(rgb:0xf5f5f7),in:RoundedRectangle(cornerRadius:12))
+                      }
+                    }
+                  }
+                }
+                if result.windows.isEmpty { Text(t("暂无简报","No briefings yet")) }
+              } else if ledger.failed { Text(t("暂时无法读取简报","Briefings unavailable")) }
+              else { ProgressView().controlSize(.small) }
+            } else if let page = ledger.page {
               group(t("需要我","Needs me"),page.pending_me)
               group(t("等别人","Waiting on others"),page.waiting_other)
               group(t("已推迟","Snoozed"),page.snoozed ?? [])
@@ -202,6 +271,9 @@ public struct PersonalLedgerConversation: View {
             else { ProgressView().controlSize(.small) }
           }.font(Theme.font(14)).foregroundStyle(Theme.ink).padding(.horizontal,24).padding(.vertical,16)
             .frame(maxWidth:.infinity,alignment:.leading)
+        }
+        if let decision=ledger.focusDecision {
+          BriefingReason(decision:decision,api:ledger.api,english:english) { ledger.close() }.id(decision.id)
         }
         if let item = ledger.detail {
           ScrollView {

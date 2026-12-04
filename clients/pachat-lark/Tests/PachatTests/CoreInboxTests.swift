@@ -27,6 +27,19 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
       client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: object))
       client?.urlProtocolDidFinishLoading(self)
     }
+    if (21480...21481).contains(port) {
+      let decision:[String:Any]=["id":5,"watchId":"watch","owner":"owner","project":"sample","choice":"digest","asOf":300,
+        "reason":"Review due","evidenceRefs":["source"],"knowledgeRefs":["policy@1"]]
+      let window:[String:Any]=["slot":300,"since":100,"cut":302,"timeZone":"UTC","items":[],"watches":[decision]]
+      if url.path=="/api/briefings" {
+        let index=Self.log(port).filter{$0.url?.path==url.path}.count
+        reply(200,["windows":index==1 ? [window] : []]);return
+      }
+      if url.path=="/api/decisions/5" {
+        Self.lock.withLock { Self.delayed[port] = { reply(200,decision) } };return
+      }
+      reply(404,[:]);return
+    }
     if port==21473 {
       let row:[String:Any]=["id":"one","owner":"owner","project":"sample","state":"pending_me","actionVersion":"p/0/open",
         "conclusion":"Review due","systemOfRecord":"sample","history":[]]
@@ -518,4 +531,28 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   await reader.apply(.reply(target.token),item:previous,english:true)
   #expect(reader.detail?.offeredReplies.isEmpty==true)
   #expect(SyntheticCore.log(port).allSatisfy { $0.httpMethod != "POST" })
+}
+
+@MainActor @Test func briefingWatchRefreshRejectsWithdrawalAndLateResponseAfterLeaving() async throws {
+  for port in [21480,21481] {
+    let ledger=LedgerReader(try synthetic(port))
+    ledger.toggleBriefings();await ledger.refresh()
+    #expect(ledger.briefings?.watch(5)?.knowledgeRefs==["policy@1"])
+    let opening=Task { await ledger.openWatch(5) }
+    for _ in 0..<80 {
+      if SyntheticCore.hasDelayed(port) { break }
+      try await Task.sleep(nanoseconds:5_000_000)
+    }
+    try #require(SyntheticCore.hasDelayed(port))
+    if port==21481 { ledger.hide() }
+    SyntheticCore.completeDelayed(port)
+    await opening.value
+    #expect(ledger.focusDecision==nil)
+    if port==21481 {
+      #expect(ledger.briefings==nil)
+      #expect(SyntheticCore.log(port).filter{$0.url?.path=="/api/briefings"}.count==1)
+    } else {
+      #expect(ledger.briefings?.windows.count==0)
+    }
+  }
 }
