@@ -12,6 +12,8 @@ import { AccountChats } from '../adapters/account-chats.ts'
 import { LarkApproval } from '../adapters/lark-approval.ts'
 import { SystemClock,type Clock } from '../clock.ts'
 import { createEngine } from '../engine.ts'
+import { HttpModel,approvedModel } from '../model/structured.ts'
+import type { ModelPort } from '../ports.ts'
 import { installedSources } from '../adapters/installed.ts'
 import { agreementSchema,installSources,signedAgreement,sourceEntry,type SourceRegistration } from '../adapters/personal-source.ts'
 
@@ -20,6 +22,8 @@ const configSchema=z.object({
   profile:text.optional(),tenant:text.optional(),owner:text,appId:text.optional(),openId:text.optional(),stateDirectory:path,port:z.number().int().min(0).max(65535).default(7477),
   discoveryIntervalMs:z.number().int().positive().max(2_147_483_647).optional(),
   capabilities:z.array(sourceEntry).default([]),
+  chatIntake:z.object({model:approvedModel,rooms:z.array(z.object({roomId:z.string().regex(/^[1-9]\d*$/u),project:text,
+    aliases:z.array(text.min(2)).default([]),sensitivity:z.enum(['normal','l4','unknown']).default('unknown')}).strict()).min(1)}).strict().optional(),
   accountChats:z.boolean().default(false),
   larkx:feedConfig.extend({home:path,python:path}).strict().optional(),
   accountChatPageSize:z.number().int().min(1).max(50).default(50),
@@ -27,6 +31,7 @@ const configSchema=z.object({
     card:z.object({roomId:z.string().regex(/^[1-9]\d*$/u),authorId:z.string().regex(/^[1-9]\d*$/u),
       origin:text,pathname:text,parameter:text}).strict().optional(),agreement:agreementSchema}).strict()).default([]),
 }).strict().refine(c=>c.accountChats || c.larkx || c.projects.length>0 || c.capabilities.length>0,'Configure a personal source')
+  .refine(c=>!c.chatIntake || !!c.larkx && c.chatIntake.rooms.every(r=>c.larkx!.roomIds==='all' || c.larkx!.roomIds.includes(r.roomId)),'Chat intake room must be in the configured account feed')
   .refine(c=>!(c.accountChats || c.larkx || c.projects.length) || !!(c.profile && c.tenant && c.appId && c.openId),'A Feishu source requires its pinned account')
 export async function approvalAccess(profile:string,transport=approvalCLI(profile)) {
   const status=z.object({identities:z.object({user:z.object({available:z.boolean(),scope:z.string().optional()})})}).safeParse(await transport({kind:'status'}))
@@ -46,10 +51,11 @@ export interface PersonalHostOptions {
   feedClient?:FeedClient
   lease?:FeedLease
   evaluation?:{knowledgeReads:'off'}
+  classifier?:ModelPort
   registry?:readonly SourceRegistration[]
 }
 export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),transport,chatTransport,feedClient,
-  lease=acquireAccountFeed,evaluation,registry=installedSources}:PersonalHostOptions) {
+  lease=acquireAccountFeed,evaluation,classifier,registry=installedSources}:PersonalHostOptions) {
   const config=configSchema.parse(input)
   if (!token || /[^\x21-\x7e]/u.test(token)) throw Error('Provide AIU_CORE_TOKEN to Core and Pachat')
   if (new Set(config.projects.map(p=>p.project)).size!==config.projects.length) throw Error('Duplicate approval project')
@@ -98,7 +104,10 @@ export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),
     },accountChats:config.accountChats ? new AccountChats({profile,tenant,owner,appId,openId},chatTransport ?? chatCLI(profile,config.accountChatPageSize)) : undefined,
       canView:d=>d.owner===owner && projects.has(d.project),knowledge:{
       canRead:k=>projects.has(k.project),canCorrect:k=>k.owner===owner && projects.has(k.project)}},
-    personalWorker:{owner,capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
+    personalWorker:{owner,chatIntake:config.chatIntake && {model:classifier ?? new HttpModel(config.chatIntake.model),
+      scopes:config.chatIntake.rooms.map(r=>({owner,project:r.project,aliases:r.aliases,sensitivity:r.sensitivity,connector:'larkx',
+        stream:formatRef({platform:'feishu',tenant,kind:'conversation',nativeId:r.roomId}),
+        sessionOwner:formatRef({platform:'feishu',tenant,kind:'participant',nativeId:config.larkx!.userId})}))},capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
       discoveryBindings:[...discoveryBindings,...enabledSources.flatMap(s=>s.bindings)],cardBindings,
       policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:()=>({version:'approval-watch-v1',privateEnabled:true}),
         canRead:k=>projects.has(k.project),readSource:async()=>null},

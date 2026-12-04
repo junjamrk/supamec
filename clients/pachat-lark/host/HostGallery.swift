@@ -476,13 +476,33 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
         window.makeKeyAndOrderFront(nil)
         try await settle()
         try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
+        if ["--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
+          let done=CommandLine.arguments[2]=="--chat-done"
+          try await press("事项账本")
+          try await press("核对周报")
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"缺少原有事项详情")
+          if CommandLine.arguments[2]=="--chat-promise" {
+            try require(try clickRenderedLabel("预计期限",clickWhenFound:false),"未显示承诺的期限")
+            try capture("chat-promise")
+            return
+          }
+          try capture(done ? "chat-done" : "chat-request")
+          if !done {
+            try await press("查看消息原文")
+            try require(try clickRenderedLabel("请帮我核对周报",clickWhenFound:false),"未定位到该事项的消息原文")
+            try capture("chat-request-source")
+            escape();try await settle()
+            try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未返回同一事项")
+          }
+          return
+        }
         if CommandLine.arguments[2]=="--reply-source" {
           try await press("查看判断依据")
           // Vision can confuse the characters in 唤醒 at the original 12pt size.
@@ -766,7 +786,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

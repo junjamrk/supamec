@@ -6,6 +6,7 @@ import type { PersonalAgent, PersonalPolicy } from './personal-agent.ts'
 import type { Claim } from './knowledge/select.ts'
 import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
+import { ChatWorker,type ChatIntakeConfig } from './derive/chat-worker.ts'
 import { SourceRunner } from './sources.ts'
 import { Store } from './storage/store.ts'
 import { CardSource, type CardWatchBinding, type DiscoveryWatchBinding } from './watch/card-source.ts'
@@ -15,6 +16,7 @@ export { freshnessOf } from './capabilities.ts'
 interface PersonalWorkerOptions {
   owner: string
   policy: PersonalPolicy
+  chatIntake?:ChatIntakeConfig
   cardBindings?: readonly CardWatchBinding[]
   discoveryBindings?: readonly DiscoveryWatchBinding[]
   discoveryIntervalMs?:number
@@ -116,6 +118,7 @@ export function createEngine(options: EngineOptions) {
     let sources: SourceRunner[] = []
     let caps: Capabilities | undefined
     let worker: ReturnType<typeof personalScheduler> | undefined
+    let chats:ChatWorker|undefined
     let documents:ProjectDocuments | undefined
     let discovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
     shutdown = async () => {
@@ -124,7 +127,7 @@ export function createEngine(options: EngineOptions) {
       activeDiscovery = undefined
       try {
         try {
-          try { await Promise.all([documents?.stop(),discovery?.stop()]) } finally { await worker?.stop() }
+          try { await Promise.all([documents?.stop(),discovery?.stop(),chats?.stop()]) } finally { await worker?.stop() }
         } finally {
           await api?.close()
           await Promise.all([...sources.map(source => source.stop()), caps?.stop()])
@@ -147,8 +150,15 @@ export function createEngine(options: EngineOptions) {
         ? new CardSource(config.cardBindings ?? [],config.owner,options.connectors,caps,store,options.clock,config.discoveryBindings) : undefined
       if (cards && config?.discoveryBindings?.length) discovery=cards.scheduleDiscovery(config.discoveryIntervalMs,
         config.onError ?? (error=>console.error('Private business discovery failed',error)))
+      if(config?.chatIntake) {
+        if(!access || access.owner!==config.owner || config.chatIntake.scopes.some(s=>s.owner!==access.owner))throw Error('Chat intake requires its own personal workspace')
+        store.protectArchive()
+        chats=new ChatWorker(store,options.clock,config.chatIntake,options.connectors)
+      }
       sources = Object.entries(options.connectors)
-        .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish, cards?.ingest))
+        .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
+          (source,member,row,at,version)=>{cards?.ingest(source,member,row,at);chats?.ingest(source,member,row,at,version)},
+          (source,member,stream,version)=>chats?.registered(source,member,stream,version)))
       if (config) {
         const policy = { ...config.policy, canRead: (claim: Claim) => bound.permits(claim) && config.policy.canRead(claim) }
         worker = personalScheduler(store.personal, options.clock, { ...config, policy },
@@ -163,11 +173,12 @@ export function createEngine(options: EngineOptions) {
           ...knowledge, canRead: (claim: Claim) => bound.permits(claim) && knowledge.canRead(claim),
         } }),
       }
-      api = createApi(store, sources, caps, options.clock, restricted, cards)
+      api = createApi(store, sources, caps, options.clock, restricted, cards,chats)
       await bound.start()
       await Promise.all([caps.start(), ...sources.filter(source => !source.isPrivate).map(source => source.start()), discovery ? undefined : worker?.start()])
       if (discovery) { await discovery.refresh(); await worker?.start() }
       const address = await api.listen(options.apiPort)
+      chats?.start()
       // Private history scans may be long. Pachat and the private inbox must already be reachable.
       for (const source of sources.filter(source => source.isPrivate)) {
         void source.start().catch(() => config?.onError?.(Error('Private chat feed start failed')))

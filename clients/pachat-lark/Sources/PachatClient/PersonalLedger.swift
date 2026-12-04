@@ -24,6 +24,8 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   struct Until: Decodable, Equatable { let time, condition: String? }
   let actionVersion, actionAsOf, undoUntil: String?
   let until: Until?
+  var dueAt: String? = nil
+  var deadlineBasis: String? = nil
   let sourceTitle: EvidenceLabel?
   let id, state, conclusion, systemOfRecord: String
   let history: [Entry]
@@ -139,9 +141,11 @@ public struct PersonalLedgerConversation: View {
   @State private var selected: String?
   @State private var observation: String?
   @State private var active = true
+  private let sourceRow: ((SourceMessage,CGFloat)->AnyView)?
   private let messageSize: CGFloat
   private let english, reduceMotion: Bool
-  public init(inbox: CoreInbox, messageSize: CGFloat, english: Bool, reduceMotion: Bool) {
+  public init(inbox: CoreInbox, messageSize: CGFloat, english: Bool, reduceMotion: Bool, sourceRow: ((SourceMessage,CGFloat)->AnyView)? = nil) {
+    self.sourceRow=sourceRow
     ledger = inbox.ledger; self.messageSize = messageSize; self.english = english; self.reduceMotion = reduceMotion
   }
   private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
@@ -201,14 +205,17 @@ public struct PersonalLedgerConversation: View {
           ScrollView {
             VStack(alignment:.leading,spacing:14) {
               HStack {
-                Text(observation==nil ? t("事项详情","Item details") : t("业务查证","Business evidence")).font(Theme.font(15,.bold))
+                Text(observation==nil ? t("事项详情","Item details") : item.systemOfRecord=="chat" ? t("消息原文","Original message") : t("业务查证","Business evidence")).font(Theme.font(15,.bold))
                 Spacer()
                 Button(action:dismiss) { Image(systemName:observation==nil ? "xmark" : "chevron.backward").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
                   .accessibilityLabel(observation==nil ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
                   .help(observation==nil ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
                   .keyboardShortcut(.cancelAction).focused($focus,equals:"close")
               }
-              if let ref=observation,let entry=item.history.first(where: { $0.evidence?.contains(where: { $0.kind=="observation" && $0.ref==ref })==true }) {
+              if let ref=observation, item.systemOfRecord=="chat", item.history.contains(where:{ $0.evidence?.contains(where:{$0.ref==ref})==true }) {
+                LedgerMessageInspector(api:ledger.api,item:item,ref:ref,english:english,row:sourceRow)
+                  .id(item.id+"/"+ref)
+              } else if let ref=observation,let entry=item.history.first(where: { $0.evidence?.contains(where: { $0.kind=="observation" && $0.ref==ref })==true }) {
                 ObservationInspector(ref:ref,subject:.obligation(item,entry),api:ledger.api,english:english) {
                   observation=nil; ledger.hide(); await ledger.refresh()
                 }
@@ -216,6 +223,9 @@ public struct PersonalLedgerConversation: View {
                 Text(verbatim:english ? item.conclusionEn ?? item.conclusion : item.conclusion)
                   .font(Theme.font(messageSize,.semibold)).textSelection(.enabled)
                 Text(verbatim:item.sourceTitle?.text(english) ?? item.systemOfRecord).font(Theme.font(12)).foregroundStyle(Theme.muted)
+                if item.systemOfRecord=="chat", item.state != "done", let due=item.dueAt {
+                  Text(verbatim:(item.deadlineBasis=="next_day_end" ? t("预计期限（次日下班）","Estimated due (end of next day)") : t("约定时间","Due"))+" · "+date(due)).font(Theme.font(13)).foregroundStyle(Theme.muted)
+                }
                 if item.actionVersion != nil && ["pending_me","waiting_other","snoozed"].contains(item.state) {
                   LedgerActionMenu(item:item,english:english,saving:ledger.saving) { choice in
                     Task { await ledger.apply(choice,item:item,english:english) }
@@ -228,10 +238,10 @@ public struct PersonalLedgerConversation: View {
                     Text(verbatim:english ? entry.reasonEn ?? entry.reason : entry.reason).font(Theme.font(14)).textSelection(.enabled)
                     Text(verbatim:date(entry.occurredAt)).font(Theme.font(12)).foregroundStyle(Theme.muted)
                     if item.owner != nil && item.project != nil {
-                      ForEach(entry.evidence?.filter { $0.kind=="observation" } ?? [],id:\.ref) { evidence in
+                      ForEach(entry.evidence?.filter { $0.kind=="observation" || (item.systemOfRecord=="chat" && ["event","reply"].contains($0.kind)) } ?? [],id:\.ref) { evidence in
                         Button { observation=evidence.ref; focus="close" } label: {
                           HStack(spacing:4) {
-                            Text(t("查看当时查证","View recorded evidence"))
+                            Text(item.systemOfRecord=="chat" ? t("查看消息原文","View original message") : t("查看当时查证","View recorded evidence"))
                             Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
                           }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
                         }.focused($focus,equals:evidence.ref)
@@ -247,6 +257,9 @@ public struct PersonalLedgerConversation: View {
       }
     }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
       .animation(osReduceMotion || reduceMotion ? nil : .easeOut(duration:0.22),value:ledger.detail != nil)
+      .onChange(of:ledger.detail?.history) { history in
+        if let ref=observation, history?.contains(where: { $0.evidence?.contains(where: { $0.ref==ref })==true }) != true { observation=nil }
+      }
       .onChange(of:ledger.detail?.id) { observation=nil; if $0 != nil { focus = "close" } }
       .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in
         active = false; observation=nil; ledger.hide()

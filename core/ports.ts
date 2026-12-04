@@ -75,6 +75,16 @@ export interface Capability {
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>
 }
+export interface ModelRequest<T> {
+  purpose:'classify'|'knowledge'|'chief'|'draft'|'rule'
+  promptVersion:string
+  sensitivity:'normal'|'l4'|'unknown'
+  instructions:string
+  context:string
+  schemaName:string
+  output:z.ZodType<T>
+}
 export interface ModelPort {
-  generate<T>(request: { instructions: string, context: string, output: z.ZodType<T> }): Promise<T>
+  readonly model:string
+  generate<T>(request:ModelRequest<T>):Promise<T>
 }

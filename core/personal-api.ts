@@ -60,6 +60,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   const visible = (id: number) => messages?.decisionView(id)
   if (ledgerRequest) {
     const detail=path[2]==='obligations'
+    const original=detail && path.length===5 && path[4]==='message'
     const observation=detail && path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5] ?? '') && Number.isSafeInteger(Number(path[5]))
     if (detail && ledger && path.length===5 && path[4]==='actions' && /^[a-f0-9]{64}$/.test(path[3] ?? '') && req.method==='POST') {
       try {
@@ -73,8 +74,12 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
         respond(res,error.status,{error:error.message})
       }
     } else if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
-    else if (!ledger || (detail ? !observation && path.length!==4 || !/^[a-f0-9]{64}$/.test(path[3] ?? '') : path.length!==3)) respond(res,404,{error:'Not found'})
-    else if (observation) {
+    else if (!ledger || (detail ? !observation && !original && path.length!==4 || !/^[a-f0-9]{64}$/.test(path[3] ?? '') : path.length!==3)) respond(res,404,{error:'Not found'})
+    else if(original) {
+      const parsed=messageRefSchema.safeParse(url.searchParams.get('event'))
+      const proof=parsed.success && await ledger.chats?.original(access.owner,path[3]!,parsed.data)
+      respond(res,proof?200:404,proof?messageContextResponse.parse(proof):{error:'Not found'})
+    } else if (observation) {
       const proof=await ledger.observation(access.owner,clock.now(),path[3]!,'observation/private/'+path[5])
       respond(res,proof?200:404,proof?obligationObservationDetail.parse(proof):{error:'Not found'})
     } else if(detail) {

@@ -2,10 +2,9 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { Capabilities } from '../capabilities.ts'
-import { categorySchema, formatRef, parseRef, participantRefSchema, streamSchema, observationErrorSchema, type CardSignal, type ObservationError } from '../domain.ts'
+import { categorySchema, formatRef, parseRef, participantRefSchema, streamSchema, observationErrorSchema, type CardSignal, type Ref, type Change, type ObservationError } from '../domain.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
-import type { OnArchivedChange } from '../sources.ts'
 import type { SourceSnapshot, Watch } from './decide.ts'
 import { isArgusSummary,recognizeCard, projectObservation } from './card-input.ts'
 import { ReplySource } from './reply-source.ts'
@@ -191,7 +190,7 @@ export class CardSource {
       async stop(){stopped=true;await Promise.all(jobs.map(job=>job.stop()))}}
   }
   // Runs within the archive + checkpoint transaction. No network call belongs in this hook.
-  ingest: OnArchivedChange = (source, sessionOwner, row, at) => {
+  ingest = (source:string, sessionOwner:Ref, row:Change, at:number) => {
     if (Date.parse(row.occurredAt) > at) return
     this.replies.ingest(source,sessionOwner,row,at)
     for (const [version, binding] of this.bindings) {

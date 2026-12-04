@@ -21,13 +21,35 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 
 示例通过 PersonalAgent 写入一份交接责任约定、本人关注和一条质检签字观测。Core 的私人收件箱会出现一条提醒，打开后可核对 Decision 的知识版本和证据引用。此模式固定使用合成账号 `fixture-engineer`，数据写入临时 SQLite。直接启动 `node core/tools/personal-fixture.ts --port 0` 时，父进程可读取 stdout 的单行 URL，在联测结束后向该子进程发送 SIGTERM。Ctrl-C 或 SIGTERM 会关闭监听并清理临时数据。
 
+## 本人聊天请求
+
+`npm run core:personal -- --config /absolute/path/to/personal.json` 读取既有个人配置。启用 `larkx` 后，可把下面的 `chatIntake` 加在配置顶层。每个房间归到一个项目，房间编号必须在同一账号的采集范围内。将占位端点、名称和房间换成实际获批值，密钥放在所指环境变量里。
+
+```json
+{
+  "chatIntake": {
+    "model": {
+      "endpoint": "https://model.example.invalid/v1/chat/completions",
+      "model": "approved-model-name",
+      "firstParty": true,
+      "tokenEnv": "AIU_CLASSIFY_TOKEN"
+    },
+    "rooms": [
+      {"roomId": "300000", "project": "发布 A", "sensitivity": "unknown", "aliases": []}
+    ]
+  }
+}
+```
+
+打开 Pachat 的「事项账本」，从「需要我」进入聊天事项，点历史记录的「查看消息原文」。同一页显示本人承诺和明确交付。未知密级与 L4 会话只能发往已批准的一方路由。合成验收运行 `node --test core/test/chat-intake.test.ts`。
+
 ## 目录与端口
 
 | 入口 | 职责 |
 | --- | --- |
 | `domain.ts` | Ref 编解码、消息块、Change、Observation、义务与外发意图的类型和校验。 |
 | `ports.ts` | `UserSessionConnector` 提供身份、会话、探测、实时流、回补、幂等写入、对账及撤销。可选的 `conversation` 和 `participant` 提供目录元数据。 |
-| `ports.ts` | `Capability` 声明发现查询、周期、默认新鲜度与实体类型，提供只读的 `discover` 和 `get`。`ModelPort` 为 P1 预留结构化模型输出接口。 |
+| `ports.ts` | `Capability` 声明发现查询、周期、默认新鲜度与实体类型，提供只读的 `discover` 和 `get`。`ModelPort` 为本人聊天分类提供带用途、提示版本和密级的 HTTP／录制模型接口。 |
 | `clock.ts` | `Clock` 提供当前时间和可取消的定时器。`SystemClock` 使用系统时间，`VirtualClock.advanceBy(ms)` 推进回放。 |
 | `connectors/replay.ts` | 从 fixture 构造参考连接器，按事件时间投递。 |
 | `storage/` | 单文件 SQLite 迁移、只追加 Archive 与FTS5 trigram 全文索引、观测日志与实体投影、义务历史和外发意图。Working 层驻留内存。 |

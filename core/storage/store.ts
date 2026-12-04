@@ -40,20 +40,24 @@ const discoveryMigration={id:'015-private-discovery',dependsOn:['009-watch'],sql
 const discoveryHints={id:'016-discovery-hints',dependsOn:[discoveryMigration.id],sql:`
   CREATE TABLE private_discovery_hints(owner TEXT NOT NULL,binding TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(owner,binding));`}
 
+import { ChatQueue, chatMigration } from './chat-intake.ts'
+
 export class Store {
   private db: DatabaseSync
   readonly responsibilities: Responsibilities
   readonly personal: PersonalAgent
   readonly replies: ReplyWaits
+  readonly chats:ChatQueue
   readonly archive: MessageArchive
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,...personalMigrations])
       this.responsibilities = new Responsibilities(this.db)
       this.personal = new PersonalAgent(this.db)
       this.replies = new ReplyWaits(this.db)
       this.archive = new MessageArchive(this.db)
+      this.chats = new ChatQueue(this.db)
     } catch (error) { this.db.close(); throw error }
   }
   // A private source permanently marks this database, including across config changes and restarts.

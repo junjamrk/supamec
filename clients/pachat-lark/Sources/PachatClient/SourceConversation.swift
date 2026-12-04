@@ -13,7 +13,7 @@ public struct SourceMessage: Decodable, Identifiable {
 }
 struct SourceWindow: Decodable {
   struct Gap: Decodable { let from, to: String }
-  struct Related: Decodable { let decisions: [Int] }
+  struct Related: Decodable { let decisions: [Int]; var obligations: [String]? = nil }
   let stream, event, focus, owner, title: String
   let before, after: String?
   let checkedAt: Int64

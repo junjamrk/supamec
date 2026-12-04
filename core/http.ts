@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import type { ChatWorker } from './derive/chat-worker.ts'
 import { PersonalLedger } from './personal-ledger.ts'
 import { handlePersonalResource, type PersonalAccess } from './personal-api.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -29,8 +30,8 @@ function frame(event: ApiEvent) {
   return `event: ${safe.type}\ndata: ${JSON.stringify(safe.data)}\n\n`
 }
 
-export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource) {
-  const ledger=personal && new PersonalLedger(store,caps,cards?.replies)
+export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker) {
+  const ledger=personal && new PersonalLedger(store,caps,cards?.replies,chats)
   const messages = personal && new MessageContextAPI(store,personal,cards)
   const clients = new Set<ServerResponse>()
   const inboxEvents = new InboxEvents()

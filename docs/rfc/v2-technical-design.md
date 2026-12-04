@@ -1192,6 +1192,26 @@ const classifyOutput = z.object({
 
 输出先经 zod 解析，再经第 12 节的校验器。anchor 不在本批内、refersTo 不在义务列表内的条目直接丢弃并计数。提示词有版本号，写进每条 Signal 的 `via`，评测报告按版本对比。
 
+#### 无业务卡片的聊天请求怎样进入 Pachat
+
+本人为采集账号选择会话、项目和获批模型。迁移 020 保存待分类的消息引用、授权代次、每个判断引用的本人或对方原话，以及模型与提示词版本。已有 v19 库首次启用时，从对应账号最近一次采集窗口的消息回执补建队列。每批调用模型前重读原会话，模型返回后再复核这一批的证据。原 Spy 的 `engine/src/sensors/feishu-sync.ts` 已区分单聊、本人发言和定向提醒。此处通过规范消息中的结构化 mention、直接父消息与已核验的话题参与记录恢复指向关系。
+
+```mermaid
+flowchart LR
+  Feed["已选会话的推送、回填或旧库消息回执"] --> Queue["SQLite 按会话等待 2 分钟，满 40 条先处理"]
+  Queue --> Filter["核实本人账号、消息、发送者与指向关系"]
+  Filter --> Port["D0 获批模型读取本批、此前 10 条和当时未结事项"]
+  Port --> Check["D1 校验消息锚点、原话、相关事项与责任人，再次回源"]
+  Check -->|对方请本人办理| Pending["Pachat 事项账本 · 需要我"]
+  Pending -->|本人说「明天给你」| Promise["同一事项保留待办，详情显示约定时间"]
+  Promise -->|本人交付且原文可核验| Done["今天已了结"]
+  Done -->|完成消息撤回| Pending
+  Pending --> Source["原有右栏 → 查看消息原文 → Pachat 消息行"]
+  Done --> Source
+```
+
+合成单聊中，「请帮我核对周报」「我明天给你周报」「周报已经核对完了」依次写入同一事项的三条历史，下一自然日 18:00 取本机日历，并在右栏标作「预计期限（次日下班）」。明确写出并核实的时刻显示为「约定时间」。单独的「收到」、对方替本人宣布完成以及对另一位群成员的 @ 均不能把本人请求办结。来源撤回后，原文链接失效，账本从仍可核验的历史计算当前状态。用户可从详情看引用并按 Esc 返回。本机默认关闭聊天分类，启用后给“密级未知”和 L4 会话配置一方模型。真实分类质量、跨会话关联、聊天事项的 Watch 提醒和推迟另有验收项。
+
 ### 11.4 实体解析
 
 一条 Signal 要落到哪条义务上，按下面的顺序决定。
@@ -1456,6 +1476,8 @@ T1 的接口只有 instructions、context、output 三个字段。D0 补上 purp
 - **recorded。** 键是 purpose、promptVersion、instructions、context、schema 名的哈希。测试里未命中就失败，所以提示词一改，测试会明确告诉你要重新录制。评测用真实模型跑完后，响应也会写进回放包，之后可以确定性地复跑。
 - **http。** 调用 OpenAI 兼容的 chat completions 端点，要求 JSON 输出，并把 zod schema 转成 JSON Schema 放进请求。输出先 zod 解析，失败重试一次。5xx 与超时按 2 秒、8 秒退避重试两次。单次超时 30 秒。
 
+当前 `core/model/structured.ts` 已提供两种执行路径。HTTP 从本机受信配置读取完整 endpoint、模型名和可选的密钥环境变量名，向该 endpoint 提交结构化请求；服务拒绝、输出缺失和传输失败分别处理。录制路径按模型、用途、提示版本、密级、完整输入、Schema 名及其内容取指纹，显式录制时仅将经校验的响应写入本机文件。相同输入重放直接读取录制文件，未录制输入会报错。D1 是当前接入方。Q3 的生产路由及 P1 其他用途按各自 PR 验收。
+
 ### 13.3 合规路由
 
 配置里列出批准的模型，每个模型标明是否为一方模型。上下文的 sensitivity 为 l4 或 unknown 时，只允许一方模型，否则抛类型化错误，不发请求。
@@ -1622,6 +1644,7 @@ Core 依据当前 owner、账号、知识作用域和受众过滤返回的记录
 | GET | `/api/events` | 已提交变更的 SSE 流 | A1 起 |
 | GET | `/api/ledger` | 分组的义务和计数，包含需要你、等别人、今天已了结、生活及折叠的噪音 | A1 骨架，D2/D5 补全 |
 | GET | `/api/obligations/:id` | 义务、证据链、观测新鲜度、状态历史及关联 Decision 引用 | D5 |
+| GET | `/api/obligations/:id/message?event=<ref>` | 当前账号和会话复核通过后返回该聊天事项确切引用的一条原消息。异事项、撤回或撤权返回 404 | D1、D2、U1 已接入 |
 | GET | `/api/obligations/:id/observations/:readId` | 返回所选历史记录的当时字段、查证时间和责任记录时间。本人、项目、主体、授权世代及不可变引用逐项匹配，撤权或错链返回 404 | D5、U1 已接入飞书审批与 Codebase MR |
 | POST | `/api/obligations/:id/actions` | 本人 MR／审批已接入 `snooze`、`resume`、`undo`。传 `requestId` 和详情返回的 `baseVersion = actionVersion`。推迟附 `until`（`afterSeconds: 3600`、绝对 `time`、`condition: system_complete` 或 `condition: reply` 加详情返回的 `token`）。done、ignore、reopen 仍在规划中 | D5 |
 | GET | `/api/conversations` | 当前账号的会话列表 | A1 |

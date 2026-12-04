@@ -15,7 +15,7 @@ interface Session {
   buffer?: Change[]
   done?: Promise<void>
 }
-export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number) => void
+export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number, grantVersion:string) => void
 
 export class SourceRunner {
   private name: string
@@ -39,10 +39,11 @@ export class SourceRunner {
   private sessionOwner?: Ref
   private grantVersion?: string
   private cursorSource: string
+  private onRegistered?:(source:string,member:Ref,stream:Ref,version:string)=>void
   private onArchived?: OnArchivedChange
 
   constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store,
-    publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange) {
+    publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange, onRegistered?:SourceRunner['onRegistered']) {
     this.name = name
     this.cursorSource = name
     this.connector = connector
@@ -50,11 +51,12 @@ export class SourceRunner {
     this.store = store
     this.publish = publish
     this.onArchived = onArchived
+    this.onRegistered = onRegistered
   }
   private ingest(row: Change, canonical: Ref, live: boolean, at: string) {
     const owner=this.sessionOwner
     return this.store.ingest(this.name,row,canonical,live,at,owner,this.cursorSource,()=>{
-      if (owner) this.onArchived?.(this.name,owner,{...row,stream:canonical},Date.parse(at))
+      if (owner && this.grantVersion) this.onArchived?.(this.name,owner,{...row,stream:canonical},Date.parse(at),this.grantVersion)
     }, this.connector.watchResume !== 'history')
   }
   get isPrivate() { return this.connector.archiveAccess === 'private' }
@@ -99,6 +101,7 @@ export class SourceRunner {
     await this.verifySession()
     this.store.directory(alias, known, this.clock.now().toISOString())
     this.store.archive.label({connector:this.name,sessionOwner:this.sessionOwner!},known.ref,known.title)
+    if(this.sessionOwner && this.grantVersion)this.onRegistered?.(this.name,this.sessionOwner,canonical,this.grantVersion)
     this.aliases.set(alias, canonical)
     return canonical
   }
