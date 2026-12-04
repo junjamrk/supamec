@@ -1,0 +1,402 @@
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import { commandFor, type Runner } from '../../adapters/commands.ts'
+import { readCommand } from '../../adapters/exec.ts'
+import { chatID, pageToken, profileName } from '../../adapters/lark-read-fields.ts'
+import { formatRef, instantSchema, parseRef, type Change, type Conversation, type Op, type Ref } from '../../domain.ts'
+import { gapSchema, type Gap, type Link, type Page, type Probe, type UserSessionConnector, type WriteResult } from '../../ports.ts'
+import { normalizeOfficialMessage, officialMessageSchema, type OfficialMessage } from './normalize.ts'
+
+const cliTimeoutMs = 8_000
+const cliMaxBytes = 2 * 1024 * 1024
+const defaultPageSize = 50
+const numericChatId = z.string().regex(/^[1-9]\d*$/u)
+const nonEmpty = z.string().min(1)
+
+const statusResponseSchema = z.object({
+  appId: z.string(),
+  identities: z.object({
+    user: z.object({
+      available: z.boolean(),
+      openId: z.string().optional(),
+      grantedAt: z.string().optional(),
+      scope: z.string().optional(),
+    }),
+  }),
+})
+
+const cliEnvelopeSchema = z.object({
+  ok: z.literal(true),
+  identity: z.literal('user'),
+  data: z.unknown(),
+})
+
+const officialEnvelopeSchema = z.object({
+  code: z.literal(0),
+  data: z.unknown(),
+})
+
+const roomsDataSchema = z.object({
+  has_more: z.boolean(),
+  page_token: z.string().nullish(),
+  chats: z.array(z.object({
+    chat_id: chatID,
+    name: z.string().nullish(),
+    chat_mode: z.enum(['p2p', 'group', 'topic']),
+    chat_status: z.string().optional(),
+  })).max(defaultPageSize),
+})
+
+const historyDataSchema = z.object({
+  has_more: z.boolean(),
+  page_token: z.string().nullish(),
+  items: z.array(officialMessageSchema).max(defaultPageSize),
+})
+
+const sourceConfigSchema = z.object({
+  tenant: nonEmpty,
+  profile: profileName,
+  appId: nonEmpty,
+  openId: nonEmpty,
+})
+
+class GrantError extends Error {}
+
+export interface FeishuCliStatus {
+  appId: string
+  openId: string
+  grantedAt: string
+  available: boolean
+  scope?: string
+}
+
+export interface FeishuCliChat {
+  chatId: string
+  kind: 'dm' | 'group' | 'topic'
+  title: string
+}
+
+export interface FeishuCliTransport {
+  status(): Promise<FeishuCliStatus>
+  listChats(page?: string): Promise<{ items: FeishuCliChat[], next?: string }>
+  exactHistory(chatId: string, fromMs: number, toMs: number, page?: string): Promise<{ items: OfficialMessage[], next?: string, gaps?: Gap[] }>
+}
+
+export interface FeishuCliSourceConfig {
+  tenant: string
+  profile: string
+  appId: string
+  openId: string
+  confirmedAliases?: ReadonlyMap<string, string>
+}
+
+function parseJsonStrict(raw: string): unknown {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error('Feishu CLI returned invalid JSON')
+  }
+}
+
+function unwrapHistoryData(json: unknown): z.infer<typeof historyDataSchema> {
+  const envelope = cliEnvelopeSchema.safeParse(json)
+  if (envelope.success) {
+    const direct = historyDataSchema.safeParse(envelope.data.data)
+    if (direct.success) return direct.data
+    const wrapped = officialEnvelopeSchema.safeParse(envelope.data.data)
+    if (wrapped.success) return historyDataSchema.parse(wrapped.data.data)
+    throw new Error('Feishu CLI returned invalid history payload')
+  }
+  const official = officialEnvelopeSchema.safeParse(json)
+  if (official.success) return historyDataSchema.parse(official.data.data)
+  throw new Error('Feishu CLI returned invalid history envelope')
+}
+
+function nextPageToken(hasMore: boolean, rawToken: string | null | undefined, previous: string | undefined): string | undefined {
+  if (!hasMore) return undefined
+  const parsed = pageToken.safeParse(rawToken)
+  if (!parsed.success || parsed.data === previous) {
+    throw new Error('Feishu CLI pagination token invalid')
+  }
+  return parsed.data
+}
+
+function safeGapReason(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    const cleaned = error.message.trim().replace(/[\r\n\0]+/gu, ' ').slice(0, 160)
+    return `feishu_cli_backfill_failed: ${cleaned}`
+  }
+  return 'feishu_cli_backfill_failed'
+}
+
+export function createFeishuCliTransport(profile: string, runner?: Runner): FeishuCliTransport {
+  const profileOption = `--profile=${profileName.parse(profile)}`
+  const exec: Runner = runner ?? ((command, args) => readCommand(command, args, { timeoutMs: cliTimeoutMs, maxBytes: cliMaxBytes }))
+
+  async function invoke(command: string, args: readonly string[]): Promise<unknown> {
+    const result = await exec(command, args)
+    if (result.exitCode === 124) throw new Error('Feishu CLI request timed out')
+    if (result.exitCode === 125) throw new Error('Feishu CLI response exceeded size limit')
+    if (result.exitCode !== 0) throw new Error('Feishu CLI request failed')
+    return parseJsonStrict(result.stdout)
+  }
+
+  return {
+    async status(): Promise<FeishuCliStatus> {
+      const cmd = commandFor('larkStatus', { profileOption })
+      const parsed = statusResponseSchema.parse(await invoke(cmd.command, cmd.args))
+      const { user } = parsed.identities
+      return {
+        appId: parsed.appId,
+        openId: user.openId ?? '',
+        grantedAt: user.grantedAt ?? '',
+        available: user.available,
+        ...(user.scope !== undefined ? { scope: user.scope } : {}),
+      }
+    },
+
+    async listChats(page?: string): Promise<{ items: FeishuCliChat[], next?: string }> {
+      const chatSize = String(defaultPageSize)
+      const cmd = page !== undefined
+        ? commandFor('larkRoomsPage', { profileOption, chatSize, pageOption: `--page-token=${pageToken.parse(page)}` })
+        : commandFor('larkRooms', { profileOption, chatSize })
+      const envelope = cliEnvelopeSchema.parse(await invoke(cmd.command, cmd.args))
+      const data = roomsDataSchema.parse(envelope.data)
+      const items: FeishuCliChat[] = data.chats
+        .filter(chat => !chat.chat_status || chat.chat_status === 'normal')
+        .map(chat => ({
+          chatId: chat.chat_id,
+          kind: chat.chat_mode === 'p2p' ? 'dm' : chat.chat_mode,
+          title: chat.name?.trim() || chat.chat_id,
+        }))
+      const next = nextPageToken(data.has_more, data.page_token, page)
+      return next !== undefined ? { items, next } : { items }
+    },
+
+    async exactHistory(chatId: string, fromMs: number, toMs: number, page?: string): Promise<{ items: OfficialMessage[], next?: string, gaps?: Gap[] }> {
+      const validChatId = chatID.parse(chatId)
+      if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs > toMs) {
+        throw new RangeError('Invalid history time range')
+      }
+      const params = {
+        container_id_type: 'chat' as const,
+        container_id: validChatId,
+        sort_type: 'ByCreateTimeDesc' as const,
+        page_size: defaultPageSize,
+        ...(page !== undefined ? { page_token: pageToken.parse(page) } : {}),
+      }
+      const cmd = commandFor('larkExactHistory', { profileOption, historyParams: JSON.stringify(params) })
+      const data = unwrapHistoryData(await invoke(cmd.command, cmd.args))
+      if (data.items.some(item => item.chat_id !== undefined && item.chat_id !== validChatId)) {
+        throw new Error('Feishu CLI history contained cross-room message')
+      }
+      const crossedWindowStart = data.items.some(item => Number(item.create_time) < fromMs)
+      const items = data.items.filter(item => {
+        const created = Number(item.create_time)
+        return created >= fromMs && created <= toMs
+      })
+      const next = crossedWindowStart ? undefined : nextPageToken(data.has_more, data.page_token, page)
+      return next !== undefined ? { items, next } : { items }
+    },
+  }
+}
+
+export class FeishuCliSource implements UserSessionConnector {
+  readonly archiveAccess = 'private' as const
+  private config: z.infer<typeof sourceConfigSchema>
+  private transport: FeishuCliTransport
+  private ocToNumeric = new Map<string, string>()
+  private numericToOc = new Map<string, string>()
+  private directory = new Map<string, Conversation>()
+  private link: Link = 'online'
+  private revoked = false
+
+  constructor(config: FeishuCliSourceConfig, transport: FeishuCliTransport) {
+    this.config = sourceConfigSchema.parse({
+      tenant: config.tenant,
+      profile: config.profile,
+      appId: config.appId,
+      openId: config.openId,
+    })
+    this.transport = transport
+    if (config.confirmedAliases) {
+      for (const [officialId, canonicalId] of config.confirmedAliases) {
+        const validOc = chatID.parse(officialId)
+        const validNumeric = numericChatId.parse(canonicalId)
+        if (this.numericToOc.has(validNumeric)) {
+          throw new Error(`Duplicate canonical chat alias target: ${validNumeric}`)
+        }
+        this.ocToNumeric.set(validOc, validNumeric)
+        this.numericToOc.set(validNumeric, validOc)
+      }
+    }
+  }
+
+  private ref(kind: 'conversation' | 'participant', nativeId: string): Ref {
+    return formatRef({ platform: 'feishu', tenant: this.config.tenant, kind, nativeId })
+  }
+
+  private parseConversationNativeId(ref: Ref): string | null {
+    let parts: ReturnType<typeof parseRef>
+    try {
+      parts = parseRef(ref)
+    } catch {
+      return null
+    }
+    if (parts.platform !== 'feishu' || parts.tenant !== this.config.tenant || parts.kind !== 'conversation') return null
+    return ref === this.ref('conversation', parts.nativeId) ? parts.nativeId : null
+  }
+
+  private toOfficialChatId(ref: Ref): string | null {
+    const nativeId = this.parseConversationNativeId(ref)
+    if (!nativeId) return null
+    if (chatID.safeParse(nativeId).success) return nativeId
+    return this.numericToOc.get(nativeId) ?? null
+  }
+
+  async me(): Promise<{ owner: Ref, grantVersion: string }> {
+    if (this.revoked) throw new GrantError('Feishu CLI source revoked')
+    let current: FeishuCliStatus
+    try {
+      current = await this.transport.status()
+    } catch {
+      if (!this.revoked) this.link = 'offline'
+      throw new GrantError('Feishu CLI identity unavailable')
+    }
+    if (this.revoked) throw new GrantError('Feishu CLI source revoked')
+    if (
+      !current.available ||
+      current.appId !== this.config.appId ||
+      current.openId !== this.config.openId ||
+      current.grantedAt.length === 0
+    ) {
+      this.link = 'offline'
+      throw new GrantError('Feishu CLI identity mismatch or unavailable')
+    }
+    const scopes = current.scope
+      ? [...new Set(current.scope.trim().split(/[\s,]+/u).filter(Boolean))].sort()
+      : []
+    const grantVersion = createHash('sha256')
+      .update(JSON.stringify([this.config.tenant, this.config.profile, current.appId, current.openId, current.grantedAt, scopes]))
+      .digest('hex')
+    if (this.link === 'offline') this.link = 'online'
+    return { owner: this.ref('participant', current.openId), grantVersion }
+  }
+
+  async resolve(alias: Ref): Promise<Ref | null> {
+    if (this.revoked) return null
+    const nativeId = this.parseConversationNativeId(alias)
+    if (!nativeId) return null
+    const mapped = this.ocToNumeric.get(nativeId)
+    if (mapped) return this.ref('conversation', mapped)
+    if (this.numericToOc.has(nativeId) || this.directory.has(nativeId)) return alias
+    return null
+  }
+
+  async streams(page?: string): Promise<Page<Ref>> {
+    const member = await this.me()
+    const result = await this.transport.listChats(page)
+    if ((await this.me()).grantVersion !== member.grantVersion) {
+      throw new GrantError('Feishu CLI grant changed')
+    }
+    if (result.next !== undefined && result.next === page) {
+      throw new Error('Feishu CLI directory pagination loop')
+    }
+    const items: Ref[] = []
+    for (const chat of result.items) {
+      const validId = chatID.parse(chat.chatId)
+      const ref = this.ref('conversation', validId)
+      this.directory.set(validId, {
+        ref,
+        kind: chat.kind,
+        title: chat.title.trim() || validId,
+      })
+      items.push(ref)
+    }
+    this.link = 'online'
+    return result.next !== undefined ? { items, next: result.next, gaps: [] } : { items, gaps: [] }
+  }
+
+  async conversation(ref: Ref): Promise<Conversation | null> {
+    if (this.revoked) return null
+    const chatId = this.toOfficialChatId(ref)
+    if (!chatId) return null
+    const cached = this.directory.get(chatId)
+    if (!cached) return null
+    return cached.ref === ref ? cached : { ...cached, ref }
+  }
+
+  async probe(_target: Ref): Promise<Probe> {
+    if (this.revoked) return { live: 'none', history: 'none', actions: {} }
+    return { live: 'none', history: 'range', actions: {} }
+  }
+
+  async status(): Promise<{ link: Link }> {
+    return { link: this.revoked ? 'revoked' : this.link }
+  }
+
+  async *watch(_cursor?: string, _signal?: AbortSignal): AsyncGenerator<Change, void, void> {}
+
+  async backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>> {
+    if (this.revoked) throw new GrantError('Feishu CLI source revoked')
+    const fromIso = instantSchema.parse(from)
+    const toIso = instantSchema.parse(to)
+    const fromMs = Date.parse(fromIso)
+    const toMs = Date.parse(toIso)
+    if (fromMs > toMs) throw new RangeError('Invalid backfill range: from is after to')
+    const chatId = this.toOfficialChatId(stream)
+    if (!chatId) throw new Error('Unknown or unmapped Feishu stream')
+
+    const member = await this.me()
+    try {
+      const response = await this.transport.exactHistory(chatId, fromMs, toMs, page)
+      if (this.revoked) throw new GrantError('Feishu CLI source revoked')
+      if (response.next !== undefined && response.next === page) {
+        throw new Error('Feishu CLI history pagination loop')
+      }
+      const items: Change[] = []
+      for (const row of response.items) {
+        if (row.chat_id !== undefined && row.chat_id !== chatId) {
+          throw new Error('Cross-room message rejected')
+        }
+        const change = normalizeOfficialMessage(row, {
+          tenant: this.config.tenant,
+          ownerOpenId: this.config.openId,
+          stream,
+        })
+        const createdMs = Date.parse(change.occurredAt)
+        if (createdMs >= fromMs && createdMs <= toMs) items.push(change)
+      }
+      const gaps: Gap[] = (response.gaps ?? []).map(gap => {
+        gapSchema.parse(gap)
+        return { from: gap.from, to: gap.to, reason: gap.reason }
+      })
+      if ((await this.me()).grantVersion !== member.grantVersion) {
+        throw new GrantError('Feishu CLI grant changed')
+      }
+      this.link = 'online'
+      return response.next !== undefined ? { items, next: response.next, gaps } : { items, gaps }
+    } catch (error) {
+      if (this.revoked || error instanceof GrantError) throw error
+      this.link = 'degraded'
+      return {
+        items: [],
+        gaps: [{ from: fromIso, to: toIso, reason: safeGapReason(error) }],
+      }
+    }
+  }
+
+  async write(_target: Ref, _op: Op, _idempotencyKey: string, _grant: string): Promise<WriteResult> {
+    return { state: 'unsupported' }
+  }
+
+  async reconcile(_idempotencyKey: string): Promise<WriteResult> {
+    return { state: 'unknown' }
+  }
+
+  async revoke(): Promise<void> {
+    this.revoked = true
+    this.link = 'revoked'
+    this.directory.clear()
+  }
+}
