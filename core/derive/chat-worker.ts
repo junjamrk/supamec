@@ -1,12 +1,15 @@
+import type { SourceSnapshot,Watch } from '../watch/decide.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { Clock,ModelPort,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { SavedChatSignal } from '../storage/chat-intake.ts'
-import { accepted,digest,directed,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
+import { accepted,chatEntity,digest,directed,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
 
 export interface ChatIntakeConfig {scopes:ChatScope[],model:ModelPort}
 type Lane={key:string,scope:ChatScope,client:UserSessionConnector}
 type Access={version:string,kind:string}
+export const chatAgreement='chat-request-deadline'
+function watchId(l:Lane,version:string,item:string){return 'chat/'+digest([l.key,version,item,chatAgreement])}
 const retryMs=120_000
 function unique<T>(values:Iterable<T>){return [...new Set(values)]}
 export class ChatWorker {
@@ -17,7 +20,10 @@ export class ChatWorker {
   private cancel?:()=>void
   private running?:Promise<void>
   private stopped=true
-  constructor(store:Store,clock:Clock,config:ChatIntakeConfig,connectors:Record<string,UserSessionConnector>) {
+  private available:(l:Lane,version:string,from:string)=>boolean
+  constructor(store:Store,clock:Clock,config:ChatIntakeConfig,connectors:Record<string,UserSessionConnector>,
+    available:(l:Lane,version:string,from:string)=>boolean) {
+    this.available=available
     this.store=store;this.clock=clock;this.model=config.model
     this.lanes=config.scopes.map(scope=>{
       const client=connectors[scope.connector]
@@ -32,8 +38,89 @@ export class ChatWorker {
     const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===stream)
     if(!l)return
     const now=this.clock.now().getTime()
-    this.store.transaction(()=>this.store.chats.seed(l.key,version,source,owner,stream,now,now-(l.client.initialHistoryMs ?? 14*86_400_000)))
+    this.store.transaction(()=>{
+      this.store.chats.seed(l.key,version,source,owner,stream,now,now-(l.client.initialHistoryMs ?? 14*86_400_000))
+      if(l.scope.reminders)for(const saved of this.store.chats.roots(l.key,version))this.enroll(l,version,saved,false)
+    })
     this.arm()
+  }
+  private enroll(l:Lane,version:string,saved:SavedChatSignal,changed:boolean) {
+    const {signal,root}=saved
+    if(!l.scope.reminders || signal.kind==='life')return
+    const id=watchId(l,version,signal.item),at=this.clock.now().getTime()
+    if(!this.store.personal.watch(id)) {
+      if(root!==signal.anchor || !['request','commitment','waiting'].includes(signal.kind))return
+      this.store.personal.create({id,owner:l.scope.owner,project:l.scope.project,entity:chatEntity(signal.item),goalRef:root,
+        subject:chatAgreement,chatBinding:{scope:l.key,version,item:signal.item},predicate:{kind:'elapsed',anchor:'start'},requires:{pending:true}},at)
+    } else if(changed)this.store.personal.signal(id,'chat-signal/'+signal.id,at)
+  }
+  ready(source:string,owner:Ref,version:string) {
+    for(const l of this.lanes.filter(l=>l.scope.reminders && l.scope.connector===source && l.scope.sessionOwner===owner))
+      this.resumeChecks(l,version)
+  }
+  private resumeChecks(l:Lane,version:string) {
+    if(!l.scope.reminders || this.store.chats.hasUnclassified(l.key,version))return
+    const at=this.clock.now().getTime()
+    for(const {signal} of this.store.chats.roots(l.key,version)) {
+      const id=watchId(l,version,signal.item),last=this.store.personal.watches.decisionAt(id,at)
+      if(last?.choice==='verify')this.store.personal.signal(id,'chat-ready/'+last.id,at)
+    }
+  }
+  withdrawn(source:string,owner:Ref,stream:Ref,version:string,target:Ref,event:Ref) {
+    const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===stream)
+    if(!l)return
+    this.store.chats.finish(l.key,version,[target])
+    if(l.scope.reminders)for(const item of this.store.chats.affected(l.key,version,target)) {
+      const id=watchId(l,version,item)
+      if(this.store.personal.watch(id))this.store.personal.signal(id,'chat-withdrawal/'+event,this.clock.now().getTime())
+    }
+  }
+  private binding(watch:Watch) {
+    const b=watch.chatBinding
+    const l=b && this.lanes.find(l=>l.scope.reminders && l.key===b.scope && l.scope.owner===watch.owner && l.scope.project===watch.project)
+    return l && b && watch.id===watchId(l,b.version,b.item) && watch.entity===chatEntity(b.item) && watch.subject===chatAgreement ? {l,b}:null
+  }
+  async evidenceGrant(watch:Watch,refs:readonly string[]) {
+    try {
+      const bound=this.binding(watch)
+      if(!bound)return null
+      const {l,b}=bound,access=await this.access(l)
+      if(!access || access.version!==b.version)return null
+      const item=(await this.projected(l,access,b.item)).get(b.item)
+      const history=new Set(item?.data.evidence.map(e=>e.ref))
+      return item?.anchor===watch.goalRef && refs.every(r=>history.has(r))?l.scope:null
+    } catch { return null }
+  }
+  async observation(watch:Watch):Promise<SourceSnapshot|null> {
+    const bound=this.binding(watch)
+    if(!bound)return null
+    const {l,b}=bound,access=await this.access(l)
+    if(!access || access.version!==b.version || this.store.chats.hasUnclassified(l.key,b.version))return null
+    const saved=this.store.chats.signals(l.key,b.version,b.item)
+    const refs=unique(saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]))
+    const visible=await this.lines(l,refs,access)
+    if(refs.some(r=>!visible.has(r) && !this.store.archive.withdrawn(r,l.scope.stream)))return null
+    const item=this.project(l,saved,visible).get(b.item),root=item && visible.get(item.anchor)
+    if(!item || !root?.position || item.anchor!==watch.goalRef || item.data.category==='life')return null
+    const head=await l.client.historyHead?.(l.scope.stream,l.scope.sessionOwner,b.version)
+    if(head==null || !this.available(l,b.version,root.at) || this.store.chats.hasUnclassified(l.key,b.version) ||
+      !this.store.chats.covered(l.key,b.version,l.scope.connector,l.scope.sessionOwner,l.scope.stream,root.position,head))return null
+    const messages=item.data.evidence.map(e=>e.ref),last=messages.at(-1)!,at=this.clock.now().getTime()
+    return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:item.data.conclusion,ref:last,sourceMessages:messages,
+      checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,
+      closed:item.data.state==='done',measures:{start:Date.parse(item.data.pendingSince),pending:item.data.state!=='done',
+        ...(item.data.dueAt && {promiseDue:Date.parse(item.data.dueAt),estimated:item.deadlineBasis==='next_day_end'}),content:digest(item.data.history)}}
+  }
+  locallyCurrent(watch:Watch,prior:SourceSnapshot) {
+    const bound=this.binding(watch)
+    if(!bound || typeof prior.measures.start!=='number')return false
+    const {l,b}=bound
+    return this.available(l,b.version,new Date(prior.measures.start).toISOString()) && !this.store.chats.hasUnclassified(l.key,b.version) &&
+      prior.sourceMessages?.every(ref=>this.store.archive.forAccount(ref as Ref,l.scope)?.stream===l.scope.stream)===true
+  }
+  async canDeliver(watch:Watch,previous:SourceSnapshot) {
+    const current=await this.observation(watch)
+    return !!current && !current.closed && current.ref===previous.ref && current.measures.content===previous.measures.content
   }
   ingest(source:string,owner:Ref,row:Change,received:number,version:string) {
     const at=Date.parse(row.occurredAt)
@@ -146,7 +233,8 @@ export class ChatWorker {
             const own=[...current.values()].find(p=>p.own && (p.id===source.thread || p.thread===source.thread) && p.at<=source.at)
             if(own)proofs.push(own.id)
           }
-          this.store.chats.save(l.key,version,{signal:s,root,proofs});roots.set(s.item,root)
+          const saved={signal:s,root,proofs}
+          this.store.chats.save(l.key,version,saved);this.enroll(l,version,saved,true);roots.set(s.item,root)
         }
         this.finish(l,version,ids,batch)
       })
@@ -155,6 +243,7 @@ export class ChatWorker {
   private finish(l:Lane,version:string,ids:Ref[],batch:Map<Ref,ChatLine>){
     this.store.chats.finish(l.key,version,[...batch.keys()])
     this.store.chats.finish(l.key,version,ids.filter(id=>!batch.has(id)),this.clock.now().getTime()+retryMs)
+    this.resumeChecks(l,version)
   }
   start(){this.stopped=false;this.arm()}
   async stop(){this.stopped=true;this.cancel?.();await this.running}

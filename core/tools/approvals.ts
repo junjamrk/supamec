@@ -12,6 +12,7 @@ import { AccountChats } from '../adapters/account-chats.ts'
 import { LarkApproval } from '../adapters/lark-approval.ts'
 import { SystemClock,type Clock } from '../clock.ts'
 import { createEngine } from '../engine.ts'
+import { chatAgreement } from '../derive/chat-worker.ts'
 import { HttpModel,approvedModel } from '../model/structured.ts'
 import type { ModelPort } from '../ports.ts'
 import { installedSources } from '../adapters/installed.ts'
@@ -22,7 +23,7 @@ const configSchema=z.object({
   profile:text.optional(),tenant:text.optional(),owner:text,appId:text.optional(),openId:text.optional(),stateDirectory:path,port:z.number().int().min(0).max(65535).default(7477),
   discoveryIntervalMs:z.number().int().positive().max(2_147_483_647).optional(),
   capabilities:z.array(sourceEntry).default([]),
-  chatIntake:z.object({model:approvedModel,rooms:z.array(z.object({roomId:z.string().regex(/^[1-9]\d*$/u),project:text,
+  chatIntake:z.object({model:approvedModel,agreements:z.array(z.object({project:text,agreement:agreementSchema}).strict()).default([]),rooms:z.array(z.object({roomId:z.string().regex(/^[1-9]\d*$/u),project:text,
     aliases:z.array(text.min(2)).default([]),sensitivity:z.enum(['normal','l4','unknown']).default('unknown')}).strict()).min(1)}).strict().optional(),
   accountChats:z.boolean().default(false),
   larkx:feedConfig.extend({home:path,python:path}).strict().optional(),
@@ -59,14 +60,20 @@ export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),
   const config=configSchema.parse(input)
   if (!token || /[^\x21-\x7e]/u.test(token)) throw Error('Provide AIU_CORE_TOKEN to Core and Pachat')
   if (new Set(config.projects.map(p=>p.project)).size!==config.projects.length) throw Error('Duplicate approval project')
+  const rules=config.chatIntake?.agreements ?? [],roomProjects=new Set(config.chatIntake?.rooms.map(r=>r.project))
+  if(new Set(rules.map(r=>r.project)).size!==rules.length || rules.some(r=>!roomProjects.has(r.project)))
+    throw Error('Chat agreements must identify distinct configured room projects')
   const {owner}=config
   const {profile="",tenant="",appId="",openId=""}=config
   const sources=installSources(config.capabilities,registry,owner,clock), enabledSources=sources.filter(s=>s.enabled)
   const capability=config.projects.length ? new LarkApproval({profile,tenant,owner,appId,openId,
     definitions:config.projects.flatMap(p=>p.definitions.map(code=>({code,project:p.project})))},clock,transport) : undefined
   const subject='approval-deadline'
-  const documents=[...config.projects.map(p=>signedAgreement(p.project,subject,'审批提醒时限',p.agreement)),...enabledSources.flatMap(s=>s.documents)]
+  const documents=[...config.projects.map(p=>signedAgreement(p.project,subject,'审批提醒时限',p.agreement)),...enabledSources.flatMap(s=>s.documents),
+    ...rules.map(r=>signedAgreement(r.project,chatAgreement,'聊天请求提醒时限',r.agreement))]
   const projects=new Set([...config.projects.map(p=>p.project),...enabledSources.flatMap(s=>s.bindings.map(b=>b.project))])
+  const chatProjects=new Set(rules.map(r=>r.project))
+  const canRead=(claim:{subject:string,project:string})=>(claim.subject===chatAgreement?chatProjects:projects).has(claim.project)
   const account=(config.accountChats || config.larkx || config.projects.length || profile && tenant && appId && openId)
     ? [profile,tenant,owner,appId,openId] : [owner,...sources.map(s=>s.accountKey).sort()]
   const identity=createHash('sha256').update(JSON.stringify(account)).digest('hex')
@@ -102,15 +109,15 @@ export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),
     personalAccess:{owner,token,messages:connector && {
       confirm:(grant,events)=>grant.connector==='larkx' ? connector.confirmMessages(grant.sessionOwner,events) : Promise.resolve(new Set()),
     },accountChats:config.accountChats ? new AccountChats({profile,tenant,owner,appId,openId},chatTransport ?? chatCLI(profile,config.accountChatPageSize)) : undefined,
-      canView:d=>d.owner===owner && projects.has(d.project),knowledge:{
-      canRead:k=>projects.has(k.project),canCorrect:k=>k.owner===owner && projects.has(k.project)}},
+      canView:d=>d.owner===owner && (d.watchId.startsWith('chat/')?chatProjects:projects).has(d.project),knowledge:{
+      canRead,canCorrect:k=>k.owner===owner && canRead(k)}},
     personalWorker:{owner,chatIntake:config.chatIntake && {model:classifier ?? new HttpModel(config.chatIntake.model),
-      scopes:config.chatIntake.rooms.map(r=>({owner,project:r.project,aliases:r.aliases,sensitivity:r.sensitivity,connector:'larkx',
+      scopes:config.chatIntake.rooms.map(r=>({owner,project:r.project,aliases:r.aliases,sensitivity:r.sensitivity,reminders:rules.some(a=>a.project===r.project),connector:'larkx',
         stream:formatRef({platform:'feishu',tenant,kind:'conversation',nativeId:r.roomId}),
         sessionOwner:formatRef({platform:'feishu',tenant,kind:'participant',nativeId:config.larkx!.userId})}))},capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
       discoveryBindings:[...discoveryBindings,...enabledSources.flatMap(s=>s.bindings)],cardBindings,
       policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:()=>({version:'approval-watch-v1',privateEnabled:true}),
-        canRead:k=>projects.has(k.project),readSource:async()=>null},
+        canRead,readSource:async()=>null},
       onError:()=>console.error('Personal or project source unavailable. Check the personal inbox and configured project access.')}})
 }
 async function main(args:string[]) {

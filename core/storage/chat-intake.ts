@@ -11,21 +11,23 @@ export const chatMigration={id:'020-chat-intake',dependsOn:['012-message-context
   'CREATE TABLE chat_signals(scope TEXT NOT NULL,version TEXT NOT NULL,item TEXT NOT NULL,anchor TEXT NOT NULL REFERENCES events(id),'+
   ' root TEXT NOT NULL REFERENCES events(id),data TEXT NOT NULL,PRIMARY KEY(scope,version,anchor));'+
   'CREATE INDEX chat_signal_item ON chat_signals(scope,version,item);'}
+const classifiableSQL=`e.kind='message.created' AND json_extract(e.data,'$.authorKind')='human'
+  AND EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b JOIN json_each(b.value,'$.spans') span
+    WHERE json_extract(b.value,'$.type')='text' AND trim(coalesce(json_extract(span.value,'$.text'),json_extract(span.value,'$.label'),''))!='')
+  AND NOT EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b WHERE json_extract(b.value,'$.type')='card')`
 export type SavedChatSignal={signal:ChatSignal,root:Ref,proofs:Ref[]}
 export class ChatQueue {
   private db:DatabaseSync
   constructor(db:DatabaseSync){this.db=db}
   seed(scope:string,version:string,source:string,member:Ref,stream:Ref,now:number,from:number) {
-    const inserted=this.db.prepare('INSERT OR IGNORE INTO chat_scans VALUES(?,?)').run(scope,version)
-    if(!inserted.changes)return
+    // Re-enabling intake can expose new account receipts even when this lane was seeded previously.
+    this.db.prepare('INSERT OR IGNORE INTO chat_scans VALUES(?,?)').run(scope,version)
     this.db.prepare(`INSERT OR IGNORE INTO chat_work(scope,version,event,received,occurred,pos)
       SELECT ?,?,e.id,?,e.occurred_at,CASE WHEN json_valid(json_extract(e.data,'$.cursor')) THEN
         coalesce(CAST(json_extract(json_extract(e.data,'$.cursor'),'$[1]') AS INTEGER),0) ELSE 0 END FROM events e JOIN stream_alias a ON a.alias=e.stream
       JOIN message_receipts r ON r.event=e.id
-      WHERE e.kind='message.created' AND a.canonical=? AND r.connector=? AND r.session_owner=?
-      AND e.occurred_at BETWEEN ? AND ? AND json_extract(e.data,'$.authorKind')='human'
-      AND EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b WHERE json_extract(b.value,'$.type')='text')
-      AND NOT EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b WHERE json_extract(b.value,'$.type')='card')
+      WHERE a.canonical=? AND r.connector=? AND r.session_owner=? AND e.occurred_at BETWEEN ? AND ?
+      AND ${classifiableSQL}
       AND ${availableMessageSQL}`).run(scope,version,now,stream,source,member,new Date(from).toISOString(),new Date(now).toISOString())
   }
   put(scope:string,version:string,event:Ref,received:number,occurred:string,pos:number) {
@@ -54,8 +56,32 @@ export class ChatQueue {
       .get(scope,version,at,thread,thread)
     return row?.event as Ref|undefined
   }
+  hasUnclassified(scope:string,version:string) {
+    return !!this.db.prepare(`SELECT 1 FROM chat_work w JOIN events e ON w.event=e.id JOIN stream_alias a ON a.alias=e.stream WHERE w.scope=? AND w.version=?
+      AND w.done=0 AND ${availableMessageSQL} LIMIT 1`).get(scope,version)
+  }
+  covered(scope:string,version:string,connector:string,owner:Ref,stream:Ref,first:number,head:number) {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(head) || first<1 || head<first) return false
+    const row=this.db.prepare(`WITH positions AS (
+      SELECT CASE WHEN json_valid(json_extract(e.data,'$.cursor')) THEN CAST(json_extract(json_extract(e.data,'$.cursor'),'$[1]') AS INTEGER) END AS pos,
+        CASE WHEN ${classifiableSQL} AND ${availableMessageSQL} THEN EXISTS (
+          SELECT 1 FROM chat_work w WHERE w.scope=? AND w.version=? AND w.event=e.id AND w.done=1) ELSE 1 END AS processed
+      FROM message_receipts r JOIN events e ON e.id=r.event JOIN stream_alias a ON a.alias=e.stream
+      WHERE r.connector=? AND r.session_owner=? AND a.canonical=?)
+      SELECT count(*) AS n,count(DISTINCT pos) AS unique_n,min(processed) AS processed FROM positions WHERE pos BETWEEN ? AND ?`)
+      .get(scope,version,connector,owner,stream,first,head)
+    return row?.n===head-first+1 && row.unique_n===row.n && row.processed===1
+  }
   needsRetry(scope:string,version:string) {
     return !!this.db.prepare('SELECT 1 FROM chat_work WHERE scope=? AND version=? AND done=0 AND retry_at>0 LIMIT 1').get(scope,version)
+  }
+  roots(scope:string,version:string) {
+    return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND root=anchor')
+      .all(scope,version).map(row=>JSON.parse(String(row.data)) as SavedChatSignal)
+  }
+  affected(scope:string,version:string,ref:Ref) {
+    return this.db.prepare("SELECT DISTINCT item FROM chat_signals WHERE scope=? AND version=? AND (root=? OR anchor=? OR EXISTS "+
+      "(SELECT 1 FROM json_each(data,'$.proofs') WHERE value=?))").all(scope,version,ref,ref,ref).map(row=>String(row.item))
   }
   signals(scope:string,version:string,item?:string,asOf?:string):SavedChatSignal[] {
     return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND (? IS NULL OR item=?) AND (? IS NULL OR json_extract(data,\'$.signal.at\')<=?) ORDER BY json_extract(data,\'$.signal.at\'),json_extract(data,\'$.signal.position\'),anchor')

@@ -32,7 +32,7 @@ function frame(event: ApiEvent) {
 
 export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker) {
   const ledger=personal && new PersonalLedger(store,caps,cards?.replies,chats)
-  const messages = personal && new MessageContextAPI(store,personal,cards)
+  const messages = personal && new MessageContextAPI(store,personal,cards,chats)
   const clients = new Set<ServerResponse>()
   const inboxEvents = new InboxEvents()
   const active = new Set<Promise<void>>()

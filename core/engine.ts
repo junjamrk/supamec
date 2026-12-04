@@ -2,7 +2,7 @@ import type { ApiEvent } from './api-schemas.ts'
 import { Capabilities } from './capabilities.ts'
 import { createApi } from './http.ts'
 import type { PersonalAccess } from './personal-api.ts'
-import type { PersonalAgent, PersonalPolicy } from './personal-agent.ts'
+import type { PersonalAgent, PersonalPolicy, CheckedWatchSource } from './personal-agent.ts'
 import type { Claim } from './knowledge/select.ts'
 import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
@@ -37,7 +37,7 @@ export interface EngineOptions {
 }
 
 function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions,
-  inboxChanged: () => void, cards?: CardSource) {
+  inboxChanged: () => void, source?: CheckedWatchSource) {
   let stopped = false
   let unsubscribe: (() => void) | undefined
   let cancel: (() => void) | undefined
@@ -70,7 +70,7 @@ function personalScheduler(agent: PersonalAgent, clock: Clock, options: Personal
       return Promise.resolve()
     }
     const before = agent.inbox.latestID(options.owner)
-    running = Promise.resolve().then(() => agent.run(options.owner, at, options.policy, now, cards))
+    running = Promise.resolve().then(() => agent.run(options.owner, at, options.policy, now, source))
       .catch((error: unknown) => {
         retryAt = now() + 5_000
         if (options.onError) options.onError(error)
@@ -153,16 +153,21 @@ export function createEngine(options: EngineOptions) {
       if(config?.chatIntake) {
         if(!access || access.owner!==config.owner || config.chatIntake.scopes.some(s=>s.owner!==access.owner))throw Error('Chat intake requires its own personal workspace')
         store.protectArchive()
-        chats=new ChatWorker(store,options.clock,config.chatIntake,options.connectors)
+        chats=new ChatWorker(store,options.clock,config.chatIntake,options.connectors,(l,version,from)=>
+          sources.find(s=>s.name===l.scope.connector)?.available(l.scope.stream,l.scope.sessionOwner,version,from)===true)
       }
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
           (source,member,row,at,version)=>{cards?.ingest(source,member,row,at);chats?.ingest(source,member,row,at,version)},
-          (source,member,stream,version)=>chats?.registered(source,member,stream,version)))
+          (source,member,stream,version)=>chats?.registered(source,member,stream,version),{
+            withdrawn:(...args)=>chats?.withdrawn(...args),ready:(...args)=>chats?.ready(...args)}))
       if (config) {
         const policy = { ...config.policy, canRead: (claim: Claim) => bound.permits(claim) && config.policy.canRead(claim) }
         worker = personalScheduler(store.personal, options.clock, { ...config, policy },
-          () => api?.inboxEvents.changed(config.owner), cards)
+          () => api?.inboxEvents.changed(config.owner), {
+            read:async watch=>(watch.chatBinding?chats?.observation(watch):cards?.read(watch)) ?? null,
+            canDeliver:async (watch,prior)=>(watch.chatBinding?chats?.canDeliver(watch,prior):cards?.canDeliver(watch,prior)) ?? false,
+            current:(watch,prior)=>!watch.chatBinding || chats?.locallyCurrent(watch,prior)===true})
       }
       const knowledge = access?.knowledge
       const restricted: PersonalAccess | undefined = access && {

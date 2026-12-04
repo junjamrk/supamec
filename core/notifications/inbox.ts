@@ -69,7 +69,7 @@ export class OwnerInbox {
     const id = 'notice/' + digest
     if (eligible(decision) !== true || !this.watches.recordOwnerReceipt(task, id)) return null
     const notice: OwnerNotification = {
-      id, owner, watchId: task.watchId, decisionId: decision.id, obligationId: null,
+      id, owner, watchId: task.watchId, decisionId: decision.id, obligationId: task.obligationId ?? null,
       generation: decision.generation, project: decision.project, channel, level: 'watch', dedupeKey,
       deliveredAt, evidenceRefs: decision.evidenceRefs, knowledgeRefs: decision.knowledgeRefs, reason: decision.reason,
     }

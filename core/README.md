@@ -43,6 +43,29 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 
 打开 Pachat 的「事项账本」，从「需要我」进入聊天事项，点历史记录的「查看消息原文」。同一页显示本人承诺和明确交付。未知密级与 L4 会话只能发往已批准的一方路由。合成验收运行 `node --test core/test/chat-intake.test.ts`。
 
+### 让项目约定触发聊天提醒
+
+在 `chatIntake` 中加入可选的 `agreements`。每个已选项目最多配置一条约定，仓库路径、Git 引用、Markdown 标题、字段、可信 SSH 公钥和原文引用沿用审批与 MR 的协议。例中 `发布约定.md` 的「聊天跟进」一节包含 `- 提醒时限：48 小时`。请将样例公钥替换为实际授权的签名者。
+
+```json
+{
+  "agreements": [{
+    "project": "发布 A",
+    "agreement": {
+      "repository": "/absolute/path/to/project",
+      "path": "发布约定.md",
+      "refspec": "refs/heads/main",
+      "ref": "project-handbook/chat-followup",
+      "heading": "聊天跟进",
+      "field": "提醒时限",
+      "signers": ["ssh-ed25519 <项目签名者公钥>"]
+    }
+  }]
+}
+```
+
+到期时 Core 重新读取原会话，已办结的请求保持安静。Pachat 的「个人提醒 → 查看判断依据」可打开原话及所用知识版本。本人把 48 小时更正为 72 小时后，尚未投递的提醒会改期。运行 `node --test core/test/chat-watch.test.ts` 验证同一 SQLite 快照的四组实际投递。
+
 ## 目录与端口
 
 | 入口 | 职责 |

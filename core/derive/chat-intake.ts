@@ -10,7 +10,7 @@ export const chatOutput=z.object({items:z.array(z.object({
   counterparty:z.string().nullable(),dueAt:instantSchema.nullable(),
 }).strict()).max(80)}).strict()
 export type ChatVerdict=z.infer<typeof chatOutput>['items'][number]
-export type ChatScope={owner:string,project:string,connector:string,sessionOwner:Ref,stream:Ref,aliases:string[],sensitivity:'normal'|'unknown'|'l4'}
+export type ChatScope={owner:string,project:string,connector:string,sessionOwner:Ref,stream:Ref,aliases:string[],sensitivity:'normal'|'unknown'|'l4',reminders?:boolean}
 export type ChatLine={id:Ref,author:Ref,own:boolean,at:string,text:string,mentions:Ref[],position?:number,replyTo?:Ref,thread?:Ref}
 export type ChatItem={peer:Ref,anchor:Ref,deadlineBasis?:'explicit'|'next_day_end',data:Obligation}
 export type ChatSignal={id:string,anchor:Ref,item:string,peer:Ref,kind:Exclude<ChatVerdict['kind'],'none'>,
@@ -95,6 +95,7 @@ export function accepted(scope:ChatScope,version:string,model:ModelPort['model']
   }
   return results
 }
+export function chatEntity(item:string) {return formatRef({platform:'aiu',tenant:'local',kind:'entity',nativeId:'request:'+item})}
 export function transition(scope:ChatScope,s:ChatSignal,l:ChatLine,previous?:ChatItem):ChatItem|undefined {
   if(s.kind==='resolution' && !previous || previous?.data.state==='done')return
   const evidence={kind:s.kind==='resolution'?'reply' as const:'event' as const,ref:l.id}
@@ -102,7 +103,7 @@ export function transition(scope:ChatScope,s:ChatSignal,l:ChatLine,previous?:Cha
   const state=s.kind==='resolution'?'done':owes?'pending_me':'waiting_other'
   const data={id:s.item,category:previous?.data.category ?? (s.kind==='resolution'?'request' as const:s.kind),
     direction:owes?'owe_other' as const:'owed_by_other' as const,
-    conclusion:previous?.data.conclusion ?? s.summary,systemOfRecord:'chat',entityKey:formatRef({platform:'aiu',tenant:'local',kind:'entity',nativeId:'request:'+s.item}),
+    conclusion:previous?.data.conclusion ?? s.summary,systemOfRecord:'chat',entityKey:chatEntity(s.item),
     ...(s.dueAt || previous?.data.dueAt ? {dueAt:s.dueAt ?? previous!.data.dueAt}:{}),
     pendingSince:previous?.data.pendingSince ?? s.at,evidence:[...(previous?.data.evidence ?? []),evidence],streams:[scope.stream],
     priority:'P2' as const,priorityReason:'本人会话中的明确请求或承诺',

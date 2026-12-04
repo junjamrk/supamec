@@ -10,6 +10,7 @@ export interface Watch {
   /** Immutable digest of the host binding that enrolled this Watch from a verified card. */
   cardBinding?: string
   discoveryBinding?: string
+  chatBinding?: { scope:string, version:string, item:string }
   predicate: { kind: 'elapsed', anchor: string } | { kind: 'assignee' }
   requires: Record<string, Measure>
 }
@@ -25,6 +26,7 @@ export interface WatchClaim {
 }
 export interface SourceSnapshot {
   entityLabel?:string
+  sourceMessages?:string[]
   ref: string
   owner: string
   project: string
@@ -89,7 +91,9 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
   const visible = observation && observation.owner === watch.owner && observation.project === watch.project &&
     observation.entity === watch.entity && Number.isSafeInteger(observation.observedAt) && observation.observedAt <= asOf &&
     Number.isSafeInteger(observation.recordedAt) && observation.recordedAt <= asOf && Number.isSafeInteger(observation.freshUntil)
-  if (visible) evidenceRefs.push(observation.ref)
+  if (visible) for (const ref of [observation.ref,...(watch.chatBinding ? observation.sourceMessages ?? [] : [])]) {
+    if (!evidenceRefs.includes(ref)) evidenceRefs.push(ref)
+  }
   if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', '来源记录显示关注事项已关闭。')
   if (visible && input.snooze) {
     evidenceRefs.push(input.snooze.ref)
@@ -113,7 +117,10 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
     if (typeof start !== 'number' || !Number.isSafeInteger(start)) return verify('需要从来源确认起始时刻。')
     if (typeof first.value !== 'number' || !Number.isSafeInteger(first.value) || first.value < 0 ||
         !Number.isSafeInteger(start + first.value)) return decision('silent', '适用约定没有可计算的时长。')
-    const due = start + first.value
+    const promise = watch.chatBinding && observation.measures.promiseDue
+    const due = typeof promise==='number' && Number.isSafeInteger(promise) ? Math.max(start+first.value,promise) : start+first.value
+    if (due>start+first.value && asOf<due) return decision('wait',observation.measures.estimated===true ?
+      '根据会话估算的交付时间尚未到，到时再查。':'会话中已有更晚的约定时间，到时再查。',due)
     const period = durationText(first.value)
     if (asOf < due) return decision('wait', watch.project + ' 约定等待 ' + period + '，到期时再查。', due)
     reason = observation.entityLabel ? watch.project+' · '+observation.entityLabel+' 已达到约定的 '+period+'，查证时仍未办结。' :

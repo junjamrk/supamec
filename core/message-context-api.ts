@@ -2,6 +2,7 @@ import { messageRefSchema, type Change, type Ref } from './domain.ts'
 import type { PersonalAccess } from './personal-api.ts'
 import type { Store } from './storage/store.ts'
 import type { ContextGrant } from './storage/message-context.ts'
+import type { ChatWorker } from './derive/chat-worker.ts'
 import type { CardSource } from './watch/card-source.ts'
 import type { SavedDecision } from './watch/repository.ts'
 import { parseRevisionRef } from './knowledge/correction.ts'
@@ -17,13 +18,24 @@ export class MessageContextAPI {
   private store: Store
   private access: PersonalAccess
   private cards?: CardSource
-  constructor(store: Store, access: PersonalAccess, cards?: CardSource) { this.store=store; this.access=access; this.cards=cards }
+  private chats?: ChatWorker
+  constructor(store: Store, access: PersonalAccess, cards?: CardSource,chats?:ChatWorker) {
+    this.store=store; this.access=access; this.cards=cards; this.chats=chats
+  }
   discoveryIssues() { return this.cards?.discoveryIssues() ?? [] }
   async decisionView(id: number) {
     const decision=this.store.personal.watches.byId(this.access.owner,id), trace=this.store.personal.trace(id,this.access.owner)
     if (!decision || !trace || !this.access.canView(decision,trace)) return null
     const sourceWatch = this.store.personal.watch(decision.watchId)
     if (sourceWatch?.cardBinding && this.store.privateArchive() && !await this.cards?.canReadSource(sourceWatch)) return null
+    if(sourceWatch?.chatBinding) {
+      const grant=await this.chats?.evidenceGrant(sourceWatch,decision.evidenceRefs)
+      if(!grant || !this.access.canView(decision,trace) || !decision.evidenceRefs.every(ref=>{
+        const row=this.store.archive.forAccount(ref as Ref,grant)
+        return row && this.mayRead(row)
+      }))return null
+      return {decision,observation:null,discoveryRef:undefined}
+    }
     const snapshot=trace.observation
     const readId=snapshot && privateReadId(snapshot.ref)
     if (!snapshot || readId===null || !this.store.hasEvidence(readId)) {
@@ -41,6 +53,11 @@ export class MessageContextAPI {
     const watch=decision && this.store.personal.watch(decision.watchId)
     let grant: ContextGrant | null = null, legacy = false
     try {
+      if(watch?.chatBinding) {
+        const scope=await this.chats?.evidenceGrant(watch,[event.id])
+        if(scope?.stream!==event.stream)return null
+        grant=scope
+      }
       if (watch?.cardBinding) {
         grant=await this.cards?.contextGrant(watch,event.stream) ?? null
         if (!grant) return null

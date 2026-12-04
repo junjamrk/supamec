@@ -33,7 +33,7 @@ export const watchMigration = {
 }
 export interface WakeJob extends Trigger { id: number, watchId: string, generation: number }
 export interface SavedDecision extends WatchDecision { id: number, generation: number }
-export interface PendingNotification { decisionId: number, watchId: string, generation: number, owner: string }
+export interface PendingNotification { obligationId?: string, decisionId: number, watchId: string, generation: number, owner: string }
 
 export class WatchRepository {
   private db: DatabaseSync
@@ -154,9 +154,9 @@ export class WatchRepository {
   }
 
   pendingOwnerNotifications(): PendingNotification[] {
-    return this.db.prepare(`SELECT o.decision_id,o.watch_id,o.generation,w.owner FROM watch_owner_outputs o
+    return this.db.prepare(`SELECT o.decision_id,o.watch_id,o.generation,w.owner,json_extract(w.data,'$.chatBinding.item') AS item FROM watch_owner_outputs o
       JOIN watches w ON w.id=o.watch_id AND w.generation=o.generation WHERE o.status='pending' ORDER BY o.decision_id`).all()
-      .map(row => ({ decisionId: Number(row.decision_id), watchId: String(row.watch_id), generation: Number(row.generation), owner: String(row.owner) }))
+      .map(row => ({ ...(row.item!=null && {obligationId:String(row.item)}), decisionId: Number(row.decision_id), watchId: String(row.watch_id), generation: Number(row.generation), owner: String(row.owner) }))
   }
 
   // For E2 to commit with its durable personal-inbox insertion and idempotency receipt.

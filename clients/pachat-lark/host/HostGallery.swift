@@ -476,7 +476,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
@@ -501,6 +501,17 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
             escape();try await settle()
             try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未返回同一事项")
           }
+          return
+        }
+        if CommandLine.arguments[2]=="--chat-reminder" {
+          try await press("查看判断依据")
+          try require(try clickRenderedLabel("聊天请求提醒时限",clickWhenFound:false),"判断缺少聊天约定版本")
+          try capture("chat-reminder-decision")
+          try await press("查看会话原文")
+          try require(try clickRenderedLabel("请帮我核对周报",clickWhenFound:false),"提醒未定位到同一请求")
+          try capture("chat-reminder-original")
+          try await press("返回判断依据")
+          try require(try clickRenderedLabel("聊天请求提醒时限",clickWhenFound:false),"未返回同一判断")
           return
         }
         if CommandLine.arguments[2]=="--reply-source" {
@@ -786,7 +797,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

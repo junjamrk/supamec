@@ -1,3 +1,4 @@
+import { withdrawal } from './storage/message-context.ts'
 import type { Clock, Gap, Link, UserSessionConnector } from './ports.ts'
 import { WatchCursorExpired, unverifiedLocalGap } from './ports.ts'
 import { connectorStatus } from './api-schemas.ts'
@@ -18,7 +19,7 @@ interface Session {
 export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number, grantVersion:string) => void
 
 export class SourceRunner {
-  private name: string
+  readonly name: string
   private connector: UserSessionConnector
   private clock: Clock
   private store: Store
@@ -40,10 +41,16 @@ export class SourceRunner {
   private grantVersion?: string
   private cursorSource: string
   private onRegistered?:(source:string,member:Ref,stream:Ref,version:string)=>void
+  private privateEvents?:{withdrawn:(source:string,member:Ref,stream:Ref,version:string,target:Ref,event:Ref)=>void,ready:(source:string,member:Ref,version:string)=>void}
+  available(stream:Ref,member:Ref,version:string,from:string) {
+    return this.sessionOwner===member && this.grantVersion===version && !!this.session && !this.session.catchingUp &&
+      !this.error && this.link==='online' && !this.store.gaps(this.cursorSource).some(g=>(!g.stream || g.stream===stream) && g.to>=from)
+  }
   private onArchived?: OnArchivedChange
 
   constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store,
-    publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange, onRegistered?:SourceRunner['onRegistered']) {
+    publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange, onRegistered?:SourceRunner['onRegistered'],
+    privateEvents?:SourceRunner['privateEvents']) {
     this.name = name
     this.cursorSource = name
     this.connector = connector
@@ -52,12 +59,16 @@ export class SourceRunner {
     this.publish = publish
     this.onArchived = onArchived
     this.onRegistered = onRegistered
+    this.privateEvents=privateEvents
   }
   private ingest(row: Change, canonical: Ref, live: boolean, at: string) {
     const owner=this.sessionOwner
-    return this.store.ingest(this.name,row,canonical,live,at,owner,this.cursorSource,()=>{
+    const inserted=this.store.ingest(this.name,row,canonical,live,at,owner,this.cursorSource,()=>{
       if (owner && this.grantVersion) this.onArchived?.(this.name,owner,{...row,stream:canonical},Date.parse(at),this.grantVersion)
     }, this.connector.watchResume !== 'history')
+    const target=withdrawal(row)
+    if (inserted && owner && this.grantVersion && target) this.privateEvents?.withdrawn(this.name,owner,canonical,this.grantVersion,target,row.id)
+    return inserted
   }
   get isPrivate() { return this.connector.archiveAccess === 'private' }
   feedStatus() {
@@ -259,6 +270,7 @@ export class SourceRunner {
     }
     session.buffer = undefined
     session.catchingUp = false
+    this.privateEvents?.ready(this.name,member.owner,member.grantVersion)
     this.repairAfter = this.clock.now().getTime() + 60_000
   }
   private async repairKnownGap() {

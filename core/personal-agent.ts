@@ -39,7 +39,8 @@ export interface PersonalPolicy {
   canRead(claim: Claim): boolean
   readSource(watch: Watch, at: number): Promise<SourceSnapshot | null>
 }
-interface CheckedCardSource {
+export interface CheckedWatchSource {
+  current?(watch:Watch,evidence:SourceSnapshot):boolean
   read(watch: Watch): Promise<SourceSnapshot | null>
   canDeliver(watch: Watch, evidence: SourceSnapshot): Promise<boolean>
 }
@@ -230,17 +231,17 @@ export class PersonalAgent {
     return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), policy: policy.settings(watch), retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
   }
-  async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at, cardSource?: CheckedCardSource) {
+  async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at, source?: CheckedWatchSource) {
     const verifiedForDelivery = new Set<number>()
     this.activateBoundaries(owner, at)
     for (const job of this.watches.ready(at)) {
       const watch = this.watch(job.watchId)
       if (!watch || watch.owner !== owner) continue
       let read: SourceSnapshot | null = null
-      const managed=watch.cardBinding || watch.discoveryBinding
+      const managed=watch.cardBinding || watch.discoveryBinding || watch.chatBinding
       if (managed || job.kind === 'due' || job.kind === 'verify') {
         try {
-          read = managed ? await cardSource?.read(watch) ?? null : await policy.readSource(watch, at)
+          read = managed ? await source?.read(watch) ?? null : await policy.readSource(watch, at)
         } catch { /* An unavailable source remains eligible for bounded retry. */ }
         at = Math.max(at,now())
         this.activateBoundaries(owner,at)
@@ -265,11 +266,11 @@ export class PersonalAgent {
     for (const task of this.watches.pendingOwnerNotifications()) {
       if (task.owner !== owner) continue
       const managed = this.watch(task.watchId)
-      if (managed?.cardBinding || managed?.discoveryBinding) {
+      if (managed?.cardBinding || managed?.discoveryBinding || managed?.chatBinding) {
         let authorized = false
         const evidence = this.trace(task.decisionId,owner)?.observation
         if (verifiedForDelivery.has(task.decisionId) && evidence) {
-          try { authorized = await cardSource?.canDeliver(managed,evidence) === true } catch { /* Retry with a fresh source read. */ }
+          try { authorized = await source?.canDeliver(managed,evidence) === true } catch { /* Retry with a fresh source read. */ }
         }
         at = Math.max(at,now())
         this.activateBoundaries(owner,at)
@@ -282,7 +283,12 @@ export class PersonalAgent {
       this.inbox.deliver(owner, task, at, (decision: SavedDecision) => {
         const watch = this.watch(decision.watchId)
         if (!watch || watch.owner !== owner) return false
-        const check = decideWatch(watch, this.input(watch, at, policy, this.claims(watch, at, policy), this.latest(watch, at)),
+        const observation=this.latest(watch,at)
+        if (observation && source?.current && !source.current(watch,observation)) {
+          this.signal(watch.id,'delivery-recheck/'+decision.id,at)
+          return false
+        }
+        const check = decideWatch(watch, this.input(watch, at, policy, this.claims(watch, at, policy), observation),
           { kind:'change', ref:decision.triggerRef, at })
         const eligible = check.choice === 'remind_owner' && check.policyVersion === decision.policyVersion && check.reminderCycle===decision.reminderCycle &&
           isDeepStrictEqual(check.knowledgeRefs, decision.knowledgeRefs) && isDeepStrictEqual(check.evidenceRefs, decision.evidenceRefs)

@@ -24,7 +24,7 @@ export type MayRead = (event: Change) => boolean
 export const availableMessageSQL = `NOT EXISTS(SELECT 1 FROM message_withdrawals m JOIN stream_alias s ON s.alias=m.stream
   WHERE m.target=e.id AND s.canonical=a.canonical)`
 
-function withdrawal(row: Change): Ref | undefined {
+export function withdrawal(row: Change): Ref | undefined {
   if (row.kind !== 'message.recalled' && row.kind !== 'message.edited') return
   if (row.target) return row.target
   const ref = parseRef(row.id)
@@ -82,6 +82,9 @@ export class MessageArchive {
   received(ref: Ref, grant: ContextGrant) {
     return !!this.db.prepare('SELECT 1 FROM message_receipts WHERE event=? AND connector=? AND session_owner=?')
       .get(ref,grant.connector,grant.sessionOwner)
+  }
+  withdrawn(ref:Ref,stream:Ref) {
+    return !!this.db.prepare('SELECT 1 FROM message_withdrawals m JOIN stream_alias a ON a.alias=m.stream WHERE m.target=? AND a.canonical=?').get(ref,stream)
   }
   event(ref: Ref): Change | null {
     const row = this.db.prepare(`SELECT e.data,a.canonical FROM events e JOIN stream_alias a ON a.alias=e.stream
