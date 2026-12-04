@@ -19,7 +19,9 @@ export class PersonalLedger {
   readonly chats?:ChatWorker
   constructor(store:Store,caps:Capabilities,replies?:ReplySource,chats?:ChatWorker) { this.store=store; this.caps=caps; this.replies=replies;this.chats=chats }
   private async targets(item:PrivateObligation,now:Date) {
-    if(!this.replies || item.systemOfRecord==='chat' || (item.state!=='pending_me' && item.state!=='waiting_other'))return []
+    if(item.state!=='pending_me' && item.state!=='waiting_other')return []
+    if(item.systemOfRecord==='chat')return (await this.chats?.targets(item.owner,item.id)) ?? []
+    if(!this.replies)return []
     return this.replies.targets({id:item.id,project:item.project,entity:item.entityKey,capability:item.systemOfRecord},now.getTime())
   }
   async inspect(owner:string,id:string,clock:()=>Date) {
@@ -56,7 +58,7 @@ export class PersonalLedger {
   async act(owner:string, id:string, input:z.infer<typeof actionRequest>, clock:()=>Date) {
     const {detail,verificationIncomplete}=await this.read(owner,clock(),id)
     if(!detail)throw new CorrectionError(verificationIncomplete?503:404,verificationIncomplete?'Verification temporarily unavailable':'Not found')
-    if(detail.systemOfRecord==='chat')throw new CorrectionError(409,'Action unavailable for this item')
+    if(detail.systemOfRecord==='chat' && this.chats)return this.chats.act(owner,id,input)
     let enrollment:{binding:ReplyBinding,head:number}|undefined
     if(input.action==='snooze' && 'token' in input.until && !this.store.personal.snoozes.replay(owner,id,input)) {
       const token=input.until.token
@@ -144,6 +146,7 @@ export class PersonalLedger {
       verificationIncomplete ||= chat.incomplete
       for(const item of chat.rows){
         if(id)detail=item
+        else if(item.state==='snoozed')groups.snoozed.push(item)
         else if(item.category==='life')groups.life.push(item)
         else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)
         else if(item.state==='done' && item.history.at(-1)!.occurredAt>=start)groups.done_today.push(item)

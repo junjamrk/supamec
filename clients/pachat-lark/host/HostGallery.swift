@@ -476,7 +476,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
@@ -514,13 +514,14 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try require(try clickRenderedLabel("聊天请求提醒时限",clickWhenFound:false),"未返回同一判断")
           return
         }
-        if CommandLine.arguments[2]=="--reply-source" {
+        if ["--reply-source","--chat-reply-source"].contains(CommandLine.arguments[2]) {
+          let chat=CommandLine.arguments[2]=="--chat-reply-source"
           try await press("查看判断依据")
           // Vision can confuse the characters in 唤醒 at the original 12pt size.
           // 回复 uniquely identifies this action in the fixture; the following assertion checks its destination.
           try await press("回复")
-          try require(try clickRenderedLabel("可以继续",clickWhenFound:false),"未定位到实际唤醒回复")
-          try capture("reply-trigger-source")
+          try require(try clickRenderedLabel(chat ? "表格放在文件夹里" : "可以继续",clickWhenFound:false),"未定位到实际唤醒回复")
+          try capture(chat ? "chat-reply-trigger-source" : "reply-trigger-source")
           try await press("返回判断依据")
           try require(try clickRenderedLabel("知识版本",clickWhenFound:false),"未返回同一判断")
           return
@@ -531,11 +532,13 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try capture("reply-verified-history")
           return
         }
-        if ["--snooze","--reply-wait"].contains(CommandLine.arguments[2]) {
-          let reply=CommandLine.arguments[2]=="--reply-wait"
+        if ["--snooze","--reply-wait","--chat-snooze","--chat-reply-wait"].contains(CommandLine.arguments[2]) {
+          let chat=CommandLine.arguments[2].hasPrefix("--chat-")
+          let reply=CommandLine.arguments[2].hasSuffix("reply-wait")
+          let prefix=chat ? "chat-" : ""
           let option=reply ? "等小林回复" : "1 小时"
-          try await press("事项账本"); try await press("APR_808")
-          try capture(reply ? "reply-wait-before" : "snooze-before")
+          try await press("事项账本"); try await press(chat ? "核对周报" : "APR_808")
+          try capture(prefix+(reply ? "reply-wait-before" : "snooze-before"))
           let menuReport=path.appendingPathComponent("reply-menu.json")
           let center=NotificationCenter.default
           let observer=center.addObserver(forName:NSMenu.didBeginTrackingNotification,object:nil,queue:.main) { note in
@@ -554,16 +557,16 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
           try await press("推迟提醒")
           try require(try clickRenderedLabel("恢复提醒",clickWhenFound:false),"时间推迟未进入账本详情")
           if reply {
-            try require(try clickRenderedLabel("等待指定回复",clickWhenFound:false),"回复等待条件未显示")
-            try capture("reply-wait-active")
+            try require(try clickRenderedLabel(chat ? "等待小林回复" : "等待指定回复",clickWhenFound:false),"回复等待条件未显示")
+            try capture(prefix+"reply-wait-active")
             escape();try await settle()
             try require(try !clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未收起详情")
             return
           }
-          try capture("snooze-active")
+          try capture(prefix+"snooze-active")
           try await press("恢复提醒")
           try require(try clickRenderedLabel("本人恢复了这项提醒",clickWhenFound:false),"恢复操作未写入历史")
-          try capture("snooze-resumed")
+          try capture(prefix+"snooze-resumed")
           escape();try await settle()
           try require(try !clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未收起详情")
           return
@@ -797,7 +800,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

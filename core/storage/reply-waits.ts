@@ -1,16 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { businessEpoch } from './snoozes.ts'
+import { businessEpoch,type ChatActionScope } from './snoozes.ts'
 import { availableMessageSQL, type ContextGrant } from './message-context.ts'
-import { publicChangeSchema, messageRefSchema,participantRefSchema,streamSchema,type Ref,type Change } from '../domain.ts'
+import { parseRef,publicChangeSchema, messageRefSchema,participantRefSchema,streamSchema,type Ref,type Change } from '../domain.ts'
 
 // On an older archive the leading quote is usable only with the transport's actual parent.
 // The caller verifies this candidate against a fresh direct-parent ID from the source.
 const parentSQL = `coalesce(json_extract(data,'$.replyTo'), CASE
   WHEN json_extract(data,'$.raw.parent_id') IS NOT NULL AND CAST(json_extract(data,'$.raw.parent_id') AS TEXT) NOT IN ('','0')
   AND json_extract(data,'$.content.blocks[0].type')='quote' THEN json_extract(data,'$.content.blocks[0].ref') END)`
-export const replyWaitMigration={id:'019-reply-waits',dependsOn:['018-obligation-actions','012-message-context'],sql:`
-  CREATE INDEX event_direct_replies ON events(${parentSQL},occurred_at,id) WHERE kind='message.created';
-  CREATE TABLE reply_waits(owner TEXT NOT NULL,request_id TEXT NOT NULL,obligation TEXT NOT NULL,
+export const replyTablesSql=`CREATE TABLE reply_waits(owner TEXT NOT NULL,request_id TEXT NOT NULL,obligation TEXT NOT NULL,
     binding TEXT NOT NULL,grant_version TEXT NOT NULL,connector TEXT NOT NULL,session_owner TEXT NOT NULL,
     stream TEXT NOT NULL,root TEXT NOT NULL,intermediate TEXT,anchor TEXT NOT NULL,peer TEXT NOT NULL,
     head_position INTEGER NOT NULL,matched TEXT,matched_at INTEGER,PRIMARY KEY(owner,request_id),
@@ -19,7 +17,10 @@ export const replyWaitMigration={id:'019-reply-waits',dependsOn:['018-obligation
     at INTEGER NOT NULL,confirmed INTEGER NOT NULL,event TEXT REFERENCES events(id),
     CHECK((confirmed=1 AND event IS NOT NULL) OR (confirmed=0 AND event IS NULL)),FOREIGN KEY(owner,request_id) REFERENCES reply_waits(owner,request_id));
   CREATE INDEX reply_wait_checks_request ON reply_wait_checks(owner,request_id,at);
-  CREATE INDEX reply_wait_parent ON reply_waits(connector,session_owner,stream,anchor,peer);`}
+  CREATE INDEX reply_wait_parent ON reply_waits(connector,session_owner,stream,anchor,peer);`
+export const replyWaitMigration={id:'019-reply-waits',dependsOn:['018-obligation-actions','012-message-context'],sql:`
+  CREATE INDEX event_direct_replies ON events(${parentSQL},occurred_at,id) WHERE kind='message.created';
+  ${replyTablesSql}`}
 
 export interface ReplyBinding extends ContextGrant {
   binding:string,grantVersion:string,stream:Ref,root:Ref,intermediate:Ref|null,anchor:Ref,peer:Ref
@@ -56,17 +57,36 @@ export class ReplyWaits {
       WHERE c.seq=? AND c.confirmed=1 AND w.owner=? AND w.obligation=?`).get(seq,owner,obligation)
     if(r)return {binding:this.decodeBinding(r),event:messageRefSchema.parse(r.event)}
   }
-  current(owner:string,obligation:string) {
-    const r=this.db.prepare(`SELECT w.*,a.accepted_at,a.epoch,o.data FROM reply_waits w JOIN obligation_actions a USING(owner,request_id)
-      JOIN personal_obligations o ON o.id=w.obligation AND o.owner=w.owner AND o.phase=a.phase
-      WHERE w.owner=? AND w.obligation=? AND a.seq=(SELECT max(seq) FROM obligation_actions WHERE obligation=w.obligation)`).get(owner,obligation)
-    if (!r || businessEpoch(JSON.parse(String(r.data)))!==r.epoch)return
+  answers(bound:ReplyBinding,head:number,started:number,at:number) {
+    return this.children(bound.anchor,bound.stream,bound,false,bound.peer,Math.floor(started/1000)*1000-1)
+      .flatMap(event=>{
+        if(event.authorKind!=='human' || !event.cursor || Date.parse(event.occurredAt)>at)return []
+        const cursor:unknown=JSON.parse(event.cursor)
+        if(!Array.isArray(cursor) || cursor[0]!==parseRef(bound.stream).nativeId || cursor[2]!==event.id)return []
+        const position=Number(cursor[1])
+        return Number.isSafeInteger(position) && position>head?[{event,position}]:[]
+      }).sort((a,b)=>a.position-b.position).map(r=>r.event)
+  }
+  chatAffected(scope:string,version:string,ref:Ref,peer?:Ref) {
+    const condition=peer?'w.anchor=? AND w.peer=?':'(w.root=? OR w.intermediate=? OR w.anchor=? OR w.matched=?)'
+    return this.db.prepare('SELECT w.obligation FROM reply_waits w JOIN obligation_actions a USING(owner,request_id) WHERE a.chat_scope=? AND a.chat_version=? AND '+
+      condition+' AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)')
+      .all(scope,version,...(peer?[ref,peer]:[ref,ref,ref,ref])).map(r=>String(r.obligation))
+  }
+  current(owner:string,obligation:string,chat?:ChatActionScope & {epoch:string}) {
+    const r=this.db.prepare(`SELECT w.*,a.accepted_at,a.epoch,a.chat_scope,a.chat_version,a.chat_root,o.data FROM reply_waits w JOIN obligation_actions a USING(owner,request_id)
+      LEFT JOIN personal_obligations o ON o.id=w.obligation AND o.owner=w.owner AND o.phase=a.phase
+      WHERE w.owner=? AND w.obligation=? AND a.chat_scope IS ? AND a.chat_version IS ? AND a.chat_root IS ? AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)`).get(owner,obligation,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null)
+    if(!r)return
+    const epoch=chat?.epoch ?? (r.data && businessEpoch(JSON.parse(String(r.data))))
+    if(epoch!==r.epoch)return
     const binding=this.decodeBinding(r)
     return {binding,head:Number(r.head_position),requestId:String(r.request_id),at:Number(r.accepted_at),matched:r.matched===null?null:String(r.matched)}
   }
   confirm(owner:string,id:string,requestId:string,event:string|null,at:number) {
     const changed=this.db.prepare(`UPDATE reply_waits SET matched=?,matched_at=? WHERE owner=? AND obligation=? AND request_id=? AND matched IS NOT ?
-      AND request_id=(SELECT request_id FROM obligation_actions WHERE obligation=? ORDER BY seq DESC LIMIT 1)`)
+      AND request_id=(SELECT n.request_id FROM obligation_actions n JOIN obligation_actions a ON a.owner=reply_waits.owner AND a.request_id=reply_waits.request_id
+        WHERE n.obligation=? AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root ORDER BY n.seq DESC LIMIT 1)`)
       .run(event,event===null?null:at,owner,id,requestId,event,id).changes
     if(changed)this.db.prepare('INSERT INTO reply_wait_checks(owner,request_id,at,confirmed,event) VALUES(?,?,?,?,?)')
       .run(owner,requestId,at,Number(event!==null),event)

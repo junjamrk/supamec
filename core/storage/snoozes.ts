@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { privateReadId } from '../capability-evidence.ts'
@@ -19,7 +20,9 @@ export const actionRequest = z.discriminatedUnion('action',[
     z.object({condition:z.literal('reply'),token:z.string().regex(/^[a-f0-9]{64}$/u)}).strict(),
   ])}).strict(), base.extend({action:z.literal('resume')}).strict(),base.extend({action:z.literal('undo')}).strict(),
 ])
-type Action = z.infer<typeof actionRequest>
+export type OwnerAction=z.infer<typeof actionRequest>
+export type ChatActionScope={scope:string,version:string,root:string}
+type Action=OwnerAction
 function isReply(r:Action) {return r.action==='snooze' && 'condition' in r.until && r.until.condition==='reply'}
 type Row = { seq:number, epoch:string, phase:'pending_me'|'waiting_other', at:number, request:Action }
 function row(raw:Record<string, unknown>):Row {
@@ -46,25 +49,26 @@ function active(entry:Row|undefined, epoch:string, at:number) {
 export class Snoozes {
   private db:DatabaseSync
   constructor(db:DatabaseSync) { this.db=db }
-  private rows(id:string, at:number) {
-    return this.db.prepare('SELECT * FROM obligation_actions WHERE obligation=? AND accepted_at<=? ORDER BY seq').all(id,at).map(row)
+  private rows(id:string, at:number,chat?:ChatActionScope) {
+    return this.db.prepare('SELECT * FROM obligation_actions WHERE obligation=? AND accepted_at<=? AND chat_scope IS ? AND chat_version IS ? AND chat_root IS ? ORDER BY seq').all(id,at,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null).map(row)
   }
   private checks(ownerAction:string,id:string,at:number) {
     return this.db.prepare(`SELECT c.seq,c.at,c.confirmed FROM reply_wait_checks c JOIN reply_waits w USING(owner,request_id)
       WHERE w.obligation=? AND w.request_id=? AND c.at<=? ORDER BY seq`).all(id,ownerAction,at)
   }
-  project(data:Obligation, at:number) {
-    const entries=this.rows(data.id,at), last=entries.at(-1), epoch=businessEpoch(data)
+  project(data:Obligation, at:number,chat?:ChatActionScope) {
+    const entries=this.rows(data.id,at,chat), last=entries.at(-1), epoch=businessEpoch(data)
     const confirmations=new Map(entries.filter(e=>isReply(e.request)).map(e=>[e.request.requestId,this.checks(e.request.requestId,data.id,at)]))
     const woke=last && confirmations.get(last.request.requestId)?.at(-1)?.confirmed===1
     const snoozed=!woke && active(last,epoch,at) && (data.state==='pending_me' || data.state==='waiting_other')
-    const actionVersion=[refOf(data.history.at(-1)!),last?.seq ?? 0,snoozed?'paused':'open'].join('/')
+    const version=[refOf(data.history.at(-1)!),last?.seq ?? 0,snoozed?'paused':'open'].join('/')
+    const actionVersion=chat?createHash('sha256').update(JSON.stringify([chat.scope,chat.version,chat.root,version])).digest('hex'):version
     const history=[...data.history]
     for(const [index,entry] of entries.entries()) {
       const request=entry.request, paused=request.action==='snooze', due=deadline(entry)
       const evidence=[{kind:'manual' as const,ref:'owner-action/'+request.requestId}]
-      const reason=isReply(request)?'本人选择等待指定回复。':paused ? (due===null?'本人选择等待系统办结。':'本人推迟了这项提醒。') : '本人恢复了这项提醒。'
-      const reasonEn=isReply(request)?'Waiting for the selected reply at your request.':paused ? (due===null?'Waiting for source completion at your request.':'You snoozed this reminder.') : 'You resumed this reminder.'
+      const reason=isReply(request)?'本人选择等待指定回复。':paused ? (due===null?(chat?'本人选择等待会话中确认办结。':'本人选择等待系统办结。'):'本人推迟了这项提醒。') : '本人恢复了这项提醒。'
+      const reasonEn=isReply(request)?'Waiting for the selected reply at your request.':paused ? (due===null?(chat?'Waiting for completion in chat at your request.':'Waiting for source completion at your request.'):'You snoozed this reminder.') : 'You resumed this reminder.'
       history.push({state:paused?'snoozed':entry.phase,occurredAt:new Date(entry.at).toISOString(),reason,reasonEn,evidence})
       for(const check of confirmations.get(request.requestId) ?? []) {
         const verified=check.confirmed===1
@@ -85,21 +89,22 @@ export class Snoozes {
       {...data,state:'snoozed',resumeState:data.state,until:end===null?{condition:isReply(last.request)?'reply':'system_complete'}:{time:new Date(end).toISOString()},history} : {...data,history}
     return {...value,actionVersion,actionAsOf:new Date(at).toISOString(),...(snoozed && last && at<last.at+5000 && {undoUntil:new Date(last.at+5000).toISOString()})}
   }
-  replay(owner:string,id:string,request:Action) {
+  replay(owner:string,id:string,request:Action,chat?:ChatActionScope) {
     const encoded=JSON.stringify(request)
-    const replay=this.db.prepare('SELECT obligation,payload FROM obligation_actions WHERE owner=? AND request_id=?').get(owner,request.requestId)
+    const replay=this.db.prepare('SELECT obligation,payload,chat_scope,chat_version,chat_root FROM obligation_actions WHERE owner=? AND request_id=?').get(owner,request.requestId)
     if(replay) {
-      if(replay.obligation!==id || replay.payload!==encoded) throw new CorrectionError(409,'Request ID already used')
+      if(replay.obligation!==id || replay.payload!==encoded || replay.chat_scope!==(chat?.scope ?? null) ||
+        replay.chat_version!==(chat?.version ?? null) || replay.chat_root!==(chat?.root ?? null)) throw new CorrectionError(409,'Request ID already used')
       return true
     }
     return false
   }
   /** Called inside the ledger's transaction after current business authorization. */
-  apply(owner:string,data:Obligation,request:Action,at:number) {
-    if(this.replay(owner,data.id,request))return false
+  apply(owner:string,data:Obligation,request:Action,at:number,chat?:ChatActionScope) {
+    if(this.replay(owner,data.id,request,chat))return false
     if (this.db.prepare('SELECT 1 FROM obligation_actions WHERE obligation=? AND accepted_at>? LIMIT 1').get(data.id,at))
       throw new CorrectionError(409,'Host clock precedes the latest action')
-    const view=this.project(data,at)
+    const view=this.project(data,at,chat)
     if(request.baseVersion!==view.actionVersion || (data.state!=='pending_me' && data.state!=='waiting_other'))
       throw new CorrectionError(409,'Item changed')
     if(request.action==='snooze') {
@@ -107,8 +112,9 @@ export class Snoozes {
       if('time' in request.until && Date.parse(request.until.time)<=at)throw new CorrectionError(400,'Snooze must end in the future')
     } else if(view.state!=='snoozed' || request.action==='undo' && !view.undoUntil)throw new CorrectionError(409,'Action no longer available')
     const seq=Number(this.db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS n FROM obligation_actions WHERE obligation=?').get(data.id)!.n)
-    this.db.prepare('INSERT INTO obligation_actions VALUES(?,?,?,?,?,?,?,?)')
-      .run(owner,request.requestId,data.id,seq,businessEpoch(data),data.state,at,JSON.stringify(request))
+    this.db.prepare('INSERT INTO obligation_actions(owner,request_id,obligation,seq,epoch,phase,accepted_at,payload,business_ref,chat_scope,chat_version,chat_root) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(owner,request.requestId,data.id,seq,businessEpoch(data),data.state,at,JSON.stringify(request),
+        chat?null:data.id,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null)
     return true
   }
   binding(watch:Watch,ref:string) {
@@ -120,17 +126,26 @@ export class Snoozes {
       JOIN private_evidence head ON head.read_id=o.read_id AND head.grant_digest=e.grant_digest AND head.contract=e.contract
       WHERE r.id=? AND r.owner=? AND r.project=? AND r.entity_key=? ORDER BY o.read_id DESC LIMIT 1`).get(read,watch.owner,watch.project,watch.entity)
   }
+  chatActionEvidence(watch:Watch,ref:string,at:number) {
+    const b=watch.chatBinding
+    return !!b && ref.startsWith('owner-action/') && !!this.db.prepare('SELECT 1 FROM obligation_actions WHERE owner=? AND request_id=? AND obligation=? AND chat_scope=? AND chat_version=? AND chat_root=? AND accepted_at<=?')
+      .get(watch.owner,ref.slice(13),b.item,b.scope,b.version,watch.goalRef,at)
+  }
   decisionInput(watch:Watch,observation:SourceSnapshot|null,at:number) {
     if(!observation)return
-    const match=this.binding(watch,observation.ref)
-    if(!match || (match.phase!=='pending_me' && match.phase!=='waiting_other'))return
-    const raw=this.db.prepare('SELECT * FROM obligation_actions WHERE obligation=? AND accepted_at<=? ORDER BY seq DESC LIMIT 1').get(match.id!,at)
+    if(observation.closed)return
+    const match=watch.chatBinding?undefined:this.binding(watch,observation.ref)
+    if(!watch.chatBinding && (!match || (match.phase!=='pending_me' && match.phase!=='waiting_other')))return
+    const id=watch.chatBinding?.item ?? String(match!.id)
+    // Cardless requests keep the direction of their verified root until completion.
+    const epoch=watch.chatBinding?watch.goalRef:businessEpoch(JSON.parse(String(match!.data)))
+    const raw=this.db.prepare('SELECT * FROM obligation_actions WHERE owner=? AND obligation=? AND accepted_at<=? AND chat_scope IS ? AND chat_version IS ? AND chat_root IS ? ORDER BY seq DESC LIMIT 1').get(watch.owner,id,at,watch.chatBinding?.scope ?? null,watch.chatBinding?.version ?? null,watch.chatBinding?watch.goalRef:null)
     if(!raw)return
     const entry=row(raw), due=deadline(entry)
-    if(entry.epoch!==businessEpoch(JSON.parse(String(match.data))) || entry.request.action!=='snooze')return
+    if(entry.epoch!==epoch || entry.request.action!=='snooze')return
     const ref='owner-action/'+entry.request.requestId
     if(isReply(entry.request)) {
-      const check=this.checks(entry.request.requestId,String(match.id),at).at(-1)
+      const check=this.checks(entry.request.requestId,id,at).at(-1)
       if(check?.confirmed===1)return {ref,waitUntil:null,replyProof:'reply-check/'+check.seq}
     }
     return {ref,waitUntil:due===null ? at+900_000 : due>at ? due : null}

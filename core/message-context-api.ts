@@ -29,8 +29,10 @@ export class MessageContextAPI {
     const sourceWatch = this.store.personal.watch(decision.watchId)
     if (sourceWatch?.cardBinding && this.store.privateArchive() && !await this.cards?.canReadSource(sourceWatch)) return null
     if(sourceWatch?.chatBinding) {
-      const grant=await this.chats?.evidenceGrant(sourceWatch,decision.evidenceRefs)
-      if(!grant || !this.access.canView(decision,trace) || !decision.evidenceRefs.every(ref=>{
+      for(const ref of decision.evidenceRefs.filter(r=>r.startsWith('reply-check/')))if(!await this.replyEvidence(decision,ref))return null
+      const refs=decision.evidenceRefs.filter(ref=>!ref.startsWith('reply-check/') && !this.store.personal.snoozes.chatActionEvidence(sourceWatch,ref,decision.asOf))
+      const grant=await this.chats?.evidenceGrant(sourceWatch,refs)
+      if(!grant || !this.access.canView(decision,trace) || !refs.every(ref=>{
         const row=this.store.archive.forAccount(ref as Ref,grant)
         return row && this.mayRead(row)
       }))return null
@@ -80,7 +82,7 @@ export class MessageContextAPI {
     const snapshot=this.store.personal.trace(decision.id,this.access.owner)?.observation
     const seq=Number(ref.slice('reply-check/'.length))
     if(!watch || !snapshot || !/^reply-check\/[1-9]\d*$/.test(ref) || !Number.isSafeInteger(seq) || !decision.evidenceRefs.includes(ref))return null
-    const proof=await this.cards?.replies.evidence(watch,snapshot.ref,seq,this.mayRead)
+    const proof=watch.chatBinding?await this.chats?.replyEvidence(watch,seq,this.mayRead):await this.cards?.replies.evidence(watch,snapshot.ref,seq,this.mayRead)
     if(!proof)return null
     const policy=this.access.messages
     try {

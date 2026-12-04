@@ -144,15 +144,7 @@ export class ReplySource {
       if(b && await this.granted(b)===bound.grantVersion) {
         const chain=this.chain(bound,b,entity)
         if(chain) {
-          const replies=this.store.replies.children(bound.anchor,b.stream,b,false,bound.peer,Math.floor(wait.at/1000)*1000-1)
-            .filter(e=>{
-              if(e.authorKind!=='human' || !e.cursor || Date.parse(e.occurredAt)>at)return false
-              const pos:unknown=JSON.parse(e.cursor)
-              return Array.isArray(pos) && pos[0]===parseRef(b.stream).nativeId && pos[2]===e.id &&
-                Number.isSafeInteger(Number(pos[1])) && Number(pos[1])>wait.head
-            })
-          // Prefer the earliest reply that can still be authenticated.
-          for(const answer of replies.reverse()){
+          for(const answer of this.store.replies.answers(bound,wait.head,wait.at,at)){
             if(await this.verify(b,bound.grantVersion,[...chain,answer])) {
               matched=answer.id;break
             }

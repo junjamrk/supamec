@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 
 const refKinds = ['conversation', 'message', 'participant', 'entity'] as const
@@ -90,11 +89,6 @@ export const publicChangeSchema = z.object({
 })
 export const changeSchema = publicChangeSchema.extend({ raw: z.unknown().optional() })
 export type Change = z.infer<typeof changeSchema>
-export function matchesSourceMessage(prior:Change,current:Change) {
-  return current.kind==='message.created' && current.id===prior.id && current.stream===prior.stream && current.author===prior.author &&
-    current.occurredAt===prior.occurredAt && (!prior.replyTo || current.replyTo===prior.replyTo) && current.isSelf===prior.isSelf &&
-    current.authorKind===prior.authorKind && isDeepStrictEqual(current.content,prior.content)
-}
 export const conversationSchema = z.object({
   ref: streamSchema, kind: z.enum(['dm', 'group', 'topic', 'agent']), title: z.string(),
   members: z.array(participantRefSchema).optional(),

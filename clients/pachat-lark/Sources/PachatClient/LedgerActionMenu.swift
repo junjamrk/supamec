@@ -50,8 +50,11 @@ struct LedgerActionMenu: View {
       if item.state=="snoozed" {
         if let date=instant(item.until?.time) {
           Text(verbatim:t("推迟至 ","Snoozed until ")+date.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier:english ? "en" : "zh_CN"))))
-        } else if item.until?.condition=="reply" { Text(t("等待指定回复","Waiting for the selected reply")) }
-        else { Text(t("等待系统办结","Waiting for source completion")) }
+        } else if item.until?.condition=="reply" {
+          if let person=item.waitingFor, !person.isEmpty { Text(verbatim:english ? "Waiting for "+person+" to reply" : "等待"+person+"回复") }
+          else { Text(t("等待指定回复","Waiting for the selected reply")) }
+        }
+        else { Text(item.systemOfRecord=="chat" ? t("等待会话中确认办结","Waiting for completion in chat") : t("等待系统办结","Waiting for source completion")) }
         HStack(spacing:12) {
           Button(t("恢复提醒","Resume reminders")) { select(.resume) }
           if canUndo { Button(t("撤销推迟","Undo snooze")) { select(.undo) } }
@@ -63,7 +66,7 @@ struct LedgerActionMenu: View {
           ForEach(item.offeredReplies) { target in
             Button(replyTitle(target)) { select(.reply(target.token)) }
           }
-          Button(t("等系统完成","Until the source closes")) { select(.completion) }
+          Button(item.systemOfRecord=="chat" ? t("等这件事办结","Until this request is complete") : t("等系统完成","Until the source closes")) { select(.completion) }
         } label: {
           HStack(spacing:5) {
             Image(systemName:"clock")

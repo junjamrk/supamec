@@ -75,6 +75,9 @@ export class ChatQueue {
   needsRetry(scope:string,version:string) {
     return !!this.db.prepare('SELECT 1 FROM chat_work WHERE scope=? AND version=? AND done=0 AND retry_at>0 LIMIT 1').get(scope,version)
   }
+  hasItem(scope:string,item:string) {
+    return !!this.db.prepare('SELECT 1 FROM chat_signals WHERE scope=? AND item=? LIMIT 1').get(scope,item)
+  }
   roots(scope:string,version:string) {
     return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND root=anchor')
       .all(scope,version).map(row=>JSON.parse(String(row.data)) as SavedChatSignal)

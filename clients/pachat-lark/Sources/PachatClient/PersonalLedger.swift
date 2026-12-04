@@ -24,6 +24,7 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   struct Until: Decodable, Equatable { let time, condition: String? }
   let actionVersion, actionAsOf, undoUntil: String?
   let until: Until?
+  var waitingFor: String? = nil
   var dueAt: String? = nil
   var deadlineBasis: String? = nil
   let sourceTitle: EvidenceLabel?
