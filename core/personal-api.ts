@@ -77,10 +77,12 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     else if (observation) {
       const proof=await ledger.observation(access.owner,clock.now(),path[3]!,'observation/private/'+path[5])
       respond(res,proof?200:404,proof?obligationObservationDetail.parse(proof):{error:'Not found'})
+    } else if(detail) {
+      const item=await ledger.inspect(access.owner,path[3]!,()=>clock.now())
+      respond(res,item?200:404,item ?? {error:'Not found'})
     } else {
-      const view=await ledger.read(access.owner,clock.now(),detail?path[3]:undefined)
-      if (detail) respond(res,view.detail?200:404,view.detail ?? {error:'Not found'})
-      else respond(res,200,personalLedgerResponse.parse({...view.groups,verificationIncomplete:view.verificationIncomplete}))
+      const view=await ledger.read(access.owner,clock.now())
+      respond(res,200,personalLedgerResponse.parse({...view.groups,verificationIncomplete:view.verificationIncomplete}))
     }
     return true
   }
@@ -167,6 +169,10 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   }
   if (path[2] === 'decisions' && /^[1-9]\d*$/.test(path[3] ?? '') && Number.isSafeInteger(Number(path[3]))) {
     const id=Number(path[3])
+    if(path.length===6 && path[4]==='replies' && /^[1-9]\d*$/.test(path[5]!) && Number.isSafeInteger(Number(path[5]))) {
+      const result=await messages?.reply(id,Number(path[5]),()=>clock.now().getTime())
+      respond(res,result?200:404,result?messageContextResponse.parse(result):{error:'Not found'}); return true
+    }
     if (path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5]!)) {
       const view=await visible(id), obs=view?.observation
       if (view && obs && obs.ref==='observation/private/'+path[5]) respond(res,200,observationDetail.parse({decisionId:id,owner:view.decision.owner,
@@ -177,7 +183,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     if (path.length!==4) { respond(res,404,{error:'Not found'}); return true }
     const view=await visible(id)
     // Business-only decisions have no conversation to resolve. Keep the single current ACL check.
-    const needsAnchors=view?.decision.evidenceRefs.some(ref=>messageRefSchema.safeParse(ref).success)
+    const needsAnchors=view?.decision.evidenceRefs.some(ref=>ref.startsWith('reply-check/') || messageRefSchema.safeParse(ref).success)
     const anchors=view && needsAnchors ? await messages?.anchors(view.decision) : undefined
     const current=needsAnchors ? await visible(id) : view
     respond(res,current?200:404,current?personalDecisionResponse.parse({...current.decision,

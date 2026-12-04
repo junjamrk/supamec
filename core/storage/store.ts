@@ -10,6 +10,7 @@ import { PersonalAgent, personalMigrations } from '../personal-agent.ts'
 import { availableMessageSQL, contextMigration, MessageArchive } from './message-context.ts'
 import type { EvidenceReceipt } from '../capability-evidence.ts'
 
+import { ReplyWaits,replyWaitMigration } from './reply-waits.ts'
 import { snoozeMigration } from './snoozes.ts'
 import { Responsibilities,responsibilityMigration } from './responsibilities.ts'
 
@@ -43,13 +44,15 @@ export class Store {
   private db: DatabaseSync
   readonly responsibilities: Responsibilities
   readonly personal: PersonalAgent
+  readonly replies: ReplyWaits
   readonly archive: MessageArchive
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,...personalMigrations])
       this.responsibilities = new Responsibilities(this.db)
       this.personal = new PersonalAgent(this.db)
+      this.replies = new ReplyWaits(this.db)
       this.archive = new MessageArchive(this.db)
     } catch (error) { this.db.close(); throw error }
   }

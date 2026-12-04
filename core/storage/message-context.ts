@@ -34,6 +34,16 @@ function withdrawal(row: Change): Ref | undefined {
   return row.id
 }
 
+function archivedEvent(raw:string):Change {
+  const data=JSON.parse(raw),item=publicChangeSchema.parse(data)
+  if(item.replyTo || item.kind!=='message.created' || !data.raw?.parent_id)return item
+  const id=parseRef(item.id),parent=String(data.raw.parent_id)
+  const first=item.content?.blocks[0]
+  if(id.platform==='feishu' && parent!=='0' && parent!==id.nativeId && first?.type==='quote' &&
+      first.ref===formatRef({...id,kind:'message',nativeId:parent}))return {...item,replyTo:first.ref}
+  return item
+}
+
 function visibleText(block: Block): string {
   if (block.type === 'quote') return '〔引用消息〕'
   if (block.type === 'card') return [block.title,...block.body.map(visibleText),
@@ -49,7 +59,7 @@ export class MessageArchive {
     this.db.prepare('INSERT INTO account_labels VALUES(?,?,?,?) ON CONFLICT(connector,session_owner,ref) DO UPDATE SET label=excluded.label')
       .run(grant.connector,grant.sessionOwner,ref,label)
   }
-  private name(grant: ContextGrant, ref: Ref) {
+  accountName(grant: ContextGrant, ref: Ref) {
     const row=this.db.prepare('SELECT label FROM account_labels WHERE connector=? AND session_owner=? AND ref=?').get(grant.connector,grant.sessionOwner,ref)
     return String(row?.label || parseRef(ref).nativeId)
   }
@@ -76,7 +86,7 @@ export class MessageArchive {
   event(ref: Ref): Change | null {
     const row = this.db.prepare(`SELECT e.data,a.canonical FROM events e JOIN stream_alias a ON a.alias=e.stream
       WHERE e.id=? AND e.kind='message.created' AND ${availableMessageSQL}`).get(ref)
-    return row ? {...publicChangeSchema.parse(JSON.parse(String(row.data))),stream:row.canonical as Ref} : null
+    return row ? {...archivedEvent(String(row.data)),stream:row.canonical as Ref} : null
   }
   forAccount(ref:Ref, grant:ContextGrant, legacy=false):Change | null {
     const event=this.event(ref)
@@ -99,7 +109,7 @@ export class MessageArchive {
     const anchor=this.forAccount(ref,grant,legacyAnchor)
     if (!anchor || anchor.stream!==stream || !mayRead(anchor)) return null
     const output = (item: Change) => {
-      return {id:item.id,stream,author:item.author,name:this.name(grant,item.author),
+      return {id:item.id,stream,author:item.author,name:this.accountName(grant,item.author),
         own:item.isSelf,role:item.authorKind,at:Date.parse(item.occurredAt),text:item.content?.blocks.map(visibleText).join('\n') ?? ''}
     }
     const aliases=this.db.prepare('SELECT alias FROM stream_alias WHERE canonical=?').all(stream).map(row=>String(row.alias))
@@ -141,7 +151,7 @@ export class MessageArchive {
       AND a.canonical=? AND g.occurred_at<=? AND g.until_at>=? ORDER BY g.occurred_at`)
       .all(first.occurredAt,last.occurredAt,grant.connector,grant.sessionOwner,stream,last.occurredAt,first.occurredAt)
       .map(row=>({from:String(row.from),to:String(row.to)}))
-    return {stream,title:this.name(grant,stream),event:ref,items:items.map(output),gaps,
+    return {stream,title:this.accountName(grant,stream),event:ref,items:items.map(output),gaps,
       before:older.next,after:newer.next}
   }
 }

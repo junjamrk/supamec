@@ -38,6 +38,8 @@ export interface UserSessionConnector {
   reconcile(idempotencyKey: string): Promise<WriteResult>
   revoke(): Promise<void>
   conversation?(ref: Ref): Promise<Conversation | null>
+  historyHead?(stream:Ref,sessionOwner:Ref,grantVersion:string):Promise<number|null>
+  confirmMessages?(expectedOwner:Ref,rows:readonly Change[]):Promise<Set<Ref>>
   participant?(ref: Ref): Promise<Participant | null>
 }
 export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness, slowScanMs?:number }

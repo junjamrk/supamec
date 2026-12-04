@@ -64,7 +64,7 @@ export const personalDecisionResponse = z.object({
   id:z.number().int().positive(), watchId:z.string(), owner:z.string(), project:z.string(), generation:z.number().int(),
   choice:z.enum(['silent','wait','verify','digest','remind_owner']), reason:z.string(), at:tick.optional(),
   asOf:tick, nextCheckAt:tick.nullable(), policyVersion:z.string(), triggerRef:z.string(), evidenceRefs:refs, knowledgeRefs:refs,
-  messageAnchors:z.array(anchorRef).optional(),observationRef:z.string().regex(/^observation\/private\/[1-9]\d*$/u).optional(),
+  messageAnchors:z.array(anchorRef.extend({evidenceRef:z.string().regex(/^reply-check\/[1-9]\d*$/u).optional()})).optional(),observationRef:z.string().regex(/^observation\/private\/[1-9]\d*$/u).optional(),
   discoveryRef:z.string().regex(/^discovery\/[a-f0-9]{64}$/u).optional(),
 })
 export const personalReceiptResponse = z.object({id:z.string(), owner:z.string(), watchId:z.string(), project:z.string(), decisionId:z.number().int().positive(),

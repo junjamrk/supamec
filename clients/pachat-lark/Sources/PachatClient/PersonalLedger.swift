@@ -9,6 +9,18 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
     let evidence: [Evidence]?
   }
   let owner, project, entityKey, conclusionEn: String?
+  struct ReplyTarget: Decodable, Equatable, Identifiable {
+    let token, label, sentAt:String
+    let excerpt, qualifier:String?
+    var id:String { token }
+  }
+  let replyTargets:[ReplyTarget]?
+  var offeredReplies:[ReplyTarget] {
+    (replyTargets ?? []).filter { t in
+      t.token.utf8.count==64 && t.token.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+        !t.label.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+    }
+  }
   struct Until: Decodable, Equatable { let time, condition: String? }
   let actionVersion, actionAsOf, undoUntil: String?
   let until: Until?
@@ -48,7 +60,21 @@ struct LedgerPage: Decodable {
       page = result; failed = false
       if let opening, !result.items.contains(where: { $0.id == opening }) { close() }
       if let selected = detail {
-        if let fresh = result.items.first(where: { $0.id == selected.id }) { detail = fresh }
+        if let fresh = result.items.first(where: { $0.id == selected.id }) {
+          detail = fresh
+          if fresh.actionVersion != nil && ["pending_me","waiting_other"].contains(fresh.state) {
+            let selection=detailRequest
+            let item:LedgerItem
+            do { item = try await api.request(["api","obligations",fresh.id]) }
+            catch {
+              guard selection==detailRequest, listRequest==key, !Task.isCancelled else { return }
+              throw error
+            }
+            guard selection==detailRequest, listRequest==key, !Task.isCancelled else { return }
+            guard fresh.id==item.id, fresh.owner==item.owner, fresh.project==item.project else { throw CoreReadError.identityChanged }
+            detail=item
+          }
+        }
         else { close() }
       }
     } catch {
@@ -58,6 +84,10 @@ struct LedgerPage: Decodable {
   }
   func apply(_ choice:LedgerChoice, item:LedgerItem, english:Bool) async {
     guard !saving, detail?.id == item.id, let version=item.actionVersion else { return }
+    if case .reply(let token)=choice {
+      guard detail?.actionVersion==version, detail?.owner==item.owner, detail?.project==item.project,
+            detail?.offeredReplies.contains(where:{$0.token==token})==true else { return }
+    }
     let key=detailRequest
     saving=true; actionError=nil
     defer { if detailRequest==key { saving=false } }
@@ -87,12 +117,13 @@ struct LedgerPage: Decodable {
   func open(_ id: String) async {
     close()
     let key = detailRequest
-    guard page?.items.contains(where: { $0.id == id }) == true else { return }
+    guard let expected=page?.items.first(where: { $0.id == id }) else { return }
     opening = id
     do {
       let item: LedgerItem = try await api.request(["api","obligations",id])
       guard detailRequest == key, !Task.isCancelled, item.id == id,
             page?.items.contains(where: { $0.id == id }) == true else { return }
+      guard item.owner==expected.owner, item.project==expected.project else { throw CoreReadError.identityChanged }
       detail = item
     } catch {
       guard detailRequest == key, !Task.isCancelled else { return }

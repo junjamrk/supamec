@@ -16,16 +16,18 @@ const base = z.object({ requestId:z.string().uuid(), baseVersion:z.string().min(
 export const actionRequest = z.discriminatedUnion('action',[
   base.extend({action:z.literal('snooze'), until:z.union([
     z.object({time:z.string().datetime({offset:true})}).strict(),z.object({afterSeconds:z.literal(3600)}).strict(),z.object({condition:z.literal('system_complete')}).strict(),
+    z.object({condition:z.literal('reply'),token:z.string().regex(/^[a-f0-9]{64}$/u)}).strict(),
   ])}).strict(), base.extend({action:z.literal('resume')}).strict(),base.extend({action:z.literal('undo')}).strict(),
 ])
 type Action = z.infer<typeof actionRequest>
+function isReply(r:Action) {return r.action==='snooze' && 'condition' in r.until && r.until.condition==='reply'}
 type Row = { seq:number, epoch:string, phase:'pending_me'|'waiting_other', at:number, request:Action }
 function row(raw:Record<string, unknown>):Row {
   return {seq:Number(raw.seq),epoch:String(raw.epoch),phase:raw.phase as Row['phase'],at:Number(raw.accepted_at),
     request:JSON.parse(String(raw.payload)) as Action}
 }
 const refOf = (entry:Obligation['history'][number]) => entry.evidence[0]?.ref ?? ''
-function businessEpoch(data:Obligation) {
+export function businessEpoch(data:Obligation) {
   let index=data.history.length-1
   while(index>0 && data.history[index-1]!.state===data.state) index--
   return refOf(data.history[index]!)
@@ -47,17 +49,29 @@ export class Snoozes {
   private rows(id:string, at:number) {
     return this.db.prepare('SELECT * FROM obligation_actions WHERE obligation=? AND accepted_at<=? ORDER BY seq').all(id,at).map(row)
   }
+  private checks(ownerAction:string,id:string,at:number) {
+    return this.db.prepare(`SELECT c.seq,c.at,c.confirmed FROM reply_wait_checks c JOIN reply_waits w USING(owner,request_id)
+      WHERE w.obligation=? AND w.request_id=? AND c.at<=? ORDER BY seq`).all(id,ownerAction,at)
+  }
   project(data:Obligation, at:number) {
     const entries=this.rows(data.id,at), last=entries.at(-1), epoch=businessEpoch(data)
-    const snoozed=active(last,epoch,at) && (data.state==='pending_me' || data.state==='waiting_other')
+    const confirmations=new Map(entries.filter(e=>isReply(e.request)).map(e=>[e.request.requestId,this.checks(e.request.requestId,data.id,at)]))
+    const woke=last && confirmations.get(last.request.requestId)?.at(-1)?.confirmed===1
+    const snoozed=!woke && active(last,epoch,at) && (data.state==='pending_me' || data.state==='waiting_other')
     const actionVersion=[refOf(data.history.at(-1)!),last?.seq ?? 0,snoozed?'paused':'open'].join('/')
     const history=[...data.history]
     for(const [index,entry] of entries.entries()) {
       const request=entry.request, paused=request.action==='snooze', due=deadline(entry)
       const evidence=[{kind:'manual' as const,ref:'owner-action/'+request.requestId}]
-      const reason=paused ? (due===null?'本人选择等待系统办结。':'本人推迟了这项提醒。') : '本人恢复了这项提醒。'
-      const reasonEn=paused ? (due===null?'Waiting for source completion at your request.':'You snoozed this reminder.') : 'You resumed this reminder.'
+      const reason=isReply(request)?'本人选择等待指定回复。':paused ? (due===null?'本人选择等待系统办结。':'本人推迟了这项提醒。') : '本人恢复了这项提醒。'
+      const reasonEn=isReply(request)?'Waiting for the selected reply at your request.':paused ? (due===null?'Waiting for source completion at your request.':'You snoozed this reminder.') : 'You resumed this reminder.'
       history.push({state:paused?'snoozed':entry.phase,occurredAt:new Date(entry.at).toISOString(),reason,reasonEn,evidence})
+      for(const check of confirmations.get(request.requestId) ?? []) {
+        const verified=check.confirmed===1
+        history.push({state:verified?entry.phase:'snoozed',occurredAt:new Date(Number(check.at)).toISOString(),
+          reason:verified?'已核验到指定回复。':'暂时无法复核指定回复，继续等待。',
+          reasonEn:verified?'The selected reply was verified.':'The reply could not be verified again. Waiting.',evidence})
+      }
       const start=data.history.findIndex(h=>refOf(h)===entry.epoch)
       const change=data.history.slice(start+1).find(h=>h.state!==entry.phase)
       if(due!==null && due<=at && due<(entries[index+1]?.at ?? Infinity) && due<(change?Date.parse(change.occurredAt):Infinity)) {
@@ -68,17 +82,21 @@ export class Snoozes {
     history.sort((a,b)=>Date.parse(a.occurredAt)-Date.parse(b.occurredAt))
     const end=deadline(last)
     const value:Obligation=snoozed && last?.request.action==='snooze' && (data.state==='pending_me'||data.state==='waiting_other') ?
-      {...data,state:'snoozed',resumeState:data.state,until:end===null?{condition:'system_complete'}:{time:new Date(end).toISOString()},history} : {...data,history}
+      {...data,state:'snoozed',resumeState:data.state,until:end===null?{condition:isReply(last.request)?'reply':'system_complete'}:{time:new Date(end).toISOString()},history} : {...data,history}
     return {...value,actionVersion,actionAsOf:new Date(at).toISOString(),...(snoozed && last && at<last.at+5000 && {undoUntil:new Date(last.at+5000).toISOString()})}
   }
-  /** Called inside the ledger's transaction after current business authorization. */
-  apply(owner:string,data:Obligation,request:Action,at:number) {
+  replay(owner:string,id:string,request:Action) {
     const encoded=JSON.stringify(request)
     const replay=this.db.prepare('SELECT obligation,payload FROM obligation_actions WHERE owner=? AND request_id=?').get(owner,request.requestId)
     if(replay) {
-      if(replay.obligation!==data.id || replay.payload!==encoded) throw new CorrectionError(409,'Request ID already used')
-      return false
+      if(replay.obligation!==id || replay.payload!==encoded) throw new CorrectionError(409,'Request ID already used')
+      return true
     }
+    return false
+  }
+  /** Called inside the ledger's transaction after current business authorization. */
+  apply(owner:string,data:Obligation,request:Action,at:number) {
+    if(this.replay(owner,data.id,request))return false
     if (this.db.prepare('SELECT 1 FROM obligation_actions WHERE obligation=? AND accepted_at>? LIMIT 1').get(data.id,at))
       throw new CorrectionError(409,'Host clock precedes the latest action')
     const view=this.project(data,at)
@@ -90,13 +108,13 @@ export class Snoozes {
     } else if(view.state!=='snoozed' || request.action==='undo' && !view.undoUntil)throw new CorrectionError(409,'Action no longer available')
     const seq=Number(this.db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS n FROM obligation_actions WHERE obligation=?').get(data.id)!.n)
     this.db.prepare('INSERT INTO obligation_actions VALUES(?,?,?,?,?,?,?,?)')
-      .run(owner,request.requestId,data.id,seq,businessEpoch(data),data.state,at,encoded)
+      .run(owner,request.requestId,data.id,seq,businessEpoch(data),data.state,at,JSON.stringify(request))
     return true
   }
   binding(watch:Watch,ref:string) {
     const read=privateReadId(ref)
     if(!read || !(watch.cardBinding || watch.discoveryBinding))return
-    return this.db.prepare(`SELECT o.id,o.data,o.phase FROM personal_source_reads r
+    return this.db.prepare(`SELECT o.id,o.data,o.phase,o.capability FROM personal_source_reads r
       JOIN private_evidence e ON e.read_id=r.id
       JOIN personal_obligations o ON o.owner=r.owner AND o.project=r.project AND o.entity=r.entity_key AND o.capability=r.capability
       JOIN private_evidence head ON head.read_id=o.read_id AND head.grant_digest=e.grant_digest AND head.contract=e.contract
@@ -111,6 +129,10 @@ export class Snoozes {
     const entry=row(raw), due=deadline(entry)
     if(entry.epoch!==businessEpoch(JSON.parse(String(match.data))) || entry.request.action!=='snooze')return
     const ref='owner-action/'+entry.request.requestId
+    if(isReply(entry.request)) {
+      const check=this.checks(entry.request.requestId,String(match.id),at).at(-1)
+      if(check?.confirmed===1)return {ref,waitUntil:null,replyProof:'reply-check/'+check.seq}
+    }
     return {ref,waitUntil:due===null ? at+900_000 : due>at ? due : null}
   }
 }

@@ -5,13 +5,35 @@ import type { Capabilities } from './capabilities.ts'
 import { CorrectionError } from './knowledge/correction.ts'
 import type { actionRequest } from './storage/snoozes.ts'
 import type { z } from 'zod'
-import type { Obligation } from './domain.ts'
+import type { ReplySource } from './watch/reply-source.ts'
+import type { ReplyBinding } from './storage/reply-waits.ts'
+import { parseRef,type Obligation } from './domain.ts'
 
-type PrivateObligation=Obligation & {owner:string,project:string,sourceTitle:{zh:string,en:string}}
+type PrivateObligation=Obligation & {actionVersion:string,owner:string,project:string,sourceTitle:{zh:string,en:string}}
 export class PersonalLedger {
   private store:Store
   private caps:Capabilities
-  constructor(store:Store,caps:Capabilities) { this.store=store; this.caps=caps }
+  private replies?:ReplySource
+  constructor(store:Store,caps:Capabilities,replies?:ReplySource) { this.store=store; this.caps=caps; this.replies=replies }
+  private async targets(item:PrivateObligation,now:Date) {
+    if(!this.replies || (item.state!=='pending_me' && item.state!=='waiting_other'))return []
+    return this.replies.targets({id:item.id,project:item.project,entity:item.entityKey,capability:item.systemOfRecord},now.getTime())
+  }
+  async inspect(owner:string,id:string,clock:()=>Date) {
+    const {detail}=await this.read(owner,clock(),id)
+    if(!detail)return
+    const offers=await this.targets(detail,clock())
+    if(!offers.length)return detail
+    const current=(await this.read(owner,clock(),id)).detail
+    if(current?.actionVersion!==detail.actionVersion)return current
+    const replyTargets=offers.map(({token,label,sentAt,excerpt,binding})=>{
+      const ambiguous=offers.some(other=>other.token!==token && other.label===label && other.sentAt===sentAt &&
+        other.excerpt.slice(0,24)===excerpt.slice(0,24))
+      const qualifier=ambiguous?parseRef(binding.peer).nativeId+' / '+parseRef(binding.anchor).nativeId:undefined
+      return {token,label,sentAt,excerpt,qualifier}
+    })
+    return {...current,replyTargets}
+  }
   async observation(owner:string,now:Date,obligationId:string,ref:string) {
     const id=privateReadId(ref)
     if(id===null)return
@@ -31,12 +53,26 @@ export class PersonalLedger {
   async act(owner:string, id:string, input:z.infer<typeof actionRequest>, clock:()=>Date) {
     const {detail,verificationIncomplete}=await this.read(owner,clock(),id)
     if(!detail)throw new CorrectionError(verificationIncomplete?503:404,verificationIncomplete?'Verification temporarily unavailable':'Not found')
+    let enrollment:{binding:ReplyBinding,head:number}|undefined
+    if(input.action==='snooze' && 'token' in input.until && !this.store.personal.snoozes.replay(owner,id,input)) {
+      const token=input.until.token
+      const target=(await this.targets(detail,clock())).find(t=>t.token===token)
+      if(!target)throw new CorrectionError(409,'Reply target no longer available')
+      const verified=(await this.read(owner,clock(),id)).detail
+      if(!verified)throw new CorrectionError(404,'Not found')
+      if(verified.actionVersion!==input.baseVersion)throw new CorrectionError(409,'Item changed')
+      const head=await this.replies?.enroll(target.binding,detail.entityKey)
+      if(head==null)throw new CorrectionError(409,'Conversation could not be verified')
+      enrollment={binding:target.binding,head}
+    }
     return this.store.transaction(()=>{
       const now=clock(), row=this.store.responsibilities.candidates(owner,now.toISOString(),id)[0]
       if(!row)throw new CorrectionError(404,'Not found')
       const snoozes=this.store.personal.snoozes
-      if(snoozes.apply(owner,row.data,input,now.getTime()))
+      if(snoozes.apply(owner,row.data,input,now.getTime())) {
+        if(enrollment)this.store.replies.save(owner,id,input.requestId,enrollment.binding,enrollment.head)
         this.store.personal.obligationChanged(owner,row.project,row.entity,id,input.requestId,now.getTime())
+      }
       const result=this.present(owner,row,now)
       if(!result)throw new CorrectionError(404,'Not found')
       return result

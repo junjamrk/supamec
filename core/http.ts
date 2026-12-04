@@ -30,7 +30,7 @@ function frame(event: ApiEvent) {
 }
 
 export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource) {
-  const ledger=personal && new PersonalLedger(store,caps)
+  const ledger=personal && new PersonalLedger(store,caps,cards?.replies)
   const messages = personal && new MessageContextAPI(store,personal,cards)
   const clients = new Set<ServerResponse>()
   const inboxEvents = new InboxEvents()

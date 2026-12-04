@@ -258,10 +258,19 @@ public final class CoreReadClient {
     try await request(["api", "notifications"], query: after.map { [URLQueryItem(name: "after", value: $0)] } ?? [])
   }
   func source(_ anchor: SourceAnchor, for decision: CoreDecision, around: String?) async throws -> SourceWindow {
-    guard decision.evidenceRefs.contains(anchor.event), decision.messageAnchors?.contains(anchor) == true else { throw CoreReadError.missing }
-    let result: SourceWindow = try await request(["api","conversations",anchor.stream,"context"],
-      query: [URLQueryItem(name:"event",value:anchor.event),URLQueryItem(name:"decision",value:String(decision.id))]
-        + (around.map { [URLQueryItem(name:"around",value:$0)] } ?? []))
+    guard decision.evidenceRefs.contains(anchor.citation), decision.messageAnchors?.contains(anchor) == true else { throw CoreReadError.missing }
+    let result: SourceWindow
+    if let proof = anchor.evidenceRef {
+      let parts = proof.split(separator: "/")
+      guard around == nil, parts.count == 2, parts[0] == "reply-check",
+            let seq = Int(parts[1]), seq > 0, String(seq) == parts[1] else { throw CoreReadError.missing }
+      result = try await request(["api","decisions",String(decision.id),"replies",String(seq)])
+      guard result.before == nil, result.after == nil, result.items.count == 1 else { throw CoreReadError.badResponse }
+    } else {
+      result = try await request(["api","conversations",anchor.stream,"context"],
+        query: [URLQueryItem(name:"event",value:anchor.event),URLQueryItem(name:"decision",value:String(decision.id))]
+          + (around.map { [URLQueryItem(name:"around",value:$0)] } ?? []))
+    }
     guard result.owner == decision.owner else { throw CoreReadError.identityChanged }
     let ordered = zip(result.items,result.items.dropFirst()).allSatisfy { a,b in
       a.at < b.at || (a.at == b.at && a.id.utf8.lexicographicallyPrecedes(b.id.utf8))
@@ -399,7 +408,7 @@ public final class CoreInbox: ObservableObject {
     await select(selected)
   }
   func openSource(_ anchor: SourceAnchor, around: String? = nil) async {
-    guard !loading, !loadingDetail, detailError == nil, let decision, decision.evidenceRefs.contains(anchor.event),
+    guard !loading, !loadingDetail, detailError == nil, let decision, decision.evidenceRefs.contains(anchor.citation),
           decision.messageAnchors?.contains(anchor) == true else { return }
     closeSource()
     sourceAnchor = anchor

@@ -173,6 +173,7 @@ export function normalizeFeishuRow(input: unknown, ctx: FeishuContext): Change {
   return { id, stream: feishuRef(ctx, 'conversation', chat), author: feishuRef(ctx, 'participant', sender),
     isSelf, authorKind: isBot ? 'bot' : 'human', kind: recalled ? 'message.recalled' : 'message.created',
     occurredAt: new Date(millis).toISOString(), cursor: JSON.stringify([chat, feishuId(row.position) ?? '', id]),
+    ...(!recalled && parent && parent!=='0' && parent!==msg ? {replyTo:feishuRef(ctx,'message',parent)} : {}),
     ...(recalled ? { target: feishuRef(ctx,'message',msg) } : {}),
     ...(thread && thread !== '0' ? { thread: feishuRef(ctx, 'message', thread) } : {}),
     content: { blocks }, raw: input }

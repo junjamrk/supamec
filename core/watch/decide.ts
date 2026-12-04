@@ -40,7 +40,7 @@ export interface SourceSnapshot {
 export interface WatchInput {
   asOf: number
   // K1 returns only authorized and accepted revisions available for this reader at this instant.
-  snooze?: {ref:string,waitUntil:number|null} | undefined
+  snooze?: {ref:string,waitUntil:number|null,replyProof?:string} | undefined
   claims: readonly WatchClaim[]
   observation: SourceSnapshot | null
   policy: { version: string, privateEnabled: boolean, quietUntil?: number, digestOnly?: boolean }
@@ -93,6 +93,7 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
   if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', '来源记录显示关注事项已关闭。')
   if (visible && input.snooze) {
     evidenceRefs.push(input.snooze.ref)
+    if(input.snooze.replyProof)evidenceRefs.push(input.snooze.replyProof)
     if (input.snooze.waitUntil!==null && input.snooze.waitUntil>asOf)
       return decision('wait','本人已推迟此项提醒，到期或来源变化时重新查证。',input.snooze.waitUntil)
   }

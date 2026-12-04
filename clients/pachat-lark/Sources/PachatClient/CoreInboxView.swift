@@ -261,11 +261,16 @@ public struct PersonalReminderConversation: View {
       Text(verbatim: label).font(Theme.font(14, .semibold))
       if values.isEmpty { Text(t("暂无引用", "No references")).font(Theme.font(12)).foregroundStyle(Theme.muted) }
       ForEach(Array(values.enumerated()), id: \.offset) { _, value in
-        if !openKnowledge, let anchor=inbox.decision?.messageAnchors?.first(where: { $0.event == value }) {
+        if !openKnowledge, let anchor=inbox.decision?.messageAnchors?.first(where: { $0.citation == value }) {
           Button { Task { await inbox.openSource(anchor) } } label: {
-            Label(t("查看会话原文","Open source conversation"),systemImage:"text.bubble")
+            Label(anchor.evidenceRef == nil ? t("查看会话原文","Open source conversation") : t("查看唤醒回复","View triggering reply"),systemImage:"text.bubble")
               .font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
-          }.focused($focus,equals:value).help(value)
+          }.focused($focus,equals:value)
+            .accessibilityLabel(anchor.evidenceRef == nil ? t("查看会话原文","Open source conversation") : t("查看唤醒回复","View triggering reply"))
+        } else if !openKnowledge, value.hasPrefix("owner-action/") {
+          Text(t("本人设置的推迟条件","Your snooze instruction")).font(Theme.font(12)).foregroundStyle(Theme.muted)
+        } else if !openKnowledge, value.hasPrefix("reply-check/") {
+          Text(t("回复原文当前不可用","Reply currently unavailable")).font(Theme.font(12)).foregroundStyle(Theme.muted)
         } else if !openKnowledge, inbox.decision?.discoveryRef == value {
           Text(t("本人业务待办列表","My pending work")).font(Theme.font(12)).foregroundStyle(Theme.muted)
         } else if !openKnowledge, inbox.decision?.observationRef == value {

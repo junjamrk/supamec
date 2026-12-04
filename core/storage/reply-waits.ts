@@ -1,0 +1,82 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { businessEpoch } from './snoozes.ts'
+import { availableMessageSQL, type ContextGrant } from './message-context.ts'
+import { publicChangeSchema, messageRefSchema,participantRefSchema,streamSchema,type Ref,type Change } from '../domain.ts'
+
+// On an older archive the leading quote is usable only with the transport's actual parent.
+// The caller verifies this candidate against a fresh direct-parent ID from the source.
+const parentSQL = `coalesce(json_extract(data,'$.replyTo'), CASE
+  WHEN json_extract(data,'$.raw.parent_id') IS NOT NULL AND CAST(json_extract(data,'$.raw.parent_id') AS TEXT) NOT IN ('','0')
+  AND json_extract(data,'$.content.blocks[0].type')='quote' THEN json_extract(data,'$.content.blocks[0].ref') END)`
+export const replyWaitMigration={id:'019-reply-waits',dependsOn:['018-obligation-actions','012-message-context'],sql:`
+  CREATE INDEX event_direct_replies ON events(${parentSQL},occurred_at,id) WHERE kind='message.created';
+  CREATE TABLE reply_waits(owner TEXT NOT NULL,request_id TEXT NOT NULL,obligation TEXT NOT NULL,
+    binding TEXT NOT NULL,grant_version TEXT NOT NULL,connector TEXT NOT NULL,session_owner TEXT NOT NULL,
+    stream TEXT NOT NULL,root TEXT NOT NULL,intermediate TEXT,anchor TEXT NOT NULL,peer TEXT NOT NULL,
+    head_position INTEGER NOT NULL,matched TEXT,matched_at INTEGER,PRIMARY KEY(owner,request_id),
+    FOREIGN KEY(owner,request_id) REFERENCES obligation_actions(owner,request_id));
+  CREATE TABLE reply_wait_checks(owner TEXT NOT NULL,request_id TEXT NOT NULL,seq INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,confirmed INTEGER NOT NULL,event TEXT REFERENCES events(id),
+    CHECK((confirmed=1 AND event IS NOT NULL) OR (confirmed=0 AND event IS NULL)),FOREIGN KEY(owner,request_id) REFERENCES reply_waits(owner,request_id));
+  CREATE INDEX reply_wait_checks_request ON reply_wait_checks(owner,request_id,at);
+  CREATE INDEX reply_wait_parent ON reply_waits(connector,session_owner,stream,anchor,peer);`}
+
+export interface ReplyBinding extends ContextGrant {
+  binding:string,grantVersion:string,stream:Ref,root:Ref,intermediate:Ref|null,anchor:Ref,peer:Ref
+}
+export class ReplyWaits {
+  private db:DatabaseSync
+  constructor(db:DatabaseSync){this.db=db}
+  roots(entity:string,stream:string) {
+    return this.db.prepare(`SELECT DISTINCT e.id,e.occurred_at FROM signals s JOIN signal_events se ON se.signal_id=s.id
+      JOIN events e ON e.id=se.event JOIN stream_alias a ON a.alias=e.stream WHERE s.entity_key=? AND a.canonical=?
+      AND ${availableMessageSQL} ORDER BY e.occurred_at DESC,e.id DESC LIMIT 24`).all(entity,stream).map(r=>messageRefSchema.parse(r.id))
+  }
+  children(parent:Ref,stream:Ref,grant:ContextGrant,own:boolean,peer?:string,after?:number,exact?:Ref):Change[] {
+    const expr=parentSQL.replaceAll('json_extract(data,','json_extract(e.data,')
+    const rows=this.db.prepare(`SELECT e.data,a.canonical,r.own FROM events e JOIN stream_alias a ON a.alias=e.stream
+      JOIN message_receipts r ON r.event=e.id WHERE e.kind='message.created' AND ${expr}=? AND a.canonical=?
+      AND r.connector=? AND r.session_owner=? AND r.own=? AND ${availableMessageSQL}
+      AND (? IS NULL OR json_extract(e.data,'$.author')=?) AND e.occurred_at>? AND (? IS NULL OR e.id=?)
+      ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?`)
+      .all(parent,stream,grant.connector,grant.sessionOwner,Number(own),peer ?? null,peer ?? null,after===undefined?'':new Date(after).toISOString(),exact ?? null,exact ?? null,peer ? -1 : 24)
+    return rows.map(r=>({...publicChangeSchema.parse(JSON.parse(String(r.data))),stream:streamSchema.parse(r.canonical),isSelf:Boolean(r.own),replyTo:parent}))
+  }
+  save(owner:string,obligation:string,requestId:string,b:ReplyBinding,head:number) {
+    this.db.prepare(`INSERT INTO reply_waits(owner,request_id,obligation,binding,grant_version,connector,session_owner,stream,root,intermediate,anchor,peer,head_position)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(owner,requestId,obligation,b.binding,b.grantVersion,b.connector,b.sessionOwner,b.stream,b.root,b.intermediate,b.anchor,b.peer,head)
+  }
+  private decodeBinding(r:Record<string,unknown>):ReplyBinding {
+    return {binding:String(r.binding),grantVersion:String(r.grant_version),connector:String(r.connector),
+      sessionOwner:participantRefSchema.parse(r.session_owner),stream:streamSchema.parse(r.stream),root:messageRefSchema.parse(r.root),
+      intermediate:r.intermediate===null?null:messageRefSchema.parse(r.intermediate),anchor:messageRefSchema.parse(r.anchor),peer:participantRefSchema.parse(r.peer)}
+  }
+  proof(owner:string,obligation:string,seq:number) {
+    const r=this.db.prepare(`SELECT w.*,c.event FROM reply_wait_checks c JOIN reply_waits w USING(owner,request_id)
+      WHERE c.seq=? AND c.confirmed=1 AND w.owner=? AND w.obligation=?`).get(seq,owner,obligation)
+    if(r)return {binding:this.decodeBinding(r),event:messageRefSchema.parse(r.event)}
+  }
+  current(owner:string,obligation:string) {
+    const r=this.db.prepare(`SELECT w.*,a.accepted_at,a.epoch,o.data FROM reply_waits w JOIN obligation_actions a USING(owner,request_id)
+      JOIN personal_obligations o ON o.id=w.obligation AND o.owner=w.owner AND o.phase=a.phase
+      WHERE w.owner=? AND w.obligation=? AND a.seq=(SELECT max(seq) FROM obligation_actions WHERE obligation=w.obligation)`).get(owner,obligation)
+    if (!r || businessEpoch(JSON.parse(String(r.data)))!==r.epoch)return
+    const binding=this.decodeBinding(r)
+    return {binding,head:Number(r.head_position),requestId:String(r.request_id),at:Number(r.accepted_at),matched:r.matched===null?null:String(r.matched)}
+  }
+  confirm(owner:string,id:string,requestId:string,event:string|null,at:number) {
+    const changed=this.db.prepare(`UPDATE reply_waits SET matched=?,matched_at=? WHERE owner=? AND obligation=? AND request_id=? AND matched IS NOT ?
+      AND request_id=(SELECT request_id FROM obligation_actions WHERE obligation=? ORDER BY seq DESC LIMIT 1)`)
+      .run(event,event===null?null:at,owner,id,requestId,event,id).changes
+    if(changed)this.db.prepare('INSERT INTO reply_wait_checks(owner,request_id,at,confirmed,event) VALUES(?,?,?,?,?)')
+      .run(owner,requestId,at,Number(event!==null),event)
+  }
+  watchesForReply(source:string,member:string,row:Change) {
+    if(!row.replyTo || row.isSelf || row.authorKind!=='human' || row.kind!=='message.created')return []
+    return this.db.prepare(`SELECT o.id,o.owner,o.project,o.entity FROM reply_waits w JOIN personal_obligations o ON o.id=w.obligation
+      WHERE w.connector=? AND w.session_owner=? AND w.stream=? AND w.anchor=? AND w.peer=?
+      AND o.phase IN ('pending_me','waiting_other') AND w.request_id=(
+        SELECT request_id FROM obligation_actions WHERE obligation=w.obligation ORDER BY seq DESC LIMIT 1)`)
+      .all(source,member,row.stream,row.replyTo,row.author)
+  }
+}

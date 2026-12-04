@@ -181,6 +181,14 @@ export class FeishuReadConnector implements UserSessionConnector {
       release?.()
     }
   }
+  async historyHead(stream:Ref,sessionOwner:Ref,grantVersion:string) {
+    const room=this.room(stream),member=await this.me()
+    if(!room || member.owner!==sessionOwner || member.grantVersion!==grantVersion)return null
+    const tail=await this.client.history(room,{count:1}),actual=await this.me()
+    const head=tail[0]
+    return actual.owner===sessionOwner && actual.grantVersion===grantVersion && tail.length===1 && head?.chat_id===room &&
+      Number.isSafeInteger(head.position) && head.position>0 ? head.position:null
+  }
   /** Recheck the currently displayed historical rows, including withdrawals, at their actual SDK positions. */
   async confirmMessages(expectedOwner:Ref, rows:readonly Change[]):Promise<Set<Ref>> {
     const visible=new Set<Ref>()
@@ -210,7 +218,8 @@ export class FeishuReadConnector implements UserSessionConnector {
           seen.add(raw.position)
           const current=normalizeFeishuRow(raw,this.context)
           if (current.id===prior.id && current.kind==='message.created' && current.author===prior.author &&
-              current.occurredAt===prior.occurredAt && isDeepStrictEqual(current.content,prior.content)) visible.add(prior.id)
+              current.occurredAt===prior.occurredAt && (!prior.replyTo || current.replyTo===prior.replyTo) &&
+              current.isSelf===prior.isSelf && current.authorKind===prior.authorKind && isDeepStrictEqual(current.content,prior.content)) visible.add(prior.id)
         }
         for (const pos of ambiguous) visible.delete(byPosition.get(pos)!.id)
       }

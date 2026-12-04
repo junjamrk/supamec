@@ -2,6 +2,7 @@ import SwiftUI
 
 enum LedgerChoice: Equatable {
   case hour, tomorrow, completion, resume, undo
+  case reply(String)
 
   func payload(version:String, now:Date = Date(), calendar:Calendar = .autoupdatingCurrent) throws -> Data {
     var body:[String:Any]=["requestId":UUID().uuidString.lowercased(),"baseVersion":version]
@@ -12,6 +13,8 @@ enum LedgerChoice: Equatable {
       guard let day=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:now)),
             let end=calendar.date(bySettingHour:9,minute:30,second:0,of:day,matchingPolicy:.nextTime,repeatedTimePolicy:.first,direction:.forward) else { throw CoreReadError.badResponse }
       body["action"]="snooze"; body["until"]=["time":ISO8601DateFormatter().string(from:end)]
+    case .reply(let token):
+      body["action"]="snooze"; body["until"]=["condition":"reply","token":token]
     case .completion:
       body["action"]="snooze"; body["until"]=["condition":"system_complete"]
     case .resume: body["action"]="resume"
@@ -33,12 +36,22 @@ struct LedgerActionMenu: View {
     parser.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
     return parser.date(from:raw)
   }
+  private func replyTitle(_ target:LedgerItem.ReplyTarget)->String {
+    let title=english ? "Wait for "+target.label+" to reply" : "等"+target.label+"回复"
+    if item.offeredReplies.filter({$0.label==target.label}).count>1, let day=instant(target.sentAt) {
+      let when=day.formatted(.dateTime.month().day().hour().minute().second())
+      let excerpt=String((target.excerpt ?? "").prefix(24))
+      return [title,when,excerpt,target.qualifier ?? ""].filter { !$0.isEmpty }.joined(separator:" · ")
+    }
+    return title
+  }
   var body:some View {
     VStack(alignment:.leading,spacing:7) {
       if item.state=="snoozed" {
         if let date=instant(item.until?.time) {
           Text(verbatim:t("推迟至 ","Snoozed until ")+date.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier:english ? "en" : "zh_CN"))))
-        } else { Text(t("等待系统办结","Waiting for source completion")) }
+        } else if item.until?.condition=="reply" { Text(t("等待指定回复","Waiting for the selected reply")) }
+        else { Text(t("等待系统办结","Waiting for source completion")) }
         HStack(spacing:12) {
           Button(t("恢复提醒","Resume reminders")) { select(.resume) }
           if canUndo { Button(t("撤销推迟","Undo snooze")) { select(.undo) } }
@@ -47,6 +60,9 @@ struct LedgerActionMenu: View {
         Menu {
           Button(t("1 小时","1 hour")) { select(.hour) }
           Button(t("明早 9:30","Tomorrow at 9:30")) { select(.tomorrow) }
+          ForEach(item.offeredReplies) { target in
+            Button(replyTitle(target)) { select(.reply(target.token)) }
+          }
           Button(t("等系统完成","Until the source closes")) { select(.completion) }
         } label: {
           HStack(spacing:5) {

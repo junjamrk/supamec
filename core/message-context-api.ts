@@ -58,9 +58,42 @@ export class MessageContextAPI {
     if (!scoped || scoped.stream!==event.stream || !this.mayRead(scoped)) return null
     return {grant,legacy}
   }
+  private async replyEvidence(decision:SavedDecision,ref:string) {
+    const watch=this.store.personal.watch(decision.watchId)
+    const snapshot=this.store.personal.trace(decision.id,this.access.owner)?.observation
+    const seq=Number(ref.slice('reply-check/'.length))
+    if(!watch || !snapshot || !/^reply-check\/[1-9]\d*$/.test(ref) || !Number.isSafeInteger(seq) || !decision.evidenceRefs.includes(ref))return null
+    const proof=await this.cards?.replies.evidence(watch,snapshot.ref,seq,this.mayRead)
+    if(!proof)return null
+    const policy=this.access.messages
+    try {
+      if(policy?.resolve) {
+        const current=await policy.resolve(proof.event.stream)
+        if(current?.connector!==proof.grant.connector || current.sessionOwner!==proof.grant.sessionOwner)return null
+      }
+      if(policy?.confirm && !(await policy.confirm(proof.grant,[proof.event])).has(proof.event.id))return null
+      return proof
+    } catch { return null }
+  }
+  async reply(id:number,seq:number,now:()=>number) {
+    const view=await this.decisionView(id)
+    if(!view)return null
+    const proof=await this.replyEvidence(view.decision,'reply-check/'+seq)
+    if(!proof || !await this.decisionView(id))return null
+    const {event,grant}=proof
+    const window=this.store.archive.window(event.stream,event.id,grant,this.mayRead,0)
+    if(!window)return null
+    return {...window,event:event.id,focus:event.id,before:null,after:null,gaps:[],owner:this.access.owner,checkedAt:now(),
+      related:{decisions:[id],watches:[view.decision.watchId],knowledge:[],obligations:[]}}
+  }
   async anchors(decision: SavedDecision) {
-    const anchors: {stream:Ref,event:Ref}[]=[]
+    const anchors: {stream:Ref,event:Ref,evidenceRef?:string}[]=[]
     for (const ref of decision.evidenceRefs) {
+      if(ref.startsWith('reply-check/')) {
+        const proof=await this.replyEvidence(decision,ref)
+        if(proof)anchors.push({stream:proof.event.stream,event:proof.event.id,evidenceRef:ref})
+        continue
+      }
       const parsed=messageRefSchema.safeParse(ref)
       if (!parsed.success) continue
       const event=this.store.archive.event(parsed.data)

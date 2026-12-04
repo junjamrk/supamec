@@ -1,6 +1,11 @@
 import SwiftUI
 
-struct SourceAnchor: Decodable, Equatable { let event: String; let stream: String }
+struct SourceAnchor: Decodable, Equatable {
+  let event: String
+  let stream: String
+  var evidenceRef: String? = nil
+  var citation: String { evidenceRef ?? event }
+}
 public struct SourceMessage: Decodable, Identifiable {
   public let id, stream, author, name, role, text: String
   public let own: Bool

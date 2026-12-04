@@ -27,6 +27,19 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
       client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: object))
       client?.urlProtocolDidFinishLoading(self)
     }
+    if port==21473 {
+      let row:[String:Any]=["id":"one","owner":"owner","project":"sample","state":"pending_me","actionVersion":"p/0/open",
+        "conclusion":"Review due","systemOfRecord":"sample","history":[]]
+      if url.path=="/api/ledger" { reply(200,["pending_me":[row],"snoozed":[],"done_today":[],"waiting_other":[],"life":[]]);return }
+      if url.path=="/api/obligations/one" {
+        var fresh=row
+        let calls=Self.log(port).filter { $0.url?.path==url.path }
+        if calls.count==1 { fresh["replyTargets"]=[["label":"同事","token":String(repeating:"a",count:64),"sentAt":"2031-03-01T00:00:00.000Z"]] }
+        if calls.count==2 { Self.lock.withLock { Self.delayed[port] = { reply(200,fresh) } };return }
+        reply(200,fresh);return
+      }
+      reply(409,[:]);return
+    }
     if (21470...21472).contains(port) {
       guard request.value(forHTTPHeaderField:"X-AIU-Token")=="synthetic-launch-token" else { reply(403,[:]);return }
       let log=Self.log(port), writes=log.filter { $0.httpMethod=="POST" }
@@ -483,4 +496,26 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   let payload=try LedgerChoice.tomorrow.payload(version:"sample",now:before,calendar:calendar)
   let fields=try #require(JSONSerialization.jsonObject(with:payload) as? [String:Any])
   #expect((fields["until"] as? [String:String])?["time"]=="2026-03-08T16:30:00Z")
+}
+
+@MainActor @Test func staleReplyMenuActionLosesItsTargetWhenTheChatIsRechecked() async throws {
+  let port=21473,reader=LedgerReader(try synthetic(21473))
+  await reader.refresh();await reader.open("one")
+  let previous=try #require(reader.detail),target=try #require(previous.offeredReplies.first)
+  let bytes=try LedgerChoice.reply(target.token).payload(version:try #require(previous.actionVersion))
+  let fields=try #require(JSONSerialization.jsonObject(with:bytes) as? [String:Any])
+  #expect(fields["until"] as? [String:String]==["condition":"reply","token":target.token])
+  #expect(!String(decoding:bytes,as:UTF8.self).contains(target.label))
+  let poll=Task { await reader.refresh() }
+  for _ in 0..<100 {
+    if SyntheticCore.hasDelayed(port) { break }
+    try await Task.sleep(nanoseconds:5_000_000)
+  }
+  try #require(SyntheticCore.hasDelayed(port))
+  #expect(reader.detail?.offeredReplies.isEmpty==true)
+  await reader.apply(.reply(target.token),item:previous,english:false)
+  SyntheticCore.completeDelayed(port);await poll.value
+  await reader.apply(.reply(target.token),item:previous,english:true)
+  #expect(reader.detail?.offeredReplies.isEmpty==true)
+  #expect(SyntheticCore.log(port).allSatisfy { $0.httpMethod != "POST" })
 }

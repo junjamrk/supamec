@@ -8,6 +8,7 @@ import type { Store } from '../storage/store.ts'
 import type { OnArchivedChange } from '../sources.ts'
 import type { SourceSnapshot, Watch } from './decide.ts'
 import { isArgusSummary,recognizeCard, projectObservation } from './card-input.ts'
+import { ReplySource } from './reply-source.ts'
 import { privateReadId } from '../capability-evidence.ts'
 
 const name = z.string().trim().min(1)
@@ -34,6 +35,7 @@ type Binding=CardWatchBinding|DiscoveryWatchBinding
 const digest = (parts: unknown) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 
 export class CardSource {
+  readonly replies:ReplySource
   private bindings = new Map<string, CardWatchBinding>()
   private discoveries = new Map<string,DiscoveryWatchBinding>()
   private summaryDiscovery=new Map<CardWatchBinding,string>()
@@ -55,6 +57,7 @@ export class CardSource {
     this.caps = caps
     this.store = store
     this.clock = clock
+    this.replies=new ReplySource(store,owner,clock,this.bindings,connectors)
     const goals = new Set<string>()
     for (const input of inputs) {
       const binding = cardSchema.parse(input)
@@ -190,6 +193,7 @@ export class CardSource {
   // Runs within the archive + checkpoint transaction. No network call belongs in this hook.
   ingest: OnArchivedChange = (source, sessionOwner, row, at) => {
     if (Date.parse(row.occurredAt) > at) return
+    this.replies.ingest(source,sessionOwner,row,at)
     for (const [version, binding] of this.bindings) {
       if (source !== binding.connector || sessionOwner !== binding.sessionOwner) continue
       const id = recognizeCard(row,binding)
@@ -251,6 +255,12 @@ export class CardSource {
     const record = await this.caps.checked(watch.entity,binding.capability,binding.entityType,watch)
     if (!record || !await this.authorized(watch) || !this.store.isCurrentRead(watch,binding.capability,watch.entity,record.id)) return null
     const snapshot=projectObservation(record,watch,binding,this.clock.now().getTime())
+    if(snapshot) {
+      const scoped=this.store.personal.snoozes.binding(watch,snapshot.ref)
+      if(scoped && this.store.personal.snoozes.decisionInput(watch,snapshot,this.clock.now().getTime()))
+        await this.replies.check(watch.owner,String(scoped.id),watch.entity,this.clock.now().getTime(),false)
+    }
+    if(!this.store.isCurrentRead(watch,binding.capability,watch.entity,record.id))return null
     const label=snapshot && this.caps.recordLabel(binding.capability,binding.entityType,record.id)
     return snapshot && label ? {...snapshot,entityLabel:label} : snapshot
   }
@@ -276,6 +286,9 @@ export class CardSource {
         })
       if (!valid || !await this.authorized(watch,true)) return false
     } else if (watch.discoveryBinding) return false
+    const scoped=this.store.personal.snoozes.binding(watch,evidence.ref)
+    if(scoped && this.store.personal.snoozes.decisionInput(watch,evidence,this.clock.now().getTime()) &&
+        !await this.replies.check(watch.owner,String(scoped.id),watch.entity,this.clock.now().getTime(),true))return false
     return this.store.isCurrentRead(watch,binding.capability,watch.entity,id)
   }
   async inspect(watch: Watch, snapshot: SourceSnapshot) {

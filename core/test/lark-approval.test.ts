@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash,randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdtempSync,mkdirSync,existsSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
+import { mkdtempSync,mkdirSync,existsSync,readFileSync,readdirSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -12,7 +12,7 @@ import { approvalArgs,approvalCLI,instanceScope,taskScope,type ApprovalCommand }
 import { approvalAccess,approvalEngine } from '../tools/approvals.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
-import { personalDecisionResponse,personalInboxResponse,personalLedgerResponse } from '../api-schemas.ts'
+import { messageContextResponse,personalDecisionResponse,personalInboxResponse,personalLedgerResponse } from '../api-schemas.ts'
 import { observationDetail,obligationObservationDetail } from '../capability-evidence.ts'
 import { loopbackClient } from './loopback.ts'
 import { fixtureDocument } from './document-fixture.ts'
@@ -571,4 +571,183 @@ it('withdraws an already queued delivery on snooze and isolates the next busines
   assert.notEqual(newPage.pending_me[0]!.id,old.id)
   assert.equal((await post()).status,404)
   assert.equal((await inbox()).items.length,1)
+})
+
+it('waits for the selected human reply in the original private chat and uses current memory before delivery',async t=>{
+  const {state,query}=fixture(),{file,input,cleanup}=hostConfig(t),request=await loopbackClient(t)
+  const room='222222',second='999888',peer='666111',self='111111',bot='333333'
+  const card={roomId:room,authorId:bot,origin:'https://cases.example.test',pathname:'/approval/detail',parameter:'instance_code'}
+  const feed={account:'fixture',userId:self,region:'feishu',home:'/unused',python:'/unused',roomIds:[room,second]}
+  const configured={...input,larkx:feed,projects:input.projects.map(p=>({...p,card}))}
+  const clock=new VirtualClock(start+47*h),token='synthetic-reply-wait'
+  type Msg=import('@byted/lark-chat-ops').HistoryMessage & {create_time:number,parent_id?:string,root_id?:string,sender_name?:string,content_data?:unknown}
+  const message=(id:string,pos:number,author:string,parent?:string,chat=room,when=start+pos*1000):Msg=>({
+    msg_id:id,chat_id:chat,from_id:author,position:pos,msg_type_name:'TEXT',content:'合成讨论',scope:'',anchor:'',
+    create_time:Math.floor(when/1000),...(parent && {parent_id:parent}),sender_name:author===peer?'小林':'项目成员',
+  })
+  const root=message('500001',1,bot)
+  root.msg_type_name='CARD';root.sender_name='审批助手';root.content='合成审批卡片'
+  root.content_data={elements:[{tag:'button',text:{tag:'plain_text',content:'查看'},url:card.origin+card.pathname+'?instance_code=APR_808'}]}
+  const human=message('500002',2,peer,root.msg_id)
+  const anchor=message('500003',3,self,human.msg_id)
+  const mention=message('500004',4,self,root.msg_id)
+  mention.content_data={text:'请 @_user_1 核对',mentions:[{key:'@_user_1',name:'小周',user_id:'666222'}]}
+  const forwarded=message('500005',5,self)
+  forwarded.msg_type_name='MERGE_FORWARD';forwarded.content_data={messages:[{msg_id:human.msg_id,content:'合成转发'}]}
+  const rows:Msg[]=[root,human,anchor,mention,forwarded]
+  let post:((e:import('@byted/lark-chat-ops').MessageEvent)=>void)|undefined
+  let allowed=true, answerChecks=0, withdrawOnDelivery=false
+  const sdk:import('../connectors/feishu/connector.ts').FeedClient={
+    me:async()=>({account:feed.account,region:'feishu',hasLogin:true,userId:self}),
+    chats:async()=>[room,second].map(chatId=>({chatId,name:'项目讨论',type:2,lastPosition:rows.filter(r=>r.chat_id===chatId).length})),
+    history:async(chat,{start:first,count=1}={})=>{
+      if(!allowed && chat===room)throw Error('room inaccessible')
+      const list=rows.filter(r=>r.chat_id===chat)
+      const selected=first===undefined?list.slice(-count):list.filter(r=>r.position>=first && r.position<first+count)
+      if(withdrawOnDelivery && first===1 && selected.some(r=>r.msg_id==='500010')) {
+        if(++answerChecks===2){const sent=rows.find(r=>r.msg_id==='500010')!;sent.msg_type_name='RECALL'}
+      }
+      return selected
+    },messages:async()=>[],
+    async *listen({signal}={}) {
+      while(!signal?.aborted) {
+        const event=await new Promise<import('@byted/lark-chat-ops').MessageEvent|null>(resolve=>{
+          const stop=()=>{post=undefined;resolve(null)}
+          signal?.addEventListener('abort',stop,{once:true})
+          post=e=>{signal?.removeEventListener('abort',stop);post=undefined;resolve(e)}
+        })
+        if(!event)return
+        yield event
+      }
+    },
+  }
+  state.listed=false
+  let verifyWithdrawal=0
+  const guardedQuery=async (command:ApprovalCommand)=>{
+    if(command.kind==='instance' && verifyWithdrawal>0 && --verifyWithdrawal===0)anchor.msg_type_name='RECALL'
+    return query(command)
+  }
+  const open=()=>approvalEngine(configured,token,clock,guardedQuery,undefined,sdk,()=>()=>{})
+  let engine=open(),url=await engine.start()
+  t.after(async()=>{await engine.stop();cleanup()})
+  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const get=async(p:string)=>request(url+p,{headers})
+  const ledger=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
+  const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json()).items
+  async function settled() {
+    for(let i=0;i<300;i++) {
+      await new Promise<void>(r=>setImmediate(r));await clock.advanceBy(0)
+      const status=await (await get('/api/account/feed')).json()
+      if(post && status.sources[0]?.ready)return
+    }
+    assert.fail('The synthetic remote feed did not finish backfill')
+  }
+  async function emit(row:Msg) {
+    rows.push(row)
+    assert.ok(post)
+    post({messageId:row.msg_id,chatId:row.chat_id,senderId:row.from_id,direction:'in',text:'通知摘要',type:'TEXT',position:row.position})
+    await settled()
+  }
+  await settled()
+  const id=(await ledger()).pending_me[0]!.id, path='/api/obligations/'+id
+  const detail=async()=>(await (await get(path)).json()) as {actionVersion:string,replyTargets?:{label:string,token:string,sentAt:string}[]}
+  const act=(body:unknown)=>request(url+path+'/actions',{method:'POST',headers,body:JSON.stringify(body)})
+  // Reopen a v18 archive where the normalized reply edge existed only in the original transport and quote.
+  await engine.stop()
+  const legacy=new DatabaseSync(join(input.stateDirectory,readdirSync(input.stateDirectory)[0]!,'approvals.sqlite'))
+  try {
+    legacy.exec(`BEGIN; DROP TABLE reply_wait_checks; DROP TABLE reply_waits; DROP INDEX event_direct_replies;
+      DELETE FROM schema_migrations WHERE id='019-reply-waits';
+      UPDATE events SET data=json_remove(data,'$.replyTo') WHERE json_extract(data,'$.replyTo') IS NOT NULL; COMMIT`)
+  } finally {legacy.close()}
+  engine=open();url=await engine.start();await settled()
+  const original=await detail()
+  assert.deepEqual(original.replyTargets?.map(r=>r.label),['小周','小林'])
+  const selected=original.replyTargets![1]!
+  const body={requestId:randomUUID(),baseVersion:original.actionVersion,action:'snooze',until:{condition:'reply',token:selected.token}}
+  assert.equal((await act({...body,until:{...body.until,token:'0'.repeat(64)}})).status,409)
+  allowed=false
+  assert.equal((await detail()).replyTargets,undefined)
+  assert.equal((await act(body)).status,409)
+  allowed=true
+  verifyWithdrawal=2
+  assert.equal((await act(body)).status,409,'The owner anchor disappeared during the business authorization recheck')
+  anchor.msg_type_name='TEXT'
+  // The authenticated room head distinguishes a new reply within the very same source second.
+  const answered={...body,requestId:randomUUID(),until:{condition:'reply',token:original.replyTargets![0]!.token}}
+  assert.equal((await act(answered)).status,200)
+  const earlier=message('500012',6,'666222',mention.msg_id,room,clock.now().getTime())
+  await emit(earlier)
+  assert.equal((await ledger()).pending_me[0]?.id,id)
+  const afterFirst=await detail()
+  assert.deepEqual(afterFirst.replyTargets?.map(r=>r.label),['小林'])
+  assert.equal((await act({...answered,baseVersion:afterFirst.actionVersion,requestId:randomUUID()})).status,409)
+  body.baseVersion=afterFirst.actionVersion
+  const gallery=process.env.PACHAT_REPLY_GALLERY,pictures=process.env.PACHAT_REPLY_PICTURES
+  if(gallery && pictures){
+    mkdirSync(pictures,{recursive:true})
+    await promisify(execFile)(gallery,[pictures,'--reply-wait',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+  } else {
+    assert.equal((await act(body)).status,200);assert.equal((await act(body)).status,200)
+  }
+  assert.equal((await ledger()).snoozed[0]?.id,id)
+  await clock.advanceBy(h)
+  const now=()=>clock.now().getTime()
+  await emit(message('599001',1,peer,anchor.msg_id,second,now()))
+  await emit(message('500006',7,'777111',anchor.msg_id,room,now()))
+  await emit(message('500007',8,peer,root.msg_id,room,now()))
+  await emit(message('500008',9,peer,anchor.msg_id,room,start+6*h))
+  const decoy=message('500009',10,peer,undefined,room,now());decoy.root_id=anchor.msg_id
+  await emit(decoy)
+  assert.equal((await ledger()).snoozed.length,1);assert.equal((await inbox()).length,0)
+  file.commit(file.contents(72));await engine.personalInputs.refreshDocuments()
+  await engine.stop();engine=open();url=await engine.start();await settled()
+  assert.equal((await ledger()).snoozed[0]?.id,id)
+  const answer=message('500010',11,peer,anchor.msg_id,room,now())
+  await emit(answer);await clock.advanceBy(0)
+  assert.equal((await ledger()).pending_me[0]?.id,id)
+  assert.equal((await inbox()).length,0)
+  // The first reply became eligible, but it is recalled while its original 72-hour delivery is being checked.
+  withdrawOnDelivery=true;answerChecks=0
+  await clock.advanceBy(24*h)
+  assert.equal(answerChecks,2)
+  assert.equal((await inbox()).length,0)
+  assert.equal((await ledger()).snoozed[0]?.id,id)
+  const final=message('500011',12,peer,anchor.msg_id,room,now())
+  final.content='更新已完成，可以继续'
+  await emit(final);await clock.advanceBy(0)
+  const receipts=await inbox()
+  assert.equal(receipts.length,1);assert.deepEqual(receipts[0]?.knowledgeRefs,['发布 A/审批提醒时限@2'])
+  const history=(await ledger()).pending_me[0]!.history
+  assert.equal(history.filter(h=>h.reason==='已核验到指定回复。').length,3)
+  assert.equal(history.filter(h=>h.reason.startsWith('暂时无法复核指定回复')).length,1)
+  assert.equal(JSON.stringify(await ledger()).includes('小林'),false)
+  await engine.stop();engine=open();url=await engine.start();await settled()
+  const finalReceipts=await inbox()
+  assert.equal(finalReceipts.length,1)
+  const decisionRoute='/api/decisions/'+finalReceipts[0]!.decisionId
+  const detailOfDecision=async()=>personalDecisionResponse.parse(await (await get(decisionRoute)).json())
+  const proof=(await detailOfDecision()).messageAnchors?.find(a=>a.evidenceRef?.startsWith('reply-check/'))
+  assert.ok(proof?.evidenceRef)
+  const proofSeq=Number(proof.evidenceRef.split('/')[1])
+  const proofPath=decisionRoute+'/replies/'+proofSeq
+  const opened=messageContextResponse.parse(await (await get(proofPath)).json())
+  assert.equal(opened.focus,formatRef({platform:'feishu',tenant:config.tenant,kind:'message',nativeId:final.msg_id}))
+  assert.deepEqual(opened.items.map(i=>i.id),[opened.focus])
+  assert.equal(opened.items[0]?.text.includes(final.content),true)
+  assert.equal(opened.before,null);assert.equal(opened.after,null)
+  assert.equal((await get(decisionRoute+'/replies/'+(proofSeq-1))).status,404)
+  if(gallery && pictures){
+    const labels=JSON.parse(readFileSync(join(pictures,'reply-menu.json'),'utf8')) as string[]
+    assert.ok(labels.includes('等小林回复') && !labels.includes('等小周回复'))
+    await promisify(execFile)(gallery,[pictures,'--reply-arrived',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    await promisify(execFile)(gallery,[pictures,'--reply-source',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    writeFileSync(join(pictures,'reply-outcome.json'),JSON.stringify({source:opened.focus,sourceRows:opened.items.length,menu:labels,knowledge:finalReceipts[0]!.knowledgeRefs,
+      receiptsAfterRestart:finalReceipts.length,repliesVerified:history.filter(e=>e.reason==='已核验到指定回复。').length,
+      withdrawals:history.filter(e=>e.reason.startsWith('暂时无法复核指定回复')).length,
+      deliveredAtHour:(finalReceipts[0]!.deliveredAt-start)/h,privateNamesInList:false},null,2))
+  }
+  final.msg_type_name='RECALL'
+  assert.equal((await get(proofPath)).status,404)
+  assert.equal((await detailOfDecision()).messageAnchors?.some(a=>a.evidenceRef===proof.evidenceRef) ?? false,false)
 })
