@@ -150,10 +150,11 @@ export class ReplayConnector implements UserSessionConnector {
       const receipt = formatRef({ ...parseRef(stream), kind: 'message', nativeId: `echo:${key}` })
       if (this.cursors.has(receipt)) throw new Error('Echo cursor collides with fixture')
       const kind = op.kind === 'react' ? 'reaction.added' : op.kind === 'markRead' ? 'read.updated'
-        : op.kind === 'edit' ? 'message.edited' : 'message.created'
+        : op.kind === 'edit' ? 'message.edited' : op.kind === 'recall' ? 'message.recalled' : 'message.created'
       const change: Change = { id: receipt, stream, author: this.owner, authorKind: 'human', isSelf: true,
         cursor: receipt, occurredAt: this.clock.now().toISOString(), kind }
       if ('text' in op) change.content = { blocks: [{ type: 'text', spans: [{ type: 'text', text: op.text }] }] }
+      if ('target' in op && op.target) change.target = op.target
       const future = this.entries.findIndex(entry => entry.occurredAt > change.occurredAt)
       this.entries.splice(future < 0 ? this.entries.length : future, 0, change)
       this.cursors.set(receipt, change)

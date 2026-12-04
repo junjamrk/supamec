@@ -162,8 +162,12 @@ export const obligationSchema = z.discriminatedUnion('state', [
 ])
 export type Obligation = z.infer<typeof obligationSchema>
 export const opSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.enum(['send', 'reply', 'edit']), text: z.string() }),
-  z.object({ kind: z.literal('react'), emoji: z.string() }), z.object({ kind: z.literal('markRead') }),
+  z.object({ kind: z.literal('send'), text: z.string(), mentions: z.array(participantRefSchema).optional() }),
+  z.object({ kind: z.literal('reply'), text: z.string(), target: messageRefSchema.optional(), inThread: z.boolean().optional(), mentions: z.array(participantRefSchema).optional() }),
+  z.object({ kind: z.literal('edit'), text: z.string(), target: messageRefSchema.optional() }),
+  z.object({ kind: z.literal('recall'), target: messageRefSchema }),
+  z.object({ kind: z.literal('react'), emoji: z.string(), target: messageRefSchema.optional() }),
+  z.object({ kind: z.literal('markRead'), target: messageRefSchema.optional() }),
 ])
 export type Op = z.infer<typeof opSchema>
 export const outboundStates = ['draft', 'approved', 'submitted', 'confirmed', 'unknown', 'denied', 'unsupported'] as const

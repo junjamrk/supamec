@@ -11,14 +11,14 @@ export type Gap = z.infer<typeof gapSchema>
 export interface Page<T> { items: T[], next?: string, gaps: Gap[] }
 export const probeSchema = z.object({
   live: z.enum(['push', 'poll', 'none']), history: z.enum(['range', 'snapshot', 'none']),
-  actions: z.record(z.enum(['send', 'reply', 'edit', 'react', 'markRead']), z.enum(['user', 'deeplink'])),
+  actions: z.record(z.enum(['send', 'reply', 'edit', 'recall', 'react', 'markRead']), z.enum(['user', 'deeplink'])),
 })
 export type Probe = z.infer<typeof probeSchema>
 export const linkSchema = z.enum(['online', 'degraded', 'offline', 'revoked'])
 export type Link = z.infer<typeof linkSchema>
 export const writeResultSchema = z.discriminatedUnion('state', [
-  z.object({ state: z.literal('confirmed'), receipt: refSchema }),
-  z.object({ state: z.enum(['unknown', 'denied', 'unsupported']), deeplink: z.string().optional() }),
+  z.object({ state: z.literal('confirmed'), receipt: refSchema, degraded: z.boolean().optional() }),
+  z.object({ state: z.enum(['unknown', 'denied', 'unsupported']), deeplink: z.string().optional(), degraded: z.boolean().optional() }),
 ])
 export type WriteResult = z.infer<typeof writeResultSchema>
 // An expired opaque token requires overlapping backfill and a fresh subscription.

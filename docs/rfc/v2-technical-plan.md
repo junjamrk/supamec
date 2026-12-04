@@ -162,7 +162,7 @@ type Verdict = {
 type Predicate =
   | { all: Predicate[] } | { any: Predicate[] } | { not: Predicate }
   | { field: 'category' | 'counterparty' | 'conversation' | 'recognizer' | 'entityType' | 'title';
-      op: 'eq' | 'in' | 'matches'; value: string | string[] }
+      op: 'eq' | 'contains' | 'in'; value: string | string[] }
 type Rule = { id: string; description: string; predicate: Predicate; effect: 'ignore';
               examples: Ref[]; origin: { obligation: string; at: string }; enabled: boolean }
 ```
