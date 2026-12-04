@@ -176,3 +176,4 @@ export const outboundIntentSchema = z.object({
   occurredAt: instantSchema, receipt: refSchema.optional(), deeplink: z.string().optional(),
 })
 export type OutboundIntent = z.infer<typeof outboundIntentSchema>
+export type { Verdict } from './contract/verdict.ts'
