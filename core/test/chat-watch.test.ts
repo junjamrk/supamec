@@ -152,6 +152,10 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
     try {
       assert.equal(changed.prepare('SELECT count(*) AS n FROM push_log').get()?.n,0,'Changed source text must hold delivery')
       assert.equal(changed.prepare("SELECT json_extract(data,'$.choice') AS choice FROM decisions ORDER BY id DESC LIMIT 1").get()?.choice,'verify')
+      rows[1]={...rows[1]!,content:'收到'}
+      await clock.advanceBy(300_000)
+      const recovered=await inbox()
+      assert.equal(recovered.length,1);assert.equal(recovered[0]!.deliveredAt,start+48*hour+300_000)
     } finally{changed.close();await engine.stop();rows.splice(1)}
   }
   // Change source access after the policy chose a reminder, before its private receipt commits.
@@ -195,5 +199,5 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
   if(process.env.PACHAT_CHAT_WATCH_PAIR)writeFileSync(process.env.PACHAT_CHAT_WATCH_PAIR,JSON.stringify({
     hours:[48,50,72],before,after,disabled,disabledCorrection,initialSQLiteSHA256:initial,identicalSeedCopies:4,
     evidence:'private-inbox receipt, original message, signed agreement or owner revision',source:'synthetic Feishu account history',
-    lateCompletionReceipts:0,changedTailReceipts:0,changedEarlierMessageReceipts:0,revokedDuringDeliveryReceipts:0,completedWhileIntakePausedReceipts:0,classificationCallsForSharedSeed:1,externalWrites:0},null,2)+'\n')
+    lateCompletionReceipts:0,changedTailReceipts:0,changedEarlierMessageReceipts:0,recoveredAfterFiveMinutes:1,revokedDuringDeliveryReceipts:0,completedWhileIntakePausedReceipts:0,classificationCallsForSharedSeed:1,externalWrites:0},null,2)+'\n')
 })
