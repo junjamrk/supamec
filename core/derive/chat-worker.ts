@@ -2,6 +2,7 @@ import type { SourceSnapshot,Watch } from '../watch/decide.ts'
 import { matchesSourceMessage } from '../connectors/verified-message.ts'
 import { type Change,type Ref } from '../domain.ts'
 import { businessEpoch,type OwnerAction } from '../storage/snoozes.ts'
+import { CrossRoomChats,sameProject,type ChatLane,type ChatAccess,type CrossEvent } from './chat-cross-room.ts'
 import { ChatReplies } from './chat-replies.ts'
 import { CorrectionError } from '../knowledge/correction.ts'
 import { withdrawal } from '../storage/message-context.ts'
@@ -12,8 +13,8 @@ import type { SavedChatSignal } from '../storage/chat-intake.ts'
 import { accepted,chatEntity,digest,directed,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
 
 export interface ChatIntakeConfig {scopes:ChatScope[],model:ModelPort}
-type Lane={key:string,scope:ChatScope,client:UserSessionConnector}
-type Access={version:string,kind:string}
+type Lane=ChatLane
+type Access=ChatAccess
 export const chatAgreement='chat-request-deadline'
 function watchId(l:Lane,version:string,item:string){return 'chat/'+digest([l.key,version,item,chatAgreement])}
 const retryMs=120_000
@@ -23,6 +24,9 @@ export class ChatWorker {
   private clock:Clock
   private model:ModelPort
   private lanes:Lane[]
+  private versions=new Map<string,string>()
+  private cross:CrossRoomChats
+  private deliveryGuard?:{watch:string,current:()=>boolean}
   private replies:ChatReplies
   private cancel?:()=>void
   private running?:Promise<void>
@@ -39,6 +43,10 @@ export class ChatWorker {
       const key=digest([scope.owner,scope.project,scope.connector,scope.sessionOwner,scope.stream,scope.aliases,scope.sensitivity])
       return {key,scope,client}
     })
+    this.cross=new CrossRoomChats(store,this.lanes,{
+      access:l=>this.access(l),base:async(l,a,id,at)=>(await this.projected(l,a,id,at)).get(id),
+      interval:(l,a,row,full)=>this.interval(l,a,row,full),available:(l,v,at)=>this.available(l,v,at),
+    },this.model)
     const rooms=this.lanes.map(l=>JSON.stringify([l.scope.connector,l.scope.sessionOwner,l.scope.stream]))
     if(new Set(rooms).size!==rooms.length)throw Error('Duplicate chat intake scope')
   }
@@ -46,6 +54,7 @@ export class ChatWorker {
     const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===stream)
     if(!l)return
     const now=this.clock.now().getTime()
+    this.versions.set(l.key,version)
     this.store.transaction(()=>{
       this.store.chats.seed(l.key,version,source,owner,stream,now,now-(l.client.initialHistoryMs ?? 14*86_400_000))
       if(l.scope.reminders)for(const saved of this.store.chats.roots(l.key,version))this.enroll(l,version,saved,false)
@@ -78,9 +87,23 @@ export class ChatWorker {
     const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===stream)
     if(!l)return
     this.store.chats.finish(l.key,version,[target])
+    for(const root of this.store.links.origins(target))this.signalOrigin(l,root,version,'cross-withdrawal/'+event,this.clock.now().getTime())
     if(l.scope.reminders)for(const item of unique([...this.store.chats.affected(l.key,version,target),...this.store.replies.chatAffected(l.key,version,target)])) {
       const id=watchId(l,version,item)
       if(this.store.personal.watch(id))this.store.personal.signal(id,'chat-withdrawal/'+event,this.clock.now().getTime())
+    }
+  }
+  private isLinked(l:Lane,version:string,anchor:Ref) {
+    return this.store.links.local(l.key,version,anchor).some(edge=>
+      edge.version===version && this.lanes.some(o=>sameProject(l,o) && o.key===edge.scope))
+  }
+  private signalOrigin(l:Lane,root:Ref,version:string,reason:string,at:number) {
+    for(const other of this.lanes.filter(other=>sameProject(l,other))){
+      const saved=this.store.chats.atAnchor(other.key,version,root)
+      if(saved?.root===root && other.scope.reminders) {
+        const id=watchId(other,version,saved.signal.item)
+        if(this.store.personal.watch(id))this.store.personal.signal(id,reason,at)
+      }
     }
   }
   private binding(watch:Watch) {
@@ -96,16 +119,30 @@ export class ChatWorker {
       if(!access || access.version!==b.version)return null
       const item=(await this.projected(l,access,b.item)).get(b.item)
       const history=new Set(item?.data.evidence.map(e=>e.ref))
-      return item?.anchor===watch.goalRef && refs.every(r=>history.has(r))?l.scope:null
+      if(item?.anchor!==watch.goalRef || !refs.every(r=>history.has(r)))return null
+      if(refs.length===1){
+        const event=this.store.archive.forAccount(refs[0] as Ref,l.scope)
+        if(event && event.stream!==l.scope.stream)return this.lanes.find(o=>sameProject(l,o) && o.scope.stream===event.stream)?.scope ?? null
+      }
+      return l.scope
     } catch { return null }
   }
   async observation(watch:Watch,verifyInterval=false):Promise<SourceSnapshot|null> {
     const bound=this.binding(watch)
     if(!bound)return null
     const {l,b}=bound,access=await this.access(l)
+    if(access?.version===b.version && this.isLinked(l,access.version,watch.goalRef as Ref)) {
+      const origin=this.store.chats.atAnchor(l.key,access.version,watch.goalRef as Ref)
+      const at=this.clock.now().getTime()
+      if(origin?.signal.item===b.item && (await this.lines(l,[origin.root],access)).has(origin.root))
+        return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:origin.signal.summary,ref:origin.root,sourceMessages:[origin.root],
+          checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,closed:true,measures:{merged:true,pending:false}}
+      return null
+    }
     const checked=access?.version===b.version && await this.checkedItem(l,access,b.item,verifyInterval)
     if(!checked || checked.item.anchor!==watch.goalRef)return null
     const {item}=checked
+    if(verifyInterval)this.deliveryGuard={watch:watch.id,current:checked.current}
     const messages=item.data.evidence.map(e=>e.ref),last=messages.at(-1)!,at=this.clock.now().getTime()
     return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:item.data.conclusion,ref:last,sourceMessages:messages,
       checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,
@@ -120,31 +157,47 @@ export class ChatWorker {
     if(refs.some(r=>!visible.has(r) && !this.store.archive.withdrawn(r,l.scope.stream)))return null
     const item=this.project(l,saved,visible).get(id),root=item && visible.get(item.anchor)
     if(!item || !root?.position || item.data.category==='life')return null
+    const origin=this.store.archive.forAccount(item.anchor,l.scope)
+    const head=origin && await this.interval(l,access,origin,verifyInterval)
+    if(head==null)return null
+    const extra=await this.cross.evidence(l,access.version,item,true,verifyInterval)
+    if(!extra.complete)return null
+    const merged=this.project(l,saved,visible,extra.events).get(id)
+    if(!merged || this.isLinked(l,access.version,merged.anchor))return null
+    const current=()=>this.available(l,access.version,root.at) && !this.store.chats.hasUnclassified(l.key,access.version) &&
+      refs.every(r=>visible.has(r)===!!this.store.archive.forAccount(r,l.scope)) &&
+      digest(saved)===digest(this.store.chats.signals(l.key,access.version,id))
+    const stillCurrent=()=>current() && extra.current()
+    if(!stillCurrent() || await this.replies.reconcile(l,access,merged,this.clock.now().getTime(),stillCurrent)===false || !stillCurrent())return null
+    return {item:merged,head,current:stillCurrent}
+  }
+  private async interval(l:Lane,access:Access,origin:Change,verifyInterval:boolean) {
+    const cursor:unknown=JSON.parse(origin.cursor ?? 'null')
+    const position=Array.isArray(cursor) && cursor[2]===origin.id?Number(cursor[1]):0
+    if(!position)return null
     const head=await l.client.historyHead?.(l.scope.stream,l.scope.sessionOwner,access.version)
-    if(head==null || !this.available(l,access.version,root.at) || this.store.chats.hasUnclassified(l.key,access.version) ||
-      !this.store.chats.covered(l.key,access.version,l.scope.connector,l.scope.sessionOwner,l.scope.stream,root.position,head))return null
+    if(head==null || !this.available(l,access.version,origin.occurredAt) || this.store.chats.hasUnclassified(l.key,access.version) ||
+      !this.store.chats.covered(l.key,access.version,l.scope.connector,l.scope.sessionOwner,l.scope.stream,position,head))return null
     // A remote edit can keep both its message ID and ordinal. Reconcile the whole relevant interval before sending.
     if(verifyInterval) {
-      const checked=await l.client.verifyHistoryWindow?.(l.scope.stream,l.scope.sessionOwner,access.version,root.position,head,row=>{
+      const checked=await l.client.verifyHistoryWindow?.(l.scope.stream,l.scope.sessionOwner,access.version,position,head,row=>{
         const target=withdrawal(row)
         if(target)return this.store.archive.withdrawn(target,l.scope.stream) && this.store.archive.received(target,l.scope)
         const prior=this.store.archive.forAccount(row.id,l.scope)
         return !!prior && prior.cursor===row.cursor && prior.replyTo===row.replyTo && prior.thread===row.thread && matchesSourceMessage(prior,row)
       })
-      if(!checked || this.store.chats.hasUnclassified(l.key,access.version) || !this.available(l,access.version,root.at))return null
+      if(!checked || this.store.chats.hasUnclassified(l.key,access.version) || !this.available(l,access.version,origin.occurredAt))return null
     }
-    const current=()=>this.available(l,access.version,root.at) && !this.store.chats.hasUnclassified(l.key,access.version) &&
-      refs.every(r=>visible.has(r)===!!this.store.archive.forAccount(r,l.scope)) &&
-      digest(saved)===digest(this.store.chats.signals(l.key,access.version,id))
-    if(!current() || await this.replies.reconcile(l,access,item,this.clock.now().getTime(),current)===false || !current())return null
-    return {item,head,current}
+    return head
   }
   locallyCurrent(watch:Watch,prior:SourceSnapshot) {
     const bound=this.binding(watch)
     if(!bound || typeof prior.measures.start!=='number')return false
     const {l,b}=bound
+    const guard=this.deliveryGuard
+    this.deliveryGuard=undefined
     return this.available(l,b.version,new Date(prior.measures.start).toISOString()) && !this.store.chats.hasUnclassified(l.key,b.version) &&
-      prior.sourceMessages?.every(ref=>this.store.archive.forAccount(ref as Ref,l.scope)?.stream===l.scope.stream)===true
+      guard?.watch===watch.id && guard.current() && prior.sourceMessages?.every(ref=>!!this.store.archive.forAccount(ref as Ref,l.scope))===true
   }
   async canDeliver(watch:Watch,previous:SourceSnapshot) {
     const current=await this.observation(watch,true)
@@ -152,10 +205,14 @@ export class ChatWorker {
   }
   ingest(source:string,owner:Ref,row:Change,received:number,version:string) {
     const at=Date.parse(row.occurredAt)
-    const entry=line(row)
-    if(at>received || !entry)return
+    if(at>received)return
     const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===row.stream)
     if(l){
+      const root=row.forwardedFrom ?? (row.replyTo && this.store.archive.forAccount(row.replyTo,l.scope)?.forwardedFrom)
+      const roots=root?[root]:row.replyTo?this.store.links.origins(row.replyTo):[]
+      for(const original of roots)this.signalOrigin(l,original,version,'cross-message/'+row.id,received)
+      const entry=line(row)
+      if(!entry)return
       this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
       if(l.scope.reminders && row.replyTo && !row.isSelf)for(const id of this.store.replies.chatAffected(l.key,version,row.replyTo,row.author)){
         const watch=watchId(l,version,id)
@@ -187,20 +244,45 @@ export class ChatWorker {
     }
     return result
   }
-  private project(l:Lane,saved:SavedChatSignal[],visible:Map<Ref,ChatLine>) {
+  private project(l:Lane,saved:SavedChatSignal[],visible:Map<Ref,ChatLine>,cross:CrossEvent[]=[]) {
     const items=new Map<string,ChatItem>()
-    for(const {signal,root,proofs} of saved){
+    const foreign=new Map(cross.map(e=>[e.signal.anchor,e]))
+    const ordered=[...saved,...cross.map(e=>({signal:e.signal,root:e.bridge.forwardedFrom!,proofs:[]}))]
+      .sort((a,b)=>a.signal.at.localeCompare(b.signal.at) || Number(b.root===b.signal.anchor)-Number(a.root===a.signal.anchor) ||
+        (a.signal.position ?? 0)-(b.signal.position ?? 0) || a.signal.anchor.localeCompare(b.signal.anchor))
+    for(const {signal,root,proofs} of ordered){
+      const other=foreign.get(signal.anchor)
+      if(other){
+        const old=items.get(signal.item)
+        if(!old || old.anchor!==root)continue
+        const next=transition(other.lane.scope,signal,other.line,old)
+        if(next){
+          next.data.streams=unique([...old.data.streams,other.lane.scope.stream])
+          next.data.evidence.push({kind:'event',ref:other.bridge.id})
+          items.set(signal.item,next)
+        }
+        continue
+      }
       const src=visible.get(signal.anchor),old=items.get(signal.item)
       if(!src || !proofs.every(p=>visible.has(p)) || root!==signal.anchor && !old)continue
       const next=transition(l.scope,signal,src,old)
-      if(next)items.set(signal.item,next)
+      if(next){if(old)next.data.streams=old.data.streams;items.set(signal.item,next)}
     }
     return items
   }
   private async projected(l:Lane,access:Access,item?:string,asOf?:string) {
     const saved=this.store.chats.signals(l.key,access.version,item,asOf)
     const visible=await this.lines(l,saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]),access)
-    return this.project(l,saved,visible)
+    const base=this.project(l,saved,visible)
+    if(asOf){
+      for(const [id,item] of base)if(this.isLinked(l,access.version,item.anchor))base.delete(id)
+      return base
+    }
+    const cross:CrossEvent[]=[]
+    for(const item of base.values())cross.push(...(await this.cross.evidence(l,access.version,item,false,false)).events)
+    const result=cross.length?this.project(l,saved,visible,cross):base
+    for(const [id,item] of result)if(this.isLinked(l,access.version,item.anchor))result.delete(id)
+    return result
   }
   async read(owner:string,id?:string) {
     const rows:ReturnType<ChatWorker['present']>[]=[],sources=this.lanes.filter(l=>l.scope.owner===owner)
@@ -282,16 +364,54 @@ export class ChatWorker {
   private present(l:Lane,access:Access,item:ChatItem) {
     const data=item.data.category==='life'?item.data:this.store.personal.snoozes.project(item.data,this.clock.now().getTime(),{scope:l.key,version:access.version,root:item.anchor})
     const waitingFor=data.state==='snoozed' && 'condition' in data.until && data.until.condition==='reply' ? this.replies.peerLabel(l,item) : undefined
-    return {...data,waitingFor,deadlineBasis:item.deadlineBasis,owner:l.scope.owner,project:l.scope.project,sourceTitle:{zh:'会话原文',en:'Conversation'}}
+    const sourceNames=data.streams.length>1?Object.fromEntries(data.evidence.flatMap(e=>{
+      const row=this.store.archive.forAccount(e.ref as Ref,l.scope)
+      return row && data.streams.includes(row.stream)?[[e.ref,this.store.archive.accountName(l.scope,row.stream)]]:[]
+    })):undefined
+    return {...data,sourceNames,waitingFor,deadlineBasis:item.deadlineBasis,owner:l.scope.owner,project:l.scope.project,sourceTitle:{zh:'会话原文',en:'Conversation'}}
+  }
+  async messageGrant(owner:string,event:Change) {
+    for(const l of this.lanes.filter(l=>l.scope.owner===owner && l.scope.stream===event.stream)){
+      const access=await this.access(l)
+      if(!access || !this.store.archive.forAccount(event.id,l.scope))continue
+      const known=this.store.chats.atAnchor(l.key,access.version,event.id) || this.store.links.local(l.key,access.version,event.id).length ||
+        (event.forwardedFrom && this.store.links.forBridge(l.key,access.version,event.id))
+      if(known && (await l.client.confirmMessages!(l.scope.sessionOwner,[event])).has(event.id) &&
+        (await this.access(l))?.version===access.version)return l.scope
+    }
+    return null
+  }
+  async related(owner:string,event:Ref,stream:Ref) {
+    const ids=new Set<string>()
+    const roots=this.store.links.origins(event)
+    for(const lane of this.lanes.filter(l=>l.scope.owner===owner && [event,...roots].some(r=>this.store.chats.hasAnchor(l.key,r)))) {
+      try {
+        const grant=await this.access(lane)
+        if(!grant)continue
+        const direct=this.store.chats.atAnchor(lane.key,grant.version,event)
+        const candidates=unique([...(direct?[direct.signal.item]:[]),...roots.flatMap(r=>{
+          const s=this.store.chats.atAnchor(lane.key,grant.version,r)
+          return s && s.root===r?[s.signal.item]:[]
+        })])
+        for(const id of candidates){
+          const item=(await this.projected(lane,grant,id)).get(id)
+          if(item?.data.streams.includes(stream) && item.data.evidence.some(e=>e.ref===event))ids.add(id)
+        }
+      } catch { /* An unavailable room cannot authorize an association. */ }
+    }
+    return [...ids]
   }
   async original(owner:string,id:string,event:Ref) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner)){
       try {
+        if(!this.store.chats.hasItem(l.key,id))continue
         const access=await this.access(l)
         if(!access)continue
         const item=(await this.projected(l,access,id)).get(id)
-        if(!item?.data.history.some(h=>h.evidence.some(e=>e.ref===event)))continue
-        const w=this.store.archive.window(l.scope.stream,event,l.scope,()=>true,0)
+        if(!item?.data.evidence.some(e=>e.ref===event))continue
+        const cited=this.store.archive.forAccount(event,l.scope)
+        if(!cited || !item.data.streams.includes(cited.stream))continue
+        const w=this.store.archive.window(cited.stream,event,l.scope,()=>true,0)
         if(w)return {...w,focus:event,before:null,after:null,gaps:[],owner,checkedAt:this.clock.now().getTime(),
           related:{decisions:[],watches:[],knowledge:[],obligations:[id]}}
       } catch { /* Source access can change between opening the ledger and clicking. */ }
@@ -313,7 +433,25 @@ export class ChatWorker {
     })
     const past=await this.lines(l,unique([...contextIds,...parents,...threads]),access)
     const all=new Map([...past,...batch])
-    const selected=fresh.filter(m=>directed(m,l.scope,access.kind,all))
+    const linkedAnchors=new Set<Ref>()
+    for(const m of fresh) {
+      const row=await this.cross.classify(l,access,m)
+      if(!row)continue
+      if(this.stopped)throw Error('Chat intake stopped')
+      linkedAnchors.add(m.id)
+      this.store.transaction(()=>{
+        if(this.store.links.record(row)){
+          const at=this.clock.now().getTime()
+          this.signalOrigin(l,row.root,row.version,'cross-signal/'+row.signal.id,at)
+          const duplicate=this.store.chats.atAnchor(l.key,access.version,row.signal.anchor)
+          if(duplicate?.root===row.signal.anchor){
+            const previous=watchId(l,access.version,duplicate.signal.item)
+            if(this.store.personal.watch(previous))this.store.personal.signal(previous,'merged/'+row.signal.id,at)
+          }
+        }
+      })
+    }
+    const selected=fresh.filter(m=>!linkedAnchors.has(m.id) && directed(m,l.scope,access.kind,all))
     if(selected.length) {
       const open=[...(await this.projected(l,access,undefined,selected[0]!.at)).values()].filter(i=>i.data.state!=='done')
       const context=contextIds.flatMap(id=>past.has(id)?[past.get(id)!]:[])
@@ -335,7 +473,14 @@ export class ChatWorker {
             if(own)proofs.push(own.id)
           }
           const saved={signal:s,root,proofs}
-          this.store.chats.save(l.key,version,saved);this.enroll(l,version,saved,true);roots.set(s.item,root)
+          const newRoot=root===s.anchor && !this.store.chats.atAnchor(l.key,version,root)
+          this.store.chats.save(l.key,version,saved)
+          if(newRoot)for(const id of this.store.links.forwards(root)){
+            const bridge=this.store.archive.forAccount(id,l.scope)
+            const other=bridge && this.lanes.find(o=>sameProject(l,o) && o.scope.stream===bridge.stream)
+            if(other)this.store.links.recheckReplies(id,other.key,version)
+          }
+          this.enroll(l,version,saved,true);roots.set(s.item,root)
         }
         this.finish(l,version,ids,batch)
       })
@@ -352,7 +497,10 @@ export class ChatWorker {
     if(this.stopped || this.running)return
     this.cancel?.()
     const now=this.clock.now().getTime()
-    const jobs=this.lanes.flatMap(l=>{const j=this.store.chats.next(l.key,now);return j?[{l,...j}]:[]})
+    const jobs=this.lanes.flatMap(l=>{
+      const version=this.versions.get(l.key),j=version && this.store.chats.next(l.key,version,now)
+      return j?[{l,...j}]:[]
+    })
     const next=jobs.sort((a,b)=>a.due-b.due)[0]
     if(!next)return
     this.cancel=this.clock.schedule(Math.max(0,next.due-now),async()=>{

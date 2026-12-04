@@ -24,6 +24,7 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   struct Until: Decodable, Equatable { let time, condition: String? }
   let actionVersion, actionAsOf, undoUntil: String?
   let until: Until?
+  var sourceNames: [String:String]? = nil
   var waitingFor: String? = nil
   var dueAt: String? = nil
   var deadlineBasis: String? = nil
@@ -242,7 +243,11 @@ public struct PersonalLedgerConversation: View {
                       ForEach(entry.evidence?.filter { $0.kind=="observation" || (item.systemOfRecord=="chat" && ["event","reply"].contains($0.kind)) } ?? [],id:\.ref) { evidence in
                         Button { observation=evidence.ref; focus="close" } label: {
                           HStack(spacing:4) {
-                            Text(item.systemOfRecord=="chat" ? t("查看消息原文","View original message") : t("查看当时查证","View recorded evidence"))
+                            if let room=item.sourceNames?[evidence.ref] {
+                              Text(verbatim:english ? "View original in "+room : "查看「"+room+"」原文")
+                            } else {
+                              Text(item.systemOfRecord=="chat" ? t("查看消息原文","View original message") : t("查看当时查证","View recorded evidence"))
+                            }
                             Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
                           }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
                         }.focused($focus,equals:evidence.ref)

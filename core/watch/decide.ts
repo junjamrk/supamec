@@ -94,7 +94,7 @@ export function decideWatch(watch: Watch, input: WatchInput, trigger: Trigger): 
   if (visible) for (const ref of [observation.ref,...(watch.chatBinding ? observation.sourceMessages ?? [] : [])]) {
     if (!evidenceRefs.includes(ref)) evidenceRefs.push(ref)
   }
-  if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', '来源记录显示关注事项已关闭。')
+  if (visible && observation.closed && observation.freshUntil > asOf) return decision('silent', watch.chatBinding && observation.measures.merged===true?'已核验到同一请求，沿用原事项的提醒。':'来源记录显示关注事项已关闭。')
   if (visible && input.snooze) {
     evidenceRefs.push(input.snooze.ref)
     if(input.snooze.replyProof)evidenceRefs.push(input.snooze.replyProof)

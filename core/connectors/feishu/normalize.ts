@@ -35,6 +35,17 @@ function payload(value: unknown): Row {
   try { return record(JSON.parse(value)) } catch { return {} }
 }
 
+// Single original message identity supplied by the transport, including pre-v22 archive rows.
+export function forwardedMessage(input:unknown,tenant:string):Ref|undefined {
+  const row=record(input)
+  if(text(row.msg_type_name).toUpperCase()!=='MERGE_FORWARD' || row.is_recalled)return
+  const structured=payload(row.content_data),data=Object.keys(structured).length?structured:payload(row.content)
+  const messages=arr(data.messages)
+  if(messages.length!==1 || (data.count!=null && String(data.count)!=='1'))return
+  const id=feishuId(record(messages[0]).msg_id)
+  if(id && id!==feishuId(row.msg_id))return formatRef({platform:'feishu',tenant,kind:'message',nativeId:id})
+}
+
 function postBlocks(data: Row, ctx: FeishuContext): Block[] {
   const localized = record(data.zh_cn ?? data.en_us ?? data)
   const blocks: Block[] = []
@@ -167,6 +178,7 @@ export function normalizeFeishuRow(input: unknown, ctx: FeishuContext): Change {
   if (!recalled && parent && parent !== '0' && parent !== msg) {
     blocks.unshift({ type: 'quote', ref: feishuRef(ctx, 'message', parent), text: displayText(row.parent_content) })
   }
+  const forwardedFrom=!recalled && forwardedMessage(row,ctx.tenant)
   const isSelf = sender === ctx.ownerId
   const isBot = !isSelf && (type === 'SYSTEM' || row.sender_type === 'bot' || ctx.botIds?.has(sender) ||
     /(?:机器人|Bot|助手)$/iu.test(text(row.sender_name)))
@@ -174,6 +186,7 @@ export function normalizeFeishuRow(input: unknown, ctx: FeishuContext): Change {
     isSelf, authorKind: isBot ? 'bot' : 'human', kind: recalled ? 'message.recalled' : 'message.created',
     occurredAt: new Date(millis).toISOString(), cursor: JSON.stringify([chat, feishuId(row.position) ?? '', id]),
     ...(!recalled && parent && parent!=='0' && parent!==msg ? {replyTo:feishuRef(ctx,'message',parent)} : {}),
+    ...(forwardedFrom && {forwardedFrom}),
     ...(recalled ? { target: feishuRef(ctx,'message',msg) } : {}),
     ...(thread && thread !== '0' ? { thread: feishuRef(ctx, 'message', thread) } : {}),
     content: { blocks }, raw: input }

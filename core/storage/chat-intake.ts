@@ -34,12 +34,12 @@ export class ChatQueue {
     this.db.prepare('INSERT OR IGNORE INTO chat_work(scope,version,event,received,occurred,pos) VALUES(?,?,?,?,?,?)')
       .run(scope,version,event,received,occurred,pos)
   }
-  next(scope:string,now:number) {
+  next(scope:string,version:string,now:number) {
     const row=this.db.prepare(
       'SELECT version,count(*) AS n,min(received) AS first,max(received) AS last FROM chat_work '+
-      'WHERE scope=? AND done=0 AND retry_at<=? GROUP BY version ORDER BY min(received),version LIMIT 1').get(scope,now)
+      'WHERE scope=? AND version=? AND done=0 AND retry_at<=? GROUP BY version').get(scope,version,now)
     if(row)return {version:String(row.version),due:Number(row.n)>=40?Number(row.first):Number(row.last)+120_000}
-    const next=this.db.prepare('SELECT min(retry_at) AS at FROM chat_work WHERE scope=? AND done=0').get(scope)
+    const next=this.db.prepare('SELECT min(retry_at) AS at FROM chat_work WHERE scope=? AND version=? AND done=0').get(scope,version)
     if(next?.at!=null)return {version:null,due:Number(next.at)}
   }
   batch(scope:string,version:string,now:number) {
@@ -81,6 +81,13 @@ export class ChatQueue {
   roots(scope:string,version:string) {
     return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND root=anchor')
       .all(scope,version).map(row=>JSON.parse(String(row.data)) as SavedChatSignal)
+  }
+  hasAnchor(scope:string,anchor:Ref) {
+    return !!this.db.prepare('SELECT 1 FROM chat_signals WHERE scope=? AND anchor=? LIMIT 1').get(scope,anchor)
+  }
+  atAnchor(scope:string,version:string,anchor:Ref):SavedChatSignal|undefined {
+    const row=this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND anchor=?').get(scope,version,anchor)
+    return row && JSON.parse(String(row.data))
   }
   affected(scope:string,version:string,ref:Ref) {
     return this.db.prepare("SELECT DISTINCT item FROM chat_signals WHERE scope=? AND version=? AND (root=? OR anchor=? OR EXISTS "+

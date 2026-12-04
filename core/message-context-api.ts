@@ -55,6 +55,7 @@ export class MessageContextAPI {
     const watch=decision && this.store.personal.watch(decision.watchId)
     let grant: ContextGrant | null = null, legacy = false
     try {
+      if(!decision)grant=await this.chats?.messageGrant(this.access.owner,event) ?? null
       if(watch?.chatBinding) {
         const scope=await this.chats?.evidenceGrant(watch,[event.id])
         if(scope?.stream!==event.stream)return null
@@ -171,8 +172,10 @@ export class MessageContextAPI {
       return [version,head].every(c=>!!c && c.readers.includes(this.access.owner) && knowledge.canRead(c))
     })
     const mayView=this.access.messages?.mayViewObligation
+    const obligations=mayView?this.store.archive.obligations(ref,canonical,mayView):[]
+    const chatIds=await this.chats?.related(this.access.owner,ref,canonical) ?? []
     return {...window,event:ref,focus:around,owner:this.access.owner,checkedAt:at,related:{decisions:decisions.map(d=>d.id),
       watches:[...new Set(decisions.map(d=>d.watchId))],knowledge:knowledgeRefs,
-      obligations:mayView?this.store.archive.obligations(ref,canonical,mayView):[]}}
+      obligations:[...new Set([...obligations,...chatIds])]}}
   }
 }

@@ -74,6 +74,12 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 
 运行 `node --test core/test/chat-actions.test.ts` 复验合成账号、真实 SQLite 重启、授权切换、回复撤回和实际收件。设置 `PACHAT_CHAT_ACTION_GALLERY` 为原生验收宿主的可执行文件、`PACHAT_CHAT_ACTION_PICTURES` 为截图目录，即可复现菜单与原文路径。设置 `PACHAT_CHAT_ACTION_REPORTS` 输出逐场景的收件计数。
 
+### 从同一事项打开两个会话
+
+在 `chatIntake.rooms` 中将私聊和群聊配置到同一项目。本人或原对话方把单条原请求转发到群里，群内有人引用这份转发跟进时，Core 会核验原消息和回复关系。在「事项账本」打开原请求，右栏按会话标明原文入口，Esc 返回原事项。来源不可复核时，依赖该来源的提醒延后查证。撤权后只能查看仍有权限的原文与关联。
+
+运行 `node --test core/test/chat-cross-room.test.ts`，覆盖不同项目、明确转发、后续回复链、部分撤权、迁移与四组记忆对照。用 `PACHAT_CROSS_GALLERY` 指向验收宿主可执行文件，`PACHAT_CROSS_PICTURES` 指向截图目录，`PACHAT_CROSS_REPORTS` 指向验收数据目录即可复现。
+
 ## 目录与端口
 
 | 入口 | 职责 |

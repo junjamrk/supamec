@@ -62,7 +62,7 @@ export class Snoozes {
     const woke=last && confirmations.get(last.request.requestId)?.at(-1)?.confirmed===1
     const snoozed=!woke && active(last,epoch,at) && (data.state==='pending_me' || data.state==='waiting_other')
     const version=[refOf(data.history.at(-1)!),last?.seq ?? 0,snoozed?'paused':'open'].join('/')
-    const actionVersion=chat?createHash('sha256').update(JSON.stringify([chat.scope,chat.version,chat.root,version])).digest('hex'):version
+    const actionVersion=chat?createHash('sha256').update(JSON.stringify([chat.scope,chat.version,chat.root,version,...(data.streams.length>1?[data.evidence]:[])])).digest('hex'):version
     const history=[...data.history]
     for(const [index,entry] of entries.entries()) {
       const request=entry.request, paused=request.action==='snooze', due=deadline(entry)

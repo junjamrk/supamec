@@ -84,7 +84,7 @@ export function plainText({ blocks }: MessageContent): string {
 export const publicChangeSchema = z.object({
   id: refSchema, kind: z.enum(['message.created', 'message.recalled', 'reaction.added', 'read.updated', 'message.edited']),
   stream: streamSchema, author: participantRefSchema, occurredAt: instantSchema,
-  replyTo:messageRefSchema.optional(), thread: refSchema.optional(), target: messageRefSchema.optional(), rev: z.string().optional(), cursor: z.string().min(1).optional(),
+  forwardedFrom:messageRefSchema.optional(),replyTo:messageRefSchema.optional(), thread: refSchema.optional(), target: messageRefSchema.optional(), rev: z.string().optional(), cursor: z.string().min(1).optional(),
   isSelf: z.boolean(), authorKind, content: contentSchema.optional(),
 })
 export const changeSchema = publicChangeSchema.extend({ raw: z.unknown().optional() })

@@ -27,7 +27,7 @@ export const ledgerResponse = z.object({
   pending_me: z.array(obligationSchema), waiting_other: z.array(obligationSchema),
   done_today: z.array(obligationSchema), life: z.array(obligationSchema), verificationIncomplete:z.boolean().optional(),
 })
-const privateObligation=obligationSchema.and(z.object({waitingFor:z.string().max(80).optional(),deadlineBasis:z.enum(['explicit','next_day_end']).optional(),owner:z.string(),project:z.string(),sourceTitle:z.object({zh:z.string(),en:z.string()}),actionVersion:z.string().optional(),actionAsOf:instantSchema.optional(),undoUntil:instantSchema.optional()}))
+const privateObligation=obligationSchema.and(z.object({sourceNames:z.record(z.string()).optional(),waitingFor:z.string().max(80).optional(),deadlineBasis:z.enum(['explicit','next_day_end']).optional(),owner:z.string(),project:z.string(),sourceTitle:z.object({zh:z.string(),en:z.string()}),actionVersion:z.string().optional(),actionAsOf:instantSchema.optional(),undoUntil:instantSchema.optional()}))
 export const personalLedgerResponse=ledgerResponse.extend({
   snoozed:z.array(privateObligation).default([]),pending_me:z.array(privateObligation),waiting_other:z.array(privateObligation),done_today:z.array(privateObligation),life:z.array(privateObligation),
 })

@@ -476,7 +476,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
         try await receiptRun(url,resume:CommandLine.arguments[2] == "--resume-inbox")
         return
       }
-      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
+      if ["--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["PACHAT_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
         window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
@@ -501,6 +501,25 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
             escape();try await settle()
             try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"Esc 未返回同一事项")
           }
+          return
+        }
+        if CommandLine.arguments[2]=="--chat-cross-room" {
+          try await press("事项账本")
+          try await press("核对周报")
+          try require(try clickRenderedLabel("发布协作",clickWhenFound:false),"未显示跟进消息所在会话")
+          try capture("cross-room-detail")
+          try await press("发布协作")
+          try require(try clickRenderedLabel("请继续核对周报",clickWhenFound:false),"未打开第二个会话的跟进原话")
+          try capture("cross-room-followup")
+          escape();try await settle()
+          try await press("小林")
+          try require(try clickRenderedLabel("请帮我核对周报",clickWhenFound:false),"未打开最初的请求")
+          try capture("cross-room-root")
+          escape();try await settle()
+          try require(try clickRenderedLabel("状态历史",clickWhenFound:false),"未返回同一事项详情")
+          window.setContentSize(NSSize(width:960,height:600));try await settle()
+          try require(try clickRenderedLabel("发布协作",clickWhenFound:false) && clickRenderedLabel("小林",clickWhenFound:false),"紧凑窗口中未找到两处原文入口")
+          try capture("cross-room-compact")
           return
         }
         if CommandLine.arguments[2]=="--chat-reminder" {
@@ -800,7 +819,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   @MainActor static func main() {
     guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 &&
       ["--correction", "--card-source","--approval-source","--mr-source","--approval-permissions","--live-inbox","--resume-inbox",
-       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
+       "--account-chats","--account-contract","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done","--feed-typing"].contains(CommandLine.arguments[2])) else { exit(64) }
     let app = NSApplication.shared, gallery = Gallery()
     app.setActivationPolicy(.accessory)
     app.delegate = gallery

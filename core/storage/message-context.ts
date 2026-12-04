@@ -1,3 +1,4 @@
+import { forwardedMessage } from '../connectors/feishu/normalize.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { formatRef, parseRef, plainText, publicChangeSchema, type Block, type Change, type Ref } from '../domain.ts'
@@ -36,6 +37,10 @@ export function withdrawal(row: Change): Ref | undefined {
 
 function archivedEvent(raw:string):Change {
   const data=JSON.parse(raw),item=publicChangeSchema.parse(data)
+  if(!item.forwardedFrom && String(data.raw?.msg_type_name).toUpperCase()==='MERGE_FORWARD' && item.kind==='message.created') {
+    const parts=parseRef(item.id)
+    if(parts.platform==='feishu')item.forwardedFrom=forwardedMessage(data.raw,parts.tenant)
+  }
   if(item.replyTo || item.kind!=='message.created' || !data.raw?.parent_id)return item
   const id=parseRef(item.id),parent=String(data.raw.parent_id)
   const first=item.content?.blocks[0]

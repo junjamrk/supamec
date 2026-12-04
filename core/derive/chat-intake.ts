@@ -60,14 +60,14 @@ function groundedDeadline(l:ChatLine,claimed:string|null) {
   date.setHours(18,0,0,0)
   return date.toISOString()
 }
-export function accepted(scope:ChatScope,version:string,model:ModelPort['model'],roomKind:string,lines:ChatLine[],known:ChatLine[],open:ChatItem[],verdicts:ChatVerdict[]) {
+export function accepted(scope:ChatScope,version:string,model:ModelPort['model'],roomKind:string,lines:ChatLine[],known:ChatLine[],open:ChatItem[],verdicts:ChatVerdict[],forward?:{anchor:Ref,peer:Ref}) {
   const results:ChatSignal[]=[], items=new Map(open.map(i=>[i.data.id,i])), roots=new Map<string,string>(open.map(i=>[i.anchor,i.data.id]))
   const all=new Map([...known,...lines].map(l=>[l.id,l]))
   for(const l of lines) {
     const choices=verdicts.filter(v=>v.anchor===l.id)
     if(choices.length!==1)continue
-    const v=choices[0]!
-    if(v.kind==='none' || !v.quote.trim() || !l.text.includes(v.quote) || invalidCopy.test(v.quote) || !directed(l,scope,roomKind,all))continue
+    const v=choices[0]!,linked=forward?.anchor===l.id && (l.own || l.author===forward.peer)
+    if(v.kind==='none' || !v.quote.trim() || !l.text.includes(v.quote) || invalidCopy.test(v.quote) || (!linked && !directed(l,scope,roomKind,all)))continue
     const existing=v.refersTo ? items.get(roots.get(v.refersTo) ?? v.refersTo) : undefined
     if(v.refersTo && !existing || existing?.data.state==='done' || existing && existing.data.pendingSince>l.at)continue
     if(v.kind==='resolution' && !existing || v.kind==='waiting' && !l.own || v.kind==='request' && l.own)continue
@@ -76,6 +76,7 @@ export function accepted(scope:ChatScope,version:string,model:ModelPort['model']
     const possible=new Set<Ref>(l.own ? [...l.mentions,...(parent && !parent.own?[parent.author]:[])] : [l.author])
     if(l.own && roomKind==='dm')for(const m of all.values())if(!m.own && m.at<=l.at)possible.add(m.author)
     if(l.own && existing && roomKind==='dm')possible.add(existing.peer)
+    if(linked && l.own)possible.add(forward.peer)
     possible.delete(scope.sessionOwner)
     const peer=[...possible].find(p=>p===v.counterparty) ?? (!v.counterparty && possible.size===1?[...possible][0]:undefined)
     if(!peer || !possible.has(peer) || existing && peer!==existing.peer)continue
