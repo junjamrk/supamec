@@ -49,7 +49,8 @@ export const outboundMigration: Migration = {
 export type OutboundState = typeof outboundStates[number]
 export type TargetKind = 'dm' | 'group' | 'topic' | 'agent'
 export type Sensitivity = 'normal' | 'l4' | 'unknown'
-export type RedLineCode = 'sensitive_disclosure' | 'first_contact'
+export type RedLineCode = 'sensitive_disclosure' | 'first_contact' | 'business_write' | 'git_push_or_mr'
+export type OutboundActionKind = 'message' | 'business_write' | 'git_push_or_mr'
 export type AudienceWarningCode = 'outside_members' | 'external_members'
 export type OutboundErrorStatus = 400 | 403 | 404 | 409 | 423
 export type OutboundErrorCode =
@@ -88,6 +89,7 @@ export interface RedLineInput {
   target: Ref
   targetKind: TargetKind
   provenance: readonly ProvenanceItem[]
+  actionKind?: OutboundActionKind
   ownerHasSentToTarget?: boolean
   ownerHasPostedInTarget?: boolean
 }
@@ -169,6 +171,9 @@ export interface OutboundIntentRecord {
   resolutionNote?: string
   resubmittedAs?: string
   revertedReason?: string
+  actionKind?: OutboundActionKind
+  contextScopeKey?: string
+  contextRev?: number
 }
 
 export interface SaveDraftIntentInput {
@@ -188,6 +193,9 @@ export interface SaveDraftIntentInput {
   provenance: readonly ProvenanceItem[]
   redLines: readonly RedLineHit[]
   audienceWarnings: readonly AudienceWarning[]
+  actionKind?: OutboundActionKind
+  contextScopeKey?: string
+  contextRev?: number
 }
 
 export interface IntentFilter {
@@ -314,6 +322,9 @@ function creationSnapshot(record: OutboundIntentRecord) {
     provenance: record.provenance,
     redLines: record.redLines,
     audienceWarnings: record.audienceWarnings,
+    ...(record.actionKind !== undefined ? { actionKind: record.actionKind } : {}),
+    ...(record.contextScopeKey !== undefined ? { contextScopeKey: record.contextScopeKey } : {}),
+    ...(record.contextRev !== undefined ? { contextRev: record.contextRev } : {}),
   }
 }
 
@@ -382,6 +393,19 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
     hits.push({
       code: 'first_contact',
       reason: 'First message in this group conversation',
+      refs: [input.target],
+    })
+  }
+  if (input.actionKind === 'business_write') {
+    hits.push({
+      code: 'business_write',
+      reason: 'Draft performs a business system state write (approval / ticket / form)',
+      refs: [input.target],
+    })
+  } else if (input.actionKind === 'git_push_or_mr') {
+    hits.push({
+      code: 'git_push_or_mr',
+      reason: 'Draft performs a repository write (git push / MR create or merge)',
       refs: [input.target],
     })
   }
@@ -507,6 +531,9 @@ export class OutboundStore {
       provenance: normalizeProvenance(input.provenance),
       redLines: normalizeRedLines(input.redLines),
       audienceWarnings: normalizeWarnings(input.audienceWarnings),
+      ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
+      ...(input.contextScopeKey !== undefined ? { contextScopeKey: requireText(input.contextScopeKey, 'contextScopeKey') } : {}),
+      ...(input.contextRev !== undefined ? { contextRev: input.contextRev } : {}),
       state: 'draft',
       createdAt: at,
       approvedAt: null,

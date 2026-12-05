@@ -25,7 +25,7 @@ public enum DeskWorker: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum DeskSubView: String, Equatable {
-  case queue, canvas
+  case queue, funnel, canvas
 }
 
 public enum DeskSortMode: String, CaseIterable, Identifiable {
@@ -852,6 +852,18 @@ public final class DeskStore: ObservableObject {
   @Published private(set) var overlay = DeskOverlay()
   @Published private(set) var pendingUndo: DeskPendingUndo?
   @Published private(set) var undoProgress: Double = 1.0
+  @Published private(set) var funnelPage: SuperAgentFunnelPage?
+  @Published private(set) var quickMutes: [SuperAgentMute] = []
+  @Published private(set) var pendingLearnings: [SuperAgentLearning] = []
+  @Published private(set) var ownerMemory: [SuperAgentMemoryRecord] = []
+  @Published private(set) var latestDigest: SuperAgentDigest?
+  @Published private(set) var chiefThinking = false
+  @Published public var superAgentToast: String?
+  public var funnelL1Count: Int { funnelPage?.counts.L1 ?? 0 }
+  public var funnelTotalCount: Int {
+    guard let c = funnelPage?.counts else { return 0 }
+    return c.L1 + c.L2 + c.L3
+  }
 
   private var lastPage: LedgerPage?
   private var lastDetails: [String: LedgerItem] = [:]
@@ -945,9 +957,89 @@ public final class DeskStore: ObservableObject {
       verificationIncomplete = page.verificationIncomplete == true
       errorMessage = nil
       reproject()
+      await refreshSuperAgent()
     } catch {
       guard refreshGeneration == gen, !Task.isCancelled else { return }
       errorMessage = error.localizedDescription
+    }
+  }
+
+  public func refreshSuperAgent() async {
+    guard let page: SuperAgentFunnelPage = try? await api.request(["api", "funnel"]) else {
+      funnelPage = nil
+      return
+    }
+    funnelPage = page
+    async let mutesReq: SuperAgentMuteList? = try? api.request(["api", "mutes"])
+    async let learningsReq: SuperAgentLearningList? = try? api.request(["api", "learnings"], query: [URLQueryItem(name: "status", value: "pending")])
+    async let memReq: SuperAgentMemoryList? = try? api.request(["api", "memory"])
+    async let digestReq: SuperAgentDigest? = try? api.request(["api", "digest", "latest"])
+    quickMutes = (await mutesReq)?.items ?? []
+    pendingLearnings = (await learningsReq)?.items ?? []
+    ownerMemory = (await memReq)?.items ?? []
+    latestDigest = await digestReq
+  }
+
+  func sendFunnelFeedback(candidateId: String, action: String) async {
+    guard let body = try? JSONSerialization.data(withJSONObject: ["action": action]) else { return }
+    do {
+      let _: SuperAgentGenericAck = try await api.request(["api", "funnel", candidateId, "feedback"], body: body)
+      let label: String
+      switch action {
+      case "promote": label = "已升格到 L2 今日台账"
+      case "dismiss": label = "已忽略该候选"
+      case "mute_template": label = "已静音该卡片模板（下方可一键撤销）"
+      case "mute_stream": label = "已静音该会话（下方可一键撤销）"
+      case "mute_sender": label = "已静音该发送者（下方可一键撤销）"
+      default: label = "已提交反馈"
+      }
+      superAgentToast = label
+      await refreshSuperAgent()
+    } catch {
+      errorMessage = "漏斗反馈失败：\(error.localizedDescription)"
+    }
+  }
+
+  func undoQuickMute(id: String) async {
+    do {
+      let _: SuperAgentGenericAck = try await api.request(["api", "mutes", id, "undo"], body: Data("{}".utf8))
+      superAgentToast = "已撤销快捷静音"
+      await refreshSuperAgent()
+    } catch {
+      errorMessage = "撤销静音失败：\(error.localizedDescription)"
+    }
+  }
+
+  func decideLearning(id: String, decision: String) async {
+    guard let body = try? JSONSerialization.data(withJSONObject: ["decision": decision]) else { return }
+    do {
+      let _: SuperAgentGenericAck = try await api.request(["api", "learnings", id, "decide"], body: body)
+      superAgentToast = decision == "accept" ? "已采纳并写入本人记忆" : (decision == "note_only" ? "已记为备忘" : "已驳回该学习提议")
+      await refreshSuperAgent()
+    } catch {
+      errorMessage = "审批学习提议失败：\(error.localizedDescription)"
+    }
+  }
+
+  func writeOwnerMemory(section: String, key: String, value: String, project: String = "global") async {
+    let payload: [String: String] = ["section": section, "project": project, "key": key, "value": value, "sourceRef": "owner:pachat-mac"]
+    guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    do {
+      let _: SuperAgentGenericAck = try await api.request(["api", "memory"], body: body)
+      superAgentToast = "已记住「\(key)」（可随时撤销）"
+      await refreshSuperAgent()
+    } catch {
+      errorMessage = "写入记忆失败：\(error.localizedDescription)"
+    }
+  }
+
+  func undoOwnerMemory(id: String) async {
+    do {
+      let _: SuperAgentGenericAck = try await api.request(["api", "memory", id, "undo"], body: Data("{}".utf8))
+      superAgentToast = "已撤销该条记忆"
+      await refreshSuperAgent()
+    } catch {
+      errorMessage = "撤销记忆失败：\(error.localizedDescription)"
     }
   }
 
@@ -983,6 +1075,13 @@ public final class DeskStore: ObservableObject {
     overlay.frozen = next
     if next { cancelUndo(runCancel: true) }
     reproject()
+    if funnelPage != nil,
+       let body = try? JSONSerialization.data(withJSONObject: ["stopped": next, "reason": "pachat_mac_stop"]) {
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        let _: SuperAgentGenericAck? = try? await self.api.request(["api", "stop"], body: body)
+      }
+    }
   }
 
   func dispatch(worker: DeskWorker, episodeId: String, episodeTitle: String) {
@@ -1118,9 +1217,58 @@ public final class DeskStore: ObservableObject {
     let text = ep.plainDraftText
     let targetLabel = ep.targetLabel
     let epId = ep.id
+    let epProject = ep.project
+    let epPrimaryId = ep.primary.id
+    let epEntityKey = ep.primary.entityKey
+    let boundRev = overlay.contextRevs[epId] ?? 1
+    let useCoreOutbound = funnelPage != nil
     startUndo(text: "准备登记 WAL（\(ep.person)）", isWal: true, commit: { [weak self] in
       guard let self, !self.overlay.frozen, self.overlay.staleReasons[epId] == nil else { return }
-      let receipt = DeskWalReceipt(id: "wal_\(UUID().uuidString.prefix(8))", idempotencyKey: key, episodeId: epId, targetLabel: targetLabel, text: text, recordedAt: Date())
+      var recordedKey = key
+      if useCoreOutbound {
+        let targetRef = epEntityKey?.hasPrefix("ref:") == true && epEntityKey?.contains("/conversation/") == true
+          ? epEntityKey!
+          : "ref:feishu/local/conversation/\(epPrimaryId.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression))"
+        let draftPayload: [String: Any] = [
+          "project": epProject.isEmpty ? "default" : epProject,
+          "sourceRef": epPrimaryId,
+          "target": targetRef,
+          "targetKind": "dm",
+          "op": ["kind": "message.send", "target": targetRef, "text": text],
+          "knowledgeRevisions": [] as [String],
+          "audience": [] as [String],
+          "grantVersion": "pachat-mac-v2",
+          "actionKind": "message",
+          "contextScopeKey": targetRef,
+          "contextRev": boundRev,
+        ]
+        if let body = try? JSONSerialization.data(withJSONObject: draftPayload) {
+          do {
+            let draft: SuperAgentDraftRecord = try await self.api.request(["api", "drafts"], body: body, acceptCreated: true)
+            if let k = draft.intent?.idempotencyKey ?? draft.idempotencyKey {
+              recordedKey = k
+              let approvePayload: [String: Any] = [
+                "draftRevision": draft.intent?.draftRevision ?? 1,
+                "knowledgeRevisions": [] as [String],
+                "audience": [] as [String],
+                "grantVersion": "pachat-mac-v2",
+                "expectedContextRev": boundRev,
+                "acknowledgedRedLines": true,
+              ]
+              if let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) {
+                let _: SuperAgentGenericAck = try await self.api.request(["api", "intents", k, "approve"], body: aBody)
+              }
+            }
+          } catch CoreReadError.badStatus(409) {
+            self.overlay.staleReasons[epId] = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
+            self.reproject()
+            return
+          } catch {
+            // Older Core or read-only host without outbound connector falls back to local WAL receipt.
+          }
+        }
+      }
+      let receipt = DeskWalReceipt(id: "wal_\(UUID().uuidString.prefix(8))", idempotencyKey: recordedKey, episodeId: epId, targetLabel: targetLabel, text: text, recordedAt: Date())
       self.overlay.walReceipts.insert(receipt, at: 0)
       self.shieldOpen = true
       self.reproject()
@@ -1191,8 +1339,43 @@ public final class DeskStore: ObservableObject {
   func sendChiefMessage(_ raw: String) async {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
+    let historyPayload = overlay.chiefMessages.suffix(8).map {
+      ["role": $0.own ? "user" : "assistant", "content": String($0.text.prefix(1500))]
+    }
     overlay.chiefMessages.append(DeskChiefMessage(id: "cu_\(UUID().uuidString.prefix(8))", own: true, at: Date(), text: text, ref: nil))
     objectWillChange.send()
+
+    // Prefer real Super Agent Core v2 Chief loop (`POST /api/chief/ask`) when available.
+    if funnelPage != nil,
+       let reqBody = try? JSONSerialization.data(withJSONObject: [
+         "question": text,
+         "sensitivity": "normal",
+         "history": historyPayload,
+         "maxTurns": 8,
+         "timeoutMs": 45_000,
+       ] as [String: Any]) {
+      chiefThinking = true
+      defer { chiefThinking = false }
+      if let res: SuperAgentChiefAnswer = try? await api.request(["api", "chief", "ask"], body: reqBody, timeout: 60) {
+        var footers: [String] = []
+        if let tools = res.toolCalls, !tools.isEmpty {
+          footers.append("工具：" + tools.map(\.name).joined(separator: " → "))
+        }
+        if let m = res.meter {
+          let sec = String(format: "%.1fs", Double(m.elapsedMs) / 1000.0)
+          footers.append("缓存 \(m.cachedInputTokens)/\(m.inputTokens) · \(m.turns) 轮 · \(sec)")
+        }
+        if let drafts = res.draftKeys, !drafts.isEmpty {
+          footers.append("已生成 \(drafts.count) 份待审批草稿（未外发）")
+        }
+        let body = footers.isEmpty ? res.answer : "\(res.answer)\n\n[\(footers.joined(separator: " · "))]"
+        let ref = res.citations?.first ?? res.model ?? "api/chief/ask"
+        overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: body, ref: ref))
+        await refreshSuperAgent()
+        objectWillChange.send()
+        return
+      }
+    }
 
     for h in [24, 48, 72, 96] where text.contains("\(h) 小时") || text.contains("\(h)小时") {
       let target = knowledge.values.first(where: { text.contains("审批") ? $0.id.contains("审批") : $0.id.contains("聊天") }) ?? knowledge.values.first

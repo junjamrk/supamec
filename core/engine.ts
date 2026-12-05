@@ -7,6 +7,13 @@ import type { Claim } from './knowledge/select.ts'
 import type { SourceSnapshot, Watch } from './watch/decide.ts'
 import type { Capability, Clock, UserSessionConnector } from './ports.ts'
 import { ChatWorker,type ChatIntakeConfig } from './derive/chat-worker.ts'
+import { CardRouter } from './derive/card-router.ts'
+import type { ArgusBinding } from './derive/recognizers/index.ts'
+import { ChiefAgent } from './chief/agent.ts'
+import type { SensitivityLevel } from './chief/tools.ts'
+import type { ChatModelPort } from './model/aiu-gateway.ts'
+import { OutboundGate, type OutboundConnector } from './outbound/gate.ts'
+import type { Ref } from './domain.ts'
 import { SourceRunner } from './sources.ts'
 import type { BriefingSchedule } from './notifications/briefing-time.ts'
 import { scheduleBriefings } from './notifications/briefings.ts'
@@ -27,6 +34,27 @@ interface PersonalWorkerOptions {
   documentRefreshMs?: number
   /** Routed reads available only to this personal worker. */
   capabilities?: Capability[]
+  /** Tier-0 deterministic 12-recognizer bot card router (plus L3 fallback for unknown cards). */
+  cardRouter?: {
+    tenant: string
+    defaultProject?: string
+    argusBindings?: readonly ArgusBinding[]
+    observeOnly?: boolean
+    onWatchRepo?: (repo: string, atMs: number) => void
+  }
+  /** OutboundGate WAL + startup recovery for owner-approved drafts. */
+  outbound?: {
+    connector: OutboundConnector
+    approvalTtlMs?: number
+    grantVersion?: string
+  }
+  /** Built-in Phase-1 Chief interactive Q&A & drafting loop (6 MCP-isomorphic pure TS tools). */
+  chief?: {
+    model: ChatModelPort
+    defaultProject?: string
+    timeZone?: string
+    streamSensitivity?: (stream: Ref) => SensitivityLevel
+  }
   onError?: (error: unknown) => void
 }
 export interface EngineOptions {
@@ -163,9 +191,35 @@ export function createEngine(options: EngineOptions) {
         chats=new ChatWorker(store,options.clock,config.chatIntake,options.connectors,(l,version,from)=>
           sources.find(s=>s.name===l.scope.connector)?.available(l.scope.stream,l.scope.sessionOwner,version,from)===true)
       }
+      let cardRouter: CardRouter | undefined
+      if (config?.cardRouter) {
+        cardRouter = new CardRouter({
+          store,
+          owner: config.owner,
+          tenant: config.cardRouter.tenant,
+          defaultProject: config.cardRouter.defaultProject,
+          argusBindings: config.cardRouter.argusBindings,
+          observeOnly: config.cardRouter.observeOnly,
+          onWatchRepo: config.cardRouter.onWatchRepo,
+        })
+      }
+      let outboundGate: OutboundGate | undefined
+      if (config?.outbound) {
+        outboundGate = new OutboundGate({
+          store: store.outbound,
+          connector: config.outbound.connector,
+          clock: options.clock,
+          breaker: store.breaker,
+          drafts: store.personal.drafts,
+          approvalTtlMs: config.outbound.approvalTtlMs,
+          contextRevProvider: (o, scopeKey) => store.superAgent.getContextRev(o, scopeKey),
+        })
+        await outboundGate.recoverOnStartup(config.owner)
+      }
+      const chief = config?.chief ? new ChiefAgent(config.chief.model, undefined, () => options.clock.now().getTime()) : undefined
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
-          (source,member,row,at,version)=>{cards?.ingest(source,member,row,at);chats?.ingest(source,member,row,at,version)},
+          (source,member,row,at,version)=>{cards?.ingest(source,member,row,at);cardRouter?.route(row,undefined,at);chats?.ingest(source,member,row,at,version)},
           (source,member,stream,version)=>chats?.registered(source,member,stream,version),{
             withdrawn:(...args)=>chats?.withdrawn(...args),ready:(...args)=>chats?.ready(...args)}))
       if (config) {
@@ -188,7 +242,15 @@ export function createEngine(options: EngineOptions) {
           ...knowledge, canRead: (claim: Claim) => bound.permits(claim) && knowledge.canRead(claim),
         } }),
       }
-      api = createApi(store, sources, caps, options.clock, restricted, cards,chats,verifyBriefing)
+      api = createApi(store, sources, caps, options.clock, restricted, cards,chats,verifyBriefing,{
+        outboundGate,
+        cardRouter,
+        chief,
+        defaultProject: config?.chief?.defaultProject ?? config?.cardRouter?.defaultProject,
+        grantVersion: config?.outbound?.grantVersion,
+        timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
+        streamSensitivity: config?.chief?.streamSensitivity,
+      })
       await bound.start()
       await Promise.all([caps.start(), ...sources.filter(source => !source.isPrivate).map(source => source.start()), discovery ? undefined : worker?.start()])
       if (discovery) { await discovery.refresh(); await worker?.start() }

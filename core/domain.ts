@@ -143,7 +143,7 @@ export interface CardSignal {
   kind: 'notification'
   category: z.infer<typeof categorySchema>
   entityKey: Ref
-  via: { recognizer: 'card-url-v1' | 'argus.autofix-mr-card' }
+  via: { recognizer: 'card-url-v1' | 'argus.autofix-mr-card' | (string & {}) }
   occurredAt: string
 }
 const obligationBase = z.object({

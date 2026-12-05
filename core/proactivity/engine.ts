@@ -1,0 +1,282 @@
+import { DEFAULT_TIME_ZONE } from '../derive/chat-intake.ts'
+import type { GradedFunnelView } from '../derive/funnel.ts'
+import type { Obligation } from '../domain.ts'
+import type { Store } from '../storage/store.ts'
+import type { FunnelTier } from '../storage/super-agent.ts'
+
+/** Phase-1 hard ceiling: Level 0 archive, Level 1 passive ledger/L3, Level 2 notify L1 + digest. Level 4 auto-send permanently disabled. */
+export const AUTONOMY_MAX_LEVEL = 2 as const
+export type AutonomyLevel = 0 | 1 | 2 | 3 | 4
+export type ProactiveTriggerKind = 'event' | 'sla_time' | 'sor_drift' | 'review_learnings'
+
+export interface ProactivityPolicy {
+  timeZone?: string
+  /** e.g. '22:00-08:30' (supports overnight wrap). */
+  quietHours?: string
+  /** Default 10 minutes (600_000 ms) burst coalescing per groupKey. */
+  burstCooldownMs?: number
+  /** Whether P0 Oncall / critical security may break through quiet hours and deep-coding focus. Default true. */
+  allowP0Breakthrough?: boolean
+  /** Optional hook returning current foreground macOS app name (demotes non-P0 L1 to digest while deep coding). */
+  frontApp?: string
+}
+
+export interface ProactiveCandidateInput {
+  owner: string
+  trigger: ProactiveTriggerKind
+  tier: FunnelTier
+  groupKey: string
+  ref: string
+  title: string
+  isP0?: boolean
+  requestedLevel?: AutonomyLevel
+  nowMs: number
+}
+
+export type ProactiveDecision =
+  | { action: 'notify_now', level: 2, burstCount: number, mergedRefs: string[], reason: string }
+  | { action: 'coalesced', level: 2, burstCount: number, mergedRefs: string[], reason: string }
+  | { action: 'defer_to_digest', level: 1 | 2, reason: string }
+  | { action: 'drawer_only', level: 1, reason: string }
+  | { action: 'require_owner_approval', level: 3, reason: string }
+  | { action: 'silent', level: 0, reason: string }
+  | { action: 'blocked_auto_send', level: 0, reason: string }
+
+const DEFAULT_BURST_COOLDOWN_MS = 10 * 60_000
+
+const DEEP_CODING_APP_PATTERNS = [
+  /visual studio code/i,
+  /^code$/i,
+  /cursor/i,
+  /xcode/i,
+  /intellij/i,
+  /goland/i,
+  /webstorm/i,
+  /pycharm/i,
+  /clion/i,
+  /rustrover/i,
+  /android studio/i,
+  /zed/i,
+  /antigravity/i,
+  /neovim/i,
+  /\bvim\b/i,
+]
+
+export function isDeepCodingApp(frontApp?: string): boolean {
+  const trimmed = frontApp?.trim()
+  if (!trimmed) return false
+  return DEEP_CODING_APP_PATTERNS.some(re => re.test(trimmed))
+}
+
+function zonedMinuteOfDay(nowMs: number, timeZone: string): number {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  })
+  const parts = new Map(fmt.formatToParts(new Date(nowMs)).map(p => [p.type, p.value]))
+  return (Number(parts.get('hour') ?? 0) * 60) + Number(parts.get('minute') ?? 0)
+}
+
+export function isWithinQuietHours(nowMs: number, spec: string | undefined, timeZone = DEFAULT_TIME_ZONE): boolean {
+  if (!spec) return false
+  const m = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(spec.trim())
+  if (!m?.[1] || !m[2] || !m[3] || !m[4]) return false
+  const start = Number(m[1]) * 60 + Number(m[2])
+  const end = Number(m[3]) * 60 + Number(m[4])
+  if (start === end) return false
+  const cur = zonedMinuteOfDay(nowMs, timeZone)
+  return start < end ? (cur >= start && cur < end) : (cur >= start || cur < end)
+}
+
+/**
+ * Evaluates whether a proactive trigger should interrupt immediately, coalesce in a 10-min window,
+ * defer to the morning/noon/evening digest, stay folded in L3, or demand owner approval.
+ * Level 4 autonomous external sending is permanently disabled.
+ */
+export function evaluateProactiveTrigger(
+  store: Store,
+  input: ProactiveCandidateInput,
+  policy: ProactivityPolicy = {},
+): ProactiveDecision {
+  const requested = input.requestedLevel ?? (input.tier === 'L1' ? 2 : 1)
+  if (requested >= 4) {
+    return { action: 'blocked_auto_send', level: 0, reason: 'Level 4 自动外发已永久禁用' }
+  }
+  if (requested === 3) {
+    return { action: 'require_owner_approval', level: 3, reason: '外部写操作必须经 OutboundGate WAL 与本人显式审批' }
+  }
+  if (input.trigger === 'review_learnings') {
+    return { action: 'defer_to_digest', level: 2, reason: '候选学习规则每日汇总确认，绝不逐条弹窗' }
+  }
+  if (input.tier === 'L0') {
+    return { action: 'silent', level: 0, reason: 'L0 静默项（已终态/静音/重复）' }
+  }
+  if (input.tier === 'L3') {
+    return { action: 'drawer_only', level: 1, reason: 'L3 低置信度/待核项永不弹窗，仅收入折叠抽屉' }
+  }
+  if (input.tier === 'L2') {
+    return { action: 'defer_to_digest', level: 2, reason: 'L2 今日台账仅在早/午/晚简报汇总，不即时打断' }
+  }
+
+  // L1 immediate candidate: apply quiet hours, deep-coding focus demotion, and burst cooldown.
+  const tz = policy.timeZone ?? DEFAULT_TIME_ZONE
+  const allowP0 = policy.allowP0Breakthrough !== false
+  const p0Breakthrough = input.isP0 === true && allowP0
+
+  if (!p0Breakthrough && isWithinQuietHours(input.nowMs, policy.quietHours, tz)) {
+    return { action: 'defer_to_digest', level: 2, reason: `静默时段（${policy.quietHours}），非 P0 项延迟到下次简报` }
+  }
+  if (!p0Breakthrough && isDeepCodingApp(policy.frontApp)) {
+    return { action: 'defer_to_digest', level: 2, reason: `深度编码专注中（${policy.frontApp}），非 P0 项降级为简报` }
+  }
+
+  const windowMs = Math.max(1_000, Math.floor(policy.burstCooldownMs ?? DEFAULT_BURST_COOLDOWN_MS))
+  const cd = store.superAgent.checkAndRecordCooldown(input.owner, input.groupKey, input.ref, input.nowMs, windowMs)
+  if (!cd.emit) {
+    return {
+      action: 'coalesced',
+      level: 2,
+      burstCount: cd.burstCount,
+      mergedRefs: cd.mergedRefs,
+      reason: `同主题 ${Math.round(windowMs / 60_000)} 分钟冷却期内已合并第 ${cd.burstCount} 条提醒`,
+    }
+  }
+  return {
+    action: 'notify_now',
+    level: AUTONOMY_MAX_LEVEL,
+    burstCount: cd.burstCount,
+    mergedRefs: cd.mergedRefs,
+    reason: p0Breakthrough ? 'P0 紧急告警穿透提醒' : 'L1 高置信度紧急事项立即提醒',
+  }
+}
+
+export type DigestSlot = 'morning' | 'noon' | 'evening'
+
+export interface GradedDigest {
+  owner: string
+  slot: DigestSlot
+  generatedAt: string
+  timeZone: string
+  counts: GradedFunnelView['counts'] & {
+    owe_other: number
+    owed_by_other: number
+    pending_learnings: number
+    open_gaps: number
+    dead_letter_batches: number
+  }
+  sections: {
+    immediate_L1: Array<{ id: string, title: string, project: string, category: string, dueAt: string | null, reason: string }>
+    owe_other_L2: Array<{ id: string, title: string, project: string, category: string, dueAt: string | null }>
+    owed_by_other_L2: Array<{ id: string, title: string, project: string, category: string, dueAt: string | null }>
+    folded_L3_preview: Array<{ id: string, title: string, category: string, reason: string }>
+    pending_learnings: Array<{ id: string, section: string, key: string, proposedValue: string, reason: string }>
+  }
+  text: string
+}
+
+export function inferDigestSlot(nowMs: number, timeZone = DEFAULT_TIME_ZONE): DigestSlot {
+  const minute = zonedMinuteOfDay(nowMs, timeZone)
+  if (minute < 11 * 60 + 30) return 'morning'
+  if (minute < 16 * 60 + 30) return 'noon'
+  return 'evening'
+}
+
+export function buildGradedDigest<T extends Obligation & { project?: string }>(
+  store: Store,
+  owner: string,
+  now: Date,
+  funnel: GradedFunnelView<T>,
+  opts: { slot?: DigestSlot, timeZone?: string } = {},
+): GradedDigest {
+  const timeZone = opts.timeZone ?? DEFAULT_TIME_ZONE
+  const slot = opts.slot ?? inferDigestSlot(now.getTime(), timeZone)
+  const slotLabel = slot === 'morning' ? '早报' : slot === 'noon' ? '午报' : '晚报'
+
+  const immediate_L1 = funnel.L1.map(i => ({
+    id: i.id,
+    title: i.title,
+    project: i.project,
+    category: i.category,
+    dueAt: i.dueAt ?? null,
+    reason: i.reason ?? '',
+  }))
+  const owe_other_L2: GradedDigest['sections']['owe_other_L2'] = []
+  const owed_by_other_L2: GradedDigest['sections']['owed_by_other_L2'] = []
+  for (const i of funnel.L2) {
+    const dir = i.item?.direction
+    const row = { id: i.id, title: i.title, project: i.project, category: i.category, dueAt: i.dueAt ?? null }
+    if (dir === 'owed_by_other' || dir === 'waiting') owed_by_other_L2.push(row)
+    else owe_other_L2.push(row)
+  }
+  const folded_L3_preview = funnel.L3.slice(0, 5).map(i => ({
+    id: i.id,
+    title: i.title,
+    category: i.category,
+    reason: i.reason ?? '',
+  }))
+  const learnings = store.superAgent.listLearnings(owner, 'pending')
+  const openGaps = store.allGaps().length
+  const deadLetters = store.superAgent.listDeadLetters().length
+
+  const lines: string[] = [
+    `【工作大脑${slotLabel}】紧急(L1) ${immediate_L1.length} · 今日台账(L2) ${funnel.L2.length}（我欠谁 ${owe_other_L2.length} / 谁欠我 ${owed_by_other_L2.length}）· 待核抽屉(L3) ${funnel.L3.length}`,
+  ]
+  if (immediate_L1.length) {
+    lines.push('立即处理（L1）：')
+    for (const i of immediate_L1.slice(0, 8)) lines.push(`- [${i.project}] ${i.title}${i.dueAt ? `（截止 ${i.dueAt}）` : ''}`)
+  }
+  if (owe_other_L2.length) {
+    lines.push('我欠谁（L2）：')
+    for (const i of owe_other_L2.slice(0, 10)) lines.push(`- [${i.project}] ${i.title}`)
+  }
+  if (owed_by_other_L2.length) {
+    lines.push('谁欠我（L2）：')
+    for (const i of owed_by_other_L2.slice(0, 10)) lines.push(`- [${i.project}] ${i.title}`)
+  }
+  if (funnel.L3.length) {
+    lines.push(`可能要处理（L3 已折叠 ${funnel.L3.length} 条，可一键升格或静音）`)
+  }
+  if (learnings.length) {
+    lines.push(`待你确认的新记忆/偏好提议：${learnings.length} 条（Review Learnings）`)
+  }
+  if (funnel.counts.sensitivity_blocked > 0) {
+    lines.push(`隐私路由拦截：${funnel.counts.sensitivity_blocked} 条高敏/未知敏感度消息未发给外部模型`)
+  }
+  if (openGaps > 0) {
+    lines.push(`提示：当前有 ${openGaps} 个未闭合的历史消息缺口`)
+  }
+  if (deadLetters > 0) {
+    lines.push(`告警：有 ${deadLetters} 个分类失败批次已进入死信队列`)
+  }
+
+  return {
+    owner,
+    slot,
+    generatedAt: now.toISOString(),
+    timeZone,
+    counts: {
+      ...funnel.counts,
+      owe_other: owe_other_L2.length,
+      owed_by_other: owed_by_other_L2.length,
+      pending_learnings: learnings.length,
+      open_gaps: openGaps,
+      dead_letter_batches: deadLetters,
+    },
+    sections: {
+      immediate_L1,
+      owe_other_L2,
+      owed_by_other_L2,
+      folded_L3_preview,
+      pending_learnings: learnings.slice(0, 10).map(l => ({
+        id: l.id,
+        section: l.section,
+        key: l.key,
+        proposedValue: l.proposedValue,
+        reason: l.reason,
+      })),
+    },
+    text: lines.join('\n'),
+  }
+}

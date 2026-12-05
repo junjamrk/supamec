@@ -1,7 +1,8 @@
 import { responsibilityId } from './storage/responsibilities.ts'
 import { privateReadId } from './capability-evidence.ts'
 import type { Store } from './storage/store.ts'
-import type { Capabilities } from './capabilities.ts'
+import { freshnessOf, type Capabilities } from './capabilities.ts'
+import { buildFunnelView, type ConfidenceLevel, type FunnelTier, type GradedFunnelView, type UrgencyLevel } from './derive/funnel.ts'
 import { CorrectionError } from './knowledge/correction.ts'
 import type { actionRequest } from './storage/snoozes.ts'
 import type { z } from 'zod'
@@ -18,6 +19,7 @@ const week=7*86_400_000
 const open=(state:string)=>state==='pending_me' || state==='waiting_other' || state==='snoozed'
 
 type PrivateObligation=Obligation & {actionVersion?:string,owner:string,project:string,sourceTitle:{zh:string,en:string},
+  confidence?:ConfidenceLevel,urgency?:UrgencyLevel,tier?:FunnelTier,freshness?:'FRESH'|'SWR'|'EXPIRED'|'UNVERIFIED',checkedAt?:string|null,
   ignoredBy?:{rule:string,version:number,description:string,reason:'confirmed'|'new_item'}}
 export class PersonalLedger {
   private store:Store
@@ -62,15 +64,85 @@ export class PersonalLedger {
     return metadata && {...metadata,obligationId,ref,owner,project:row.project,entity:row.entity,capability:row.capability,
       transitionAt:Date.parse(event.occurredAt),observedAt:proof.observedAt,checkedAt:proof.checkedAt,fields:proof.fields}
   }
-  /** Shows an item as ignored once an owner rule has recorded an effect for it. The effect outlives the rule. */
-  private ignore(owner:string,item:PrivateObligation,now:Date):PrivateObligation {
-    const effect=this.store.personal.rules.apply(owner,ruleItem(item as RuleSubject),now.getTime())
+  /**
+   * Pure read-only check of recorded owner-rule effects (zero DB writes on GET!).
+   * New items receive their rule effect on write (`Store` Responsibilities callback, `ChatWorker` save, `activateRule`).
+   */
+  private ignore(owner:string,item:PrivateObligation):PrivateObligation {
+    const effect=this.store.personal.rules.effect(owner,item.id)
     if(!effect)return item
     const {until:_until,resumeState:_resume,undoUntil:_undo,...rest}=item as PrivateObligation & {undoUntil?:string,until?:unknown,resumeState?:unknown}
     const entry={state:'ignored' as const,occurredAt:new Date(effect.at).toISOString(),reason:'本人规则「'+effect.description+'」忽略了这项。',
       reasonEn:'Ignored by your rule: '+effect.description,evidence:[{kind:'manual' as const,ref:'rule/'+effect.ruleId+'@'+effect.ruleVersion}]}
     const history=[...item.history,entry].sort((a,b)=>Date.parse(a.occurredAt)-Date.parse(b.occurredAt))
     return {...rest,state:'ignored',history,ignoredBy:{rule:effect.ruleId,version:effect.ruleVersion,description:effect.description,reason:effect.reason}} as unknown as PrivateObligation
+  }
+  /** Pure-read materialized ledger & L0–L3 graded funnel backed strictly by local SQLite (zero live SoR/IM RPCs, zero writes). */
+  readMaterialized(owner:string,now:Date,completedSince?:number):{
+    groups:{snoozed:PrivateObligation[],pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]},
+    ignored:PrivateObligation[],
+    funnel:GradedFunnelView<PrivateObligation>,
+    lastCheckedAt:string|null,
+  } {
+    const midnight=new Date(now); midnight.setHours(0,0,0,0)
+    const start=completedSince===undefined ? midnight.toISOString() : new Date(completedSince).toISOString()
+    const nowMs=now.getTime()
+    const groups:{snoozed:PrivateObligation[],pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
+      {snoozed:[],pending_me:[],waiting_other:[],done_today:[],life:[]}
+    const ignored:PrivateObligation[]=[]
+    const allObligations:PrivateObligation[]=[]
+    let latestCheckedMs=0
+
+    for(const row of this.store.responsibilities.candidates(owner,start)){
+      const presented=this.present(owner,row,now)
+      if(!presented)continue
+      const proof=this.store.evidence(row.readId)
+      const entity=this.store.entity(row.entity)
+      const checkedMs=proof?.checkedAt ?? (entity ? Date.parse(entity.last_confirmed_at) : 0)
+      if(checkedMs>latestCheckedMs)latestCheckedMs=checkedMs
+      const freshness=entity ? freshnessOf({last_confirmed_at:entity.last_confirmed_at,freshness:entity.observation.freshness},now) : 'UNVERIFIED'
+      const enriched:PrivateObligation={
+        ...presented,
+        freshness,
+        checkedAt:checkedMs?new Date(checkedMs).toISOString():null,
+      }
+      const item=this.ignore(owner,enriched)
+      allObligations.push(item)
+      if(item.state==='ignored')ignored.push(item)
+      else if(item.state==='snoozed')groups.snoozed.push(item)
+      else if(item.category==='life')groups.life.push(item)
+      else if(item.state==='done')groups.done_today.push(item)
+      else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)
+    }
+
+    if(this.chats){
+      for(const row of this.chats.readCached(owner)){
+        const muted=row.streams.some(stream=>!!this.store.superAgent.isMuted(owner,{stream}))
+          || !!this.store.superAgent.isMuted(owner,{sender:row.counterparty?.ref})
+        if(muted)continue
+        const enriched:PrivateObligation={...row,freshness:'UNVERIFIED',checkedAt:null}
+        const item=this.ignore(owner,enriched)
+        if(item.state==='done' && item.history.at(-1)!.occurredAt<start)continue
+        allObligations.push(item)
+        if(item.state==='ignored')ignored.push(item)
+        else if(item.state==='snoozed')groups.snoozed.push(item)
+        else if(item.category==='life')groups.life.push(item)
+        else if(item.state==='done')groups.done_today.push(item)
+        else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)
+      }
+    }
+
+    const candidates=this.store.superAgent.listCandidates(owner).filter(c=>{
+      if(c.state!=='open' && c.state!=='promoted')return false
+      return !this.store.superAgent.isMuted(owner,{
+        stream:c.stream,
+        ...(c.sender?{sender:c.sender}:{}),
+        ...(c.template?{template:c.template}:{}),
+      })
+    })
+    const stats=this.store.superAgent.observeStats(owner)
+    const funnel=buildFunnelView(allObligations,candidates,nowMs,stats.sensitivityBlocked)
+    return {groups,ignored,funnel,lastCheckedAt:latestCheckedMs?new Date(latestCheckedMs).toISOString():null}
   }
   /** Items for a dry run or activation: what the owner can see now, plus every known ID of the project for the baseline. */
   private async ruleScope(owner:string,now:Date,project?:string) {
@@ -89,12 +161,22 @@ export class PersonalLedger {
     return {visible,labels,items,incomplete:view.verificationIncomplete,project}
   }
   async ruleProposal(owner:string,id:string,clock:()=>Date) {
-    const scope=await this.ruleScope(owner,clock())
-    const origin=scope.visible.find(i=>i.id===id)
+    const now=clock()
+    const mat=this.readMaterialized(owner,now,now.getTime()-week)
+    const matVisible=[...Object.values(mat.groups).flat(),...mat.ignored]
+    let visible=matVisible
+    let origin=visible.find(i=>i.id===id)
+    if(!origin){
+      const scope=await this.ruleScope(owner,now)
+      visible=scope.visible
+      origin=visible.find(i=>i.id===id)
+    }
     if(!origin || !open(origin.state))throw new CorrectionError(404,'Not found')
-    const similar=scope.visible.filter(i=>i.id!==id && i.project===origin.project).map(i=>ruleItem(i as RuleSubject).facts)
+    const labels=new RuleLabels()
+    for(const item of visible)labels.add(item as RuleSubject)
+    const similar=visible.filter(i=>i.id!==id && i.project===origin.project).map(i=>ruleItem(i as RuleSubject).facts)
     const {conditions}=propose(ruleItem(origin as RuleSubject).facts,similar)
-    return {origin:id,project:origin.project,conditions:conditions.map(c=>({leaf:c.leaf,selected:c.selected,label:describe(c.leaf,scope.labels.label)}))}
+    return {origin:id,project:origin.project,conditions:conditions.map(c=>({leaf:c.leaf,selected:c.selected,label:describe(c.leaf,labels.label)}))}
   }
   async dryRunRule(owner:string,input:{origin:string,predicate?:unknown},clock:()=>Date) {
     const now=clock(), scope=await this.ruleScope(owner,now)
@@ -208,7 +290,7 @@ export class PersonalLedger {
     for(let i=0;i<rows.length;i+=3){
       for(const found of await Promise.all(rows.slice(i,i+3).map(verify))){
         if(!found)continue
-        const item=this.ignore(owner,found,now)
+        const item=this.ignore(owner,found)
         if (id) detail=item
         else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)
@@ -221,7 +303,7 @@ export class PersonalLedger {
       const chat=await this.chats.read(owner,id)
       verificationIncomplete ||= chat.incomplete
       for(const row of chat.rows){
-        const item=this.ignore(owner,row,now)
+        const item=this.ignore(owner,row)
         if(id)detail=item
         else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)

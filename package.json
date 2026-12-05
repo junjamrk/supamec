@@ -15,6 +15,8 @@
     "core:personal-fixture": "node core/tools/personal-fixture.ts",
     "core:personal": "node core/tools/approvals.ts",
     "core:approvals": "node core/tools/approvals.ts",
+    "core:start": "node core/main.ts",
+    "core:eval": "node core/tools/eval/funnel-eval.ts",
     "core:test": "node --test 'core/test/**/*.test.ts'",
     "build:web": "tsc -p tsconfig.web.json && vite build",
     "build": "tsc -p tsconfig.json && node engine/scripts/render-launchagent.mjs --no-mkdir",
@@ -29,7 +31,7 @@
     "test:ear": "python3 -m unittest discover -s ear/tests -v",
     "test:scripts": "python3 -m unittest discover -s engine/scripts -v",
     "build:mac": "swift build --package-path mac",
-    "test:all": "npm run typecheck && npm test && npm run test:scripts && npm run test:ear && npm run build:mac"
+    "test:all": "npm run core:typecheck && npm run core:test && npm run typecheck && npm test && npm run test:scripts && npm run test:ear && npm run build:mac"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.112",

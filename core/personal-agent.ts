@@ -46,7 +46,16 @@ export interface CheckedWatchSource {
   canDeliver(watch: Watch, evidence: SourceSnapshot): Promise<boolean>
 }
 export interface DecisionInputs { claims: readonly Claim[], observation: SourceSnapshot | null }
+export interface KnowledgeConflictEvent {
+  owner: string
+  project: string
+  subject: string
+  claims: readonly Claim[] | null
+  at: number
+}
+
 const sourceRetryMs = 300_000
+const watchReadConcurrency = 4
 
 /** Coordinates the host-verified personal sources in the same transaction domain as the archive. */
 export class PersonalAgent {
@@ -57,6 +66,7 @@ export class PersonalAgent {
   readonly rules: IgnoreRules
   readonly inbox: OwnerInbox
   private listeners = new Set<() => void>()
+  private conflictListener?: (event: KnowledgeConflictEvent) => void
   private db: DatabaseSync
   constructor(db: DatabaseSync) {
     this.db = db
@@ -66,6 +76,14 @@ export class PersonalAgent {
     this.watches = new WatchRepository(db)
     this.inbox = new OwnerInbox(db)
     this.drafts = new DraftRepository(db)
+  }
+  setConflictListener(listener: ((event: KnowledgeConflictEvent) => void) | undefined) {
+    this.conflictListener = listener
+  }
+  private reportConflict(owner: string, project: string, subject: string, at: number, validAt = at) {
+    if (!this.conflictListener) return
+    const conflict = this.knowledge.detectConflict({ owner, reader: owner, project, subject, asOf: at, validAt })
+    this.conflictListener({ owner, project, subject, claims: conflict, at })
   }
   onWorkCommitted(listener: () => void) {
     this.listeners.add(listener)
@@ -97,6 +115,7 @@ export class PersonalAgent {
             this.watches.enqueue(id, 'knowledge-boundary/'+boundary, at, 'correction')
           }
         }
+        this.reportConflict(owner, project, subject, at, boundary)
         this.db.prepare('DELETE FROM knowledge_boundaries WHERE owner=? AND project=? AND subject=? AND boundary_at=?')
           .run(owner,project,subject,boundary)
       }
@@ -148,6 +167,7 @@ export class PersonalAgent {
           this.watches.enqueue(id, revisionRef(saved.claim), at, 'correction')
           impact.watches.push(id)
         }
+        this.reportConflict(input.owner, input.project, input.subject, at, at)
       }
       if (saved.added) this.notify()
       return { ...saved, impact }
@@ -276,56 +296,89 @@ export class PersonalAgent {
   async run(owner: string, at: number, policy: PersonalPolicy, now: () => number = () => at, source?: CheckedWatchSource) {
     const verifiedForDelivery = new Set<number>()
     this.activateBoundaries(owner, at)
+    type ReadyJob = ReturnType<WatchRepository['ready']>[number]
+    const readyJobs: Array<{ job: ReadyJob, watch: Watch }> = []
     for (const job of this.watches.ready(at)) {
       const watch = this.watch(job.watchId)
-      if (!watch || watch.owner !== owner) continue
-      let read: SourceSnapshot | null = null
-      const managed=watch.cardBinding || watch.discoveryBinding || watch.chatBinding
-      if (managed || job.kind === 'due' || job.kind === 'verify') {
-        try {
-          read = managed ? await source?.read(watch) ?? null : await policy.readSource(watch, at)
-        } catch { /* An unavailable source remains eligible for bounded retry. */ }
-        at = Math.max(at,now())
-        this.activateBoundaries(owner,at)
-        if (read && (read.owner !== owner || read.project !== watch.project || read.entity !== watch.entity ||
-          read.recordedAt > at || read.checkedAt === null || read.checkedAt < job.at || read.checkedAt > at)) read = null
-        if (watch.chatBinding && read) {
-          const proposed=decideWatch(watch,this.input(watch,at,policy,this.claims(watch,at,policy),read),job)
-          if (proposed.choice==='remind_owner') {
-            try { if(!await source?.canDeliver(watch,read))read=null } catch { read=null }
-            at=Math.max(at,now());this.activateBoundaries(owner,at)
-          }
+      if (watch && watch.owner === owner) readyJobs.push({ job, watch })
+    }
+
+    // Group into waves where each wave contains at most `watchReadConcurrency` distinct watches
+    // (same watchId remains strictly serial; independent watches read concurrently).
+    const waves: Array<Array<{ job: ReturnType<WatchRepository['ready']>[number], watch: Watch }>> = []
+    for (const entry of readyJobs) {
+      let placed = false
+      for (const wave of waves) {
+        if (wave.length < watchReadConcurrency && !wave.some(w => w.watch.id === entry.watch.id)) {
+          wave.push(entry)
+          placed = true
+          break
         }
       }
-      this.write(() => {
-        // Re-read scoped knowledge after the asynchronous lookup. The queue generation is checked inside commit.
-        const claims = this.claims(watch, at, policy)
-        const observation = managed ? read : read ?? this.latest(watch, at)
-        const result = this.watches.commit(job, this.input(watch, at, policy, claims, observation))
-        if (!result) return
-        if (read) this.persistSnapshot(read)
-        if (managed && read && result.choice === 'remind_owner') verifiedForDelivery.add(result.id)
-        // Trace the actual inputs read by the policy. A closed observation may end the Watch without consuming any claim.
-        const trace: DecisionInputs = { claims: claims.filter(c => result.knowledgeRefs.includes(revisionRef(c))), observation }
-        this.db.prepare('INSERT INTO decision_inputs VALUES(?,?,?)').run(result.id,owner,JSON.stringify(trace))
-      })
+      if (!placed) waves.push([entry])
     }
-    at = Math.max(at,now())
-    this.activateBoundaries(owner,at)
+
+    for (const wave of waves) {
+      const waveStart = at
+      const fetched = await Promise.all(wave.map(async ({ job, watch }) => {
+        let read: SourceSnapshot | null = null
+        const managed = !!(watch.cardBinding || watch.discoveryBinding || watch.chatBinding)
+        if (managed || job.kind === 'due' || job.kind === 'verify') {
+          try {
+            read = managed ? await source?.read(watch) ?? null : await policy.readSource(watch, waveStart)
+          } catch { /* An unavailable source remains eligible for bounded retry. */ }
+          const checkAt = Math.max(waveStart, now())
+          if (read && (read.owner !== owner || read.project !== watch.project || read.entity !== watch.entity ||
+            read.recordedAt > checkAt || read.checkedAt === null || read.checkedAt < job.at || read.checkedAt > checkAt)) {
+            read = null
+          }
+          if (watch.chatBinding && read) {
+            this.activateBoundaries(owner, checkAt)
+            const proposed = decideWatch(watch, this.input(watch, checkAt, policy, this.claims(watch, checkAt, policy), read), job)
+            if (proposed.choice === 'remind_owner') {
+              try {
+                if (await source?.canDeliver(watch, read) !== true) read = null
+              } catch { read = null }
+            }
+          }
+        }
+        return { job, watch, managed, read }
+      }))
+      at = Math.max(at, now())
+      this.activateBoundaries(owner, at)
+      for (const { job, watch, managed, read } of fetched) {
+        this.write(() => {
+          // Re-read scoped knowledge after the asynchronous lookup. The queue generation is checked inside commit.
+          const claims = this.claims(watch, at, policy)
+          const observation = managed ? read : read ?? this.latest(watch, at)
+          const result = this.watches.commit(job, this.input(watch, at, policy, claims, observation))
+          if (!result) return
+          if (read) this.persistSnapshot(read)
+          if (managed && read && result.choice === 'remind_owner') {
+            verifiedForDelivery.add(result.id)
+          }
+          // Trace the actual inputs read by the policy. A closed observation may end the Watch without consuming any claim.
+          const trace: DecisionInputs = { claims: claims.filter(c => result.knowledgeRefs.includes(revisionRef(c))), observation }
+          this.db.prepare('INSERT INTO decision_inputs VALUES(?,?,?)').run(result.id, owner, JSON.stringify(trace))
+        })
+      }
+    }
+    at = Math.max(at, now())
+    this.activateBoundaries(owner, at)
     for (const task of this.watches.pendingOwnerNotifications()) {
       if (task.owner !== owner) continue
       const managed = this.watch(task.watchId)
       if (managed?.cardBinding || managed?.discoveryBinding || managed?.chatBinding) {
         let authorized = false
-        const evidence = this.trace(task.decisionId,owner)?.observation
+        const evidence = this.trace(task.decisionId, owner)?.observation
         if (verifiedForDelivery.has(task.decisionId) && evidence) {
-          try { authorized = await source?.canDeliver(managed,evidence) === true } catch { /* Retry with a fresh source read. */ }
+          try { authorized = await source?.canDeliver(managed, evidence) === true } catch { /* Retry with a fresh source read. */ }
         }
-        at = Math.max(at,now())
-        this.activateBoundaries(owner,at)
+        at = Math.max(at, now())
+        this.activateBoundaries(owner, at)
         if (!authorized) {
           const retryAt = verifiedForDelivery.has(task.decisionId) ? at + sourceRetryMs : at
-          if (this.watches.enqueue(managed.id,'delivery-recheck/'+task.decisionId,at,'change',retryAt)) this.notify()
+          if (this.watches.enqueue(managed.id, 'delivery-recheck/' + task.decisionId, at, 'change', retryAt)) this.notify()
           continue
         }
       }

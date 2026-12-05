@@ -144,8 +144,9 @@ public final class CoreReadClient {
     return request
   }
 
-  func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) async throws -> T {
-    let request = try makeRequest(segments, query: query, body: body)
+  func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil, timeout: TimeInterval? = nil, acceptCreated: Bool = false) async throws -> T {
+    var request = try makeRequest(segments, query: query, body: body)
+    if let timeout { request.timeoutInterval = timeout }
     let data: Data
     let response: URLResponse
     do { (data, response) = try await session.data(for: request) }
@@ -159,14 +160,15 @@ public final class CoreReadClient {
       let scope = detail["scope"].flatMap { $0.range(of:"^im:[a-z_.:]{1,100}$",options:.regularExpression) != nil ? $0 : nil }
       throw CoreReadError.chatAccess(scope)
     }
-    try validate(response)
+    try validate(response, acceptCreated: acceptCreated)
     do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreReadError.badResponse }
   }
 
-  private func validate(_ response: URLResponse) throws {
+  private func validate(_ response: URLResponse, acceptCreated: Bool = false) throws {
     guard let http = response as? HTTPURLResponse else { throw CoreReadError.badResponse }
     switch http.statusCode {
     case 200: break
+    case 201 where acceptCreated: break
     case 401, 403: throw CoreReadError.forbidden
     case 404: throw CoreReadError.missing
     default: throw CoreReadError.badStatus(http.statusCode)

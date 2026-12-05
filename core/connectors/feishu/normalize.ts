@@ -115,6 +115,26 @@ function textWithMentions(body: string, mentions: unknown, ctx: FeishuContext): 
   return { type: 'text', spans }
 }
 
+function calendarCardBlock(data: Row, summary: string): Block {
+  const calRaw = typeof data.calendar === 'string' ? payload(data.calendar) : record(data.calendar)
+  const titleObj = record(calRaw.title)
+  const titleElems = record(titleObj.elements)
+  const titleProp = record(record(titleElems.title).property)
+  const title = displayText(titleProp.content) || displayText(data.title) || summary.replace(/^\[日历\]\s*/u, '').split('{', 1)[0]!.trim() || '日程通知'
+  const contents = record(calRaw.contents)
+  const elems = record(contents.elements)
+  const body: Block[] = []
+  const seen = new Set<string>()
+  for (const val of Object.values(elems)) {
+    const content = displayText(record(record(val).property).content).trim()
+    if (content && content !== title && !seen.has(content)) {
+      seen.add(content)
+      body.push(textBlock(content))
+    }
+  }
+  return { type: 'card', title, fields: [], links: [], body: body.slice(0, 12) }
+}
+
 function contentBlocks(row: Row, kind: string, ctx: FeishuContext, message: Ref): Block[] {
   const structured = payload(row.content_data)
   const data = Object.keys(structured).length ? structured : payload(row.content)
@@ -145,6 +165,8 @@ function contentBlocks(row: Row, kind: string, ctx: FeishuContext, message: Ref)
       const count = feishuId(data.count) ?? (children.length ? String(children.length) : '')
       return blocks.length ? blocks : [{ type: 'system', text: count ? '[合并转发 ' + count + ' 条]' : '[合并转发]' }]
     }
+    case 'CALENDAR': case 'GENERAL_CALENDAR':
+      return [calendarCardBlock(data, summary)]
     case 'SHARE_CALENDAR_EVENT': {
       const fields = []
       if (displayText(data.start_time)) fields.push({ label: '时间', value: text(data.start_time) })
@@ -180,7 +202,13 @@ export function normalizeFeishuRow(input: unknown, ctx: FeishuContext): Change {
   }
   const forwardedFrom=!recalled && forwardedMessage(row,ctx.tenant)
   const isSelf = sender === ctx.ownerId
-  const isBot = !isSelf && (type === 'SYSTEM' || row.sender_type === 'bot' || ctx.botIds?.has(sender) ||
+  const botIdMatch = type === 'CARD' && typeof row.content_data === 'string'
+    ? /"botId"\s*:\s*"?(\d+)"?/u.exec(row.content_data)
+    : null
+  // Only mark CARD as bot-authored when botId is absent-neutral? No: match sender so human-forwarded bot cards stay human!
+  const hasBotCardMeta = Boolean(botIdMatch?.[1] && botIdMatch[1] === sender)
+  const isBot = !isSelf && (type === 'SYSTEM' || type === 'CALENDAR' || type === 'GENERAL_CALENDAR' || hasBotCardMeta ||
+    row.sender_type === 'bot' || ctx.botIds?.has(sender) ||
     /(?:机器人|Bot|助手)$/iu.test(text(row.sender_name)))
   return { id, stream: feishuRef(ctx, 'conversation', chat), author: feishuRef(ctx, 'participant', sender),
     isSelf, authorKind: isBot ? 'bot' : 'human', kind: recalled ? 'message.recalled' : 'message.created',

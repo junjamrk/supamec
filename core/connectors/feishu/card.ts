@@ -54,6 +54,23 @@ function visibleText(spans: Span[]): string {
   return spans.map(span => span.type === 'text' ? span.text : span.label).join('')
 }
 
+function shouldPreferFallback(node: Obj, p: Obj): boolean {
+  const fb = object(node.fallback)
+  if (!fb) return false
+  // Old-client upgrade placeholders ("Upgrade to the latest app version...") must not hide real Card V2 content.
+  if (fb.tag === 'fallback_text') {
+    const hasOwn = list(p.elements).length > 0
+      || list(p.columns).length > 0
+      || p.text != null
+      || p.content != null
+      || p.multi_url != null
+      || list(p.behaviors).length > 0
+      || list(p.actions).length > 0
+    if (hasOwn) return false
+  }
+  return true
+}
+
 function inline(value: unknown, context: Context, depth = 0): Span[] {
   if (depth > 64) return []
   if (typeof value === 'string') return markdownSpans(value)
@@ -61,7 +78,7 @@ function inline(value: unknown, context: Context, depth = 0): Span[] {
   if (!node) return []
   const p = object(node.property) ?? node
   const next = (child: unknown) => inline(child, context, depth + 1)
-  if (node.fallback) return next(node.fallback)
+  if (shouldPreferFallback(node, p)) return next(node.fallback)
   if (node.tag === 'br') return [{ type: 'text', text: '\n' }]
   if (node.tag === 'a' || node.tag === 'link') {
     const label = visibleText(next(p.content ?? p.text)) || '查看链接'
@@ -84,7 +101,7 @@ function readCard(value: unknown): Obj | undefined {
     try { return object(JSON.parse(input)) } catch { return undefined }
   }
   const visual = (node: Obj | undefined) =>
-    node && (object(node.header) || object(node.body) || Array.isArray(node.elements)) ? node : undefined
+    node && (object(node.header) || object(node.newBody) || object(node.body) || Array.isArray(node.elements)) ? node : undefined
   const root = parse(value)
   // The SDK stores the visual card in one jsonCard envelope. Sibling action metadata is opaque.
   return visual(root) ?? visual(parse(root?.jsonCard))
@@ -184,7 +201,7 @@ export function normalizeFeishuCard(
     if (!node || depth > 64) return
     const p = object(node.property) ?? node
     const descend = (child: unknown) => visit(child, depth + 1)
-    if (node.fallback) { descend(node.fallback); return }
+    if (shouldPreferFallback(node, p)) { descend(node.fallback); return }
     switch (node.tag) {
       case 'div':
         paragraph(p.text)
@@ -226,6 +243,18 @@ export function normalizeFeishuCard(
         break
       }
       default:
+        // Collect explicit open_url destinations on interactive containers / link wrappers without touching callbacks.
+        if (node.tag === 'interactive_container') {
+          for (const item of [...list(p.behaviors), ...list(p.actions)]) {
+            const action = object(item)
+            if (action?.type === 'open_url') {
+              const url = bestUrl(action.action) ?? bestUrl(action.open_url) ?? bestUrl(action)
+              if (url) addLink(title, url)
+            }
+          }
+          const directUrl = bestUrl(p.multi_url) ?? bestUrl(p.url)
+          if (directUrl) addLink(title, directUrl)
+        }
         // Traverse visual children only. Callback parameters are opaque.
         for (const child of [...list(p.columns), ...list(p.elements)]) descend(child)
     }
@@ -233,7 +262,11 @@ export function normalizeFeishuCard(
 
   paragraph(headerProps?.subtitle)
   if (root) {
-    for (const element of list(object(root.body)?.elements ?? root.elements)) visit(element)
+    const newBodyObj = object(root.newBody)
+    const newBodyElements = list(object(newBodyObj?.property)?.elements ?? newBodyObj?.elements)
+    const bodyElements = list(object(root.body)?.elements ?? root.elements)
+    const elements = newBodyElements.length > 0 ? newBodyElements : bodyElements
+    for (const element of elements) visit(element)
   } else {
     const candidate = typeof row.content_data === 'string' ? row.content_data : ''
     const archival = candidate || raw

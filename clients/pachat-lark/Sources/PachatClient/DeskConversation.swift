@@ -105,6 +105,8 @@ public struct PersonalDeskConversation: View {
               Rectangle().fill(Theme.line).frame(width: 1)
               detailPane
             }
+          } else if desk.subView == .funnel {
+            DeskFunnelView(desk: desk)
           } else {
             DeskCanvasView(
               desk: desk,
@@ -191,9 +193,13 @@ public struct PersonalDeskConversation: View {
       }
       Spacer(minLength: 8)
 
-      // Secondary switcher inside 幕僚台: 队列 | 空间画布
+      // Secondary switcher inside 幕僚台: 队列 | L0–L3 漏斗 | 空间画布
       HStack(spacing: 2) {
         subSwitchButton("队列", active: desk.subView == .queue) { desk.subView = .queue }
+        subSwitchButton(
+          desk.funnelL1Count > 0 ? "L0–L3 漏斗 (\(desk.funnelL1Count))" : "L0–L3 漏斗",
+          active: desk.subView == .funnel
+        ) { desk.subView = .funnel }
         subSwitchButton("空间画布", active: desk.subView == .canvas) { desk.subView = .canvas }
       }
       .padding(3)

@@ -16,6 +16,7 @@ import type { Clock } from './clock.ts'
 import { MessageContextAPI } from './message-context-api.ts'
 import type { CardSource } from './watch/card-source.ts'
 import { InboxEvents } from './notifications/events.ts'
+import { handleSuperAgentRoute, type SuperAgentApiDeps } from './super-agent-api.ts'
 
 class BadRequest extends Error {}
 function decode(part: string) {
@@ -32,9 +33,11 @@ function frame(event: ApiEvent) {
 }
 
 export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker,
-  verifyBriefing?:(id:number)=>ReturnType<PersonalAgent["checkDigest"]>) {
+  verifyBriefing?:(id:number)=>ReturnType<PersonalAgent["checkDigest"]>,
+  superAgent?: Omit<SuperAgentApiDeps, 'store' | 'clock' | 'caps' | 'ledger'>) {
   const ledger=personal && new PersonalLedger(store,caps,cards?.replies,chats)
   const messages = personal && new MessageContextAPI(store,personal,cards,chats)
+  const superDeps: SuperAgentApiDeps = { store, clock, caps, ledger, ...superAgent }
   const checkBriefing=async(id:number)=>{
     try {
       if(!await messages?.decisionView(id))return
@@ -50,6 +53,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const path = url.pathname.split('/').map(decode)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
     if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger,readBriefings)) return
+    if (await handleSuperAgentRoute(req, res, path, url, personal, superDeps)) return
     if (store.privateArchive() && !(req.method === 'GET' && url.pathname === '/api/health')) {
       return json(res, schema.error, { error: 'Not found' }, 404)
     }

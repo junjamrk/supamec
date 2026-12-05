@@ -98,7 +98,9 @@ it('validates scoped human anchors, excludes redirected group replies and resolv
     const ack={...self,text}
     assert.equal(accepted(scope,'a','model','group',[l,ack],[],[],[verdict(l,'request','核对周报'),verdict(ack,'resolution',text,l.id)]).length,1)
   }
-  assert.equal(accepted(scope,'a','model','group',[l],[],[],[verdict(l,'request','不存在的引文')]).length,0)
+  // Paraphrased summary is accepted when quote is grounded verbatim; hallucinated quote is rejected.
+  assert.equal(accepted(scope,'a','model','group',[l],[],[],[verdict(l,'request','整理并核对本周周报')]).length,1)
+  assert.equal(accepted(scope,'a','model','group',[l],[],[],[{...verdict(l,'request','核对周报'),quote:'不存在的引文'}]).length,0)
   const wrong={...l,id:msg('15'),replyTo:l.id,text:'已核对周报'}
   assert.equal(accepted(scope,'a','model','group',[l,wrong],[],[],[verdict(l,'request','核对周报'),verdict(wrong,'resolution','已核对周报',l.id)]).length,1)
 })

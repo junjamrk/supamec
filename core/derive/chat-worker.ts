@@ -10,10 +10,24 @@ import type { Clock,ModelPort,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { ReplyBinding } from '../storage/reply-waits.ts'
 import type { SavedChatSignal } from '../storage/chat-intake.ts'
-import { accepted,chatEntity,digest,directed,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
+import { accepted,chatEntity,chatPromptVersion,digest,intakeEligibility,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope,type ChatVerdict } from './chat-intake.ts'
+import { ModelFailure } from '../model/structured.ts'
 import { ruleItem } from '../rules/facts.ts'
 
-export interface ChatIntakeConfig {scopes:ChatScope[],model:ModelPort}
+export interface ChatBatchErrorEvent {
+  scope: string
+  version: string
+  events: Ref[]
+  attempts: number
+  dead: boolean
+  error: string
+}
+export interface ChatIntakeConfig {
+  scopes: ChatScope[]
+  model: ModelPort
+  maxBatchRetries?: number
+  onBatchError?: (event: ChatBatchErrorEvent) => void
+}
 type Lane=ChatLane
 type Access=ChatAccess
 export const chatAgreement='chat-request-deadline'
@@ -27,7 +41,9 @@ export class ChatWorker {
   private lanes:Lane[]
   private versions=new Map<string,string>()
   private cross:CrossRoomChats
-  private deliveryGuard?:{watch:string,current:()=>boolean}
+  private deliveryGuards=new Map<string,()=>boolean>()
+  private maxBatchRetries:number
+  private onBatchError?:(event:ChatBatchErrorEvent)=>void
   private replies:ChatReplies
   private cancel?:()=>void
   private running?:Promise<void>
@@ -38,6 +54,8 @@ export class ChatWorker {
     this.available=available
     this.replies=new ChatReplies(store)
     this.store=store;this.clock=clock;this.model=config.model
+    this.maxBatchRetries=Math.max(1,Math.floor(config.maxBatchRetries ?? 3))
+    this.onBatchError=config.onBatchError
     this.lanes=config.scopes.map(scope=>{
       const client=connectors[scope.connector]
       if(!client?.confirmMessages || !client.conversation)throw Error('Chat intake requires verifiable account history')
@@ -64,7 +82,7 @@ export class ChatWorker {
   }
   private enroll(l:Lane,version:string,saved:SavedChatSignal,changed:boolean) {
     const {signal,root}=saved
-    if(!l.scope.reminders || signal.kind==='life')return
+    if(!l.scope.reminders || l.scope.observeOnly || signal.kind==='life' || signal.tier==='L3')return
     const id=watchId(l,version,signal.item),at=this.clock.now().getTime()
     if(!this.store.personal.watch(id)) {
       if(root!==signal.anchor || !['request','commitment','waiting'].includes(signal.kind))return
@@ -143,7 +161,7 @@ export class ChatWorker {
     const checked=access?.version===b.version && await this.checkedItem(l,access,b.item,verifyInterval)
     if(!checked || checked.item.anchor!==watch.goalRef)return null
     const {item}=checked
-    if(verifyInterval)this.deliveryGuard={watch:watch.id,current:checked.current}
+    if(verifyInterval)this.deliveryGuards.set(watch.id,checked.current)
     const messages=item.data.evidence.map(e=>e.ref),last=messages.at(-1)!,at=this.clock.now().getTime()
     return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:item.data.conclusion,ref:last,sourceMessages:messages,
       checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,
@@ -195,10 +213,10 @@ export class ChatWorker {
     const bound=this.binding(watch)
     if(!bound || typeof prior.measures.start!=='number')return false
     const {l,b}=bound
-    const guard=this.deliveryGuard
-    this.deliveryGuard=undefined
+    const guard=this.deliveryGuards.get(watch.id)
+    this.deliveryGuards.delete(watch.id)
     return this.available(l,b.version,new Date(prior.measures.start).toISOString()) && !this.store.chats.hasUnclassified(l.key,b.version) &&
-      guard?.watch===watch.id && guard.current() && prior.sourceMessages?.every(ref=>!!this.store.archive.forAccount(ref as Ref,l.scope))===true
+      !!guard && guard() && prior.sourceMessages?.every(ref=>!!this.store.archive.forAccount(ref as Ref,l.scope))===true
   }
   async canDeliver(watch:Watch,previous:SourceSnapshot) {
     const current=await this.observation(watch,true)
@@ -212,6 +230,13 @@ export class ChatWorker {
       const root=row.forwardedFrom ?? (row.replyTo && this.store.archive.forAccount(row.replyTo,l.scope)?.forwardedFrom)
       const roots=root?[root]:row.replyTo?this.store.links.origins(row.replyTo):[]
       for(const original of roots)this.signalOrigin(l,original,version,'cross-message/'+row.id,received)
+      this.store.superAgent.bumpContextRev(l.scope.owner,l.scope.stream,row.id,received)
+      const threadRefs=unique([...(row.replyTo?[row.replyTo]:[]),...(row.thread?[row.thread]:[])])
+      for(const ref of threadRefs){
+        for(const itemId of this.store.chats.affected(l.key,version,ref)){
+          this.store.superAgent.bumpContextRev(l.scope.owner,chatEntity(itemId),row.id,received)
+        }
+      }
       const entry=line(row)
       if(!entry)return
       this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
@@ -284,6 +309,30 @@ export class ChatWorker {
     const result=cross.length?this.project(l,saved,visible,cross):base
     for(const [id,item] of result)if(this.isLinked(l,access.version,item.anchor))result.delete(id)
     return result
+  }
+  /** Pure-read materialized projection from local SQLite archive (zero live connector calls). */
+  readCached(owner:string) {
+    const rows:ReturnType<ChatWorker['present']>[]=[]
+    for(const l of this.lanes.filter(l=>l.scope.owner===owner)){
+      const version=this.versions.get(l.key)
+      if(!version)continue
+      const saved=this.store.chats.signals(l.key,version)
+      if(!saved.length)continue
+      const refs=unique(saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]))
+      const visible=new Map<Ref,ChatLine>()
+      for(const id of refs){
+        const row=this.store.archive.forAccount(id,l.scope)
+        const parsed=row && line(row)
+        if(parsed)visible.set(parsed.id,parsed)
+      }
+      const items=this.project(l,saved,visible)
+      const access:Access={version,kind:'group'}
+      for(const item of items.values()){
+        if(this.isLinked(l,version,item.anchor))continue
+        rows.push(this.present(l,access,item))
+      }
+    }
+    return rows
   }
   async read(owner:string,id?:string) {
     const rows:ReturnType<ChatWorker['present']>[]=[],sources=this.lanes.filter(l=>l.scope.owner===owner)
@@ -375,7 +424,7 @@ export class ChatWorker {
     })):undefined
     const counterparty={ref:item.peer as string,name:this.replies.peerLabel(l,item)}
     const rooms=Object.fromEntries(data.streams.map(s=>[s,this.store.archive.accountName(l.scope,s)]))
-    return {...data,sourceNames,waitingFor,deadlineBasis:item.deadlineBasis,owner:l.scope.owner,project:l.scope.project,counterparty,rooms,sourceTitle:{zh:'会话原文',en:'Conversation'}}
+    return {...data,sourceNames,waitingFor,deadlineBasis:item.deadlineBasis,confidence:item.confidence,urgency:item.urgency,tier:item.tier,owner:l.scope.owner,project:l.scope.project,counterparty,rooms,sourceTitle:{zh:'会话原文',en:'Conversation'}}
   }
   async messageGrant(owner:string,event:Change) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && l.scope.stream===event.stream)){
@@ -458,21 +507,78 @@ export class ChatWorker {
         }
       })
     }
-    const selected=fresh.filter(m=>!linkedAnchors.has(m.id) && directed(m,l.scope,access.kind,all))
+    const selected:ChatLine[]=[]
+    const mutedLines:ChatLine[]=[]
+    for(const m of fresh){
+      if(linkedAnchors.has(m.id))continue
+      if(this.store.superAgent.isMuted(l.scope.owner,{stream:l.scope.stream,sender:m.author})){
+        mutedLines.push(m)
+        continue
+      }
+      const elig=intakeEligibility(m,l.scope,access.kind,all)
+      if(elig==='direct' || elig==='broadcast' || (l.scope.wideIntake===true && (elig==='ambient_mention' || elig==='unaddressed'))){
+        selected.push(m)
+      }
+    }
+    if(mutedLines.length){
+      const nowMs=this.clock.now().getTime()
+      for(const m of mutedLines){
+        this.store.superAgent.recordObserve({
+          owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:m.id,kind:'muted',
+          tier:'L0',confidence:'high',urgency:'fyi',wouldNotify:false,sensitivity:l.scope.sensitivity,
+          sensitivityBlocked:false,passthrough:false,summary:'',quote:m.text.slice(0,120),
+          reason:'已命中快速静音规则',dueAt:null,entityKey:null,model:'',promptVersion:chatPromptVersion,
+          occurredAt:m.at,recordedAt:nowMs,
+        })
+      }
+    }
     if(selected.length) {
       const open=[...(await this.projected(l,access,undefined,selected[0]!.at)).values()].filter(i=>i.data.state!=='done')
       const context=contextIds.flatMap(id=>past.has(id)?[past.get(id)!]:[])
       // Additional verified parents and thread membership authorize inclusion. Only the ten context lines reach the model.
       const req=requestOf(l.scope,access.kind,selected,context,open,all)
-      const output=await this.model.generate(req)
+      let output:{items:ChatVerdict[]}
+      try {
+        output=await this.model.generate(req)
+      } catch(error) {
+        if(error instanceof ModelFailure && error.kind==='route'){
+          const nowMs=this.clock.now().getTime()
+          for(const m of selected){
+            this.store.superAgent.recordObserve({
+              owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:m.id,kind:'sensitivity_blocked',
+              tier:'L0',confidence:'low',urgency:'fyi',wouldNotify:false,sensitivity:l.scope.sensitivity,
+              sensitivityBlocked:true,passthrough:false,summary:'',quote:'',
+              reason:`敏感度 ${l.scope.sensitivity} 被模型路由策略拦截（需 firstParty 模型）`,
+              dueAt:null,entityKey:null,model:this.model.model,promptVersion:chatPromptVersion,
+              occurredAt:m.at,recordedAt:nowMs,
+            })
+          }
+        }
+        throw error
+      }
       const used=unique([...all.keys(),...open.flatMap(i=>i.data.evidence.map(e=>e.ref as Ref))])
       const current=await this.lines(l,used,access)
       if(this.stopped || used.some(id=>!current.has(id)))throw Error('Chat evidence changed')
       const signals=accepted(l.scope,version,this.model.model,access.kind,selected,[...past.values()],open,output.items)
       const roots=new Map(open.map(i=>[i.data.id,i.anchor]))
+      const savedAnchors=new Set<Ref>()
+      const nowMs=this.clock.now().getTime()
       this.store.transaction(()=>{
         for(const s of signals) {
           const source=current.get(s.anchor)!,root=roots.get(s.item) ?? s.anchor
+          const elig=intakeEligibility(source,l.scope,access.kind,current)
+          const tier=s.tier ?? (s.kind==='resolution'?'L0':'L2')
+          const confidence=s.confidence ?? 'high'
+          const urgency=s.urgency ?? 'soon'
+          this.store.superAgent.recordObserve({
+            owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:s.anchor,kind:s.kind,
+            tier,confidence,urgency,wouldNotify:tier==='L1' && !l.scope.observeOnly,
+            sensitivity:l.scope.sensitivity,sensitivityBlocked:false,
+            passthrough:!!source.replyTo && roots.has(source.replyTo),
+            summary:s.summary,quote:s.quote,reason:s.reason ?? '',dueAt:s.dueAt,
+            entityKey:chatEntity(s.item),model:s.model,promptVersion:s.promptVersion,
+            occurredAt:s.at,recordedAt:nowMs,
+          })
           const proofs:Ref[]=[]
           if(source.replyTo && current.has(source.replyTo))proofs.push(source.replyTo)
           if(source.thread && access.kind!=='dm' && !source.own && !source.mentions.includes(l.scope.sessionOwner)){
@@ -480,13 +586,36 @@ export class ChatWorker {
             if(own)proofs.push(own.id)
           }
           const saved={signal:s,root,proofs}
+          const isExtraForAnchor=savedAnchors.has(s.anchor) || (!!this.store.chats.atAnchor(l.key,version,s.anchor) && root===s.anchor)
+          if(tier==='L3' || isExtraForAnchor){
+            if(isExtraForAnchor){
+              this.store.superAgent.saveExtraChatSignal(l.key,version,s.id,s.item,s.anchor,root,saved)
+            }
+            if(s.kind!=='resolution'){
+              const sourceKind=elig==='broadcast'?'broadcast':(elig==='ambient_mention' || elig==='unaddressed')?'ambient_mention':'chat_low_conf'
+              this.store.superAgent.upsertCandidate({
+                owner:l.scope.owner,project:l.scope.project,tier:tier==='L0'?'L3':tier,sourceKind,
+                stream:l.scope.stream,anchor:s.anchor,entityKey:chatEntity(s.item),sender:source.author,
+                template:null,title:s.summary,quote:s.quote,
+                reason:s.reason ?? (sourceKind==='broadcast'?'@所有人 行动项（默认归入 L3 待核）':'低置信度或同条拆分事项'),
+                confidence,urgency,dueAt:s.dueAt,evidence:[{kind:'event',ref:s.anchor}],
+                occurredAt:s.at,updatedAt:nowMs,
+              })
+            }
+            continue
+          }
+          savedAnchors.add(s.anchor)
+          if(l.scope.observeOnly)continue
           const newRoot=root===s.anchor && !this.store.chats.atAnchor(l.key,version,root)
           this.store.chats.save(l.key,version,saved)
+          if(s.kind==='resolution'){
+            this.store.superAgent.markCandidateDoneByEntity(l.scope.owner,chatEntity(s.item),nowMs)
+          }
           if(newRoot) {
             // Owner rules see a new request in the transaction that records it, before its Watch exists.
             const created=transition(l.scope,s,source)
             if(created && created.data.state!=='done')this.store.personal.rules.apply(l.scope.owner,
-              ruleItem({...created.data,project:l.scope.project,counterparty:{ref:s.peer,name:''}}),this.clock.now().getTime())
+              ruleItem({...created.data,project:l.scope.project,counterparty:{ref:s.peer,name:''}}),nowMs)
           }
           if(newRoot)for(const id of this.store.links.forwards(root)){
             const bridge=this.store.archive.forAccount(id,l.scope)
@@ -495,9 +624,13 @@ export class ChatWorker {
           }
           this.enroll(l,version,saved,true);roots.set(s.item,root)
         }
+        this.store.superAgent.clearBatchFailure(l.key,version,ids)
         this.finish(l,version,ids,batch)
       })
-    } else this.store.transaction(()=>this.finish(l,version,ids,batch))
+    } else this.store.transaction(()=>{
+      this.store.superAgent.clearBatchFailure(l.key,version,ids)
+      this.finish(l,version,ids,batch)
+    })
   }
   private finish(l:Lane,version:string,ids:Ref[],batch:Map<Ref,ChatLine>){
     this.store.chats.finish(l.key,version,[...batch.keys()])
@@ -520,8 +653,22 @@ export class ChatWorker {
       if(this.stopped)return
       if(!next.version){this.arm();return}
       const version=next.version,ids=this.store.chats.batch(next.l.key,version,this.clock.now().getTime())
-      this.running=this.process(next.l,version,ids).catch(()=>{
-        this.store.chats.finish(next.l.key,version,ids,this.clock.now().getTime()+retryMs)
+      this.running=this.process(next.l,version,ids).catch(error=>{
+        const nowAt=this.clock.now().getTime()
+        const message=error instanceof Error?error.message:String(error)
+        const isTransientScope=message==='Chat scope unavailable' || message==='Chat batch unavailable' || message==='Chat evidence changed' || message==='Chat intake stopped'
+        if(isTransientScope){
+          this.store.chats.finish(next.l.key,version,ids,nowAt+retryMs)
+          return
+        }
+        const status=this.store.superAgent.recordBatchFailure(next.l.key,version,ids,message,nowAt,this.maxBatchRetries)
+        if(status.dead){
+          this.store.chats.finish(next.l.key,version,ids)
+          this.resumeChecks(next.l,version)
+        } else {
+          this.store.chats.finish(next.l.key,version,ids,nowAt+retryMs*status.attempts)
+        }
+        this.onBatchError?.({scope:next.l.key,version,events:ids,attempts:status.attempts,dead:status.dead,error:message})
       })
       try{await this.running}finally{this.running=undefined;this.arm()}
     })

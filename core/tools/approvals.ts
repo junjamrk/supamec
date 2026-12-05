@@ -12,7 +12,7 @@ import { AccountChats } from '../adapters/account-chats.ts'
 import { LarkApproval } from '../adapters/lark-approval.ts'
 import { briefingConfig } from '../notifications/briefing-time.ts'
 import { SystemClock,type Clock } from '../clock.ts'
-import { createEngine } from '../engine.ts'
+import { createEngine, type EngineOptions } from '../engine.ts'
 import { chatAgreement } from '../derive/chat-worker.ts'
 import { HttpModel,approvedModel } from '../model/structured.ts'
 import type { ModelPort } from '../ports.ts'
@@ -56,9 +56,16 @@ export interface PersonalHostOptions {
   evaluation?:{knowledgeReads:'off'}
   classifier?:ModelPort
   registry?:readonly SourceRegistration[]
+  cardRouter?:NonNullable<EngineOptions['personalWorker']>['cardRouter']
+  outbound?:NonNullable<EngineOptions['personalWorker']>['outbound']
+  chief?:NonNullable<EngineOptions['personalWorker']>['chief']
+  chatWideIntake?:boolean
+  chatObserveOnly?:boolean
+  timeZone?:string
 }
 export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),transport,chatTransport,feedClient,
-  lease=acquireAccountFeed,evaluation,classifier,registry=installedSources}:PersonalHostOptions) {
+  lease=acquireAccountFeed,evaluation,classifier,registry=installedSources,cardRouter,outbound,chief,
+  chatWideIntake,chatObserveOnly,timeZone}:PersonalHostOptions) {
   const config=configSchema.parse(input)
   if (!token || /[^\x21-\x7e]/u.test(token)) throw Error('Provide AIU_CORE_TOKEN to Core and Pachat')
   if (new Set(config.projects.map(p=>p.project)).size!==config.projects.length) throw Error('Duplicate approval project')
@@ -116,8 +123,14 @@ export function createPersonalHost(input:unknown,{token,clock=new SystemClock(),
     personalWorker:{owner,briefing:config.briefing,chatIntake:config.chatIntake && {model:classifier ?? new HttpModel(config.chatIntake.model),
       scopes:config.chatIntake.rooms.map(r=>({owner,project:r.project,aliases:r.aliases,sensitivity:r.sensitivity,reminders:rules.some(a=>a.project===r.project),connector:'larkx',
         stream:formatRef({platform:'feishu',tenant,kind:'conversation',nativeId:r.roomId}),
-        sessionOwner:formatRef({platform:'feishu',tenant,kind:'participant',nativeId:config.larkx!.userId})}))},capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
+        sessionOwner:formatRef({platform:'feishu',tenant,kind:'participant',nativeId:config.larkx!.userId}),
+        ...(chatWideIntake!==undefined?{wideIntake:chatWideIntake}:{}),
+        ...(chatObserveOnly!==undefined?{observeOnly:chatObserveOnly}:{}),
+        ...(timeZone?{timeZone}:{})}))},capabilities:[...(capability?[capability]:[]),...enabledSources.map(s=>s.capability)],documents,discoveryIntervalMs:config.discoveryIntervalMs,
       discoveryBindings:[...discoveryBindings,...enabledSources.flatMap(s=>s.bindings)],cardBindings,
+      ...(cardRouter?{cardRouter}:{}),
+      ...(outbound?{outbound}:{}),
+      ...(chief?{chief}:{}),
       policy:{knowledgeEnabled:evaluation?.knowledgeReads!=='off',settings:watch=>{
         const digestOnly=config.briefing.watchProjects.includes(watch.project)
         const privateEnabled=!digestOnly || config.briefing.times.length>0

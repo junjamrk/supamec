@@ -100,8 +100,7 @@ function resolveClaimChain(records: readonly Claim[], query: Query): Claim | nul
   return effectiveRevision
 }
 
-/** Look up which accepted versions were known at asOf and effective at validAt. */
-export function selectClaims(claims: readonly Claim[], query: Query, canRead: (claim: Claim) => boolean = () => true): readonly Claim[] {
+function collectVisibleClaims(claims: readonly Claim[], query: Query, canRead: (claim: Claim) => boolean): Claim[] {
   const groups = new Map<string, Claim[]>()
   for (const claim of claims) {
     if (claim.owner !== query.owner || claim.project !== query.project || claim.subject !== query.subject ||
@@ -115,6 +114,18 @@ export function selectClaims(claims: readonly Claim[], query: Query, canRead: (c
     const applicable = resolveClaimChain(groups.get(claimId)!, query)
     if (applicable && canRead(applicable)) visible.push(applicable)
   }
+  return visible
+}
+
+/** Look up which accepted versions were known at asOf and effective at validAt. */
+export function selectClaims(claims: readonly Claim[], query: Query, canRead: (claim: Claim) => boolean = () => true): readonly Claim[] {
+  const visible = collectVisibleClaims(claims, query, canRead)
   if (new Set(visible.map(claim => claim.value)).size > 1) return []
   return visible
+}
+
+/** Returns conflicting accepted claims when multiple distinct values apply to the same (owner, project, subject). */
+export function detectClaimConflict(claims: readonly Claim[], query: Query, canRead: (claim: Claim) => boolean = () => true): readonly Claim[] | null {
+  const visible = collectVisibleClaims(claims, query, canRead)
+  return new Set(visible.map(claim => claim.value)).size > 1 ? visible : null
 }

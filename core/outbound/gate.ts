@@ -17,6 +17,7 @@ import {
 import type {
   ApprovalBinding,
   IntentFilter,
+  OutboundActionKind,
   OutboundIntentRecord,
   OutboundStore,
   ProvenanceItem,
@@ -35,6 +36,8 @@ export type SnapshotProvider = (
   intent: OutboundIntentRecord,
 ) => ApprovalBinding | null | Promise<ApprovalBinding | null>
 
+export type ContextRevProvider = (owner: string, scopeKey: string) => number
+
 export interface OutboundGateDeps {
   store: OutboundStore
   connector: OutboundConnector
@@ -42,6 +45,7 @@ export interface OutboundGateDeps {
   breaker: AutoSendBreaker
   drafts?: DraftRepository
   snapshotProvider?: SnapshotProvider
+  contextRevProvider?: ContextRevProvider
   approvalTtlMs?: number
 }
 
@@ -59,6 +63,9 @@ export interface CreateDraftInput {
   audience: readonly Ref[]
   grantVersion: string
   provenance?: readonly ProvenanceItem[]
+  actionKind?: OutboundActionKind
+  contextScopeKey?: string
+  contextRev?: number
   ownerHasSentToTarget?: boolean
   ownerHasPostedInTarget?: boolean
   sourceMembers?: readonly Ref[]
@@ -71,6 +78,7 @@ export interface ApprovalInput {
   knowledgeRevisions: readonly string[]
   audience: readonly Ref[]
   grantVersion: string
+  expectedContextRev?: number
   acknowledgedRedLines?: boolean
 }
 
@@ -113,6 +121,7 @@ export class OutboundGate {
   private readonly breaker: AutoSendBreaker
   private readonly drafts?: DraftRepository
   private readonly snapshotProvider?: SnapshotProvider
+  private readonly contextRevProvider?: ContextRevProvider
   private readonly approvalTtlMs: number
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
 
@@ -127,6 +136,7 @@ export class OutboundGate {
     this.breaker = deps.breaker
     this.drafts = deps.drafts
     this.snapshotProvider = deps.snapshotProvider
+    this.contextRevProvider = deps.contextRevProvider
     this.approvalTtlMs = ttl
   }
 
@@ -214,9 +224,17 @@ export class OutboundGate {
       target: parsedTarget.data,
       targetKind: input.targetKind,
       provenance,
+      ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
       ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
       ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
     })
+    const contextScopeKey = input.contextScopeKey
+    const contextRev =
+      input.contextRev !== undefined
+        ? input.contextRev
+        : contextScopeKey !== undefined && this.contextRevProvider
+          ? this.contextRevProvider(input.owner, contextScopeKey)
+          : undefined
     const audienceWarnings = evaluateGroupAudience({
       targetKind: input.targetKind,
       targetMembers: audience,
@@ -244,6 +262,9 @@ export class OutboundGate {
         provenance,
         redLines,
         audienceWarnings,
+        ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
+        ...(contextScopeKey !== undefined ? { contextScopeKey } : {}),
+        ...(contextRev !== undefined ? { contextRev } : {}),
       },
       at,
     )
@@ -320,6 +341,16 @@ export class OutboundGate {
 
     const now = this.nowMs()
     let stale = !bindingsMatch(bindingOf(existing), expected) || this.isLinkedDraftStale(existing, expected.draftRevision, now)
+    if (!stale && existing.contextScopeKey !== undefined && existing.contextRev !== undefined) {
+      const liveRev = this.contextRevProvider ? this.contextRevProvider(owner, existing.contextScopeKey) : existing.contextRev
+      if (liveRev !== existing.contextRev) {
+        stale = true
+      } else if (approval.expectedContextRev !== undefined && approval.expectedContextRev !== liveRev) {
+        stale = true
+      }
+    } else if (!stale && approval.expectedContextRev !== undefined && existing.contextRev !== undefined && approval.expectedContextRev !== existing.contextRev) {
+      stale = true
+    }
     if (!stale && this.snapshotProvider) {
       const live = await this.snapshotProvider(existing)
       if (live === null || !bindingsMatch(live, expected)) {
@@ -437,6 +468,11 @@ export class OutboundGate {
         continue
       }
       let dependencyChanged = this.isLinkedDraftStale(intent, intent.draftRevision, now)
+      if (!dependencyChanged && intent.contextScopeKey !== undefined && intent.contextRev !== undefined && this.contextRevProvider) {
+        if (this.contextRevProvider(owner, intent.contextScopeKey) !== intent.contextRev) {
+          dependencyChanged = true
+        }
+      }
       if (!dependencyChanged && resolver) {
         const current = await resolver(intent)
         if (current === null || !bindingsMatch(current, bindingOf(intent))) {

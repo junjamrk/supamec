@@ -46,6 +46,9 @@ import { BriefingStore,briefingMigration } from '../notifications/briefings.ts'
 import { ChatLinks,chatLinksMigration } from './chat-links.ts'
 import { chatActionsMigration } from './chat-actions-migration.ts'
 import { ChatQueue, chatMigration } from './chat-intake.ts'
+import { OutboundStore, outboundMigration } from '../outbound/intents.ts'
+import { AutoSendBreaker } from '../outbound/breaker.ts'
+import { SuperAgentStore, superAgentMigration } from './super-agent.ts'
 
 export class Store {
   private db: DatabaseSync
@@ -56,10 +59,13 @@ export class Store {
   readonly links:ChatLinks
   readonly chats:ChatQueue
   readonly archive: MessageArchive
+  readonly outbound: OutboundStore
+  readonly breaker: AutoSendBreaker
+  readonly superAgent: SuperAgentStore
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,ignoreRuleMigration,...personalMigrations])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,ignoreRuleMigration,...personalMigrations,outboundMigration,superAgentMigration])
       this.briefings=new BriefingStore(this.db)
       this.personal = new PersonalAgent(this.db)
       this.responsibilities = new Responsibilities(this.db,row=>{
@@ -69,6 +75,37 @@ export class Store {
       this.archive = new MessageArchive(this.db)
       this.links=new ChatLinks(this.db)
       this.chats=new ChatQueue(this.db)
+      this.outbound = new OutboundStore(this.db)
+      this.breaker = new AutoSendBreaker(this.db)
+      this.superAgent = new SuperAgentStore(this.db)
+      this.personal.setConflictListener(event => {
+        const entityKey = `ref:aiu/knowledge/entity/${encodeURIComponent(event.project + '/' + event.subject)}`
+        if (!event.claims || event.claims.length < 2) {
+          this.superAgent.markCandidateDoneByEntity(event.owner, entityKey, event.at)
+          return
+        }
+        const values = [...new Set(event.claims.map(c => c.value))].join(' vs ')
+        this.superAgent.upsertCandidate({
+          owner: event.owner,
+          project: event.project,
+          tier: 'L3',
+          sourceKind: 'knowledge_conflict',
+          stream: `ref:aiu/knowledge/conversation/${encodeURIComponent(event.project)}`,
+          anchor: null,
+          entityKey,
+          sender: null,
+          template: 'knowledge_conflict',
+          title: `知识约定冲突：${event.subject}（${event.project}）`,
+          quote: values.slice(0, 240),
+          reason: `同一主题存在 ${event.claims.length} 条相互冲突的已采信约定，仅阻塞该主题提醒，请确认保留哪一条`,
+          confidence: 'medium',
+          urgency: 'soon',
+          dueAt: null,
+          evidence: event.claims.map(c => ({ kind: 'knowledge', ref: `${c.id}@${c.revision}` })),
+          occurredAt: new Date(event.at).toISOString(),
+          updatedAt: event.at,
+        })
+      })
     } catch (error) { this.db.close(); throw error }
   }
   // A private source permanently marks this database, including across config changes and restarts.
@@ -107,6 +144,17 @@ export class Store {
     this.db.prepare(`INSERT INTO participants VALUES (?, ?, ?, ?) ON CONFLICT(ref) DO UPDATE SET
       data=excluded.data, source_updated_at=excluded.source_updated_at, recorded_at=excluded.recorded_at`)
       .run(person.ref, JSON.stringify(person), at, at)
+  }
+  participantName(ref: Ref): string | undefined {
+    const row = this.db.prepare('SELECT data FROM participants WHERE ref=?').get(ref) as { data?: string } | undefined
+    if (!row?.data) return undefined
+    try {
+      const parsed = JSON.parse(row.data) as { displayName?: unknown }
+      if (typeof parsed.displayName === 'string' && parsed.displayName.trim()) {
+        return parsed.displayName.trim()
+      }
+    } catch { /* ignore malformed cached participant */ }
+    return undefined
   }
   canonical(ref: Ref): Ref | undefined {
     return this.db.prepare('SELECT canonical FROM stream_alias WHERE alias=?').get(ref)?.canonical as Ref | undefined
@@ -206,6 +254,113 @@ export class Store {
       WHERE connector=? ORDER BY occurred_at, stream`).all(source).map(row => ({ from:String(row.from),to:String(row.to),reason:String(row.reason),
         stream:row.stream ? String(row.stream) as Ref : undefined }))
   }
+  allGaps() {
+    return this.db.prepare(`SELECT connector, nullif(stream,'') AS stream, occurred_at AS "from", until_at AS "to", reason FROM gaps
+      ORDER BY occurred_at DESC, connector, stream LIMIT 200`).all().map(row => ({
+        connector: String(row.connector),
+        from: String(row.from),
+        to: String(row.to),
+        reason: String(row.reason),
+        stream: row.stream ? String(row.stream) as Ref : undefined,
+      }))
+  }
+  /**
+   * Full-text search across available archived messages.
+   * `events_fts` uses `tokenize='trigram'`, which returns 0 hits for 1–2 char CJK terms (e.g. "审批", "周报"),
+   * so queries shorter than 3 code points automatically fall back to an escaped SQL LIKE scan.
+   */
+  searchEvents(
+    query: string,
+    opts: { stream?: Ref, author?: Ref, since?: string, until?: string, limit?: number, excludeStreams?: readonly Ref[] } = {},
+  ): Change[] {
+    const trimmed = query.trim()
+    if (!trimmed) return []
+    const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 20)))
+    const canonicalStream = opts.stream ? (this.canonical(opts.stream) ?? opts.stream) : null
+    const excluded = new Set(opts.excludeStreams ?? [])
+    const codePoints = [...trimmed].length
+    const filterSql = `e.kind='message.created' AND ${availableMessageSQL}
+      AND (? IS NULL OR coalesce(a.canonical, e.stream) = ?)
+      AND (? IS NULL OR json_extract(e.data,'$.author') = ?)
+      AND (? IS NULL OR e.occurred_at >= ?)
+      AND (? IS NULL OR e.occurred_at <= ?)`
+    const filterParams = [
+      canonicalStream, canonicalStream,
+      opts.author ?? null, opts.author ?? null,
+      opts.since ?? null, opts.since ?? null,
+      opts.until ?? null, opts.until ?? null,
+    ]
+    const fetchLimit = excluded.size > 0 ? Math.min(200, limit * 3) : limit
+    let rows: Record<string, unknown>[]
+    if (codePoints >= 3) {
+      const ftsExpr = `"${trimmed.replace(/"/g, '""')}"`
+      try {
+        rows = this.db.prepare(`
+          SELECT e.data FROM events_fts f
+          JOIN events e ON e.rowid = f.rowid
+          LEFT JOIN stream_alias a ON a.alias = e.stream
+          WHERE events_fts MATCH ? AND ${filterSql}
+          ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?
+        `).all(ftsExpr, ...filterParams, fetchLimit)
+      } catch {
+        const escaped = trimmed.replace(/[\\%_]/g, ch => '\\' + ch)
+        rows = this.db.prepare(`
+          SELECT e.data FROM events e
+          LEFT JOIN stream_alias a ON a.alias = e.stream
+          WHERE e.plain_text LIKE ? ESCAPE '\\' AND ${filterSql}
+          ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?
+        `).all(`%${escaped}%`, ...filterParams, fetchLimit)
+      }
+    } else {
+      const escaped = trimmed.replace(/[\\%_]/g, ch => '\\' + ch)
+      rows = this.db.prepare(`
+        SELECT e.data FROM events e
+        LEFT JOIN stream_alias a ON a.alias = e.stream
+        WHERE e.plain_text LIKE ? ESCAPE '\\' AND ${filterSql}
+        ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?
+      `).all(`%${escaped}%`, ...filterParams, fetchLimit)
+    }
+    const items: Change[] = []
+    for (const r of rows) {
+      const parsed = JSON.parse(String(r.data)) as Change
+      const canon = this.canonical(parsed.stream) ?? parsed.stream
+      if (excluded.has(canon) || excluded.has(parsed.stream)) continue
+      items.push({ ...parsed, stream: canon })
+      if (items.length >= limit) break
+    }
+    return items
+  }
+  threadContext(stream: Ref, anchor: Ref, radius = 6): { stream: Ref, focus: Ref, items: Change[] } | null {
+    const canonical = this.canonical(stream) ?? stream
+    const focusRow = this.db.prepare(`
+      SELECT e.data, e.occurred_at FROM events e
+      LEFT JOIN stream_alias a ON a.alias = e.stream
+      WHERE e.id = ? AND e.kind='message.created' AND ${availableMessageSQL}
+        AND coalesce(a.canonical, e.stream) = ?
+    `).get(anchor, canonical)
+    if (!focusRow) return null
+    const focusTime = String(focusRow.occurred_at)
+    const cap = Math.max(0, Math.min(30, Math.floor(radius)))
+    const beforeRows = cap === 0 ? [] : this.db.prepare(`
+      SELECT e.data FROM events e
+      LEFT JOIN stream_alias a ON a.alias = e.stream
+      WHERE coalesce(a.canonical, e.stream) = ? AND e.kind='message.created' AND ${availableMessageSQL}
+        AND (e.occurred_at, e.id) < (?, ?)
+      ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?
+    `).all(canonical, focusTime, anchor, cap).reverse()
+    const afterRows = cap === 0 ? [] : this.db.prepare(`
+      SELECT e.data FROM events e
+      LEFT JOIN stream_alias a ON a.alias = e.stream
+      WHERE coalesce(a.canonical, e.stream) = ? AND e.kind='message.created' AND ${availableMessageSQL}
+        AND (e.occurred_at, e.id) > (?, ?)
+      ORDER BY e.occurred_at ASC, e.id ASC LIMIT ?
+    `).all(canonical, focusTime, anchor, cap)
+    const items = [...beforeRows, focusRow, ...afterRows].map(r => ({
+      ...(JSON.parse(String(r.data)) as Change),
+      stream: canonical,
+    }))
+    return { stream: canonical, focus: anchor, items }
+  }
   conversations() {
     const rows = this.db.prepare(`SELECT c.data, e.id, e.occurred_at, substr(e.plain_text,1,160) AS summary
       FROM conversations c JOIN stream_alias self ON self.alias=c.ref AND self.canonical=c.ref
@@ -229,6 +384,21 @@ export class Store {
   }
 
   record(obs: Observation, at: string): Recorded {
+    if (obs.status === 'ok') {
+      const existing = this.entityRow(obs.entityKey)
+      if (
+        existing
+        && !existing.error
+        && existing.last_confirmed_at <= obs.observedAt
+        && existing.observation.entityType === obs.entityType
+        && isDeepStrictEqual(existing.observation.fields, obs.fields)
+        && isDeepStrictEqual(existing.observation.freshness, obs.freshness)
+      ) {
+        this.db.prepare(`UPDATE entities SET last_confirmed_at=?, source_updated_at=?, recorded_at=? WHERE entity_key=?`)
+          .run(obs.observedAt, obs.observedAt, at, obs.entityKey)
+        return { ...obs, id: existing.confirmedId, recorded_at: at }
+      }
+    }
     const { lastInsertRowid } = this.db.prepare('INSERT INTO observations(entity_key,data,occurred_at,recorded_at) VALUES (?,?,?,?)')
       .run(obs.entityKey, JSON.stringify(obs), obs.observedAt, at)
     if (obs.status === 'ok') {
@@ -243,14 +413,29 @@ export class Store {
     }
     return { ...obs, id: Number(lastInsertRowid), recorded_at: at }
   }
-  entity(key: string) {
-    const r = this.db.prepare(`SELECT e.last_changed_at, e.last_confirmed_at, o.data,
+  private entityRow(key: string) {
+    const r = this.db.prepare(`SELECT e.confirmed_id, e.last_changed_at, e.last_confirmed_at, o.data,
       (SELECT data FROM observations WHERE entity_key=e.entity_key ORDER BY occurred_at DESC,id DESC LIMIT 1) AS latest
       FROM entities e JOIN observations o ON o.id=e.confirmed_id WHERE e.entity_key=?`).get(key)
     if (!r) return undefined
     const latest = JSON.parse(String(r.latest)) as Observation
-    return { observation: JSON.parse(String(r.data)) as Success, last_changed_at: String(r.last_changed_at),
-      last_confirmed_at: String(r.last_confirmed_at), error: latest.status === 'error' ? latest.error : undefined }
+    return {
+      confirmedId: Number(r.confirmed_id),
+      observation: JSON.parse(String(r.data)) as Success,
+      last_changed_at: String(r.last_changed_at),
+      last_confirmed_at: String(r.last_confirmed_at),
+      error: latest.status === 'error' ? latest.error : undefined,
+    }
+  }
+  entity(key: string) {
+    const r = this.entityRow(key)
+    if (!r) return undefined
+    return {
+      observation: r.observation,
+      last_changed_at: r.last_changed_at,
+      last_confirmed_at: r.last_confirmed_at,
+      error: r.error,
+    }
   }
   // The scoped decision trace retains the permitted fields. Shared archive APIs cannot enumerate these reads.
   recordPrivateRead(scope: ReadScope, item: Observation, at: string, evidence?: EvidenceReceipt): Recorded {

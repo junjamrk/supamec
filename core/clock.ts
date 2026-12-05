@@ -4,7 +4,13 @@ export interface Clock {
 }
 
 export class SystemClock implements Clock {
-  now(): Date { return new Date() }
+  private lastMs = 0
+  /** Monotonic wall-clock clamp so NTP backward jumps do not fail monotonic queue assertions. */
+  now(): Date {
+    const raw = Date.now()
+    if (raw > this.lastMs) this.lastMs = raw
+    return new Date(this.lastMs)
+  }
   schedule(delayMs: number, task: () => void | Promise<void>) {
     const timer = setTimeout(task, delayMs)
     return () => clearTimeout(timer)

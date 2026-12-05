@@ -58,7 +58,7 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
   const classifier=new HttpModel(modelConfig,async(_url,init)=>{
     modelCalls++
     const ctx=JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as {new:ChatLine[],open:{id:string}[]}
-    const items=ctx.new.map(l=>({kind:l.own?'resolution':'request',anchor:l.id,refersTo:l.own?ctx.open[0]?.id:null,
+    const items=ctx.new.filter(l=>l.text.includes('周报') || l.own).map(l=>({kind:l.own?'resolution':'request',anchor:l.id,refersTo:l.own?ctx.open[0]?.id:null,
       quote:l.text,summary:l.own?'已经核对完了':'核对周报',counterparty:ref('participant',peer),dueAt:null}))
     return Response.json({choices:[{message:{content:JSON.stringify({items})}}]})
   })

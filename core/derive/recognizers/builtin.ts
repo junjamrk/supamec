@@ -319,8 +319,8 @@ function mapSeverityToken(raw: string, strictField: boolean): SeverityHint | und
     if (/^(?:低)$/u.test(value) || /(?:低危|低风险|\blow\b|\binfo\b|\bp3\b|\bs3\b)/iu.test(value)) return 'low'
     return undefined
   }
-  if (/(?:极高危|超危|严重风险|【严重】|\[CRITICAL\])/iu.test(value)) return 'critical'
-  if (/(?:高危|高风险|【高】|\[HIGH\])/iu.test(value)) return 'high'
+  if (/(?:极高危|超危|严重风险|【严重】|\[CRITICAL\]|【P0】|\[P0\])/iu.test(value)) return 'critical'
+  if (/(?:高危|高风险|【高】|\[HIGH\]|【P1】|\[P1\])/iu.test(value)) return 'high'
   if (/(?:中危|中风险|【中】|\[MEDIUM\])/iu.test(value)) return 'medium'
   if (/(?:低危|低风险|【低】|\[LOW\])/iu.test(value)) return 'low'
   return undefined
@@ -431,6 +431,19 @@ function extractBpmTicketId(views: readonly CardView[]): string | null {
   return collector.result()
 }
 
+function extractMiniProgramApprovalId(url: URL): string | null {
+  const pathParam = url.searchParams.get('path')
+  if (!pathParam) return null
+  const qIdx = pathParam.indexOf('?')
+  if (qIdx < 0) return null
+  const inner = new URLSearchParams(pathParam.slice(qIdx + 1))
+  for (const key of ['instanceId', 'instance_id', 'instanceCode', 'instance_code']) {
+    const val = inner.get(key)?.trim()
+    if (val && isValidApprovalCode(val)) return val
+  }
+  return null
+}
+
 function isLarkApprovalUrl(url: URL): boolean {
   const host = url.hostname.toLowerCase()
   const feishuHost = host.endsWith('.feishu.cn')
@@ -446,7 +459,12 @@ function isLarkApprovalUrl(url: URL): boolean {
       || url.searchParams.has('instanceCode')
     )
   }
-  return /\/approval(?:\/|$)/iu.test(url.pathname)
+  if (/\/approval(?:\/|$)/iu.test(url.pathname)) return true
+  if (host.startsWith('applink.') && /\/mini_program\/open\/?$/iu.test(url.pathname)) {
+    const pathParam = url.searchParams.get('path') ?? ''
+    if (/approval_bot/iu.test(pathParam) && extractMiniProgramApprovalId(url) !== null) return true
+  }
+  return false
 }
 
 const larkApprovalFieldLabel = /^(?:审批编号|审批实例(?:编号|号|id|code)?|实例(?:编号|号|id|code)|instance[_\s-]*(?:code|id))$/iu
@@ -482,13 +500,18 @@ function extractLarkApprovalCode(views: readonly CardView[]): string | null {
         collector.fail()
         continue
       }
-      applyQueryOrPathId(
-        collector,
-        url,
-        ['instance_code', 'instanceCode', 'instance_id', 'instanceId'],
-        /\/approval\/(?:admin\/)?(?:detail|instance|instances)\/([^/?#]+)/iu,
-        isValidApprovalCode,
-      )
+      const miniId = extractMiniProgramApprovalId(url)
+      if (miniId) {
+        collector.add(miniId)
+      } else {
+        applyQueryOrPathId(
+          collector,
+          url,
+          ['instance_code', 'instanceCode', 'instance_id', 'instanceId'],
+          /\/approval\/(?:admin\/)?(?:detail|instance|instances)\/([^/?#]+)/iu,
+          isValidApprovalCode,
+        )
+      }
     }
     for (const field of view.card.fields) {
       if (larkApprovalFieldLabel.test(field.label.trim())) collector.add(field.value)
@@ -587,7 +610,7 @@ function isBytesocUrl(url: URL): boolean {
 function hasBytesocContext(views: readonly CardView[], author: Participant): boolean {
   if (/\bbytesoc\b|\bsoc\b|安全中心|安全运营|安全应急/iu.test(author.displayName)) return true
   for (const view of views) {
-    if (/\bbytesoc\b|安全中心|敏感凭证|凭证泄露|密钥泄露|AK\/?SK\s*泄露/iu.test(view.allText)) return true
+    if (/\bbytesoc\b|安全中心|敏感凭[证据]|凭[证据](?:泄露|暴露|已暴露)|密钥泄露|AK\/?SK\s*泄露/iu.test(view.allText)) return true
     for (const raw of view.urls) {
       const url = parseSafeUrl(raw)
       if (url && isBytesocUrl(url)) return true
@@ -597,8 +620,9 @@ function hasBytesocContext(views: readonly CardView[], author: Participant): boo
 }
 
 const bytesocFieldLabel = /^(?:(?:风险|事件|告警|工单|漏洞)\s*(?:id|编号|单号)|(?:bytesoc|risk|event|alert|incident)[_\s-]*(?:id|code))$/iu
-const bytesocRiskCue = /(?:风险|告警|预警|泄露|凭证|密钥|安全事件|漏洞|违规|处置|整改|\brisk\b|\bincident\b|\bleak\b|\bcredential\b)/iu
+const bytesocRiskCue = /(?:风险|告警|预警|泄露|暴露|凭[证据]|密钥|安全事件|漏洞|违规|处置|整改|\brisk\b|\bincident\b|\bleak\b|\bcredential\b)/iu
 const bytesocClosedCue = /^(?:已关闭|已处置完成|已解决|已忽略|误报|closed|resolved)$/iu
+const bytesocCompletedTitleCue = /(?:风险(?:处理)?完成|风险完成通知|已处置完成)/u
 
 function extractBytesocRiskId(views: readonly CardView[]): string | null {
   const isBytesocId = (value: string) => bytesocRiskIdPattern.test(value)
@@ -615,7 +639,7 @@ function extractBytesocRiskId(views: readonly CardView[]): string | null {
         collector,
         url,
         ['risk_id', 'riskId', 'event_id', 'eventId', 'alert_id', 'alertId', 'id'],
-        /\/(?:risk|risks|event|events|alert|alerts|incident|incidents|ticket|detail)\/([^/?#]+)/iu,
+        /\/(?:my-risk|risk|risks|event|events|alert|alerts|incident|incidents|ticket|detail)\/([^/?#]+)/iu,
         isBytesocId,
       )
     }
@@ -632,6 +656,8 @@ function extractBytesocRiskId(views: readonly CardView[]): string | null {
 
 function isOncallUrl(url: URL): boolean {
   const host = url.hostname.toLowerCase()
+  // Ignore generic support-dialog footer buttons embedded in non-Oncall platform cards (e.g. DevFlow / Meego).
+  if (/^\/chats\/user\/dialog\/?$/iu.test(url.pathname)) return false
   return host === 'oncall.bytedance.net'
     || host.endsWith('.oncall.bytedance.net')
     || /\/oncall\/(?:lark\/)?flow(?:\/|$)/iu.test(url.pathname)
@@ -961,7 +987,7 @@ function extractScmBuild(views: readonly CardView[]): { key: Ref, repo: string, 
 
 const expressPickupCue = /(?:取件码|提货码|取货码|开柜码|丰巢|菜鸟驿站|妈妈驿站|兔喜|快递驿站|快递柜|快递.{0,8}待取|包裹.{0,8}(?:已到|到达|代收|待取|存入)|pickup\s*code)/iu
 const expressCompletedCue = /(?:已签收|已取件|已取走|已退回|已退件|已失效)/u
-const expressCodeFieldLabel = /^(?:取件码|提货码|取货码|取件凭证|开柜码|pickup[_\s-]*code)$/iu
+const expressCodeFieldLabel = /^(?:取件码|提货码|取货码|取件凭证|开柜码|包裹位置|货架号|pickup[_\s-]*code)$/iu
 const expressLocationFieldLabel = /^(?:取件(?:地址|地点|位置)|驿站(?:名称|地址)?|快递柜|存放(?:地点|地址|位置)|地址|地点|位置|location|address|station)$/iu
 const expressCodePattern = /^[A-Za-z0-9](?:[A-Za-z0-9-]{1,23}[A-Za-z0-9])?$/u
 
@@ -1000,7 +1026,7 @@ function extractExpressPickup(change: Change, views: readonly CardView[]): { pic
     if (labeled?.[1]) location = labeled[1].trim()
   }
   if (!location) {
-    const station = /((?:菜鸟驿站|丰巢(?:快递柜)?|妈妈驿站|兔喜(?:生活)?|中邮速递易|近邻宝|京东快递柜|[\u4e00-\u9fa5A-Za-z0-9]{1,24}(?:驿站|快递柜|收发室|快递点))(?:[（(][^）)\n]{1,40}[）)])?)/u.exec(text)
+    const station = /((?:菜鸟驿站|丰巢(?:快递柜)?|妈妈驿站|兔喜(?:生活)?|中邮速递易|近邻宝|京东快递柜|[\u4e00-\u9fa5A-Za-z0-9]{1,24}(?:驿站|快递柜|收发室|快递点|小邮局))(?:[（(][^）)\n]{1,40}[）)])?)/u.exec(text)
     if (station?.[1]) location = station[1].replace(/^(?:请前往|请到|前往|请至|至|在|于)/u, '').trim()
   }
   if (!location) return null
@@ -1153,8 +1179,11 @@ export const builtinRecognizers: readonly Recognizer[] = Object.freeze([
       if (!id) return []
       const entityKey = safeKey(() => bytesocRiskKey(id))
       if (!entityKey) return []
+      const isCompleted = views.some(view =>
+        bytesocCompletedTitleCue.test(view.title) || bytesocCompletedTitleCue.test(view.bodyText),
+      )
       return [withOptional(
-        { kind: 'notification', category: 'security', entityKey, lifecycleHint: 'active' },
+        { kind: 'notification', category: 'security', entityKey, lifecycleHint: isCompleted ? 'terminal' : 'active' },
         { dueAt: parseDueAt(views), severity: parseSeverity(views) },
       )]
     },
@@ -1173,7 +1202,7 @@ export const builtinRecognizers: readonly Recognizer[] = Object.freeze([
       if (!entityKey) return []
       return [withOptional(
         { kind: 'notification', category: 'oncall', entityKey, lifecycleHint: 'active' },
-        { counterparty: parseCounterparty(views) },
+        { counterparty: parseCounterparty(views), severity: parseSeverity(views) },
       )]
     },
   },

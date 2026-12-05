@@ -41,6 +41,9 @@ const createDraftRequestSchema = z.object({
   audience: z.array(participantRefSchema),
   grantVersion: z.string().min(1),
   provenance: z.array(provenanceItemSchema).optional(),
+  actionKind: z.enum(['message', 'business_write', 'git_push_or_mr']).optional(),
+  contextScopeKey: z.string().min(1).optional(),
+  contextRev: z.number().int().min(0).safe().optional(),
   ownerHasSentToTarget: z.boolean().optional(),
   ownerHasPostedInTarget: z.boolean().optional(),
   sourceMembers: z.array(participantRefSchema).optional(),
@@ -53,6 +56,7 @@ const approveRequestSchema = z.object({
   knowledgeRevisions: z.array(z.string().min(1)),
   audience: z.array(participantRefSchema),
   grantVersion: z.string().min(1),
+  expectedContextRev: z.number().int().min(0).safe().optional(),
   acknowledgedRedLines: z.boolean().optional(),
 }).strict()
 
@@ -165,6 +169,9 @@ export async function handleOutboundRoute(
         audience: body.audience,
         grantVersion: body.grantVersion,
         ...(body.provenance !== undefined ? { provenance: body.provenance } : {}),
+        ...(body.actionKind !== undefined ? { actionKind: body.actionKind } : {}),
+        ...(body.contextScopeKey !== undefined ? { contextScopeKey: body.contextScopeKey } : {}),
+        ...(body.contextRev !== undefined ? { contextRev: body.contextRev } : {}),
         ...(body.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: body.ownerHasSentToTarget } : {}),
         ...(body.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: body.ownerHasPostedInTarget } : {}),
         ...(body.sourceMembers !== undefined ? { sourceMembers: body.sourceMembers } : {}),
@@ -237,6 +244,7 @@ export async function handleOutboundRoute(
         knowledgeRevisions: body.knowledgeRevisions,
         audience: body.audience,
         grantVersion: body.grantVersion,
+        ...(body.expectedContextRev !== undefined ? { expectedContextRev: body.expectedContextRev } : {}),
         ...(body.acknowledgedRedLines !== undefined ? { acknowledgedRedLines: body.acknowledgedRedLines } : {}),
       })
       respond(res, 200, {

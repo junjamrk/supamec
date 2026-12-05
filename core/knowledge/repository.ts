@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { selectClaims } from './select.ts'
+import { detectClaimConflict, selectClaims } from './select.ts'
 import type { Claim, Query } from './select.ts'
 import type { DocumentAuthority, DocumentPosition } from './project-document.ts'
 import type { DocumentExcerpt } from './markdown-agreement.ts'
@@ -124,5 +124,11 @@ export class KnowledgeRepository {
     const rows = this.db.prepare(`SELECT data FROM knowledge_claims WHERE owner=? AND project=? AND subject=? AND recorded_at<=?
       ORDER BY id,revision`).all(query.owner, query.project, query.subject, time.parse(query.asOf))
     return selectClaims(rows.map(row => JSON.parse(String(row.data)) as Claim), query, canRead)
+  }
+
+  detectConflict(query: Query, canRead?: (claim: Claim) => boolean): readonly Claim[] | null {
+    const rows = this.db.prepare(`SELECT data FROM knowledge_claims WHERE owner=? AND project=? AND subject=? AND recorded_at<=?
+      ORDER BY id,revision`).all(query.owner, query.project, query.subject, time.parse(query.asOf))
+    return detectClaimConflict(rows.map(row => JSON.parse(String(row.data)) as Claim), query, canRead)
   }
 }
