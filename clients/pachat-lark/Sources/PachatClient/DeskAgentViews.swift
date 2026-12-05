@@ -653,7 +653,6 @@ public struct ChiefPaletteSheet: View {
         VStack(spacing: 2) {
           paletteRow("切到幕僚台 · 智能队列 (⌘1)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.queue) }
           paletteRow("切到幕僚台 · 空间画布 (⌘2)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.canvas) }
-          paletteRow("切到幕僚台 · 信息漏斗") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.funnel) }
           paletteRow("打开 \(superAgent.profile.assistantName) 会话与简报 (⌘3)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateChief() }
           Divider().padding(.vertical, 4)
           paletteRow(superAgent.route == .me ? "退出「我」Super Agent 空间 (⌘0)" : "打开「我」Super Agent 空间 (⌘0)") { desk.paletteOpen = false; superAgent.toggleMe() }

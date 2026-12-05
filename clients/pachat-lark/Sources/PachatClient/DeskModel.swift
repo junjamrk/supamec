@@ -25,7 +25,7 @@ public enum DeskWorker: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum DeskSubView: String, Equatable {
-  case queue, funnel, canvas
+  case queue, canvas
 }
 
 public enum DeskSortMode: String, CaseIterable, Identifiable {
@@ -209,6 +209,14 @@ struct DeskEpisode: Identifiable, Equatable {
   let feedback: String?
   var timeline: [DeskTimelineRow]
   var isManualMerge: Bool
+  var replyStatus: String? = nil
+  var unverifiedReplyRef: String? = nil
+  var ownerHasSentToTarget: Bool? = nil
+  var ownerHasPostedInTarget: Bool? = nil
+
+  var isAnsweredUnverified: Bool {
+    replyStatus == "answered_unverified" || primary.state == "answered_unverified"
+  }
 
   static func == (lhs: DeskEpisode, rhs: DeskEpisode) -> Bool {
     lhs.id == rhs.id && lhs.title == rhs.title && lhs.status == rhs.status
@@ -217,6 +225,9 @@ struct DeskEpisode: Identifiable, Equatable {
       && lhs.blockedBy?.id == rhs.blockedBy?.id && lhs.walReceipt == rhs.walReceipt
       && lhs.feedback == rhs.feedback && lhs.knowledge == rhs.knowledge
       && lhs.members == rhs.members && lhs.timeline.count == rhs.timeline.count
+      && lhs.replyStatus == rhs.replyStatus && lhs.unverifiedReplyRef == rhs.unverifiedReplyRef
+      && lhs.ownerHasSentToTarget == rhs.ownerHasSentToTarget
+      && lhs.ownerHasPostedInTarget == rhs.ownerHasPostedInTarget
   }
 
   var plainDraftText: String {
@@ -306,6 +317,9 @@ struct DeskOutboundMetadata {
   let op: [String: Any]
   let audience: [String]
   let knowledgeRevisions: [String]
+  let provenance: [[String: String]]
+  let ownerHasSentToTarget: Bool
+  let ownerHasPostedInTarget: Bool
 }
 
 private struct DeskHealthResponse: Decodable {
@@ -1006,12 +1020,52 @@ enum DeskProjection {
 
     let knowledgeRevisions: [String] = ep.knowledge.map { ["\($0.id)@\($0.revision)"] } ?? []
 
+    var provenance: [[String: String]] = []
+    var seenProv = Set<String>()
+    func appendProv(kind: String, ref: String, sensitivity: String) {
+      let cleanRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanRef.isEmpty else { return }
+      let normKind = kind == "conversation" ? "conversation" : "entity"
+      let normSens = ["normal", "l4", "unknown"].contains(sensitivity) ? sensitivity : "unknown"
+      let key = "\(normKind)\0\(cleanRef)\0\(normSens)"
+      if seenProv.insert(key).inserted {
+        provenance.append([
+          "kind": normKind,
+          "ref": cleanRef,
+          "sensitivity": normSens,
+        ])
+      }
+    }
+
+    for member in ep.members {
+      if let ek = member.entityKey?.trimmingCharacters(in: .whitespacesAndNewlines), !ek.isEmpty {
+        let k = isValidRef(ek, kind: "conversation") ? "conversation" : "entity"
+        appendProv(kind: k, ref: ek, sensitivity: "unknown")
+      } else {
+        appendProv(kind: "entity", ref: member.id, sensitivity: "unknown")
+      }
+    }
+    if let kw = ep.knowledge {
+      appendProv(kind: "entity", ref: "knowledge/\(kw.id)@\(kw.revision)", sensitivity: "unknown")
+    }
+    if provenance.isEmpty {
+      let k = isValidRef(targetRef, kind: "conversation") ? "conversation" : "entity"
+      appendProv(kind: k, ref: targetRef, sensitivity: "unknown")
+    }
+
+    // Fail closed to false (triggers first_contact 2-tap red-line confirmation) when unknown.
+    let ownerHasSentToTarget = ep.ownerHasSentToTarget ?? false
+    let ownerHasPostedInTarget = ep.ownerHasPostedInTarget ?? false
+
     return DeskOutboundMetadata(
       targetRef: targetRef,
       targetKind: targetKind,
       op: op,
       audience: audience,
-      knowledgeRevisions: knowledgeRevisions
+      knowledgeRevisions: knowledgeRevisions,
+      provenance: provenance,
+      ownerHasSentToTarget: ownerHasSentToTarget,
+      ownerHasPostedInTarget: ownerHasPostedInTarget
     )
   }
 }
@@ -1047,19 +1101,33 @@ public final class DeskStore: ObservableObject {
   @Published private(set) var overlay = DeskOverlay()
   @Published private(set) var pendingUndo: DeskPendingUndo?
   @Published private(set) var undoProgress: Double = 1.0
-  @Published private(set) var funnelPage: SuperAgentFunnelPage?
+  @Published public private(set) var deskView: DeskApiResponse?
+  @Published public private(set) var deskPendingMe: [DeskApiCard] = []
+  @Published public private(set) var deskWaitingOther: [DeskApiCard] = []
+  @Published public private(set) var deskBriefItems: [DeskApiBriefItem] = []
+  @Published public private(set) var suppressedCount = 0
+  @Published public private(set) var dreamRuns: [DreamRun] = []
+  @Published public private(set) var latestDreamBrief: DreamBriefSummary?
+  @Published public private(set) var dreamDiffs: [String: String] = [:]
+  @Published public private(set) var memoryPaused = false
   @Published private(set) var quickMutes: [SuperAgentMute] = []
-  @Published private(set) var pendingLearnings: [SuperAgentLearning] = []
   @Published private(set) var ownerMemory: [SuperAgentMemoryRecord] = []
   @Published private(set) var latestDigest: SuperAgentDigest?
   @Published private(set) var chiefThinking = false
   @Published public private(set) var coreApiReady = false
   @Published public private(set) var pendingRedLineApproval: DeskPendingRedLineApproval?
   @Published public var superAgentToast: String?
-  public var funnelL1Count: Int { funnelPage?.counts.L1 ?? 0 }
-  public var funnelTotalCount: Int {
-    guard let c = funnelPage?.counts else { return 0 }
-    return c.L1 + c.L2 + c.L3
+  public var activeDreamBrief: DreamBriefSummary? {
+    if let latestDreamBrief { return latestDreamBrief }
+    guard let item = deskBriefItems.first(where: { $0.kind == "dream" }) else { return nil }
+    return DreamBriefSummary(
+      dreamId: item.id,
+      pagesUpdated: Self.extractPageCount(from: item.title),
+      summaryText: item.title,
+      status: "committed",
+      diffSummary: item.reason,
+      createdAt: nil
+    )
   }
 
   private var lastPage: LedgerPage?
@@ -1154,6 +1222,7 @@ public final class DeskStore: ObservableObject {
       verificationIncomplete = page.verificationIncomplete == true
       coreApiReady = true
       errorMessage = nil
+      syncCoreToSuperAgent()
       reproject()
       syncSuperAgentStaleness()
       await refreshSuperAgent()
@@ -1163,39 +1232,181 @@ public final class DeskStore: ObservableObject {
     }
   }
 
-  public func refreshSuperAgent() async {
-    guard let page: SuperAgentFunnelPage = try? await api.request(["api", "funnel"]) else {
-      funnelPage = nil
-      return
+  public func ensureCoreApiReady() async -> Bool {
+    if coreApiReady {
+      syncCoreToSuperAgent()
+      return true
     }
-    funnelPage = page
-    async let mutesReq: SuperAgentMuteList? = try? api.request(["api", "mutes"])
-    async let learningsReq: SuperAgentLearningList? = try? api.request(["api", "learnings"], query: [URLQueryItem(name: "status", value: "pending")])
-    async let memReq: SuperAgentMemoryList? = try? api.request(["api", "memory"])
-    async let digestReq: SuperAgentDigest? = try? api.request(["api", "digest", "latest"])
-    quickMutes = (await mutesReq)?.items ?? []
-    pendingLearnings = (await learningsReq)?.items ?? []
-    ownerMemory = (await memReq)?.items ?? []
-    latestDigest = await digestReq
+    guard let health: DeskHealthResponse = try? await api.request(["api", "health"]), health.ok else {
+      return false
+    }
+    coreApiReady = true
+    syncCoreToSuperAgent()
+    return true
   }
 
-  func sendFunnelFeedback(candidateId: String, action: String) async {
-    guard let body = try? JSONSerialization.data(withJSONObject: ["action": action]) else { return }
-    do {
-      let _: SuperAgentGenericAck = try await api.request(["api", "funnel", candidateId, "feedback"], body: body)
-      let label: String
-      switch action {
-      case "promote": label = "已升格到 L2 今日台账"
-      case "dismiss": label = "已忽略该候选"
-      case "mute_template": label = "已静音该卡片模板（下方可一键撤销）"
-      case "mute_stream": label = "已静音该会话（下方可一键撤销）"
-      case "mute_sender": label = "已静音该发送者（下方可一键撤销）"
-      default: label = "已提交反馈"
+  public func syncCoreToSuperAgent() {
+    guard let sa = inbox?.loadedSuperAgent else { return }
+    if !sa.isCoreAPIConfigured,
+       let url = URL(string: api.baseURLString),
+       let envToken = ProcessInfo.processInfo.environment["AIU_CORE_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envToken.isEmpty {
+      sa.configureCoreAPI(baseURL: url, bearerToken: envToken)
+    }
+    if !dreamRuns.isEmpty {
+      sa.dreamRuns = dreamRuns
+    }
+    if let brief = activeDreamBrief {
+      sa.latestDreamBrief = brief
+    }
+    if !dreamDiffs.isEmpty {
+      for (k, v) in dreamDiffs {
+        sa.dreamDiffs[k] = v
       }
-      superAgentToast = label
-      await refreshSuperAgent()
+    }
+  }
+
+  public func refreshSuperAgent() async {
+    async let deskReq: DeskApiResponse? = try? api.request(["api", "desk"])
+    async let mutesReq: SuperAgentMuteList? = try? api.request(["api", "mutes"])
+    async let memReq: SuperAgentMemoryList? = try? api.request(["api", "memory"])
+    async let memStatusReq: SuperAgentMemoryStatusResponse? = try? api.request(["api", "memory", "status"])
+    async let digestReq: SuperAgentDigest? = try? api.request(["api", "digest", "latest"])
+
+    let fetchedDesk = await deskReq
+    if let fetchedDesk {
+      deskView = fetchedDesk
+      deskPendingMe = fetchedDesk.pending_me
+      deskWaitingOther = fetchedDesk.waiting_other
+      deskBriefItems = fetchedDesk.brief
+      suppressedCount = fetchedDesk.suppressed_count
+    }
+    quickMutes = (await mutesReq)?.items ?? []
+    ownerMemory = (await memReq)?.items ?? []
+    if let memStatus = await memStatusReq {
+      if let paused = memStatus.paused { memoryPaused = paused }
+      let runs = memStatus.resolvedDreamRuns
+      if !runs.isEmpty { dreamRuns = runs }
+    }
+    latestDigest = await digestReq
+    rebuildLatestDreamBrief()
+    applyDeskWaitingMetadataToEpisodes()
+    syncCoreToSuperAgent()
+  }
+
+  private static func extractPageCount(from text: String) -> Int {
+    let digits = text.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+    if let parsed = Int(digits), parsed > 0 { return parsed }
+    return 1
+  }
+
+  private func rebuildLatestDreamBrief() {
+    if let active = dreamRuns.first(where: { $0.status == "committed" }) {
+      latestDreamBrief = DreamBriefSummary(
+        dreamId: active.dreamId,
+        pagesUpdated: active.pagesUpdated,
+        summaryText: "昨晚自动更新了 \(active.pagesUpdated) 页，查看 diff / 一键撤销 (git revert)",
+        status: active.status,
+        diffSummary: active.diffSummary,
+        createdAt: active.createdAt
+      )
+      return
+    }
+    if let item = deskBriefItems.first(where: { $0.kind == "dream" }) {
+      if let matching = dreamRuns.first(where: { $0.dreamId == item.id }),
+         matching.status == "manual_reverted" || matching.status == "auto_reverted" {
+        latestDreamBrief = DreamBriefSummary(
+          dreamId: matching.dreamId,
+          pagesUpdated: matching.pagesUpdated,
+          summaryText: "已撤销自动更新（\(matching.dreamId)）",
+          status: matching.status,
+          diffSummary: matching.diffSummary,
+          createdAt: matching.createdAt
+        )
+        return
+      }
+      latestDreamBrief = DreamBriefSummary(
+        dreamId: item.id,
+        pagesUpdated: Self.extractPageCount(from: item.title),
+        summaryText: item.title,
+        status: "committed",
+        diffSummary: item.reason,
+        createdAt: nil
+      )
+      return
+    }
+    if let latest = dreamRuns.first {
+      let text = (latest.status == "manual_reverted" || latest.status == "auto_reverted")
+        ? "已撤销自动更新（\(latest.dreamId)）"
+        : "昨晚自动更新了 \(latest.pagesUpdated) 页，查看 diff / 一键撤销 (git revert)"
+      latestDreamBrief = DreamBriefSummary(
+        dreamId: latest.dreamId,
+        pagesUpdated: latest.pagesUpdated,
+        summaryText: text,
+        status: latest.status,
+        diffSummary: latest.diffSummary,
+        createdAt: latest.createdAt
+      )
+      return
+    }
+    latestDreamBrief = nil
+  }
+
+  @discardableResult
+  public func fetchDreamDiff(dreamId: String) async -> String? {
+    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanId.isEmpty else { return nil }
+    do {
+      let res: DeskDreamDiffResponse = try await api.request(["api", "memory", "dream", cleanId, "diff"])
+      let diff = res.resolvedDiff
+      dreamDiffs[cleanId] = diff
+      syncCoreToSuperAgent()
+      return diff
     } catch {
-      errorMessage = "漏斗反馈失败：\(error.localizedDescription)"
+      errorMessage = "读取 Dream diff 失败：\(error.localizedDescription)"
+      return nil
+    }
+  }
+
+  @discardableResult
+  public func revertDreamRun(dreamId: String) async -> Bool {
+    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanId.isEmpty else { return false }
+    do {
+      let res: DeskDreamRevertResponse = try await api.request(
+        ["api", "memory", "dream", cleanId, "revert"],
+        body: Data("{}".utf8)
+      )
+      if let updated = res.resolvedDreamRun {
+        if let idx = dreamRuns.firstIndex(where: { $0.dreamId == updated.dreamId }) {
+          dreamRuns[idx] = updated
+        } else {
+          dreamRuns.insert(updated, at: 0)
+        }
+      } else if let idx = dreamRuns.firstIndex(where: { $0.dreamId == cleanId }) {
+        dreamRuns[idx].status = "manual_reverted"
+        dreamRuns[idx].revertedAt = Int64(Date().timeIntervalSince1970 * 1000)
+      } else {
+        dreamRuns.insert(
+          DreamRun(
+            dreamId: cleanId,
+            status: "manual_reverted",
+            pagesUpdated: activeDreamBrief?.pagesUpdated ?? 1,
+            diffSummary: activeDreamBrief?.diffSummary ?? "",
+            revertedAt: Int64(Date().timeIntervalSince1970 * 1000)
+          ),
+          at: 0
+        )
+      }
+      deskBriefItems.removeAll { $0.kind == "dream" && $0.id == cleanId }
+      rebuildLatestDreamBrief()
+      syncCoreToSuperAgent()
+      superAgentToast = "已一键撤销本次知识更新 (git revert)"
+      await refreshSuperAgent()
+      return true
+    } catch {
+      errorMessage = "撤销知识更新失败：\(error.localizedDescription)"
+      return false
     }
   }
 
@@ -1206,17 +1417,6 @@ public final class DeskStore: ObservableObject {
       await refreshSuperAgent()
     } catch {
       errorMessage = "撤销静音失败：\(error.localizedDescription)"
-    }
-  }
-
-  func decideLearning(id: String, decision: String) async {
-    guard let body = try? JSONSerialization.data(withJSONObject: ["decision": decision]) else { return }
-    do {
-      let _: SuperAgentGenericAck = try await api.request(["api", "learnings", id, "decide"], body: body)
-      superAgentToast = decision == "accept" ? "已采纳并写入本人记忆" : (decision == "note_only" ? "已记为备忘" : "已驳回该学习提议")
-      await refreshSuperAgent()
-    } catch {
-      errorMessage = "审批学习提议失败：\(error.localizedDescription)"
     }
   }
 
@@ -1256,9 +1456,32 @@ public final class DeskStore: ObservableObject {
     episodes = built.episodes
     edges = built.edges
     mergedSaved = built.mergedSaved
+    applyDeskWaitingMetadataToEpisodes()
     if selectedId == nil || !episodes.contains(where: { $0.id == selectedId }) {
       let ranked = DeskProjection.rankPending(episodes.filter { $0.status == .pending }, mode: sortMode)
       selectedId = ranked.first?.id ?? episodes.first?.id
+    }
+  }
+
+  private func applyDeskWaitingMetadataToEpisodes() {
+    guard !deskWaitingOther.isEmpty, !episodes.isEmpty else { return }
+    for idx in episodes.indices {
+      let ep = episodes[idx]
+      let hit = deskWaitingOther.first { card in
+        card.id == ep.primary.id
+          || ep.members.contains(where: { $0.id == card.id })
+          || (card.entityKey != nil && card.entityKey == ep.primary.entityKey)
+      }
+      if let hit {
+        episodes[idx].replyStatus = hit.replyStatus ?? (hit.isAnsweredUnverified ? "answered_unverified" : nil)
+        episodes[idx].unverifiedReplyRef = hit.unverifiedReplyRef
+        if hit.isAnsweredUnverified {
+          episodes[idx].stageLabel = "已回图·待核验"
+          if !episodes[idx].subBadges.contains("图片/截图回复·待核验") {
+            episodes[idx].subBadges.append("图片/截图回复·待核验")
+          }
+        }
+      }
     }
   }
 
@@ -1274,13 +1497,23 @@ public final class DeskStore: ObservableObject {
     overlay.frozen = next
     if next { cancelUndo(runCancel: true) }
     reproject()
-    if funnelPage != nil,
-       let body = try? JSONSerialization.data(withJSONObject: ["stopped": next, "reason": "pachat_mac_stop"]) {
-      Task { @MainActor [weak self] in
-        guard let self else { return }
-        let _: SuperAgentGenericAck? = try? await self.api.request(["api", "stop"], body: body)
-      }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.syncFrozenState(next)
     }
+  }
+
+  @discardableResult
+  public func syncFrozenState(_ next: Bool) async -> Bool {
+    overlay.frozen = next
+    if next { cancelUndo(runCancel: true) }
+    reproject()
+    guard await ensureCoreApiReady(),
+          let body = try? JSONSerialization.data(withJSONObject: ["stopped": next, "reason": "pachat_mac_stop"]) else {
+      return false
+    }
+    let ack: SuperAgentGenericAck? = try? await api.request(["api", "stop"], body: body)
+    return ack != nil
   }
 
   func dispatch(worker: DeskWorker, episodeId: String, episodeTitle: String) {
@@ -1492,7 +1725,7 @@ public final class DeskStore: ObservableObject {
     let epId = ep.id
     guard !overlay.frozen, overlay.staleReasons[epId] == nil else { return }
 
-    // Govern Core outbound strictly by Core API readiness (endpoint / /api/health), NEVER funnelPage != nil.
+    // Govern Core outbound strictly by Core API readiness (/api/health).
     if !coreApiReady {
       do {
         let health: DeskHealthResponse = try await api.request(["api", "health"])
@@ -1504,6 +1737,7 @@ public final class DeskStore: ObservableObject {
           return
         }
         coreApiReady = true
+        syncCoreToSuperAgent()
       } catch {
         let msg = "外发失败：本机 Core 未就绪（\(error.localizedDescription)）。"
         errorMessage = msg
@@ -1526,6 +1760,9 @@ public final class DeskStore: ObservableObject {
       "knowledgeRevisions": meta.knowledgeRevisions,
       "audience": meta.audience,
       "grantVersion": grantVersion,
+      "provenance": meta.provenance,
+      "ownerHasSentToTarget": meta.ownerHasSentToTarget,
+      "ownerHasPostedInTarget": meta.ownerHasPostedInTarget,
       "actionKind": "message",
       "contextScopeKey": meta.targetRef,
       "contextRev": boundRev,
@@ -1685,8 +1922,8 @@ public final class DeskStore: ObservableObject {
     overlay.chiefMessages.append(DeskChiefMessage(id: "cu_\(UUID().uuidString.prefix(8))", own: true, at: Date(), text: text, ref: nil))
     objectWillChange.send()
 
-    // Prefer real Super Agent Core v2 Chief loop (`POST /api/chief/ask`) when available.
-    if funnelPage != nil,
+    // Prefer real Super Agent Core v2 Chief loop (`POST /api/chief/ask`) when Core API is ready.
+    if await ensureCoreApiReady(),
        let reqBody = try? JSONSerialization.data(withJSONObject: [
          "question": text,
          "sensitivity": "normal",

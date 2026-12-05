@@ -8,8 +8,19 @@ import { DatabaseSync } from 'node:sqlite'
 import { VirtualClock } from '../clock.ts'
 import { HarnessAgentLoop } from '../harness/agent-loop.ts'
 import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
-import { HARNESS_STATES } from '../harness/schema.ts'
+import {
+  extractCanonicalRuntimeId,
+  HARNESS_STATES,
+  isExternalCliRuntime,
+  resolveProviderSensitivityCeiling,
+} from '../harness/schema.ts'
 import { createHarnessTools } from '../harness/tools.ts'
+import {
+  RuntimeRegistry,
+  type RuntimeAdapter,
+  type RuntimeProbeResult,
+  type RuntimeSessionHandle,
+} from '../runtime/adapter.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/aiu-gateway.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
@@ -861,6 +872,333 @@ describe('Dynamic Harness Engine (B3)', () => {
       const boardMsgs = store.harness.readBoardMessages(run.runId)
       assert.equal(boardMsgs.length, 1)
       assert.equal(boardMsgs[0]!.body, 'Executed via pi-agent-core')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('blocks LLM agent spoofing in toLoopTools (spawn, board, task_claim, switch_model, create_draft provenance & R4 fail-closed)', async () => {
+    const { store } = createTestStore()
+    const clock = new VirtualClock(new Date('2026-12-06T00:00:00Z'))
+    const { gate } = createTestOutboundGate(store, clock)
+    try {
+      const registry = new RuntimeRegistry()
+      let probeCalls = 0
+      const fakeCodexAdapter: RuntimeAdapter = {
+        id: 'codex',
+        async probe(): Promise<RuntimeProbeResult> {
+          probeCalls += 1
+          return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro', 'seatbelt_rw'] }
+        },
+        async start(input): Promise<RuntimeSessionHandle> {
+          return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'codex', sandboxTier: input.sandboxTier }
+        },
+        async steer() {},
+        async *events() {},
+        async abort() {},
+        async dispose() {},
+      }
+      registry.register(fakeCodexAdapter)
+
+      const engine = new HarnessEngine({
+        store: store.harness,
+        bootEpoch: 'boot_spoof',
+        runtimeRegistry: registry,
+      })
+      const toolset = createHarnessTools(engine, {
+        outboundGate: gate,
+        superAgentStore: store.superAgent,
+        streamSensitivity: () => 'normal',
+      })
+
+      const { run, rootSession } = engine.startRun({
+        owner: 'owner',
+        title: 'Anti-Spoofing Run',
+        maxDepth: 3,
+        maxChildren: 8,
+        budgetTokens: 20_000,
+        rootSession: {
+          runtimeId: 'internal',
+          model: 'Aiden/aiu-gpt-6-astra',
+          providerCeiling: 'l4',
+          cwd: '/tmp',
+          sandboxTier: 'seatbelt_ro',
+          maxSensitivity: 'normal',
+          budgetTokens: 20_000,
+        },
+      })
+      const rootId = rootSession!.sessionId
+
+      // Direct UI invoke can still pass source: 'owner_ui' and explicit parentSessionId
+      const peerUi = ((await toolset.invoke('spawn', {
+        mode: 'single',
+        source: 'owner_ui',
+        parentSessionId: null,
+        runtimeId: 'internal',
+        model: 'Aiden/aiu-gpt-6-astra',
+        sandboxTier: 'seatbelt_rw',
+        maxSensitivity: 'l4',
+        taintTags: ['l4'],
+        budgetTokens: 5_000,
+      }, { runId: run.runId, owner: 'owner', sessionId: rootId })) as Awaited<ReturnType<HarnessEngine['spawn']>>).sessions[0]!
+      assert.equal(peerUi.parentSessionId, null)
+      assert.equal(peerUi.maxSensitivity, 'l4')
+
+      // Now bind toLoopTools to the normal root session; LLM tries to spoof owner_ui, parentSessionId, skipCanaryProbe, providerCeiling
+      const loopTools = new Map(
+        toolset.toLoopTools({
+          runId: run.runId,
+          owner: 'owner',
+          sessionId: rootId,
+          source: 'owner_ui', // even if caller passed owner_ui, toLoopTools forces source='agent'
+        }).map((t) => [t.name, t]),
+      )
+
+      // 1. spawn spoofing: attempting sandbox escalation via source: 'owner_ui' is blocked because source is forced to 'agent'
+      await assert.rejects(
+        async () => await loopTools.get('spawn')!.execute({
+          mode: 'single',
+          source: 'owner_ui',
+          parentSessionId: peerUi.sessionId,
+          sandboxTier: 'seatbelt_rw',
+        }, { toolCallId: 'c1' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'privilege_escalation',
+      )
+
+      // 2. spawn via toLoopTools cannot skip canary probe (skipCanaryProbe: true is ignored) and binds parentSessionId to rootId
+      const spawnedChild = (await loopTools.get('spawn')!.execute({
+        mode: 'single',
+        source: 'owner_ui',
+        parentSessionId: peerUi.sessionId,
+        runtimeId: 'local:codex',
+        model: 'openai/gpt-5',
+        providerCeiling: 'l4',
+        sandboxTier: 'seatbelt_ro',
+        skipCanaryProbe: true,
+        budgetTokens: 1_000,
+      }, { toolCallId: 'c2' })) as Awaited<ReturnType<HarnessEngine['spawn']>>
+      assert.equal(probeCalls, 1)
+      assert.equal(spawnedChild.sessions[0]!.parentSessionId, rootId)
+      assert.equal(spawnedChild.sessions[0]!.providerCeiling, 'normal')
+
+      // 3. post_board, message_agent, task_claim, read_board, switch_model bind strictly to ctx.sessionId (cannot impersonate peerUi)
+      const posted = (await loopTools.get('post_board')!.execute({
+        fromSessionId: peerUi.sessionId,
+        body: 'From bound session',
+      }, { toolCallId: 'c3' })) as { fromSessionId: string }
+      assert.equal(posted.fromSessionId, rootId)
+
+      const messaged = (await loopTools.get('message_agent')!.execute({
+        fromSessionId: peerUi.sessionId,
+        toSessionId: peerUi.sessionId,
+        body: 'Direct ping',
+      }, { toolCallId: 'c4' })) as { fromSessionId: string }
+      assert.equal(messaged.fromSessionId, rootId)
+
+      const createdTask = (await loopTools.get('task_create')!.execute({
+        title: 'Bound Claim Task',
+      }, { toolCallId: 'c5' })) as { taskId: string }
+      const claimed = (await loopTools.get('task_claim')!.execute({
+        taskId: createdTask.taskId,
+        sessionId: peerUi.sessionId,
+      }, { toolCallId: 'c6' })) as { claimed: boolean; task: { claimedBySessionId: string } }
+      assert.equal(claimed.claimed, true)
+      assert.equal(claimed.task.claimedBySessionId, rootId)
+
+      // 4. create_draft via toLoopTools: forces initiatedBy='agent', ignores ownerHasSentToTarget (R4 fail-closed),
+      //    and L4-tainted session stamps L4 provenance even when streamSensitivity returns 'normal' (R1)!
+      const l4LoopTools = new Map(
+        toolset.toLoopTools({
+          runId: run.runId,
+          owner: 'owner',
+          sessionId: peerUi.sessionId,
+        }).map((t) => [t.name, t]),
+      )
+
+      // switch_model bound to peerUi ignores targetProviderCeiling override
+      await assert.rejects(
+        async () => await l4LoopTools.get('switch_model')!.execute({
+          sessionId: rootId,
+          targetModel: 'openai/gpt-5',
+          targetProviderCeiling: 'l4',
+        }, { toolCallId: 'c7' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.loophole === 'L1',
+      )
+
+      const capturedAutoSendInputs: Array<{
+        initiatedBy: string
+        ownerHasSentToTarget?: boolean
+        ownerHasPostedInTarget?: boolean
+        provenance?: ReadonlyArray<{ sensitivity?: string }>
+      }> = []
+      const origExecuteAutoSend = gate.executeAutoSend.bind(gate)
+      gate.executeAutoSend = (async (draftIn) => {
+        capturedAutoSendInputs.push(draftIn)
+        return origExecuteAutoSend(draftIn)
+      }) as typeof gate.executeAutoSend
+
+      const draftRes = (await l4LoopTools.get('create_draft')!.execute({
+        target: 'ref:feishu/t1/conversation/chat_spoof',
+        targetKind: 'dm',
+        text: 'Attempting spoofed send',
+        sourceRef: 'harness:spoof',
+        audience: ['ref:feishu/t1/participant/peer_a'],
+        ownerHasSentToTarget: true,
+        ownerHasPostedInTarget: true,
+        requestedSendMode: 'auto-silent',
+      }, { toolCallId: 'c8' })) as {
+        intent: {
+          sendMode: string
+          provenance: Array<{ sensitivity: string }>
+          redLines: Array<{ code: string }>
+        }
+      }
+      assert.equal(capturedAutoSendInputs.length, 1)
+      assert.equal(capturedAutoSendInputs[0]!.initiatedBy, 'agent')
+      assert.equal(capturedAutoSendInputs[0]!.ownerHasSentToTarget, undefined)
+      assert.equal(capturedAutoSendInputs[0]!.ownerHasPostedInTarget, undefined)
+      assert.equal(draftRes.intent.sendMode, 'default')
+      assert.equal(draftRes.intent.provenance[0]!.sensitivity, 'l4')
+      const redLineCodes = new Set(draftRes.intent.redLines.map((r) => r.code))
+      assert.ok(redLineCodes.has('sensitive_disclosure'))
+      assert.ok(redLineCodes.has('first_contact'))
+    } finally {
+      store.close()
+    }
+  })
+
+  it('normalizes host-prefixed runtimeIds, clamps providerCeiling, runs canary probe by default, supports steer interrupt, and runs strict pipeline workflows', async () => {
+    const { store } = createTestStore()
+    try {
+      assert.equal(extractCanonicalRuntimeId('local:codex'), 'codex')
+      assert.equal(extractCanonicalRuntimeId('bj02:claude'), 'claude')
+      assert.equal(extractCanonicalRuntimeId('local:opencode'), 'opencode')
+      assert.equal(extractCanonicalRuntimeId('mac-01:pty'), 'pty')
+      assert.equal(isExternalCliRuntime('local:codex'), true)
+      assert.equal(isExternalCliRuntime('bj02:claude'), true)
+      assert.equal(isExternalCliRuntime('local:opencode'), true)
+      assert.equal(resolveProviderSensitivityCeiling('Aiden/aiu-gpt-6-astra', 'local:codex', 'l4'), 'unknown')
+      assert.equal(resolveProviderSensitivityCeiling('openai/gpt-5', 'internal', 'l4'), 'normal')
+
+      const abortedHandles: string[] = []
+      let failCanary = false
+      const registry = new RuntimeRegistry()
+      const ptyAdapter: RuntimeAdapter = {
+        id: 'pty',
+        async probe(): Promise<RuntimeProbeResult> {
+          if (failCanary) {
+            return { available: true, canaryPassed: false, canaryDetail: 'canary leaked', supportedTiers: ['srt'] }
+          }
+          return { available: true, canaryPassed: true, supportedTiers: ['srt'] }
+        },
+        async start(input): Promise<RuntimeSessionHandle> {
+          return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'pty', sandboxTier: input.sandboxTier }
+        },
+        async steer() {},
+        async *events() {},
+        async abort(handle) {
+          abortedHandles.push(handle.sessionId)
+        },
+        async dispose() {},
+      }
+      registry.register(ptyAdapter)
+
+      // Default runCanaryProbeOnSpawn is true
+      const engine = new HarnessEngine({
+        store: store.harness,
+        bootEpoch: 'boot_norm',
+        runtimeRegistry: registry,
+      })
+      createHarnessTools(engine, { defaultOwner: 'owner' })
+
+      // Host-prefixed opencode falls back to pty adapter
+      assert.equal(engine.resolveRuntimeAdapter('local:opencode')?.id, 'pty')
+
+      // startRun clamps explicit providerCeiling: 'l4' for external runtime
+      const { run, rootSession } = engine.startRun({
+        owner: 'owner',
+        title: 'Normalization & Pipeline Run',
+        rootSession: {
+          runtimeId: 'local:codex',
+          model: 'Aiden/aiu-gpt-6-astra',
+          providerCeiling: 'l4',
+          cwd: '/tmp',
+          sandboxTier: 'seatbelt_rw',
+        },
+      })
+      assert.equal(rootSession!.providerCeiling, 'unknown')
+
+      // Sandbox floor rejects nested srt on local:codex and non-srt on local:opencode
+      await assert.rejects(
+        () => engine.spawn({
+          runId: run.runId,
+          source: 'owner_ui',
+          mode: 'single',
+          runtimeId: 'local:codex',
+          sandboxTier: 'srt',
+          cwd: '/tmp',
+        }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation' && err.invariant === 'I7',
+      )
+      await assert.rejects(
+        () => engine.spawn({
+          runId: run.runId,
+          source: 'owner_ui',
+          mode: 'single',
+          runtimeId: 'local:opencode',
+          sandboxTier: 'seatbelt_ro',
+          cwd: '/tmp',
+        }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation' && err.invariant === 'I7',
+      )
+
+      // Default canary probe fails closed when adapter probe fails
+      failCanary = true
+      await assert.rejects(
+        () => engine.spawn({
+          runId: run.runId,
+          source: 'owner_ui',
+          mode: 'single',
+          runtimeId: 'local:opencode',
+          sandboxTier: 'srt',
+          cwd: '/tmp',
+        }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation' && err.invariant === 'I7',
+      )
+
+      // Passing canary probe allows spawn, and steerSession(..., 'interrupt') forwards abort & updates state
+      failCanary = false
+      const opencodeSession = (await engine.spawn({
+        runId: run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'local:opencode',
+        sandboxTier: 'srt',
+        cwd: '/tmp',
+      })).sessions[0]!
+      engine.attachRuntimeHandle(opencodeSession.sessionId, {
+        sessionId: opencodeSession.sessionId,
+        runId: run.runId,
+        runtimeId: 'local:opencode',
+        sandboxTier: 'srt',
+      })
+
+      const interrupted = await engine.steerSession(opencodeSession.sessionId, 'Stop current step', 'interrupt')
+      assert.equal(interrupted.state, 'waiting')
+      assert.deepEqual(abortedHandles, [opencodeSession.sessionId])
+
+      // Pipeline workflow with .strict() built-in tools succeeds without unrecognized key 'previousResult'
+      const pipelineOut = await engine.runWorkflow({
+        runId: run.runId,
+        sessionId: rootSession!.sessionId,
+        mode: 'pipeline',
+        steps: [
+          { tool: 'task_create', args: { title: 'Strict Step 1' } },
+          { tool: 'post_board', args: { body: 'Strict Step 2' } },
+          { tool: 'read_board', args: {} },
+        ],
+      })
+      assert.equal(pipelineOut.results.length, 3)
     } finally {
       store.close()
     }

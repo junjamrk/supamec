@@ -7,12 +7,14 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import {
   RuntimeRegistry,
   terminateProcessGroup,
+  type RuntimeAdapter,
   type RuntimeSessionHandle,
   type SandboxTier,
 } from '../runtime/adapter.ts'
 import type { HarnessAgentLoop } from './agent-loop.ts'
 import {
   clampChildSendMode,
+  extractCanonicalRuntimeId,
   type HardWriteGateKind,
   type HarnessEvent,
   type HarnessRun,
@@ -95,6 +97,7 @@ export interface RegisteredEngineTool<I = Record<string, unknown>, O = unknown> 
   readonly name: string
   readonly description: string
   readonly readOnly?: boolean
+  readonly acceptsPreviousResult?: boolean
   execute(input: I, ctx: EngineToolInvocationContext): Promise<O> | O
 }
 
@@ -103,6 +106,8 @@ export interface EngineToolInvocationContext {
   readonly runId: string
   readonly sessionId?: string
   readonly source: SpawnSource
+  readonly isAgentTurn?: boolean
+  readonly previousResult?: unknown
 }
 
 export interface OutboundDispatchRequest {
@@ -254,6 +259,7 @@ export interface RunWorkflowInput {
   runId: string
   sessionId?: string
   source?: SpawnSource
+  isAgentTurn?: boolean
   mode: WorkflowMode
   steps: readonly WorkflowStepInput[]
 }
@@ -344,7 +350,21 @@ export class HarnessEngine {
     this.outboundExecutor = options.outboundExecutor
     this.worktreePreparer = options.worktreePreparer ?? defaultWorktreePreparer
     this.terminateProcess = options.terminateProcess ?? ((pid, pgid) => terminateProcessGroup(pid, pgid))
-    this.runCanaryProbeOnSpawn = options.runCanaryProbeOnSpawn ?? false
+    this.runCanaryProbeOnSpawn = options.runCanaryProbeOnSpawn ?? true
+  }
+
+  resolveRuntimeAdapter(runtimeId: string): RuntimeAdapter | undefined {
+    if (!this.runtimeRegistry) return undefined
+    const direct = this.runtimeRegistry.get(runtimeId)
+    if (direct) return direct
+    const canonical = extractCanonicalRuntimeId(runtimeId)
+    if (!canonical) return undefined
+    const byCanonical = this.runtimeRegistry.get(canonical)
+    if (byCanonical) return byCanonical
+    if (canonical === 'opencode') {
+      return this.runtimeRegistry.get('pty')
+    }
+    return undefined
   }
 
   // ---- Engine Tool Registry ----
@@ -446,7 +466,7 @@ export class HarnessEngine {
     const rs = input.rootSession
     const runtimeId = rs.runtimeId ?? 'internal'
     const model = rs.model ?? 'Aiden/aiu-gpt-6-astra'
-    const providerCeiling = rs.providerCeiling ?? resolveProviderSensitivityCeiling(model, runtimeId)
+    const providerCeiling = resolveProviderSensitivityCeiling(model, runtimeId, rs.providerCeiling)
     const taintTags = normalizeTaintTags(rs.taintTags)
     const effectiveSens = sensitivityFromTaintTags(taintTags, rs.maxSensitivity ?? 'normal')
     if (isExternalCliRuntime(runtimeId) && effectiveSens === 'l4') {
@@ -526,15 +546,15 @@ export class HarnessEngine {
   // ---- Sandbox Floor (I7) ----
 
   private validateSandboxFloor(runtimeId: string, sandboxTier: SandboxTier): void {
-    const lower = runtimeId.trim().toLowerCase()
-    if ((lower === 'codex' || lower === 'claude') && sandboxTier === 'srt') {
+    const canonical = extractCanonicalRuntimeId(runtimeId)
+    if ((canonical === 'codex' || canonical === 'claude') && sandboxTier === 'srt') {
       throw new HarnessPolicyError(
         'sandbox_violation',
         'I7',
         `${runtimeId} must use native sandbox (seatbelt_ro/seatbelt_rw), never nested srt`,
       )
     }
-    if ((lower === 'pty' || lower === 'opencode') && sandboxTier !== 'srt' && sandboxTier !== 'microvm' && sandboxTier !== 'ssh_remote') {
+    if ((canonical === 'pty' || canonical === 'opencode') && sandboxTier !== 'srt' && sandboxTier !== 'microvm' && sandboxTier !== 'ssh_remote') {
       throw new HarnessPolicyError(
         'sandbox_violation',
         'I7',
@@ -609,9 +629,11 @@ export class HarnessEngine {
 
     const targetRuntimeId = input.runtimeId ?? spec?.runtimeId ?? parent?.runtimeId ?? 'internal'
     const targetModel = input.model ?? spec?.model ?? parent?.model ?? 'Aiden/aiu-gpt-6-astra'
-    const targetProviderCeiling =
-      input.providerCeiling ??
-      resolveProviderSensitivityCeiling(targetModel, targetRuntimeId)
+    const targetProviderCeiling = resolveProviderSensitivityCeiling(
+      targetModel,
+      targetRuntimeId,
+      input.providerCeiling,
+    )
 
     const targetSandboxTier: SandboxTier =
       input.sandboxTier ??
@@ -622,9 +644,9 @@ export class HarnessEngine {
     // I7: sandbox floor validation
     this.validateSandboxFloor(targetRuntimeId, targetSandboxTier)
 
-    // Optional real RuntimeAdapter deterministic probe if registered & enabled
-    if (this.runCanaryProbeOnSpawn && !input.skipCanaryProbe && this.runtimeRegistry) {
-      const adapter = this.runtimeRegistry.get(targetRuntimeId)
+    // Real RuntimeAdapter deterministic probe when registered & enabled (default true)
+    if (this.runCanaryProbeOnSpawn && !input.skipCanaryProbe) {
+      const adapter = this.resolveRuntimeAdapter(targetRuntimeId)
       if (adapter) {
         const probe = await adapter.probe({
           cwd: input.cwd ?? parent?.cwd ?? process.cwd(),
@@ -1163,7 +1185,11 @@ export class HarnessEngine {
 
   // ---- Steer / Interrupt / Kill ----
 
-  async steerSession(sessionId: string, message: string, action: 'steer' | 'conclude_now' | 'rethink' = 'steer'): Promise<HarnessSession> {
+  async steerSession(
+    sessionId: string,
+    message: string,
+    action: 'steer' | 'conclude_now' | 'rethink' | 'interrupt' = 'steer',
+  ): Promise<HarnessSession> {
     const now = this.nowMs()
     const session = this.store.getSession(sessionId)
     if (!session) throw new HarnessPolicyError('not_found', 'I5', `Session not found: ${sessionId}`)
@@ -1172,10 +1198,31 @@ export class HarnessEngine {
     }
 
     const loop = this.loops.get(sessionId)
-    loop?.steer(message)
-
-    const adapter = this.runtimeRegistry?.get(session.runtimeId)
+    const adapter = this.resolveRuntimeAdapter(session.runtimeId)
     const handle = this.runtimeHandles.get(sessionId)
+
+    if (action === 'interrupt') {
+      loop?.abort()
+      if (adapter && handle) {
+        await adapter.abort(handle, message)
+      }
+      const updated = this.store.updateSession(
+        sessionId,
+        { state: 'waiting', summary: message },
+        now,
+      )!
+      this.emitAndRecordEvent({
+        runId: session.runId,
+        sessionId,
+        kind: 'session.interrupted',
+        taintTags: updated.taintTags,
+        payload: { action, reason: message },
+        nowMs: now,
+      })
+      return updated
+    }
+
+    loop?.steer(message)
     if (adapter && handle) {
       await adapter.steer(handle, { message, action })
     }
@@ -1204,7 +1251,7 @@ export class HarnessEngine {
     if (session.state === 'stopped') return session
 
     this.loops.get(sessionId)?.abort()
-    const adapter = this.runtimeRegistry?.get(session.runtimeId)
+    const adapter = this.resolveRuntimeAdapter(session.runtimeId)
     const handle = this.runtimeHandles.get(sessionId)
     if (adapter && handle) {
       await adapter.abort(handle, reason)
@@ -1251,7 +1298,7 @@ export class HarnessEngine {
         continue
       }
       this.loops.get(s.sessionId)?.abort()
-      const adapter = this.runtimeRegistry?.get(s.runtimeId)
+      const adapter = this.resolveRuntimeAdapter(s.runtimeId)
       const handle = this.runtimeHandles.get(s.sessionId)
       if (adapter && handle) {
         try {
@@ -1313,7 +1360,7 @@ export class HarnessEngine {
         continue
       }
       this.loops.get(s.sessionId)?.abort()
-      const adapter = this.runtimeRegistry?.get(s.runtimeId)
+      const adapter = this.resolveRuntimeAdapter(s.runtimeId)
       const handle = this.runtimeHandles.get(s.sessionId)
       if (adapter && handle) {
         try {
@@ -1787,11 +1834,14 @@ export class HarnessEngine {
       }
     }
 
+    const source: SpawnSource = input.source ?? 'agent'
+    const isAgentTurn = input.isAgentTurn ?? (source !== 'owner_ui')
     const ctx: EngineToolInvocationContext = {
       engine: this,
       runId: input.runId,
       sessionId: input.sessionId,
-      source: input.source ?? 'agent',
+      source,
+      isAgentTurn,
     }
 
     let results: WorkflowStepOutcome[]
@@ -1811,13 +1861,15 @@ export class HarnessEngine {
         const step = input.steps[idx]!
         const id = step.id ?? `step_${idx}`
         const tool = this.tools.get(step.tool.trim())!
-        const args: Record<string, unknown> = {
-          ...(step.args ?? {}),
-          ...(prevOutput !== undefined && step.args?.previousResult === undefined
-            ? { previousResult: prevOutput }
-            : {}),
+        const stepCtx: EngineToolInvocationContext = {
+          ...ctx,
+          ...(prevOutput !== undefined ? { previousResult: prevOutput } : {}),
         }
-        const output = await tool.execute(args, ctx)
+        const args: Record<string, unknown> =
+          tool.acceptsPreviousResult !== false && prevOutput !== undefined && step.args?.previousResult === undefined
+            ? { ...(step.args ?? {}), previousResult: prevOutput }
+            : { ...(step.args ?? {}) }
+        const output = await tool.execute(args, stepCtx)
         prevOutput = output
         results.push({ id, tool: tool.name, output })
       }

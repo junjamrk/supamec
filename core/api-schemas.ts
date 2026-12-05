@@ -163,3 +163,170 @@ export const deskResponse = z.object({
 export type DeskCard = z.infer<typeof deskCardSchema>
 export type DeskBriefItem = z.infer<typeof deskBriefItemSchema>
 export type DeskResponse = z.infer<typeof deskResponse>
+
+// ---- Harness & Living KB API Schemas ----
+
+export const apiSandboxTierSchema = z.enum(['seatbelt_ro', 'seatbelt_rw', 'srt', 'microvm', 'ssh_remote'])
+export const apiSensitivitySchema = z.enum(['normal', 'l4', 'unknown'])
+export const apiWorkspaceModeSchema = z.enum(['inherit', 'worktree', 'remote'])
+export const apiHarnessStateSchema = z.enum(['running', 'waiting', 'blocked', 'stopped'])
+export const apiDreamTriggerKindSchema = z.enum(['idle', 'session_end', 'nightly', 'manual'])
+
+export const harnessCreateRunRequest = z.object({
+  owner: z.string().trim().min(1).optional(),
+  title: z.string().trim().min(1).max(240),
+  goal: z.string().max(4000).optional(),
+  originStream: z.string().trim().min(1).nullable().optional(),
+  origin_stream: z.string().trim().min(1).nullable().optional(),
+  originRef: z.string().trim().min(1).nullable().optional(),
+  origin_ref: z.string().trim().min(1).nullable().optional(),
+  maxDepth: z.number().int().min(0).max(8).optional(),
+  max_depth: z.number().int().min(0).max(8).optional(),
+  maxChildren: z.number().int().min(1).max(64).optional(),
+  max_children: z.number().int().min(1).max(64).optional(),
+  budgetTokens: z.number().int().min(0).optional(),
+  budget_tokens: z.number().int().min(0).optional(),
+}).strict()
+
+export const harnessUpsertSpecRequest = z.object({
+  spec_id: z.string().trim().min(1).optional(),
+  specId: z.string().trim().min(1).optional(),
+  name: z.string().trim().min(1).max(160),
+  role: z.string().trim().min(1).max(120),
+  runtime_id: z.string().trim().min(1).optional(),
+  runtimeId: z.string().trim().min(1).optional(),
+  model: z.string().trim().max(160).optional(),
+  sandbox_tier: apiSandboxTierSchema.optional(),
+  sandboxTier: apiSandboxTierSchema.optional(),
+  max_sensitivity: apiSensitivitySchema.optional(),
+  maxSensitivity: apiSensitivitySchema.optional(),
+  system_prompt: z.string().max(16_000).optional(),
+  systemPrompt: z.string().max(16_000).optional(),
+  tools: z.array(z.string().trim().min(1)).optional(),
+}).strict().refine(
+  v => Boolean(v.runtime_id ?? v.runtimeId),
+  { message: 'runtime_id or runtimeId is required' },
+)
+
+export const harnessAddAgentRequest = z.object({
+  spec_id: z.string().trim().min(1).optional(),
+  specId: z.string().trim().min(1).optional(),
+  runtime_id: z.string().trim().min(1).optional(),
+  runtimeId: z.string().trim().min(1).optional(),
+  model: z.string().trim().max(160).optional(),
+  role: z.string().trim().min(1).max(120).optional(),
+  workspace_mode: apiWorkspaceModeSchema.optional(),
+  workspaceMode: apiWorkspaceModeSchema.optional(),
+  sandbox_tier: apiSandboxTierSchema.optional(),
+  sandboxTier: apiSandboxTierSchema.optional(),
+  max_sensitivity: apiSensitivitySchema.optional(),
+  maxSensitivity: apiSensitivitySchema.optional(),
+  cwd: z.string().trim().min(1).optional(),
+  source: z.enum(['agent', 'owner_ui', 'system']).optional(),
+  summary: z.string().max(1000).optional(),
+}).strict().refine(
+  v => Boolean((v.spec_id ?? v.specId) || (v.runtime_id ?? v.runtimeId)),
+  { message: 'spec_id or runtime_id is required' },
+)
+
+export const harnessSteerRequest = z.object({
+  message: z.string().trim().min(1).max(8000),
+  action: z.enum(['steer', 'conclude_now', 'rethink', 'interrupt']).optional(),
+}).strict()
+
+export const harnessSwitchModelRequest = z.object({
+  model: z.string().trim().min(1).max(160).optional(),
+  targetModel: z.string().trim().min(1).max(160).optional(),
+  target_model: z.string().trim().min(1).max(160).optional(),
+  provider_ceiling: apiSensitivitySchema.optional(),
+  providerCeiling: apiSensitivitySchema.optional(),
+  targetProviderCeiling: apiSensitivitySchema.optional(),
+}).strict().refine(
+  v => Boolean(v.model ?? v.targetModel ?? v.target_model),
+  { message: 'model is required' },
+)
+
+export const harnessStopRunRequest = z.object({
+  reason: z.string().trim().max(500).optional(),
+}).strict()
+
+export const memoryPauseRequest = z.object({
+  paused: z.boolean(),
+  reason: z.string().trim().max(500).optional(),
+}).strict()
+
+export const dreamPageConsolidationRequest = z.object({
+  slug: z.string().trim().min(1).max(240),
+  title: z.string().trim().max(240).optional(),
+  compiledTruth: z.string().max(32_000).optional(),
+  compiled_truth: z.string().max(32_000).optional(),
+  timelineEntry: z.string().max(4000).optional(),
+  timeline_entry: z.string().max(4000).optional(),
+  appendTimeline: z.boolean().optional(),
+  append_timeline: z.boolean().optional(),
+  wikilinks: z.array(z.string().trim().min(1)).optional(),
+  sensitivity: apiSensitivitySchema.optional(),
+  sourceRef: z.string().trim().max(256).optional(),
+  source_ref: z.string().trim().max(256).optional(),
+}).strict()
+
+export const memoryDreamRequest = z.object({
+  trigger_kind: apiDreamTriggerKindSchema.optional(),
+  triggerKind: apiDreamTriggerKindSchema.optional(),
+  brain: z.enum(['private', 'work']).optional(),
+  pages: z.array(dreamPageConsolidationRequest).max(100).optional(),
+}).strict()
+
+export const memoryDreamRevertRequest = z.object({
+  reason: z.string().trim().max(500).optional(),
+}).strict()
+
+export const memoryMorningBriefSchema = z.object({
+  dream_id: z.string(),
+  pages_updated: z.number().int().nonnegative(),
+  summary: z.string(),
+  status: z.string(),
+  diff_summary: z.string(),
+  created_at: z.number().int(),
+}).strict()
+
+export const memoryPauseResponse = z.object({
+  paused: z.boolean(),
+  reason: z.string(),
+  updated_at: z.number().int(),
+}).strict()
+
+export const memoryDreamDiffResponse = z.object({
+  dream_id: z.string(),
+  brain: z.enum(['private', 'work']).optional(),
+  status: z.string().optional(),
+  pages_updated: z.number().int().nonnegative().optional(),
+  base_sha: z.string().optional(),
+  head_sha: z.string().nullable().optional(),
+  diff_summary: z.string().optional(),
+  diff: z.string(),
+  files_changed: z.array(z.string()),
+}).strict()
+
+export const memoryDreamRevertResponse = z.object({
+  dream_id: z.string(),
+  status: z.string(),
+  regression_sample_path: z.string(),
+  revert_commit_sha: z.string().optional(),
+  dream_run: z.unknown().optional(),
+}).strict()
+
+export const harnessRunsResponse = z.object({
+  runs: z.array(z.unknown()),
+  sessions: z.array(z.unknown()),
+  board_messages: z.array(z.unknown()),
+  shared_tasks: z.array(z.unknown()),
+  tasks: z.array(z.unknown()).optional(),
+  specs: z.array(z.unknown()),
+}).strict()
+
+export const harnessStopRunResponse = z.object({
+  run: z.unknown(),
+  stopped_sessions: z.array(z.unknown()).optional(),
+  outbox_frozen: z.literal(true),
+}).strict()

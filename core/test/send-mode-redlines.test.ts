@@ -980,4 +980,78 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
       }
     })
   })
+
+  it('rejects NaN / non-finite requestedJitterMs bypasses in resolveSendPolicy and executeAutoSend', async () => {
+    for (const badJitter of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -500, 0]) {
+      const plan = resolveSendPolicy({
+        policy: { initiative: 'proactive', sendMode: 'auto-silent', autoSilentEligible: true },
+        allowLarkxAutoSend: true,
+        requestedJitterMs: badJitter,
+        idempotencyKey: 'k-nan',
+        chatId: DM_CHAT_A,
+        text: 'ping',
+      })
+      assert.equal(plan.channel, 'larkx_auto_risk')
+      assert.equal(Number.isFinite(plan.jitterMs), true)
+      assert.ok(plan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
+    }
+
+    await withTempDir(async dir => {
+      const store = new Store(join(dir, 'nan-jitter.sqlite'))
+      try {
+        const clock = new VirtualClock(1_750_000_000_000)
+        const { connector: manualConn } = makeConnector('manual')
+        const { connector: autoConn, calls: autoCalls } = makeConnector('auto')
+        const sleepCalls: number[] = []
+        const breaker = new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true })
+        const gate = new OutboundGate({
+          store: store.outbound,
+          connector: manualConn,
+          autoSendConnector: autoConn,
+          clock,
+          breaker,
+          sendModes: store.sendModes,
+          echoRegistry: store.echoRegistry,
+          sleep: async ms => { sleepCalls.push(ms) },
+        })
+
+        for (let i = 0; i < 10; i += 1) {
+          gate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
+        }
+        gate.setSendModePolicy(OWNER, {
+          contactRef: PEER_A,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+        })
+        gate.setAllowLarkxAutoSend(OWNER, true)
+
+        const res = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/nan-jitter',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '非有限抖动参数不应绕过 3s 睡眠' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+          requestedJitterMs: Number.NaN,
+        })
+        assert.equal(res.executed, true)
+        assert.equal(res.transportPlan.channel, 'larkx_auto_risk')
+        assert.equal(Number.isFinite(res.transportPlan.jitterMs), true)
+        assert.ok(res.transportPlan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
+        assert.deepEqual(sleepCalls, [LARKX_AUTO_MIN_JITTER_MS])
+        assert.equal(autoCalls.length, 1)
+      } finally {
+        store.close()
+      }
+    })
+  })
 })

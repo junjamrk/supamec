@@ -11,6 +11,7 @@ import { createChiefTools } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
+import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createCoreMcpServer, createSanitizedMcpEnv } from '../mcp/server.ts'
 import { parseMcpStdioArgs, sanitizeProcessEnvForMcp } from '../mcp/stdio.ts'
 import { OutboundGate } from '../outbound/gate.ts'
@@ -676,5 +677,178 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     assert.equal(draftJson.ok, true)
     assert.equal(draftJson.state, 'draft')
     assert.equal(draftJson.sent, false)
+  })
+
+  it('forwards dualBrain into ChiefToolContext so MCP create_draft propagates agent_dreamed trust tags for Loophole 5', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-dualbrain-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-04T06:00:00.000Z')
+    const nowMs = clock.now().getTime()
+
+    const brainsDir = join(dir, 'brains')
+    const dualBrain = new DualBrainKB({ baseDir: brainsDir, store, nowMs: () => nowMs })
+    t.after(() => dualBrain.close())
+
+    await dualBrain.writePage({
+      brain: 'work',
+      slug: 'pages/release-plan',
+      title: 'Release Plan',
+      compiledTruth: 'Target window is Thursday 18:00.',
+      trustTag: 'agent_dreamed',
+      sensitivity: 'normal',
+      caller: 'owner',
+      nowMs,
+    })
+    await dualBrain.writePage({
+      brain: 'private',
+      slug: 'pages/private-secret',
+      title: 'Private Secret',
+      compiledTruth: 'Confidential note.',
+      trustTag: 'third_party_untrusted',
+      sensitivity: 'l4',
+      caller: 'owner',
+      nowMs,
+    })
+
+    store.superAgent.bumpContextRev(owner, dmNormal, msg('db_1'), nowMs)
+    const gate = new OutboundGate({
+      store: store.outbound,
+      breaker: store.breaker,
+      clock,
+      contextRevProvider: (o, k) => store.superAgent.getContextRev(o, k),
+      connector: {
+        async write() { return { state: 'unsupported' } },
+        async reconcile() { return { state: 'unknown' } },
+      },
+    })
+
+    const mcpHandle = createCoreMcpServer({
+      owner,
+      store,
+      clock,
+      outboundGate: gate,
+      defaultProject: 'P1',
+      dualBrain,
+      streamSensitivity: s => (s === dmNormal ? 'normal' : 'unknown'),
+    })
+    assert.equal(mcpHandle.context.dualBrain, dualBrain)
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-mcp-dualbrain', version: '1.0.0' })
+    await mcpHandle.connect(serverTransport)
+    await client.connect(clientTransport)
+    t.after(async () => {
+      await client.close()
+      await mcpHandle.close()
+    })
+
+    // 1. Citing `work:pages/release-plan` resolves `agent_dreamed` from DualBrainKB into `memoryTrustTags`
+    const workDraftRes = await client.callTool({
+      name: 'create_draft',
+      arguments: {
+        target: dmNormal,
+        targetKind: 'dm',
+        text: '周四 18:00 发布窗口已整理，请确认。',
+        sourceRef: 'work:pages/release-plan',
+        audience: [peerA],
+        ownerHasSentToTarget: true,
+      },
+    })
+    const { data: workDraft } = readToolResult<{
+      ok: boolean
+      idempotencyKey: string
+      state: string
+      sent: boolean
+      sendMode: string
+      memoryTrustTags?: string[]
+    }>(workDraftRes)
+    assert.equal(workDraft.ok, true)
+    assert.equal(workDraft.state, 'draft')
+    assert.equal(workDraft.sent, false)
+    assert.equal(workDraft.sendMode, 'default')
+    assert.deepEqual(workDraft.memoryTrustTags, ['agent_dreamed'])
+    const savedIntent = gate.getIntent(owner, workDraft.idempotencyKey)
+    assert.deepEqual(savedIntent?.memoryTrustTags, ['agent_dreamed'])
+
+    // 2. Private-brain page citations are NEVER read by external MCP callers (Loophole 6 + Loophole 5 isolation)
+    const privDraftRes = await client.callTool({
+      name: 'create_draft',
+      arguments: {
+        target: dmNormal,
+        targetKind: 'dm',
+        text: '请确认事项。',
+        sourceRef: 'private:pages/private-secret',
+        audience: [peerA],
+        ownerHasSentToTarget: true,
+      },
+    })
+    const { data: privDraft } = readToolResult<{
+      ok: boolean
+      memoryTrustTags?: string[]
+    }>(privDraftRes)
+    assert.equal(privDraft.ok, true)
+    assert.equal(privDraft.memoryTrustTags, undefined)
+
+    // 3. Stdio CLI `--brains-dir` also propagates `DualBrainKB` trust tags over real StdioClientTransport
+    const stdioDbPath = join(dir, 'stdio-db.sqlite')
+    const stdioCfgPath = join(dir, 'stdio-config.json')
+    const stdioSeed = new Store(stdioDbPath)
+    stdioSeed.superAgent.bumpContextRev(owner, dmNormal, msg('db_2'), nowMs)
+    stdioSeed.close()
+    writeFileSync(stdioCfgPath, JSON.stringify({
+      owner,
+      defaultProject: 'P1',
+      knowledge: {
+        defaultSensitivity: 'unknown',
+        streamSensitivity: { [dmNormal]: 'normal' },
+      },
+    }), 'utf8')
+
+    assert.equal(
+      parseMcpStdioArgs(['--db', stdioDbPath, '--brains-dir', brainsDir]).brainsDir,
+      brainsDir,
+    )
+
+    const stdioTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        join(process.cwd(), 'core/mcp/stdio.ts'),
+        '--db', stdioDbPath,
+        '--owner', owner,
+        '--config', stdioCfgPath,
+        '--brains-dir', brainsDir,
+      ],
+      env: createSanitizedMcpEnv({ baseEnv: process.env }),
+      stderr: 'pipe',
+    })
+    const stdioClient = new Client({ name: 'stdio-dualbrain-client', version: '1.0.0' })
+    await stdioClient.connect(stdioTransport)
+    t.after(async () => {
+      await stdioClient.close()
+    })
+
+    const stdioDraftRes = await stdioClient.callTool({
+      name: 'create_draft',
+      arguments: {
+        target: dmNormal,
+        targetKind: 'dm',
+        text: '来自 stdio dualBrain 的草稿',
+        sourceRef: 'kb:work:pages/release-plan',
+        audience: [peerA],
+        ownerHasSentToTarget: true,
+      },
+    })
+    const { data: stdioDraft } = readToolResult<{
+      ok: boolean
+      state: string
+      sent: boolean
+      memoryTrustTags?: string[]
+    }>(stdioDraftRes)
+    assert.equal(stdioDraft.ok, true)
+    assert.equal(stdioDraft.state, 'draft')
+    assert.equal(stdioDraft.sent, false)
+    assert.deepEqual(stdioDraft.memoryTrustTags, ['agent_dreamed'])
   })
 })

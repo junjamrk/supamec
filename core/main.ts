@@ -68,9 +68,15 @@ const mainConfigSchema = z.object({
   }).default({}),
   knowledge: z.object({
     allowedRoots: z.array(z.string().trim().min(1)).default([]),
+    brainsDir: z.string().trim().min(1).optional(),
+    preferBunGBrain: z.boolean().optional(),
     defaultSensitivity: sensitivityLevelSchema.default('unknown'),
     streamSensitivity: z.record(z.string(), sensitivityLevelSchema).default({}),
     callerSensitivity: sensitivityLevelSchema.optional(),
+  }).default({}),
+  runtime: z.object({
+    maxConcurrentSessions: z.number().int().positive().optional(),
+    runCanaryProbeOnSpawn: z.boolean().optional(),
   }).default({}),
 }).passthrough()
 
@@ -207,12 +213,10 @@ export function createSensitivityPolicy(
         if (!canAccessSensitivity(level)) return false
       }
     }
-    if (!canAccessSensitivity(cfg.knowledge.defaultSensitivity)) {
-      for (const ref of decision.evidenceRefs) {
-        if (ref.startsWith('ref:')) {
-          const level = cfg.knowledge.streamSensitivity[ref] ?? cfg.knowledge.defaultSensitivity
-          if (!canAccessSensitivity(level)) return false
-        }
+    for (const ref of decision.evidenceRefs) {
+      if (ref.startsWith('ref:')) {
+        const level = cfg.knowledge.streamSensitivity[ref] ?? cfg.knowledge.defaultSensitivity
+        if (!canAccessSensitivity(level)) return false
       }
     }
     return true
@@ -293,10 +297,15 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     capabilities: { ...loaded.capabilities, ...options.config?.capabilities },
     feishuCli: { ...loaded.feishuCli, ...options.config?.feishuCli },
     knowledge: { ...loaded.knowledge, ...options.config?.knowledge },
+    runtime: { ...loaded.runtime, ...options.config?.runtime },
   })
   const stateDir = expandHome(cfg.stateDir ?? join(homedir(), '.aiu-spy', 'v2'))
   mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const dbPath = expandHome(cfg.dbPath ?? join(stateDir, 'super-agent.sqlite'))
+  const brainsDir = expandHome(
+    cfg.knowledge.brainsDir
+      ?? (cfg.stateDir ? join(stateDir, 'brains') : join(homedir(), '.aiu-spy', 'brains')),
+  )
   const tokenPath = join(stateDir, 'api-token')
   const token = options.token ?? process.env.AIU_CORE_TOKEN?.trim() ?? readOrCreateToken(tokenPath)
   const clock = new SystemClock()
@@ -402,6 +411,14 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     clock,
     dbPath,
     apiPort: cfg.apiPort,
+    runtime: {
+      maxConcurrentSessions: cfg.runtime.maxConcurrentSessions,
+      runCanaryProbeOnSpawn: cfg.runtime.runCanaryProbeOnSpawn,
+    },
+    knowledge: {
+      baseDir: brainsDir,
+      preferBunGBrain: cfg.knowledge.preferBunGBrain,
+    },
     personalAccess: {
       owner: cfg.owner,
       token,
@@ -443,6 +460,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   return {
     config: cfg,
     dbPath,
+    brainsDir,
     tokenPath,
     token,
     triageModel: triageModel.model,
@@ -452,6 +470,10 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     writeEnabled,
     connectors: Object.keys(connectors),
     policy: sensitivityPolicy,
+    harness: () => engine.harness(),
+    dualBrain: () => engine.dualBrain(),
+    dreamEngine: () => engine.dreamEngine(),
+    runtimeRegistry: () => engine.runtimeRegistry(),
     start: async () => {
       try {
         return await engine.start()

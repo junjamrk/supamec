@@ -42,6 +42,7 @@ interface PendingRpc {
   method: string
   resolve: (result: Record<string, unknown>) => void
   reject: (err: Error) => void
+  onSuccess?: (result: Record<string, unknown>) => void
   timer: NodeJS.Timeout
 }
 
@@ -316,24 +317,30 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         nativeSessionId: threadId,
       })
 
-      const turnRes = await this.sendRpc(state, 'turn/start', {
-        threadId,
-        cwd,
-        approvalPolicy: 'never',
-        ...(input.model ? { model: input.model } : {}),
-        input: [{ type: 'text', text: input.prompt, text_elements: [] }],
-      })
-      const turnObj =
-        turnRes.turn && typeof turnRes.turn === 'object'
-          ? (turnRes.turn as Record<string, unknown>)
-          : {}
-      const serverTurnId =
-        (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
-        (typeof turnObj.id === 'string' && turnObj.id) ||
-        undefined
-      if (serverTurnId) {
-        state.serverTurnId = serverTurnId
-      }
+      await this.sendRpc(
+        state,
+        'turn/start',
+        {
+          threadId,
+          cwd,
+          approvalPolicy: 'never',
+          ...(input.model ? { model: input.model } : {}),
+          input: [{ type: 'text', text: input.prompt, text_elements: [] }],
+        },
+        (turnRes) => {
+          const turnObj =
+            turnRes.turn && typeof turnRes.turn === 'object'
+              ? (turnRes.turn as Record<string, unknown>)
+              : {}
+          const serverTurnId =
+            (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+            (typeof turnObj.id === 'string' && turnObj.id) ||
+            undefined
+          if (serverTurnId) {
+            state.serverTurnId = serverTurnId
+          }
+        },
+      )
 
       return handle
     } catch (err) {
@@ -360,56 +367,77 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           : ''
     const text = `${prefix}${input.message}`
 
+    const pushSteered = () => {
+      state.queue.push({
+        type: 'steered',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts: new Date().toISOString(),
+        message: input.message,
+      })
+    }
+
     if (state.serverTurnId) {
       try {
-        await this.sendRpc(state, 'turn/steer', {
-          threadId,
-          expectedTurnId: state.serverTurnId,
-          input: [{ type: 'text', text, text_elements: [] }],
-        })
+        await this.sendRpc(
+          state,
+          'turn/steer',
+          {
+            threadId,
+            expectedTurnId: state.serverTurnId,
+            input: [{ type: 'text', text, text_elements: [] }],
+          },
+          pushSteered,
+        )
       } catch {
-        const turnRes = await this.sendRpc(state, 'turn/start', {
+        await this.sendRpc(
+          state,
+          'turn/start',
+          {
+            threadId,
+            cwd: state.cwd,
+            approvalPolicy: 'never',
+            ...(state.model ? { model: state.model } : {}),
+            input: [{ type: 'text', text, text_elements: [] }],
+          },
+          (turnRes) => {
+            const turnObj =
+              turnRes.turn && typeof turnRes.turn === 'object'
+                ? (turnRes.turn as Record<string, unknown>)
+                : {}
+            state.serverTurnId =
+              (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+              (typeof turnObj.id === 'string' && turnObj.id) ||
+              state.serverTurnId
+            pushSteered()
+          },
+        )
+      }
+    } else {
+      await this.sendRpc(
+        state,
+        'turn/start',
+        {
           threadId,
           cwd: state.cwd,
           approvalPolicy: 'never',
           ...(state.model ? { model: state.model } : {}),
           input: [{ type: 'text', text, text_elements: [] }],
-        })
-        const turnObj =
-          turnRes.turn && typeof turnRes.turn === 'object'
-            ? (turnRes.turn as Record<string, unknown>)
-            : {}
-        state.serverTurnId =
-          (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
-          (typeof turnObj.id === 'string' && turnObj.id) ||
-          state.serverTurnId
-      }
-    } else {
-      const turnRes = await this.sendRpc(state, 'turn/start', {
-        threadId,
-        cwd: state.cwd,
-        approvalPolicy: 'never',
-        ...(state.model ? { model: state.model } : {}),
-        input: [{ type: 'text', text, text_elements: [] }],
-      })
-      const turnObj =
-        turnRes.turn && typeof turnRes.turn === 'object'
-          ? (turnRes.turn as Record<string, unknown>)
-          : {}
-      state.serverTurnId =
-        (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
-        (typeof turnObj.id === 'string' && turnObj.id) ||
-        undefined
+        },
+        (turnRes) => {
+          const turnObj =
+            turnRes.turn && typeof turnRes.turn === 'object'
+              ? (turnRes.turn as Record<string, unknown>)
+              : {}
+          state.serverTurnId =
+            (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+            (typeof turnObj.id === 'string' && turnObj.id) ||
+            undefined
+          pushSteered()
+        },
+      )
     }
-
-    state.queue.push({
-      type: 'steered',
-      sessionId: handle.sessionId,
-      runId: handle.runId,
-      runtimeId: this.id,
-      ts: new Date().toISOString(),
-      message: input.message,
-    })
   }
 
   events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
@@ -427,6 +455,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (!state || state.aborted || state.disposed) return
     state.aborted = true
 
+    state.queue.push({
+      type: 'aborted',
+      sessionId: handle.sessionId,
+      runId: handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      reason,
+    })
+
     if (state.handle.nativeSessionId && state.serverTurnId) {
       try {
         await this.sendRpc(state, 'turn/interrupt', {
@@ -437,15 +474,6 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         // ignore if already closing
       }
     }
-
-    state.queue.push({
-      type: 'aborted',
-      sessionId: handle.sessionId,
-      runId: handle.runId,
-      runtimeId: this.id,
-      ts: new Date().toISOString(),
-      reason,
-    })
 
     await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 150 })
   }
@@ -485,6 +513,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     state: CodexSessionState,
     method: string,
     params: Record<string, unknown>,
+    onSuccess?: (result: Record<string, unknown>) => void,
   ): Promise<Record<string, unknown>> {
     return new Promise((resolvePromise, reject) => {
       const id = state.nextRpcId++
@@ -498,6 +527,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         method,
         resolve: resolvePromise,
         reject,
+        onSuccess,
         timer,
       })
 
@@ -545,7 +575,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           msg.result && typeof msg.result === 'object'
             ? (msg.result as Record<string, unknown>)
             : {}
-        pending.resolve(res)
+        try {
+          pending.onSuccess?.(res)
+        } finally {
+          pending.resolve(res)
+        }
       }
       return
     }

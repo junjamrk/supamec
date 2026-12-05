@@ -49,6 +49,7 @@ interface PendingRpc {
   method: string
   resolve: (result: Record<string, unknown>) => void
   reject: (err: Error) => void
+  onSuccess?: (result: Record<string, unknown>) => void
   timer: NodeJS.Timeout
 }
 
@@ -397,22 +398,28 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
   private async dispatchPromptTurn(state: AcpSessionState, text: string): Promise<void> {
     if (state.disposed || state.aborted) return
     try {
-      const res = await this.sendRpc(state, 'session/prompt', {
-        sessionId: state.handle.nativeSessionId,
-        prompt: [{ type: 'text', text }],
-      })
-      if (!state.completedEmitted && !state.aborted && !state.disposed) {
-        state.completedEmitted = true
-        state.queue.push({
-          type: 'completed',
-          sessionId: state.handle.sessionId,
-          runId: state.handle.runId,
-          runtimeId: this.id,
-          ts: new Date().toISOString(),
-          text: typeof res.text === 'string' ? res.text : undefined,
-          nativeSessionId: state.handle.nativeSessionId,
-        })
-      }
+      await this.sendRpc(
+        state,
+        'session/prompt',
+        {
+          sessionId: state.handle.nativeSessionId,
+          prompt: [{ type: 'text', text }],
+        },
+        (res) => {
+          if (!state.completedEmitted && !state.aborted && !state.disposed) {
+            state.completedEmitted = true
+            state.queue.push({
+              type: 'completed',
+              sessionId: state.handle.sessionId,
+              runId: state.handle.runId,
+              runtimeId: this.id,
+              ts: new Date().toISOString(),
+              text: typeof res.text === 'string' ? res.text : undefined,
+              nativeSessionId: state.handle.nativeSessionId,
+            })
+          }
+        },
+      )
     } catch (err) {
       if (!state.aborted && !state.disposed) {
         state.queue.push({
@@ -439,29 +446,41 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           : ''
     const text = `${actionPrefix}${input.message}`
 
-    try {
-      await this.sendRpc(state, 'session/steer', {
-        sessionId: state.handle.nativeSessionId,
-        action: input.action ?? 'steer',
-        prompt: [{ type: 'text', text }],
-        message: text,
-      })
-    } catch {
-      // Fallback to session/prompt for ACP servers without custom session/steer
-      await this.sendRpc(state, 'session/prompt', {
-        sessionId: state.handle.nativeSessionId,
-        prompt: [{ type: 'text', text }],
+    const pushSteered = () => {
+      state.queue.push({
+        type: 'steered',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts: new Date().toISOString(),
+        message: input.message,
       })
     }
 
-    state.queue.push({
-      type: 'steered',
-      sessionId: handle.sessionId,
-      runId: handle.runId,
-      runtimeId: this.id,
-      ts: new Date().toISOString(),
-      message: input.message,
-    })
+    try {
+      await this.sendRpc(
+        state,
+        'session/steer',
+        {
+          sessionId: state.handle.nativeSessionId,
+          action: input.action ?? 'steer',
+          prompt: [{ type: 'text', text }],
+          message: text,
+        },
+        pushSteered,
+      )
+    } catch {
+      // Fallback to session/prompt for ACP servers without custom session/steer
+      await this.sendRpc(
+        state,
+        'session/prompt',
+        {
+          sessionId: state.handle.nativeSessionId,
+          prompt: [{ type: 'text', text }],
+        },
+        pushSteered,
+      )
+    }
   }
 
   events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
@@ -547,6 +566,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     state: AcpSessionState,
     method: string,
     params: Record<string, unknown>,
+    onSuccess?: (result: Record<string, unknown>) => void,
   ): Promise<Record<string, unknown>> {
     return new Promise((resolvePromise, reject) => {
       const id = state.nextRpcId++
@@ -560,6 +580,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         method,
         resolve: resolvePromise,
         reject,
+        onSuccess,
         timer,
       })
 
@@ -607,7 +628,11 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           msg.result && typeof msg.result === 'object'
             ? (msg.result as Record<string, unknown>)
             : {}
-        pending.resolve(res)
+        try {
+          pending.onSuccess?.(res)
+        } finally {
+          pending.resolve(res)
+        }
       }
       return
     }

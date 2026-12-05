@@ -6,6 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { SensitivityLevel } from '../chief/tools.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { Ref } from '../domain.ts'
+import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
 import { createCoreMcpServer, createSanitizedMcpEnv, type CoreMcpServerHandle } from './server.ts'
@@ -16,6 +17,7 @@ export interface McpStdioCliOptions {
   defaultProject: string
   maxSensitivity: SensitivityLevel
   configPath?: string
+  brainsDir?: string
 }
 
 interface McpConfigSnapshot {
@@ -24,6 +26,7 @@ interface McpConfigSnapshot {
   knowledge?: {
     defaultSensitivity?: SensitivityLevel
     streamSensitivity?: Record<string, SensitivityLevel>
+    brainsDir?: string
   }
 }
 
@@ -57,6 +60,10 @@ export function parseMcpStdioArgs(argv: readonly string[]): McpStdioCliOptions {
       out.configPath = resolve(expandHome(argv[++i]!))
     } else if (arg?.startsWith('--config=')) {
       out.configPath = resolve(expandHome(arg.slice('--config='.length)))
+    } else if (arg === '--brains-dir' && argv[i + 1]) {
+      out.brainsDir = resolve(expandHome(argv[++i]!))
+    } else if (arg?.startsWith('--brains-dir=')) {
+      out.brainsDir = resolve(expandHome(arg.slice('--brains-dir='.length)))
     } else if (arg === '--sensitivity' && argv[i + 1]) {
       const val = argv[++i]
       if (val === 'normal' || val === 'unknown') {
@@ -116,6 +123,7 @@ function loadMcpConfigSnapshot(configPath?: string): McpConfigSnapshot {
 
 export interface StartMcpStdioOptions extends Partial<McpStdioCliOptions> {
   clock?: Clock
+  dualBrain?: DualBrainKB
   streamSensitivity?: (stream: Ref) => SensitivityLevel
   entitySensitivity?: (entityKey: string) => SensitivityLevel
 }
@@ -144,6 +152,18 @@ export async function startMcpStdioServer(
     ((stream: Ref): SensitivityLevel => streamSensitivityMap[stream] ?? defaultSensitivity)
 
   const store = new Store(dbPath)
+  const configuredBrainsDir = options.brainsDir ?? cfg.knowledge?.brainsDir
+  const defaultBrainsDir = join(homedir(), '.aiu-spy', 'brains')
+  const resolvedBrainsDir = configuredBrainsDir
+    ? resolve(expandHome(configuredBrainsDir))
+    : existsSync(join(defaultBrainsDir, 'work-brain'))
+      ? defaultBrainsDir
+      : undefined
+  const ownedDualBrain = !options.dualBrain && resolvedBrainsDir
+    ? new DualBrainKB({ baseDir: resolvedBrainsDir, store })
+    : undefined
+  const dualBrain = options.dualBrain ?? ownedDualBrain
+
   const outboundGate = new OutboundGate({
     store: store.outbound,
     breaker: store.breaker,
@@ -160,6 +180,7 @@ export async function startMcpStdioServer(
     defaultProject,
     maxSensitivity,
     streamSensitivity,
+    ...(dualBrain ? { dualBrain } : {}),
     ...(options.entitySensitivity ? { entitySensitivity: options.entitySensitivity } : {}),
     origin: 'agent_inferred',
   })
@@ -174,6 +195,7 @@ export async function startMcpStdioServer(
     try {
       await mcp.close()
     } finally {
+      ownedDualBrain?.close()
       store.close()
     }
   }

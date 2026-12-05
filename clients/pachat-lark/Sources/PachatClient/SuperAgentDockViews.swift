@@ -807,9 +807,10 @@ public struct SuperAgentSidebarSessions: View {
 
   public var body: some View {
     let activeTotal = store.workingSessionsCount + store.blockedSessionsCount
+    let activeHarnessCount = store.harnessSessions.filter { $0.state == .running || $0.state == .blocked }.count
     VStack(alignment: .leading, spacing: 5) {
       HStack {
-        Text(verbatim: activeTotal > 0 ? "活跃 Session · \(activeTotal)" : "活跃 Session")
+        Text(verbatim: (activeTotal + activeHarnessCount) > 0 ? "活跃 Session · \(activeTotal + activeHarnessCount)" : "活跃 Session")
           .font(Theme.font(11.5, .semibold))
           .foregroundStyle(Theme.muted)
         Spacer()
@@ -828,10 +829,76 @@ public struct SuperAgentSidebarSessions: View {
       .padding(.top, 11)
       .padding(.bottom, 2)
 
+      if !store.harnessRuns.isEmpty {
+        ForEach(store.harnessRuns.prefix(3)) { run in
+          harnessRunSidebarHeader(run)
+          let runSessions = store.harnessSessions.filter { $0.runId == run.runId }
+          ForEach(runSessions.prefix(4)) { hs in
+            harnessSessionRow(hs)
+          }
+        }
+      }
+
       ForEach(store.sessions.prefix(6)) { sess in
         sessionRow(sess)
       }
     }
+  }
+
+  private func harnessRunSidebarHeader(_ run: HarnessRun) -> some View {
+    HStack(spacing: 6) {
+      HarnessStateBadge(state: run.state)
+      Text(verbatim: run.title.isEmpty ? run.runId : run.title)
+        .font(Theme.font(11.5, .bold))
+        .foregroundStyle(Theme.ink)
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      if run.state != .stopped {
+        Button("Stop") {
+          Task { _ = await store.stopHarnessRun(runId: run.runId) }
+        }
+        .font(.system(size: 10, weight: .bold))
+        .foregroundStyle(Color(rgb: 0xc0352b))
+        .padding(.horizontal, 6).frame(height: 18)
+        .background(Color(rgb: 0xfdeeed), in: Capsule())
+        .buttonStyle(.plain)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 4)
+  }
+
+  private func harnessSessionRow(_ hs: HarnessSession) -> some View {
+    let selected = store.route == .session(hs.sessionId)
+    let dotColor = HarnessStateBadge.color(for: hs.state)
+    return Button {
+      withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+        store.openSession(hs.sessionId)
+      }
+    } label: {
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
+          Text(verbatim: "\(hs.role) · \(hs.agentSpecId ?? hs.sessionId)")
+            .font(Theme.font(12, .semibold))
+            .foregroundStyle(Theme.ink)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          HarnessStateBadge(state: hs.state)
+        }
+        Text(verbatim: "\(hs.runtimeId)\(hs.model.isEmpty ? "" : " · \(hs.model)")")
+          .font(.system(size: 10.5, design: .monospaced))
+          .foregroundStyle(Theme.muted)
+          .lineLimit(1)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 7)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(selected ? Color.black.opacity(0.065) : Color(rgb: 0xf8f6fe).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(selected ? Theme.ink.opacity(0.2) : Theme.agent.opacity(0.14), lineWidth: 1))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
   }
 
   private func sessionRow(_ sess: SuperSession) -> some View {
@@ -980,6 +1047,9 @@ public struct SuperAgentRuntimeStageView: View {
                 authBanner(rt: rt, host: host)
               }
               draftCard(rt: rt, host: host)
+              if !store.harnessRuns.isEmpty || store.isCoreAPIConfigured {
+                SuperAgentHarnessCockpitView(store: store, desk: desk, filterRuntimeId: rt.id)
+              }
               sessionsSection(rtSessions: rtSessions, rt: rt)
               capabilitiesSection(rt: rt)
             }
@@ -989,6 +1059,10 @@ public struct SuperAgentRuntimeStageView: View {
           }
         }
         .onAppear { seedCwd(rt) }
+        .task {
+          desk.syncCoreToSuperAgent()
+          await store.refreshHarnessState()
+        }
         .onChange(of: runtimeId) { _ in
           liveMode = false
           prompt = ""
@@ -1368,12 +1442,28 @@ public struct SuperAgentSessionStageView: View {
   }
 
   private var session: SuperSession? { store.sessions.first { $0.id == sessionId } }
+  private var harnessSession: HarnessSession? { store.harnessSessions.first { $0.sessionId == sessionId } }
   private var runtime: SuperRuntime? { session.flatMap { s in store.runtimes.first { $0.id == s.runtimeId } } }
   private var host: SuperHost? { runtime.flatMap { r in store.hosts.first { $0.id == r.hostId } } }
 
   public var body: some View {
     ZStack {
-      if let s = session, let rt = runtime, let host {
+      if let hs = harnessSession {
+        VStack(spacing: 0) {
+          if desk.frozen { DeskFrozenBanner(desk: desk) }
+          ScrollView {
+            SuperAgentHarnessCockpitView(
+              store: store,
+              desk: desk,
+              initialRunId: hs.runId,
+              initialSessionId: hs.sessionId
+            )
+            .padding(24)
+            .frame(maxWidth: 900)
+            .frame(maxWidth: .infinity)
+          }
+        }
+      } else if let s = session, let rt = runtime, let host {
         VStack(spacing: 0) {
           if desk.frozen { DeskFrozenBanner(desk: desk) }
           header(s: s, rt: rt, host: host)
@@ -1410,6 +1500,10 @@ public struct SuperAgentSessionStageView: View {
     .background(.white)
     .foregroundStyle(Theme.ink)
     .buttonStyle(.plain)
+    .task {
+      desk.syncCoreToSuperAgent()
+      await store.refreshHarnessState()
+    }
   }
 
   private func header(s: SuperSession, rt: SuperRuntime, host: SuperHost) -> some View {
@@ -2033,5 +2127,519 @@ public struct SuperAgentAddCliSheet: View {
         .padding(.horizontal, 10).frame(height: 30)
         .background(Color(rgb: 0xf2f2f5), in: RoundedRectangle(cornerRadius: 8))
     }
+  }
+}
+
+// MARK: - 2026 Dynamic Harness Cockpit UI (4-State Runs/Sessions + Board + Steer + Model Switch + Stop + Add Agent)
+
+public struct HarnessStateBadge: View {
+  let state: HarnessRunState
+
+  public init(state: HarnessRunState) {
+    self.state = state
+  }
+
+  public static func color(for state: HarnessRunState) -> Color {
+    switch state {
+    case .running: return Theme.agent
+    case .waiting: return Theme.green
+    case .blocked: return Color(rgb: 0x9a5b13)
+    case .stopped: return Color(rgb: 0xc0352b)
+    }
+  }
+
+  private var bgColor: Color {
+    switch state {
+    case .running: return Theme.purple
+    case .waiting: return Color(rgb: 0xe8f3ec)
+    case .blocked: return Color(rgb: 0xfef6e7)
+    case .stopped: return Color(rgb: 0xfdeeed)
+    }
+  }
+
+  public var body: some View {
+    Text(verbatim: state.rawValue)
+      .font(.system(size: 10, weight: .bold, design: .monospaced))
+      .foregroundStyle(Self.color(for: state))
+      .padding(.horizontal, 6).frame(height: 18)
+      .background(bgColor, in: Capsule())
+  }
+}
+
+public struct HarnessAddAgentSheet: View {
+  @ObservedObject var store: SuperAgentStore
+  let runId: String
+  let defaultRuntimeId: String?
+  let onClose: () -> Void
+
+  @State private var specId: String = ""
+  @State private var runtimeId: String = ""
+  @State private var model: String = ""
+  @State private var submitting = false
+
+  public init(
+    store: SuperAgentStore,
+    runId: String,
+    defaultRuntimeId: String? = nil,
+    onClose: @escaping () -> Void
+  ) {
+    self.store = store
+    self.runId = runId
+    self.defaultRuntimeId = defaultRuntimeId
+    self.onClose = onClose
+  }
+
+  public var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text("+ Add Agent 到协作面板").font(Theme.font(16, .bold))
+        Spacer()
+        Button("关闭", action: onClose).modifier(DeskPillStyle())
+          .keyboardShortcut(.cancelAction)
+      }
+
+      Text(verbatim: "目标 Run: \(runId)")
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(Theme.muted)
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("选择 Agent 蓝图 (SuperAgentSpec)").font(Theme.font(12, .semibold))
+        Picker("Agent 蓝图", selection: $specId) {
+          ForEach(store.specs) { sp in
+            Text(verbatim: "\(sp.name) (\(sp.role))").tag(sp.id)
+          }
+        }
+        .labelsHidden()
+
+        Text("选择运行时 (Runtime)").font(Theme.font(12, .semibold))
+        Picker("运行时", selection: $runtimeId) {
+          ForEach(store.runtimes.filter { !$0.hidden }) { rt in
+            Text(verbatim: "\(rt.id) · \(rt.name)").tag(rt.id)
+          }
+        }
+        .labelsHidden()
+
+        Text("指定模型（可选）").font(Theme.font(12, .semibold))
+        TextField("例如 claude-sonnet / gpt-5 / aiden/reviewer", text: $model)
+          .textFieldStyle(.plain)
+          .font(.system(size: 12, design: .monospaced))
+          .padding(.horizontal, 10).frame(height: 32)
+          .background(Color(rgb: 0xf4f4f6), in: RoundedRectangle(cornerRadius: 8))
+      }
+
+      HStack {
+        Spacer()
+        Button("取消", action: onClose).modifier(DeskPillStyle())
+        Button(submitting ? "加入中…" : "确认加入面板") {
+          guard !submitting, !specId.isEmpty, !runtimeId.isEmpty else { return }
+          submitting = true
+          Task {
+            let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ok = await store.addAgentToBoard(
+              runId: runId,
+              specId: specId,
+              runtimeId: runtimeId,
+              model: trimmedModel.isEmpty ? nil : trimmedModel
+            )
+            submitting = false
+            if ok { onClose() }
+          }
+        }
+        .font(Theme.font(12.5, .semibold)).foregroundStyle(.white)
+        .padding(.horizontal, 15).frame(height: 30)
+        .background((specId.isEmpty || runtimeId.isEmpty) ? Color(rgb: 0xd0d0d5) : Theme.agent, in: Capsule())
+        .disabled(submitting || specId.isEmpty || runtimeId.isEmpty)
+      }
+    }
+    .padding(20)
+    .frame(width: 440)
+    .background(.white, in: RoundedRectangle(cornerRadius: 18))
+    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.line, lineWidth: 1))
+    .buttonStyle(.plain)
+    .onAppear {
+      if specId.isEmpty { specId = store.specs.first?.id ?? "" }
+      if runtimeId.isEmpty {
+        runtimeId = defaultRuntimeId
+          ?? store.specs.first(where: { $0.id == specId })?.defaultRuntimeId
+          ?? store.runtimes.first(where: { !$0.hidden })?.id
+          ?? "local:claude"
+      }
+      if model.isEmpty, let sp = store.specs.first(where: { $0.id == specId }), !sp.model.isEmpty {
+        model = sp.model
+      }
+    }
+  }
+}
+
+public struct SuperAgentHarnessCockpitView: View {
+  enum CockpitTab: String, CaseIterable, Identifiable {
+    case board, diff, stream
+    var id: String { rawValue }
+    var label: String {
+      switch self {
+      case .board: return "协作面板 & Steer"
+      case .diff: return "Diff 审阅"
+      case .stream: return "终端流日志"
+      }
+    }
+  }
+
+  @ObservedObject var store: SuperAgentStore
+  @ObservedObject var desk: DeskStore
+  let filterRuntimeId: String?
+  let initialRunId: String?
+  let initialSessionId: String?
+
+  @State private var selectedRunId: String = ""
+  @State private var selectedSessionId: String = ""
+  @State private var tab: CockpitTab = .board
+  @State private var steerText: String = ""
+  @State private var steerAction: String = "steer"
+  @State private var modelDraft: String = ""
+  @State private var addAgentOpen = false
+
+  private let quickModels = ["claude-sonnet", "claude-opus", "gpt-5", "codex-mini", "aiden/model-v2"]
+
+  public init(
+    store: SuperAgentStore,
+    desk: DeskStore,
+    filterRuntimeId: String? = nil,
+    initialRunId: String? = nil,
+    initialSessionId: String? = nil
+  ) {
+    self.store = store
+    self.desk = desk
+    self.filterRuntimeId = filterRuntimeId
+    self.initialRunId = initialRunId
+    self.initialSessionId = initialSessionId
+  }
+
+  private var activeRun: HarnessRun? {
+    store.harnessRuns.first(where: { $0.runId == selectedRunId }) ?? store.harnessRuns.first
+  }
+
+  private var visibleSessions: [HarnessSession] {
+    let runSessions: [HarnessSession]
+    if let run = activeRun {
+      runSessions = store.harnessSessions.filter { $0.runId == run.runId }
+    } else {
+      runSessions = store.harnessSessions
+    }
+    if let filterRuntimeId {
+      let filtered = runSessions.filter { $0.runtimeId == filterRuntimeId }
+      return filtered.isEmpty ? runSessions : filtered
+    }
+    return runSessions
+  }
+
+  private var activeSession: HarnessSession? {
+    visibleSessions.first(where: { $0.sessionId == selectedSessionId }) ?? visibleSessions.first
+  }
+
+  public var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 8) {
+        Text("Dynamic Harness 驾驶舱").font(Theme.font(14, .bold))
+        if let run = activeRun {
+          HarnessStateBadge(state: run.state)
+          if run.outboxFrozen {
+            Badge(text: "Outbox 已冻结", foreground: Color(rgb: 0xc0352b), background: Color(rgb: 0xfdeeed))
+          }
+          Text(verbatim: "\(run.usedTokens)/\(run.budgetTokens) tok")
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(Theme.muted)
+        }
+        Spacer()
+        Button {
+          Task {
+            desk.syncCoreToSuperAgent()
+            await store.refreshHarnessState()
+          }
+        } label: {
+          Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .semibold))
+            .frame(width: 26, height: 26).background(Color(rgb: 0xf2f2f5), in: Circle())
+        }.help("刷新 Harness 运行态")
+
+        if let run = activeRun {
+          Button("+ Add Agent") {
+            addAgentOpen = true
+          }
+          .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 11).frame(height: 26)
+          .background(Theme.agent, in: Capsule())
+
+          Button(run.state == .stopped ? "已停止" : "Stop") {
+            Task { _ = await store.stopHarnessRun(runId: run.runId) }
+          }
+          .font(Theme.font(11.5, .bold)).foregroundStyle(.white)
+          .padding(.horizontal, 12).frame(height: 26)
+          .background(run.state == .stopped ? Color(rgb: 0xd0d0d5) : Color(rgb: 0xc0352b), in: Capsule())
+          .disabled(run.state == .stopped)
+        }
+      }
+
+      if store.harnessRuns.count > 1 {
+        Picker("选择运行", selection: $selectedRunId) {
+          ForEach(store.harnessRuns) { r in
+            Text(verbatim: "\(r.title.isEmpty ? r.runId : r.title) [\(r.state.rawValue)]").tag(r.runId)
+          }
+        }
+        .labelsHidden()
+        .frame(maxWidth: 320)
+      }
+
+      if visibleSessions.isEmpty {
+        Text(store.isCoreAPIConfigured
+          ? "当前暂无活跃 Harness Session，可点击右上角「+ Add Agent」或由 Chief 派发任务。"
+          : "尚未配置 Core Loopback Token，正在等待 Core 就绪同步。")
+          .font(Theme.font(12)).foregroundStyle(Theme.muted)
+          .padding(12)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Color(rgb: 0xf8f8fa), in: RoundedRectangle(cornerRadius: 10))
+      } else {
+        // 4-State Sessions Strip
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            ForEach(visibleSessions) { hs in
+              let isSel = hs.sessionId == activeSession?.sessionId
+              Button {
+                selectedSessionId = hs.sessionId
+                modelDraft = hs.model
+              } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                  HStack(spacing: 6) {
+                    Text(verbatim: hs.role).font(Theme.font(12, .bold))
+                    HarnessStateBadge(state: hs.state)
+                  }
+                  Text(verbatim: "\(hs.runtimeId) · \(hs.model.isEmpty ? "default" : hs.model)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(isSel ? Color(rgb: 0xf4effe) : .white, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(isSel ? Theme.agent : Theme.line, lineWidth: isSel ? 1.3 : 1))
+              }
+            }
+          }
+        }
+
+        if let hs = activeSession {
+          // Hot-Switch Model + Metadata Strip
+          HStack(spacing: 8) {
+            Text(verbatim: "沙箱: \(hs.sandboxTier) · 敏感度上限: \(hs.maxSensitivity)")
+              .font(.system(size: 10.5, design: .monospaced))
+              .foregroundStyle(Theme.muted)
+            if !hs.taintTags.isEmpty {
+              Badge(text: "taint: \(hs.taintTags.joined(separator: ","))", foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef6e7))
+            }
+            Spacer()
+            Menu {
+              ForEach(quickModels, id: \.self) { m in
+                Button(m) {
+                  modelDraft = m
+                  Task { _ = await store.switchSessionModel(sessionId: hs.sessionId, model: m) }
+                }
+              }
+            } label: {
+              Text("常用模型 ▾").font(Theme.font(11, .medium)).foregroundStyle(Theme.agent)
+                .padding(.horizontal, 8).frame(height: 24)
+                .background(Theme.purple, in: Capsule())
+            }.menuStyle(.borderlessButton).fixedSize()
+
+            TextField("模型名", text: $modelDraft)
+              .textFieldStyle(.plain)
+              .font(.system(size: 11, design: .monospaced))
+              .padding(.horizontal, 8).frame(width: 140, height: 24)
+              .background(.white, in: RoundedRectangle(cornerRadius: 6))
+              .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.line, lineWidth: 1))
+
+            Button("热切换模型") {
+              let target = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+              guard !target.isEmpty else { return }
+              Task { _ = await store.switchSessionModel(sessionId: hs.sessionId, model: target) }
+            }
+            .font(Theme.font(11, .semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(Theme.ink, in: Capsule())
+          }
+
+          // Cockpit sub-tabs
+          HStack(spacing: 2) {
+            ForEach(CockpitTab.allCases) { t in
+              let active = tab == t
+              Button {
+                tab = t
+              } label: {
+                Text(verbatim: t.label)
+                  .font(Theme.font(11.5, .semibold))
+                  .foregroundStyle(active ? Theme.ink : Theme.muted)
+                  .padding(.horizontal, 10).frame(height: 25)
+                  .background(active ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 7))
+              }
+            }
+          }
+          .padding(2.5)
+          .background(Color(rgb: 0xf0f0f3), in: RoundedRectangle(cornerRadius: 9))
+
+          switch tab {
+          case .board:
+            boardAndSteerTab(runId: activeRun?.runId ?? hs.runId, session: hs)
+          case .diff:
+            cockpitDiffTab(session: hs)
+          case .stream:
+            cockpitStreamTab(session: hs)
+          }
+        }
+      }
+    }
+    .padding(16)
+    .background(Color(rgb: 0xfbfafe), in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+    .sheet(isPresented: $addAgentOpen) {
+      if let run = activeRun {
+        HarnessAddAgentSheet(store: store, runId: run.runId, defaultRuntimeId: filterRuntimeId) {
+          addAgentOpen = false
+        }
+      }
+    }
+    .onAppear {
+      if selectedRunId.isEmpty { selectedRunId = initialRunId ?? store.harnessRuns.first?.runId ?? "" }
+      if selectedSessionId.isEmpty { selectedSessionId = initialSessionId ?? visibleSessions.first?.sessionId ?? "" }
+      if modelDraft.isEmpty { modelDraft = activeSession?.model ?? "" }
+    }
+  }
+
+  private func boardAndSteerTab(runId: String, session: HarnessSession) -> some View {
+    let msgs = store.harnessBoardMessages.filter { $0.runId == runId }
+    let tasks = store.harnessTasks.filter { $0.runId == runId }
+    return VStack(alignment: .leading, spacing: 10) {
+      if !tasks.isEmpty {
+        Text(verbatim: "共享任务 DAG（\(tasks.count)）").font(Theme.font(11.5, .bold)).foregroundStyle(Theme.muted)
+        ForEach(tasks) { t in
+          HStack(spacing: 8) {
+            Badge(text: t.status, foreground: Theme.agent, background: Theme.purple)
+            Text(verbatim: t.title).font(Theme.font(12, .semibold)).lineLimit(1)
+            Spacer()
+            if let claimed = t.claimedBySessionId {
+              Text(verbatim: claimed).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.muted)
+            }
+          }
+          .padding(.horizontal, 10).padding(.vertical, 6)
+          .background(.white, in: RoundedRectangle(cornerRadius: 8))
+        }
+      }
+
+      Text(verbatim: "协作面板消息 · board_messages（\(msgs.count)）").font(Theme.font(11.5, .bold)).foregroundStyle(Theme.muted)
+      if msgs.isEmpty {
+        Text("暂无面板消息。").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+      } else {
+        ForEach(msgs) { m in
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+              Text(verbatim: "\(m.fromSessionId) → \(m.toSessionId ?? "all")")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.agent)
+              Badge(text: m.topic, foreground: Theme.muted, background: Color(rgb: 0xf2f2f5))
+              Badge(text: m.trustTag, foreground: Theme.green, background: Color(rgb: 0xe8f3ec))
+              Spacer()
+            }
+            Text(verbatim: m.body).font(Theme.font(12)).fixedSize(horizontal: false, vertical: true)
+          }
+          .padding(9)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(.white, in: RoundedRectangle(cornerRadius: 9))
+          .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.line, lineWidth: 1))
+        }
+      }
+
+      // Steer / Interject input
+      HStack(spacing: 8) {
+        Picker("动作", selection: $steerAction) {
+          Text("Steer").tag("steer")
+          Text("Interrupt").tag("interrupt")
+        }
+        .labelsHidden()
+        .frame(width: 96)
+
+        TextField("向 \(session.role) (\(session.sessionId)) 发送干预指令…", text: $steerText)
+          .textFieldStyle(.plain).font(Theme.font(12.5))
+          .padding(.horizontal, 10).frame(height: 30)
+          .background(.white, in: RoundedRectangle(cornerRadius: 8))
+          .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.line, lineWidth: 1))
+          .onSubmit { sendSteer(session.sessionId) }
+
+        Button("发送干预") { sendSteer(session.sessionId) }
+          .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 12).frame(height: 30)
+          .background(steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color(rgb: 0xd0d0d5) : Theme.ink, in: Capsule())
+          .disabled(steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+    }
+  }
+
+  private func sendSteer(_ sessionId: String) {
+    let clean = steerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty else { return }
+    steerText = ""
+    Task { _ = await store.steerSession(sessionId: sessionId, message: clean, action: steerAction) }
+  }
+
+  private func cockpitDiffTab(session: HarnessSession) -> some View {
+    let linked = store.sessions.first {
+      $0.id == session.sessionId || (!($0.nativeSessionId.isEmpty) && $0.nativeSessionId == session.nativeSessionId)
+    }
+    return VStack(alignment: .leading, spacing: 8) {
+      if let wt = session.worktreePath, !wt.isEmpty {
+        Text(verbatim: "Worktree: \(wt)")
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(Theme.agent)
+      }
+      if let linked, !linked.diffLines.isEmpty {
+        ForEach(linked.diffLines) { line in
+          Text(verbatim: "\(line.kind == "add" ? "+" : line.kind == "del" ? "-" : " ") \(line.text)")
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(line.kind == "add" ? Theme.green : line.kind == "del" ? Color(rgb: 0xc0352b) : Theme.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      } else {
+        Text(verbatim: session.summary ?? "当前会话暂无代码 Diff，仅保留只读或结构化输出。")
+          .font(Theme.font(12)).foregroundStyle(Theme.muted)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(.white, in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  private func cockpitStreamTab(session: HarnessSession) -> some View {
+    let linked = store.sessions.first {
+      $0.id == session.sessionId || (!($0.nativeSessionId.isEmpty) && $0.nativeSessionId == session.nativeSessionId)
+    }
+    return VStack(alignment: .leading, spacing: 5) {
+      Text(verbatim: "[harness] session=\(session.sessionId) state=\(session.state.rawValue) epoch=\(session.bootEpoch) pid=\(session.pid.map(String.init) ?? "-")")
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(Color(rgb: 0x94a3b8))
+      if let reason = session.blockedReason, !reason.isEmpty {
+        Text(verbatim: "[blocked] \(reason)")
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(Color(rgb: 0xf5c46b))
+      }
+      if let linked {
+        ForEach(linked.ptyLog) { row in
+          Text(verbatim: "[\(DeskProjection.shortTime(row.at))] \(row.text)")
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(Color(rgb: 0xe2e8f0))
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      } else if let summary = session.summary, !summary.isEmpty {
+        Text(verbatim: summary)
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(Color(rgb: 0x6ee7b7))
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color(rgb: 0x14151a), in: RoundedRectangle(cornerRadius: 10))
   }
 }

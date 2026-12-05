@@ -39,6 +39,7 @@ import {
   GLOBAL_DEFAULT_INITIATIVE,
   GLOBAL_DEFAULT_SEND_MODE,
   LARKX_AUTO_BAN_RISK_WARNING,
+  LARKX_AUTO_MIN_JITTER_MS,
   resolveSendPolicy,
   SendModeStore,
 } from './send-mode.ts'
@@ -677,8 +678,13 @@ export class OutboundGate {
       }
     }
 
-    if (transportPlan.jitterMs > 0) {
-      await this.sleep(transportPlan.jitterMs)
+    const rawJitter = Number.isFinite(transportPlan.jitterMs) ? Math.floor(transportPlan.jitterMs) : 0
+    const effectiveJitterMs =
+      transportPlan.channel === 'larkx_auto_risk'
+        ? Math.max(LARKX_AUTO_MIN_JITTER_MS, rawJitter)
+        : Math.max(0, rawJitter)
+    if (effectiveJitterMs > 0) {
+      await this.sleep(effectiveJitterMs)
       if (this.store.isStopped(saved.owner)) {
         throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
       }

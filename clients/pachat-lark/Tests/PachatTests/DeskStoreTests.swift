@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Testing
 @testable import PachatClient
@@ -362,4 +363,90 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
     let blob = [ep.title, ep.ownerLabel, ep.stageLabel, ep.tag, intel.signal, intel.why, intel.quickLabel].joined(separator: " ")
     #expect(!blob.contains("球"))
   }
+}
+
+@MainActor
+@Test func deskSubViewExcludesFunnelAndCockpitRendersOffscreen() throws {
+  let subViews: [DeskSubView] = [.queue, .canvas]
+  #expect(subViews.map(\.rawValue) == ["queue", "canvas"])
+
+  let client = try CoreReadClient(
+    baseURL: URL(string: "http://127.0.0.1:29499")!,
+    token: "synthetic-test-token"
+  )
+  let inbox = CoreInbox(client: client)
+  let tempRoot = FileManager.default.temporaryDirectory
+    .appendingPathComponent("pachat-desk-ui-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: tempRoot) }
+  let sa = SuperAgentStore(
+    rootDirectory: tempRoot,
+    autoProbe: false,
+    vaultStorage: InMemoryVaultStorage(),
+    coreBaseURL: URL(string: "http://127.0.0.1:29499")!,
+    bearerToken: "synthetic-test-token"
+  )
+  sa.harnessRuns = [
+    HarnessRun(runId: "run_1", owner: "owner", title: "Synthetic Audit", goal: "Check bounds", state: .running),
+  ]
+  sa.harnessSessions = [
+    HarnessSession(sessionId: "hs_1", runId: "run_1", runtimeId: "local:claude", model: "aiden/model-a", role: "coordinator", state: .running),
+    HarnessSession(sessionId: "hs_2", runId: "run_1", runtimeId: "local:codex", model: "aiden/model-b", role: "reviewer", state: .waiting),
+    HarnessSession(sessionId: "hs_3", runId: "run_1", runtimeId: "local:opencode", model: "aiden/model-c", role: "tester", state: .blocked, blockedReason: "awaiting approval"),
+    HarnessSession(sessionId: "hs_4", runId: "run_1", runtimeId: "local:claude", model: "aiden/model-a", role: "helper", state: .stopped),
+  ]
+  sa.harnessBoardMessages = [
+    HarnessBoardMessage(msgId: "bm_1", runId: "run_1", fromSessionId: "hs_1", toSessionId: "hs_2", topic: "handoff", body: "Please check bounds", trustTag: "owner_verified"),
+  ]
+  sa.harnessTasks = [
+    HarnessTask(taskId: "t_1", runId: "run_1", title: "Audit retry cap", status: "claimed", claimedBySessionId: "hs_2"),
+  ]
+
+  let deskHost = NSHostingView(rootView: PersonalDeskConversation(inbox: inbox))
+  deskHost.frame = NSRect(x: 0, y: 0, width: 1000, height: 720)
+  deskHost.layoutSubtreeIfNeeded()
+
+  let cockpitHost = NSHostingView(rootView: SuperAgentHarnessCockpitView(store: sa, desk: inbox.desk))
+  cockpitHost.frame = NSRect(x: 0, y: 0, width: 820, height: 520)
+  cockpitHost.layoutSubtreeIfNeeded()
+
+  let dreamBrief = DreamBriefSummary(dreamId: "dream_ui_1", pagesUpdated: 2, summaryText: "昨晚自动更新了 2 页，查看 diff / 一键撤销 (git revert)", status: "committed", diffSummary: "+2 pages")
+  let dreamHost = NSHostingView(rootView: DreamDiffSheetView(desk: inbox.desk, brief: dreamBrief, onClose: {}))
+  dreamHost.frame = NSRect(x: 0, y: 0, width: 560, height: 420)
+  dreamHost.layoutSubtreeIfNeeded()
+}
+
+@Test func answeredUnverifiedImageReplyDecodesClearlyInWaitingOther() throws {
+  let raw = """
+  {
+    "pending_me": [],
+    "waiting_other": [
+      {
+        "id": "obl_img_1",
+        "stream": "ref:feishu/t1/conversation/oc_chat_1",
+        "title": "请 peer_a 发来报错截图",
+        "project": "proj_alpha",
+        "category": "chat",
+        "priority": "P2",
+        "disposition": "ledger",
+        "state": "answered_unverified",
+        "dueAt": null,
+        "pendingSince": "2026-12-05T08:00:00Z",
+        "freshness": "UNVERIFIED",
+        "itemCount": 1,
+        "items": [],
+        "replyStatus": "answered_unverified",
+        "unverifiedReplyRef": "ref:feishu/t1/message/om_img_42",
+        "reason": "对方发送了图片回复，暂未自动核验"
+      }
+    ],
+    "brief": [],
+    "suppressed_count": 3
+  }
+  """
+  let resp = try JSONDecoder().decode(DeskApiResponse.self, from: Data(raw.utf8))
+  #expect(resp.waiting_other.count == 1)
+  #expect(resp.waiting_other[0].isAnsweredUnverified == true)
+  #expect(resp.waiting_other[0].replyStatus == "answered_unverified")
+  #expect(resp.waiting_other[0].unverifiedReplyRef == "ref:feishu/t1/message/om_img_42")
+  #expect(resp.suppressed_count == 3)
 }

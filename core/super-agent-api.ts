@@ -1,6 +1,17 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
+import {
+  harnessAddAgentRequest,
+  harnessCreateRunRequest,
+  harnessSteerRequest,
+  harnessStopRunRequest,
+  harnessSwitchModelRequest,
+  harnessUpsertSpecRequest,
+  memoryDreamRequest,
+  memoryDreamRevertRequest,
+  memoryPauseRequest,
+} from './api-schemas.ts'
 import type { Capabilities } from './capabilities.ts'
 import type { ChiefAgent } from './chief/agent.ts'
 import type { SensitivityLevel } from './chief/tools.ts'
@@ -8,11 +19,17 @@ import type { Clock } from './clock.ts'
 import type { CardRouter } from './derive/card-router.ts'
 import { buildFunnelView } from './derive/funnel.ts'
 import type { Ref } from './domain.ts'
+import { HarnessEngine, HarnessPolicyError } from './harness/engine.ts'
+import type { HarnessToolset } from './harness/tools.ts'
+import type { DualBrainKB } from './knowledge/dual-brain.ts'
+import { DreamEngine, formatDreamBriefSummary, type DreamPageConsolidation } from './knowledge/dream.ts'
 import type { OutboundGate } from './outbound/gate.ts'
 import { handleOutboundRoute } from './outbound/http.ts'
 import type { PersonalAccess } from './personal-api.ts'
 import { buildDeskView, type PersonalLedger } from './personal-ledger.ts'
 import { buildGradedDigest, type DigestSlot } from './proactivity/engine.ts'
+import type { RuntimeRegistry } from './runtime/adapter.ts'
+import { RuntimeSandboxError } from './runtime/sandbox-error.ts'
 import type { Store } from './storage/store.ts'
 import type { FunnelTier, MemoryOrigin, ReviewLearningRecord } from './storage/super-agent.ts'
 
@@ -26,6 +43,11 @@ export interface SuperAgentApiDeps {
   readonly outboundGate?: OutboundGate
   readonly cardRouter?: CardRouter
   readonly chief?: ChiefAgent
+  readonly harness?: HarnessEngine
+  readonly harnessTools?: HarnessToolset
+  readonly runtimeRegistry?: RuntimeRegistry
+  readonly dualBrain?: DualBrainKB
+  readonly dreamEngine?: DreamEngine
   readonly defaultProject?: string
   readonly grantVersion?: string
   readonly timeZone?: string
@@ -181,6 +203,47 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
 }
 
+async function readJsonOptional(req: IncomingMessage): Promise<unknown> {
+  const contentLength = Number(req.headers['content-length'])
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    req.resume()
+    throw new ApiError(413, 'Request too large')
+  }
+  let size = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > MAX_BODY_BYTES) {
+      req.resume()
+      throw new ApiError(413, 'Request too large')
+    }
+    chunks.push(buf)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) {
+    return {}
+  }
+  if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+    throw new ApiError(415, 'Expected application/json')
+  }
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new ApiError(400, 'Invalid JSON')
+  }
+}
+
+function extractRequestToken(req: IncomingMessage): string | undefined {
+  const direct = headerValue(req.headers['x-aiu-token'])
+  if (direct) return direct
+  const auth = headerValue(req.headers.authorization)
+  if (auth && /^bearer\s+/i.test(auth)) {
+    return auth.replace(/^bearer\s+/i, '').trim()
+  }
+  return undefined
+}
+
 function checkAuth(req: IncomingMessage, res: ServerResponse, access: PersonalAccess | undefined): access is PersonalAccess {
   if (!access || !access.owner) {
     respond(res, 404, { error: 'Not found' })
@@ -188,7 +251,8 @@ function checkAuth(req: IncomingMessage, res: ServerResponse, access: PersonalAc
   }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
-  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-aiu-token'], access.token)) {
+  const receivedToken = extractRequestToken(req)
+  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(receivedToken, access.token)) {
     respond(res, 403, { error: 'Forbidden' })
     return false
   }
@@ -199,7 +263,30 @@ function checkAuth(req: IncomingMessage, res: ServerResponse, access: PersonalAc
   return true
 }
 
-const OWNED_RESOURCES = new Set(['desk', 'funnel', 'mutes', 'observe', 'chief', 'memory', 'learnings', 'digest'])
+function harnessErrorStatus(err: HarnessPolicyError): number {
+  switch (err.code) {
+    case 'not_found':
+      return 404
+    case 'taint_violation':
+    case 'privilege_escalation':
+    case 'sandbox_violation':
+    case 'write_gate_blocked':
+    case 'workflow_shell_forbidden':
+      return 403
+    case 'invalid_state':
+    case 'outbox_frozen':
+      return 409
+    case 'depth_exceeded':
+    case 'children_exceeded':
+    case 'concurrency_exceeded':
+    case 'budget_exceeded':
+      return 429
+    default:
+      return 400
+  }
+}
+
+const OWNED_RESOURCES = new Set(['desk', 'funnel', 'mutes', 'observe', 'chief', 'memory', 'learnings', 'digest', 'harness'])
 
 export async function handleSuperAgentRoute(
   req: IncomingMessage,
@@ -390,6 +477,151 @@ export async function handleSuperAgentRoute(
         respond(res, 200, resWrite)
         return true
       }
+      if (path.length === 4 && path[3] === 'status') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const pause = deps.store.superAgent.isMemoryPaused(owner)
+        const dreamRuns = deps.store.superAgent.listDreamRuns(owner, { limit: 20 })
+        const latestCommitted = dreamRuns.find(r => r.status === 'committed' && r.pagesUpdated > 0) ?? null
+        const morningBrief = latestCommitted
+          ? {
+              dream_id: latestCommitted.dreamId,
+              pages_updated: latestCommitted.pagesUpdated,
+              summary: formatDreamBriefSummary(latestCommitted),
+              status: latestCommitted.status,
+              diff_summary: latestCommitted.diffSummary,
+              created_at: latestCommitted.createdAt,
+            }
+          : null
+        respond(res, 200, {
+          paused: pause.paused,
+          reason: pause.reason,
+          updated_at: pause.updatedAt,
+          dream_runs: dreamRuns,
+          latest_dream: dreamRuns[0] ?? null,
+          morning_brief: morningBrief,
+        })
+        return true
+      }
+      if (path.length === 4 && path[3] === 'pause') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const parsed = memoryPauseRequest.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid memory pause payload')
+        const updated = deps.store.superAgent.setMemoryPaused(
+          owner,
+          parsed.data.paused,
+          nowMs,
+          parsed.data.reason ?? '',
+        )
+        respond(res, 200, {
+          paused: updated.paused,
+          reason: updated.reason,
+          updated_at: updated.updatedAt,
+        })
+        return true
+      }
+      if (path.length === 4 && path[3] === 'dream') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!deps.dreamEngine) {
+          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+          return true
+        }
+        const parsed = memoryDreamRequest.safeParse(await readJsonOptional(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid dream trigger payload')
+        const triggerKind = parsed.data.trigger_kind ?? parsed.data.triggerKind ?? 'manual'
+        const consolidations: DreamPageConsolidation[] | undefined = parsed.data.pages?.map(p => ({
+          slug: p.slug,
+          ...(p.title !== undefined ? { title: p.title } : {}),
+          ...((p.compiledTruth ?? p.compiled_truth) !== undefined
+            ? { compiledTruth: p.compiledTruth ?? p.compiled_truth }
+            : {}),
+          ...((p.timelineEntry ?? p.timeline_entry) !== undefined
+            ? { timelineEntry: p.timelineEntry ?? p.timeline_entry }
+            : {}),
+          ...((p.appendTimeline ?? p.append_timeline) !== undefined
+            ? { appendTimeline: p.appendTimeline ?? p.append_timeline }
+            : {}),
+          ...(p.wikilinks !== undefined ? { wikilinks: p.wikilinks } : {}),
+          ...(p.sensitivity !== undefined ? { sensitivity: p.sensitivity } : {}),
+          ...((p.sourceRef ?? p.source_ref) !== undefined
+            ? { sourceRef: p.sourceRef ?? p.source_ref }
+            : {}),
+        }))
+        const dreamRes = await deps.dreamEngine.runDream({
+          owner,
+          triggerKind,
+          brain: parsed.data.brain,
+          consolidations,
+          nowMs,
+        })
+        respond(res, 200, {
+          dream_run: dreamRes.run ?? null,
+          skipped: dreamRes.skipped,
+          ...(dreamRes.reason ? { reason: dreamRes.reason } : {}),
+          ...(dreamRes.briefLine ? { brief_line: dreamRes.briefLine } : {}),
+        })
+        return true
+      }
+      if (path.length === 6 && path[3] === 'dream' && path[4] && path[5] === 'diff') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!deps.dreamEngine) {
+          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+          return true
+        }
+        try {
+          const diffRes = deps.dreamEngine.getDreamDiff(owner, path[4])
+          respond(res, 200, {
+            dream_id: diffRes.dreamId,
+            brain: diffRes.brain,
+            status: diffRes.status,
+            pages_updated: diffRes.pagesUpdated,
+            base_sha: diffRes.baseSha,
+            head_sha: diffRes.headSha,
+            diff_summary: diffRes.diffSummary,
+            diff: diffRes.diff,
+            files_changed: diffRes.filesChanged,
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes('not found')) {
+            respond(res, 404, { error: msg })
+          } else {
+            throw err
+          }
+        }
+        return true
+      }
+      if (path.length === 6 && path[3] === 'dream' && path[4] && path[5] === 'revert') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!deps.dreamEngine) {
+          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+          return true
+        }
+        const parsed = memoryDreamRevertRequest.safeParse(await readJsonOptional(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid dream revert payload')
+        try {
+          const revertRes = await deps.dreamEngine.revertDreamRun(owner, path[4], {
+            reason: parsed.data.reason,
+            nowMs,
+          })
+          respond(res, 200, {
+            dream_id: revertRes.run.dreamId,
+            status: revertRes.run.status,
+            regression_sample_path: revertRes.regressionSamplePath,
+            revert_commit_sha: revertRes.revertCommitSha,
+            dream_run: revertRes.run,
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes('not found')) {
+            respond(res, 404, { error: msg })
+          } else if (msg.includes('no commit to revert')) {
+            respond(res, 409, { error: msg })
+          } else {
+            throw err
+          }
+        }
+        return true
+      }
       if (path.length === 5 && path[4] === 'undo' && path[3]) {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
         const record = deps.store.superAgent.undoMemory(owner, path[3], nowMs)
@@ -400,6 +632,197 @@ export async function handleSuperAgentRoute(
       respond(res, req.method === 'GET' || req.method === 'POST' ? 404 : 405, {
         error: req.method === 'GET' || req.method === 'POST' ? 'Not found' : 'Method not allowed',
       })
+      return true
+    }
+
+    if (resource === 'harness') {
+      if (!deps.harness) {
+        respond(res, 503, { error: 'Harness engine is not configured on this host' })
+        return true
+      }
+
+      if (path.length === 4 && path[3] === 'runs') {
+        if (req.method === 'GET') {
+          const runs = deps.harness.store.listRuns({ owner })
+          const sessions = runs.flatMap(r => deps.harness!.store.listSessions({ runId: r.runId }))
+          const boardMessages = runs.flatMap(r => deps.harness!.store.readBoardMessages(r.runId, { limit: 500 }))
+          const sharedTasks = runs.flatMap(r => deps.harness!.store.listTasks(r.runId))
+          const specs = deps.harness.store.listAgentSpecs(owner)
+          respond(res, 200, {
+            runs,
+            sessions,
+            board_messages: boardMessages,
+            shared_tasks: sharedTasks,
+            tasks: sharedTasks,
+            specs,
+          })
+          return true
+        }
+        if (req.method === 'POST') {
+          const parsed = harnessCreateRunRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid harness run payload')
+          if (parsed.data.owner && parsed.data.owner !== owner) {
+            throw new ApiError(403, 'Run owner mismatch')
+          }
+          const started = deps.harness.startRun({
+            owner,
+            title: parsed.data.title,
+            goal: parsed.data.goal ?? '',
+            originStream: parsed.data.originStream ?? parsed.data.origin_stream ?? null,
+            originRef: parsed.data.originRef ?? parsed.data.origin_ref ?? null,
+            maxDepth: parsed.data.maxDepth ?? parsed.data.max_depth,
+            maxChildren: parsed.data.maxChildren ?? parsed.data.max_children,
+            budgetTokens: parsed.data.budgetTokens ?? parsed.data.budget_tokens,
+          })
+          respond(res, 200, { run: started.run })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+
+      if (path.length === 5 && path[3] === 'runs' && path[4]) {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const run = deps.harness.store.getRun(path[4])
+        if (!run || run.owner !== owner) {
+          respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        const sessions = deps.harness.store.listSessions({ runId: run.runId })
+        const boardMessages = deps.harness.store.readBoardMessages(run.runId, { limit: 500 })
+        const sharedTasks = deps.harness.store.listTasks(run.runId)
+        respond(res, 200, {
+          run,
+          sessions,
+          board_messages: boardMessages,
+          shared_tasks: sharedTasks,
+          tasks: sharedTasks,
+        })
+        return true
+      }
+
+      if (path.length === 4 && path[3] === 'specs') {
+        if (req.method === 'GET') {
+          respond(res, 200, { specs: deps.harness.store.listAgentSpecs(owner) })
+          return true
+        }
+        if (req.method === 'POST') {
+          const parsed = harnessUpsertSpecRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid agent spec payload')
+          const spec = deps.harness.defineAgent({
+            specId: parsed.data.spec_id ?? parsed.data.specId,
+            owner,
+            name: parsed.data.name,
+            role: parsed.data.role,
+            runtimeId: (parsed.data.runtime_id ?? parsed.data.runtimeId)!,
+            model: parsed.data.model ?? '',
+            sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier ?? 'seatbelt_ro',
+            maxSensitivity: parsed.data.max_sensitivity ?? parsed.data.maxSensitivity ?? 'normal',
+            systemPrompt: parsed.data.system_prompt ?? parsed.data.systemPrompt ?? '',
+            tools: parsed.data.tools ?? [],
+          })
+          respond(res, 200, { spec })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'agents') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const run = deps.harness.store.getRun(path[4])
+        if (!run || run.owner !== owner) {
+          respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        const parsed = harnessAddAgentRequest.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid add-agent payload')
+        const spawned = await deps.harness.spawn({
+          runId: run.runId,
+          mode: 'single',
+          source: parsed.data.source ?? 'owner_ui',
+          agentSpecId: parsed.data.spec_id ?? parsed.data.specId,
+          runtimeId: parsed.data.runtime_id ?? parsed.data.runtimeId,
+          model: parsed.data.model,
+          role: parsed.data.role,
+          workspaceMode: parsed.data.workspace_mode ?? parsed.data.workspaceMode ?? 'inherit',
+          cwd: parsed.data.cwd,
+          sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier,
+          maxSensitivity: parsed.data.max_sensitivity ?? parsed.data.maxSensitivity,
+          summary: parsed.data.summary,
+        })
+        respond(res, 200, {
+          session: spawned.sessions[0] ?? null,
+          sessions: spawned.sessions,
+        })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'stop') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const run = deps.harness.store.getRun(path[4])
+        if (!run || run.owner !== owner) {
+          respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        const parsed = harnessStopRunRequest.safeParse(await readJsonOptional(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid stop payload')
+        const stopped = await deps.harness.stopRun(run.runId, parsed.data.reason ?? 'Stopped by owner')
+        respond(res, 200, {
+          run: stopped.run,
+          stopped_sessions: stopped.stoppedSessions,
+          outbox_frozen: stopped.run.outboxFrozen,
+        })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'steer') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        const parsed = harnessSteerRequest.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid steer payload')
+        const action = parsed.data.action ?? 'steer'
+        const session = action === 'interrupt'
+          ? await deps.harness.interruptSession(existingSess.sessionId, parsed.data.message)
+          : await deps.harness.steerSession(
+              existingSess.sessionId,
+              parsed.data.message,
+              action,
+            )
+        respond(res, 200, { ok: true, session })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'model') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        const parsed = harnessSwitchModelRequest.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid switch-model payload')
+        const targetModel = (parsed.data.model ?? parsed.data.targetModel ?? parsed.data.target_model)!
+        const targetCeiling =
+          parsed.data.provider_ceiling ??
+          parsed.data.providerCeiling ??
+          parsed.data.targetProviderCeiling
+        const session = deps.harness.switchModel({
+          sessionId: existingSess.sessionId,
+          targetModel,
+          targetProviderCeiling: targetCeiling,
+        })
+        respond(res, 200, { session })
+        return true
+      }
+
+      respond(res, 404, { error: 'Not found' })
       return true
     }
 
@@ -468,6 +891,7 @@ export async function handleSuperAgentRoute(
             ledger: deps.ledger,
             caps: deps.caps,
             outboundGate: deps.outboundGate,
+            dualBrain: deps.dualBrain,
             defaultProject: deps.defaultProject,
             grantVersion: deps.grantVersion,
             streamSensitivity: deps.streamSensitivity,
@@ -485,6 +909,25 @@ export async function handleSuperAgentRoute(
   } catch (error) {
     if (error instanceof ApiError) {
       respond(res, error.status, { error: error.message })
+      return true
+    }
+    if (error instanceof HarnessPolicyError) {
+      respond(res, harnessErrorStatus(error), {
+        error: error.message,
+        code: error.code,
+        invariant: error.invariant,
+        ...(error.loophole ? { loophole: error.loophole } : {}),
+      })
+      return true
+    }
+    if (error instanceof RuntimeSandboxError) {
+      const status = error.code === 'missing_dependency' || error.code === 'sandbox_unavailable' ? 503 : 403
+      respond(res, status, {
+        error: error.message,
+        code: error.code,
+        runtimeId: error.runtimeId,
+        ...(error.tier ? { tier: error.tier } : {}),
+      })
       return true
     }
     throw error

@@ -446,16 +446,19 @@ rl.on('line', (line) => {
       globalThis.__pendingPromptId = msg.id;
     }
   } else if (msg.method === 'session/steer') {
-    send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
-    send({
-      jsonrpc: '2.0',
-      method: 'session/update',
-      params: { sessionId: activeSessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' steered:' + msg.params.message } } },
-    });
-    if (globalThis.__pendingPromptId) {
-      send({ jsonrpc: '2.0', id: globalThis.__pendingPromptId, result: { stopReason: 'end_turn', text: 'done' } });
-      globalThis.__pendingPromptId = null;
-    }
+    const frames = [
+      { jsonrpc: '2.0', id: msg.id, result: { ok: true } },
+      {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: activeSessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' steered:' + msg.params.message } } },
+      },
+      ...(globalThis.__pendingPromptId
+        ? [{ jsonrpc: '2.0', id: globalThis.__pendingPromptId, result: { stopReason: 'end_turn', text: 'done' } }]
+        : []),
+    ];
+    globalThis.__pendingPromptId = null;
+    process.stdout.write(frames.map((f) => JSON.stringify(f)).join('\\n') + '\\n');
   } else if (msg.method === 'session/cancel') {
     process.exit(0);
   }
@@ -497,8 +500,11 @@ rl.on('line', (line) => {
         adapter.events(handle),
         (ev) => ev.type === 'completed',
       )
-      assert.ok(allEvents.some((e) => e.type === 'steered'))
-      assert.ok(allEvents.some((e) => e.type === 'completed'))
+      const steeredIdx = allEvents.findIndex((e) => e.type === 'steered')
+      const completedIdx = allEvents.findIndex((e) => e.type === 'completed')
+      assert.ok(steeredIdx >= 0, 'Expected steered event')
+      assert.ok(completedIdx >= 0, 'Expected completed event')
+      assert.ok(steeredIdx < completedIdx, `Expected steered (${steeredIdx}) before completed (${completedIdx})`)
 
       await adapter.abort(handle, 'user_stop')
       const aborted = await collectEvents(adapter.events(handle), (ev) => ev.type === 'aborted')
@@ -653,9 +659,13 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'it_1', type: 'commandExecution', exitCode: 0, aggregatedOutput: 'ok' } } });
     send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'codex draft ' } });
   } else if (msg.method === 'turn/steer') {
-    send({ jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn_1' } });
-    send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'steered final' } });
-    send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_1', status: 'completed' } } });
+    // Coalesce RPC response + delta + turn/completed into a single stdout write chunk to exercise ordering
+    const frames = [
+      { jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn_1' } },
+      { jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'steered final' } },
+      { jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_1', status: 'completed' } } },
+    ];
+    process.stdout.write(frames.map((f) => JSON.stringify(f)).join('\\n') + '\\n');
   } else if (msg.method === 'turn/interrupt') {
     send({ jsonrpc: '2.0', id: msg.id, result: { interrupted: true } });
     process.exit(0);
@@ -703,8 +713,11 @@ rl.on('line', (line) => {
         adapter.events(handle),
         (ev) => ev.type === 'completed',
       )
-      assert.ok(finalEvents.some((e) => e.type === 'steered'))
-      assert.ok(finalEvents.some((e) => e.type === 'completed' && e.text === 'codex draft steered final'))
+      const steeredIdx = finalEvents.findIndex((e) => e.type === 'steered')
+      const completedIdx = finalEvents.findIndex((e) => e.type === 'completed' && e.text === 'codex draft steered final')
+      assert.ok(steeredIdx >= 0, 'Expected steered event')
+      assert.ok(completedIdx >= 0, 'Expected completed event')
+      assert.ok(steeredIdx < completedIdx, `Expected steered (${steeredIdx}) before completed (${completedIdx})`)
 
       const captured = JSON.parse(readFileSync(argsCapturePath, 'utf8')) as {
         argv: string[]

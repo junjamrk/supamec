@@ -16,6 +16,8 @@ import {
 } from '../chief/tools.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { Ref } from '../domain.ts'
+import type { DualBrainKB } from '../knowledge/dual-brain.ts'
+import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../knowledge/trust.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import type { PersonalLedger } from '../personal-ledger.ts'
@@ -96,6 +98,10 @@ export interface CoreMcpServerOptions {
   excludedStreams?: () => readonly Ref[]
   /** Provenance origin stamped onto tool calls. Defaults to `'agent_inferred'`. */
   origin?: MemoryOrigin
+  dualBrain?: DualBrainKB
+  memoryCitations?: readonly MemoryCitationLike[]
+  onMemoryCitation?: (citation: MemoryCitation) => void
+  getCitedMemoryTrustTags?: () => readonly TrustTag[]
   tools?: readonly McpShapeTool[]
   onCitation?: (ref: string) => void
   onDraftCreated?: (idempotencyKey: string) => void
@@ -128,6 +134,7 @@ function toMcpToolSchema(tool: McpShapeTool): {
 export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServerHandle {
   const tools = options.tools ?? createChiefTools()
   const toolMap = new Map<string, McpShapeTool>(tools.map(t => [t.name, t]))
+  const sessionCitedTrustTags = new Set<TrustTag>()
 
   const context: ChiefToolContext = {
     owner: options.owner,
@@ -143,6 +150,19 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     ...(options.streamSensitivity ? { streamSensitivity: options.streamSensitivity } : {}),
     ...(options.entitySensitivity ? { entitySensitivity: options.entitySensitivity } : {}),
     ...(options.excludedStreams ? { excludedStreams: options.excludedStreams } : {}),
+    ...(options.dualBrain ? { dualBrain: options.dualBrain } : {}),
+    ...(options.memoryCitations ? { memoryCitations: options.memoryCitations } : {}),
+    onMemoryCitation: (citation) => {
+      sessionCitedTrustTags.add(citation.trustTag)
+      options.onMemoryCitation?.(citation)
+    },
+    getCitedMemoryTrustTags: () => {
+      const merged = new Set<TrustTag>(sessionCitedTrustTags)
+      for (const tag of options.getCitedMemoryTrustTags?.() ?? []) {
+        merged.add(tag)
+      }
+      return [...merged]
+    },
     ...(options.onCitation ? { onCitation: options.onCitation } : {}),
     ...(options.onDraftCreated ? { onDraftCreated: options.onDraftCreated } : {}),
   }

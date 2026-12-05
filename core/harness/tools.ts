@@ -17,8 +17,10 @@ import type { HarnessLoopTool } from './agent-loop.ts'
 import type { HarnessEngine, RegisteredEngineTool } from './engine.ts'
 import {
   harnessStateSchema,
+  maxSensitivityLevel,
   providerCeilingSchema,
   sandboxTierSchema,
+  sensitivityFromTaintTags,
   spawnModeSchema,
   spawnSourceSchema,
   taskStatusSchema,
@@ -33,6 +35,8 @@ export interface HarnessToolContext {
   readonly owner: string
   readonly sessionId?: string
   readonly source?: SpawnSource
+  readonly isAgentTurn?: boolean
+  readonly previousResult?: unknown
   readonly dualBrain?: DualBrainKB
   readonly outboundGate?: OutboundGate
   readonly superAgentStore?: SuperAgentStore
@@ -156,7 +160,7 @@ const taskUpdateSchema = z.object({
 const steerSchema = z.object({
   sessionId: z.string().trim().min(1),
   message: z.string().min(1),
-  action: z.enum(['steer', 'conclude_now', 'rethink']).default('steer'),
+  action: z.enum(['steer', 'conclude_now', 'rethink', 'interrupt']).default('steer'),
 }).strict()
 
 const interruptSchema = z.object({
@@ -224,18 +228,29 @@ function registerAsEngineTool<I, O>(
     name: tool.name,
     description: tool.description,
     readOnly: tool.readOnly,
+    acceptsPreviousResult: false,
     execute(rawArgs, invCtx) {
       const parsed = tool.inputSchema.parse(rawArgs)
       const run = engine.store.getRun(invCtx.runId)
+      const isAgentTurn = invCtx.isAgentTurn ?? (invCtx.source !== 'owner_ui')
       return tool.execute(parsed, {
         runId: invCtx.runId,
         owner: run?.owner ?? defaultOwner,
         sessionId: invCtx.sessionId,
-        source: invCtx.source,
+        source: isAgentTurn ? 'agent' : invCtx.source,
+        isAgentTurn,
+        previousResult: invCtx.previousResult,
       })
     },
   }
   engine.registerTool(registered)
+}
+
+function requireBoundSessionId(ctx: HarnessToolContext, toolName: string): string {
+  if (!ctx.sessionId) {
+    throw new Error(`${toolName} requires bound ctx.sessionId during agent turns`)
+  }
+  return ctx.sessionId
 }
 
 export function createHarnessTools(
@@ -309,17 +324,20 @@ export function createHarnessTools(
     inputSchema: spawnSchema,
     readOnly: false,
     execute(input, ctx) {
+      const isAgent = ctx.isAgentTurn === true
       return engine.spawn({
         runId: ctx.runId,
-        parentSessionId: input.parentSessionId !== undefined ? input.parentSessionId : (ctx.sessionId ?? null),
-        source: input.source ?? ctx.source ?? 'agent',
+        parentSessionId: isAgent
+          ? (ctx.sessionId ?? null)
+          : (input.parentSessionId !== undefined ? input.parentSessionId : (ctx.sessionId ?? null)),
+        source: isAgent ? 'agent' : (input.source ?? ctx.source ?? 'agent'),
         mode: input.mode,
         count: input.count,
         tasks: input.tasks,
         agentSpecId: input.agentSpecId,
         runtimeId: input.runtimeId,
         model: input.model,
-        providerCeiling: input.providerCeiling,
+        providerCeiling: isAgent ? undefined : input.providerCeiling,
         role: input.role,
         workspaceMode: input.workspaceMode,
         cwd: input.cwd,
@@ -330,7 +348,7 @@ export function createHarnessTools(
         sendMode: input.sendMode,
         budgetTokens: input.budgetTokens,
         summary: input.summary,
-        skipCanaryProbe: input.skipCanaryProbe,
+        skipCanaryProbe: isAgent ? false : input.skipCanaryProbe,
       })
     },
   }
@@ -341,7 +359,9 @@ export function createHarnessTools(
     inputSchema: postBoardSchema,
     readOnly: false,
     execute(input, ctx) {
-      const fromSessionId = input.fromSessionId ?? ctx.sessionId
+      const fromSessionId = ctx.isAgentTurn === true
+        ? requireBoundSessionId(ctx, 'post_board')
+        : (input.fromSessionId ?? ctx.sessionId)
       if (!fromSessionId) {
         throw new Error('post_board requires fromSessionId or active ctx.sessionId')
       }
@@ -363,7 +383,9 @@ export function createHarnessTools(
     inputSchema: readBoardSchema,
     readOnly: true,
     execute(input, ctx) {
-      const sessionId = input.sessionId ?? ctx.sessionId
+      const sessionId = ctx.isAgentTurn === true
+        ? requireBoundSessionId(ctx, 'read_board')
+        : (input.sessionId ?? ctx.sessionId)
       if (!sessionId) {
         throw new Error('read_board requires sessionId or active ctx.sessionId')
       }
@@ -393,7 +415,9 @@ export function createHarnessTools(
     inputSchema: messageAgentSchema,
     readOnly: false,
     execute(input, ctx) {
-      const fromSessionId = input.fromSessionId ?? ctx.sessionId
+      const fromSessionId = ctx.isAgentTurn === true
+        ? requireBoundSessionId(ctx, 'message_agent')
+        : (input.fromSessionId ?? ctx.sessionId)
       if (!fromSessionId) {
         throw new Error('message_agent requires fromSessionId or active ctx.sessionId')
       }
@@ -453,7 +477,9 @@ export function createHarnessTools(
     inputSchema: taskClaimSchema,
     readOnly: false,
     execute(input, ctx) {
-      const sessionId = input.sessionId ?? ctx.sessionId
+      const sessionId = ctx.isAgentTurn === true
+        ? requireBoundSessionId(ctx, 'task_claim')
+        : (input.sessionId ?? ctx.sessionId)
       if (!sessionId) {
         throw new Error('task_claim requires sessionId or active ctx.sessionId')
       }
@@ -510,14 +536,17 @@ export function createHarnessTools(
     inputSchema: switchModelSchema,
     readOnly: false,
     execute(input, ctx) {
-      const sessionId = input.sessionId ?? ctx.sessionId
+      const isAgent = ctx.isAgentTurn === true
+      const sessionId = isAgent
+        ? requireBoundSessionId(ctx, 'switch_model')
+        : (input.sessionId ?? ctx.sessionId)
       if (!sessionId) {
         throw new Error('switch_model requires sessionId or active ctx.sessionId')
       }
       return engine.switchModel({
         sessionId,
         targetModel: input.targetModel,
-        targetProviderCeiling: input.targetProviderCeiling,
+        targetProviderCeiling: isAgent ? undefined : input.targetProviderCeiling,
       })
     },
   }
@@ -541,10 +570,12 @@ export function createHarnessTools(
     inputSchema: runWorkflowSchema,
     readOnly: false,
     execute(input, ctx) {
+      const isAgentTurn = ctx.isAgentTurn === true || ctx.source !== 'owner_ui'
       return engine.runWorkflow({
         runId: ctx.runId,
         sessionId: ctx.sessionId,
-        source: ctx.source ?? 'agent',
+        source: ctx.isAgentTurn === true ? 'agent' : (ctx.source ?? 'agent'),
+        isAgentTurn,
         mode: input.mode,
         steps: input.steps,
       })
@@ -593,13 +624,13 @@ export function createHarnessTools(
     description: 'Create an OutboundGate draft from a harness session, propagating cited KB memoryTrustTags (Loophole 5) and enforcing human confirmation.',
     inputSchema: harnessCreateDraftSchema,
     readOnly: false,
-    execute(input, ctx): {
+    async execute(input, ctx): Promise<{
       ok: true
       intent: OutboundIntentRecord
       memoryTrustTags: TrustTag[]
       requiresApproval: boolean
       sendMode: string
-    } {
+    }> {
       const gate = ctx.outboundGate ?? opts.outboundGate
       if (!gate) {
         throw new OutboundError(400, 'invalid_state', 'OutboundGate is not configured on harness context')
@@ -610,10 +641,19 @@ export function createHarnessTools(
       }
       const session = ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null
       const sensFn = ctx.streamSensitivity ?? opts.streamSensitivity
-      const targetSensitivity: SensitivityLevel = sensFn ? sensFn(input.target) : 'unknown'
-      if (session?.maxSensitivity === 'normal' && targetSensitivity === 'l4') {
+      const streamSens: SensitivityLevel = sensFn ? sensFn(input.target) : 'unknown'
+      const sessionSens: SensitivityLevel = session
+        ? maxSensitivityLevel(session.maxSensitivity, sensitivityFromTaintTags(session.taintTags))
+        : 'normal'
+      if (sessionSens === 'normal' && streamSens === 'l4') {
         throw new OutboundError(403, 'p1_manual_only', 'L4 target blocked for normal-sensitivity harness session')
       }
+      const provenanceSensitivity = maxSensitivityLevel(streamSens, sessionSens)
+
+      const isAgent = ctx.isAgentTurn === true
+      const initiatedBy = isAgent ? 'agent' : 'owner'
+      const ownerHasSentToTarget = isAgent ? undefined : input.ownerHasSentToTarget
+      const ownerHasPostedInTarget = isAgent ? undefined : input.ownerHasPostedInTarget
 
       const memoryTrustTags = collectAllTrustTags(ctx, input.memoryTrustTags)
       const scopeKey = input.contextScopeKey ?? input.target
@@ -623,9 +663,9 @@ export function createHarnessTools(
         ? { kind: 'reply' as const, target: input.replyTo, text: input.text }
         : { kind: 'send' as const, text: input.text }
 
-      const intent = gate.createDraft({
+      const draftInput = {
         owner: ctx.owner,
-        initiatedBy: 'owner',
+        initiatedBy,
         project: input.project ?? 'default',
         sourceRef: input.sourceRef,
         target: input.target,
@@ -634,22 +674,38 @@ export function createHarnessTools(
         knowledgeRevisions: [],
         audience: input.audience,
         grantVersion: 'local-v1',
-        provenance: [{
-          kind: 'conversation',
-          ref: input.target,
-          sensitivity: targetSensitivity,
-        }],
+        provenance: [
+          {
+            kind: 'conversation' as const,
+            ref: input.target,
+            sensitivity: provenanceSensitivity,
+          },
+          ...(session && sessionSens !== 'normal' && streamSens === 'normal'
+            ? [{
+                kind: 'entity' as const,
+                ref: input.sourceRef || `session:${session.sessionId}`,
+                sensitivity: sessionSens,
+              }]
+            : []),
+        ],
         actionKind: input.actionKind ?? 'message',
         contextScopeKey: scopeKey,
         ...(contextRev !== undefined ? { contextRev } : {}),
         contactRef: input.contactRef ?? input.target,
         category: input.category ?? 'general',
-        ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
+        requestedSendMode: isAgent
+          ? (input.requestedSendMode === 'strict' ? 'strict' as const : 'default' as const)
+          : input.requestedSendMode,
         ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
         isChildSession: session ? Boolean(session.parentSessionId) : true,
-        ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
-        ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
-      })
+        ...(ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget } : {}),
+        ...(ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget } : {}),
+      }
+
+      const intent = isAgent
+        ? (await gate.executeAutoSend(draftInput)).intent
+        : gate.createDraft(draftInput)
+
       return {
         ok: true,
         intent,
@@ -699,6 +755,11 @@ export function createHarnessTools(
       return tool.execute(parsed, ctx)
     },
     toLoopTools(ctx) {
+      const agentTurnCtx: HarnessToolContext = {
+        ...ctx,
+        source: 'agent',
+        isAgentTurn: true,
+      }
       return tools.map((tool): HarnessLoopTool => {
         const schemaObj = zodToJsonSchema(tool.inputSchema, {
           name: tool.name,
@@ -711,7 +772,7 @@ export function createHarnessTools(
           parameters,
           execute: async (params) => {
             const parsed = tool.inputSchema.parse(params ?? {})
-            return tool.execute(parsed, ctx)
+            return tool.execute(parsed, agentTurnCtx)
           },
         }
       })

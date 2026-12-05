@@ -192,7 +192,11 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
   if (effective === 'auto-silent') {
     const useLarkx = input.allowLarkxAutoSend === true
     if (useLarkx) {
-      const jitterMs = Math.max(LARKX_AUTO_MIN_JITTER_MS, Math.floor(input.requestedJitterMs ?? LARKX_AUTO_MIN_JITTER_MS))
+      const requestedJitter =
+        input.requestedJitterMs !== undefined && Number.isFinite(input.requestedJitterMs)
+          ? Math.floor(input.requestedJitterMs)
+          : LARKX_AUTO_MIN_JITTER_MS
+      const jitterMs = Math.max(LARKX_AUTO_MIN_JITTER_MS, requestedJitter)
       return {
         effectiveSendMode: 'auto-silent',
         requiresHumanApproval: false,

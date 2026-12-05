@@ -1132,6 +1132,17 @@ private struct MeSkillsView: View {
   @State private var newName = ""
   @State private var newSummary = ""
 
+  // Custom SuperAgentSpec Create / Edit & + Add Agent state
+  @State private var creatingSpec = false
+  @State private var editingSpecId: String? = nil
+  @State private var specName = ""
+  @State private var specRole = "reviewer"
+  @State private var specRuntimeId = "local:claude"
+  @State private var specModel = ""
+  @State private var specSandbox: SandboxMode = .readOnly
+  @State private var specSystemPrompt = ""
+  @State private var selectedBoardRunId = ""
+
   var body: some View {
     VStack(spacing: 0) {
       stageHeader(
@@ -1147,6 +1158,17 @@ private struct MeSkillsView: View {
               source: "从 sess_mr17_bj02 沉淀"
             )
           }.modifier(DeskPillStyle())
+          Button {
+            editingSpecId = nil
+            resetSpecDraft()
+            creatingSpec.toggle()
+            if creatingSpec { filter = .agents }
+          } label: {
+            Text("+ 新建 Agent")
+              .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+              .padding(.horizontal, 12).frame(height: 30)
+              .background(Theme.purple, in: Capsule())
+          }
           Button {
             creating.toggle()
           } label: {
@@ -1226,7 +1248,25 @@ private struct MeSkillsView: View {
           }
 
           if filter == .all || filter == .agents {
-            Text(verbatim: "Agent 蓝图（\(store.specs.count)）").font(Theme.font(12.5, .bold)).foregroundStyle(Theme.muted).padding(.top, 4)
+            HStack {
+              Text(verbatim: "Agent 蓝图（\(store.specs.count)）").font(Theme.font(12.5, .bold)).foregroundStyle(Theme.muted)
+              Spacer()
+              if !store.harnessRuns.isEmpty {
+                Picker("目标面板", selection: $selectedBoardRunId) {
+                  ForEach(store.harnessRuns) { r in
+                    Text(verbatim: r.title.isEmpty ? r.runId : r.title).tag(r.runId)
+                  }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 200)
+              }
+            }
+            .padding(.top, 4)
+
+            if creatingSpec {
+              specEditorCard(isNew: true, spec: nil)
+            }
+
             ForEach(store.specs) { sp in
               specCard(sp)
             }
@@ -1235,6 +1275,14 @@ private struct MeSkillsView: View {
         .frame(maxWidth: 860, alignment: .leading)
         .padding(26)
         .frame(maxWidth: .infinity, alignment: .center)
+      }
+    }
+    .onAppear {
+      if selectedBoardRunId.isEmpty, let first = store.harnessRuns.first {
+        selectedBoardRunId = first.runId
+      }
+      if specRuntimeId.isEmpty, let rt = store.runtimes.first(where: { !$0.hidden }) {
+        specRuntimeId = rt.id
       }
     }
   }
@@ -1302,41 +1350,179 @@ private struct MeSkillsView: View {
   }
 
   private func specCard(_ sp: SuperAgentSpec) -> some View {
-    HStack(spacing: 12) {
-      DeskAssetAvatar(assetName: sp.iconAsset, label: sp.name, color: sp.kind == .ephemeral ? Color(rgb: 0x9a5b13) : Theme.agent, size: 36)
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 6) {
-          Text(verbatim: sp.name).font(.system(size: 13, weight: .bold, design: .monospaced))
-          Badge(
-            text: sp.kind.label,
-            foreground: sp.kind == .ephemeral ? Color(rgb: 0x9a5b13) : Theme.green,
-            background: sp.kind == .ephemeral ? Color(rgb: 0xfef6e7) : Color(rgb: 0xe8f3ec)
-          )
-          EnforcementMicroPill(level: sp.enforcement)
+    let isEditing = editingSpecId == sp.id
+    let targetRunId = selectedBoardRunId.isEmpty ? (store.harnessRuns.first?.runId ?? "") : selectedBoardRunId
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 12) {
+        DeskAssetAvatar(assetName: sp.iconAsset, label: sp.name, color: sp.kind == .ephemeral ? Color(rgb: 0x9a5b13) : Theme.agent, size: 36)
+        VStack(alignment: .leading, spacing: 3) {
+          HStack(spacing: 6) {
+            Text(verbatim: sp.name).font(.system(size: 13, weight: .bold, design: .monospaced))
+            Badge(
+              text: sp.kind.label,
+              foreground: sp.kind == .ephemeral ? Color(rgb: 0x9a5b13) : Theme.green,
+              background: sp.kind == .ephemeral ? Color(rgb: 0xfef6e7) : Color(rgb: 0xe8f3ec)
+            )
+            Badge(text: sp.role, foreground: Theme.agent, background: Theme.purple)
+            Badge(text: sp.sandbox.label, foreground: Theme.ink, background: Color(rgb: 0xf2f2f5))
+            EnforcementMicroPill(level: sp.enforcement)
+          }
+          Text(verbatim: sp.summary).font(Theme.font(12)).foregroundStyle(Theme.muted)
+          HStack(spacing: 10) {
+            if let rid = sp.defaultRuntimeId {
+              Text(verbatim: "运行时：\(rid)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.muted)
+            }
+            if !sp.model.isEmpty {
+              Text(verbatim: "模型：\(sp.model)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.muted)
+            }
+          }
         }
-        Text(verbatim: sp.summary).font(Theme.font(12)).foregroundStyle(Theme.muted)
-        if let rid = sp.defaultRuntimeId {
-          Text(verbatim: "默认运行时：\(rid)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.muted)
+        Spacer()
+        if !targetRunId.isEmpty {
+          Button("+ Add Agent") {
+            let rid = sp.defaultRuntimeId ?? store.runtimes.first(where: { !$0.hidden })?.id ?? "local:claude"
+            let model = sp.model.isEmpty ? nil : sp.model
+            Task {
+              await store.addAgentToBoard(runId: targetRunId, specId: sp.id, runtimeId: rid, model: model)
+            }
+          }
+          .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 11).frame(height: 28)
+          .background(Theme.agent, in: Capsule())
+        }
+        Button(isEditing ? "收起" : "编辑") {
+          if isEditing {
+            editingSpecId = nil
+          } else {
+            creatingSpec = false
+            loadSpecIntoDraft(sp)
+            editingSpecId = sp.id
+          }
+        }.modifier(DeskPillStyle())
+        if sp.kind == .ephemeral {
+          Button("固化") {
+            store.promoteSpec(sp.id)
+          }
+          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 13).frame(height: 28)
+          .background(Theme.agent, in: Capsule())
+          .help("写入 ~/.superagent/agents/\(sp.id).md")
+        } else if let rid = sp.defaultRuntimeId {
+          Button("打开运行时") {
+            store.openRuntime(rid)
+          }.modifier(DeskPillStyle())
         }
       }
-      Spacer()
-      if sp.kind == .ephemeral {
-        Button("固化") {
-          store.promoteSpec(sp.id)
-        }
-        .font(Theme.font(12, .semibold)).foregroundStyle(.white)
-        .padding(.horizontal, 13).frame(height: 28)
-        .background(Theme.agent, in: Capsule())
-        .help("写入 ~/.superagent/agents/\(sp.id).md")
-      } else if let rid = sp.defaultRuntimeId {
-        Button("打开运行时") {
-          store.openRuntime(rid)
-        }.modifier(DeskPillStyle())
+
+      if isEditing {
+        specEditorCard(isNew: false, spec: sp)
       }
     }
     .padding(14)
     .background(.white, in: RoundedRectangle(cornerRadius: 15))
     .overlay(RoundedRectangle(cornerRadius: 15).stroke(Theme.line, lineWidth: 1))
+  }
+
+  private func specEditorCard(isNew: Bool, spec: SuperAgentSpec?) -> some View {
+    let valid = !specName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !specRole.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return VStack(alignment: .leading, spacing: 10) {
+      Text(isNew ? "新建自定义 SuperAgentSpec" : "编辑 Agent 蓝图（\(spec?.id ?? "")）")
+        .font(Theme.font(12.5, .bold))
+      HStack(spacing: 8) {
+        TextField("名称（如 release-auditor）", text: $specName)
+          .textFieldStyle(.plain).font(Theme.font(12.5))
+          .padding(.horizontal, 10).frame(height: 32)
+          .background(.white, in: RoundedRectangle(cornerRadius: 8))
+        TextField("角色（如 reviewer / planner）", text: $specRole)
+          .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
+          .padding(.horizontal, 10).frame(height: 32)
+          .background(.white, in: RoundedRectangle(cornerRadius: 8))
+      }
+      HStack(spacing: 8) {
+        Picker("运行时", selection: $specRuntimeId) {
+          ForEach(store.runtimes.filter { !$0.hidden }) { rt in
+            Text(verbatim: rt.id).tag(rt.id)
+          }
+        }
+        .frame(maxWidth: 200)
+        TextField("模型（可选，如 claude-sonnet / gpt-5）", text: $specModel)
+          .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
+          .padding(.horizontal, 10).frame(height: 32)
+          .background(.white, in: RoundedRectangle(cornerRadius: 8))
+        Picker("沙箱", selection: $specSandbox) {
+          ForEach(SandboxMode.allCases, id: \.self) { m in
+            Text(verbatim: m.label).tag(m)
+          }
+        }
+        .frame(maxWidth: 140)
+      }
+      TextEditor(text: $specSystemPrompt)
+        .font(.system(size: 12, design: .monospaced))
+        .frame(height: 82)
+        .padding(6)
+        .background(.white, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.line, lineWidth: 1))
+      HStack {
+        if !isNew, let spec {
+          Button("删除蓝图") {
+            store.deleteSpec(spec.id)
+            editingSpecId = nil
+          }
+          .font(Theme.font(11.5, .medium)).foregroundStyle(Color(rgb: 0xc0352b))
+        }
+        Spacer()
+        Button("取消") {
+          if isNew { creatingSpec = false } else { editingSpecId = nil }
+        }.modifier(DeskPillStyle())
+        Button(isNew ? "创建并保存" : "保存蓝图") {
+          let id = spec?.id ?? "spec_\(UUID().uuidString.prefix(8).lowercased())"
+          let next = SuperAgentSpec(
+            id: id,
+            name: specName,
+            kind: spec?.kind ?? .configured,
+            summary: String(specSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)),
+            defaultRuntimeId: specRuntimeId,
+            iconAsset: spec?.iconAsset ?? (specRuntimeId.contains("codex") ? "codex" : "claude"),
+            enforcement: specSandbox == .readOnly ? .hard : .approval,
+            role: specRole,
+            model: specModel,
+            sandbox: specSandbox,
+            systemPrompt: specSystemPrompt,
+            tools: spec?.tools ?? []
+          )
+          let ok = isNew ? store.createSpec(next) : store.saveSpec(next)
+          if ok {
+            if isNew { creatingSpec = false } else { editingSpecId = nil }
+            resetSpecDraft()
+          }
+        }
+        .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+        .padding(.horizontal, 14).frame(height: 28)
+        .background(valid ? Theme.ink : Color(rgb: 0xd0d0d5), in: Capsule())
+        .disabled(!valid)
+      }
+    }
+    .padding(14)
+    .background(Color(rgb: 0xf4effe), in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  private func resetSpecDraft() {
+    specName = ""
+    specRole = "reviewer"
+    specRuntimeId = store.runtimes.first(where: { !$0.hidden })?.id ?? "local:claude"
+    specModel = ""
+    specSandbox = .readOnly
+    specSystemPrompt = ""
+  }
+
+  private func loadSpecIntoDraft(_ sp: SuperAgentSpec) {
+    specName = sp.name
+    specRole = sp.role
+    specRuntimeId = sp.defaultRuntimeId ?? store.runtimes.first(where: { !$0.hidden })?.id ?? "local:claude"
+    specModel = sp.model
+    specSandbox = sp.sandbox
+    specSystemPrompt = sp.systemPrompt.isEmpty ? sp.summary : sp.systemPrompt
   }
 }
 
@@ -1511,6 +1697,8 @@ private struct MeMemoryView: View {
   @State private var editDraft = ""
   @State private var rawFile = "Memory.md"
   @State private var rawDraft = ""
+  @State private var organizingMemory = false
+  @State private var expandedDreamDiffId: String? = nil
 
   var body: some View {
     VStack(spacing: 0) {
@@ -1536,12 +1724,22 @@ private struct MeMemoryView: View {
           .padding(2.5)
           .background(Color(rgb: 0xf0f0f3), in: RoundedRectangle(cornerRadius: 9))
 
-          Button("立即整理") { store.organizeMemoryNow() }.modifier(DeskPillStyle())
+          Button(organizingMemory ? "整理中…" : "立即整理") {
+            guard !organizingMemory else { return }
+            organizingMemory = true
+            Task {
+              _ = await store.organizeMemoryNow()
+              organizingMemory = false
+            }
+          }
+          .modifier(DeskPillStyle())
+          .disabled(organizingMemory)
+
           HStack(spacing: 5) {
             Text("暂停").font(Theme.font(11.5, .medium)).foregroundStyle(Theme.muted)
             PachatCapsuleToggle(isOn: Binding(
               get: { store.profile.pauseMemory },
-              set: { store.setPauseMemory($0) }
+              set: { next in Task { _ = await store.setPauseMemory(next) } }
             ), reduceMotion: reduceMotion)
           }
           Button("Finder") { store.revealSuperAgentFolderInFinder() }.modifier(DeskPillStyle())
@@ -1616,6 +1814,46 @@ private struct MeMemoryView: View {
                 }
               }
             }
+          }
+
+          if let brief = store.latestDreamBrief {
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(spacing: 10) {
+                Image(systemName: "sparkles").foregroundStyle(Theme.agent).font(.system(size: 12))
+                Text(verbatim: brief.summaryText)
+                  .font(Theme.font(12.5, .medium))
+                  .foregroundStyle(Theme.ink)
+                Spacer()
+                Button("查看 diff") {
+                  if expandedDreamDiffId == brief.dreamId {
+                    expandedDreamDiffId = nil
+                  } else {
+                    expandedDreamDiffId = brief.dreamId
+                    Task { _ = await store.fetchDreamDiff(dreamId: brief.dreamId) }
+                  }
+                }.modifier(DeskPillStyle())
+                if brief.status == "committed" {
+                  Button("一键撤销 (git revert)") {
+                    Task { _ = await store.revertDreamRun(dreamId: brief.dreamId) }
+                  }
+                  .font(Theme.font(11.5, .semibold)).foregroundStyle(Color(rgb: 0xc0352b))
+                  .padding(.horizontal, 10).frame(height: 26)
+                  .background(Color(rgb: 0xfdeeed), in: Capsule())
+                }
+              }
+              if expandedDreamDiffId == brief.dreamId {
+                let diffText = store.dreamDiffs[brief.dreamId] ?? brief.diffSummary
+                Text(verbatim: diffText.isEmpty ? "暂无详细 diff" : diffText)
+                  .font(.system(size: 11.5, design: .monospaced))
+                  .textSelection(.enabled)
+                  .padding(10)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color(rgb: 0xf7f7f9), in: RoundedRectangle(cornerRadius: 9))
+              }
+            }
+            .padding(12)
+            .background(Color(rgb: 0xf8f8fa), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
           }
 
           if store.profile.pauseMemory {

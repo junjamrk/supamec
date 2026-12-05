@@ -63,6 +63,9 @@ public struct PersonalDeskConversation: View {
   @State private var inlinePrompt = ""
   @State private var customDraftBuffer = ""
   @State private var editingCustom = false
+  @State private var activeDreamDiff: DreamBriefSummary? = nil
+  @State private var waitingExpanded = true
+  @State private var briefExpanded = false
 
   public init(
     inbox: CoreInbox,
@@ -86,6 +89,9 @@ public struct PersonalDeskConversation: View {
         if desk.frozen {
           DeskFrozenBanner(desk: desk)
         }
+        if let redLinePending = desk.pendingRedLineApproval {
+          DeskRedLineApprovalBanner(desk: desk, pending: redLinePending)
+        }
         if let err = desk.errorMessage {
           HStack {
             Text(verbatim: err).font(Theme.font(12)).foregroundStyle(Color(rgb: 0x9a5b13))
@@ -105,8 +111,6 @@ public struct PersonalDeskConversation: View {
               Rectangle().fill(Theme.line).frame(width: 1)
               detailPane
             }
-          } else if desk.subView == .funnel {
-            DeskFunnelView(desk: desk)
           } else {
             DeskCanvasView(
               desk: desk,
@@ -155,6 +159,11 @@ public struct PersonalDeskConversation: View {
       syncDraftBuffer()
     }
     .onChange(of: desk.selectedEpisode?.customDraft) { _ in syncDraftBuffer() }
+    .sheet(item: $activeDreamDiff) { brief in
+      DreamDiffSheetView(desk: desk, brief: brief) {
+        activeDreamDiff = nil
+      }
+    }
     .task {
       while !Task.isCancelled {
         await desk.refresh()
@@ -193,13 +202,9 @@ public struct PersonalDeskConversation: View {
       }
       Spacer(minLength: 8)
 
-      // Secondary switcher inside 幕僚台: 队列 | L0–L3 漏斗 | 空间画布
+      // Secondary switcher inside 幕僚台: 队列 | 空间画布
       HStack(spacing: 2) {
         subSwitchButton("队列", active: desk.subView == .queue) { desk.subView = .queue }
-        subSwitchButton(
-          desk.funnelL1Count > 0 ? "L0–L3 漏斗 (\(desk.funnelL1Count))" : "L0–L3 漏斗",
-          active: desk.subView == .funnel
-        ) { desk.subView = .funnel }
         subSwitchButton("空间画布", active: desk.subView == .canvas) { desk.subView = .canvas }
       }
       .padding(3)
@@ -238,13 +243,17 @@ public struct PersonalDeskConversation: View {
     }
   }
 
-  // MARK: - Intelligent Left Queue Column
+  // MARK: - 3-Plane Left Queue Column (待你处理 | 等对方 | 简报 + 已替你挡下 N 条)
   private var queueColumn: some View {
     let pending = desk.rankedPending
     let strat = desk.currentStrategy
     let watching = desk.watchingEpisodes
     let done = desk.doneEpisodes
-    let shielded = desk.mergedSaved + watching.count + done.count
+    let apiWaiting = desk.deskWaitingOther
+    let apiBriefs = desk.deskBriefItems.filter { $0.kind != "dream" }
+    let waitingCount = apiWaiting.isEmpty ? watching.count : apiWaiting.count
+    let briefCount = apiBriefs.count + done.count + (desk.activeDreamBrief != nil ? 1 : 0)
+    let suppressedTotal = desk.deskView != nil ? desk.suppressedCount : (desk.mergedSaved + watching.count + done.count)
     let mergedEp = pending.first(where: { $0.mergedCount > 1 && $0.systemOfRecord == "chat" })
     let showTip = !desk.ruleTipDismissed && mergedEp != nil && desk.rules.filter({ $0.status == "active" }).isEmpty
 
@@ -256,7 +265,7 @@ public struct PersonalDeskConversation: View {
             DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 20)
             Text("幕僚编排").font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
             Spacer()
-            Text(verbatim: "\(pending.count) 项待拍板").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            Text(verbatim: "\(pending.count) 项待处理").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
           }
           Text(verbatim: strat.headline).font(Theme.font(14, .bold)).fixedSize(horizontal: false, vertical: true)
           Text(verbatim: strat.body).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
@@ -275,9 +284,50 @@ public struct PersonalDeskConversation: View {
         .background(Color(rgb: 0xf4effe), in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.agent.opacity(0.16), lineWidth: 1))
 
-        // Sort rationale switcher
+        // Collapsed Morning Dream Brief line
+        if let dream = desk.activeDreamBrief {
+          VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+              Image(systemName: "sparkles").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.agent)
+              Text(verbatim: dream.status == "committed"
+                ? "昨晚自动更新了 \(dream.pagesUpdated) 页"
+                : dream.summaryText)
+                .font(Theme.font(12, .semibold))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(2)
+              Spacer(minLength: 4)
+            }
+            HStack(spacing: 6) {
+              Button("查看 diff") {
+                activeDreamDiff = dream
+              }
+              .font(Theme.font(11, .semibold)).foregroundStyle(Theme.agent)
+              .padding(.horizontal, 9).frame(height: 23)
+              .background(.white, in: Capsule())
+              .overlay(Capsule().stroke(Theme.agent.opacity(0.32), lineWidth: 1))
+
+              if dream.status == "committed" {
+                Button("一键撤销 (git revert)") {
+                  Task { _ = await desk.revertDreamRun(dreamId: dream.dreamId) }
+                }
+                .font(Theme.font(11, .semibold)).foregroundStyle(Color(rgb: 0xc0352b))
+                .padding(.horizontal, 9).frame(height: 23)
+                .background(Color(rgb: 0xfdeeed), in: Capsule())
+              }
+            }
+          }
+          .padding(11)
+          .background(Color(rgb: 0xf8f6fe), in: RoundedRectangle(cornerRadius: 14))
+          .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.agent.opacity(0.2), lineWidth: 1))
+        }
+
+        // Plane 1: 待你处理 (pending_me)
         HStack {
-          Text("排序依据").font(Theme.font(12)).foregroundStyle(Theme.muted)
+          Text("待你处理").font(Theme.font(12, .bold)).foregroundStyle(Theme.ink)
+          Text(verbatim: "\(pending.count)")
+            .font(Theme.font(11, .bold)).foregroundStyle(Theme.agent)
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(Theme.purple, in: Capsule())
           Spacer()
           HStack(spacing: 2) {
             ForEach(DeskSortMode.allCases) { mode in
@@ -293,9 +343,8 @@ public struct PersonalDeskConversation: View {
           }.padding(2).background(Color(rgb: 0xf0edea), in: Capsule())
         }
 
-        // Ranked Smart Queue Cards
         if pending.isEmpty {
-          Text("当前待拍板已全部清空")
+          Text("当前待你处理已全部清空")
             .font(Theme.font(12)).foregroundStyle(Theme.muted)
             .frame(maxWidth: .infinity).padding(.vertical, 22)
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
@@ -305,32 +354,115 @@ public struct PersonalDeskConversation: View {
           }
         }
 
-        // Auditable Silent-Triage Funnel
+        // Plane 2: 等对方 (waiting_other, surfacing answered_unverified image/screenshot replies clearly)
+        VStack(alignment: .leading, spacing: 7) {
+          Button {
+            waitingExpanded.toggle()
+          } label: {
+            HStack(spacing: 6) {
+              Text("等对方").font(Theme.font(12, .bold)).foregroundStyle(Theme.ink)
+              Text(verbatim: "\(waitingCount)")
+                .font(Theme.font(11, .bold)).foregroundStyle(Theme.muted)
+                .padding(.horizontal, 6).padding(.vertical, 1)
+                .background(Color(rgb: 0xf0f0f3), in: Capsule())
+              let unverifiedCount = apiWaiting.filter(\.isAnsweredUnverified).count
+              if unverifiedCount > 0 {
+                Text(verbatim: "\(unverifiedCount) 项已回图待核验")
+                  .font(Theme.font(10.5, .semibold)).foregroundStyle(Color(rgb: 0x9a5b13))
+                  .padding(.horizontal, 6).padding(.vertical, 1)
+                  .background(Color(rgb: 0xfef6e7), in: Capsule())
+              }
+              Spacer()
+              Text(waitingExpanded ? "收起 ▾" : "展开 ▸").font(Theme.font(11)).foregroundStyle(Theme.muted)
+            }.contentShape(Rectangle())
+          }
+          if waitingExpanded {
+            if !apiWaiting.isEmpty {
+              ForEach(apiWaiting) { card in
+                deskWaitingCardRow(card)
+              }
+            } else if !watching.isEmpty {
+              ForEach(watching) { ep in compactQueueRow(ep) }
+            } else {
+              Text("暂无等待对方回复的事项").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            }
+          }
+        }
+        .padding(11)
+        .background(.white, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+
+        // Plane 3: 简报 (brief)
+        VStack(alignment: .leading, spacing: 7) {
+          Button {
+            briefExpanded.toggle()
+          } label: {
+            HStack(spacing: 6) {
+              Text("简报").font(Theme.font(12, .bold)).foregroundStyle(Theme.ink)
+              Text(verbatim: "\(briefCount)")
+                .font(Theme.font(11, .bold)).foregroundStyle(Theme.green)
+                .padding(.horizontal, 6).padding(.vertical, 1)
+                .background(Color(rgb: 0xe8f3ec), in: Capsule())
+              Spacer()
+              Text(briefExpanded ? "收起 ▾" : "展开 ▸").font(Theme.font(11)).foregroundStyle(Theme.muted)
+            }.contentShape(Rectangle())
+          }
+          if briefExpanded {
+            if let digest = desk.latestDigest, let summary = digest.text?.components(separatedBy: "\n").first, !summary.isEmpty {
+              Text(verbatim: summary)
+                .font(Theme.font(11.5)).foregroundStyle(Theme.agent)
+                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.purple, in: RoundedRectangle(cornerRadius: 9))
+            }
+            ForEach(apiBriefs) { item in
+              VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: item.title).font(Theme.font(12, .semibold)).lineLimit(1)
+                if !item.reason.isEmpty {
+                  Text(verbatim: item.reason).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(2)
+                }
+              }
+              .padding(.horizontal, 8).padding(.vertical, 5)
+            }
+            ForEach(done) { ep in compactQueueRow(ep) }
+            if apiBriefs.isEmpty && done.isEmpty {
+              Text("暂无其他简报摘要").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            }
+          }
+        }
+        .padding(11)
+        .background(.white, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+
+        // Bottom Single Collapsed Noise Line
         VStack(alignment: .leading, spacing: 8) {
           Button {
             desk.shieldOpen.toggle()
           } label: {
             HStack(spacing: 6) {
               Circle().fill(Theme.green).frame(width: 7, height: 7)
-              Text(verbatim: "已静默消化 \(shielded) 项").font(Theme.font(12, .semibold))
+              Text(verbatim: "已替你挡下 \(suppressedTotal) 条").font(Theme.font(12, .semibold))
               Spacer()
-              Text(desk.shieldOpen ? "收起 ▾" : "核验 ▸").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+              Text(desk.shieldOpen ? "收起 ▾" : "查看 ▸").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
             }.contentShape(Rectangle())
-          }
-          DeskFlowLayout(spacing: 5, lineSpacing: 5) {
-            if desk.mergedSaved > 0 { neutralPill("合并省 \(desk.mergedSaved)") }
-            neutralPill("完结 \(done.count)")
-            neutralPill("等待/推迟 \(watching.count)")
           }
           if desk.shieldOpen {
             Divider()
-            if !watching.isEmpty {
-              Text("等待对方 / 已推迟 / 前置条件").font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted)
-              ForEach(watching) { ep in compactQueueRow(ep) }
-            }
-            if !done.isEmpty {
-              Text("今日已自动完结（SoR / WAL）").font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted).padding(.top, watching.isEmpty ? 0 : 4)
-              ForEach(done) { ep in compactQueueRow(ep) }
+            if !desk.quickMutes.isEmpty {
+              Text("已静音规则（可一键撤销）").font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted)
+              DeskFlowLayout(spacing: 5, lineSpacing: 5) {
+                ForEach(desk.quickMutes) { mute in
+                  HStack(spacing: 5) {
+                    Text(verbatim: mute.label).font(Theme.font(11)).lineLimit(1)
+                    Button("撤销") { Task { await desk.undoQuickMute(id: mute.id) } }
+                      .font(Theme.font(10.5, .semibold)).foregroundStyle(Theme.agent)
+                  }
+                  .padding(.horizontal, 8).padding(.vertical, 4)
+                  .background(Color(rgb: 0xf4f4f4), in: Capsule())
+                }
+              }
+            } else {
+              Text("低优群广播、噪音提醒与规则忽略项已自动折入本统计，不再打扰你的待办队列。")
+                .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
             }
           }
         }
@@ -451,6 +583,41 @@ public struct PersonalDeskConversation: View {
     }
   }
 
+  private func deskWaitingCardRow(_ card: DeskApiCard) -> some View {
+    let matchedEp = desk.episodes.first {
+      $0.primary.id == card.id
+        || $0.members.contains(where: { $0.id == card.id })
+        || (card.entityKey != nil && $0.primary.entityKey == card.entityKey)
+    }
+    let active = matchedEp != nil && matchedEp?.id == desk.selectedId
+    let isUnverified = card.isAnsweredUnverified
+
+    return Button {
+      if let matchedEp { desk.selectedId = matchedEp.id }
+    } label: {
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) {
+          Text(verbatim: card.title).font(Theme.font(12, .semibold)).lineLimit(1)
+          Spacer(minLength: 4)
+          Text(verbatim: isUnverified ? "图片/截图回复·待核验" : "等对方")
+            .font(Theme.font(10.5, .semibold))
+            .foregroundStyle(isUnverified ? Color(rgb: 0x9a5b13) : Theme.muted)
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(isUnverified ? Color(rgb: 0xfef6e7) : Color(rgb: 0xf4f4f4), in: Capsule())
+        }
+        if let reason = card.reason, !reason.isEmpty {
+          Text(verbatim: reason).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
+        } else if let ref = card.unverifiedReplyRef, !ref.isEmpty {
+          Text(verbatim: "回图引用：\(ref)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Color(rgb: 0x9a5b13)).lineLimit(1)
+        }
+      }
+      .padding(.horizontal, 8).padding(.vertical, 6)
+      .background(active ? Color(rgb: 0xf4effe) : (isUnverified ? Color(rgb: 0xfffcf5) : Color.clear), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(RoundedRectangle(cornerRadius: 10).stroke(active ? Theme.agent : (isUnverified ? Color(rgb: 0xe8c68e) : .clear), lineWidth: 1))
+      .contentShape(Rectangle())
+    }
+  }
+
   private func compactQueueRow(_ ep: DeskEpisode) -> some View {
     let active = ep.id == desk.selectedId
     return Button {
@@ -462,11 +629,11 @@ public struct PersonalDeskConversation: View {
           Text(verbatim: ep.tag).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
         }
         Spacer(minLength: 4)
-        Text(verbatim: ep.stageLabel)
+        Text(verbatim: ep.isAnsweredUnverified ? "图片回复·待核验" : ep.stageLabel)
           .font(Theme.font(10.5, .semibold))
-          .foregroundStyle(ep.status == .done ? Theme.green : Theme.muted)
+          .foregroundStyle(ep.isAnsweredUnverified ? Color(rgb: 0x9a5b13) : (ep.status == .done ? Theme.green : Theme.muted))
           .padding(.horizontal, 7).padding(.vertical, 2)
-          .background(ep.status == .done ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf4f4f4), in: Capsule())
+          .background(ep.isAnsweredUnverified ? Color(rgb: 0xfef6e7) : (ep.status == .done ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf4f4f4)), in: Capsule())
       }
       .padding(.horizontal, 8).padding(.vertical, 6)
       .background(active ? Color(rgb: 0xf4effe) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
@@ -874,7 +1041,9 @@ public struct PersonalDeskConversation: View {
 
   private func settledStatusCard(_ ep: DeskEpisode) -> some View {
     let summary: String
-    if let blocker = ep.blockedBy {
+    if ep.isAnsweredUnverified {
+      summary = "对方已发图片/截图回复（answered_unverified），尚未核验完成，不会自动标为已完结\(ep.unverifiedReplyRef.map { " · \($0)" } ?? "")。"
+    } else if let blocker = ep.blockedBy {
       summary = "条件 Watch 生效中：等待「\(blocker.title)」完结后自动唤醒。"
     } else if let wal = ep.walReceipt {
       summary = "已于 \(DeskProjection.shortTime(wal.recordedAt)) 登记本地演示 WAL（幂等键 \(wal.idempotencyKey.prefix(8))，未真发飞书）。"
@@ -1058,6 +1227,41 @@ struct DeskFrozenBanner: View {
     }
     .padding(.horizontal, 18).padding(.vertical, 8)
     .background(Color(rgb: 0xfdeeed))
+    .overlay(alignment: .bottom) { Rectangle().fill(Color(rgb: 0xc0352b).opacity(0.22)).frame(height: 1) }
+  }
+}
+
+struct DeskRedLineApprovalBanner: View {
+  @ObservedObject var desk: DeskStore
+  let pending: DeskPendingRedLineApproval
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Image(systemName: "exclamationmark.shield.fill").foregroundStyle(Color(rgb: 0xc0352b))
+        Text(verbatim: "触发外发红线（\(pending.redLines.map(\.code).joined(separator: "、"))）· 需本人二次确认")
+          .font(Theme.font(12.5, .bold))
+          .foregroundStyle(Color(rgb: 0xc0352b))
+        Spacer()
+        Button("取消") { desk.dismissPendingRedLineApproval() }
+          .font(Theme.font(11.5, .medium)).foregroundStyle(Theme.muted)
+          .padding(.horizontal, 10).frame(height: 24)
+          .background(.white, in: Capsule())
+        Button("确认红线并签发") {
+          Task { await desk.confirmPendingRedLineApproval() }
+        }
+        .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+        .padding(.horizontal, 12).frame(height: 24)
+        .background(Color(rgb: 0xc0352b), in: Capsule())
+      }
+      ForEach(pending.redLines, id: \.code) { hit in
+        Text(verbatim: "• [\(hit.code)] \(hit.reason)")
+          .font(Theme.font(11.5))
+          .foregroundStyle(Color(rgb: 0x7f1d1d))
+      }
+    }
+    .padding(.horizontal, 18).padding(.vertical, 10)
+    .background(Color(rgb: 0xfef2f2))
     .overlay(alignment: .bottom) { Rectangle().fill(Color(rgb: 0xc0352b).opacity(0.22)).frame(height: 1) }
   }
 }

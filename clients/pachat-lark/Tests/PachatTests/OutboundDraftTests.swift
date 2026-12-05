@@ -162,7 +162,6 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
   let desk = try makeMockDeskStore(port: port)
   await desk.refresh()
 
-  #expect(desk.funnelPage == nil)
   #expect(desk.coreApiReady == true)
   let ep = try #require(desk.episodes.first)
 
@@ -174,6 +173,11 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
   let draftBody = try #require(draftCall.bodyJSON)
   #expect((draftBody["targetKind"] as? String) == "group")
   #expect((draftBody["target"] as? String) == convRef)
+  #expect((draftBody["ownerHasSentToTarget"] as? Bool) == false)
+  #expect((draftBody["ownerHasPostedInTarget"] as? Bool) == false)
+  let provenance = try #require(draftBody["provenance"] as? [[String: Any]])
+  #expect(!provenance.isEmpty)
+  #expect(provenance.allSatisfy { ($0["sensitivity"] as? String) == "unknown" })
 
   let op = try #require(draftBody["op"] as? [String: Any])
   #expect((op["kind"] as? String) == "reply")
@@ -391,4 +395,206 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
   #expect(meta.targetRef == "ref:feishu/t1/conversation/oc_topic_9")
   #expect((meta.op["kind"] as? String) == "send")
   #expect(meta.audience == ["ref:feishu/t1/participant/ou_user_01"])
+  #expect(meta.ownerHasSentToTarget == false)
+  #expect(meta.ownerHasPostedInTarget == false)
+  #expect(meta.provenance.contains { $0["kind"] == "conversation" && $0["ref"] == "ref:feishu/t1/conversation/oc_topic_9" && $0["sensitivity"] == "unknown" })
+}
+
+@MainActor
+@Test func refreshSuperAgentPopulatesThreePlanesDreamAndSuppressedWithoutFunnel() async throws {
+  let port = 29405
+  let lock = NSLock()
+  var isReverted = false
+  MockOutboundCore.install(port: port) { method, path, _ in
+    let revertedSnapshot = lock.withLock { isReverted }
+    if method == "GET" && path == "/api/funnel" {
+      return (404, ["error": "funnel removed"])
+    }
+    if method == "GET" && path == "/api/desk" {
+      var briefItems: [[String: Any]] = []
+      if !revertedSnapshot {
+        briefItems.append([
+          "id": "dream_42",
+          "kind": "dream",
+          "title": "昨晚自动更新了 4 页，查看 diff / 一键撤销 (git revert)",
+          "project": "memory",
+          "category": "kb_dream",
+          "disposition": "brief",
+          "reason": "Consolidated 4 pages in work-brain",
+          "dueAt": NSNull(),
+        ])
+      }
+      briefItems.append([
+        "id": "cand_b1",
+        "kind": "candidate",
+        "title": "构建通知摘要",
+        "project": "proj_alpha",
+        "category": "recognized_card",
+        "disposition": "brief",
+        "reason": "常规广播自动折入简报",
+        "dueAt": NSNull(),
+      ])
+      return (200, [
+        "pending_me": [[
+          "id": "obl_p1",
+          "stream": "ref:feishu/t1/conversation/oc_p1",
+          "title": "确认灰度窗口",
+          "project": "proj_alpha",
+          "category": "chat",
+          "priority": "P1",
+          "disposition": "interrupt",
+          "state": "pending_me",
+          "dueAt": NSNull(),
+          "pendingSince": "2026-12-04T08:00:00Z",
+          "freshness": "UNVERIFIED",
+          "itemCount": 1,
+          "items": [[
+            "id": "obl_p1",
+            "title": "确认灰度窗口",
+            "category": "chat",
+            "priority": "P1",
+            "dueAt": NSNull(),
+          ]],
+        ]],
+        "waiting_other": [[
+          "id": "obl_w1",
+          "stream": "ref:feishu/t1/conversation/oc_w1",
+          "title": "等待 peer_a 确认日志",
+          "project": "proj_alpha",
+          "category": "chat",
+          "priority": "P2",
+          "disposition": "ledger",
+          "state": "answered_unverified",
+          "dueAt": NSNull(),
+          "pendingSince": "2026-12-04T07:00:00Z",
+          "freshness": "UNVERIFIED",
+          "itemCount": 1,
+          "items": [[
+            "id": "obl_w1",
+            "title": "等待 peer_a 确认日志",
+            "category": "chat",
+            "priority": "P2",
+            "dueAt": NSNull(),
+          ]],
+          "replyStatus": "answered_unverified",
+          "unverifiedReplyRef": "ref:feishu/t1/message/om_img_99",
+          "reason": "对方回复了图片/截图，待核验",
+        ]],
+        "brief": briefItems,
+        "suppressed_count": 7,
+      ])
+    }
+    if method == "GET" && path == "/api/mutes" {
+      return (200, ["items": [["id": "m1", "kind": "template", "target": "ci_bot", "label": "CI 推送", "active": true]]])
+    }
+    if method == "GET" && path == "/api/memory" {
+      return (200, ["items": [["id": "mem1", "section": "user", "project": "global", "key": "rhythm", "value": "morning_focus"]]])
+    }
+    if method == "GET" && path == "/api/memory/status" {
+      return (200, [
+        "paused": false,
+        "dreamRuns": [[
+          "dreamId": "dream_42",
+          "triggerKind": "nightly",
+          "status": revertedSnapshot ? "manual_reverted" : "committed",
+          "pagesUpdated": 4,
+          "diffSummary": "+4 pages",
+          "filesChanged": ["work-brain/MEMORY.md"],
+        ]],
+      ])
+    }
+    if method == "GET" && path == "/api/digest/latest" {
+      return (200, [
+        "slot": "morning",
+        "generatedAt": "2026-12-05T08:30:00Z",
+        "text": "【工作大脑早报】待你处理 1 · 等对方 1 · 简报 2 · 已替你挡下 7 条",
+      ])
+    }
+    if method == "GET" && path == "/api/memory/dream/dream_42/diff" {
+      return (200, ["diff": "--- a/MEMORY.md\n+++ b/MEMORY.md\n+Updated truth"])
+    }
+    if method == "POST" && path == "/api/memory/dream/dream_42/revert" {
+      lock.withLock { isReverted = true }
+      return (200, [
+        "ok": true,
+        "dreamRun": [
+          "dreamId": "dream_42",
+          "triggerKind": "nightly",
+          "status": "manual_reverted",
+          "pagesUpdated": 4,
+          "diffSummary": "+4 pages",
+          "revertedAt": 1700000008000,
+        ],
+      ])
+    }
+    return (404, ["error": "unexpected \(method) \(path)"])
+  }
+
+  let desk = try makeMockDeskStore(port: port)
+  await desk.refreshSuperAgent()
+
+  #expect(desk.deskPendingMe.count == 1)
+  #expect(desk.deskPendingMe[0].id == "obl_p1")
+  #expect(desk.deskWaitingOther.count == 1)
+  #expect(desk.deskWaitingOther[0].isAnsweredUnverified == true)
+  #expect(desk.deskWaitingOther[0].unverifiedReplyRef == "ref:feishu/t1/message/om_img_99")
+  #expect(desk.deskBriefItems.count == 2)
+  #expect(desk.suppressedCount == 7)
+  #expect(desk.quickMutes.count == 1)
+  #expect(desk.ownerMemory.count == 1)
+  #expect(desk.activeDreamBrief?.dreamId == "dream_42")
+  #expect(desk.activeDreamBrief?.pagesUpdated == 4)
+
+  let diff = await desk.fetchDreamDiff(dreamId: "dream_42")
+  #expect(diff?.contains("+Updated truth") == true)
+
+  let reverted = await desk.revertDreamRun(dreamId: "dream_42")
+  #expect(reverted == true)
+  #expect(desk.dreamRuns.first?.status == "manual_reverted")
+
+  let calls = MockOutboundCore.calls(port: port)
+  #expect(!calls.contains { $0.path == "/api/funnel" })
+  #expect(calls.contains { $0.method == "GET" && $0.path == "/api/desk" })
+  #expect(calls.contains { $0.method == "GET" && $0.path == "/api/memory/dream/dream_42/diff" })
+  #expect(calls.contains { $0.method == "POST" && $0.path == "/api/memory/dream/dream_42/revert" })
+}
+
+@MainActor
+@Test func setFrozenAndSendChiefMessageWorkViaCoreApiReadyWithoutFunnel() async throws {
+  let port = 29406
+  MockOutboundCore.install(port: port) { method, path, _ in
+    if method == "GET" && path == "/api/funnel" {
+      return (404, ["error": "funnel removed"])
+    }
+    if method == "GET" && path == "/api/health" {
+      return (200, ["ok": true])
+    }
+    if method == "POST" && path == "/api/stop" {
+      return (200, ["ok": true])
+    }
+    if method == "POST" && path == "/api/chief/ask" {
+      return (200, [
+        "answer": "当前有 1 项待处理事项，已按 Core 实查汇总。",
+        "citations": ["desk/summary"],
+      ])
+    }
+    if method == "GET" && path == "/api/desk" {
+      return (200, ["pending_me": [], "waiting_other": [], "brief": [], "suppressed_count": 0])
+    }
+    return (404, ["error": "not found"])
+  }
+
+  let desk = try makeMockDeskStore(port: port)
+  let stopped = await desk.syncFrozenState(true)
+  #expect(stopped == true)
+  #expect(desk.coreApiReady == true)
+  #expect(desk.frozen == true)
+
+  await desk.sendChiefMessage("总结当前待办")
+  #expect(desk.overlay.chiefMessages.last?.text.contains("当前有 1 项待处理事项") == true)
+
+  let calls = MockOutboundCore.calls(port: port)
+  #expect(calls.contains { $0.method == "POST" && $0.path == "/api/stop" && ($0.bodyJSON?["stopped"] as? Bool) == true })
+  #expect(calls.contains { $0.method == "POST" && $0.path == "/api/chief/ask" })
+  #expect(!calls.contains { $0.path == "/api/funnel" })
 }

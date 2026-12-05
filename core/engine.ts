@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import type { ApiEvent } from './api-schemas.ts'
 import { Capabilities } from './capabilities.ts'
 import { createApi } from './http.ts'
@@ -12,10 +15,20 @@ import { CardRouter } from './derive/card-router.ts'
 import type { ArgusBinding } from './derive/recognizers/index.ts'
 import { ChiefAgent, type ChiefAskInput, type ChiefAskResult } from './chief/agent.ts'
 import type { ChiefToolContext, SensitivityLevel } from './chief/tools.ts'
+import { HarnessEngine, type WorktreePreparer } from './harness/engine.ts'
+import { createHarnessTools, type HarnessToolset } from './harness/tools.ts'
+import { DreamEngine } from './knowledge/dream.ts'
+import { DualBrainKB } from './knowledge/dual-brain.ts'
 import type { ChatModelPort } from './model/aiu-gateway.ts'
 import { AutoSendBreaker } from './outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from './outbound/gate.ts'
 import type { Ref } from './domain.ts'
+import { AcpRuntimeAdapter } from './runtime/acp-adapter.ts'
+import { RuntimeRegistry } from './runtime/adapter.ts'
+import { ClaudeRuntimeAdapter } from './runtime/claude-adapter.ts'
+import { CodexRuntimeAdapter } from './runtime/codex-adapter.ts'
+import { MicroVmRuntimeAdapter } from './runtime/microvm-adapter.ts'
+import { PtyRuntimeAdapter } from './runtime/pty-adapter.ts'
 import { SourceRunner } from './sources.ts'
 import type { BriefingSchedule } from './notifications/briefing-time.ts'
 import { scheduleBriefings } from './notifications/briefings.ts'
@@ -89,6 +102,19 @@ export interface EngineOptions {
   personalAccess?: PersonalAccess
   personalWorker?: PersonalWorkerOptions
   apiPort: number
+  runtime?: {
+    runtimeRegistry?: RuntimeRegistry
+    maxConcurrentSessions?: number
+    runCanaryProbeOnSpawn?: boolean
+    worktreePreparer?: WorktreePreparer
+  }
+  knowledge?: {
+    baseDir?: string
+    privateKbPath?: string
+    workKbPath?: string
+    preferBunGBrain?: boolean
+    regressionDir?: string
+  }
 }
 
 function wrapValidatedChatModel(base: ModelPort, clock: Clock): ModelPort {
@@ -338,6 +364,10 @@ export function createEngine(options: EngineOptions) {
   let activeDocuments: ProjectDocuments | undefined
   let activeDiscovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
   let activeOutboundGate: OutboundGate | undefined
+  let activeHarness: HarnessEngine | undefined
+  let activeDualBrain: DualBrainKB | undefined
+  let activeDreamEngine: DreamEngine | undefined
+  let activeRuntimeRegistry: RuntimeRegistry | undefined
   function personal(owner?: string) {
     if (!activePersonal || stopping || !options.personalWorker) throw Error('Personal worker is not running')
     if (owner !== undefined && owner !== options.personalWorker.owner) throw Error('Unexpected personal input owner')
@@ -360,11 +390,17 @@ export function createEngine(options: EngineOptions) {
     let chats:ChatWorker|undefined
     let documents:ProjectDocuments | undefined
     let discovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
+    let dualBrain: DualBrainKB | undefined
+    let tempBrainsDir: string | undefined
     shutdown = async () => {
       activePersonal = undefined
       activeDocuments = undefined
       activeDiscovery = undefined
       activeOutboundGate = undefined
+      activeHarness = undefined
+      activeDualBrain = undefined
+      activeDreamEngine = undefined
+      activeRuntimeRegistry = undefined
       try {
         try {
           await briefings?.stop()
@@ -373,7 +409,12 @@ export function createEngine(options: EngineOptions) {
           await api?.close()
           await Promise.all([...sources.map(source => source.stop()), caps?.stop()])
         }
-      } finally { store.close() }
+      } finally {
+        try { dualBrain?.close() } finally {
+          if (tempBrainsDir) rmSync(tempBrainsDir, { recursive: true, force: true })
+          store.close()
+        }
+      }
     }
     try {
       const config = options.personalWorker
@@ -450,6 +491,56 @@ export function createEngine(options: EngineOptions) {
             config.owner,
           )
         : undefined
+      const runtimeRegistry = options.runtime?.runtimeRegistry ?? new RuntimeRegistry()
+      if (!runtimeRegistry.has('acp')) runtimeRegistry.register(new AcpRuntimeAdapter())
+      if (!runtimeRegistry.has('claude')) runtimeRegistry.register(new ClaudeRuntimeAdapter())
+      if (!runtimeRegistry.has('codex')) runtimeRegistry.register(new CodexRuntimeAdapter())
+      if (!runtimeRegistry.has('pty')) runtimeRegistry.register(new PtyRuntimeAdapter())
+      if (!runtimeRegistry.has('microvm')) runtimeRegistry.register(new MicroVmRuntimeAdapter())
+      activeRuntimeRegistry = runtimeRegistry
+
+      const brainsBaseDir = options.knowledge?.baseDir
+        ?? (options.dbPath !== ':memory:'
+          ? join(dirname(options.dbPath), 'brains')
+          : (tempBrainsDir = mkdtempSync(join(tmpdir(), 'aiu-brains-'))))
+      dualBrain = new DualBrainKB({
+        baseDir: brainsBaseDir,
+        privateKbPath: options.knowledge?.privateKbPath,
+        workKbPath: options.knowledge?.workKbPath,
+        store,
+        preferBunGBrain: options.knowledge?.preferBunGBrain,
+        nowMs: () => options.clock.now().getTime(),
+      })
+      activeDualBrain = dualBrain
+      const dreamEngine = new DreamEngine({
+        store,
+        dualBrain,
+        nowMs: () => options.clock.now().getTime(),
+        regressionDir: options.knowledge?.regressionDir,
+      })
+      activeDreamEngine = dreamEngine
+
+      const harness = new HarnessEngine({
+        store: store.harness,
+        runtimeRegistry,
+        outboundGate,
+        maxConcurrentSessions: options.runtime?.maxConcurrentSessions,
+        runCanaryProbeOnSpawn: options.runtime?.runCanaryProbeOnSpawn,
+        worktreePreparer: options.runtime?.worktreePreparer,
+        nowMs: () => options.clock.now().getTime(),
+      })
+      harness.store.recoverOnStartup({
+        currentBootEpoch: harness.bootEpoch,
+        nowMs: options.clock.now().getTime(),
+      })
+      activeHarness = harness
+      const harnessTools: HarnessToolset = createHarnessTools(harness, {
+        defaultOwner: config?.owner ?? access?.owner ?? 'owner',
+        dualBrain,
+        outboundGate,
+        superAgentStore: store.superAgent,
+        streamSensitivity: config?.chief?.streamSensitivity,
+      })
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
           (source,member,row,at,version)=>{
@@ -523,6 +614,11 @@ export function createEngine(options: EngineOptions) {
         outboundGate,
         cardRouter,
         chief,
+        harness,
+        harnessTools,
+        runtimeRegistry,
+        dualBrain,
+        dreamEngine,
         defaultProject: config?.chief?.defaultProject ?? config?.cardRouter?.defaultProject,
         grantVersion: config?.outbound?.grantVersion,
         timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
@@ -574,6 +670,18 @@ export function createEngine(options: EngineOptions) {
     },
     outboundGate(): OutboundGate | undefined {
       return activeOutboundGate
+    },
+    harness(): HarnessEngine | undefined {
+      return activeHarness
+    },
+    dualBrain(): DualBrainKB | undefined {
+      return activeDualBrain
+    },
+    dreamEngine(): DreamEngine | undefined {
+      return activeDreamEngine
+    },
+    runtimeRegistry(): RuntimeRegistry | undefined {
+      return activeRuntimeRegistry
     },
     start(): Promise<string> {
       if (stopping) return stopping.then(() => this.start())

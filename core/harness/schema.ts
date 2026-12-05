@@ -91,13 +91,28 @@ export const SANDBOX_PRIVILEGE_RANK: Readonly<Record<SandboxTier, number>> = {
   ssh_remote: 4,
 }
 
-export function isExternalCliRuntime(runtimeId: string): boolean {
+export function extractCanonicalRuntimeId(runtimeId: string): string {
   const normalized = runtimeId.trim().toLowerCase()
-  if (EXTERNAL_CLI_RUNTIMES.has(normalized)) return true
-  for (const ext of EXTERNAL_CLI_RUNTIMES) {
-    if (normalized.startsWith(`${ext}:`) || normalized.startsWith(`${ext}-`)) return true
+  if (!normalized) return ''
+  const colonIdx = normalized.indexOf(':')
+  if (colonIdx > 0 && colonIdx < normalized.length - 1) {
+    const head = normalized.slice(0, colonIdx)
+    const tail = normalized.slice(colonIdx + 1)
+    if (EXTERNAL_CLI_RUNTIMES.has(head)) {
+      return head
+    }
+    return extractCanonicalRuntimeId(tail)
   }
-  return false
+  for (const ext of EXTERNAL_CLI_RUNTIMES) {
+    if (normalized === ext || normalized.startsWith(`${ext}-`)) {
+      return ext
+    }
+  }
+  return normalized
+}
+
+export function isExternalCliRuntime(runtimeId: string): boolean {
+  return EXTERNAL_CLI_RUNTIMES.has(extractCanonicalRuntimeId(runtimeId))
 }
 
 export function maxSensitivityLevel(a: RuntimeSensitivity, b: RuntimeSensitivity): RuntimeSensitivity {
@@ -158,6 +173,7 @@ export function resolveProviderSensitivityCeiling(
   runtimeId: string,
   explicitCeiling?: ProviderCeiling,
 ): ProviderCeiling {
+  const canonicalRuntime = extractCanonicalRuntimeId(runtimeId)
   const isExternalRuntime = isExternalCliRuntime(runtimeId)
   const lowerModel = model.trim().toLowerCase()
 
@@ -185,7 +201,7 @@ export function resolveProviderSensitivityCeiling(
     ? 'l4'
     : isClearlyExternalModel
       ? 'normal'
-      : INTERNAL_RUNTIMES.has(runtimeId.trim().toLowerCase()) && !lowerModel
+      : INTERNAL_RUNTIMES.has(canonicalRuntime) && !lowerModel
         ? 'l4'
         : 'normal'
 
