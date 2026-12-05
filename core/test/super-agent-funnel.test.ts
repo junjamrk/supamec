@@ -16,7 +16,13 @@ import {
   type ChatScope,
   type ChatVerdict,
 } from '../derive/chat-intake.ts'
-import { buildFunnelView, classifyFunnelTier } from '../derive/funnel.ts'
+import {
+  buildFunnelView,
+  classifyFunnelDisposition,
+  classifyFunnelStage,
+  classifyFunnelTier,
+  stageToDisposition,
+} from '../derive/funnel.ts'
 import { formatRef, type Change, type Participant, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
 import { OutboundGate } from '../outbound/gate.ts'
@@ -241,11 +247,22 @@ it('routes D1 bot cards with cross-chat dedup, terminal non-reopen, unknown-card
   store.superAgent.undoMute(owner, fb.mute.id, Date.parse('2026-12-04T05:03:00.000Z'))
   assert.equal(store.superAgent.isMuted(owner, { template: '新版差旅核销单' }), null)
 
-  // Tier classification sanity check.
+  // Tier classification & S0-S7 semantic disposition sanity check.
   assert.equal(classifyFunnelTier({ state: 'pending_me', priority: 'P0', confidence: 'high' }), 'L1')
   assert.equal(classifyFunnelTier({ state: 'pending_me', priority: 'P2', confidence: 'high' }), 'L2')
   assert.equal(classifyFunnelTier({ state: 'pending_me', priority: 'P2', confidence: 'low' }), 'L3')
   assert.equal(classifyFunnelTier({ state: 'done', priority: 'P0', confidence: 'high' }), 'L0')
+
+  assert.deepEqual(classifyFunnelStage({ state: 'done', priority: 'P0', confidence: 'high' }), { stage: 'S0', disposition: 'suppress' })
+  assert.deepEqual(classifyFunnelStage({ state: 'pending_me', isEcho: true }), { stage: 'S1', disposition: 'suppress' })
+  assert.deepEqual(classifyFunnelStage({ state: 'pending_me', confidence: 'low' }), { stage: 'S2', disposition: 'brief' })
+  assert.deepEqual(classifyFunnelStage({ state: 'pending_me', isBroadcast: true }), { stage: 'S3', disposition: 'brief' })
+  assert.deepEqual(classifyFunnelStage({ state: 'waiting_other', priority: 'P2', confidence: 'high' }), { stage: 'S4', disposition: 'ledger' })
+  assert.deepEqual(classifyFunnelStage({ state: 'pending_me', priority: 'P2', confidence: 'high' }), { stage: 'S5', disposition: 'ledger' })
+  assert.deepEqual(classifyFunnelStage({ state: 'pending_me', category: 'security', priority: 'P1', confidence: 'high' }), { stage: 'S6', disposition: 'interrupt' })
+  assert.deepEqual(classifyFunnelStage({ state: 'pending_me', priority: 'P0', confidence: 'high' }), { stage: 'S7', disposition: 'interrupt' })
+  assert.equal(stageToDisposition('S7'), 'interrupt')
+  assert.equal(classifyFunnelDisposition({ state: 'pending_me', priority: 'P2', confidence: 'high' }), 'ledger')
 
   // Knowledge conflict surfaces strictly as an L3 candidate without blocking anything else.
   const at = Date.parse('2026-12-04T06:00:00.000Z')
@@ -268,7 +285,11 @@ it('routes D1 bot cards with cross-chat dedup, terminal non-reopen, unknown-card
   store.record({ status: 'ok', entityKey: ek, entityType: 'bpm.ticket', observedAt: '2026-12-04T06:01:00.000Z', fields: { s: 'open' }, freshness: { maxAgeSec: 60, swrSec: 10, sieSec: 60 }, source: { capability: 'bpm', command: 'get', args: [] } }, '2026-12-04T06:01:00.000Z')
   assert.equal(store.observations(ek).length, 1)
   assert.equal(store.entity(ek)?.last_confirmed_at, '2026-12-04T06:01:00.000Z')
-  assert.equal(buildFunnelView([], conflicts, at).counts.L3, 1)
+  const conflictFunnel = buildFunnelView([], conflicts, at)
+  assert.equal(conflictFunnel.counts.L3, 1)
+  assert.equal(conflictFunnel.counts.brief, 1)
+  assert.equal(conflictFunnel.dispositions.brief.length, 1)
+  assert.equal(conflictFunnel.dispositions.brief[0]?.disposition, 'brief')
 })
 
 it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and exposes /api/funnel over loopback', async t => {

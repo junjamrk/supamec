@@ -88,42 +88,152 @@ function stableFallbackId(prefix: string, parts: unknown[]): string {
   return `${prefix}_${createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 20)}`
 }
 
-interface BatchDigestEntry {
+export interface BatchDigestEntry {
   id: string
   entityKey: Ref | null
   title: string
+  quote: string
+  anchor: string
+  sender: string
+  cardKind: 'table' | 'digest'
   tier: 'L1' | 'L2'
   urgency: UrgencyLevel
   reason: string
   template: string
 }
 
-function extractBatchDigestEntries(row: Change, tenant: string): BatchDigestEntry[] {
+const ENTRY_SENDER_LABELED_RE = /(?:发起人|申请人|提交人|提单人|负责人|处理人|作者|sender|requester|owner)\s*[:：]\s*([^\s|｜,，;；)）】\]]{1,40})/iu
+const ENTRY_SENDER_PREFIX_RE = /^(?:\d+[.、)]\s*|[-*•]\s*)?([^\s|｜,，:：]{1,24}?)\s*(?:提交的|发起的|申请的)/u
+const TABLE_SEPARATOR_RE = /^[\s|:-]+$/u
+const TABLE_HEADER_CELL_RE = /^(?:序号|编号|单号|工单|事项|任务|标题|内容|审批|发起人|申请人|提交人|负责人|处理人|状态|进度|截止|时间|操作|链接|id|ticket|item|title|task|sender|requester|owner|status|due|action)$/iu
+const TERMINAL_ROW_RE = /^(?:已通过|已同意|已拒绝|已驳回|已撤回|已取消|已完成|已关闭|已解决|已恢复|closed|done|resolved|approved|rejected|withdrawn)$/iu
+const NUMBERED_OR_CODED_LINE_RE = /^(?:(?:\d+[.、)])|(?:\[[A-Za-z0-9_-]{2,16}\])|(?:[A-Za-z]\d{2,5}\b))\s*(.+)$/u
+const BULLETED_LINE_RE = /^[-*•]\s+(.+)$/u
+const ACTIONABLE_ENTRY_RE = /(?:请|审批|确认|处理|提交|评审|修复|跟进|核对|待办|待审批|待处理|催办|逾期|超时|review|approve|check|fix|pending|todo|action|bpm\.bytedance\.net|instance(?:Id|_id|Code|_code))/iu
+
+function extractEntrySender(text: string): string | null {
+  const labeled = ENTRY_SENDER_LABELED_RE.exec(text)
+  if (labeled?.[1]) return labeled[1].trim()
+  const prefixed = ENTRY_SENDER_PREFIX_RE.exec(text.trim())
+  if (prefixed?.[1] && !/^(?:我|你|您|系统|机器人|每日|待办)$/u.test(prefixed[1])) {
+    return prefixed[1].trim()
+  }
+  return null
+}
+
+function makeSubAnchor(baseId: Ref, subId: string): string {
+  const clean = subId.replace(/[\s/]+/gu, '_').replace(/^#+/u, '').slice(0, 64)
+  return `${baseId}#${clean || 'item'}`
+}
+
+function stripListPrefix(text: string): string {
+  return text.replace(/^(?:\d+[.、)]\s*|[-*•]\s*)/u, '').trim()
+}
+
+function extractBpmIdFromUrl(rawUrl: string): string | null {
+  const m = /^https:\/\/bpm\.bytedance\.net\/(?:record|ticket)\/([1-9]\d{4,15})(?:[/?#]|$)/iu.exec(rawUrl)
+  return m?.[1] ?? null
+}
+
+function extractApprovalIdFromUrl(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl)
+    const pathParam = u.searchParams.get('path') ?? ''
+    const decoded = pathParam.includes('%') ? decodeURIComponent(pathParam) : pathParam
+    const m = /(?:^|[?&])instance(?:Id|_id|Code|_code)=([A-Za-z0-9_-]{6,64})/u.exec(decoded)
+    if (m?.[1]) return m[1]
+    for (const key of ['instance_code', 'instanceCode', 'instance_id', 'instanceId']) {
+      const direct = u.searchParams.get(key)?.trim()
+      if (direct && /^[A-Za-z0-9_-]{6,64}$/u.test(direct)) return direct
+    }
+    const pathMatch = /\/approval\/(?:admin\/)?(?:detail|instance|instances)\/([A-Za-z0-9_-]{6,64})/iu.exec(u.pathname)
+    return pathMatch?.[1] ?? null
+  } catch {
+    return null
+  }
+}
+
+interface ParsedTable {
+  headers: string[]
+  rows: Array<{ raw: string, cells: string[] }>
+}
+
+function parseTableFromLines(bodyLines: readonly string[]): ParsedTable | null {
+  const pipeLines = bodyLines.filter(l => l.includes('|') && l.split('|').map(c => c.trim()).filter(Boolean).length >= 2)
+  if (pipeLines.length < 2) return null
+
+  let headers: string[] = []
+  const rows: Array<{ raw: string, cells: string[] }> = []
+
+  for (let i = 0; i < pipeLines.length; i++) {
+    const raw = pipeLines[i]!.trim()
+    if (TABLE_SEPARATOR_RE.test(raw)) continue
+    const cells = raw.split('|').map(c => c.trim()).filter(Boolean)
+    if (cells.length < 2) continue
+
+    const nextIsSep = i + 1 < pipeLines.length && TABLE_SEPARATOR_RE.test(pipeLines[i + 1]!.trim())
+    const headerHits = cells.filter(c => TABLE_HEADER_CELL_RE.test(c)).length
+    if (rows.length === 0 && headers.length === 0 && (nextIsSep || headerHits >= 2)) {
+      headers = cells
+      continue
+    }
+    rows.push({ raw: cells.join(' | '), cells })
+  }
+
+  if (rows.length < 2) return null
+  return { headers, rows }
+}
+
+export function extractBatchDigestEntries(row: Change, tenant: string): BatchDigestEntry[] {
   const info = cardDetails(row)
   if (!info) return []
+  if (KNOWN_NOISE_CARD_PATTERN.test(info.title) || KNOWN_NOISE_CARD_PATTERN.test(info.allText.slice(0, 300))) return []
+  if (STREAM_TERMINAL_ONCALL_PATTERN.test(info.allText)) return []
+  if (STREAM_TERMINAL_SECURITY_PATTERN.test(info.title)) return []
+  if (/(?:告警|报警|alarm|argos|bytemetrics|监控)/iu.test(info.allText) && RECOVERED_ALERT_PATTERN.test(info.allText)) return []
+
   const out: BatchDigestEntry[] = []
   const seen = new Set<string>()
+  const parsedTable = parseTableFromLines(info.bodyLines)
 
   // 1) BPM multi-ticket reminder cards (e.g. "BPM-Pending ticket reminder (CN)" with multiple /record/<id> links)
   const bpmIds: string[] = []
   for (const rawUrl of info.urls) {
-    const m = /^https:\/\/bpm\.bytedance\.net\/(?:record|ticket)\/([1-9]\d{4,15})(?:[/?#]|$)/iu.exec(rawUrl)
-    if (m?.[1] && !bpmIds.includes(m[1])) bpmIds.push(m[1])
+    const tid = extractBpmIdFromUrl(rawUrl)
+    if (tid && !bpmIds.includes(tid)) bpmIds.push(tid)
   }
-  // Wait: handle link labels from newBody markdown/a tags cleanly when bpmIds >= 1 on digest card
   if (bpmIds.length >= 2 && /pending|to-do|待办|待审批|待处理|催办/iu.test(info.allText)) {
-    for (const tid of bpmIds) {
+    const candidateLines = [
+      ...(parsedTable ? parsedTable.rows.map(r => r.raw) : []),
+      ...info.bodyLines,
+      ...info.fieldLines,
+    ]
+    for (let i = 0; i < bpmIds.length; i++) {
+      const tid = bpmIds[i]!
       let ek: Ref | null = null
       try { ek = bpmTicketKey(tid) } catch { ek = null }
       const id = ek ? `cand_ent_${ek}` : stableFallbackId('cand_bpm', [tid])
       if (seen.has(id)) continue
       seen.add(id)
       const label = info.card.links.find(l => l.url.includes(`/record/${tid}`) || l.url.includes(`/ticket/${tid}`))?.label
-      const shortLabel = label && !/^(?:查看|详情|web|mini app|bpm-pending)/iu.test(label.trim()) ? label.trim() : 'BPM 待办工单'
+      const shortLabel = label && !/^(?:查看|详情|web|mini app|bpm-pending)/iu.test(label.trim()) ? label.trim() : ''
+      const matchedLine = candidateLines.find(l => l.includes(tid))
+        ?? (shortLabel ? candidateLines.find(l => l.includes(shortLabel)) : undefined)
+      const rowText = matchedLine?.trim() || [shortLabel || 'BPM 待办工单', `BPM ${tid}`].join(' · ')
+      const cleanSummary = stripListPrefix(rowText)
+        .replace(new RegExp(`\\s*[（(]?BPM\\s*${tid}[)）]?`, 'iu'), '')
+        .trim()
+      const titleBase = shortLabel || cleanSummary || 'BPM 待办工单'
+      const entryQuote = rowText.slice(0, 240)
+      const sender = extractEntrySender(rowText) ?? row.author
       out.push({
         id,
         entityKey: ek,
-        title: `${shortLabel}（BPM ${tid}）`.slice(0, 80),
+        title: `${titleBase}（BPM ${tid}）`.slice(0, 80),
+        quote: entryQuote,
+        anchor: makeSubAnchor(row.id, `bpm-${tid}`),
+        sender,
+        cardKind: parsedTable ? 'table' : 'digest',
         tier: 'L1',
         urgency: 'immediate',
         reason: 'BPM 每日待办汇总卡片拆解',
@@ -134,21 +244,24 @@ function extractBatchDigestEntries(row: Change, tenant: string): BatchDigestEntr
   }
 
   // 2) Feishu approval center daily digest card ("每日待办提醒：N 条未处理")
-  if (/每日待办提醒|条待办未处理/u.test(info.allText)) {
-    const instanceIds: string[] = []
-    for (const rawUrl of info.urls) {
-      try {
-        const u = new URL(rawUrl)
-        const pathParam = u.searchParams.get('path') ?? ''
-        const decoded = pathParam.includes('%') ? decodeURIComponent(pathParam) : pathParam
-        const m = /(?:^|[?&])instance(?:Id|_id|Code|_code)=([A-Za-z0-9_-]{6,64})/u.exec(decoded)
-        if (m?.[1] && !instanceIds.includes(m[1])) instanceIds.push(m[1])
-      } catch { /* ignore invalid url */ }
-    }
+  const instanceIds: string[] = []
+  for (const rawUrl of info.urls) {
+    const inst = extractApprovalIdFromUrl(rawUrl)
+    if (inst && !instanceIds.includes(inst)) instanceIds.push(inst)
+  }
+  if (/每日待办提醒|条待办未处理/u.test(info.allText) || (instanceIds.length >= 2 && /待办|待审批|待处理|审批提醒/u.test(info.allText))) {
     const numbered: string[] = []
-    for (const m of info.allText.matchAll(/(?:^|\n|\|)\s*\d+\.\s*([^\n|]{3,80})/gu)) {
-      const item = m[1]!.trim()
-      if (item && /发起|提交|审批|申请/u.test(item)) numbered.push(item)
+    for (const line of info.bodyLines) {
+      const m = /^\s*\d+[.、)]\s*(.{3,240})$/u.exec(line.trim())
+      if (m?.[1] && /发起|提交|审批|申请|待办|待处理/u.test(m[1])) {
+        numbered.push(m[1].trim())
+      }
+    }
+    if (numbered.length === 0) {
+      for (const m of info.allText.matchAll(/(?:^|\n|\|)\s*\d+[.、)]\s*([^\n|]{3,160})/gu)) {
+        const item = m[1]!.trim()
+        if (item && /发起|提交|审批|申请/u.test(item)) numbered.push(item)
+      }
     }
     const count = Math.max(numbered.length, instanceIds.length)
     for (let i = 0; i < count; i++) {
@@ -157,24 +270,144 @@ function extractBatchDigestEntries(row: Change, tenant: string): BatchDigestEntr
       if (inst) {
         try { ek = larkApprovalKey(tenant, inst) } catch { ek = null }
       }
-      const label = numbered[i] ?? (inst ? `审批待办 ${inst}` : '')
+      const lineText = numbered[i] ?? (inst ? info.bodyLines.find(l => l.includes(inst))?.trim() : undefined)
+      const label = lineText ?? (inst ? `审批待办 ${inst}` : '')
       if (!label) continue
-      const id = ek ? `cand_ent_${ek}` : stableFallbackId('cand_apr_digest', [row.stream, label])
+      const id = ek ? `cand_ent_${ek}` : stableFallbackId('cand_apr_digest', [row.stream, row.id, i, label])
       if (seen.has(id)) continue
       seen.add(id)
-      const overdue = /超过\s*24\s*小时/u.test(info.allText)
+      const overdue = /超过\s*24\s*小时/u.test(lineText ?? info.allText)
+      const linkLabel = inst ? info.card.links.find(l => l.url.includes(inst))?.label?.trim() : undefined
+      const entryQuote = (lineText || (linkLabel && inst ? `${linkLabel} (${inst})` : label)).slice(0, 240)
+      const sender = extractEntrySender(lineText ?? '') ?? row.author
       out.push({
         id,
         entityKey: ek,
-        title: label.slice(0, 80),
+        title: stripListPrefix(label).slice(0, 80),
+        quote: entryQuote,
+        anchor: makeSubAnchor(row.id, inst ? `apr-${inst}` : `apr-${i + 1}`),
+        sender,
+        cardKind: parsedTable ? 'table' : 'digest',
         tier: overdue ? 'L1' : 'L2',
         urgency: overdue ? 'immediate' : 'today',
         reason: '审批中心每日待办汇总卡片拆解',
         template: 'lark-approval.digest-card@1',
       })
     }
+    if (out.length > 0) return out
   }
-  return out
+
+  // 3) Actionable markdown / structured table cards (discriminate table vs informational noise)
+  if (parsedTable) {
+    const actionableCardContext = /(?:待办|待审批|待处理|待确认|待评审|待跟进|催办|提醒|风险|告警|pending|to-?do|action|review|approval)/iu.test(info.title + '\n' + parsedTable.headers.join(' '))
+    const senderColIdx = parsedTable.headers.findIndex(h => /^(?:发起人|申请人|提交人|提单人|负责人|处理人|sender|requester|owner)$/iu.test(h))
+    const statusColIdx = parsedTable.headers.findIndex(h => /^(?:状态|进度|结果|status|state)$/iu.test(h))
+    const idColIdx = parsedTable.headers.findIndex(h => /^(?:序号|编号|单号|id|ticket)$/iu.test(h))
+    const titleColIdx = parsedTable.headers.findIndex(h => /^(?:事项|任务|标题|内容|摘要|title|item|task|subject)$/iu.test(h))
+
+    const activeRows = parsedTable.rows.filter(r => {
+      const statusCell = statusColIdx >= 0 ? r.cells[statusColIdx] : undefined
+      if (statusCell && TERMINAL_ROW_RE.test(statusCell.trim())) return false
+      if (r.cells.some(c => TERMINAL_ROW_RE.test(c.trim()))) return false
+      return actionableCardContext || r.cells.some(c => ACTIONABLE_ENTRY_RE.test(c))
+    })
+
+    if (activeRows.length >= 2) {
+      for (let i = 0; i < activeRows.length; i++) {
+        const entry = activeRows[i]!
+        const rowIdToken = (idColIdx >= 0 ? entry.cells[idColIdx] : undefined)
+          ?? entry.cells.find(c => /^[A-Za-z]?\d{2,15}$/u.test(c))
+        const rowText = entry.raw
+        const entryQuote = rowText.slice(0, 240)
+        const sender = (senderColIdx >= 0 && entry.cells[senderColIdx])
+          ? entry.cells[senderColIdx]!.trim()
+          : (extractEntrySender(rowText) ?? row.author)
+        const titleCell = titleColIdx >= 0 ? entry.cells[titleColIdx] : undefined
+        const summaryParts = titleCell
+          ? [rowIdToken && rowIdToken !== titleCell ? rowIdToken : '', titleCell].filter(Boolean)
+          : entry.cells.filter((_, idx) => idx !== senderColIdx && idx !== statusColIdx).slice(0, 2)
+        const title = (summaryParts.join(' · ') || rowText).slice(0, 80)
+        const subId = rowIdToken ? `row-${rowIdToken}` : `row-${i + 1}`
+        const id = stableFallbackId('cand_table', [row.stream, row.id, subId, entryQuote])
+        if (seen.has(id)) continue
+        seen.add(id)
+        const urgent = /(?:高危|紧急|加急|P0|S0|立即|immediate|overdue|超时)/iu.test(rowText)
+        out.push({
+          id,
+          entityKey: null,
+          title,
+          quote: entryQuote,
+          anchor: makeSubAnchor(row.id, subId),
+          sender,
+          cardKind: 'table',
+          tier: urgent ? 'L1' : 'L2',
+          urgency: urgent ? 'immediate' : 'today',
+          reason: '多行待办表格卡片拆解',
+          template: 'card.table-digest@1',
+        })
+      }
+      if (out.length >= 2) return out
+      out.length = 0
+      seen.clear()
+    }
+  }
+
+  // 4) Generic multi-item actionable digest cards (e.g. G001-G005 style lists; never split single-item metadata)
+  const hasDigestHeader = /(?:待办|汇总|清单|每日.*提醒|批量|多条|digest|pending|to-?do|action\s*items)/iu.test(info.title)
+  const listEntries: Array<{ raw: string, body: string, code: string | null }> = []
+  for (const line of info.bodyLines) {
+    const trimmed = line.trim()
+    const coded = NUMBERED_OR_CODED_LINE_RE.exec(trimmed)
+    if (coded?.[1]) {
+      const codeMatch = /^(?:\[([A-Za-z0-9_-]{2,16})\]|([A-Za-z]\d{2,5})\b)/u.exec(trimmed)
+      const code = codeMatch?.[1] ?? codeMatch?.[2] ?? null
+      const content = coded[1].trim()
+      if (content.length >= 4 && (hasDigestHeader || ACTIONABLE_ENTRY_RE.test(content) || code !== null)) {
+        listEntries.push({ raw: trimmed, body: content, code })
+      }
+      continue
+    }
+    const bulleted = BULLETED_LINE_RE.exec(trimmed)
+    if (bulleted?.[1] && (hasDigestHeader || ACTIONABLE_ENTRY_RE.test(bulleted[1]))) {
+      const content = bulleted[1].trim()
+      const isPlainKvMetadata = /^[^:：]{1,16}[:：]\s*\S+$/u.test(content) && !ACTIONABLE_ENTRY_RE.test(content)
+      if (!isPlainKvMetadata && content.length >= 4) {
+        const innerCode = /^(?:\[([A-Za-z0-9_-]{2,16})\]|([A-Za-z]\d{2,5})\b)/u.exec(content)
+        listEntries.push({ raw: trimmed, body: content, code: innerCode?.[1] ?? innerCode?.[2] ?? null })
+      }
+    }
+  }
+
+  if (listEntries.length >= 2) {
+    for (let i = 0; i < listEntries.length; i++) {
+      const item = listEntries[i]!
+      if (TERMINAL_ROW_RE.test(item.body)) continue
+      const entryQuote = item.raw.slice(0, 240)
+      const subId = item.code ? `item-${item.code}` : `item-${i + 1}`
+      const id = stableFallbackId('cand_digest', [row.stream, row.id, subId, entryQuote])
+      if (seen.has(id)) continue
+      seen.add(id)
+      const sender = extractEntrySender(item.raw) ?? row.author
+      const title = stripListPrefix(item.body).slice(0, 80)
+      const urgent = /(?:高危|紧急|加急|P0|S0|立即|immediate|overdue|超时)/iu.test(item.raw)
+      out.push({
+        id,
+        entityKey: null,
+        title,
+        quote: entryQuote,
+        anchor: makeSubAnchor(row.id, subId),
+        sender,
+        cardKind: 'digest',
+        tier: urgent ? 'L1' : 'L2',
+        urgency: urgent ? 'immediate' : 'today',
+        reason: '多事项汇总卡片逐条拆解',
+        template: 'card.digest@1',
+      })
+    }
+    if (out.length >= 2) return out
+  }
+
+  return []
 }
 
 interface HeuristicCardMatch {
@@ -389,6 +622,10 @@ export class CardRouter {
       const batchItems = extractBatchDigestEntries(row, this.tenant)
       if (batchItems.length > 0) {
         for (const item of batchItems) {
+          if (this.store.superAgent.isMuted(this.owner, { template: item.template, sender: item.sender })) {
+            muted += 1
+            continue
+          }
           if (item.entityKey && isEntityTerminal(this.store, item.entityKey)) {
             suppressedTerminal += 1
             this.store.superAgent.markCandidateDoneByEntity(this.owner, item.entityKey, atMs)
@@ -404,12 +641,12 @@ export class CardRouter {
             tier: item.tier,
             sourceKind: 'recognized_card',
             stream: row.stream,
-            anchor: row.id,
+            anchor: item.anchor,
             entityKey: item.entityKey,
-            sender: row.author,
+            sender: item.sender,
             template: item.template,
             title: item.title,
-            quote,
+            quote: item.quote,
             reason: item.reason,
             confidence: 'high',
             urgency: item.urgency,
@@ -752,12 +989,12 @@ export class CardRouter {
     }
 
     return {
-      matched: result.matched,
+      matched: result.matched || candidates.some(c => c.sourceKind !== 'unknown_card'),
       signals: result.signals,
       candidates,
       suppressedTerminal,
       muted,
-      unrecognizedTemplates: result.unrecognizedTemplates,
+      unrecognizedTemplates: fallbackUnrecognized,
     }
   }
 

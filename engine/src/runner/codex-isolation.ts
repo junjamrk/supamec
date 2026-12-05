@@ -1,16 +1,19 @@
 import {
+  chmodSync,
   closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
+  readFileSync,
   readSync,
   readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -20,14 +23,130 @@ export interface IsolatedCodexHomeResult {
   codexHomeDir: string;
   sourceCodexHomeDir: string;
   linkedFiles: string[];
+  materializedConfigPath?: string;
+  purgedShadowMemoryFiles?: string[];
 }
 
-const SAFE_AUTH_AND_CONFIG_FILES = ['auth.json', 'config.toml'] as const;
+const SAFE_AUTH_AND_CONFIG_FILES = ['auth.json'] as const;
+
+const SHADOW_MEMORY_PATTERNS: readonly RegExp[] = [
+  /^memories(?:_v\d+)?(?:_\d+)?\.sqlite(?:-shm|-wal|-journal)?$/i,
+  /^memories_v\d+$/i,
+  /^memories.*\.sqlite(?:-shm|-wal|-journal)?$/i,
+];
+
+function upsertTomlSection(
+  toml: string,
+  sectionName: string,
+  assignments: ReadonlyArray<readonly [string, string]>,
+): string {
+  const lines = toml.length > 0 ? toml.replace(/\r\n/g, '\n').split('\n') : [];
+  const headerRe = new RegExp(`^\\s*\\[${sectionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]\\s*(?:#.*)?$`);
+  const anySectionRe = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
+
+  let sectionStart = -1;
+  let sectionEnd = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (sectionStart === -1) {
+      if (headerRe.test(line)) sectionStart = i;
+    } else if (anySectionRe.test(line)) {
+      sectionEnd = i;
+      break;
+    }
+  }
+
+  if (sectionStart === -1) {
+    const trimmed = toml.trimEnd();
+    const block = [`[${sectionName}]`, ...assignments.map(([k, v]) => `${k} = ${v}`)].join('\n');
+    return trimmed.length > 0 ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+  }
+
+  const bodyLines = lines.slice(sectionStart + 1, sectionEnd);
+  const seenKeys = new Set<string>();
+  const updatedBody: string[] = [];
+
+  for (const line of bodyLines) {
+    let replaced = false;
+    for (const [key, value] of assignments) {
+      const keyRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=`);
+      if (keyRe.test(line)) {
+        if (!seenKeys.has(key)) {
+          updatedBody.push(`${key} = ${value}`);
+          seenKeys.add(key);
+        }
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) updatedBody.push(line);
+  }
+
+  for (const [key, value] of assignments) {
+    if (!seenKeys.has(key)) {
+      let insertAt = updatedBody.length;
+      while (insertAt > 0 && updatedBody[insertAt - 1]!.trim() === '') insertAt--;
+      updatedBody.splice(insertAt, 0, `${key} = ${value}`);
+    }
+  }
+
+  return `${[...lines.slice(0, sectionStart + 1), ...updatedBody, ...lines.slice(sectionEnd)].join('\n').replace(/\n+$/, '')}\n`;
+}
+
+function materializeIsolatedCodexConfig(codexHomeDir: string): string {
+  const configPath = join(codexHomeDir, 'config.toml');
+  let existing = '';
+  try {
+    const st = lstatSync(configPath);
+    if (st.isSymbolicLink()) {
+      // Never symlink ~/.codex/config.toml (it enables memories=true / shadow memory split).
+      unlinkSync(configPath);
+    } else if (st.isFile()) {
+      existing = readFileSync(configPath, 'utf8');
+    }
+  } catch {
+    // config.toml does not exist yet
+  }
+  const base =
+    existing.trim().length > 0
+      ? existing
+      : '# Managed by AIU-SPY (isolated CODEX_HOME; ~/.codex/config.toml is never symlinked or modified)\n';
+  const withFeatures = upsertTomlSection(base, 'features', [['memories', 'false']]);
+  const next = upsertTomlSection(withFeatures, 'memories', [
+    ['generate_memories', 'false'],
+    ['use_memories', 'false'],
+  ]);
+  writeFileSync(configPath, next, { encoding: 'utf8', mode: 0o600 });
+  chmodSync(configPath, 0o600);
+  return configPath;
+}
+
+function purgeIsolatedShadowMemory(codexHomeDir: string): string[] {
+  const removed: string[] = [];
+  let entries: string[];
+  try {
+    entries = readdirSync(codexHomeDir);
+  } catch {
+    return removed;
+  }
+  for (const name of entries) {
+    if (!SHADOW_MEMORY_PATTERNS.some((re) => re.test(name))) continue;
+    const full = join(codexHomeDir, name);
+    try {
+      rmSync(full, { recursive: true, force: true });
+      removed.push(full);
+    } catch {
+      // best-effort cleanup
+    }
+  }
+  return removed;
+}
 
 /**
  * Ensures `aiu-spy` runs Codex inside an isolated `CODEX_HOME` (default `~/.aiu-spy/codex-home`)
- * that symlinks ONLY `auth.json` and `config.toml` from `~/.codex`, so internal background
- * turns NEVER write rollout files into the user's real `~/.codex/sessions/` or Codex App history.
+ * that symlinks ONLY `auth.json` from `~/.codex` and materializes an isolated `0600` `config.toml`
+ * with shadow memory disabled (`memories = false`, `generate_memories = false`, `use_memories = false`),
+ * so internal background turns NEVER write rollout files or shadow memories into `~/.codex`.
  */
 export function ensureIsolatedCodexHome(opts: {
   stateDir?: string;
@@ -42,6 +161,9 @@ export function ensureIsolatedCodexHome(opts: {
   mkdirSync(join(codexHomeDir, 'sessions'), { recursive: true, mode: 0o700 });
 
   const linkedFiles: string[] = [];
+  let materializedConfigPath: string | undefined;
+  let purgedShadowMemoryFiles: string[] = [];
+
   if (codexHomeDir !== sourceCodexHomeDir) {
     for (const filename of SAFE_AUTH_AND_CONFIG_FILES) {
       const src = join(sourceCodexHomeDir, filename);
@@ -77,9 +199,22 @@ export function ensureIsolatedCodexHome(opts: {
         // Best-effort symlink (e.g., restricted sandbox in unit tests)
       }
     }
+
+    try {
+      materializedConfigPath = materializeIsolatedCodexConfig(codexHomeDir);
+    } catch {
+      // Best-effort config materialization
+    }
+    purgedShadowMemoryFiles = purgeIsolatedShadowMemory(codexHomeDir);
   }
 
-  return { codexHomeDir, sourceCodexHomeDir, linkedFiles };
+  return {
+    codexHomeDir,
+    sourceCodexHomeDir,
+    linkedFiles,
+    ...(materializedConfigPath ? { materializedConfigPath } : {}),
+    purgedShadowMemoryFiles,
+  };
 }
 
 export interface PollutedCodexSessionEntry {

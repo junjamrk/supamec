@@ -102,3 +102,64 @@ export const personalCorrectionRequest = z.object({
 export const personalCorrectionResponse = z.object({
   version: knowledgeVersionResponse, impact: z.object({ watches:refs, decisions:z.array(z.number().int().positive()), drafts:refs }),
 })
+
+export const deskDispositionSchema = z.enum(['interrupt', 'ledger', 'brief'])
+export const deskReplyStatusSchema = z.enum(['pending', 'verified', 'answered_unverified'])
+
+export const deskSubItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  category: z.string(),
+  priority: z.enum(['P0', 'P1', 'P2', 'P3']),
+  dueAt: instantSchema.nullable(),
+}).strict()
+
+export const deskCardSchema = z.object({
+  id: z.string(),
+  stream: z.string().nullable(),
+  title: z.string(),
+  project: z.string(),
+  category: z.string(),
+  priority: z.enum(['P0', 'P1', 'P2', 'P3']),
+  disposition: z.enum(['interrupt', 'ledger']),
+  state: z.enum(['pending_me', 'waiting_other', 'snoozed', 'answered_unverified', 'open', 'promoted']),
+  dueAt: instantSchema.nullable(),
+  pendingSince: instantSchema.nullable(),
+  freshness: z.enum(['FRESH', 'SWR', 'EXPIRED', 'UNVERIFIED']),
+  itemCount: z.number().int().positive(),
+  items: z.array(deskSubItemSchema),
+  entityKey: z.string().nullable().optional(),
+  waitingFor: z.string().optional(),
+  reason: z.string().optional(),
+  replyStatus: deskReplyStatusSchema.optional(),
+  unverifiedReplyRef: z.string().nullable().optional(),
+}).strict()
+
+export const deskBriefItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['obligation', 'candidate', 'learning', 'dream', 'gap']),
+  title: z.string(),
+  project: z.string(),
+  category: z.string(),
+  disposition: z.literal('brief'),
+  reason: z.string(),
+  dueAt: instantSchema.nullable(),
+  stream: z.string().nullable().optional(),
+  entityKey: z.string().nullable().optional(),
+}).strict()
+
+/**
+ * External Desk API contract (`GET /api/desk`):
+ * Strictly exposes `pending_me` (1-conversation-1-card), `waiting_other`, `brief`, and `suppressed_count`.
+ * Zero `L0–L3` or `T0–T3` tier numbers.
+ */
+export const deskResponse = z.object({
+  pending_me: z.array(deskCardSchema),
+  waiting_other: z.array(deskCardSchema),
+  brief: z.array(deskBriefItemSchema),
+  suppressed_count: z.number().int().nonnegative(),
+}).strict()
+
+export type DeskCard = z.infer<typeof deskCardSchema>
+export type DeskBriefItem = z.infer<typeof deskBriefItemSchema>
+export type DeskResponse = z.infer<typeof deskResponse>

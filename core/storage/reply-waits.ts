@@ -25,9 +25,72 @@ export const replyWaitMigration={id:'019-reply-waits',dependsOn:['018-obligation
 export interface ReplyBinding extends ContextGrant {
   binding:string,grantVersion:string,stream:Ref,root:Ref,intermediate:Ref|null,anchor:Ref,peer:Ref
 }
+
+export type ReplyWaitStatus = 'waiting' | 'verified' | 'answered_unverified'
+
+export interface ReplyWaitOutcome {
+  owner: string
+  requestId: string
+  obligation: string
+  status: ReplyWaitStatus
+  event: Ref | null
+  reason: string
+  updatedAt: number
+}
+
+/**
+ * Classifies whether a reply message contains only image/screenshot content with no substantive text.
+ * Image/screenshot-only replies on reply waits MUST NOT falsely auto-close obligations as `done`,
+ * and instead record/surface as `answered_unverified`.
+ */
+export function isImageOnlyReply(event: Change): boolean {
+  const blocks = event.content?.blocks ?? []
+  let hasImage = false
+  let hasSubstantiveText = false
+  for (const block of blocks) {
+    if (block.type === 'quote' || block.type === 'system') continue
+    if (block.type === 'image') {
+      hasImage = true
+      continue
+    }
+    if (block.type === 'file' || block.type === 'card') {
+      hasSubstantiveText = true
+      continue
+    }
+    if (block.type === 'text') {
+      const txt = block.spans.map(s => s.type === 'text' ? s.text : s.label).join('').trim()
+      if (txt && !/^(?:\[图片\]|〔图片〕|\[截图\]|〔截图〕)$/u.test(txt)) {
+        hasSubstantiveText = true
+      }
+    }
+  }
+  if (!hasImage && !hasSubstantiveText && event.raw && typeof event.raw === 'object' && !Array.isArray(event.raw)) {
+    const msgType = String((event.raw as Record<string, unknown>).msg_type_name ?? '').toUpperCase()
+    if (msgType === 'IMAGE') hasImage = true
+  }
+  return hasImage && !hasSubstantiveText
+}
+
+export function classifyReplyEvent(event: Change): 'text' | 'answered_unverified' {
+  return isImageOnlyReply(event) ? 'answered_unverified' : 'text'
+}
+
 export class ReplyWaits {
   private db:DatabaseSync
   constructor(db:DatabaseSync){this.db=db}
+  private ensureOutcomesTable() {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS reply_wait_outcomes (
+      owner TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      obligation TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('waiting','verified','answered_unverified')),
+      event TEXT,
+      reason TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (owner, request_id)
+    );
+    CREATE INDEX IF NOT EXISTS reply_wait_outcomes_ob ON reply_wait_outcomes(owner, obligation, updated_at DESC);`)
+  }
   roots(entity:string,stream:string) {
     return this.db.prepare(`SELECT DISTINCT e.id,e.occurred_at FROM signals s JOIN signal_events se ON se.signal_id=s.id
       JOIN events e ON e.id=se.event JOIN stream_alias a ON a.alias=e.stream WHERE s.entity_key=? AND a.canonical=?
@@ -57,7 +120,7 @@ export class ReplyWaits {
       WHERE c.seq=? AND c.confirmed=1 AND w.owner=? AND w.obligation=?`).get(seq,owner,obligation)
     if(r)return {binding:this.decodeBinding(r),event:messageRefSchema.parse(r.event)}
   }
-  answers(bound:ReplyBinding,head:number,started:number,at:number) {
+  rawAnswers(bound:ReplyBinding,head:number,started:number,at:number):Change[] {
     return this.children(bound.anchor,bound.stream,bound,false,bound.peer,Math.floor(started/1000)*1000-1)
       .flatMap(event=>{
         if(event.authorKind!=='human' || !event.cursor || Date.parse(event.occurredAt)>at)return []
@@ -66,6 +129,67 @@ export class ReplyWaits {
         const position=Number(cursor[1])
         return Number.isSafeInteger(position) && position>head?[{event,position}]:[]
       }).sort((a,b)=>a.position-b.position).map(r=>r.event)
+  }
+  evaluateAnswers(bound:ReplyBinding,head:number,started:number,at:number):{status:ReplyWaitStatus,verified:Change[],unverified:Change[]} {
+    const all=this.rawAnswers(bound,head,started,at)
+    const verified:Change[]=[]
+    const unverified:Change[]=[]
+    for(const event of all) {
+      if(isImageOnlyReply(event)) unverified.push(event)
+      else verified.push(event)
+    }
+    const status:ReplyWaitStatus=verified.length>0?'verified':unverified.length>0?'answered_unverified':'waiting'
+    return {status,verified,unverified}
+  }
+  answers(bound:ReplyBinding,head:number,started:number,at:number) {
+    return this.evaluateAnswers(bound,head,started,at).verified
+  }
+  unverifiedAnswers(bound:ReplyBinding,head:number,started:number,at:number) {
+    return this.evaluateAnswers(bound,head,started,at).unverified
+  }
+  recordOutcome(owner:string,obligation:string,requestId:string,status:ReplyWaitStatus,event:Ref|null,reason:string,at:number):ReplyWaitOutcome {
+    this.ensureOutcomesTable()
+    this.db.prepare(`INSERT INTO reply_wait_outcomes(owner,request_id,obligation,status,event,reason,updated_at)
+      VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(owner,request_id) DO UPDATE SET
+        status=excluded.status, event=excluded.event, reason=excluded.reason, updated_at=excluded.updated_at`)
+      .run(owner,requestId,obligation,status,event,reason,at)
+    return {owner,requestId,obligation,status,event,reason,updatedAt:at}
+  }
+  getOutcome(owner:string,obligation:string,requestId?:string):ReplyWaitOutcome|null {
+    this.ensureOutcomesTable()
+    const row=requestId
+      ? this.db.prepare('SELECT * FROM reply_wait_outcomes WHERE owner=? AND request_id=?').get(owner,requestId)
+      : this.db.prepare('SELECT * FROM reply_wait_outcomes WHERE owner=? AND obligation=? ORDER BY updated_at DESC LIMIT 1').get(owner,obligation)
+    if(!row)return null
+    return {
+      owner:String(row.owner),
+      requestId:String(row.request_id),
+      obligation:String(row.obligation),
+      status:String(row.status) as ReplyWaitStatus,
+      event:row.event==null?null:messageRefSchema.parse(String(row.event)),
+      reason:String(row.reason),
+      updatedAt:Number(row.updated_at),
+    }
+  }
+  listUnverifiedByOwner(owner:string):Map<string,ReplyWaitOutcome> {
+    this.ensureOutcomesTable()
+    const rows=this.db.prepare(`SELECT * FROM reply_wait_outcomes WHERE owner=? AND status='answered_unverified' ORDER BY updated_at DESC`).all(owner)
+    const map=new Map<string,ReplyWaitOutcome>()
+    for(const row of rows) {
+      const ob=String(row.obligation)
+      if(map.has(ob))continue
+      map.set(ob,{
+        owner:String(row.owner),
+        requestId:String(row.request_id),
+        obligation:ob,
+        status:'answered_unverified',
+        event:row.event==null?null:messageRefSchema.parse(String(row.event)),
+        reason:String(row.reason),
+        updatedAt:Number(row.updated_at),
+      })
+    }
+    return map
   }
   chatAffected(scope:string,version:string,ref:Ref,peer?:Ref) {
     const condition=peer?'w.anchor=? AND w.peer=?':'(w.root=? OR w.intermediate=? OR w.anchor=? OR w.matched=?)'

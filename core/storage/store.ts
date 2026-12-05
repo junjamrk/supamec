@@ -46,8 +46,11 @@ import { BriefingStore,briefingMigration } from '../notifications/briefings.ts'
 import { ChatLinks,chatLinksMigration } from './chat-links.ts'
 import { chatActionsMigration } from './chat-actions-migration.ts'
 import { ChatQueue, chatMigration } from './chat-intake.ts'
-import { OutboundStore, outboundMigration } from '../outbound/intents.ts'
+import { OutboundStore, outboundMigration, outboundV2Migration } from '../outbound/intents.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
+import { OutboundEchoRegistry } from '../outbound/echo.ts'
+import { SendModeStore } from '../outbound/send-mode.ts'
+import { proactivityDeskMigration } from '../proactivity/engine.ts'
 import { SuperAgentStore, superAgentMigration } from './super-agent.ts'
 
 export class Store {
@@ -61,11 +64,13 @@ export class Store {
   readonly archive: MessageArchive
   readonly outbound: OutboundStore
   readonly breaker: AutoSendBreaker
+  readonly echoRegistry: OutboundEchoRegistry
+  readonly sendModes: SendModeStore
   readonly superAgent: SuperAgentStore
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,ignoreRuleMigration,...personalMigrations,outboundMigration,superAgentMigration])
+      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,ignoreRuleMigration,...personalMigrations,outboundMigration,outboundV2Migration,superAgentMigration,proactivityDeskMigration])
       this.briefings=new BriefingStore(this.db)
       this.personal = new PersonalAgent(this.db)
       this.responsibilities = new Responsibilities(this.db,row=>{
@@ -77,6 +82,8 @@ export class Store {
       this.chats=new ChatQueue(this.db)
       this.outbound = new OutboundStore(this.db)
       this.breaker = new AutoSendBreaker(this.db)
+      this.echoRegistry = new OutboundEchoRegistry(this.db)
+      this.sendModes = new SendModeStore(this.db)
       this.superAgent = new SuperAgentStore(this.db)
       this.personal.setConflictListener(event => {
         const entityKey = `ref:aiu/knowledge/entity/${encodeURIComponent(event.project + '/' + event.subject)}`

@@ -90,15 +90,22 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
         'utf8',
       );
 
-      // Verify isolated CODEX_HOME symlinks ONLY auth.json & config.toml (NEVER sessions/)
+      // Verify isolated CODEX_HOME symlinks ONLY auth.json and materializes an isolated 0600 config.toml (NEVER sessions/ or config.toml symlink)
       const iso = ensureIsolatedCodexHome({
         stateDir: fakeStateDir,
         sourceCodexHomeDir: fakeUserCodex,
       });
       assert.ok(lstatSync(join(iso.codexHomeDir, 'auth.json')).isSymbolicLink());
-      assert.ok(lstatSync(join(iso.codexHomeDir, 'config.toml')).isSymbolicLink());
+      const cfgStat = lstatSync(join(iso.codexHomeDir, 'config.toml'));
+      assert.equal(cfgStat.isSymbolicLink(), false);
+      assert.equal(cfgStat.isFile(), true);
+      assert.equal(cfgStat.mode & 0o777, 0o600);
+      const cfgText = readFileSync(join(iso.codexHomeDir, 'config.toml'), 'utf8');
+      assert.match(cfgText, /memories\s*=\s*false/);
+      assert.match(cfgText, /generate_memories\s*=\s*false/);
+      assert.match(cfgText, /use_memories\s*=\s*false/);
       assert.equal(lstatSync(join(iso.codexHomeDir, 'sessions')).isSymbolicLink(), false);
-      assert.deepEqual(iso.linkedFiles.sort(), ['auth.json', 'config.toml']);
+      assert.deepEqual(iso.linkedFiles, ['auth.json']);
 
       // Seed a legacy `local_codex` row + a real `twin_worktree` row in SpyDb
       const db = new SpyDb(':memory:');

@@ -16,6 +16,7 @@ import { formatRef, type Change, type Observation } from '../domain.ts'
 import { createEngine } from '../engine.ts'
 import type { Capability } from '../ports.ts'
 import { Store, type Recorded } from '../storage/store.ts'
+import { CardRouter, extractBatchDigestEntries } from '../derive/card-router.ts'
 import type { CardWatchBinding } from '../watch/card-source.ts'
 import { projectObservation, recognizeCard } from '../watch/card-input.ts'
 import { loopbackClient } from './loopback.ts'
@@ -607,3 +608,151 @@ for (const mode of ['closed','wrongProject','unavailable','accountChanged','stre
     } finally { store.close() }
   })
 }
+
+it('splits batch digest and table cards with independent per-row quotes, anchors, senders, and summaries without splitting single-item cards', () => {
+  const store = new Store(':memory:')
+  try {
+    const router = new CardRouter({ store, owner, tenant, defaultProject: project })
+    const botAuthor = { ref: ref('participant', 'digest_bot'), displayName: '待办汇总助手', kind: 'bot' as const }
+
+    // 1. G001-G005 style multi-item digest card: each split item gets its OWN quote, anchor sub-ID, sender, and summary.
+    const digestCard: Change = {
+      id: ref('message', 'msg_digest_1'),
+      kind: 'message.created',
+      stream: binding.stream,
+      author: botAuthor.ref,
+      isSelf: false,
+      authorKind: 'bot',
+      occurredAt: new Date(start).toISOString(),
+      content: {
+        blocks: [{
+          type: 'card',
+          title: '每日待办汇总提醒',
+          body: [
+            { type: 'text', spans: [{ type: 'text', text: '[G001] 发起人: peer_a 请审批接口权限变更' }] },
+            { type: 'text', spans: [{ type: 'text', text: '[G002] 发起人: peer_b 请确认灰度发布窗口' }] },
+            { type: 'text', spans: [{ type: 'text', text: '[G003] 发起人: peer_c 请评审架构改造方案' }] },
+            { type: 'text', spans: [{ type: 'text', text: '[G004] 发起人: peer_d 请处理安全漏洞修复' }] },
+            { type: 'text', spans: [{ type: 'text', text: '[G005] 发起人: peer_e 请跟进压测资源申请' }] },
+          ],
+          fields: [],
+          links: [],
+        }],
+      },
+    }
+
+    const extracted = extractBatchDigestEntries(digestCard, tenant)
+    assert.equal(extracted.length, 5)
+    assert.equal(new Set(extracted.map(e => e.quote)).size, 5)
+    assert.equal(new Set(extracted.map(e => e.anchor)).size, 5)
+    assert.deepEqual(extracted.map(e => e.sender), ['peer_a', 'peer_b', 'peer_c', 'peer_d', 'peer_e'])
+    for (const [idx, item] of extracted.entries()) {
+      const code = `G00${idx + 1}`
+      assert.equal(item.cardKind, 'digest')
+      assert.ok(item.quote.includes(code), `expected ${code} in quote: ${item.quote}`)
+      assert.ok(item.anchor.endsWith(`#item-${code}`), `unexpected anchor: ${item.anchor}`)
+      // Never leak sibling items into another item's quote!
+      for (let j = 0; j < 5; j++) {
+        if (j !== idx) assert.equal(item.quote.includes(`G00${j + 1}`), false)
+      }
+    }
+
+    const digestOutcome = router.route(digestCard, botAuthor, start)
+    assert.equal(digestOutcome.matched, true)
+    assert.equal(digestOutcome.candidates.length, 5)
+    assert.equal(new Set(digestOutcome.candidates.map(c => c.quote)).size, 5)
+    assert.equal(new Set(digestOutcome.candidates.map(c => c.anchor)).size, 5)
+
+    // 2. Markdown table card: discriminated cleanly as card.table-digest@1, skipping header and terminal rows.
+    const tableCard: Change = {
+      id: ref('message', 'msg_table_1'),
+      kind: 'message.created',
+      stream: binding.stream,
+      author: botAuthor.ref,
+      isSelf: false,
+      authorKind: 'bot',
+      occurredAt: new Date(start + 1000).toISOString(),
+      content: {
+        blocks: [{
+          type: 'card',
+          title: '待审批工单列表',
+          body: [
+            { type: 'text', spans: [{ type: 'text', text: '| 编号 | 事项 | 发起人 | 状态 |' }] },
+            { type: 'text', spans: [{ type: 'text', text: '| --- | --- | --- | --- |' }] },
+            { type: 'text', spans: [{ type: 'text', text: '| T-101 | 数据库扩容审批 | peer_a | 待审批 |' }] },
+            { type: 'text', spans: [{ type: 'text', text: '| T-102 | 网关限流配置变更 | peer_b | 待处理 |' }] },
+            { type: 'text', spans: [{ type: 'text', text: '| T-103 | 历史归档任务 | peer_c | 已通过 |' }] },
+          ],
+          fields: [],
+          links: [],
+        }],
+      },
+    }
+    const tableEntries = extractBatchDigestEntries(tableCard, tenant)
+    assert.equal(tableEntries.length, 2)
+    assert.equal(tableEntries[0]?.cardKind, 'table')
+    assert.equal(tableEntries[0]?.template, 'card.table-digest@1')
+    assert.equal(tableEntries[0]?.sender, 'peer_a')
+    assert.equal(tableEntries[1]?.sender, 'peer_b')
+    assert.ok(tableEntries[0]!.quote.includes('T-101') && !tableEntries[0]!.quote.includes('T-102'))
+    assert.ok(tableEntries[1]!.quote.includes('T-102') && !tableEntries[1]!.quote.includes('T-101'))
+
+    // 3. BPM multi-ticket digest card: distinct per-ticket quotes and anchors.
+    const bpmDigest: Change = {
+      id: ref('message', 'msg_bpm_digest'),
+      kind: 'message.created',
+      stream: binding.stream,
+      author: botAuthor.ref,
+      isSelf: false,
+      authorKind: 'bot',
+      occurredAt: new Date(start + 2000).toISOString(),
+      content: {
+        blocks: [{
+          type: 'card',
+          title: 'BPM-Pending ticket reminder',
+          body: [
+            { type: 'text', spans: [{ type: 'text', text: '1. 权限申请 BPM 100001（申请人：peer_a）' }] },
+            { type: 'text', spans: [{ type: 'text', text: '2. 预算审批 BPM 100002（申请人：peer_b）' }] },
+          ],
+          fields: [],
+          links: [
+            { label: '权限申请', url: 'https://bpm.bytedance.net/record/100001' },
+            { label: '预算审批', url: 'https://bpm.bytedance.net/record/100002' },
+          ],
+        }],
+      },
+    }
+    const bpmEntries = extractBatchDigestEntries(bpmDigest, tenant)
+    assert.equal(bpmEntries.length, 2)
+    assert.ok(bpmEntries[0]!.quote.includes('100001') && !bpmEntries[0]!.quote.includes('100002'))
+    assert.ok(bpmEntries[1]!.quote.includes('100002') && !bpmEntries[1]!.quote.includes('100001'))
+    assert.equal(bpmEntries[0]!.sender, 'peer_a')
+    assert.equal(bpmEntries[1]!.sender, 'peer_b')
+
+    // 4. Single-item action card with metadata bullets MUST NOT be falsely split!
+    const singleActionCard: Change = {
+      id: ref('message', 'msg_single_1'),
+      kind: 'message.created',
+      stream: binding.stream,
+      author: botAuthor.ref,
+      isSelf: false,
+      authorKind: 'bot',
+      occurredAt: new Date(start + 3000).toISOString(),
+      content: {
+        blocks: [{
+          type: 'card',
+          title: '发布单变更-待发布',
+          body: [
+            { type: 'text', spans: [{ type: 'text', text: '- 服务: api-gateway' }] },
+            { type: 'text', spans: [{ type: 'text', text: '- 环境: prod' }] },
+          ],
+          fields: [],
+          links: [{ label: '去发布', url: 'https://deploy.example.test/release/1' }],
+        }],
+      },
+    }
+    assert.deepEqual(extractBatchDigestEntries(singleActionCard, tenant), [])
+  } finally {
+    store.close()
+  }
+})

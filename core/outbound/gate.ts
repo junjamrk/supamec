@@ -1,16 +1,18 @@
 import { opSchema, participantRefSchema, streamSchema } from '../domain.ts'
-import type { Op, Ref } from '../domain.ts'
+import type { Op, Ref, SendMode } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { Clock, UserSessionConnector, WriteResult } from '../ports.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
-import { P1_GATE, P1_INITIATIVE } from './breaker.ts'
-import type { AutoSendBreaker } from './breaker.ts'
+import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
+import type { AutoSendBreaker, BreakerState, StreamBreakerDetails } from './breaker.ts'
+import { OutboundEchoRegistry } from './echo.ts'
 import {
   bindingOf,
   bindingsMatch,
   computeIntentIdempotencyKey,
   evaluateGroupAudience,
   evaluateRedLines,
+  extractOpText,
   normalizeBinding,
   OutboundError,
 } from './intents.ts'
@@ -24,6 +26,24 @@ import type {
   StopState,
   TargetKind,
 } from './intents.ts'
+import {
+  applyAiCloneSuffix,
+  applyAiCloneSuffixToOp,
+  assertSendModeAllowed,
+  GLOBAL_DEFAULT_INITIATIVE,
+  GLOBAL_DEFAULT_SEND_MODE,
+  LARKX_AUTO_BAN_RISK_WARNING,
+  resolveSendPolicy,
+  SendModeStore,
+} from './send-mode.ts'
+import type {
+  Initiative,
+  PromotionEventRecord,
+  RecordPromotionEventInput,
+  SendModePolicyRecord,
+  SendTransportPlan,
+  SetSendModePolicyInput,
+} from './send-mode.ts'
 
 export { P1_GATE, P1_INITIATIVE }
 export const RECOVERY_APPROVAL_TTL_MS = 300_000
@@ -47,6 +67,9 @@ export interface OutboundGateDeps {
   snapshotProvider?: SnapshotProvider
   contextRevProvider?: ContextRevProvider
   approvalTtlMs?: number
+  sendModes?: SendModeStore
+  echoRegistry?: OutboundEchoRegistry
+  autoSendConnector?: OutboundConnector
 }
 
 export interface CreateDraftInput {
@@ -71,6 +94,19 @@ export interface CreateDraftInput {
   sourceMembers?: readonly Ref[]
   ownerTenant?: string
   externalMembers?: readonly Ref[]
+  contactRef?: string
+  category?: string
+  isChildSession?: boolean
+  requestedSendMode?: SendMode
+  memoryTrustTags?: readonly string[]
+  hasMentionAll?: boolean
+  requestedJitterMs?: number
+}
+
+export interface ExecuteAutoSendResult {
+  executed: boolean
+  intent: OutboundIntentRecord
+  transportPlan: SendTransportPlan
 }
 
 export interface ApprovalInput {
@@ -117,11 +153,14 @@ function draftBodyForOp(op: Op): string {
 export class OutboundGate {
   private readonly store: OutboundStore
   private readonly connector: OutboundConnector
+  private readonly autoSendConnector: OutboundConnector
   private readonly clock: Clock
   private readonly breaker: AutoSendBreaker
   private readonly drafts?: DraftRepository
   private readonly snapshotProvider?: SnapshotProvider
   private readonly contextRevProvider?: ContextRevProvider
+  private readonly sendModes?: SendModeStore
+  private readonly echoRegistry?: OutboundEchoRegistry
   private readonly approvalTtlMs: number
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
 
@@ -132,11 +171,14 @@ export class OutboundGate {
     }
     this.store = deps.store
     this.connector = deps.connector
+    this.autoSendConnector = deps.autoSendConnector ?? deps.connector
     this.clock = deps.clock
     this.breaker = deps.breaker
     this.drafts = deps.drafts
     this.snapshotProvider = deps.snapshotProvider
     this.contextRevProvider = deps.contextRevProvider
+    this.sendModes = deps.sendModes ?? (deps.store.hasV2Schema() ? new SendModeStore(deps.store.rawDb) : undefined)
+    this.echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     this.approvalTtlMs = ttl
   }
 
@@ -153,9 +195,28 @@ export class OutboundGate {
     }
   }
 
-  private recordOutcome(owner: string, key: string, result: WriteResult): OutboundIntentRecord {
+  private recordOutcome(
+    owner: string,
+    key: string,
+    result: WriteResult,
+    echoMeta?: { sendChannel: 'lark_cli_auto' | 'larkx_manual' | 'larkx_auto_risk', textOverride?: string },
+  ): OutboundIntentRecord {
     const at = this.nowMs()
     const saved = this.store.markOutcome(owner, key, result, at)
+    if (saved.state === 'confirmed' && saved.receipt !== undefined && this.echoRegistry) {
+      const bodyText = echoMeta?.textOverride ?? saved.effectiveText ?? extractOpText(saved.op)
+      if (bodyText.trim().length > 0) {
+        this.echoRegistry.record({
+          owner: saved.owner,
+          messageId: saved.receipt,
+          stream: saved.target,
+          text: bodyText,
+          sourceIntentId: saved.idempotencyKey,
+          sendChannel: echoMeta?.sendChannel ?? saved.sendChannel ?? 'larkx_manual',
+          createdAt: at,
+        })
+      }
+    }
     if (saved.state === 'confirmed' && saved.receipt !== undefined && saved.draftId !== undefined && this.drafts) {
       const linked = this.drafts.getAt(saved.owner, saved.draftId, at)
       if (linked && linked.project === saved.project && linked.revision >= saved.draftRevision && at >= linked.recordedAt) {
@@ -175,15 +236,27 @@ export class OutboundGate {
     return saved
   }
 
-  private async dispatchSubmitted(intent: OutboundIntentRecord): Promise<OutboundIntentRecord> {
+  private async dispatchSubmitted(
+    intent: OutboundIntentRecord,
+    options?: {
+      connector?: OutboundConnector
+      opOverride?: Op
+      sendChannel?: 'lark_cli_auto' | 'larkx_manual' | 'larkx_auto_risk'
+    },
+  ): Promise<OutboundIntentRecord> {
+    const conn = options?.connector ?? this.connector
+    const op = options?.opOverride ?? intent.op
     let result: WriteResult
     try {
-      const raw = await this.connector.write(intent.target, intent.op, intent.idempotencyKey, intent.grantVersion)
+      const raw = await conn.write(intent.target, op, intent.idempotencyKey, intent.grantVersion)
       result = writeResultSchema.parse(raw)
     } catch {
       result = await this.safeReconcile(intent.idempotencyKey)
     }
-    return this.recordOutcome(intent.owner, intent.idempotencyKey, result)
+    return this.recordOutcome(intent.owner, intent.idempotencyKey, result, {
+      sendChannel: options?.sendChannel ?? intent.sendChannel ?? 'larkx_manual',
+      ...(options?.opOverride !== undefined ? { textOverride: extractOpText(options.opOverride) } : {}),
+    })
   }
 
   private isLinkedDraftStale(intent: OutboundIntentRecord, expectedRevision: number, at: number): boolean {
@@ -193,9 +266,104 @@ export class OutboundGate {
     return draft.revision !== expectedRevision || draft.staleRefs.length > 0
   }
 
-  createDraft(input: CreateDraftInput): OutboundIntentRecord {
-    if (input.initiatedBy !== 'owner') {
-      throw new OutboundError(403, 'p1_manual_only', 'P1 allows owner-initiated drafts only')
+  private resolveDraftTransportPlan(params: {
+    owner: string
+    target: Ref
+    op: Op
+    idempotencyKey: string
+    redLines: ReturnType<typeof evaluateRedLines>
+    contactRef?: string
+    category?: string
+    isChildSession?: boolean
+    requestedSendMode?: SendMode
+    memoryTrustTags?: readonly string[]
+    requestedJitterMs?: number
+    at: number
+  }): SendTransportPlan {
+    if (params.requestedSendMode !== undefined) {
+      assertSendModeAllowed(params.requestedSendMode)
+    }
+    const contactRef = params.contactRef ?? params.target
+    const category = params.category ?? 'general'
+    const policy = this.sendModes
+      ? this.sendModes.getPolicy(params.owner, contactRef, category, params.at)
+      : {
+        initiative: GLOBAL_DEFAULT_INITIATIVE,
+        sendMode: GLOBAL_DEFAULT_SEND_MODE,
+        autoSilentEligible: false,
+      }
+    const breakerDecision = this.breaker.canAutoSend(params.owner, params.target)
+    const allowLarkxAutoSend = this.store.getAllowLarkxAutoSend(params.owner)
+    const text = extractOpText(params.op)
+    return resolveSendPolicy({
+      policy,
+      ...(params.requestedSendMode !== undefined ? { requestedSendMode: params.requestedSendMode } : {}),
+      ...(params.isChildSession !== undefined ? { isChildSession: params.isChildSession } : {}),
+      redLines: params.redLines,
+      ...(params.memoryTrustTags !== undefined ? { memoryTrustTags: params.memoryTrustTags } : {}),
+      breakerAllowed: breakerDecision.allowed,
+      allowLarkxAutoSend,
+      ...(params.requestedJitterMs !== undefined ? { requestedJitterMs: params.requestedJitterMs } : {}),
+      idempotencyKey: params.idempotencyKey,
+      chatId: params.target,
+      ...(params.op.kind === 'reply' && params.op.target !== undefined ? { replyMessageId: params.op.target } : {}),
+      text,
+    })
+  }
+
+  evaluateDraftPlan(input: CreateDraftInput): SendTransportPlan {
+    const parsedTarget = streamSchema.parse(input.target)
+    const parsedOp = opSchema.parse(input.op)
+    const audience = validateParticipants(input.audience, 'audience')!
+    const externalMembers = validateParticipants(input.externalMembers, 'externalMembers')
+    const draftRevision = input.draftRevision ?? 1
+    const provenance: readonly ProvenanceItem[] =
+      input.provenance && input.provenance.length > 0
+        ? input.provenance
+        : [{ kind: 'entity', ref: input.sourceRef || 'unknown', sensitivity: 'unknown' }]
+    const idempotencyKey = computeIntentIdempotencyKey({
+      owner: input.owner,
+      sourceRef: input.sourceRef,
+      target: parsedTarget,
+      op: parsedOp,
+      draftRevision,
+      resendIndex: 0,
+    })
+    const redLines = evaluateRedLines({
+      target: parsedTarget,
+      targetKind: input.targetKind,
+      provenance,
+      op: parsedOp,
+      audience,
+      ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
+      ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
+      ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
+      ...(externalMembers !== undefined ? { externalMembers } : {}),
+      ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
+      ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
+    })
+    return this.resolveDraftTransportPlan({
+      owner: input.owner,
+      target: parsedTarget,
+      op: parsedOp,
+      idempotencyKey,
+      redLines,
+      ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
+      ...(input.category !== undefined ? { category: input.category } : {}),
+      ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
+      ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
+      ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
+      ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
+      at: this.nowMs(),
+    })
+  }
+
+  private buildAndSaveDraft(
+    input: CreateDraftInput,
+    options: { allowNonOwnerWhenDowngraded?: boolean } = {},
+  ): { saved: OutboundIntentRecord, transportPlan: SendTransportPlan } {
+    if (input.requestedSendMode !== undefined) {
+      assertSendModeAllowed(input.requestedSendMode)
     }
     const parsedTarget = streamSchema.safeParse(input.target)
     if (!parsedTarget.success) {
@@ -209,7 +377,11 @@ export class OutboundGate {
     const sourceMembers = validateParticipants(input.sourceMembers, 'sourceMembers')
     const externalMembers = validateParticipants(input.externalMembers, 'externalMembers')
     const draftRevision = input.draftRevision ?? 1
-    const provenance = input.provenance ?? []
+    // Fail closed: missing or empty provenance is treated as 'unknown' sensitivity.
+    const provenance: readonly ProvenanceItem[] =
+      input.provenance && input.provenance.length > 0
+        ? input.provenance
+        : [{ kind: 'entity', ref: input.sourceRef || 'unknown', sensitivity: 'unknown' }]
 
     const idempotencyKey = computeIntentIdempotencyKey({
       owner: input.owner,
@@ -224,10 +396,39 @@ export class OutboundGate {
       target: parsedTarget.data,
       targetKind: input.targetKind,
       provenance,
+      op: parsedOp.data,
+      audience,
       ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
       ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
       ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
+      ...(externalMembers !== undefined ? { externalMembers } : {}),
+      ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
+      ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
     })
+    const at = this.nowMs()
+    const transportPlan = this.resolveDraftTransportPlan({
+      owner: input.owner,
+      target: parsedTarget.data,
+      op: parsedOp.data,
+      idempotencyKey,
+      redLines,
+      ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
+      ...(input.category !== undefined ? { category: input.category } : {}),
+      ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
+      ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
+      ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
+      ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
+      at,
+    })
+
+    if (
+      input.initiatedBy !== 'owner'
+      && transportPlan.effectiveSendMode !== 'auto-silent'
+      && !options.allowNonOwnerWhenDowngraded
+    ) {
+      throw new OutboundError(403, 'p1_manual_only', 'P1 allows owner-initiated drafts only')
+    }
+
     const contextScopeKey = input.contextScopeKey
     const contextRev =
       input.contextRev !== undefined
@@ -243,7 +444,10 @@ export class OutboundGate {
       ...(externalMembers !== undefined ? { externalMembers } : {}),
     })
 
-    const at = this.nowMs()
+    const rawText = extractOpText(parsedOp.data)
+    const effectiveText =
+      rawText.length > 0 && transportPlan.appendAiCloneSuffix ? applyAiCloneSuffix(rawText) : undefined
+
     const saved = this.store.saveDraftIntent(
       {
         owner: input.owner,
@@ -265,6 +469,16 @@ export class OutboundGate {
         ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
         ...(contextScopeKey !== undefined ? { contextScopeKey } : {}),
         ...(contextRev !== undefined ? { contextRev } : {}),
+        ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
+        ...(input.category !== undefined ? { category: input.category } : {}),
+        ...(input.contactRef !== undefined || input.category !== undefined || input.requestedSendMode !== undefined
+          ? { sendMode: transportPlan.effectiveSendMode, sendChannel: transportPlan.channel }
+          : {}),
+        ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
+        ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
+        ...(effectiveText !== undefined ? { effectiveText } : {}),
+        ...(transportPlan.jitterMs > 0 ? { jitterMs: transportPlan.jitterMs } : {}),
+        ...(transportPlan.banRiskWarning !== undefined ? { banRiskWarning: transportPlan.banRiskWarning } : {}),
       },
       at,
     )
@@ -285,7 +499,65 @@ export class OutboundGate {
       }
     }
 
-    return saved
+    return { saved, transportPlan }
+  }
+
+  createDraft(input: CreateDraftInput): OutboundIntentRecord {
+    return this.buildAndSaveDraft(input).saved
+  }
+
+  async executeAutoSend(input: CreateDraftInput): Promise<ExecuteAutoSendResult> {
+    if (this.store.isStopped(input.owner)) {
+      throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+    }
+    const { saved, transportPlan } = this.buildAndSaveDraft(input, { allowNonOwnerWhenDowngraded: true })
+    if (transportPlan.requiresHumanApproval || transportPlan.effectiveSendMode !== 'auto-silent') {
+      return { executed: false, intent: saved, transportPlan }
+    }
+    if (saved.state === 'confirmed' || saved.state === 'unknown' || saved.state === 'denied') {
+      return { executed: false, intent: saved, transportPlan }
+    }
+
+    const at = this.nowMs()
+    const breakerDecision = this.breaker.canAutoSend(saved.owner, saved.target)
+    if (!breakerDecision.allowed) {
+      return {
+        executed: false,
+        intent: saved,
+        transportPlan: {
+          ...transportPlan,
+          effectiveSendMode: 'default',
+          requiresHumanApproval: true,
+          channel: 'larkx_manual',
+          command: 'larkx',
+          appendAiCloneSuffix: false,
+          suffix: '',
+          jitterMs: 0,
+          downgradedFrom: 'auto-silent',
+          downgradedReason: breakerDecision.reason,
+        },
+      }
+    }
+
+    const expected: ApprovalBinding = {
+      draftRevision: saved.draftRevision,
+      knowledgeRevisions: saved.knowledgeRevisions,
+      audience: saved.audience,
+      grantVersion: saved.grantVersion,
+    }
+    this.store.markApproved(saved.owner, saved.idempotencyKey, expected, at, false)
+    this.breaker.recordAutoSend(saved.owner, at, saved.target)
+    const submitted = this.store.markSubmitted(saved.owner, saved.idempotencyKey, this.nowMs())
+    const suffixedOp = applyAiCloneSuffixToOp(submitted.op)
+    const outcome = await this.dispatchSubmitted(submitted, {
+      connector: this.autoSendConnector,
+      opOverride: suffixedOp,
+      sendChannel: transportPlan.channel,
+    })
+    if (outcome.state !== 'confirmed') {
+      this.breaker.recordFailure(saved.owner, this.nowMs(), saved.target)
+    }
+    return { executed: true, intent: outcome, transportPlan }
   }
 
   getIntent(owner: string, key: string): OutboundIntentRecord | null {
@@ -372,11 +644,11 @@ export class OutboundGate {
 
     const approvedAt = this.nowMs()
     this.store.markApproved(owner, key, expected, approvedAt, approval.acknowledgedRedLines)
-    this.breaker.recordHumanIntervention(owner, approvedAt)
+    this.breaker.recordHumanIntervention(owner, approvedAt, existing.target)
 
     // WAL pre-write: commit `submitted` before invoking the external connector.
     const submitted = this.store.markSubmitted(owner, key, this.nowMs())
-    return this.dispatchSubmitted(submitted)
+    return this.dispatchSubmitted(submitted, { sendChannel: 'larkx_manual' })
   }
 
   /**
@@ -394,7 +666,7 @@ export class OutboundGate {
     const at = this.nowMs()
     if (action === 'mark_sent' || action === 'abandon') {
       const intent = this.store.resolveUnknown(owner, key, action, at, note)
-      this.breaker.recordHumanIntervention(owner, at)
+      this.breaker.recordHumanIntervention(owner, at, intent.target)
       return { action, intent }
     }
     const existing = this.store.getIntent(owner, key)
@@ -437,7 +709,7 @@ export class OutboundGate {
       at,
       note,
     )
-    this.breaker.recordHumanIntervention(owner, at)
+    this.breaker.recordHumanIntervention(owner, at, existing.target)
     return { action: 'resend', intent: next, previous }
   }
 
@@ -504,5 +776,81 @@ export class OutboundGate {
 
   confirmedToday(owner: string, dayStartMs: number, dayEndMs: number): number {
     return this.store.confirmedCountInWindow(owner, dayStartMs, dayEndMs)
+  }
+
+  getBreakerState(owner: string, stream = DEFAULT_BREAKER_STREAM): BreakerState {
+    return this.breaker.getState(owner, stream)
+  }
+
+  getBreakerDetails(owner: string, stream = DEFAULT_BREAKER_STREAM): StreamBreakerDetails {
+    return this.breaker.getStreamDetails(owner, stream)
+  }
+
+  getAllowLarkxAutoSend(owner: string): boolean {
+    return this.store.getAllowLarkxAutoSend(owner)
+  }
+
+  setAllowLarkxAutoSend(
+    owner: string,
+    allow: boolean,
+  ): { owner: string, allowLarkxAutoSend: boolean, updatedAt: number, warning?: string } {
+    const saved = this.store.setAllowLarkxAutoSend(owner, allow, this.nowMs())
+    return {
+      ...saved,
+      ...(allow ? { warning: LARKX_AUTO_BAN_RISK_WARNING } : {}),
+    }
+  }
+
+  getSendModePolicy(owner: string, contactRef: string, category: string): SendModePolicyRecord {
+    if (!this.sendModes) {
+      return {
+        owner,
+        contactRef,
+        category,
+        initiative: GLOBAL_DEFAULT_INITIATIVE,
+        sendMode: GLOBAL_DEFAULT_SEND_MODE,
+        unmodified14dCount: 0,
+        autoSilentEligible: false,
+        updatedAt: 0,
+      }
+    }
+    return this.sendModes.getPolicy(owner, contactRef, category, this.nowMs())
+  }
+
+  listSendModePolicies(owner: string): SendModePolicyRecord[] {
+    if (!this.sendModes) return []
+    return this.sendModes.listPolicies(owner, this.nowMs())
+  }
+
+  setSendModePolicy(
+    owner: string,
+    input: Omit<SetSendModePolicyInput, 'owner' | 'at'> & { initiative?: Initiative },
+  ): SendModePolicyRecord {
+    assertSendModeAllowed(input.sendMode)
+    if (!this.sendModes) {
+      throw new OutboundError(409, 'invalid_state', 'SendMode store requires migration 027-outbound-v2')
+    }
+    return this.sendModes.setPolicy({
+      owner,
+      contactRef: input.contactRef,
+      category: input.category,
+      ...(input.initiative !== undefined ? { initiative: input.initiative } : {}),
+      sendMode: input.sendMode,
+      at: this.nowMs(),
+    })
+  }
+
+  recordPromotionEvent(
+    owner: string,
+    input: Omit<RecordPromotionEventInput, 'owner' | 'at'>,
+  ): { event: PromotionEventRecord, unmodified14dCount: number, autoSilentEligible: boolean } {
+    if (!this.sendModes) {
+      throw new OutboundError(409, 'invalid_state', 'SendMode store requires migration 027-outbound-v2')
+    }
+    return this.sendModes.recordPromotionEvent({
+      ...input,
+      owner,
+      at: this.nowMs(),
+    })
   }
 }

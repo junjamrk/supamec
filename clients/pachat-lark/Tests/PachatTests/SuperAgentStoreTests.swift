@@ -216,7 +216,16 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   let root = try makeTempSuperDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let fm = FileManager.default
+  let legacySecretsURL = root.appendingPathComponent(".vault-secrets.json")
+  try Data("{\"vk_legacy\":\"legacy_secret_4321\"}".utf8).write(to: legacySecretsURL, options: .atomic)
+  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacySecretsURL.path)
+
+  let vaultStorage = InMemoryVaultStorage()
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage)
+  #expect(!fm.fileExists(atPath: legacySecretsURL.path))
+  #expect(try vaultStorage.getSecret(forKey: "vk_legacy") == "legacy_secret_4321")
+
   let rawToken = "ghp_SuperSecretTokenValue9876"
   store.addVaultSecret(name: "Test Token", kind: .token, scope: "readonly", rawSecret: rawToken)
 
@@ -228,14 +237,14 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   let vaultText = try String(contentsOf: vaultURL, encoding: .utf8)
   #expect(!vaultText.contains(rawToken))
 
-  let fm = FileManager.default
   let metaMode = (try fm.attributesOfItem(atPath: vaultURL.path)[.posixPermissions] as? NSNumber)?.intValue
-  let secretMode = (try fm.attributesOfItem(atPath: root.appendingPathComponent(".vault-secrets.json").path)[.posixPermissions] as? NSNumber)?.intValue
   #expect(metaMode == 0o600)
-  #expect(secretMode == 0o600)
+  #expect(!fm.fileExists(atPath: legacySecretsURL.path))
+  #expect(store.rawVaultSecret(for: added.id) == rawToken)
 
   store.deleteVaultSecret(added.id)
   #expect(!store.vault.contains(where: { $0.id == added.id }))
+  #expect(store.rawVaultSecret(for: added.id) == nil)
 
   // Skill markdown save & ephemeral AgentSpec promotion write to disk
   let skill = try #require(store.skills.first)

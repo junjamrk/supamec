@@ -2,6 +2,7 @@ import { responsibilityId } from './storage/responsibilities.ts'
 import { privateReadId } from './capability-evidence.ts'
 import type { Store } from './storage/store.ts'
 import { freshnessOf, type Capabilities } from './capabilities.ts'
+import { deskResponse, type DeskBriefItem, type DeskCard, type DeskResponse } from './api-schemas.ts'
 import { buildFunnelView, type ConfidenceLevel, type FunnelTier, type GradedFunnelView, type UrgencyLevel } from './derive/funnel.ts'
 import { CorrectionError } from './knowledge/correction.ts'
 import type { actionRequest } from './storage/snoozes.ts'
@@ -143,6 +144,11 @@ export class PersonalLedger {
     const stats=this.store.superAgent.observeStats(owner)
     const funnel=buildFunnelView(allObligations,candidates,nowMs,stats.sensitivityBlocked)
     return {groups,ignored,funnel,lastCheckedAt:latestCheckedMs?new Date(latestCheckedMs).toISOString():null}
+  }
+  /** Pure-read 3-plane desk view (`pending_me` 1-conversation-1-card, `waiting_other`, `brief`, `suppressed_count`). */
+  readDesk(owner:string,now:Date):DeskResponse {
+    const mat=this.readMaterialized(owner,now)
+    return buildDeskView(this.store,owner,mat)
   }
   /** Items for a dry run or activation: what the owner can see now, plus every known ID of the project for the baseline. */
   private async ruleScope(owner:string,now:Date,project?:string) {
@@ -314,4 +320,247 @@ export class PersonalLedger {
     }
     return {groups,detail,verificationIncomplete,ignored}
   }
+}
+
+const PRIORITY_RANK: Record<'P0' | 'P1' | 'P2' | 'P3', number> = { P0: 0, P1: 1, P2: 2, P3: 3 }
+
+function normalizeIsoOrNull(value: string | null | undefined): string | null {
+  if (!value) return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+}
+
+function scrubLegacyTierTokens(text: string): string {
+  return text
+    .replace(/（默认归入\s*L[0-3]\s*待核）/gu, '（简报待核）')
+    .replace(/\b[LT][0-3]\b/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+export function buildDeskView(
+  store: Store,
+  owner: string,
+  mat: {
+    groups: {
+      snoozed: PrivateObligation[]
+      pending_me: PrivateObligation[]
+      waiting_other: PrivateObligation[]
+      done_today: PrivateObligation[]
+      life: PrivateObligation[]
+    }
+    ignored: PrivateObligation[]
+    funnel: GradedFunnelView<PrivateObligation>
+  },
+): DeskResponse {
+  const unverifiedWaits = store.replies.listUnverifiedByOwner(owner)
+
+  type RawPending = {
+    id: string
+    stream: string | null
+    title: string
+    project: string
+    category: string
+    priority: 'P0' | 'P1' | 'P2' | 'P3'
+    disposition: 'interrupt' | 'ledger'
+    state: 'pending_me' | 'open' | 'promoted'
+    dueAt: string | null
+    pendingSince: string | null
+    freshness: 'FRESH' | 'SWR' | 'EXPIRED' | 'UNVERIFIED'
+    entityKey: string | null
+    reason?: string
+  }
+
+  const rawPending: RawPending[] = []
+  const waitingMap = new Map<string, DeskCard>()
+
+  const pushWaiting = (ob: PrivateObligation, disposition: 'interrupt' | 'ledger') => {
+    if (waitingMap.has(ob.id)) return
+    const unverified = unverifiedWaits.get(ob.id)
+    const waitingFor = (ob as PrivateObligation & { waitingFor?: string }).waitingFor
+    waitingMap.set(ob.id, {
+      id: ob.id,
+      stream: ob.streams[0] ?? null,
+      title: ob.conclusion,
+      project: ob.project ?? 'default',
+      category: ob.category,
+      priority: ob.priority,
+      disposition,
+      state: unverified ? 'answered_unverified' : ob.state === 'snoozed' ? 'snoozed' : 'waiting_other',
+      dueAt: normalizeIsoOrNull(ob.dueAt),
+      pendingSince: normalizeIsoOrNull(ob.pendingSince),
+      freshness: ob.freshness ?? (ob.systemOfRecord === 'chat' ? 'UNVERIFIED' : 'FRESH'),
+      itemCount: 1,
+      items: [{
+        id: ob.id,
+        title: ob.conclusion,
+        category: ob.category,
+        priority: ob.priority,
+        dueAt: normalizeIsoOrNull(ob.dueAt),
+      }],
+      entityKey: ob.entityKey ?? null,
+      ...(waitingFor ? { waitingFor } : {}),
+      ...(unverified ? { reason: unverified.reason } : ob.priorityReason ? { reason: scrubLegacyTierTokens(ob.priorityReason) } : {}),
+      replyStatus: unverified ? 'answered_unverified' : 'pending',
+      unverifiedReplyRef: unverified?.event ?? null,
+    })
+  }
+
+  for (const entry of [...mat.funnel.dispositions.interrupt, ...mat.funnel.dispositions.ledger]) {
+    const disposition = entry.disposition === 'interrupt' ? 'interrupt' : 'ledger'
+    if (entry.kind === 'obligation' && entry.item) {
+      const ob = entry.item
+      if (ob.state === 'waiting_other') {
+        pushWaiting(ob, disposition)
+      } else if (ob.state === 'pending_me') {
+        rawPending.push({
+          id: ob.id,
+          stream: ob.streams[0] ?? null,
+          title: ob.conclusion,
+          project: ob.project ?? 'default',
+          category: ob.category,
+          priority: ob.priority,
+          disposition,
+          state: 'pending_me',
+          dueAt: normalizeIsoOrNull(ob.dueAt),
+          pendingSince: normalizeIsoOrNull(ob.pendingSince),
+          freshness: ob.freshness ?? (ob.systemOfRecord === 'chat' ? 'UNVERIFIED' : 'FRESH'),
+          entityKey: ob.entityKey ?? null,
+          ...(ob.priorityReason ? { reason: scrubLegacyTierTokens(ob.priorityReason) } : {}),
+        })
+      }
+      continue
+    }
+    if (entry.kind === 'candidate' && entry.candidate) {
+      const c = entry.candidate
+      const priority: 'P0' | 'P1' | 'P2' | 'P3' =
+        c.urgency === 'immediate' ? 'P0' : c.urgency === 'today' ? 'P1' : c.urgency === 'fyi' ? 'P3' : 'P2'
+      rawPending.push({
+        id: c.id,
+        stream: c.stream || null,
+        title: c.title,
+        project: c.project,
+        category: c.sourceKind,
+        priority,
+        disposition,
+        state: c.state === 'promoted' ? 'promoted' : 'open',
+        dueAt: normalizeIsoOrNull(c.dueAt),
+        pendingSince: normalizeIsoOrNull(c.occurredAt),
+        freshness: 'UNVERIFIED',
+        entityKey: c.entityKey ?? null,
+        ...(c.reason ? { reason: scrubLegacyTierTokens(c.reason) } : {}),
+      })
+    }
+  }
+
+  for (const ob of mat.groups.snoozed) {
+    if (ob.state === 'snoozed' && 'condition' in ob.until && ob.until.condition === 'reply') {
+      pushWaiting(ob, 'ledger')
+    }
+  }
+
+  // 1-conversation-1-card collapse for `pending_me`.
+  const byConversation = new Map<string, RawPending[]>()
+  for (const item of rawPending) {
+    const convKey = item.stream ?? `item:${item.entityKey ?? item.id}`
+    const bucket = byConversation.get(convKey)
+    if (bucket) bucket.push(item)
+    else byConversation.set(convKey, [item])
+  }
+
+  const comparePending = (a: RawPending, b: RawPending) => {
+    if (a.disposition !== b.disposition) return a.disposition === 'interrupt' ? -1 : 1
+    if (PRIORITY_RANK[a.priority] !== PRIORITY_RANK[b.priority]) return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+    if (a.dueAt && b.dueAt && a.dueAt !== b.dueAt) return a.dueAt < b.dueAt ? -1 : 1
+    if (a.dueAt && !b.dueAt) return -1
+    if (!a.dueAt && b.dueAt) return 1
+    return (a.pendingSince ?? '').localeCompare(b.pendingSince ?? '') || a.id.localeCompare(b.id)
+  }
+
+  const pending_me: DeskCard[] = []
+  for (const group of byConversation.values()) {
+    group.sort(comparePending)
+    const primary = group[0]!
+    pending_me.push({
+      id: primary.id,
+      stream: primary.stream,
+      title: primary.title,
+      project: primary.project,
+      category: primary.category,
+      priority: primary.priority,
+      disposition: primary.disposition,
+      state: primary.state,
+      dueAt: primary.dueAt,
+      pendingSince: primary.pendingSince,
+      freshness: primary.freshness,
+      itemCount: group.length,
+      items: group.map(item => ({
+        id: item.id,
+        title: item.title,
+        category: item.category,
+        priority: item.priority,
+        dueAt: item.dueAt,
+      })),
+      entityKey: primary.entityKey,
+      ...(primary.reason ? { reason: primary.reason } : {}),
+    })
+  }
+  pending_me.sort((a, b) => {
+    if (a.disposition !== b.disposition) return a.disposition === 'interrupt' ? -1 : 1
+    if (PRIORITY_RANK[a.priority] !== PRIORITY_RANK[b.priority]) return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+    if (a.dueAt && b.dueAt && a.dueAt !== b.dueAt) return a.dueAt < b.dueAt ? -1 : 1
+    return a.id.localeCompare(b.id)
+  })
+
+  const waiting_other = [...waitingMap.values()].sort((a, b) => {
+    const aUnv = a.replyStatus === 'answered_unverified' ? 0 : 1
+    const bUnv = b.replyStatus === 'answered_unverified' ? 0 : 1
+    if (aUnv !== bUnv) return aUnv - bUnv
+    if (PRIORITY_RANK[a.priority] !== PRIORITY_RANK[b.priority]) return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+    return a.id.localeCompare(b.id)
+  })
+
+  const brief: DeskBriefItem[] = [
+    ...mat.funnel.dispositions.brief.map(entry => ({
+      id: entry.id,
+      kind: entry.kind,
+      title: entry.title,
+      project: entry.project,
+      category: entry.category,
+      disposition: 'brief' as const,
+      reason: scrubLegacyTierTokens(entry.reason ?? ''),
+      dueAt: normalizeIsoOrNull(entry.dueAt),
+      stream: entry.stream ?? entry.candidate?.stream ?? entry.item?.streams[0] ?? null,
+      entityKey: entry.candidate?.entityKey ?? entry.item?.entityKey ?? null,
+    })),
+    ...store.superAgent.listLearnings(owner, 'pending').map(learning => ({
+      id: learning.id,
+      kind: 'learning' as const,
+      title: `${learning.key}: ${learning.proposedValue}`,
+      project: learning.project,
+      category: learning.section,
+      disposition: 'brief' as const,
+      reason: scrubLegacyTierTokens(learning.reason),
+      dueAt: null,
+      stream: null,
+      entityKey: null,
+    })),
+  ]
+
+  const stats = store.superAgent.observeStats(owner)
+  const suppressedCandidates = store.superAgent
+    .listCandidates(owner)
+    .filter(c => c.state === 'dismissed' || c.state === 'muted')
+    .length
+  const suppressed_count =
+    mat.ignored.length
+    + suppressedCandidates
+    + Math.max(stats.byTier.L0, stats.sensitivityBlocked)
+
+  return deskResponse.parse({
+    pending_me,
+    waiting_other,
+    brief,
+    suppressed_count,
+  })
 }

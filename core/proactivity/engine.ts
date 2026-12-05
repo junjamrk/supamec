@@ -1,8 +1,98 @@
+import type { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_TIME_ZONE } from '../derive/chat-intake.ts'
-import type { GradedFunnelView } from '../derive/funnel.ts'
+import {
+  tierToDisposition,
+  type FunnelDisposition,
+  type GradedFunnelView,
+} from '../derive/funnel.ts'
 import type { Obligation } from '../domain.ts'
+import type { Migration } from '../storage/migrations.ts'
 import type { Store } from '../storage/store.ts'
 import type { FunnelTier } from '../storage/super-agent.ts'
+
+const PROACTIVITY_DESK_SQL = `
+  CREATE TABLE IF NOT EXISTS triage_checkpoints (
+    owner TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    last_cursor TEXT NOT NULL,
+    last_run_at INTEGER NOT NULL,
+    model_used TEXT,
+    PRIMARY KEY (owner, stream)
+  );
+  CREATE TABLE IF NOT EXISTS send_mode_promotion_events (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    contact_ref TEXT NOT NULL,
+    category TEXT NOT NULL,
+    modified INTEGER NOT NULL,
+    at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS send_mode_promotion_window
+    ON send_mode_promotion_events(owner, contact_ref, category, at);
+`
+
+/**
+ * Migration `028-proactivity-and-desk`:
+ * Adds `triage_checkpoints` and `send_mode_promotion_events`, while reusing `proactive_cooldowns`
+ * from `026-super-agent-core` (zero duplicate cooldown table).
+ */
+export const proactivityDeskMigration: Migration = {
+  id: '028-proactivity-and-desk',
+  dependsOn: ['026-super-agent-core', '027-outbound-v2'],
+  sql: PROACTIVITY_DESK_SQL,
+}
+
+export function ensureProactivitySchema(db: DatabaseSync): void {
+  db.exec(PROACTIVITY_DESK_SQL)
+}
+
+export interface TriageCheckpoint {
+  owner: string
+  stream: string
+  lastCursor: string
+  lastRunAt: number
+  modelUsed: string | null
+}
+
+export function getTriageCheckpoint(db: DatabaseSync, owner: string, stream: string): TriageCheckpoint | null {
+  ensureProactivitySchema(db)
+  const row = db.prepare(`
+    SELECT owner, stream, last_cursor, last_run_at, model_used
+    FROM triage_checkpoints
+    WHERE owner = ? AND stream = ?
+  `).get(owner, stream)
+  if (!row) return null
+  return {
+    owner: String(row.owner),
+    stream: String(row.stream),
+    lastCursor: String(row.last_cursor),
+    lastRunAt: Number(row.last_run_at),
+    modelUsed: row.model_used == null ? null : String(row.model_used),
+  }
+}
+
+export function upsertTriageCheckpoint(
+  db: DatabaseSync,
+  input: { owner: string, stream: string, lastCursor: string, lastRunAt: number, modelUsed?: string | null },
+): TriageCheckpoint {
+  ensureProactivitySchema(db)
+  const modelUsed = input.modelUsed ?? null
+  db.prepare(`
+    INSERT INTO triage_checkpoints(owner, stream, last_cursor, last_run_at, model_used)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(owner, stream) DO UPDATE SET
+      last_cursor = excluded.last_cursor,
+      last_run_at = excluded.last_run_at,
+      model_used = excluded.model_used
+  `).run(input.owner, input.stream, input.lastCursor, input.lastRunAt, modelUsed)
+  return {
+    owner: input.owner,
+    stream: input.stream,
+    lastCursor: input.lastCursor,
+    lastRunAt: input.lastRunAt,
+    modelUsed,
+  }
+}
 
 /** Phase-1 hard ceiling: Level 0 archive, Level 1 passive ledger/L3, Level 2 notify L1 + digest. Level 4 auto-send permanently disabled. */
 export const AUTONOMY_MAX_LEVEL = 2 as const
@@ -24,7 +114,8 @@ export interface ProactivityPolicy {
 export interface ProactiveCandidateInput {
   owner: string
   trigger: ProactiveTriggerKind
-  tier: FunnelTier
+  tier?: FunnelTier
+  disposition?: FunnelDisposition
   groupKey: string
   ref: string
   title: string
@@ -100,7 +191,11 @@ export function evaluateProactiveTrigger(
   input: ProactiveCandidateInput,
   policy: ProactivityPolicy = {},
 ): ProactiveDecision {
-  const requested = input.requestedLevel ?? (input.tier === 'L1' ? 2 : 1)
+  const db = (store as unknown as { db?: DatabaseSync }).db
+  if (db) ensureProactivitySchema(db)
+
+  const disposition: FunnelDisposition = input.disposition ?? tierToDisposition(input.tier ?? 'L2')
+  const requested = input.requestedLevel ?? (disposition === 'interrupt' ? 2 : 1)
   if (requested >= 4) {
     return { action: 'blocked_auto_send', level: 0, reason: 'Level 4 自动外发已永久禁用' }
   }
@@ -110,17 +205,17 @@ export function evaluateProactiveTrigger(
   if (input.trigger === 'review_learnings') {
     return { action: 'defer_to_digest', level: 2, reason: '候选学习规则每日汇总确认，绝不逐条弹窗' }
   }
-  if (input.tier === 'L0') {
-    return { action: 'silent', level: 0, reason: 'L0 静默项（已终态/静音/重复）' }
+  if (disposition === 'suppress') {
+    return { action: 'silent', level: 0, reason: '静默项（已终态/静音/重复）' }
   }
-  if (input.tier === 'L3') {
-    return { action: 'drawer_only', level: 1, reason: 'L3 低置信度/待核项永不弹窗，仅收入折叠抽屉' }
+  if (disposition === 'brief') {
+    return { action: 'drawer_only', level: 1, reason: '低置信度/待核项永不弹窗，仅收入简报折叠区' }
   }
-  if (input.tier === 'L2') {
-    return { action: 'defer_to_digest', level: 2, reason: 'L2 今日台账仅在早/午/晚简报汇总，不即时打断' }
+  if (disposition === 'ledger') {
+    return { action: 'defer_to_digest', level: 2, reason: '今日台账仅在早/午/晚简报汇总，不即时打断' }
   }
 
-  // L1 immediate candidate: apply quiet hours, deep-coding focus demotion, and burst cooldown.
+  // `interrupt` candidate: apply quiet hours, deep-coding focus demotion, and burst cooldown (reusing `proactive_cooldowns`).
   const tz = policy.timeZone ?? DEFAULT_TIME_ZONE
   const allowP0 = policy.allowP0Breakthrough !== false
   const p0Breakthrough = input.isP0 === true && allowP0
@@ -148,7 +243,7 @@ export function evaluateProactiveTrigger(
     level: AUTONOMY_MAX_LEVEL,
     burstCount: cd.burstCount,
     mergedRefs: cd.mergedRefs,
-    reason: p0Breakthrough ? 'P0 紧急告警穿透提醒' : 'L1 高置信度紧急事项立即提醒',
+    reason: p0Breakthrough ? 'P0 紧急告警穿透提醒' : '高置信度紧急事项立即提醒',
   }
 }
 

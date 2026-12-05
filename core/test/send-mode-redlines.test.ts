@@ -1,0 +1,740 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { describe, it } from 'node:test'
+import { VirtualClock } from '../clock.ts'
+import { replyWaitStatusSchema } from '../domain.ts'
+import type { Op, Ref } from '../domain.ts'
+import { intentMigration } from '../intents/drafts.ts'
+import { AutoSendBreaker } from '../outbound/breaker.ts'
+import { OutboundEchoRegistry } from '../outbound/echo.ts'
+import { OutboundGate } from '../outbound/gate.ts'
+import type { OutboundConnector } from '../outbound/gate.ts'
+import { handleOutboundRoute } from '../outbound/http.ts'
+import type { OutboundAccess } from '../outbound/http.ts'
+import {
+  OutboundError,
+  OutboundStore,
+  evaluateRedLines,
+  outboundMigration,
+  outboundV2Migration,
+} from '../outbound/intents.ts'
+import {
+  AI_CLONE_SUFFIX,
+  AUTO_SILENT_PROMOTION_THRESHOLD,
+  AUTO_SILENT_WINDOW_MS,
+  LARKX_AUTO_MIN_JITTER_MS,
+  SendModeStore,
+  assertSendModeAllowed,
+  resolveSendPolicy,
+} from '../outbound/send-mode.ts'
+import type { WriteResult } from '../ports.ts'
+import { migrate } from '../storage/migrate.ts'
+import { Store } from '../storage/store.ts'
+
+const OWNER = 'owner-1'
+const PROJECT = 'proj-v2'
+const DM_CHAT_A: Ref = 'ref:feishu/t1/conversation/dm-peer-a'
+const DM_CHAT_B: Ref = 'ref:feishu/t1/conversation/dm-peer-b'
+const GROUP_CHAT: Ref = 'ref:feishu/t1/conversation/grp-alpha'
+const PEER_A: Ref = 'ref:feishu/t1/participant/peer_a'
+const PEER_B: Ref = 'ref:feishu/t1/participant/peer_b'
+const PEER_EXT: Ref = 'ref:feishu/t2-external/participant/ext_1'
+
+function withTempDir(run: (dir: string) => void | Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'aiu-send-mode-'))
+  return Promise.resolve()
+    .then(() => run(dir))
+    .finally(() => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+}
+
+function openStandaloneV2Db(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath)
+  migrate(db, [intentMigration, outboundMigration, outboundV2Migration])
+  return db
+}
+
+function makeConnector(prefix = 'msg') {
+  let seq = 0
+  const calls: { target: Ref, op: Op, key: string, grant: string }[] = []
+  const connector: OutboundConnector = {
+    async write(target, op, key, grant): Promise<WriteResult> {
+      seq += 1
+      calls.push({ target, op, key, grant })
+      return { state: 'confirmed', receipt: `ref:feishu/t1/message/${prefix}-${seq}` }
+    },
+    async reconcile(): Promise<WriteResult> {
+      return { state: 'unknown' }
+    },
+  }
+  return { connector, calls }
+}
+
+function sendLoopbackRequest(
+  port: number,
+  options: {
+    method: string
+    path: string
+    headers?: Record<string, string>
+    body?: string
+  },
+): Promise<{ status: number, json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      res => {
+        const chunks: Buffer[] = []
+        res.on('data', chunk => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        })
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          resolve({ status: res.statusCode ?? 0, json: JSON.parse(text) as Record<string, unknown> })
+        })
+      },
+    )
+    req.on('error', reject)
+    if (options.body !== undefined) req.write(options.body)
+    req.end()
+  })
+}
+
+async function withHttpServer(
+  gate: OutboundGate,
+  access: OutboundAccess,
+  run: (port: number) => Promise<void>,
+): Promise<void> {
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const path = url.pathname.split('/').map(part => decodeURIComponent(part))
+    void handleOutboundRoute(req, res, path, gate, access).then(handled => {
+      if (!handled && !res.writableEnded) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({ error: 'Unhandled route' }))
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address() as AddressInfo
+  try {
+    await run(address.port)
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())))
+  }
+}
+
+describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry', () => {
+  it('enforces Initiative x SendMode, auto-60s global ban, >=10/14d promotion, and child-session auto-* blocking', async () => {
+    await withTempDir(dir => {
+      const db = openStandaloneV2Db(join(dir, 'standalone.sqlite'))
+      try {
+        const sendModes = new SendModeStore(db)
+        const now = 1_750_000_000_000
+
+        // Global default is 'default'.
+        const initial = sendModes.getPolicy(OWNER, PEER_A, 'checkin', now)
+        assert.equal(initial.initiative, 'normal')
+        assert.equal(initial.sendMode, 'default')
+        assert.equal(initial.autoSilentEligible, false)
+
+        // auto-60s is globally disallowed.
+        assert.throws(
+          () => assertSendModeAllowed('auto-60s'),
+          err => err instanceof OutboundError && err.status === 400 && err.code === 'invalid_state',
+        )
+        assert.throws(
+          () => sendModes.setPolicy({ owner: OWNER, contactRef: PEER_A, category: 'checkin', sendMode: 'auto-60s', at: now }),
+          err => err instanceof OutboundError && err.status === 400 && err.code === 'invalid_state',
+        )
+
+        // Cannot enable auto-silent with < 10 unmodified drafts in 14d (stale >14d and modified drafts do not count).
+        sendModes.recordPromotionEvent({
+          owner: OWNER,
+          contactRef: PEER_A,
+          category: 'checkin',
+          modified: false,
+          at: now - AUTO_SILENT_WINDOW_MS - 1_000,
+        })
+        for (let i = 0; i < 2; i += 1) {
+          sendModes.recordPromotionEvent({
+            owner: OWNER,
+            contactRef: PEER_A,
+            category: 'checkin',
+            modified: true,
+            at: now - 10_000 + i,
+          })
+        }
+        for (let i = 0; i < AUTO_SILENT_PROMOTION_THRESHOLD - 1; i += 1) {
+          sendModes.recordPromotionEvent({
+            owner: OWNER,
+            contactRef: PEER_A,
+            category: 'checkin',
+            modified: false,
+            at: now - 5_000 + i,
+          })
+        }
+        assert.equal(sendModes.countUnmodified14d(OWNER, PEER_A, 'checkin', now), 9)
+        assert.throws(
+          () => sendModes.setPolicy({ owner: OWNER, contactRef: PEER_A, category: 'checkin', initiative: 'proactive', sendMode: 'auto-silent', at: now }),
+          err => err instanceof OutboundError && err.status === 409 && err.code === 'conflict',
+        )
+
+        // 10th unmodified draft in trailing 14d unlocks auto-silent ONLY for (PEER_A, checkin).
+        const tenth = sendModes.recordPromotionEvent({
+          owner: OWNER,
+          contactRef: PEER_A,
+          category: 'checkin',
+          modified: false,
+          at: now,
+        })
+        assert.equal(tenth.unmodified14dCount, 10)
+        assert.equal(tenth.autoSilentEligible, true)
+
+        const promoted = sendModes.setPolicy({
+          owner: OWNER,
+          contactRef: PEER_A,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+          at: now,
+        })
+        assert.equal(promoted.sendMode, 'auto-silent')
+        assert.equal(promoted.autoSilentEligible, true)
+
+        // Unrelated category/contact remains ineligible and at 'default'.
+        assert.equal(sendModes.getPolicy(OWNER, PEER_A, 'approval', now).autoSilentEligible, false)
+        assert.equal(sendModes.getPolicy(OWNER, PEER_B, 'checkin', now).sendMode, 'default')
+
+        // strict initiative cannot combine with auto-silent.
+        assert.throws(
+          () => sendModes.setPolicy({ owner: OWNER, contactRef: PEER_A, category: 'checkin', initiative: 'strict', sendMode: 'auto-silent', at: now }),
+          err => err instanceof OutboundError && err.status === 409,
+        )
+
+        // Child session MUST NEVER inherit auto-*, capped at 'default'.
+        const childPlan = resolveSendPolicy({
+          policy: promoted,
+          isChildSession: true,
+          idempotencyKey: 'k-child',
+          chatId: DM_CHAT_A,
+          text: 'ping',
+        })
+        assert.equal(childPlan.effectiveSendMode, 'default')
+        assert.equal(childPlan.requiresHumanApproval, true)
+        assert.equal(childPlan.downgradedReason, 'child_session_auto_blocked')
+
+        // Untrusted memory trust tag downgrades auto-silent to default.
+        const untrustedPlan = resolveSendPolicy({
+          policy: promoted,
+          memoryTrustTags: ['owner_verified', 'agent_dreamed'],
+          idempotencyKey: 'k-untrusted',
+          chatId: DM_CHAT_A,
+          text: 'ping',
+        })
+        assert.equal(untrustedPlan.effectiveSendMode, 'default')
+        assert.equal(untrustedPlan.requiresHumanApproval, true)
+        assert.equal(untrustedPlan.downgradedReason, 'unverified_memory_trust')
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('enforces all 6 unified hard red lines R1-R6 and replyWaitStatus answered_unverified', () => {
+    assert.equal(replyWaitStatusSchema.parse('answered_unverified'), 'answered_unverified')
+
+    // R1: sensitive_disclosure ('l4' and 'unknown')
+    const r1 = evaluateRedLines({
+      target: DM_CHAT_A,
+      targetKind: 'dm',
+      provenance: [{ kind: 'entity', ref: 'kb/unknown-1', sensitivity: 'unknown' }],
+      ownerHasSentToTarget: true,
+    })
+    assert.deepEqual(r1.map(h => h.code), ['sensitive_disclosure'])
+
+    // R2: business_write
+    const r2 = evaluateRedLines({
+      target: DM_CHAT_A,
+      targetKind: 'dm',
+      provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+      actionKind: 'business_write',
+      ownerHasSentToTarget: true,
+    })
+    assert.deepEqual(r2.map(h => h.code), ['business_write'])
+
+    // R3: git_push_or_mr
+    const r3 = evaluateRedLines({
+      target: DM_CHAT_A,
+      targetKind: 'dm',
+      provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+      actionKind: 'git_push_or_mr',
+      ownerHasSentToTarget: true,
+    })
+    assert.deepEqual(r3.map(h => h.code), ['git_push_or_mr'])
+
+    // R4: first_contact fails closed when undefined
+    const r4Dm = evaluateRedLines({
+      target: DM_CHAT_A,
+      targetKind: 'dm',
+      provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+    })
+    assert.deepEqual(r4Dm.map(h => h.code), ['first_contact'])
+    const r4Group = evaluateRedLines({
+      target: GROUP_CHAT,
+      targetKind: 'group',
+      provenance: [{ kind: 'conversation', ref: GROUP_CHAT, sensitivity: 'normal' }],
+    })
+    assert.deepEqual(r4Group.map(h => h.code), ['first_contact'])
+
+    // R5: commitment (ETA / deadline / date promise / resource / headcount / budget)
+    for (const text of [
+      'ETA 17:00 before release',
+      'We will deliver by Friday',
+      '今天下午5点前发给你',
+      '我来负责并增加2个HC预算',
+    ]) {
+      const r5 = evaluateRedLines({
+        target: DM_CHAT_A,
+        targetKind: 'dm',
+        provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+        ownerHasSentToTarget: true,
+        text,
+      })
+      assert.deepEqual(r5.map(h => h.code), ['commitment'], `Expected commitment red line for: ${text}`)
+    }
+
+    // R6: large_audience (@all / @所有人 / external member / >=100 audience)
+    const r6MentionAll = evaluateRedLines({
+      target: GROUP_CHAT,
+      targetKind: 'group',
+      provenance: [{ kind: 'conversation', ref: GROUP_CHAT, sensitivity: 'normal' }],
+      ownerHasPostedInTarget: true,
+      text: '@所有人 请确认',
+    })
+    assert.deepEqual(r6MentionAll.map(h => h.code), ['large_audience'])
+
+    const r6External = evaluateRedLines({
+      target: GROUP_CHAT,
+      targetKind: 'group',
+      provenance: [{ kind: 'conversation', ref: GROUP_CHAT, sensitivity: 'normal' }],
+      ownerHasPostedInTarget: true,
+      audience: [PEER_A, PEER_EXT],
+      ownerTenant: 't1',
+    })
+    assert.deepEqual(r6External.map(h => h.code), ['large_audience'])
+
+    const bigAudience: Ref[] = Array.from({ length: 100 }, (_, i) => `ref:feishu/t1/participant/u-${i}` as Ref)
+    const r6Count = evaluateRedLines({
+      target: GROUP_CHAT,
+      targetKind: 'group',
+      provenance: [{ kind: 'conversation', ref: GROUP_CHAT, sensitivity: 'normal' }],
+      ownerHasPostedInTarget: true,
+      audience: bigAudience,
+      ownerTenant: 't1',
+    })
+    assert.deepEqual(r6Count.map(h => h.code), ['large_audience'])
+  })
+
+  it('selects lark-cli with 〔AI分身〕 by default for auto-silent, supports larkx toggle (>=3s jitter), and keeps manual larkx suffix-free', async () => {
+    await withTempDir(async dir => {
+      const store = new Store(join(dir, 'super-agent.sqlite'))
+      try {
+        const clock = new VirtualClock(1_750_000_000_000)
+        const { connector: manualConn, calls: manualCalls } = makeConnector('manual')
+        const { connector: autoConn, calls: autoCalls } = makeConnector('auto')
+        const breaker = new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true })
+        const gate = new OutboundGate({
+          store: store.outbound,
+          connector: manualConn,
+          autoSendConnector: autoConn,
+          clock,
+          breaker,
+          sendModes: store.sendModes,
+          echoRegistry: store.echoRegistry,
+        })
+
+        // Promote (PEER_A, checkin) to auto-silent.
+        for (let i = 0; i < 10; i += 1) {
+          gate.recordPromotionEvent(OWNER, {
+            contactRef: PEER_A,
+            category: 'checkin',
+            modified: false,
+          })
+        }
+        gate.setSendModePolicy(OWNER, {
+          contactRef: PEER_A,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+        })
+        assert.equal(gate.getAllowLarkxAutoSend(OWNER), false)
+
+        // 1) Default auto-silent transport: lark-cli --as user --idempotency-key + 〔AI分身〕 suffix.
+        const auto1 = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/1',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '收到，已记录同步。' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+        })
+        assert.equal(auto1.executed, true)
+        assert.equal(auto1.transportPlan.channel, 'lark_cli_auto')
+        assert.equal(auto1.transportPlan.command, 'lark-cli')
+        assert.equal(auto1.transportPlan.jitterMs, 0)
+        assert.ok(auto1.transportPlan.cliArgs?.includes('--as'))
+        assert.ok(auto1.transportPlan.cliArgs?.includes('user'))
+        assert.ok(auto1.transportPlan.cliArgs?.includes('--idempotency-key'))
+        assert.equal(autoCalls.length, 1)
+        const dispatchedText1 = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
+        assert.ok(dispatchedText1.endsWith(AI_CLONE_SUFFIX))
+
+        // Child session NEVER inherits auto-silent and NEVER executes auto-send!
+        const childBlocked = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/child',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '子会话尝试自动发送' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+          isChildSession: true,
+        })
+        assert.equal(childBlocked.executed, false)
+        assert.equal(childBlocked.transportPlan.effectiveSendMode, 'default')
+        assert.equal(childBlocked.transportPlan.downgradedReason, 'child_session_auto_blocked')
+        assert.equal(autoCalls.length, 1)
+
+        // Red-line (R5 commitment) downgrades auto-silent to default requiring human confirmation.
+        const redLineBlocked = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/r5',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '预计今天下午五点前发给你' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+        })
+        assert.equal(redLineBlocked.executed, false)
+        assert.equal(redLineBlocked.transportPlan.effectiveSendMode, 'default')
+        assert.equal(redLineBlocked.transportPlan.downgradedReason, 'red_line_requires_owner_confirmation')
+        assert.equal(autoCalls.length, 1)
+
+        // 2) Toggle allowLarkxAutoSend ON -> larkx_auto_risk with warning + >= 3000ms jitter + 〔AI分身〕.
+        const toggled = gate.setAllowLarkxAutoSend(OWNER, true)
+        assert.equal(toggled.allowLarkxAutoSend, true)
+        assert.ok(toggled.warning && toggled.warning.length > 0)
+
+        const auto2 = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/2',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '已确认收到' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+          requestedJitterMs: 500,
+        })
+        assert.equal(auto2.executed, true)
+        assert.equal(auto2.transportPlan.channel, 'larkx_auto_risk')
+        assert.equal(auto2.transportPlan.command, 'larkx')
+        assert.ok(auto2.transportPlan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
+        assert.ok(auto2.transportPlan.banRiskWarning)
+        assert.equal(autoCalls.length, 2)
+
+        // 3) 2-send breaker on DM_CHAT_A is now tripped -> 3rd send on DM_CHAT_A is blocked,
+        //    while DM_CHAT_B (different stream) can STILL auto-send!
+        assert.equal(breaker.canAutoSend(OWNER, DM_CHAT_A).allowed, false)
+        assert.equal(breaker.canAutoSend(OWNER, DM_CHAT_B).allowed, true)
+        const auto3Blocked = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/3',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '第3条连续自动回复应被熔断' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+        })
+        assert.equal(auto3Blocked.executed, false)
+        assert.equal(autoCalls.length, 2)
+
+        // Promote (PEER_B, checkin) and auto-send on DM_CHAT_B cleanly.
+        for (let i = 0; i < 10; i += 1) {
+          gate.recordPromotionEvent(OWNER, { contactRef: PEER_B, category: 'checkin', modified: false })
+        }
+        gate.setSendModePolicy(OWNER, {
+          contactRef: PEER_B,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+        })
+        const otherStreamAuto = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'proactive/other-stream',
+          target: DM_CHAT_B,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '另一会话正常发送' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_B],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_B, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_B,
+          category: 'checkin',
+        })
+        assert.equal(otherStreamAuto.executed, true)
+        assert.equal(autoCalls.length, 3)
+
+        // 4) Human-confirmed 'default' send uses larkx WITHOUT 〔AI分身〕 suffix and resets DM_CHAT_A breaker!
+        const manualDraft = gate.createDraft({
+          owner: OWNER,
+          initiatedBy: 'owner',
+          project: PROJECT,
+          sourceRef: 'manual/1',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '本人确认发送的正文' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+        })
+        const manualSent = await gate.approveAndSubmit(OWNER, manualDraft.idempotencyKey, {
+          draftRevision: 1,
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+        })
+        assert.equal(manualSent.state, 'confirmed')
+        assert.equal(manualCalls.length, 1)
+        const manualText = manualCalls[0]!.op.kind === 'send' ? manualCalls[0]!.op.text : ''
+        assert.equal(manualText, '本人确认发送的正文')
+        assert.ok(!manualText.includes(AI_CLONE_SUFFIX))
+        assert.equal(breaker.canAutoSend(OWNER, DM_CHAT_A).allowed, true)
+
+        // 5) Echo registry recorded all sent messages & detects 4-line reply echo and TTL expiry.
+        const activeEchoes = store.echoRegistry.listActive(OWNER, DM_CHAT_A, clock.now().getTime())
+        assert.equal(activeEchoes.length, 3)
+        assert.equal(
+          store.echoRegistry.isSelfEcho({
+            owner: OWNER,
+            stream: DM_CHAT_A,
+            messageId: auto1.intent.receipt,
+            nowMs: clock.now().getTime(),
+          }).matched,
+          true,
+        )
+        assert.equal(
+          store.echoRegistry.isSelfEcho({
+            owner: OWNER,
+            stream: GROUP_CHAT,
+            text: '本人确认发送的正文',
+            nowMs: clock.now().getTime(),
+          }).matched,
+          false,
+        )
+      } finally {
+        store.close()
+      }
+    })
+  })
+
+  it('tracks 4-line reply_prefix_hash and TTL in outbound_echo_registry and exposes send-mode/settings HTTP routes', async () => {
+    await withTempDir(async dir => {
+      const store = new Store(join(dir, 'http.sqlite'))
+      try {
+        const clock = new VirtualClock(1_750_000_000_000)
+        const now = clock.now().getTime()
+        const { connector } = makeConnector()
+        const breaker = new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true })
+        const gate = new OutboundGate({
+          store: store.outbound,
+          connector,
+          clock,
+          breaker,
+          sendModes: store.sendModes,
+          echoRegistry: store.echoRegistry,
+        })
+
+        // 6-line message: Feishu reply quotes truncate to the first 4 lines.
+        const multiLineMsg = [
+          '第一行：项目状态同步',
+          '第二行：已完成回归检查',
+          '第三行：等待环境就绪',
+          '第四行：详情见构建日志',
+          '第五行：补充说明',
+          '第六行：〔AI分身〕',
+        ].join('\n')
+        const echo = store.echoRegistry.record({
+          owner: OWNER,
+          messageId: 'ref:feishu/t1/message/echo-1',
+          stream: GROUP_CHAT,
+          text: multiLineMsg,
+          sourceIntentId: 'intent-echo-1',
+          sendChannel: 'lark_cli_auto',
+          createdAt: now,
+          ttlMs: 60_000,
+        })
+        assert.equal(echo.sendChannel, 'lark_cli_auto')
+
+        const fourLineQuote = [
+          '第一行：项目状态同步',
+          '第二行：已完成回归检查',
+          '第三行：等待环境就绪',
+          '第四行：详情见构建日志',
+        ].join('\n')
+        const prefixHit = store.echoRegistry.isSelfEcho({
+          owner: OWNER,
+          stream: GROUP_CHAT,
+          text: fourLineQuote,
+          nowMs: now + 10_000,
+        })
+        assert.equal(prefixHit.matched, true)
+        if (prefixHit.matched) {
+          assert.equal(prefixHit.reason, 'reply_prefix_hash')
+        }
+
+        // Expired entry no longer matches and pruneExpired removes it.
+        const expiredHit = store.echoRegistry.isSelfEcho({
+          owner: OWNER,
+          stream: GROUP_CHAT,
+          text: fourLineQuote,
+          nowMs: now + 60_000,
+        })
+        assert.equal(expiredHit.matched, false)
+        assert.equal(store.echoRegistry.pruneExpired(now + 60_000), 1)
+
+        // Loopback HTTP checks for /api/send-modes, /api/outbound/settings, /api/outbound/breaker, /api/drafts.
+        const access: OutboundAccess = { owner: OWNER, token: 'tok-v2' }
+        await withHttpServer(gate, access, async port => {
+          const headers = {
+            host: `127.0.0.1:${port}`,
+            'x-aiu-token': access.token,
+            'content-type': 'application/json',
+          }
+
+          const badMode = await sendLoopbackRequest(port, {
+            method: 'POST',
+            path: '/api/send-modes',
+            headers,
+            body: JSON.stringify({ contactRef: PEER_A, category: 'checkin', sendMode: 'auto-60s' }),
+          })
+          assert.equal(badMode.status, 400)
+
+          const unpromoted = await sendLoopbackRequest(port, {
+            method: 'POST',
+            path: '/api/send-modes',
+            headers,
+            body: JSON.stringify({ contactRef: PEER_A, category: 'checkin', sendMode: 'auto-silent' }),
+          })
+          assert.equal(unpromoted.status, 409)
+
+          const settingsGet = await sendLoopbackRequest(port, {
+            method: 'GET',
+            path: '/api/outbound/settings',
+            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+          })
+          assert.equal(settingsGet.status, 200)
+          assert.equal(settingsGet.json.allowLarkxAutoSend, false)
+
+          const settingsSet = await sendLoopbackRequest(port, {
+            method: 'POST',
+            path: '/api/outbound/settings',
+            headers,
+            body: JSON.stringify({ allowLarkxAutoSend: true }),
+          })
+          assert.equal(settingsSet.status, 200)
+          assert.equal(settingsSet.json.allowLarkxAutoSend, true)
+          assert.ok(typeof settingsSet.json.warning === 'string')
+
+          const draftRes = await sendLoopbackRequest(port, {
+            method: 'POST',
+            path: '/api/drafts',
+            headers,
+            body: JSON.stringify({
+              project: PROJECT,
+              sourceRef: 'http/r5',
+              target: DM_CHAT_A,
+              targetKind: 'dm',
+              op: { kind: 'send', text: 'By tomorrow EOD we will finish' },
+              knowledgeRevisions: ['k@1'],
+              audience: [PEER_A],
+              grantVersion: 'g1',
+              provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+              ownerHasSentToTarget: true,
+              contactRef: PEER_A,
+              category: 'checkin',
+            }),
+          })
+          assert.equal(draftRes.status, 201)
+          assert.deepEqual(
+            (draftRes.json.redLines as Array<{ code: string }>).map(r => r.code),
+            ['commitment'],
+          )
+          assert.equal(draftRes.json.sendMode, 'default')
+
+          const breakerGet = await sendLoopbackRequest(port, {
+            method: 'GET',
+            path: `/api/outbound/breaker?stream=${encodeURIComponent(DM_CHAT_A)}`,
+            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+          })
+          assert.equal(breakerGet.status, 200)
+          assert.equal((breakerGet.json.breaker as Record<string, unknown>).stream, DM_CHAT_A)
+        })
+      } finally {
+        store.close()
+      }
+    })
+  })
+})

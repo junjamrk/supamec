@@ -31,6 +31,7 @@ import {
   evaluateRedLines,
   feishuKey,
   outboundMigration,
+  outboundV2Migration,
 } from '../outbound/intents.ts'
 
 const OWNER = 'owner-alice'
@@ -58,7 +59,7 @@ function withTempDbPath(run: (dbPath: string) => void | Promise<void>): Promise<
 
 function openMigratedDb(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath)
-  migrate(db, [intentMigration, outboundMigration])
+  migrate(db, [intentMigration, outboundMigration, outboundV2Migration])
   return db
 }
 
@@ -344,13 +345,24 @@ describe('PR E1 outbound gate', () => {
       { code: 'external_members', count: 1, message: '含外部成员' },
     ])
 
-    const dmWarnings = evaluateGroupAudience({
+    const dmWithMembers = evaluateGroupAudience({
       targetKind: 'dm',
       targetMembers: [USER_1, USER_EXT],
       sourceMembers: [USER_1],
       ownerTenant: 't1',
     })
-    assert.deepEqual(dmWarnings, [])
+    assert.deepEqual(dmWithMembers, [
+      { code: 'outside_members', count: 1, message: '有 1 人不在原会话里' },
+      { code: 'external_members', count: 1, message: '含外部成员' },
+    ])
+
+    const dmEmpty = evaluateGroupAudience({
+      targetKind: 'dm',
+      targetMembers: [],
+      sourceMembers: [USER_1],
+      ownerTenant: 't1',
+    })
+    assert.deepEqual(dmEmpty, [])
   })
 
   it('invalidates approval when draftRevision, knowledgeRevisions, audience, or grantVersion changes and enforces red-line ack', async () => {
@@ -476,6 +488,7 @@ describe('PR E1 outbound gate', () => {
           knowledgeRevisions: ['claim/wal@1'],
           audience: [USER_1],
           grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
           ownerHasSentToTarget: true,
         })
 
@@ -637,6 +650,7 @@ describe('PR E1 outbound gate', () => {
             knowledgeRevisions: ['k@1'],
             audience: [USER_1],
             grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
             ownerHasSentToTarget: true,
           })
           const result = await gate.approveAndSubmit(OWNER, draft.idempotencyKey, {
@@ -724,6 +738,7 @@ describe('PR E1 outbound gate', () => {
             knowledgeRevisions: knowledge,
             audience: [USER_1],
             grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
             ownerHasSentToTarget: true,
           })
 
@@ -915,6 +930,7 @@ describe('PR E1 outbound gate', () => {
           knowledgeRevisions: ['k@1'],
           audience: [USER_1],
           grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
           ownerHasSentToTarget: true,
         })
         await gate.approveAndSubmit(OWNER, yesterdayDraft.idempotencyKey, {
@@ -1017,12 +1033,16 @@ describe('PR E1 outbound gate', () => {
               sourceMembers: [USER_1],
               ownerTenant: 't1',
               grantVersion: 'g1',
+              provenance: [{ kind: 'conversation', ref: GROUP_CHAT, sensitivity: 'normal' }],
               ownerHasPostedInTarget: false,
             }),
           })
           assert.equal(created.status, 201)
           assert.equal(created.cacheControl, 'no-store')
-          assert.equal((created.json.redLines as unknown[]).length, 1)
+          assert.deepEqual(
+            (created.json.redLines as Array<{ code: string }>).map(r => r.code),
+            ['first_contact', 'large_audience'],
+          )
           assert.equal((created.json.audienceWarnings as unknown[]).length, 2)
           const key1 = String((created.json.intent as Record<string, unknown>).idempotencyKey)
 
@@ -1079,6 +1099,7 @@ describe('PR E1 outbound gate', () => {
               knowledgeRevisions: ['k@1'],
               audience: [USER_1],
               grantVersion: 'g1',
+              provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
               ownerHasSentToTarget: true,
             }),
           })
@@ -1137,6 +1158,73 @@ describe('PR E1 outbound gate', () => {
 
         assert.equal(gate.confirmedToday(OWNER, dayStart, dayEnd), 2)
         assert.equal(gate.confirmedToday(OTHER_OWNER, dayStart, dayEnd), 0)
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('fails closed on missing provenance or unverified contact history and isolates stream breakers across 027 migration', async () => {
+    await withTempDbPath(async dbPath => {
+      // Seed legacy 025 database with a tripped owner-level breaker, then migrate 027-outbound-v2.
+      const legacyDb = new DatabaseSync(dbPath)
+      try {
+        migrate(legacyDb, [intentMigration, outboundMigration])
+        legacyDb
+          .prepare('INSERT INTO outbound_breaker(owner, consecutive_auto, tripped_at, updated_at) VALUES (?, ?, ?, ?)')
+          .run(OWNER, 2, 1_000, 1_000)
+      } finally {
+        legacyDb.close()
+      }
+
+      const db = openMigratedDb(dbPath)
+      try {
+        const store = new OutboundStore(db)
+        const breaker = new AutoSendBreaker(db, { autoSendEnabled: true })
+        const clock = new VirtualClock(2_000)
+        const { connector } = makeConnector()
+        const gate = new OutboundGate({ store, connector, clock, breaker })
+
+        // Missing provenance + missing ownerHasSentToTarget fail closed!
+        const missingEverything = gate.createDraft({
+          owner: OWNER,
+          initiatedBy: 'owner',
+          project: PROJECT,
+          sourceRef: 'ob/missing-prov',
+          target: DM_CHAT,
+          targetKind: 'dm',
+          op: { kind: 'send', text: 'hello' },
+          knowledgeRevisions: ['k@1'],
+          audience: [USER_1],
+          grantVersion: 'g1',
+        })
+        assert.deepEqual(missingEverything.provenance, [
+          { kind: 'entity', ref: 'ob/missing-prov', sensitivity: 'unknown' },
+        ])
+        assert.deepEqual(
+          missingEverything.redLines.map(r => r.code),
+          ['first_contact', 'sensitive_disclosure'],
+        )
+        await assert.rejects(
+          () => gate.approveAndSubmit(OWNER, missingEverything.idempotencyKey, {
+            draftRevision: 1,
+            knowledgeRevisions: ['k@1'],
+            audience: [USER_1],
+            grantVersion: 'g1',
+          }),
+          err => err instanceof OutboundError && err.status === 409 && err.code === 'conflict',
+        )
+
+        // Legacy tripped row was migrated onto _legacy_global and does NOT lock DM_CHAT or GROUP_CHAT.
+        assert.equal(breaker.canAutoSend(OWNER, '_legacy_global').allowed, false)
+        assert.equal(breaker.canAutoSend(OWNER, DM_CHAT).allowed, true)
+        assert.equal(breaker.canAutoSend(OWNER, GROUP_CHAT).allowed, true)
+
+        // Tripping DM_CHAT after 2 sends does NOT lock GROUP_CHAT.
+        breaker.recordAutoSend(OWNER, 2_100, DM_CHAT)
+        breaker.recordAutoSend(OWNER, 2_200, DM_CHAT)
+        assert.equal(breaker.canAutoSend(OWNER, DM_CHAT).allowed, false)
+        assert.equal(breaker.canAutoSend(OWNER, GROUP_CHAT).allowed, true)
       } finally {
         db.close()
       }

@@ -677,6 +677,7 @@ public enum SuperImageHelper {
 @MainActor
 public final class SuperAgentStore: ObservableObject {
   public let rootURL: URL
+  public let vaultStorage: any SecretVaultStorage
   private let fm = FileManager.default
   private var avatarCache: [String: NSImage] = [:]
   private var runningProcesses: [String: Process] = [:]
@@ -726,8 +727,16 @@ public final class SuperAgentStore: ObservableObject {
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".superagent", isDirectory: true)
   }
 
-  public init(rootDirectory: URL? = nil, autoProbe: Bool = true) {
-    self.rootURL = rootDirectory ?? Self.defaultRootURL()
+  public init(rootDirectory: URL? = nil, autoProbe: Bool = true, vaultStorage: (any SecretVaultStorage)? = nil) {
+    let resolvedRoot = rootDirectory ?? Self.defaultRootURL()
+    self.rootURL = resolvedRoot
+    if let vaultStorage {
+      self.vaultStorage = vaultStorage
+    } else if resolvedRoot.standardizedFileURL == Self.defaultRootURL().standardizedFileURL {
+      self.vaultStorage = KeychainVaultStorage()
+    } else {
+      self.vaultStorage = InMemoryVaultStorage()
+    }
     self.profile = SuperProfile.initial()
     self.dockCollapsed = UserDefaults.standard.bool(forKey: "desktop.dockCollapsed")
     bootstrapFromDiskOrSeed()
@@ -1294,7 +1303,7 @@ public final class SuperAgentStore: ObservableObject {
     persistJSON(memorySentences, file: "memory-sentences.json")
   }
 
-  // MARK: - Vault (Zero-Exposure Masked Credentials, 0600 POSIX permissions)
+  // MARK: - Vault (Zero-Exposure Masked Credentials in macOS Keychain; 0600 metadata only)
 
   public func addVaultSecret(name: String, kind: VaultSecretKind, scope: String, rawSecret: String) {
     let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1309,42 +1318,54 @@ public final class SuperAgentStore: ObservableObject {
       masked: "\(kind.rawValue)_••••••••••\(tail)",
       scope: sc.isEmpty ? "仅授权主机代理层注入" : String(sc.prefix(80)),
       lastUsedAt: Date(),
-      expiresLabel: "本机 0600 存储（模型不可见）"
+      expiresLabel: "macOS Keychain 存储（模型不可见）"
     )
-    vault.insert(entry, at: 0)
-    persistVaultMetadata()
-    storeRawSecretProtected(id: entry.id, value: raw)
-    showToast("凭证已脱敏存入 Vault（模型不可见）")
+    do {
+      try storeRawSecretProtected(id: entry.id, value: raw)
+      vault.insert(entry, at: 0)
+      persistVaultMetadata()
+      showToast("凭证已脱敏存入 macOS Keychain（模型不可见）")
+    } catch {
+      appendAudit("Vault 写入 Keychain 失败（\(entry.id)）：\(error.localizedDescription)")
+      showToast("存入 Keychain 失败：\(error.localizedDescription)")
+    }
   }
 
   public func deleteVaultSecret(_ id: String) {
     vault.removeAll { $0.id == id }
     persistVaultMetadata()
     removeRawSecretProtected(id: id)
-    showToast("已从 Vault 移除凭证")
+    showToast("已从 Vault 及 Keychain 移除凭证")
+  }
+
+  public func rawVaultSecret(for id: String) -> String? {
+    try? vaultStorage.getSecret(forKey: id)
   }
 
   private func persistVaultMetadata() {
     persistJSON(vault, file: "vault.json", posixMode: 0o600)
   }
 
-  private func storeRawSecretProtected(id: String, value: String) {
-    let url = rootURL.appendingPathComponent(".vault-secrets.json")
-    var map: [String: String] = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
-    map[id] = value
-    if let data = try? JSONEncoder().encode(map) {
-      try? data.write(to: url, options: .atomic)
-      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
+  private func storeRawSecretProtected(id: String, value: String) throws {
+    try vaultStorage.setSecret(value, forKey: id)
   }
 
   private func removeRawSecretProtected(id: String) {
-    let url = rootURL.appendingPathComponent(".vault-secrets.json")
-    guard var map = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: String].self, from: $0) }) else { return }
-    map.removeValue(forKey: id)
-    if let data = try? JSONEncoder().encode(map) {
-      try? data.write(to: url, options: .atomic)
-      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    try? vaultStorage.deleteSecret(forKey: id)
+  }
+
+  private func migrateLegacyVaultSecretsIfPresent() {
+    let legacyURL = rootURL.appendingPathComponent(".vault-secrets.json")
+    guard fm.fileExists(atPath: legacyURL.path) else { return }
+    do {
+      let migratedKeys = try VaultMigration.migratePlaintextSecretsIfPresent(at: legacyURL, into: vaultStorage)
+      if !migratedKeys.isEmpty {
+        appendAudit("已将 \(migratedKeys.count) 条旧版 .vault-secrets.json 凭证迁移至 Keychain 并安全擦除明文文件")
+      } else {
+        appendAudit("已安全擦除空的旧版 .vault-secrets.json 文件")
+      }
+    } catch {
+      appendAudit("迁移旧版 .vault-secrets.json 失败（fail-closed，拒绝降级写盘）：\(error.localizedDescription)")
     }
   }
 
@@ -1857,91 +1878,29 @@ public final class SuperAgentStore: ObservableObject {
     }
   }
 
-  /// Real local macOS CLI subprocess execution (invoked ONLY when user explicitly selects live mode & hits Send).
+  /// Disabled unsandboxed bare `Process()` execution (fail-closed until Core `RuntimeAdapter` handles sandboxed CLI runs).
   private func executeLiveLocalCLI(sessionId: String, turnId: String, runtime: SuperRuntime, cwd: String, prompt: String) {
-    guard let bin = runtime.binaryPath else { return }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: bin)
-    let expanded = (cwd as NSString).expandingTildeInPath
-    if fm.fileExists(atPath: expanded) { proc.currentDirectoryURL = URL(fileURLWithPath: expanded) }
-    switch runtime.preset {
-    case .claude:
-      proc.arguments = ["-p", prompt, "--output-format", "text"]
-    case .codex:
-      proc.arguments = ["exec", prompt]
-    case .opencode:
-      proc.arguments = ["run", prompt]
-    case .custom:
-      proc.arguments = [prompt]
-    }
-    let outPipe = Pipe()
-    let errPipe = Pipe()
-    proc.standardOutput = outPipe
-    proc.standardError = errPipe
-    runningProcesses[sessionId] = proc
-
-    outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-      let chunk = handle.availableData
-      guard !chunk.isEmpty, let str = String(data: chunk, encoding: .utf8) else { return }
-      Task { @MainActor [weak self] in
-        guard let self,
-              let si = self.sessions.firstIndex(where: { $0.id == sessionId }),
-              let ti = self.sessions[si].turns.firstIndex(where: { $0.id == turnId }) else { return }
-        self.sessions[si].turns[ti].response = (self.sessions[si].turns[ti].response ?? "") + str
-        self.sessions[si].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: Date(), kind: "out", text: str.trimmingCharacters(in: .newlines)))
-      }
+    let now = Date()
+    let sandboxMode: SandboxMode = sessions.first(where: { $0.id == sessionId })?.sandbox ?? .readOnly
+    let reason: String
+    if sandboxMode == .readOnly {
+      reason = "已拒绝执行（fail-closed）：当前会话为 .readOnly 模式且未接入 Core RuntimeAdapter 沙箱，已禁用直接裸 Process() 启动 \(runtime.name)（cwd=\(cwd)）。"
+    } else {
+      reason = "已拒绝执行（fail-closed）：未沙箱化的裸 Process() 已禁用，请通过 Core RuntimeAdapter 沙箱执行 \(runtime.name)（cwd=\(cwd)）。"
     }
 
-    proc.terminationHandler = { [weak self] p in
-      outPipe.fileHandleForReading.readabilityHandler = nil
-      let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-      let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      let exitCode = p.terminationStatus
-      Task { @MainActor [weak self] in
-        guard let self else { return }
-        self.runningProcesses.removeValue(forKey: sessionId)
-        guard let si = self.sessions.firstIndex(where: { $0.id == sessionId }),
-              let ti = self.sessions[si].turns.firstIndex(where: { $0.id == turnId }) else { return }
-        let now = Date()
-        if self.sessions[si].turns[ti].status == "running" {
-          let ok = exitCode == 0
-          self.sessions[si].turns[ti].status = ok ? "completed" : "interrupted"
-          self.sessions[si].turns[ti].finishedAt = now
-          let body = self.sessions[si].turns[ti].response ?? ""
-          if !ok && !errText.isEmpty {
-            self.sessions[si].turns[ti].response = body.isEmpty ? "stderr:\n\(errText)" : "\(body)\n\nstderr:\n\(errText)"
-          }
-          let hash = SuperImageHelper.sha256Short(self.sessions[si].turns[ti].response ?? "\(sessionId):\(turnId)")
-          self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: ok, text: ok ? "进程退出 0 · sha256:\(hash)" : "进程退出 \(exitCode)"))
-          if ok && !body.isEmpty {
-            self.sessions[si].turns[ti].artifacts.append(SuperArtifact(
-              id: "art_\(UUID().uuidString.prefix(8).lowercased())",
-              turnId: turnId,
-              kind: "file",
-              title: "\(runtime.name) 真实输出 #\(self.sessions[si].turns[ti].seq)",
-              summary: String(body.prefix(56)),
-              sha256: hash,
-              uri: "artifact://\(runtime.id)/\(sessionId)/live-\(self.sessions[si].turns[ti].seq)",
-              createdAt: now
-            ))
-          }
-          self.sessions[si].status = ok ? .done : .idle
-          self.sessions[si].updatedAt = now
-        }
-      }
+    if let si = sessions.firstIndex(where: { $0.id == sessionId }),
+       let ti = sessions[si].turns.firstIndex(where: { $0.id == turnId }) {
+      sessions[si].turns[ti].status = "interrupted"
+      sessions[si].turns[ti].finishedAt = now
+      sessions[si].turns[ti].response = reason
+      sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: false, text: reason))
+      sessions[si].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: now, kind: "warn", text: "[sandbox-guard] \(reason)"))
+      sessions[si].status = .idle
+      sessions[si].updatedAt = now
     }
-
-    do {
-      try proc.run()
-    } catch {
-      runningProcesses.removeValue(forKey: sessionId)
-      if let si = sessions.firstIndex(where: { $0.id == sessionId }),
-         let ti = sessions[si].turns.firstIndex(where: { $0.id == turnId }) {
-        sessions[si].turns[ti].status = "interrupted"
-        sessions[si].turns[ti].response = "启动失败：\(error.localizedDescription)"
-        sessions[si].status = .idle
-      }
-    }
+    appendAudit("安全门禁拦截裸 Process() 执行：\(runtime.id) (\(sandboxMode.rawValue))")
+    showToast("已拦截未沙箱化的本地 CLI 裸进程启动")
   }
 
   public func appendAudit(_ text: String) {
@@ -2228,6 +2187,7 @@ public final class SuperAgentStore: ObservableObject {
     }
 
     seedExecutionDemoData(now: now)
+    migrateLegacyVaultSecretsIfPresent()
   }
 
   private func seedExecutionDemoData(now: Date = Date()) {

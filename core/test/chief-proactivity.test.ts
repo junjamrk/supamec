@@ -10,11 +10,16 @@ import { buildFunnelView } from '../derive/funnel.ts'
 import { formatRef, type Change } from '../domain.ts'
 import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
 import { OutboundGate } from '../outbound/gate.ts'
+import { DatabaseSync } from 'node:sqlite'
 import {
   buildGradedDigest,
+  ensureProactivitySchema,
   evaluateProactiveTrigger,
+  getTriageCheckpoint,
   isDeepCodingApp,
   isWithinQuietHours,
+  proactivityDeskMigration,
+  upsertTriageCheckpoint,
 } from '../proactivity/engine.ts'
 import { Store } from '../storage/store.ts'
 
@@ -253,4 +258,40 @@ it('caps proactivity at Level 2, coalesces bursts in 10m window, respects quiet 
   assert.equal(digest.counts.sensitivity_blocked, 3)
   assert.match(digest.text, /早报/)
   assert.match(digest.text, /待核抽屉\(L3\) 1/)
+})
+
+it('initializes 028-proactivity-and-desk idempotently, reuses proactive_cooldowns, and supports semantic disposition triggers', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'proactivity-028-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+
+  const db = (store as unknown as { db: DatabaseSync }).db
+  ensureProactivitySchema(db)
+  ensureProactivitySchema(db)
+
+  // Reuses `proactive_cooldowns` from 026-super-agent-core (no duplicate cooldown table).
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%cooldown%'").all()
+    .map(r => String(r.name))
+  assert.deepEqual(tables, ['proactive_cooldowns'])
+  assert.equal(proactivityDeskMigration.id, '028-proactivity-and-desk')
+  assert.deepEqual(proactivityDeskMigration.dependsOn, ['026-super-agent-core', '027-outbound-v2'])
+
+  // Checkpoints round-trip cleanly.
+  assert.equal(getTriageCheckpoint(db, owner, dm), null)
+  const saved = upsertTriageCheckpoint(db, {
+    owner,
+    stream: dm,
+    lastCursor: 'cursor_100',
+    lastRunAt: 1_700_000_000_000,
+    modelUsed: 'triage-v2',
+  })
+  assert.equal(saved.lastCursor, 'cursor_100')
+  assert.equal(getTriageCheckpoint(db, owner, dm)?.modelUsed, 'triage-v2')
+
+  const dayMs = Date.parse('2026-12-04T02:00:00.000Z')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'suppress', groupKey: 's1', ref: 'r1', title: 'x', nowMs: dayMs }).action, 'silent')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'brief', groupKey: 's2', ref: 'r2', title: 'x', nowMs: dayMs }).action, 'drawer_only')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'ledger', groupKey: 's3', ref: 'r3', title: 'x', nowMs: dayMs }).action, 'defer_to_digest')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's4', ref: 'r4', title: 'x', nowMs: dayMs }).action, 'notify_now')
 })

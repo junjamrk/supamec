@@ -1,7 +1,9 @@
 import { it } from 'node:test'
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -9,8 +11,20 @@ import { createEngine } from '../engine.ts'
 import { ReplayConnector } from '../connectors/replay.ts'
 import { responseSchemas as schema } from '../api-schemas.ts'
 import { VirtualClock } from '../clock.ts'
-import type { Observation } from '../domain.ts'
+import { createWorkspaceSourceReader } from '../adapters/sources-bundle.ts'
+import { createLarkCliFallbackClient, createLarkCliWriteTransport, deriveFeishuIdempotencyKey } from '../connectors/feishu/write.ts'
+import { formatRef } from '../domain.ts'
+import type { Change, Observation } from '../domain.ts'
+import {
+  createFailClosedOutboundConnector,
+  createSensitivityPolicy,
+  createSuperAgentDaemon,
+  DaemonStartupError,
+  parseCoreCliArgs,
+} from '../main.ts'
+import type { ProactiveDecision } from '../proactivity/engine.ts'
 import type { Capability, UserSessionConnector } from '../ports.ts'
+import { Store } from '../storage/store.ts'
 import { at, dir, message, start, stream } from './fixture.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -262,4 +276,277 @@ it('serves SWR during a shared refresh and exposes changed fields after revalida
     const history = await get(entityPath + '/observations', schema.observations)
     assert.deepEqual(history.items.map(row => row.fields.stage), ['closed', 'open'])
   } finally { gate.resolve() }
+})
+
+it('boots core/main.ts with live defaults, --observe-only override, fail-closed ACL, safe readSource, and EADDRINUSE diagnostics', async t => {
+  const request = await loopbackClient(t)
+  const tmp = mkdtempSync(join(tmpdir(), 'core-main-live-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+
+  const cliLive = parseCoreCliArgs(['--port', '0', '--state-dir', tmp])
+  assert.equal(cliLive.observeOnly, undefined)
+  const cliObs = parseCoreCliArgs(['--observe-only', '--port=9999'])
+  assert.equal(cliObs.observeOnly, true)
+  assert.equal(cliObs.apiPort, 9999)
+
+  const daemon = createSuperAgentDaemon({
+    config: {
+      owner: 'owner_test',
+      stateDir: tmp,
+      apiPort: 0,
+      gateway: { triageModel: 'Aiden/triage-fast', chiefModel: 'Aiden/chief-strong' },
+    },
+    token: 'test-token-1234567890',
+    hasGatewayToken: () => false,
+    feishuCliRunner: async () => ({
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({ appId: 'cli_test', identities: { user: { available: false } } }),
+    }),
+  })
+
+  assert.equal(daemon.config.observeOnly, false)
+  assert.equal(daemon.config.capabilities.bpm, true)
+  assert.equal(daemon.config.capabilities.securityFde, true)
+  assert.equal(daemon.config.capabilities.oncall, true)
+  assert.equal(daemon.writeEnabled, true)
+  assert.deepEqual(daemon.connectors, ['feishu-cli'])
+  assert.equal(daemon.triageModel, 'Aiden/triage-fast')
+  assert.equal(daemon.chiefModel, 'Aiden/chief-strong')
+  assert.equal(daemon.hasGatewayToken, false)
+
+  const url = await daemon.start()
+  try {
+    const res = await request(`${url}/api/health`)
+    assert.equal(res.status, 200)
+    // Graceful Chief degradation when gateway token is absent (no crash, deterministic degraded badge).
+    const askRes = await request(`${url}/api/chief/ask`, {
+      method: 'POST',
+      headers: { 'X-Aiu-Token': 'test-token-1234567890', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: '我有哪些待办？' }),
+    })
+    assert.equal(askRes.status, 200)
+    const askBody = await askRes.json() as { answer: string, stoppedReason: string }
+    assert.equal(askBody.stoppedReason, 'model_error')
+    assert.match(askBody.answer, /未查证/)
+  } finally {
+    await daemon.stop()
+  }
+
+  // Observe-only opt-in disables live outbound write capability.
+  const obsDaemon = createSuperAgentDaemon({
+    config: { stateDir: tmp, apiPort: 0, observeOnly: true },
+    connectors: {},
+    token: 'test-token-1234567890',
+  })
+  assert.equal(obsDaemon.writeEnabled, false)
+  assert.deepEqual(await createFailClosedOutboundConnector().write('ref:feishu/t/conversation/1', { kind: 'send', text: 'x' }, 'k', 'g'), { state: 'unsupported' })
+
+  // Fail-closed sensitivity & ACL policy enforcement.
+  const ownerPolicy = createSensitivityPolicy({
+    owner: 'owner_test',
+    gateway: { firstParty: true },
+    knowledge: {
+      allowedRoots: [],
+      defaultSensitivity: 'unknown',
+      streamSensitivity: {
+        'ref:feishu/t/conversation/norm': 'normal',
+        'ref:feishu/t/conversation/sec': 'l4',
+      },
+    },
+  })
+  const externalPolicy = createSensitivityPolicy({
+    owner: 'owner_test',
+    gateway: { firstParty: false },
+    knowledge: {
+      allowedRoots: [],
+      defaultSensitivity: 'unknown',
+      streamSensitivity: {
+        'ref:feishu/t/conversation/norm': 'normal',
+        'ref:feishu/t/conversation/sec': 'l4',
+      },
+    },
+  })
+  const baseClaim = {
+    id: 'c1', revision: 1, supersedes: null, owner: 'owner_test', project: 'P', subject: 's',
+    readers: ['owner_test'], validFrom: 0, validTo: null, recordedAt: 0,
+    status: 'accepted' as const, authority: 'owner' as const, value: 'v',
+  }
+  assert.equal(ownerPolicy.canReadClaim({ ...baseClaim, source: { kind: 'message', ref: 'ref:feishu/t/conversation/sec', version: '1', anchor: 'a' } }), true)
+  assert.equal(ownerPolicy.canReadClaim({ ...baseClaim, readers: ['other'], source: { kind: 'message', ref: 'ref:feishu/t/conversation/norm', version: '1', anchor: 'a' } }), false)
+  assert.equal(externalPolicy.canReadClaim({ ...baseClaim, source: { kind: 'message', ref: 'ref:feishu/t/conversation/sec', version: '1', anchor: 'a' } }), false)
+  assert.equal(externalPolicy.canReadClaim({ ...baseClaim, source: { kind: 'message', ref: 'ref:feishu/t/conversation/unk', version: '1', anchor: 'a' } }), false)
+  assert.equal(externalPolicy.canReadClaim({ ...baseClaim, source: { kind: 'message', ref: 'ref:feishu/t/conversation/norm', version: '1', anchor: 'a' } }), true)
+
+  // Structured EADDRINUSE diagnostics.
+  const blocker = createServer()
+  await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>(resolve => blocker.close(() => resolve())))
+  const addr = blocker.address()
+  assert.ok(addr && typeof addr !== 'string')
+  const portBusyDaemon = createSuperAgentDaemon({
+    config: { stateDir: tmp, apiPort: addr.port },
+    connectors: {},
+    token: 'test-token-1234567890',
+  })
+  await assert.rejects(
+    () => portBusyDaemon.start(),
+    (err: unknown) => err instanceof DaemonStartupError && err.code === 'EADDRINUSE' && err.diagnostics.port === addr.port,
+  )
+})
+
+it('reads workspace source files safely with path confinement and supports mock lark-cli write transport', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'workspace-source-'))
+  try {
+    const ws = join(tmp, 'workspace')
+    mkdirSync(ws, { recursive: true })
+    const docPath = join(ws, 'release-note.md')
+    writeFileSync(docPath, 'status: closed\nowner: owner_test\n')
+
+    const clock = new VirtualClock('2026-12-05T10:00:00.000Z')
+    const reader = createWorkspaceSourceReader({ owner: 'owner_test', allowedRoots: [ws], clock })
+
+    const snap = await reader({
+      id: 'w1',
+      owner: 'owner_test',
+      project: 'P',
+      entity: 'ref:aiu/local/entity/doc-1',
+      subject: 'release',
+      goalRef: 'workspace:release-note.md',
+      predicate: { kind: 'elapsed', anchor: 'start' },
+      requires: {},
+    }, clock.now().getTime())
+    assert.ok(snap)
+    assert.equal(snap.closed, true)
+    assert.equal(snap.measures.status, 'closed')
+
+    // Reject path traversal outside allowedRoots.
+    const traversal = await reader({
+      id: 'w2',
+      owner: 'owner_test',
+      project: 'P',
+      entity: 'ref:aiu/local/entity/doc-2',
+      subject: 'release',
+      goalRef: 'workspace:../outside.md',
+      predicate: { kind: 'elapsed', anchor: 'start' },
+      requires: {},
+    }, clock.now().getTime())
+    assert.equal(traversal, null)
+
+    // Mock lark-cli write transport & fallback client (no real network calls).
+    const invoked: Array<{ cmd: string, args: readonly string[] }> = []
+    const writeTransport = createLarkCliWriteTransport({
+      profile: 'work',
+      ownerId: 'ou_owner',
+      runner: async (cmd, args) => {
+        invoked.push({ cmd, args })
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { message_id: 'om_sent_1' } }), stderr: '' }
+      },
+      readRunner: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          identity: 'user',
+          data: { code: 0, data: { has_more: false, items: [{ message_id: 'om_sent_1', chat_id: 'oc_room_1', msg_type: 'text', create_time: '1764928800000', sender: { id: 'ou_owner', sender_type: 'user' }, body: { content: JSON.stringify({ text: 'hello' }) } }] } },
+        }),
+        stderr: '',
+      }),
+    })
+    const sent = await writeTransport.send('oc_room_1', { markdown: 'hello' }, { idempotencyKey: deriveFeishuIdempotencyKey('k1', 0) })
+    assert.equal(sent.messageId, 'om_sent_1')
+    assert.equal(invoked[0]?.cmd, 'lark-cli')
+    assert.ok(invoked[0]?.args.includes('--idempotency-key'))
+
+    const fb = createLarkCliFallbackClient({
+      profile: 'work',
+      ownerId: 'ou_owner',
+      readRunner: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          identity: 'user',
+          data: { code: 0, data: { has_more: false, items: [{ message_id: 'om_sent_1', chat_id: 'oc_room_1', msg_type: 'text', create_time: '1764928800000', sender: { id: 'ou_owner', sender_type: 'user' }, body: { content: JSON.stringify({ text: 'hello' }) } }] } },
+        }),
+        stderr: '',
+      }),
+    })
+    const recent = await fb.recentMessages('oc_room_1', 5)
+    assert.equal(recent[0]?.isSelf, true)
+    assert.equal(recent[0]?.text, 'hello')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+it('wires evaluateProactiveTrigger into createEngine card ingestion with burst coalescing', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'engine-proactive-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const clock = new VirtualClock('2026-12-05T03:00:00.000Z')
+  const tenant = 'demo'
+  const botRef = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: 'bot_1' })
+  const roomRef = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_ops' })
+  const ownerRef = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: 'owner_1' })
+  const msg = (id: string) => formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
+
+  const changes: Change[] = [
+    {
+      id: msg('c1'), kind: 'message.created', stream: roomRef, author: botRef, authorKind: 'bot', isSelf: false,
+      occurredAt: '2026-12-05T03:00:00.000Z',
+      content: { blocks: [{ type: 'card', title: '【高危风险】敏感凭证暴露 #1', fields: [], body: [], links: [] }] },
+    },
+    {
+      id: msg('c2'), kind: 'message.created', stream: roomRef, author: botRef, authorKind: 'bot', isSelf: false,
+      occurredAt: '2026-12-05T03:01:00.000Z',
+      content: { blocks: [{ type: 'card', title: '【高危风险】敏感凭证暴露 #2', fields: [], body: [], links: [] }] },
+    },
+  ]
+  const connector: UserSessionConnector = {
+    async me() { return { owner: ownerRef, grantVersion: 'v1' } },
+    async resolve(ref) { return ref },
+    async streams() { return { items: [roomRef], gaps: [] } },
+    async probe() { return { live: 'push', history: 'range', actions: {} } },
+    async status() { return { link: 'online' } },
+    async *watch() {},
+    async backfill() { return { items: changes, gaps: [] } },
+    async write() { return { state: 'unsupported' } },
+    async reconcile() { return { state: 'unknown' } },
+    async revoke() {},
+  }
+
+  const decisions: ProactiveDecision[] = []
+  const dbPath = join(folder, 'state.sqlite')
+  const engine = createEngine({
+    connectors: { test: connector },
+    capabilities: [],
+    clock,
+    dbPath,
+    apiPort: 0,
+    personalWorker: {
+      owner: 'owner_test',
+      policy: {
+        knowledgeEnabled: true,
+        settings: () => ({ version: 'v2', privateEnabled: true }),
+        canRead: () => true,
+        readSource: async () => null,
+      },
+      cardRouter: { tenant, defaultProject: 'P' },
+      proactivity: { burstCooldownMs: 600_000 },
+      onProactiveDecision: d => { decisions.push(d) },
+    },
+  })
+  await engine.start()
+  await engine.stop()
+
+  assert.equal(decisions.length, 2)
+  assert.equal(decisions[0]?.action, 'notify_now')
+  assert.equal(decisions[1]?.action, 'coalesced')
+
+  const store = new Store(dbPath)
+  try {
+    const cd = store.superAgent.checkAndRecordCooldown('owner_test', roomRef, 'probe', Date.parse('2026-12-05T03:02:00.000Z'), 600_000)
+    assert.equal(cd.emit, false)
+    assert.equal(cd.burstCount, 3)
+  } finally {
+    store.close()
+  }
 })

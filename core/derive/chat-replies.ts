@@ -1,9 +1,17 @@
 import type { Change,Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
-import type { ReplyBinding } from '../storage/reply-waits.ts'
+import {
+  classifyReplyEvent,
+  isImageOnlyReply,
+  type ReplyBinding,
+  type ReplyWaitOutcome,
+  type ReplyWaitStatus,
+} from '../storage/reply-waits.ts'
 import { businessEpoch } from '../storage/snoozes.ts'
 import { digest,line,type ChatItem,type ChatScope } from './chat-intake.ts'
+
+export { classifyReplyEvent, isImageOnlyReply, type ReplyWaitOutcome, type ReplyWaitStatus }
 
 type Room={key:string,scope:ChatScope,client:UserSessionConnector}
 type Access={version:string,kind:string}
@@ -71,24 +79,50 @@ export class ChatReplies {
     const c=this.candidates(room,access,item).get(b.anchor)
     return c && Object.entries(c.binding).every(([key,v])=>b[key as keyof ReplyBinding]===v)?c:null
   }
-  async reconcile(room:Room,access:Access,item:ChatItem,at:number,current:()=>boolean) {
-    if(item.data.state==='done')return
+  async reconcileWithOutcome(room:Room,access:Access,item:ChatItem,at:number,current:()=>boolean):Promise<{ok:boolean,status:ReplyWaitStatus,matched:Ref|null,unverifiedEvent:Ref|null}|undefined> {
+    if(item.data.state==='done')return undefined
     const owner=room.scope.owner,id=item.data.id,scope={scope:room.key,version:access.version,root:item.anchor,epoch:businessEpoch(item.data)}
     const wait=this.store.replies.current(owner,id,scope)
-    if(!wait)return
+    if(!wait)return undefined
     const c=this.candidate(room,access,item,wait.binding)
     let matched:Ref|null=null
+    let unverifiedEvent:Ref|null=null
+    let status:ReplyWaitStatus='waiting'
     if(c) {
-      const answers=this.store.replies.answers(c.binding,wait.head,wait.at,at)
-      if(answers.length) {
-        const visible=await this.confirmed(room,access,[...c.chain,...answers])
-        if(c.chain.every(e=>visible.has(e.id)))matched=answers.find(e=>visible.has(e.id))?.id ?? null
+      const evaluated=this.store.replies.evaluateAnswers(c.binding,wait.head,wait.at,at)
+      const candidates=[...evaluated.verified,...evaluated.unverified]
+      if(candidates.length) {
+        const visible=await this.confirmed(room,access,[...c.chain,...candidates])
+        if(c.chain.every(e=>visible.has(e.id))) {
+          matched=evaluated.verified.find(e=>visible.has(e.id))?.id ?? null
+          if(matched) {
+            status='verified'
+          } else {
+            unverifiedEvent=evaluated.unverified.find(e=>visible.has(e.id))?.id ?? null
+            if(unverifiedEvent) status='answered_unverified'
+          }
+        }
       }
     }
     const latest=this.store.replies.current(owner,id,scope)
-    if(!current() || latest?.requestId!==wait.requestId || latest.matched!==wait.matched)return false
-    this.store.transaction(()=>this.store.replies.confirm(owner,id,wait.requestId,matched,at))
-    return true
+    if(!current() || latest?.requestId!==wait.requestId || latest.matched!==wait.matched) {
+      return {ok:false,status,matched,unverifiedEvent}
+    }
+    const outcomeEvent=matched ?? unverifiedEvent
+    const outcomeReason=status==='verified'
+      ? '已核验到文字回复'
+      : status==='answered_unverified'
+        ? '收到纯图片/截图回复，内容待人工核验（未自动办结）'
+        : ''
+    this.store.transaction(()=>{
+      this.store.replies.confirm(owner,id,wait.requestId,matched,at)
+      this.store.replies.recordOutcome(owner,id,wait.requestId,status,outcomeEvent,outcomeReason,at)
+    })
+    return {ok:true,status,matched,unverifiedEvent}
+  }
+  async reconcile(room:Room,access:Access,item:ChatItem,at:number,current:()=>boolean) {
+    const res=await this.reconcileWithOutcome(room,access,item,at,current)
+    return res===undefined?undefined:res.ok
   }
   async evidence(room:Room,access:Access,item:ChatItem,seq:number,mayRead:(event:Change)=>boolean) {
     const proof=this.store.replies.proof(room.scope.owner,item.data.id,seq)

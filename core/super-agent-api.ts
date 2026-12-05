@@ -11,10 +11,10 @@ import type { Ref } from './domain.ts'
 import type { OutboundGate } from './outbound/gate.ts'
 import { handleOutboundRoute } from './outbound/http.ts'
 import type { PersonalAccess } from './personal-api.ts'
-import type { PersonalLedger } from './personal-ledger.ts'
+import { buildDeskView, type PersonalLedger } from './personal-ledger.ts'
 import { buildGradedDigest, type DigestSlot } from './proactivity/engine.ts'
 import type { Store } from './storage/store.ts'
-import type { FunnelTier, ReviewLearningRecord } from './storage/super-agent.ts'
+import type { FunnelTier, MemoryOrigin, ReviewLearningRecord } from './storage/super-agent.ts'
 
 const MAX_BODY_BYTES = 64 * 1024
 
@@ -36,6 +36,13 @@ const feedbackSchema = z.object({
   action: z.enum(['promote', 'dismiss', 'mute_stream', 'mute_sender', 'mute_template']),
 }).strict()
 
+const provenanceSchema = z.object({
+  source: z.enum(['owner_local', 'owner_ui', 'agent_run', 'im_inferred', 'mcp_tool', 'system_observation']).optional(),
+  untrusted: z.boolean().optional(),
+  sessionId: z.string().trim().max(128).optional(),
+  sourceRef: z.string().trim().max(256).optional(),
+}).strict()
+
 const memoryWriteSchema = z.object({
   section: z.enum(['user', 'soul', 'memory', 'fact']),
   project: z.string().trim().min(1).max(120).optional(),
@@ -43,6 +50,7 @@ const memoryWriteSchema = z.object({
   value: z.string().trim().min(1).max(2000),
   reason: z.string().trim().max(300).optional(),
   sourceRef: z.string().trim().max(256).optional(),
+  provenance: provenanceSchema.optional(),
 }).strict()
 
 const learningDecisionSchema = z.object({
@@ -55,11 +63,76 @@ const chiefAskSchema = z.object({
   maxTurns: z.number().int().min(1).max(16).optional(),
   timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
   maxTotalTokens: z.number().int().min(1_000).max(200_000).optional(),
+  provenance: provenanceSchema.optional(),
   history: z.array(z.object({
     role: z.enum(['user', 'assistant']),
     content: z.string().max(4000),
   }).strict()).max(20).optional(),
 }).strict()
+
+type ProvenanceContext = z.infer<typeof provenanceSchema>
+
+const TRUSTED_OWNER_SOURCES = new Set(['owner_local', 'owner_ui'])
+
+function headerValue(header: string | string[] | undefined): string | undefined {
+  if (typeof header === 'string') return header.trim()
+  if (Array.isArray(header) && header.length > 0) return header[0]?.trim()
+  return undefined
+}
+
+function resolveRequestProvenance(
+  req: IncomingMessage,
+  bodyProvenance?: ProvenanceContext,
+): { origin: MemoryOrigin, sourceLabel: string, untrusted: boolean, sourceRef?: string } {
+  const rawUntrustedHeader = headerValue(req.headers['x-aiu-untrusted'])?.toLowerCase()
+  const headerUntrusted = rawUntrustedHeader === '1' || rawUntrustedHeader === 'true'
+  const headerSource = headerValue(req.headers['x-aiu-source'])?.toLowerCase()
+  const agentSessionHeader = headerValue(req.headers['x-aiu-agent-session'])
+
+  let headerProv: ProvenanceContext | undefined
+  let headerProvMalformed = false
+  const rawProvHeader = headerValue(req.headers['x-aiu-provenance'])
+  if (rawProvHeader) {
+    try {
+      const parsed = provenanceSchema.safeParse(JSON.parse(rawProvHeader))
+      if (parsed.success) headerProv = parsed.data
+      else headerProvMalformed = true
+    } catch {
+      headerProvMalformed = true
+    }
+  }
+
+  const candidateSources = [
+    bodyProvenance?.source,
+    headerProv?.source,
+    headerSource,
+  ].filter((s): s is string => typeof s === 'string' && s.length > 0)
+
+  const nonOwnerSource = candidateSources.find(s => !TRUSTED_OWNER_SOURCES.has(s))
+  const untrusted =
+    headerUntrusted
+    || headerProvMalformed
+    || bodyProvenance?.untrusted === true
+    || headerProv?.untrusted === true
+    || Boolean(agentSessionHeader)
+    || Boolean(bodyProvenance?.sessionId)
+    || Boolean(headerProv?.sessionId)
+    || Boolean(nonOwnerSource)
+
+  const sourceLabel = nonOwnerSource ?? (untrusted ? 'untrusted' : (candidateSources[0] ?? 'owner_local'))
+  const origin: MemoryOrigin = !untrusted
+    ? 'owner_local'
+    : sourceLabel === 'system_observation'
+      ? 'system_observation'
+      : 'im_inferred'
+
+  return {
+    origin,
+    sourceLabel,
+    untrusted,
+    sourceRef: bodyProvenance?.sourceRef ?? headerProv?.sourceRef,
+  }
+}
 
 class ApiError extends Error {
   readonly status: number
@@ -124,7 +197,7 @@ function checkAuth(req: IncomingMessage, res: ServerResponse, access: PersonalAc
   return true
 }
 
-const OWNED_RESOURCES = new Set(['funnel', 'mutes', 'observe', 'chief', 'memory', 'learnings', 'digest'])
+const OWNED_RESOURCES = new Set(['desk', 'funnel', 'mutes', 'observe', 'chief', 'memory', 'learnings', 'digest'])
 
 export async function handleSuperAgentRoute(
   req: IncomingMessage,
@@ -135,7 +208,16 @@ export async function handleSuperAgentRoute(
   deps: SuperAgentApiDeps,
 ): Promise<boolean> {
   if (path[1] !== 'api') return false
-  if (deps.outboundGate && (path[2] === 'drafts' || path[2] === 'intents' || path[2] === 'stop')) {
+  if (
+    deps.outboundGate
+    && (
+      path[2] === 'drafts'
+      || path[2] === 'intents'
+      || path[2] === 'stop'
+      || path[2] === 'send-modes'
+      || path[2] === 'outbound'
+    )
+  ) {
     return handleOutboundRoute(req, res, path, deps.outboundGate, access ? { owner: access.owner, token: access.token } : undefined)
   }
   const resource = path[2]
@@ -168,6 +250,42 @@ export async function handleSuperAgentRoute(
   }
 
   try {
+    if (resource === 'desk') {
+      if (path.length !== 3) { respond(res, 404, { error: 'Not found' }); return true }
+      if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+      if (deps.ledger) {
+        respond(res, 200, deps.ledger.readDesk(owner, now))
+        return true
+      }
+      const midnight = new Date(now)
+      midnight.setHours(0, 0, 0, 0)
+      const raw = deps.store.ledger(midnight.toISOString())
+      const obs = [...raw.pending_me, ...raw.waiting_other, ...raw.done_today, ...raw.life]
+      const cands = deps.store.superAgent.listCandidates(owner).filter(c =>
+        (c.state === 'open' || c.state === 'promoted')
+        && !deps.store.superAgent.isMuted(owner, {
+          stream: c.stream,
+          ...(c.sender ? { sender: c.sender } : {}),
+          ...(c.template ? { template: c.template } : {}),
+        }),
+      )
+      const stats = deps.store.superAgent.observeStats(owner)
+      const funnel = buildFunnelView(obs, cands, nowMs, stats.sensitivityBlocked)
+      const desk = buildDeskView(deps.store, owner, {
+        groups: {
+          snoozed: [],
+          pending_me: raw.pending_me.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
+          waiting_other: raw.waiting_other.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
+          done_today: raw.done_today.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
+          life: raw.life.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
+        },
+        ignored: [],
+        funnel: funnel as unknown as Parameters<typeof buildDeskView>[2]['funnel'],
+      })
+      respond(res, 200, desk)
+      return true
+    }
+
     if (resource === 'funnel') {
       if (path.length === 3) {
         if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
@@ -251,15 +369,20 @@ export async function handleSuperAgentRoute(
       if (path.length === 3 && req.method === 'POST') {
         const parsed = memoryWriteSchema.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid memory payload')
+        const prov = resolveRequestProvenance(req, parsed.data.provenance)
         const resWrite = deps.store.superAgent.writeMemory({
           owner,
           section: parsed.data.section,
           project: parsed.data.project,
           key: parsed.data.key,
           value: parsed.data.value,
-          reason: parsed.data.reason,
-          sourceRef: parsed.data.sourceRef ?? 'owner:http',
-          origin: 'owner_local',
+          reason: parsed.data.reason ?? (
+            prov.origin !== 'owner_local'
+              ? `来自 ${prov.sourceLabel} 的记忆提议（经反注入隔离，需本人确认后生效）`
+              : undefined
+          ),
+          sourceRef: parsed.data.sourceRef ?? prov.sourceRef ?? `${prov.sourceLabel}:http`,
+          origin: prov.origin,
           at: nowMs,
         })
         respond(res, 200, resWrite)
@@ -323,6 +446,7 @@ export async function handleSuperAgentRoute(
         }
         const parsed = chiefAskSchema.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid Chief ask payload')
+        const prov = resolveRequestProvenance(req, parsed.data.provenance)
         const answer = await deps.chief.ask(
           {
             question: parsed.data.question,
@@ -338,7 +462,7 @@ export async function handleSuperAgentRoute(
             owner,
             store: deps.store,
             clock: deps.clock,
-            origin: 'owner_local',
+            origin: prov.origin,
             ledger: deps.ledger,
             caps: deps.caps,
             outboundGate: deps.outboundGate,

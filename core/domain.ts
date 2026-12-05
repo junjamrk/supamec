@@ -171,6 +171,28 @@ export const opSchema = z.discriminatedUnion('kind', [
 ])
 export type Op = z.infer<typeof opSchema>
 export const outboundStates = ['draft', 'approved', 'submitted', 'confirmed', 'unknown', 'denied', 'unsupported'] as const
+export const redLineCodes = [
+  'sensitive_disclosure',
+  'business_write',
+  'git_push_or_mr',
+  'first_contact',
+  'commitment',
+  'large_audience',
+] as const
+export const redLineCodeSchema = z.enum(redLineCodes)
+export type RedLineCode = z.infer<typeof redLineCodeSchema>
+export const initiatives = ['strict', 'normal', 'proactive'] as const
+export const initiativeSchema = z.enum(initiatives)
+export type Initiative = z.infer<typeof initiativeSchema>
+export const sendModes = ['strict', 'default', 'auto-60s', 'auto-silent'] as const
+export const sendModeSchema = z.enum(sendModes)
+export type SendMode = z.infer<typeof sendModeSchema>
+export const sendChannels = ['lark_cli_auto', 'larkx_manual', 'larkx_auto_risk'] as const
+export const sendChannelSchema = z.enum(sendChannels)
+export type SendChannel = z.infer<typeof sendChannelSchema>
+export const replyWaitStatuses = ['waiting', 'answered', 'answered_unverified', 'expired'] as const
+export const replyWaitStatusSchema = z.enum(replyWaitStatuses)
+export type ReplyWaitStatus = z.infer<typeof replyWaitStatusSchema>
 export const outboundIntentSchema = z.object({
   idempotencyKey: z.string().min(1), target: streamSchema, op: opSchema, grant: z.string(), state: z.enum(outboundStates),
   occurredAt: instantSchema, receipt: refSchema.optional(), deeplink: z.string().optional(),

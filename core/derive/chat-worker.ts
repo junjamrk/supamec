@@ -6,11 +6,12 @@ import { CrossRoomChats,sameProject,type ChatLane,type ChatAccess,type CrossEven
 import { ChatReplies } from './chat-replies.ts'
 import { CorrectionError } from '../knowledge/correction.ts'
 import { withdrawal } from '../storage/message-context.ts'
-import type { Clock,ModelPort,UserSessionConnector } from '../ports.ts'
+import type { Clock,ModelPort,ModelRequest,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { ReplyBinding } from '../storage/reply-waits.ts'
 import type { SavedChatSignal } from '../storage/chat-intake.ts'
-import { accepted,chatEntity,chatPromptVersion,digest,intakeEligibility,line,requestOf,transition,type ChatItem,type ChatLine,type ChatScope,type ChatVerdict } from './chat-intake.ts'
+import { accepted,chatEntity,chatPromptVersion,digest,intakeEligibility,line,loadIntakeMemoryContext,requestOf,transition,type ChatItem,type ChatLine,type ChatScope,type ChatVerdict } from './chat-intake.ts'
+import { CHAT_FALLBACK_TITLE,degradeChatTitle,validateVerdict } from '../contract/validate.ts'
 import { ModelFailure } from '../model/structured.ts'
 import { ruleItem } from '../rules/facts.ts'
 
@@ -24,9 +25,69 @@ export interface ChatBatchErrorEvent {
 }
 export interface ChatIntakeConfig {
   scopes: ChatScope[]
-  model: ModelPort
+  model?: ModelPort
+  triageModel?: ModelPort
+  deterministicFallback?: boolean
+  workBrainDir?: string
   maxBatchRetries?: number
   onBatchError?: (event: ChatBatchErrorEvent) => void
+}
+
+const OFFLINE_REQUEST_RE = /(?:帮我|帮忙|麻烦|需要你|请.{0,20}(?:帮|确认|核对|审批|看|处理|评审|填)|回复一下|发我|给我|尽快|please|could you|can you|review|approve|check)/iu
+const OFFLINE_COMMIT_RE = /(?:我来|我今天|我明天|我下午|下班前|搞定|发你|给你|同步给你|处理完|will do|i'll|i will)/iu
+const OFFLINE_WAIT_RE = /(?:等.{0,8}回复|确认一下|麻烦看下|please check|let me know|waiting on)/iu
+
+/**
+ * Deterministic offline triage fallback used when `triageModel` is unconfigured, offline, or missing an auth token.
+ * Produces verbatim-grounded quotes and `degradeChatTitle`-safe summaries routed conservatively at `low` confidence.
+ */
+export function createDeterministicTriageModel(): ModelPort {
+  return {
+    model: 'deterministic-offline-triage-v1',
+    async generate<T>(req: ModelRequest<T>): Promise<T> {
+      let parsed: { new?: ChatLine[] } = {}
+      try {
+        parsed = JSON.parse(req.context) as { new?: ChatLine[] }
+      } catch {
+        parsed = {}
+      }
+      const items: ChatVerdict[] = []
+      for (const l of parsed.new ?? []) {
+        const text = l.text.trim()
+        if (!text) continue
+        let kind: ChatVerdict['kind'] = 'none'
+        if (!l.own && OFFLINE_REQUEST_RE.test(text)) {
+          kind = 'request'
+        } else if (l.own && OFFLINE_COMMIT_RE.test(text)) {
+          kind = 'commitment'
+        } else if (l.own && OFFLINE_WAIT_RE.test(text)) {
+          kind = 'waiting'
+        }
+        if (kind === 'none') continue
+        const safeTitle = degradeChatTitle(text, l.id).verdict.conclusion
+        items.push({
+          kind,
+          anchor: l.id,
+          refersTo: null,
+          summary: safeTitle.slice(0, 80),
+          quote: text.slice(0, 240),
+          counterparty: l.own ? (l.mentions[0] ?? null) : l.author,
+          dueAt: null,
+          confidence: 'low',
+          urgency: 'soon',
+          reason: '离线确定性规则兜底分类',
+        })
+      }
+      return req.output.parse({ items })
+    },
+  }
+}
+
+function isOfflineOrTokenFailure(error: unknown): boolean {
+  if (error instanceof ModelFailure && error.kind === 'transport') return true
+  if (!(error instanceof Error)) return false
+  if (error.name === 'GatewayBudgetError') return true
+  return /offline|no.?token|missing.?token|api.?key|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/iu.test(error.message)
 }
 type Lane=ChatLane
 type Access=ChatAccess
@@ -38,6 +99,8 @@ export class ChatWorker {
   private store:Store
   private clock:Clock
   private model:ModelPort
+  private deterministicFallback:boolean
+  private workBrainDir?:string
   private lanes:Lane[]
   private versions=new Map<string,string>()
   private cross:CrossRoomChats
@@ -53,7 +116,9 @@ export class ChatWorker {
     available:(l:Lane,version:string,from:string)=>boolean) {
     this.available=available
     this.replies=new ChatReplies(store)
-    this.store=store;this.clock=clock;this.model=config.model
+    this.store=store;this.clock=clock;this.model=config.triageModel ?? config.model ?? createDeterministicTriageModel()
+    this.deterministicFallback=config.deterministicFallback ?? true
+    this.workBrainDir=config.workBrainDir
     this.maxBatchRetries=Math.max(1,Math.floor(config.maxBatchRetries ?? 3))
     this.onBatchError=config.onBatchError
     this.lanes=config.scopes.map(scope=>{
@@ -507,16 +572,20 @@ export class ChatWorker {
         }
       })
     }
+    const memoryCtx=loadIntakeMemoryContext(this.store,l.scope,fresh,{workBrainDir:this.workBrainDir})
+    const effectiveScope:ChatScope=memoryCtx.ownerAliases.length
+      ? {...l.scope,aliases:unique([...l.scope.aliases,...memoryCtx.ownerAliases])}
+      : l.scope
     const selected:ChatLine[]=[]
     const mutedLines:ChatLine[]=[]
     for(const m of fresh){
       if(linkedAnchors.has(m.id))continue
-      if(this.store.superAgent.isMuted(l.scope.owner,{stream:l.scope.stream,sender:m.author})){
+      if(this.store.superAgent.isMuted(effectiveScope.owner,{stream:effectiveScope.stream,sender:m.author})){
         mutedLines.push(m)
         continue
       }
-      const elig=intakeEligibility(m,l.scope,access.kind,all)
-      if(elig==='direct' || elig==='broadcast' || (l.scope.wideIntake===true && (elig==='ambient_mention' || elig==='unaddressed'))){
+      const elig=intakeEligibility(m,effectiveScope,access.kind,all,memoryCtx)
+      if(elig==='direct' || elig==='broadcast' || (effectiveScope.wideIntake===true && (elig==='ambient_mention' || elig==='unaddressed'))){
         selected.push(m)
       }
     }
@@ -524,8 +593,8 @@ export class ChatWorker {
       const nowMs=this.clock.now().getTime()
       for(const m of mutedLines){
         this.store.superAgent.recordObserve({
-          owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:m.id,kind:'muted',
-          tier:'L0',confidence:'high',urgency:'fyi',wouldNotify:false,sensitivity:l.scope.sensitivity,
+          owner:effectiveScope.owner,project:effectiveScope.project,stream:effectiveScope.stream,anchor:m.id,kind:'muted',
+          tier:'L0',confidence:'high',urgency:'fyi',wouldNotify:false,sensitivity:effectiveScope.sensitivity,
           sensitivityBlocked:false,passthrough:false,summary:'',quote:m.text.slice(0,120),
           reason:'已命中快速静音规则',dueAt:null,entityKey:null,model:'',promptVersion:chatPromptVersion,
           occurredAt:m.at,recordedAt:nowMs,
@@ -536,8 +605,9 @@ export class ChatWorker {
       const open=[...(await this.projected(l,access,undefined,selected[0]!.at)).values()].filter(i=>i.data.state!=='done')
       const context=contextIds.flatMap(id=>past.has(id)?[past.get(id)!]:[])
       // Additional verified parents and thread membership authorize inclusion. Only the ten context lines reach the model.
-      const req=requestOf(l.scope,access.kind,selected,context,open,all)
+      const req=requestOf(effectiveScope,access.kind,selected,context,open,all,memoryCtx)
       let output:{items:ChatVerdict[]}
+      let modelUsed=this.model.model
       try {
         output=await this.model.generate(req)
       } catch(error) {
@@ -545,28 +615,43 @@ export class ChatWorker {
           const nowMs=this.clock.now().getTime()
           for(const m of selected){
             this.store.superAgent.recordObserve({
-              owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:m.id,kind:'sensitivity_blocked',
-              tier:'L0',confidence:'low',urgency:'fyi',wouldNotify:false,sensitivity:l.scope.sensitivity,
+              owner:effectiveScope.owner,project:effectiveScope.project,stream:effectiveScope.stream,anchor:m.id,kind:'sensitivity_blocked',
+              tier:'L0',confidence:'low',urgency:'fyi',wouldNotify:false,sensitivity:effectiveScope.sensitivity,
               sensitivityBlocked:true,passthrough:false,summary:'',quote:'',
-              reason:`敏感度 ${l.scope.sensitivity} 被模型路由策略拦截（需 firstParty 模型）`,
+              reason:`敏感度 ${effectiveScope.sensitivity} 被模型路由策略拦截（需 firstParty 模型）`,
               dueAt:null,entityKey:null,model:this.model.model,promptVersion:chatPromptVersion,
               occurredAt:m.at,recordedAt:nowMs,
             })
           }
+          throw error
         }
-        throw error
+        if(!this.deterministicFallback || !isOfflineOrTokenFailure(error))throw error
+        const fallback=createDeterministicTriageModel()
+        output=await fallback.generate(req)
+        modelUsed=fallback.model
       }
       const used=unique([...all.keys(),...open.flatMap(i=>i.data.evidence.map(e=>e.ref as Ref))])
       const current=await this.lines(l,used,access)
       if(this.stopped || used.some(id=>!current.has(id)))throw Error('Chat evidence changed')
-      const signals=accepted(l.scope,version,this.model.model,access.kind,selected,[...past.values()],open,output.items)
+      const signals=accepted(effectiveScope,version,modelUsed,access.kind,selected,[...past.values()],open,output.items,undefined,memoryCtx)
       const roots=new Map(open.map(i=>[i.data.id,i.anchor]))
       const savedAnchors=new Set<Ref>()
       const nowMs=this.clock.now().getTime()
       this.store.transaction(()=>{
         for(const s of signals) {
           const source=current.get(s.anchor)!,root=roots.get(s.item) ?? s.anchor
-          const elig=intakeEligibility(source,l.scope,access.kind,current)
+          const verdictCtx={now:new Date(nowMs),allowedEvents:new Set<string>([s.anchor]),entities:new Map()}
+          const validated=validateVerdict({conclusion:s.summary,evidence:{events:[s.anchor],entities:[]}},verdictCtx)
+          if(!validated.ok){
+            const degraded=degradeChatTitle(source.text,s.anchor)
+            const recheck=validateVerdict(degraded.verdict,verdictCtx)
+            s.summary=recheck.ok?degraded.verdict.conclusion:CHAT_FALLBACK_TITLE
+            if(validated.violations.some(v=>v.code==='ungrounded_state')){
+              s.confidence='low'
+              if(s.kind!=='resolution')s.tier='L3'
+            }
+          }
+          const elig=intakeEligibility(source,effectiveScope,access.kind,current,memoryCtx)
           const tier=s.tier ?? (s.kind==='resolution'?'L0':'L2')
           const confidence=s.confidence ?? 'high'
           const urgency=s.urgency ?? 'soon'

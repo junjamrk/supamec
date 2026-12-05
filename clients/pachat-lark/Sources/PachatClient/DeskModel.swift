@@ -257,6 +257,84 @@ struct DeskPendingUndo: Equatable {
   let isWal: Bool
 }
 
+public struct DeskRedLineHit: Decodable, Equatable, Sendable {
+  public let code: String
+  public let reason: String
+  public let refs: [String]
+
+  public init(code: String, reason: String, refs: [String] = []) {
+    self.code = code
+    self.reason = reason
+    self.refs = refs
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case code, reason, refs
+  }
+
+  public init(from decoder: Decoder) throws {
+    if let single = try? decoder.singleValueContainer(), let codeStr = try? single.decode(String.self) {
+      self.code = codeStr
+      self.reason = codeStr
+      self.refs = []
+      return
+    }
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.code = try container.decode(String.self, forKey: .code)
+    self.reason = (try? container.decode(String.self, forKey: .reason)) ?? self.code
+    self.refs = (try? container.decode([String].self, forKey: .refs)) ?? []
+  }
+}
+
+public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
+  public var id: String { idempotencyKey }
+  public let episodeId: String
+  public let idempotencyKey: String
+  public let draftRevision: Int
+  public let knowledgeRevisions: [String]
+  public let audience: [String]
+  public let grantVersion: String
+  public let expectedContextRev: Int
+  public let targetLabel: String
+  public let text: String
+  public let redLines: [DeskRedLineHit]
+}
+
+struct DeskOutboundMetadata {
+  let targetRef: String
+  let targetKind: String
+  let op: [String: Any]
+  let audience: [String]
+  let knowledgeRevisions: [String]
+}
+
+private struct DeskHealthResponse: Decodable {
+  let ok: Bool
+}
+
+private struct DeskDraftResponse: Decodable {
+  struct Intent: Decodable {
+    let idempotencyKey: String
+    let draftRevision: Int?
+    let state: String?
+    let redLines: [DeskRedLineHit]?
+  }
+  let intent: Intent?
+  let idempotencyKey: String?
+  let redLines: [DeskRedLineHit]?
+}
+
+private struct DeskApproveResponse: Decodable {
+  struct Intent: Decodable {
+    let idempotencyKey: String?
+    let state: String?
+  }
+  let intent: Intent?
+  let state: String?
+  let receipt: String?
+  let deeplink: String?
+}
+
 struct DeskOverlay {
   var frozen = false
   var jobs: [String: DeskWorkerJob] = [:]
@@ -819,6 +897,123 @@ enum DeskProjection {
       return .init(headline: "建议先办 \(short)", body: body, batchIds: Array(batch))
     }
   }
+
+  static func isValidRef(_ raw: String, kind: String? = nil) -> Bool {
+    let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count == 4, parts[0].hasPrefix("ref:"), parts[0].count > 4, !parts[1].isEmpty, !parts[3].isEmpty else {
+      return false
+    }
+    if parts.contains(where: { $0.contains(where: { $0.isWhitespace }) }) { return false }
+    let refKind = String(parts[2])
+    if let kind { return refKind == kind }
+    return ["conversation", "message", "participant", "entity"].contains(refKind)
+  }
+
+  static func refComponents(_ raw: String) -> (platform: String, tenant: String, kind: String, nativeId: String)? {
+    guard isValidRef(raw) else { return nil }
+    let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+    let platform = String(parts[0].dropFirst(4))
+    return (platform, String(parts[1]), String(parts[2]), String(parts[3]))
+  }
+
+  static func toParticipantRef(_ raw: String, platform: String = "feishu", tenant: String = "local") -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if isValidRef(trimmed, kind: "participant") { return trimmed }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+    let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    guard !encoded.isEmpty else { return nil }
+    return "ref:\(platform)/\(tenant)/participant/\(encoded)"
+  }
+
+  static func outboundMetadata(for ep: DeskEpisode, proposal: RuleProposal?) -> DeskOutboundMetadata {
+    let sanitizedId = ep.primary.id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+    let convLeaf = proposal?.conditions.first(where: { $0.leaf.field == "conversation" })
+    let convLeafRef: String? = {
+      guard let leaf = convLeaf, case .one(let value) = leaf.leaf.value, isValidRef(value, kind: "conversation") else { return nil }
+      return value
+    }()
+    let sourceNameConvRef = ep.primary.sourceNames?.keys.sorted().first(where: { isValidRef($0, kind: "conversation") })
+    let entityConvRef = ep.primary.entityKey.flatMap { isValidRef($0, kind: "conversation") ? $0 : nil }
+    let targetRef = entityConvRef ?? convLeafRef ?? sourceNameConvRef ?? "ref:feishu/local/conversation/\(sanitizedId.isEmpty ? "unknown" : sanitizedId)"
+    let targetParts = refComponents(targetRef)
+    let platform = targetParts?.platform ?? "feishu"
+    let tenant = targetParts?.tenant ?? "local"
+
+    let participantKeysFromSourceNames = (ep.primary.sourceNames?.keys.sorted() ?? []).filter {
+      isValidRef($0, kind: "participant") && $0 != ep.primary.owner
+    }
+    let convLabelLower = (convLeaf?.label ?? "").lowercased()
+    let targetNativeLower = (targetParts?.nativeId ?? "").lowercased()
+    let targetKind: String
+    if convLabelLower.contains("topic") || convLabelLower.contains("thread") || convLabelLower.contains("话题")
+      || targetNativeLower.contains("topic") || targetNativeLower.contains("thread") {
+      targetKind = "topic"
+    } else if (convLabelLower.contains("group") || convLabelLower.contains("群"))
+      && !convLabelLower.contains("单聊") && !convLabelLower.contains("私聊") {
+      targetKind = "group"
+    } else if targetNativeLower.contains("group") || targetNativeLower.hasPrefix("oc_grp") {
+      targetKind = "group"
+    } else if participantKeysFromSourceNames.count > 1 {
+      targetKind = "group"
+    } else if ep.systemOfRecord == "codebase-mr" || ep.systemOfRecord == "lark-approval"
+      || ep.title.contains("群") || ep.person.contains("群") || ep.person == "评审同事" || ep.person == "研发协作" {
+      targetKind = "group"
+    } else {
+      targetKind = "dm"
+    }
+
+    let text = ep.plainDraftText
+    let wikiMsgRef = ep.wiki.compactMap(\.messageRef).first(where: { isValidRef($0, kind: "message") })
+    let historyMsgRef = ep.primary.history.reversed()
+      .flatMap { $0.evidence ?? [] }
+      .map(\.ref)
+      .first(where: { isValidRef($0, kind: "message") })
+    let replyMessageRef = wikiMsgRef ?? historyMsgRef
+    let op: [String: Any]
+    if let replyMessageRef {
+      op = ["kind": "reply", "text": text, "target": replyMessageRef]
+    } else {
+      op = ["kind": "send", "text": text]
+    }
+
+    var audienceSet = Set<String>()
+    if let cpLeaf = proposal?.conditions.first(where: { $0.leaf.field == "counterparty" }) {
+      switch cpLeaf.leaf.value {
+      case .one(let v):
+        if let ref = toParticipantRef(v, platform: platform, tenant: tenant) { audienceSet.insert(ref) }
+      case .many(let arr):
+        for v in arr {
+          if let ref = toParticipantRef(v, platform: platform, tenant: tenant) { audienceSet.insert(ref) }
+        }
+      }
+    }
+    for key in participantKeysFromSourceNames {
+      audienceSet.insert(key)
+    }
+    if let waitingFor = ep.primary.waitingFor,
+       let ref = toParticipantRef(waitingFor, platform: platform, tenant: tenant) {
+      audienceSet.insert(ref)
+    }
+    if audienceSet.isEmpty {
+      let fallbackName = ep.person.trimmingCharacters(in: .whitespacesAndNewlines)
+      let fallback = fallbackName.isEmpty ? ep.primary.id : fallbackName
+      if let ref = toParticipantRef(fallback, platform: platform, tenant: tenant) {
+        audienceSet.insert(ref)
+      }
+    }
+    let audience = audienceSet.sorted()
+
+    let knowledgeRevisions: [String] = ep.knowledge.map { ["\($0.id)@\($0.revision)"] } ?? []
+
+    return DeskOutboundMetadata(
+      targetRef: targetRef,
+      targetKind: targetKind,
+      op: op,
+      audience: audience,
+      knowledgeRevisions: knowledgeRevisions
+    )
+  }
 }
 
 @MainActor
@@ -858,6 +1053,8 @@ public final class DeskStore: ObservableObject {
   @Published private(set) var ownerMemory: [SuperAgentMemoryRecord] = []
   @Published private(set) var latestDigest: SuperAgentDigest?
   @Published private(set) var chiefThinking = false
+  @Published public private(set) var coreApiReady = false
+  @Published public private(set) var pendingRedLineApproval: DeskPendingRedLineApproval?
   @Published public var superAgentToast: String?
   public var funnelL1Count: Int { funnelPage?.counts.L1 ?? 0 }
   public var funnelTotalCount: Int {
@@ -896,7 +1093,7 @@ public final class DeskStore: ObservableObject {
     return ("待命（阶段 1 模拟）", false)
   }
 
-  init(client: CoreReadClient, inbox: CoreInbox) {
+  init(client: CoreReadClient, inbox: CoreInbox? = nil) {
     self.api = client
     self.inbox = inbox
   }
@@ -955,6 +1152,7 @@ public final class DeskStore: ObservableObject {
       briefings = briefPage?.windows ?? []
       rawPendingCount = page.pending_me.count
       verificationIncomplete = page.verificationIncomplete == true
+      coreApiReady = true
       errorMessage = nil
       reproject()
       syncSuperAgentStaleness()
@@ -1233,66 +1431,188 @@ public final class DeskStore: ObservableObject {
 
   func startApproveBuffer(for ep: DeskEpisode) {
     guard !overlay.frozen, ep.status == .pending, ep.staleReason == nil else { return }
-    let key = UUID().uuidString.lowercased()
-    let text = ep.plainDraftText
-    let targetLabel = ep.targetLabel
-    let epId = ep.id
-    let epProject = ep.project
-    let epPrimaryId = ep.primary.id
-    let epEntityKey = ep.primary.entityKey
-    let boundRev = overlay.contextRevs[epId] ?? 1
-    let useCoreOutbound = funnelPage != nil
     startUndo(text: "准备登记 WAL（\(ep.person)）", isWal: true, commit: { [weak self] in
-      guard let self, !self.overlay.frozen, self.overlay.staleReasons[epId] == nil else { return }
-      var recordedKey = key
-      if useCoreOutbound {
-        let targetRef = epEntityKey?.hasPrefix("ref:") == true && epEntityKey?.contains("/conversation/") == true
-          ? epEntityKey!
-          : "ref:feishu/local/conversation/\(epPrimaryId.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression))"
-        let draftPayload: [String: Any] = [
-          "project": epProject.isEmpty ? "default" : epProject,
-          "sourceRef": epPrimaryId,
-          "target": targetRef,
-          "targetKind": "dm",
-          "op": ["kind": "message.send", "target": targetRef, "text": text],
-          "knowledgeRevisions": [] as [String],
-          "audience": [] as [String],
-          "grantVersion": "pachat-mac-v2",
-          "actionKind": "message",
-          "contextScopeKey": targetRef,
-          "contextRev": boundRev,
-        ]
-        if let body = try? JSONSerialization.data(withJSONObject: draftPayload) {
-          do {
-            let draft: SuperAgentDraftRecord = try await self.api.request(["api", "drafts"], body: body, acceptCreated: true)
-            if let k = draft.intent?.idempotencyKey ?? draft.idempotencyKey {
-              recordedKey = k
-              let approvePayload: [String: Any] = [
-                "draftRevision": draft.intent?.draftRevision ?? 1,
-                "knowledgeRevisions": [] as [String],
-                "audience": [] as [String],
-                "grantVersion": "pachat-mac-v2",
-                "expectedContextRev": boundRev,
-                "acknowledgedRedLines": true,
-              ]
-              if let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) {
-                let _: SuperAgentGenericAck = try await self.api.request(["api", "intents", k, "approve"], body: aBody)
-              }
-            }
-          } catch CoreReadError.badStatus(409) {
-            self.overlay.staleReasons[epId] = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
-            self.reproject()
-            return
-          } catch {
-            // Older Core or read-only host without outbound connector falls back to local WAL receipt.
-          }
-        }
-      }
-      let receipt = DeskWalReceipt(id: "wal_\(UUID().uuidString.prefix(8))", idempotencyKey: recordedKey, episodeId: epId, targetLabel: targetLabel, text: text, recordedAt: Date())
-      self.overlay.walReceipts.insert(receipt, at: 0)
-      self.shieldOpen = true
-      self.reproject()
+      guard let self else { return }
+      await self.submitOutbound(for: ep)
     }, cancel: {})
+  }
+
+  public func dismissPendingRedLineApproval() {
+    pendingRedLineApproval = nil
+  }
+
+  public func confirmPendingRedLineApproval() async {
+    guard let pending = pendingRedLineApproval else { return }
+    guard !overlay.frozen, overlay.staleReasons[pending.episodeId] == nil else { return }
+    let approvePayload: [String: Any] = [
+      "draftRevision": pending.draftRevision,
+      "knowledgeRevisions": pending.knowledgeRevisions,
+      "audience": pending.audience,
+      "grantVersion": pending.grantVersion,
+      "expectedContextRev": pending.expectedContextRev,
+      "acknowledgedRedLines": true,
+    ]
+    guard let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) else {
+      let msg = "外发签发失败：无法序列化红线确认请求。"
+      errorMessage = msg
+      superAgentToast = msg
+      return
+    }
+    do {
+      let _: DeskApproveResponse = try await api.request(["api", "intents", pending.idempotencyKey, "approve"], body: aBody)
+      pendingRedLineApproval = nil
+      let receipt = DeskWalReceipt(
+        id: "wal_\(UUID().uuidString.prefix(8))",
+        idempotencyKey: pending.idempotencyKey,
+        episodeId: pending.episodeId,
+        targetLabel: pending.targetLabel,
+        text: pending.text,
+        recordedAt: Date()
+      )
+      overlay.walReceipts.insert(receipt, at: 0)
+      shieldOpen = true
+      errorMessage = nil
+      superAgentToast = "已确认红线并完成签发"
+      reproject()
+    } catch CoreReadError.badStatus(409) {
+      pendingRedLineApproval = nil
+      let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
+      overlay.staleReasons[pending.episodeId] = msg
+      errorMessage = msg
+      superAgentToast = "签发被拦截（409 stale_approval）"
+      reproject()
+    } catch {
+      let msg = "红线确认签发失败：\(error.localizedDescription)"
+      errorMessage = msg
+      superAgentToast = msg
+    }
+  }
+
+  func submitOutbound(for ep: DeskEpisode) async {
+    let epId = ep.id
+    guard !overlay.frozen, overlay.staleReasons[epId] == nil else { return }
+
+    // Govern Core outbound strictly by Core API readiness (endpoint / /api/health), NEVER funnelPage != nil.
+    if !coreApiReady {
+      do {
+        let health: DeskHealthResponse = try await api.request(["api", "health"])
+        guard health.ok else {
+          let msg = "外发失败：本机 Core 健康检查未通过。"
+          errorMessage = msg
+          superAgentToast = msg
+          reproject()
+          return
+        }
+        coreApiReady = true
+      } catch {
+        let msg = "外发失败：本机 Core 未就绪（\(error.localizedDescription)）。"
+        errorMessage = msg
+        superAgentToast = msg
+        reproject()
+        return
+      }
+    }
+
+    let text = ep.plainDraftText
+    let boundRev = overlay.contextRevs[epId] ?? 1
+    let grantVersion = "pachat-mac-v2"
+    let meta = DeskProjection.outboundMetadata(for: ep, proposal: lastProposals[ep.primary.id])
+    let draftPayload: [String: Any] = [
+      "project": ep.project.isEmpty ? "default" : ep.project,
+      "sourceRef": ep.primary.id,
+      "target": meta.targetRef,
+      "targetKind": meta.targetKind,
+      "op": meta.op,
+      "knowledgeRevisions": meta.knowledgeRevisions,
+      "audience": meta.audience,
+      "grantVersion": grantVersion,
+      "actionKind": "message",
+      "contextScopeKey": meta.targetRef,
+      "contextRev": boundRev,
+    ]
+
+    guard let body = try? JSONSerialization.data(withJSONObject: draftPayload) else {
+      let msg = "外发失败：无法序列化草稿请求。"
+      errorMessage = msg
+      superAgentToast = msg
+      reproject()
+      return
+    }
+
+    do {
+      let draft: DeskDraftResponse = try await api.request(["api", "drafts"], body: body, acceptCreated: true)
+      guard let recordedKey = draft.intent?.idempotencyKey ?? draft.idempotencyKey, !recordedKey.isEmpty else {
+        let msg = "外发失败：Core /api/drafts 未返回有效 idempotencyKey。"
+        errorMessage = msg
+        superAgentToast = msg
+        reproject()
+        return
+      }
+
+      let draftRevision = draft.intent?.draftRevision ?? 1
+      let redLines = draft.redLines ?? draft.intent?.redLines ?? []
+      if !redLines.isEmpty {
+        pendingRedLineApproval = DeskPendingRedLineApproval(
+          episodeId: epId,
+          idempotencyKey: recordedKey,
+          draftRevision: draftRevision,
+          knowledgeRevisions: meta.knowledgeRevisions,
+          audience: meta.audience,
+          grantVersion: grantVersion,
+          expectedContextRev: boundRev,
+          targetLabel: ep.targetLabel,
+          text: text,
+          redLines: redLines
+        )
+        errorMessage = nil
+        superAgentToast = "触发外发红线（\(redLines.map(\.code).joined(separator: "、"))），需本人二次确认后才能签发"
+        reproject()
+        return
+      }
+
+      let approvePayload: [String: Any] = [
+        "draftRevision": draftRevision,
+        "knowledgeRevisions": meta.knowledgeRevisions,
+        "audience": meta.audience,
+        "grantVersion": grantVersion,
+        "expectedContextRev": boundRev,
+        "acknowledgedRedLines": false,
+      ]
+      guard let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) else {
+        let msg = "外发失败：无法序列化签发请求。"
+        errorMessage = msg
+        superAgentToast = msg
+        reproject()
+        return
+      }
+
+      let _: DeskApproveResponse = try await api.request(["api", "intents", recordedKey, "approve"], body: aBody)
+      pendingRedLineApproval = nil
+      let receipt = DeskWalReceipt(
+        id: "wal_\(UUID().uuidString.prefix(8))",
+        idempotencyKey: recordedKey,
+        episodeId: epId,
+        targetLabel: ep.targetLabel,
+        text: text,
+        recordedAt: Date()
+      )
+      overlay.walReceipts.insert(receipt, at: 0)
+      shieldOpen = true
+      errorMessage = nil
+      superAgentToast = "已通过 Core OutboundGate 签发"
+      reproject()
+    } catch CoreReadError.badStatus(409) {
+      let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
+      overlay.staleReasons[epId] = msg
+      errorMessage = msg
+      superAgentToast = "签发被拦截（409 stale_approval）"
+      reproject()
+    } catch {
+      let msg = "外发签发失败：\(error.localizedDescription)"
+      errorMessage = msg
+      superAgentToast = msg
+      reproject()
+    }
   }
 
   func reopenWal(for episodeId: String) {

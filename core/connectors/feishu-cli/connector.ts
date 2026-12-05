@@ -88,6 +88,7 @@ export interface FeishuCliSourceConfig {
   appId: string
   openId: string
   confirmedAliases?: ReadonlyMap<string, string>
+  writer?: Pick<UserSessionConnector, 'write' | 'reconcile'>
 }
 
 function parseJsonStrict(raw: string): unknown {
@@ -205,6 +206,7 @@ export class FeishuCliSource implements UserSessionConnector {
   readonly archiveAccess = 'private' as const
   private config: z.infer<typeof sourceConfigSchema>
   private transport: FeishuCliTransport
+  private writer?: Pick<UserSessionConnector, 'write' | 'reconcile'>
   private ocToNumeric = new Map<string, string>()
   private numericToOc = new Map<string, string>()
   private directory = new Map<string, Conversation>()
@@ -219,6 +221,7 @@ export class FeishuCliSource implements UserSessionConnector {
       openId: config.openId,
     })
     this.transport = transport
+    this.writer = config.writer
     if (config.confirmedAliases) {
       for (const [officialId, canonicalId] of config.confirmedAliases) {
         const validOc = chatID.parse(officialId)
@@ -386,11 +389,14 @@ export class FeishuCliSource implements UserSessionConnector {
     }
   }
 
-  async write(_target: Ref, _op: Op, _idempotencyKey: string, _grant: string): Promise<WriteResult> {
+  async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+    if (this.revoked) return { state: 'denied' }
+    if (this.writer) return this.writer.write(target, op, idempotencyKey, grant)
     return { state: 'unsupported' }
   }
 
-  async reconcile(_idempotencyKey: string): Promise<WriteResult> {
+  async reconcile(idempotencyKey: string): Promise<WriteResult> {
+    if (this.writer) return this.writer.reconcile(idempotencyKey)
     return { state: 'unknown' }
   }
 
@@ -399,4 +405,133 @@ export class FeishuCliSource implements UserSessionConnector {
     this.link = 'revoked'
     this.directory.clear()
   }
+}
+
+export interface BuildFeishuRuntimeConnectorsOptions {
+  tenant: string
+  profile?: string
+  appId?: string
+  openId?: string
+  enabled?: boolean
+  confirmedAliases?: ReadonlyMap<string, string>
+  runner?: Runner
+  transport?: FeishuCliTransport
+  writer?: Pick<UserSessionConnector, 'write' | 'reconcile'>
+}
+
+function createLazyFeishuCliConnector(
+  options: Omit<BuildFeishuRuntimeConnectorsOptions, 'enabled'> & { profile: string },
+  transport: FeishuCliTransport,
+): UserSessionConnector {
+  let inner: FeishuCliSource | undefined
+  let revoked = false
+  let link: Link = 'offline'
+
+  async function ensureSource(): Promise<FeishuCliSource> {
+    if (revoked) throw new GrantError('Feishu CLI source revoked')
+    if (inner) return inner
+    let st: FeishuCliStatus
+    try {
+      st = await transport.status()
+    } catch {
+      link = 'offline'
+      throw new GrantError('Feishu CLI identity unavailable')
+    }
+    if (revoked) throw new GrantError('Feishu CLI source revoked')
+    if (!st.available || !st.appId || !st.openId || !st.grantedAt) {
+      link = 'offline'
+      throw new GrantError('Feishu CLI identity not authenticated')
+    }
+    inner = new FeishuCliSource({
+      tenant: options.tenant,
+      profile: options.profile,
+      appId: st.appId,
+      openId: st.openId,
+      ...(options.confirmedAliases ? { confirmedAliases: options.confirmedAliases } : {}),
+      ...(options.writer ? { writer: options.writer } : {}),
+    }, transport)
+    link = 'online'
+    return inner
+  }
+
+  return {
+    archiveAccess: 'private',
+    async me() {
+      const src = await ensureSource()
+      return src.me()
+    },
+    async resolve(alias: Ref) {
+      if (revoked || !inner) return null
+      return inner.resolve(alias)
+    },
+    async streams(page?: string) {
+      const src = await ensureSource()
+      return src.streams(page)
+    },
+    async conversation(ref: Ref) {
+      if (revoked || !inner) return null
+      return inner.conversation(ref)
+    },
+    async probe(target: Ref) {
+      if (revoked) return { live: 'none', history: 'none', actions: {} }
+      if (!inner) return { live: 'none', history: 'range', actions: {} }
+      return inner.probe(target)
+    },
+    async status() {
+      if (revoked) return { link: 'revoked' }
+      if (!inner) {
+        try {
+          await ensureSource()
+        } catch {
+          return { link: 'offline' }
+        }
+      }
+      return inner ? inner.status() : { link }
+    },
+    async *watch() {},
+    async backfill(stream: Ref, from: string, to: string, page?: string) {
+      const src = await ensureSource()
+      return src.backfill(stream, from, to, page)
+    },
+    async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+      if (revoked) return { state: 'denied' }
+      if (inner) return inner.write(target, op, idempotencyKey, grant)
+      if (options.writer) return options.writer.write(target, op, idempotencyKey, grant)
+      return { state: 'unsupported' }
+    },
+    async reconcile(idempotencyKey: string): Promise<WriteResult> {
+      if (inner) return inner.reconcile(idempotencyKey)
+      if (options.writer) return options.writer.reconcile(idempotencyKey)
+      return { state: 'unknown' }
+    },
+    async revoke() {
+      revoked = true
+      link = 'revoked'
+      if (inner) await inner.revoke()
+    },
+  }
+}
+
+/**
+ * Assembles the runtime Feishu CLI connector map for `core/main.ts`.
+ * Hydrates identity lazily when `appId`/`openId` are omitted and degrades fail-closed to `offline` when unauthenticated.
+ */
+export function buildFeishuRuntimeConnectors(
+  options: BuildFeishuRuntimeConnectorsOptions,
+): Record<string, UserSessionConnector> {
+  if (options.enabled === false) return {}
+  const profile = options.profile?.trim() || 'default'
+  const transport = options.transport ?? createFeishuCliTransport(profile, options.runner)
+  const connector: UserSessionConnector = options.appId && options.openId
+    ? new FeishuCliSource({
+        tenant: options.tenant,
+        profile,
+        appId: options.appId,
+        openId: options.openId,
+        ...(options.confirmedAliases ? { confirmedAliases: options.confirmedAliases } : {}),
+        ...(options.writer ? { writer: options.writer } : {}),
+      }, transport)
+    : createLazyFeishuCliConnector({ ...options, profile }, transport)
+
+  return { 'feishu-cli': connector }
 }

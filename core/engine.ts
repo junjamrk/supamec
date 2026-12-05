@@ -5,12 +5,13 @@ import type { PersonalAccess } from './personal-api.ts'
 import type { PersonalAgent, PersonalPolicy, CheckedWatchSource } from './personal-agent.ts'
 import type { Claim } from './knowledge/select.ts'
 import type { SourceSnapshot, Watch } from './watch/decide.ts'
-import type { Capability, Clock, UserSessionConnector } from './ports.ts'
+import type { Capability, Clock, ModelPort, ModelRequest, UserSessionConnector } from './ports.ts'
 import { ChatWorker,type ChatIntakeConfig } from './derive/chat-worker.ts'
+import type { ChatLine, ChatVerdict } from './derive/chat-intake.ts'
 import { CardRouter } from './derive/card-router.ts'
 import type { ArgusBinding } from './derive/recognizers/index.ts'
-import { ChiefAgent } from './chief/agent.ts'
-import type { SensitivityLevel } from './chief/tools.ts'
+import { ChiefAgent, type ChiefAskInput, type ChiefAskResult } from './chief/agent.ts'
+import type { ChiefToolContext, SensitivityLevel } from './chief/tools.ts'
 import type { ChatModelPort } from './model/aiu-gateway.ts'
 import { OutboundGate, type OutboundConnector } from './outbound/gate.ts'
 import type { Ref } from './domain.ts'
@@ -20,6 +21,15 @@ import { scheduleBriefings } from './notifications/briefings.ts'
 import { Store } from './storage/store.ts'
 import { CardSource, type CardWatchBinding, type DiscoveryWatchBinding } from './watch/card-source.ts'
 import { ProjectDocuments, type ProjectDocument } from './knowledge/project-document.ts'
+import {
+  validateOrDegradeChatTitle,
+  validateOrDegradeChiefAnswer,
+  type ChiefObligationSummary,
+  type EntityFreshnessEntry,
+  type VerdictContext,
+} from './contract/validate.ts'
+import { evaluateProactiveTrigger, type ProactiveDecision, type ProactivityPolicy } from './proactivity/engine.ts'
+import type { FunnelTier } from './storage/super-agent.ts'
 
 export { freshnessOf } from './capabilities.ts'
 interface PersonalWorkerOptions {
@@ -55,6 +65,14 @@ interface PersonalWorkerOptions {
     timeZone?: string
     streamSensitivity?: (stream: Ref) => SensitivityLevel
   }
+  /** Optional triage ModelPort (used for ChatWorker classification when chatIntake omits an explicit override). */
+  triageModel?: ModelPort
+  /** Proactivity policy for `evaluateProactiveTrigger` during ingestion/tick evaluation. */
+  proactivity?: ProactivityPolicy
+  onProactiveDecision?: (
+    decision: ProactiveDecision,
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier },
+  ) => void
   onError?: (error: unknown) => void
 }
 export interface EngineOptions {
@@ -67,8 +85,126 @@ export interface EngineOptions {
   apiPort: number
 }
 
+function wrapValidatedChatModel(base: ModelPort, clock: Clock): ModelPort {
+  return {
+    model: base.model,
+    async generate<T>(request: ModelRequest<T>): Promise<T> {
+      const output = await base.generate(request)
+      if (request.purpose !== 'classify' || request.schemaName !== 'owner_chat_items') {
+        return output
+      }
+      if (!output || typeof output !== 'object' || !('items' in output) || !Array.isArray((output as { items: unknown }).items)) {
+        return output
+      }
+      const allowedEvents = new Set<string>()
+      const anchorTexts = new Map<string, string>()
+      try {
+        const parsedCtx = JSON.parse(request.context) as { new?: ChatLine[] }
+        for (const row of parsedCtx.new ?? []) {
+          if (row?.id) {
+            allowedEvents.add(row.id)
+            anchorTexts.set(row.id, row.text ?? '')
+          }
+        }
+      } catch { /* non-JSON context falls back to empty allowed set */ }
+
+      const ctx: VerdictContext = {
+        now: clock.now(),
+        allowedEvents,
+        entities: new Map<string, EntityFreshnessEntry>(),
+      }
+      const items = (output as { items: ChatVerdict[] }).items.map(item => {
+        if (!item || item.kind === 'none') return item
+        const anchorText = anchorTexts.get(item.anchor) ?? item.quote ?? item.summary
+        const checked = validateOrDegradeChatTitle(
+          {
+            conclusion: item.summary,
+            ...(item.reason ? { why: item.reason } : {}),
+            anchorEvent: item.anchor as Ref,
+          },
+          anchorText,
+          ctx,
+        )
+        if (!checked.degraded) return item
+        return {
+          ...item,
+          summary: checked.conclusion,
+          ...(item.reason ? { reason: null } : {}),
+        }
+      })
+      return { ...(output as Record<string, unknown>), items } as T
+    },
+  }
+}
+
+function wrapValidatedChief(base: ChiefAgent, store: Store, clock: Clock, owner: string): ChiefAgent {
+  const originalAsk = base.ask.bind(base)
+  base.ask = async (
+    input: ChiefAskInput,
+    baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
+  ): Promise<ChiefAskResult> => {
+    const result = await originalAsk(input, baseCtx)
+    const now = clock.now()
+    const allowedEvents = new Set<string>()
+    const entities = new Map<string, EntityFreshnessEntry>()
+
+    for (const ref of result.citations) {
+      if (store.archive.event(ref as Ref)) {
+        allowedEvents.add(ref)
+        continue
+      }
+      const cached = store.entity(ref)
+      if (cached) {
+        entities.set(ref, {
+          lastConfirmedAt: cached.last_confirmed_at,
+          freshness: cached.observation.freshness,
+          ...(cached.error ? { error: cached.error } : {}),
+        })
+      }
+    }
+
+    const midnight = new Date(now)
+    midnight.setHours(0, 0, 0, 0)
+    const ledger = store.ledger(midnight.toISOString())
+    const obligations: ChiefObligationSummary[] = []
+    for (const ob of [...ledger.pending_me, ...ledger.waiting_other]) {
+      obligations.push({
+        conclusion: ob.conclusion,
+        ...(ob.entityKey ? { entityKey: ob.entityKey } : {}),
+        ...(ob.evidence[0]?.ref && store.archive.event(ob.evidence[0].ref as Ref)
+          ? { eventRef: ob.evidence[0].ref as Ref }
+          : {}),
+      })
+    }
+    for (const cand of store.superAgent.listCandidates(owner, { state: 'open' })) {
+      obligations.push({
+        conclusion: cand.title,
+        ...(cand.entityKey ? { entityKey: cand.entityKey } : {}),
+        ...(cand.anchor && store.archive.event(cand.anchor as Ref) ? { eventRef: cand.anchor as Ref } : {}),
+      })
+    }
+
+    const verdictCtx: VerdictContext = {
+      now,
+      allowedEvents,
+      entities,
+    }
+    const candidateAnswer = result.stoppedReason === 'model_error' ? '' : result.answer
+    const checked = validateOrDegradeChiefAnswer(
+      { answer: candidateAnswer, citations: result.citations, obligations },
+      verdictCtx,
+    )
+    if (!checked.degraded) return result
+    return {
+      ...result,
+      answer: checked.answer,
+    }
+  }
+  return base
+}
+
 function personalScheduler(agent: PersonalAgent, clock: Clock, options: PersonalWorkerOptions,
-  inboxChanged: () => void, source?: CheckedWatchSource) {
+  inboxChanged: () => void, source?: CheckedWatchSource, onInboxDelivered?: (beforeId: string | undefined, atMs: number) => void) {
   let stopped = false
   let unsubscribe: (() => void) | undefined
   let cancel: (() => void) | undefined
@@ -108,7 +244,10 @@ function personalScheduler(agent: PersonalAgent, clock: Clock, options: Personal
         else console.error('Personal Watch worker failed', error)
       }).finally(() => {
         // A later source may fail after an earlier receipt has already committed.
-        if (agent.inbox.latestID(options.owner) !== before) inboxChanged()
+        if (agent.inbox.latestID(options.owner) !== before) {
+          onInboxDelivered?.(before, now())
+          inboxChanged()
+        }
         running = undefined
         arm()
       })
@@ -188,7 +327,8 @@ export function createEngine(options: EngineOptions) {
       if(config?.chatIntake) {
         if(!access || access.owner!==config.owner || config.chatIntake.scopes.some(s=>s.owner!==access.owner))throw Error('Chat intake requires its own personal workspace')
         store.protectArchive()
-        chats=new ChatWorker(store,options.clock,config.chatIntake,options.connectors,(l,version,from)=>
+        const intakeModel = wrapValidatedChatModel(config.chatIntake.model ?? config.triageModel!, options.clock)
+        chats=new ChatWorker(store,options.clock,{ ...config.chatIntake, model: intakeModel },options.connectors,(l,version,from)=>
           sources.find(s=>s.name===l.scope.connector)?.available(l.scope.stream,l.scope.sessionOwner,version,from)===true)
       }
       let cardRouter: CardRouter | undefined
@@ -216,10 +356,41 @@ export function createEngine(options: EngineOptions) {
         })
         await outboundGate.recoverOnStartup(config.owner)
       }
-      const chief = config?.chief ? new ChiefAgent(config.chief.model, undefined, () => options.clock.now().getTime()) : undefined
+      const chief = config?.chief
+        ? wrapValidatedChief(
+            new ChiefAgent(config.chief.model, undefined, () => options.clock.now().getTime()),
+            store,
+            options.clock,
+            config.owner,
+          )
+        : undefined
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
-          (source,member,row,at,version)=>{cards?.ingest(source,member,row,at);cardRouter?.route(row,undefined,at);chats?.ingest(source,member,row,at,version)},
+          (source,member,row,at,version)=>{
+            cards?.ingest(source,member,row,at)
+            const cardOutcome = cardRouter?.route(row,undefined,at)
+            if (config && cardOutcome?.candidates.length) {
+              for (const cand of cardOutcome.candidates) {
+                const decision = evaluateProactiveTrigger(store, {
+                  owner: config.owner,
+                  trigger: 'event',
+                  tier: cand.tier,
+                  groupKey: cand.entityKey ?? cand.stream,
+                  ref: cand.anchor ?? cand.id,
+                  title: cand.title,
+                  isP0: cand.urgency === 'immediate',
+                  nowMs: at,
+                }, config.proactivity)
+                config.onProactiveDecision?.(decision, {
+                  kind: 'candidate',
+                  ref: cand.anchor ?? cand.id,
+                  title: cand.title,
+                  tier: cand.tier,
+                })
+              }
+            }
+            chats?.ingest(source,member,row,at,version)
+          },
           (source,member,stream,version)=>chats?.registered(source,member,stream,version),{
             withdrawn:(...args)=>chats?.withdrawn(...args),ready:(...args)=>chats?.ready(...args)}))
       if (config) {
@@ -231,7 +402,27 @@ export function createEngine(options: EngineOptions) {
             current:(watch,prior)=>!watch.chatBinding || chats?.locallyCurrent(watch,prior)===true}
         verifyBriefing=id=>store.personal.checkDigest(config.owner,id,policy,()=>options.clock.now().getTime(),source)
         worker = personalScheduler(store.personal, options.clock, { ...config, policy },
-          () => api?.inboxEvents.changed(config.owner),source)
+          () => api?.inboxEvents.changed(config.owner), source, (beforeId, atMs) => {
+            const recent = store.personal.inbox.page(config.owner, null, 20).items
+            for (const item of recent) {
+              if (item.id === beforeId) break
+              const decision = evaluateProactiveTrigger(store, {
+                owner: config.owner,
+                trigger: 'sla_time',
+                tier: 'L1',
+                groupKey: item.watchId,
+                ref: item.id,
+                title: item.reason,
+                nowMs: atMs,
+              }, config.proactivity)
+              config.onProactiveDecision?.(decision, {
+                kind: 'receipt',
+                ref: item.id,
+                title: item.reason,
+                tier: 'L1',
+              })
+            }
+          })
       }
       const knowledge = access?.knowledge
       const restricted: PersonalAccess | undefined = access && {

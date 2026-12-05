@@ -1,9 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { opSchema, participantRefSchema, streamSchema } from '../domain.ts'
+import { initiativeSchema, opSchema, participantRefSchema, sendModeSchema, streamSchema } from '../domain.ts'
 import type { OutboundGate } from './gate.ts'
 import { OutboundError } from './intents.ts'
+import { LARKX_AUTO_BAN_RISK_WARNING } from './send-mode.ts'
 
 const MAX_BODY_BYTES = 64 * 1024
 
@@ -49,6 +50,24 @@ const createDraftRequestSchema = z.object({
   sourceMembers: z.array(participantRefSchema).optional(),
   ownerTenant: z.string().min(1).optional(),
   externalMembers: z.array(participantRefSchema).optional(),
+  contactRef: z.string().min(1).optional(),
+  category: z.string().min(1).optional(),
+  isChildSession: z.boolean().optional(),
+  requestedSendMode: sendModeSchema.optional(),
+  memoryTrustTags: z.array(z.string().min(1)).optional(),
+  hasMentionAll: z.boolean().optional(),
+  requestedJitterMs: z.number().int().min(0).safe().optional(),
+}).strict()
+
+const sendModeConfigSchema = z.object({
+  contactRef: z.string().min(1),
+  category: z.string().min(1),
+  initiative: initiativeSchema.optional(),
+  sendMode: sendModeSchema,
+}).strict()
+
+const outboundSettingsSchema = z.object({
+  allowLarkxAutoSend: z.boolean(),
 }).strict()
 
 const approveRequestSchema = z.object({
@@ -126,7 +145,16 @@ export async function handleOutboundRoute(
   access: OutboundAccess | undefined,
 ): Promise<boolean> {
   const resource = path[2]
-  if (path[1] !== 'api' || (resource !== 'drafts' && resource !== 'intents' && resource !== 'stop')) {
+  if (
+    path[1] !== 'api'
+    || (
+      resource !== 'drafts'
+      && resource !== 'intents'
+      && resource !== 'stop'
+      && resource !== 'send-modes'
+      && resource !== 'outbound'
+    )
+  ) {
     return false
   }
   if (!access || !access.owner) {
@@ -155,7 +183,7 @@ export async function handleOutboundRoute(
         return true
       }
       const body = await parseBody(req, createDraftRequestSchema, 'Invalid draft request')
-      const intent = gate.createDraft({
+      const draftInput = {
         owner: access.owner,
         initiatedBy: body.initiatedBy ?? 'owner',
         project: body.project,
@@ -177,12 +205,95 @@ export async function handleOutboundRoute(
         ...(body.sourceMembers !== undefined ? { sourceMembers: body.sourceMembers } : {}),
         ...(body.ownerTenant !== undefined ? { ownerTenant: body.ownerTenant } : {}),
         ...(body.externalMembers !== undefined ? { externalMembers: body.externalMembers } : {}),
-      })
+        ...(body.contactRef !== undefined ? { contactRef: body.contactRef } : {}),
+        ...(body.category !== undefined ? { category: body.category } : {}),
+        ...(body.isChildSession !== undefined ? { isChildSession: body.isChildSession } : {}),
+        ...(body.requestedSendMode !== undefined ? { requestedSendMode: body.requestedSendMode } : {}),
+        ...(body.memoryTrustTags !== undefined ? { memoryTrustTags: body.memoryTrustTags } : {}),
+        ...(body.hasMentionAll !== undefined ? { hasMentionAll: body.hasMentionAll } : {}),
+        ...(body.requestedJitterMs !== undefined ? { requestedJitterMs: body.requestedJitterMs } : {}),
+      }
+      const intent = gate.createDraft(draftInput)
+      const transportPlan = gate.evaluateDraftPlan(draftInput)
       respond(res, 201, {
         intent,
         redLines: intent.redLines,
         audienceWarnings: intent.audienceWarnings,
+        sendMode: intent.sendMode ?? transportPlan.effectiveSendMode,
+        transportPlan,
+        breaker: gate.getBreakerDetails(access.owner, intent.target),
       })
+      return true
+    }
+
+    if (resource === 'send-modes') {
+      if (path.length !== 3) {
+        respond(res, 404, { error: 'Not found' })
+        return true
+      }
+      if (req.method === 'GET') {
+        const query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+        const contactRef = query.get('contactRef')
+        const category = query.get('category')
+        if (contactRef && category) {
+          respond(res, 200, {
+            policy: gate.getSendModePolicy(access.owner, contactRef, category),
+            allowLarkxAutoSend: gate.getAllowLarkxAutoSend(access.owner),
+          })
+          return true
+        }
+        respond(res, 200, {
+          policies: gate.listSendModePolicies(access.owner),
+          allowLarkxAutoSend: gate.getAllowLarkxAutoSend(access.owner),
+        })
+        return true
+      }
+      if (req.method === 'POST') {
+        const body = await parseBody(req, sendModeConfigSchema, 'Invalid send-mode request')
+        const policy = gate.setSendModePolicy(access.owner, {
+          contactRef: body.contactRef,
+          category: body.category,
+          ...(body.initiative !== undefined ? { initiative: body.initiative } : {}),
+          sendMode: body.sendMode,
+        })
+        respond(res, 200, { policy })
+        return true
+      }
+      respond(res, 405, { error: 'Method not allowed' })
+      return true
+    }
+
+    if (resource === 'outbound') {
+      if (path.length === 4 && path[3] === 'settings') {
+        if (req.method === 'GET') {
+          const allowLarkxAutoSend = gate.getAllowLarkxAutoSend(access.owner)
+          respond(res, 200, {
+            owner: access.owner,
+            allowLarkxAutoSend,
+            ...(allowLarkxAutoSend ? { warning: LARKX_AUTO_BAN_RISK_WARNING } : {}),
+          })
+          return true
+        }
+        if (req.method === 'POST') {
+          const body = await parseBody(req, outboundSettingsSchema, 'Invalid outbound settings request')
+          const saved = gate.setAllowLarkxAutoSend(access.owner, body.allowLarkxAutoSend)
+          respond(res, 200, saved)
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+      if (path.length === 4 && path[3] === 'breaker') {
+        if (req.method !== 'GET') {
+          respond(res, 405, { error: 'Method not allowed' })
+          return true
+        }
+        const stream = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('stream') ?? undefined
+        const breaker = gate.getBreakerDetails(access.owner, stream)
+        respond(res, 200, { breaker })
+        return true
+      }
+      respond(res, 404, { error: 'Not found' })
       return true
     }
 
@@ -230,6 +341,8 @@ export async function handleOutboundRoute(
         ...(intent.deeplink !== undefined ? { deeplink: intent.deeplink } : {}),
         redLines: intent.redLines,
         audienceWarnings: intent.audienceWarnings,
+        sendMode: intent.sendMode ?? 'default',
+        breaker: gate.getBreakerDetails(access.owner, intent.target),
       })
       return true
     }
@@ -252,6 +365,7 @@ export async function handleOutboundRoute(
         state: intent.state,
         ...(intent.receipt !== undefined ? { receipt: intent.receipt } : {}),
         ...(intent.deeplink !== undefined ? { deeplink: intent.deeplink } : {}),
+        breaker: gate.getBreakerDetails(access.owner, intent.target),
       })
       return true
     }

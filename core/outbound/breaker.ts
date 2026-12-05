@@ -3,11 +3,23 @@ import type { DatabaseSync } from 'node:sqlite'
 export const P1_INITIATIVE = 0 as const
 export const P1_GATE = 'default' as const
 export const DEFAULT_MAX_CONSECUTIVE_AUTO_SENDS = 2
+export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+export const DEFAULT_BREAKER_STREAM = '_default'
+export const LEGACY_GLOBAL_STREAM = '_legacy_global'
 
 export interface BreakerState {
   consecutiveAuto: number
   trippedAt: number | null
   updatedAt: number
+}
+
+export interface StreamBreakerDetails {
+  owner: string
+  stream: string
+  consecutiveAutoSends: number
+  windowStartedAt: number
+  consecutiveFailures: number
+  lockedUntil: number | null
 }
 
 export type AutoSendDecision =
@@ -17,6 +29,7 @@ export type AutoSendDecision =
 export interface AutoSendBreakerOptions {
   maxConsecutiveAutoSends?: number
   autoSendEnabled?: boolean
+  maxConsecutiveFailures?: number
 }
 
 function validTime(value: number): number {
@@ -33,8 +46,16 @@ function requireOwner(owner: string): string {
   return owner
 }
 
-function validMax(value: number | undefined): number {
-  const max = value ?? DEFAULT_MAX_CONSECUTIVE_AUTO_SENDS
+function requireStream(stream: string | undefined): string {
+  const value = stream ?? DEFAULT_BREAKER_STREAM
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new TypeError('Expected a non-empty stream')
+  }
+  return value
+}
+
+function validMax(value: number | undefined, fallback = DEFAULT_MAX_CONSECUTIVE_AUTO_SENDS): number {
+  const max = value ?? fallback
   if (!Number.isSafeInteger(max) || max < 1) {
     throw new RangeError('maxConsecutiveAutoSends must be a positive safe integer')
   }
@@ -75,16 +96,24 @@ export function applyHumanIntervention(_state: BreakerState, at: number): Breake
   return { consecutiveAuto: 0, trippedAt: null, updatedAt: validTime(at) }
 }
 
-/** Dormant in P1 (initiative = 0, gate = 'default'); persists consecutive auto-sends for future autonomy tiers. */
+/** Stream-scoped `(owner, stream)` 2-consecutive-auto-send circuit breaker backed by `outbound_breaker_v2`. */
 export class AutoSendBreaker {
   private readonly db: DatabaseSync
   private readonly maxConsecutiveAutoSends: number
+  private readonly maxConsecutiveFailures: number
   private readonly autoSendEnabled: boolean
 
   constructor(db: DatabaseSync, options: AutoSendBreakerOptions = {}) {
     this.db = db
     this.maxConsecutiveAutoSends = validMax(options.maxConsecutiveAutoSends)
+    this.maxConsecutiveFailures = validMax(options.maxConsecutiveFailures, DEFAULT_MAX_CONSECUTIVE_FAILURES)
     this.autoSendEnabled = options.autoSendEnabled === true
+  }
+
+  private hasV2Table(): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_breaker_v2'").get(),
+    )
   }
 
   private write<T>(work: () => T): T {
@@ -100,58 +129,171 @@ export class AutoSendBreaker {
     }
   }
 
-  private readRow(owner: string): BreakerState {
+  private readDetails(owner: string, stream: string): StreamBreakerDetails {
+    if (!this.hasV2Table()) {
+      const row = this.db
+        .prepare('SELECT consecutive_auto, tripped_at, updated_at FROM outbound_breaker WHERE owner = ?')
+        .get(owner)
+      if (!row) {
+        return {
+          owner,
+          stream,
+          consecutiveAutoSends: 0,
+          windowStartedAt: 0,
+          consecutiveFailures: 0,
+          lockedUntil: null,
+        }
+      }
+      return {
+        owner,
+        stream,
+        consecutiveAutoSends: Number(row.consecutive_auto),
+        windowStartedAt: Number(row.updated_at),
+        consecutiveFailures: 0,
+        lockedUntil: row.tripped_at == null ? null : Number(row.tripped_at),
+      }
+    }
     const row = this.db
-      .prepare('SELECT consecutive_auto, tripped_at, updated_at FROM outbound_breaker WHERE owner = ?')
-      .get(owner)
-    if (!row) return initialBreakerState(0)
+      .prepare(`
+        SELECT consecutive_auto_sends, window_started_at, consecutive_failures, locked_until
+        FROM outbound_breaker_v2
+        WHERE owner = ? AND stream = ?
+      `)
+      .get(owner, stream)
+    if (!row) {
+      return {
+        owner,
+        stream,
+        consecutiveAutoSends: 0,
+        windowStartedAt: 0,
+        consecutiveFailures: 0,
+        lockedUntil: null,
+      }
+    }
     return {
-      consecutiveAuto: Number(row.consecutive_auto),
-      trippedAt: row.tripped_at == null ? null : Number(row.tripped_at),
-      updatedAt: Number(row.updated_at),
+      owner,
+      stream,
+      consecutiveAutoSends: Number(row.consecutive_auto_sends),
+      windowStartedAt: Number(row.window_started_at),
+      consecutiveFailures: Number(row.consecutive_failures),
+      lockedUntil: row.locked_until == null ? null : Number(row.locked_until),
     }
   }
 
-  private saveRow(owner: string, state: BreakerState): BreakerState {
+  private saveDetails(details: StreamBreakerDetails): StreamBreakerDetails {
+    if (!this.hasV2Table()) {
+      this.db
+        .prepare(`
+          INSERT INTO outbound_breaker(owner, consecutive_auto, tripped_at, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(owner) DO UPDATE SET
+            consecutive_auto = excluded.consecutive_auto,
+            tripped_at = excluded.tripped_at,
+            updated_at = excluded.updated_at
+        `)
+        .run(details.owner, details.consecutiveAutoSends, details.lockedUntil, details.windowStartedAt)
+      return details
+    }
     this.db
       .prepare(`
-        INSERT INTO outbound_breaker(owner, consecutive_auto, tripped_at, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(owner) DO UPDATE SET
-          consecutive_auto = excluded.consecutive_auto,
-          tripped_at = excluded.tripped_at,
-          updated_at = excluded.updated_at
+        INSERT INTO outbound_breaker_v2(
+          owner, stream, consecutive_auto_sends, window_started_at, consecutive_failures, locked_until
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner, stream) DO UPDATE SET
+          consecutive_auto_sends = excluded.consecutive_auto_sends,
+          window_started_at = excluded.window_started_at,
+          consecutive_failures = excluded.consecutive_failures,
+          locked_until = excluded.locked_until
       `)
-      .run(owner, state.consecutiveAuto, state.trippedAt, state.updatedAt)
-    return state
+      .run(
+        details.owner,
+        details.stream,
+        details.consecutiveAutoSends,
+        details.windowStartedAt,
+        details.consecutiveFailures,
+        details.lockedUntil,
+      )
+    return details
   }
 
-  getState(owner: string): BreakerState {
-    return this.readRow(requireOwner(owner))
+  private toState(details: StreamBreakerDetails): BreakerState {
+    return {
+      consecutiveAuto: details.consecutiveAutoSends,
+      trippedAt: details.lockedUntil,
+      updatedAt: details.windowStartedAt,
+    }
   }
 
-  canAutoSend(owner: string): AutoSendDecision {
-    return evaluateAutoSend(this.getState(owner), {
+  getStreamDetails(owner: string, stream = DEFAULT_BREAKER_STREAM): StreamBreakerDetails {
+    return this.readDetails(requireOwner(owner), requireStream(stream))
+  }
+
+  getState(owner: string, stream = DEFAULT_BREAKER_STREAM): BreakerState {
+    return this.toState(this.getStreamDetails(owner, stream))
+  }
+
+  canAutoSend(owner: string, stream = DEFAULT_BREAKER_STREAM): AutoSendDecision {
+    return evaluateAutoSend(this.getState(owner, stream), {
       maxConsecutiveAutoSends: this.maxConsecutiveAutoSends,
       autoSendEnabled: this.autoSendEnabled,
     })
   }
 
-  recordAutoSend(owner: string, at: number): BreakerState {
+  recordAutoSend(owner: string, at: number, stream = DEFAULT_BREAKER_STREAM): BreakerState {
     const normalizedOwner = requireOwner(owner)
+    const normalizedStream = requireStream(stream)
     const timestamp = validTime(at)
     return this.write(() => {
-      const next = applyAutoSend(this.readRow(normalizedOwner), timestamp, this.maxConsecutiveAutoSends)
-      return this.saveRow(normalizedOwner, next)
+      const prev = this.readDetails(normalizedOwner, normalizedStream)
+      const next = applyAutoSend(this.toState(prev), timestamp, this.maxConsecutiveAutoSends)
+      const saved = this.saveDetails({
+        owner: normalizedOwner,
+        stream: normalizedStream,
+        consecutiveAutoSends: next.consecutiveAuto,
+        windowStartedAt: next.updatedAt,
+        consecutiveFailures: 0,
+        lockedUntil: next.trippedAt,
+      })
+      return this.toState(saved)
     })
   }
 
-  recordHumanIntervention(owner: string, at: number): BreakerState {
+  recordFailure(owner: string, at: number, stream = DEFAULT_BREAKER_STREAM): StreamBreakerDetails {
     const normalizedOwner = requireOwner(owner)
+    const normalizedStream = requireStream(stream)
     const timestamp = validTime(at)
     return this.write(() => {
-      const next = applyHumanIntervention(this.readRow(normalizedOwner), timestamp)
-      return this.saveRow(normalizedOwner, next)
+      const prev = this.readDetails(normalizedOwner, normalizedStream)
+      const consecutiveFailures = prev.consecutiveFailures + 1
+      const lockedUntil = prev.lockedUntil ?? (consecutiveFailures >= this.maxConsecutiveFailures ? timestamp : null)
+      return this.saveDetails({
+        owner: normalizedOwner,
+        stream: normalizedStream,
+        consecutiveAutoSends: prev.consecutiveAutoSends,
+        windowStartedAt: prev.windowStartedAt || timestamp,
+        consecutiveFailures,
+        lockedUntil,
+      })
+    })
+  }
+
+  recordHumanIntervention(owner: string, at: number, stream = DEFAULT_BREAKER_STREAM): BreakerState {
+    const normalizedOwner = requireOwner(owner)
+    const normalizedStream = requireStream(stream)
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const prev = this.readDetails(normalizedOwner, normalizedStream)
+      const next = applyHumanIntervention(this.toState(prev), timestamp)
+      const saved = this.saveDetails({
+        owner: normalizedOwner,
+        stream: normalizedStream,
+        consecutiveAutoSends: next.consecutiveAuto,
+        windowStartedAt: next.updatedAt,
+        consecutiveFailures: 0,
+        lockedUntil: next.trippedAt,
+      })
+      return this.toState(saved)
     })
   }
 }

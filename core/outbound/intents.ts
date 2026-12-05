@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { opSchema, outboundStates, parseRef, participantRefSchema, streamSchema } from '../domain.ts'
-import type { Op, Ref } from '../domain.ts'
+import type { Op, RedLineCode as DomainRedLineCode, Ref, SendChannel, SendMode } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import type { Migration } from '../storage/migrations.ts'
@@ -46,10 +46,67 @@ export const outboundMigration: Migration = {
   `,
 }
 
+export const outboundV2Migration: Migration = {
+  id: '027-outbound-v2',
+  dependsOn: ['025-outbound-gate'],
+  sql: `
+    CREATE TABLE outbound_breaker_v2 (
+      owner TEXT NOT NULL,
+      stream TEXT NOT NULL DEFAULT '_default',
+      consecutive_auto_sends INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_auto_sends >= 0),
+      window_started_at INTEGER NOT NULL,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+      locked_until INTEGER,
+      PRIMARY KEY (owner, stream)
+    );
+    INSERT OR IGNORE INTO outbound_breaker_v2 (
+      owner, stream, consecutive_auto_sends, window_started_at, consecutive_failures, locked_until
+    )
+    SELECT owner, '_legacy_global', consecutive_auto, updated_at, 0, tripped_at
+    FROM outbound_breaker;
+
+    CREATE TABLE outbound_echo_registry (
+      owner TEXT NOT NULL,
+      message_id TEXT PRIMARY KEY,
+      stream TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      reply_prefix_hash TEXT NOT NULL,
+      source_intent_id TEXT,
+      send_channel TEXT NOT NULL CHECK (send_channel IN ('lark_cli_auto','larkx_manual','larkx_auto_risk')),
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX outbound_echo_registry_lookup ON outbound_echo_registry(owner, stream, expires_at);
+
+    CREATE TABLE outbound_send_modes (
+      owner TEXT NOT NULL,
+      contact_ref TEXT NOT NULL,
+      category TEXT NOT NULL,
+      initiative TEXT NOT NULL CHECK (initiative IN ('strict','normal','proactive')) DEFAULT 'normal',
+      send_mode TEXT NOT NULL CHECK (send_mode IN ('strict','default','auto-60s','auto-silent')) DEFAULT 'default',
+      unmodified_14d_count INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (owner, contact_ref, category)
+    );
+
+    CREATE TABLE send_mode_promotion_events (
+      id TEXT PRIMARY KEY,
+      owner TEXT NOT NULL,
+      contact_ref TEXT NOT NULL,
+      category TEXT NOT NULL,
+      modified INTEGER NOT NULL CHECK (modified IN (0, 1)),
+      at INTEGER NOT NULL
+    );
+    CREATE INDEX send_mode_promotion_window ON send_mode_promotion_events(owner, contact_ref, category, at);
+
+    ALTER TABLE outbound_settings ADD COLUMN allow_larkx_auto_send INTEGER NOT NULL DEFAULT 0 CHECK (allow_larkx_auto_send IN (0, 1));
+  `,
+}
+
 export type OutboundState = typeof outboundStates[number]
 export type TargetKind = 'dm' | 'group' | 'topic' | 'agent'
 export type Sensitivity = 'normal' | 'l4' | 'unknown'
-export type RedLineCode = 'sensitive_disclosure' | 'first_contact' | 'business_write' | 'git_push_or_mr'
+export type RedLineCode = DomainRedLineCode
 export type OutboundActionKind = 'message' | 'business_write' | 'git_push_or_mr'
 export type AudienceWarningCode = 'outside_members' | 'external_members'
 export type OutboundErrorStatus = 400 | 403 | 404 | 409 | 423
@@ -92,6 +149,12 @@ export interface RedLineInput {
   actionKind?: OutboundActionKind
   ownerHasSentToTarget?: boolean
   ownerHasPostedInTarget?: boolean
+  op?: Op
+  text?: string
+  audience?: readonly Ref[]
+  externalMembers?: readonly Ref[]
+  ownerTenant?: string
+  hasMentionAll?: boolean
 }
 
 export interface AudienceWarning {
@@ -174,6 +237,15 @@ export interface OutboundIntentRecord {
   actionKind?: OutboundActionKind
   contextScopeKey?: string
   contextRev?: number
+  contactRef?: string
+  category?: string
+  sendMode?: SendMode
+  sendChannel?: SendChannel
+  isChildSession?: boolean
+  memoryTrustTags?: string[]
+  effectiveText?: string
+  jitterMs?: number
+  banRiskWarning?: string
 }
 
 export interface SaveDraftIntentInput {
@@ -196,6 +268,15 @@ export interface SaveDraftIntentInput {
   actionKind?: OutboundActionKind
   contextScopeKey?: string
   contextRev?: number
+  contactRef?: string
+  category?: string
+  sendMode?: SendMode
+  sendChannel?: SendChannel
+  isChildSession?: boolean
+  memoryTrustTags?: readonly string[]
+  effectiveText?: string
+  jitterMs?: number
+  banRiskWarning?: string
 }
 
 export interface IntentFilter {
@@ -325,6 +406,15 @@ function creationSnapshot(record: OutboundIntentRecord) {
     ...(record.actionKind !== undefined ? { actionKind: record.actionKind } : {}),
     ...(record.contextScopeKey !== undefined ? { contextScopeKey: record.contextScopeKey } : {}),
     ...(record.contextRev !== undefined ? { contextRev: record.contextRev } : {}),
+    ...(record.contactRef !== undefined ? { contactRef: record.contactRef } : {}),
+    ...(record.category !== undefined ? { category: record.category } : {}),
+    ...(record.sendMode !== undefined ? { sendMode: record.sendMode } : {}),
+    ...(record.sendChannel !== undefined ? { sendChannel: record.sendChannel } : {}),
+    ...(record.isChildSession !== undefined ? { isChildSession: record.isChildSession } : {}),
+    ...(record.memoryTrustTags !== undefined ? { memoryTrustTags: record.memoryTrustTags } : {}),
+    ...(record.effectiveText !== undefined ? { effectiveText: record.effectiveText } : {}),
+    ...(record.jitterMs !== undefined ? { jitterMs: record.jitterMs } : {}),
+    ...(record.banRiskWarning !== undefined ? { banRiskWarning: record.banRiskWarning } : {}),
   }
 }
 
@@ -366,6 +456,35 @@ export function feishuKey(idempotencyKey: string, opIndex = 0): string {
   return deriveFeishuIdempotencyKey(idempotencyKey, opIndex)
 }
 
+const COMMITMENT_PATTERNS: readonly RegExp[] = [
+  /\b(?:eta|eod|eow|cob|deadline|due\s+(?:by|on)|by\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|end\s+of|eod|eow|\d{1,2}[:.]\d{2}|\d{4}-\d{1,2}-\d{1,2}|q[1-4])|within\s+\d+\s*(?:min|mins|minute|minutes|hour|hours|hr|hrs|day|days|week|weeks)|i['’]?ll\s+(?:send|deliver|ship|finish|complete|fix|get\s+back|reply|handle|follow\s+up)|we\s+will\s+(?:deliver|ship|finish|complete|send|allocate|approve)|will\s+(?:deliver|ship|finish|complete|send)\s+(?:by|before|today|tomorrow))\b/iu,
+  /(?:今天|今晚|明[天晚早]|后天|本周[一二三四五六日末]?|下周[一二三四五六日末]?|月底|季度末|Q[1-4]|\d{1,2}点[半前]?|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{1,2}-\d{1,2}|周[一二三四五六日末])(?:[之以]?前|以内|内|完成|交付|上线|发给你|发你|给到|回复|搞定|确认)/u,
+  /(?:预计|预期|排期|死线|截止(?:时间|日期)?|交付时间|承诺|保证|答应|我来负责|我来跟进|算我的)/u,
+  /\b(?:headcount|hc|budget|allocate\s+(?:headcount|budget|resources?|engineers?)|approve\s+budget|funding|man-?days?|person-?days?)\b/iu,
+  /(?:预算|拨款|审批预算|增加(?:人力|HC|hc|编制|名额|预算|资源)|调拨(?:资源|人力)|承诺(?:资源|预算|人力|HC|hc)|投入\s*\d+\s*(?:人|个人力|人天|人月|万|元))/u,
+]
+
+const MENTION_ALL_PATTERN = /(?:^|\s)@(?:all\b|所有人)/iu
+
+export function extractOpText(op: Op | undefined): string {
+  if (!op) return ''
+  if (op.kind === 'send' || op.kind === 'reply' || op.kind === 'edit') return op.text
+  return ''
+}
+
+export function detectCommitmentCues(text: string): string[] {
+  const cues: string[] = []
+  for (const pattern of COMMITMENT_PATTERNS) {
+    const match = pattern.exec(text)
+    if (match?.[0]) cues.push(match[0].trim())
+  }
+  return [...new Set(cues)]
+}
+
+export function hasMentionAllCue(text: string): boolean {
+  return MENTION_ALL_PATTERN.test(text)
+}
+
 export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
   const hits: RedLineHit[] = []
   const sensitiveRefs = new Set<string>()
@@ -383,16 +502,16 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
       refs: [...sensitiveRefs].sort(),
     })
   }
-  if (input.targetKind === 'dm' && input.ownerHasSentToTarget === false) {
+  if (input.targetKind === 'dm' && input.ownerHasSentToTarget !== true) {
     hits.push({
       code: 'first_contact',
-      reason: 'First direct message to this recipient',
+      reason: 'First or unverified direct message to this recipient',
       refs: [input.target],
     })
-  } else if ((input.targetKind === 'group' || input.targetKind === 'topic') && input.ownerHasPostedInTarget === false) {
+  } else if ((input.targetKind === 'group' || input.targetKind === 'topic') && input.ownerHasPostedInTarget !== true) {
     hits.push({
       code: 'first_contact',
-      reason: 'First message in this group conversation',
+      reason: 'First or unverified message in this group conversation',
       refs: [input.target],
     })
   }
@@ -409,11 +528,52 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
       refs: [input.target],
     })
   }
+
+  const text = input.text ?? extractOpText(input.op)
+  if (text.length > 0) {
+    const commitmentCues = detectCommitmentCues(text)
+    if (commitmentCues.length > 0) {
+      hits.push({
+        code: 'commitment',
+        reason: 'Draft contains ETA, deadline, date promise, or resource/headcount/budget commitment',
+        refs: commitmentCues,
+      })
+    }
+  }
+
+  const largeAudienceRefs = new Set<string>()
+  if (input.hasMentionAll === true || (text.length > 0 && hasMentionAllCue(text))) {
+    largeAudienceRefs.add('@all')
+  }
+  if (input.externalMembers !== undefined) {
+    for (const member of input.externalMembers) {
+      largeAudienceRefs.add(member)
+    }
+  }
+  if (input.ownerTenant !== undefined && input.audience !== undefined) {
+    for (const member of input.audience) {
+      if (parseRef(member).tenant !== input.ownerTenant) {
+        largeAudienceRefs.add(member)
+      }
+    }
+  }
+  if (input.audience !== undefined && input.audience.length >= 100) {
+    largeAudienceRefs.add(`audience:${input.audience.length}`)
+  }
+  if (largeAudienceRefs.size > 0) {
+    hits.push({
+      code: 'large_audience',
+      reason: 'Draft targets @all, external tenant members, or a large audience (>= 100)',
+      refs: [...largeAudienceRefs].sort(),
+    })
+  }
   return hits
 }
 
 export function evaluateGroupAudience(input: GroupAudienceInput): AudienceWarning[] {
-  if (input.targetKind !== 'group' && input.targetKind !== 'topic') return []
+  if (input.targetKind === 'dm' && input.targetMembers.length === 0 && (input.externalMembers?.length ?? 0) === 0) {
+    return []
+  }
   const warnings: AudienceWarning[] = []
   const targetSet = new Set<Ref>(input.targetMembers)
 
@@ -467,6 +627,17 @@ export class OutboundStore {
 
   constructor(db: DatabaseSync) {
     this.db = db
+  }
+
+  get rawDb(): DatabaseSync {
+    return this.db
+  }
+
+  hasV2Schema(): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_send_modes'").get()
+      && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_echo_registry'").get(),
+    )
   }
 
   private write<T>(work: () => T): T {
@@ -534,6 +705,15 @@ export class OutboundStore {
       ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
       ...(input.contextScopeKey !== undefined ? { contextScopeKey: requireText(input.contextScopeKey, 'contextScopeKey') } : {}),
       ...(input.contextRev !== undefined ? { contextRev: input.contextRev } : {}),
+      ...(input.contactRef !== undefined ? { contactRef: requireText(input.contactRef, 'contactRef') } : {}),
+      ...(input.category !== undefined ? { category: requireText(input.category, 'category') } : {}),
+      ...(input.sendMode !== undefined ? { sendMode: input.sendMode } : {}),
+      ...(input.sendChannel !== undefined ? { sendChannel: input.sendChannel } : {}),
+      ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
+      ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: [...new Set(input.memoryTrustTags)].sort() } : {}),
+      ...(input.effectiveText !== undefined ? { effectiveText: input.effectiveText } : {}),
+      ...(input.jitterMs !== undefined ? { jitterMs: input.jitterMs } : {}),
+      ...(input.banRiskWarning !== undefined ? { banRiskWarning: input.banRiskWarning } : {}),
       state: 'draft',
       createdAt: at,
       approvedAt: null,
@@ -620,6 +800,44 @@ export class OutboundStore {
         stopped,
         stoppedAt,
         reason: savedReason,
+        updatedAt: timestamp,
+      }
+    })
+  }
+
+  getAllowLarkxAutoSend(owner: string): boolean {
+    const normalizedOwner = requireText(owner, 'owner')
+    const hasColumn = Boolean(
+      this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_settings') WHERE name = 'allow_larkx_auto_send'").get(),
+    )
+    if (!hasColumn) return false
+    const row = this.db
+      .prepare('SELECT allow_larkx_auto_send FROM outbound_settings WHERE owner = ?')
+      .get(normalizedOwner)
+    return Number(row?.allow_larkx_auto_send ?? 0) === 1
+  }
+
+  setAllowLarkxAutoSend(
+    owner: string,
+    allow: boolean,
+    at: number,
+  ): { owner: string, allowLarkxAutoSend: boolean, updatedAt: number } {
+    const normalizedOwner = requireText(owner, 'owner')
+    const timestamp = validTime(at)
+    const allowFlag = allow ? 1 : 0
+    return this.write(() => {
+      this.db
+        .prepare(`
+          INSERT INTO outbound_settings(owner, stopped, stopped_at, reason, updated_at, allow_larkx_auto_send)
+          VALUES (?, 0, NULL, NULL, ?, ?)
+          ON CONFLICT(owner) DO UPDATE SET
+            allow_larkx_auto_send = excluded.allow_larkx_auto_send,
+            updated_at = excluded.updated_at
+        `)
+        .run(normalizedOwner, timestamp, allowFlag)
+      return {
+        owner: normalizedOwner,
+        allowLarkxAutoSend: allow,
         updatedAt: timestamp,
       }
     })

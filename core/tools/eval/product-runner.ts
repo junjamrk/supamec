@@ -120,7 +120,9 @@ export const createRunner: Factory = (configuration, source) => {
     }
   }
   function record(ref: string, kind: string, project: string, body: string) {
-    db.prepare('INSERT OR IGNORE INTO replay_sources VALUES(?,?,?,?,?)').run(ref, now, kind, project, body)
+    db.prepare(`INSERT INTO replay_sources VALUES(?,?,?,?,?)
+      ON CONFLICT(ref, at) DO UPDATE SET body=excluded.body, project=excluded.project
+      WHERE replay_sources.kind='observation' AND excluded.kind='observation'`).run(ref, now, kind, project, body)
   }
   function goals(project: string, at = now) {
     return db.prepare("SELECT DISTINCT ref FROM replay_sources WHERE kind='watch_request' AND project=? AND at<=? ORDER BY ref")

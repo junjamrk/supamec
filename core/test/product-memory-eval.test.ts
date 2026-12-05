@@ -48,3 +48,40 @@ it('reopens the same private inbox and decision with different owner, goal, docu
   assert.deepEqual(await runner.snapshot(at(7)), after)
   assert.equal(reads, 1)
 })
+
+it('refreshes dynamic SoR observations without serving stale cached bodies on non-cached replay', async t => {
+  const hour = 3_600_000, origin = Date.parse('2034-12-01T08:00:00Z')
+  const at = (h: number) => new Date(origin + h * hour).toISOString()
+  const owner = 'reviewer-88', project = 'dynamic-sor-check', goal = 'local/goal/watch-88'
+  const sourceRef = 'docs/adr/dynamic-sor/v1#wait'
+  let currentObs: Record<string, unknown> | null = {
+    type: 'observation', ref: 'ops/sor-state', project,
+    observedAt: at(0), startedAt: at(0), checksPassed: false, state: 'active', freshUntil: at(1),
+  }
+  const runner = await createRunner({
+    owner, project, origin: at(0), account: 'fixture-local',
+    notifications: { private: true, quietHours: [] }, knowledgeReads: 'on', policyVersion: 'private-v10',
+  }, {
+    readCurrent(id) { assert.equal(id, project); return currentObs },
+  })
+  t.after(() => runner.close())
+
+  await runner.step(at(0), [
+    { type: 'document', project, revision: sourceRef, readers: [owner], validFrom: at(0),
+      quote: '此次演练灰度观察满 2 小时后再评估。' },
+    { type: 'watch_request', ref: goal, owner, project, text: '观察期达到且其他条件就绪时提醒我。' },
+    currentObs,
+  ])
+  const waitSnap = await runner.snapshot(at(0))
+  assert.equal(waitSnap.decision.action, 'wait')
+
+  // Dynamic SoR transitions to checksPassed: true at at(2) with the same ref — must not serve stale cached body!
+  currentObs = {
+    type: 'observation', ref: 'ops/sor-state', project,
+    observedAt: at(2), startedAt: at(0), checksPassed: true, state: 'active', freshUntil: at(3),
+  }
+  await runner.step(at(2), [])
+  const remindSnap = await runner.snapshot(at(2))
+  assert.equal(remindSnap.decision.action, 'remind_owner')
+  assert.ok(remindSnap.context.some(c => c.ref === 'ops/sor-state' && c.text.includes('"checksPassed":true')))
+})

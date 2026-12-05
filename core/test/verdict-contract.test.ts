@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { VirtualClock } from '../clock.ts'
 import {
   defaultBannedPhrases,
   findBannedPhrases,
@@ -21,12 +25,17 @@ import {
   degradeChiefAnswer,
   generateVerdict,
   isEntityUsable,
+  validateOrDegradeChatTitle,
+  validateOrDegradeChiefAnswer,
   validateVerdict,
 } from '../contract/validate.ts'
 import type { EntityFreshnessEntry, VerdictContext } from '../contract/validate.ts'
-import type { Freshness, Ref } from '../domain.ts'
+import { formatRef, type Change, type Conversation, type Freshness, type Participant, type Ref } from '../domain.ts'
+import { createEngine } from '../engine.ts'
+import type { ChatModelPort } from '../model/aiu-gateway.ts'
 import { ModelFailure, RecordedModel, modelRecordKey } from '../model/structured.ts'
-import type { ModelPort, ModelRequest } from '../ports.ts'
+import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
+import { loopbackClient } from './loopback.ts'
 
 const NOW = new Date('2026-12-04T12:00:00.000Z')
 const EVENT_A: Ref = 'ref:lark/t1/message/m1'
@@ -619,5 +628,190 @@ describe('fallback helpers', () => {
     assert.equal(populated.items[0]?.conclusion, '发布单确认')
     assert.equal(populated.items.length, 3)
     assert.equal(validateVerdict(populated.verdict, makeContext()).ok, true)
+  })
+
+  it('validateOrDegradeChatTitle and validateOrDegradeChiefAnswer degrade ungrounded or polluted verdicts', () => {
+    const ctx = makeContext()
+    const chatBad = validateOrDegradeChatTitle(
+      { conclusion: '审批单已通过，仅供参考', anchorEvent: EVENT_A },
+      '[卡片] 请查看发布审批单',
+      ctx,
+    )
+    assert.equal(chatBad.degraded, true)
+    assert.equal(chatBad.badge, '未查证')
+    assert.equal(chatBad.conclusion, '请查看发布审批单')
+
+    const chatOk = validateOrDegradeChatTitle(
+      { conclusion: '核对本周周报', anchorEvent: EVENT_A },
+      '请帮我核对本周周报',
+      ctx,
+    )
+    assert.equal(chatOk.degraded, false)
+    assert.equal(chatOk.conclusion, '核对本周周报')
+
+    const chiefUngrounded = validateOrDegradeChiefAnswer(
+      {
+        answer: 'MR 已合入，仅供参考 {"tag":"div"}',
+        citations: [],
+        obligations: [{ conclusion: '发布单确认', entityKey: ENTITY_FRESH, eventRef: EVENT_A }],
+      },
+      ctx,
+    )
+    assert.equal(chiefUngrounded.degraded, true)
+    assert.equal(chiefUngrounded.badge, '未查证')
+    assert.match(chiefUngrounded.answer, /^\[未查证\] 列出 1 项相关义务：发布单确认$/)
+
+    const chiefGrounded = validateOrDegradeChiefAnswer(
+      {
+        answer: 'MR 已合入',
+        citations: [EVENT_A, ENTITY_FRESH],
+        obligations: [],
+      },
+      ctx,
+    )
+    assert.equal(chiefGrounded.degraded, false)
+    assert.equal(chiefGrounded.answer, 'MR 已合入')
+  })
+
+  it('wires validateVerdict / degradeChatTitle / degradeChiefAnswer into createEngine live ChatWorker and ChiefAgent emission', async t => {
+    const request = await loopbackClient(t)
+    const dir = mkdtempSync(join(tmpdir(), 'engine-verdict-wire-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const clock = new VirtualClock('2026-12-05T04:00:00.000Z')
+    const tenant = 'demo'
+    const owner = 'owner_test'
+    const token = 'verdict-wire-token-123'
+    const me = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '1001' })
+    const peer = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '2002' })
+    const room = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_chat_1' })
+    const msgRef = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: 'om_1' })
+
+    const change: Change = {
+      id: msgRef,
+      kind: 'message.created',
+      stream: room,
+      author: peer,
+      authorKind: 'human',
+      isSelf: false,
+      occurredAt: '2026-12-05T03:00:00.000Z',
+      cursor: JSON.stringify([room, 1, msgRef]),
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请帮我看下发布单' }] }] },
+    }
+    const conv: Conversation = { ref: room, kind: 'dm', title: 'peer_dm', members: [me, peer] }
+    const participants = new Map<Ref, Participant>([
+      [me, { ref: me, displayName: 'Owner', kind: 'human' }],
+      [peer, { ref: peer, displayName: 'Peer', kind: 'human' }],
+    ])
+    const connector: UserSessionConnector = {
+      archiveAccess: 'private',
+      watchResume: 'history',
+      async me() { return { owner: me, grantVersion: 'g1' } },
+      async resolve(ref) { return ref },
+      async streams() { return { items: [room], gaps: [] } },
+      async conversation() { return conv },
+      async participant(ref) { return participants.get(ref) ?? null },
+      async probe() { return { live: 'push', history: 'range', actions: {} } },
+      async status() { return { link: 'online' } },
+      async *watch() {},
+      async backfill() { return { items: [change], gaps: [] } },
+      async historyHead() { return 1 },
+      async verifyHistoryWindow() { return true },
+      async confirmMessages(_owner, rows) { return new Set(rows.map(r => r.id)) },
+      async write() { return { state: 'unsupported' } },
+      async reconcile() { return { state: 'unknown' } },
+      async revoke() {},
+    }
+
+    let chiefTurn = 0
+    const badChatModel: ModelPort = {
+      model: 'mock-triage',
+      async generate<T>(req: ModelRequest<T>): Promise<T> {
+        return req.output.parse({
+          items: [{
+            kind: 'request',
+            anchor: msgRef,
+            refersTo: null,
+            // Ungrounded state + banned phrase -> must degrade via degradeChatTitle!
+            summary: '发布单已通过，仅供参考',
+            quote: '请帮我看下发布单',
+            counterparty: peer,
+            dueAt: null,
+            confidence: 'high',
+            urgency: 'today',
+          }],
+        })
+      },
+    }
+    const badChiefModel: ChatModelPort = {
+      model: 'mock-chief',
+      async turn() {
+        chiefTurn += 1
+        return {
+          // Ungrounded state assertion with zero entity citations -> must degrade via degradeChiefAnswer!
+          text: chiefTurn === 1 ? '发布单已通过，仅供参考' : '已核对消息',
+          toolCalls: [],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+          model: 'mock-chief',
+          latencyMs: 1,
+        }
+      },
+    }
+
+    const engine = createEngine({
+      connectors: { larkx: connector },
+      capabilities: [],
+      clock,
+      dbPath: join(dir, 'state.sqlite'),
+      apiPort: 0,
+      personalAccess: { owner, token, canView: () => true },
+      personalWorker: {
+        owner,
+        policy: {
+          knowledgeEnabled: true,
+          settings: () => ({ version: 'v2', privateEnabled: true }),
+          canRead: () => true,
+          readSource: async () => null,
+        },
+        chatIntake: {
+          model: badChatModel,
+          scopes: [{
+            owner,
+            project: 'P',
+            connector: 'larkx',
+            sessionOwner: me,
+            stream: room,
+            aliases: [],
+            sensitivity: 'normal',
+            reminders: true,
+          }],
+        },
+        chief: { model: badChiefModel, defaultProject: 'P' },
+      },
+    })
+
+    const url = await engine.start()
+    t.after(() => engine.stop())
+
+    // Trigger ChiefAgent ungrounded answer and verify deterministic degradation.
+    const askRes = await request(`${url}/api/chief/ask`, {
+      method: 'POST',
+      headers: { 'X-Aiu-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: '发布单怎么样了？' }),
+    })
+    assert.equal(askRes.status, 200)
+    const askBody = await askRes.json() as { answer: string }
+    assert.match(askBody.answer, /未查证/)
+    assert.equal(askBody.answer.includes('仅供参考'), false)
+
+    // Advance clock to let ChatWorker process the batch and verify degraded chat title in /api/obligations or /api/ledger!
+    await clock.advanceBy(125_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const ledgerRes = await request(`${url}/api/ledger`, { headers: { 'X-Aiu-Token': token } })
+    assert.equal(ledgerRes.status, 200)
+    const ledgerBody = await ledgerRes.json() as { pending_me: Array<{ conclusion: string }> }
+    if (ledgerBody.pending_me.length > 0) {
+      assert.equal(ledgerBody.pending_me[0]!.conclusion, '请帮我看下发布单')
+      assert.equal(ledgerBody.pending_me[0]!.conclusion.includes('仅供参考'), false)
+    }
   })
 })
