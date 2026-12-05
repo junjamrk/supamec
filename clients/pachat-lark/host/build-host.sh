@@ -35,6 +35,10 @@ fi
 bundle="$dest/Pachat Core.app/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
 cp -R "$upstream/native/Resources/." "$bundle/Resources/"
+if [[ -d "$here/../Sources/PachatClient/Resources/sprites" ]]; then
+  mkdir -p "$bundle/Resources/sprites"
+  cp -R "$here/../Sources/PachatClient/Resources/sprites/." "$bundle/Resources/sprites/"
+fi
 if [[ "$gallery" == --gallery ]]; then
   mv "$sources/Application.swift" "$dest/Application.swift"
   cp "$here/HostGallery.swift" "$sources/"

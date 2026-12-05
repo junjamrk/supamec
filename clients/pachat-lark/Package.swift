@@ -6,7 +6,7 @@ let package = Package(
   platforms: [.macOS(.v13)],
   products: [.library(name: "PachatClient", type: .static, targets: ["PachatClient"]), .executable(name: "PachatLark", targets: ["PachatApp"])],
   targets: [
-    .target(name: "PachatClient", resources: [.copy("Resources/fixture.json"), .copy("Resources/figtree.ttf"), .copy("Resources/Figtree-LICENSE.txt")]),
+    .target(name: "PachatClient", resources: [.copy("Resources/fixture.json"), .copy("Resources/figtree.ttf"), .copy("Resources/Figtree-LICENSE.txt"), .copy("Resources/sprites")]),
     .executableTarget(name: "PachatApp", dependencies: ["PachatClient"]),
     .testTarget(name: "PachatTests", dependencies: ["PachatClient"]),
   ])

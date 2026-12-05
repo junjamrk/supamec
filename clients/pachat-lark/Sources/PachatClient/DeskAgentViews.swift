@@ -6,12 +6,14 @@ public struct DeskPinnedRow: View {
   let kind: Kind
   let selected: Bool
   @ObservedObject var desk: DeskStore
+  @ObservedObject var superAgent: SuperAgentStore
   let action: () -> Void
 
   public init(kind: Kind, selected: Bool, inbox: CoreInbox, action: @escaping () -> Void) {
     self.kind = kind
     self.selected = selected
     self.desk = inbox.desk
+    self.superAgent = inbox.superAgent
     self.action = action
   }
 
@@ -23,11 +25,11 @@ public struct DeskPinnedRow: View {
             .font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.agent)
             .frame(width: 40, height: 40).background(Theme.purple, in: Circle())
         } else {
-          DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 40)
+          SuperAssistantAvatarView(store: superAgent, size: 40)
         }
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
-            Text(kind == .desk ? "幕僚台" : "Personal Agent").font(Theme.font(14, .bold)).lineLimit(1)
+            Text(verbatim: kind == .desk ? "幕僚台" : superAgent.profile.assistantName).font(Theme.font(14, .bold)).lineLimit(1)
             Spacer(minLength: 4)
             if kind == .desk {
               if desk.pendingCount > 0 {
@@ -103,6 +105,7 @@ public struct DeskWorkerSidebarRow: View {
 public struct PersonalAgentChatView: View {
   @ObservedObject private var inbox: CoreInbox
   @ObservedObject private var desk: DeskStore
+  @ObservedObject private var superAgent: SuperAgentStore
   private let english: Bool
   private let onOpenDesk: (String?, DeskSubView) -> Void
 
@@ -114,6 +117,7 @@ public struct PersonalAgentChatView: View {
   public init(inbox: CoreInbox, english: Bool = false, onOpenDesk: @escaping (String?, DeskSubView) -> Void) {
     self.inbox = inbox
     self.desk = inbox.desk
+    self.superAgent = inbox.superAgent
     self.english = english
     self.onOpenDesk = onOpenDesk
   }
@@ -137,7 +141,7 @@ public struct PersonalAgentChatView: View {
                   chatBubble(msg)
                 }
                 if desk.briefings.isEmpty && inbox.notices.isEmpty && desk.overlay.chiefMessages.isEmpty {
-                  Text("暂无简报或私人提醒。你可以在下方直接向 Personal Agent 提问。").font(Theme.font(13.5)).foregroundStyle(Theme.muted)
+                  Text(verbatim: "暂无简报或私人提醒。你可以在下方直接向 \(superAgent.profile.assistantName) 提问。").font(Theme.font(13.5)).foregroundStyle(Theme.muted)
                 }
               }
               .padding(.horizontal, 26).padding(.vertical, 20)
@@ -180,13 +184,18 @@ public struct PersonalAgentChatView: View {
 
   private var header: some View {
     HStack(spacing: 12) {
-      DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 38)
+      Button {
+        superAgent.openProfile(tab: .assistant)
+      } label: {
+        SuperAssistantAvatarView(store: superAgent, size: 38)
+      }
+      .help("点击自定义助手形象")
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 7) {
-          Text("Personal Agent").font(Theme.font(18, .bold))
+          Text(verbatim: superAgent.profile.assistantName).font(Theme.font(18, .bold))
           Badge(text: "Agent", foreground: Theme.agent, background: Theme.purple)
         }
-        Text("独立私人会话 · 真实 Core 简报以刊物卡投递 · 可直接改知识与派活")
+        Text(verbatim: "\(superAgent.profile.assistantRole) · 真实 Core 简报以刊物卡投递 · 可直接改知识与派活")
           .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
       }
       Spacer()
@@ -215,10 +224,10 @@ public struct PersonalAgentChatView: View {
       : "本窗口记录 \(window.items.count) 项变化，当前 \(desk.pendingCount) 项待我拍板"
 
     return HStack(alignment: .top, spacing: 11) {
-      DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 34)
+      SuperAssistantAvatarView(store: superAgent, size: 34)
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 7) {
-          Text("Personal Agent").font(Theme.font(13, .semibold))
+          Text(verbatim: superAgent.profile.assistantName).font(Theme.font(13, .semibold))
           Badge(text: "刊物", foreground: Theme.agent, background: Theme.purple)
           Text(verbatim: "实时封版 · \(stamp)").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
         }
@@ -260,10 +269,10 @@ public struct PersonalAgentChatView: View {
     let dt = Date(timeIntervalSince1970: Double(notice.deliveredAt) / 1000)
     let ep = desk.episodes.first { e in notice.reason.contains(e.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? "___") }
     return HStack(alignment: .top, spacing: 11) {
-      DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 34)
+      SuperAssistantAvatarView(store: superAgent, size: 34)
       VStack(alignment: .leading, spacing: 5) {
         HStack(spacing: 7) {
-          Text("Personal Agent").font(Theme.font(13, .semibold))
+          Text(verbatim: superAgent.profile.assistantName).font(Theme.font(13, .semibold))
           Badge(text: "Core 提醒 #\(notice.decisionId)", foreground: Theme.muted, background: Color(rgb: 0xf4f4f4))
           Text(verbatim: DeskProjection.shortTime(dt)).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
         }
@@ -300,10 +309,10 @@ public struct PersonalAgentChatView: View {
   private func chatBubble(_ msg: DeskChiefMessage) -> some View {
     HStack(alignment: .top, spacing: 10) {
       if msg.own { Spacer(minLength: 60) }
-      if !msg.own { DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 34) }
+      if !msg.own { SuperAssistantAvatarView(store: superAgent, size: 34) }
       VStack(alignment: msg.own ? .trailing : .leading, spacing: 4) {
         HStack(spacing: 6) {
-          Text(msg.own ? "我" : "Personal Agent").font(Theme.font(12.5, .semibold))
+          Text(verbatim: msg.own ? superAgent.profile.name : superAgent.profile.assistantName).font(Theme.font(12.5, .semibold))
           Text(verbatim: DeskProjection.shortTime(msg.at)).font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
         VStack(alignment: .leading, spacing: 4) {
@@ -315,7 +324,7 @@ public struct PersonalAgentChatView: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(msg.own ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf5f5f7), in: Bubble(own: msg.own))
       }
-      if msg.own { DeskAssetAvatar(assetName: nil, label: "我", color: Theme.green, size: 34) }
+      if msg.own { SuperOwnerAvatarView(store: superAgent, size: 34) }
     }
   }
 
@@ -338,7 +347,7 @@ public struct PersonalAgentChatView: View {
         }.modifier(DeskPillStyle())
       }
       HStack(spacing: 10) {
-        TextField("向 Personal Agent 追问依据、在线修订时限或委派任务…", text: $input)
+        TextField("向 \(superAgent.profile.assistantName) 追问依据、在线修订时限或委派任务…", text: $input)
           .textFieldStyle(.plain).font(Theme.font(14))
           .onSubmit { submit() }
         Button(action: submit) {
@@ -606,15 +615,17 @@ public struct WorkerAgentThreadView: View {
   }
 }
 
-/// Global Cmd+K quick palette for Personal Agent.
+/// Global Cmd+K quick palette for Personal Agent & Super Agent navigation.
 public struct ChiefPaletteSheet: View {
   @ObservedObject private var desk: DeskStore
+  @ObservedObject private var superAgent: SuperAgentStore
   let onNavigateDesk: (DeskSubView) -> Void
   let onNavigateChief: () -> Void
   @State private var query = ""
 
   public init(inbox: CoreInbox, onNavigateDesk: @escaping (DeskSubView) -> Void, onNavigateChief: @escaping () -> Void) {
     self.desk = inbox.desk
+    self.superAgent = inbox.superAgent
     self.onNavigateDesk = onNavigateDesk
     self.onNavigateChief = onNavigateChief
   }
@@ -622,13 +633,14 @@ public struct ChiefPaletteSheet: View {
   public var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 24)
-        TextField("问 Personal Agent（回车发送，如「把聊天时限改为 72 小时」）", text: $query)
+        SuperAssistantAvatarView(store: superAgent, size: 24)
+        TextField("问 \(superAgent.profile.assistantName)（回车发送，如「把聊天时限改为 72 小时」）", text: $query)
           .textFieldStyle(.plain).font(Theme.font(14))
           .onSubmit {
             let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
             desk.paletteOpen = false
+            superAgent.route = .normal
             onNavigateChief()
             Task { await desk.sendChiefMessage(text) }
           }
@@ -637,20 +649,37 @@ public struct ChiefPaletteSheet: View {
           .keyboardShortcut(.cancelAction)
       }.padding(14).overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
 
-      VStack(spacing: 2) {
-        paletteRow("切到幕僚台 · 智能队列 (⌘1)") { desk.paletteOpen = false; onNavigateDesk(.queue) }
-        paletteRow("切到幕僚台 · 空间画布 (⌘2)") { desk.paletteOpen = false; onNavigateDesk(.canvas) }
-        paletteRow("打开 Personal Agent 会话与最新简报 (⌘3)") { desk.paletteOpen = false; onNavigateChief() }
-        paletteRow("让 Codex 预审 MR!17（模拟只读备料）") {
-          desk.paletteOpen = false
-          Task { await desk.sendChiefMessage("让 Codex 预审 MR!17") }
-        }
-        paletteRow("模拟收到新消息打断（测试感知过时保护）") {
-          desk.paletteOpen = false
-          desk.simulateIncomingChange()
-          onNavigateDesk(.queue)
-        }
-      }.padding(8)
+      ScrollView {
+        VStack(spacing: 2) {
+          paletteRow("切到幕僚台 · 智能队列 (⌘1)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.queue) }
+          paletteRow("切到幕僚台 · 空间画布 (⌘2)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.canvas) }
+          paletteRow("切到幕僚台 · 信息漏斗") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.funnel) }
+          paletteRow("打开 \(superAgent.profile.assistantName) 会话与简报 (⌘3)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateChief() }
+          Divider().padding(.vertical, 4)
+          paletteRow(superAgent.route == .me ? "退出「我」Super Agent 空间 (⌘0)" : "打开「我」Super Agent 空间 (⌘0)") { desk.paletteOpen = false; superAgent.toggleMe() }
+          paletteRow("我 · 活页面与文件") { desk.paletteOpen = false; superAgent.openMe(section: .pages) }
+          paletteRow("我 · 自动化 (Routines)") { desk.paletteOpen = false; superAgent.openMe(section: .routines) }
+          paletteRow("我 · 技能与 Agent") { desk.paletteOpen = false; superAgent.openMe(section: .skills) }
+          paletteRow("我 · 连接器与三档权限") { desk.paletteOpen = false; superAgent.openMe(section: .connectors) }
+          paletteRow("我 · 记忆与知识") { desk.paletteOpen = false; superAgent.openMe(section: .memory) }
+          Divider().padding(.vertical, 4)
+          paletteRow("更换头像与助手形象") { desk.paletteOpen = false; superAgent.openProfile(tab: .me) }
+          paletteRow("Vault 凭证保险箱") { desk.paletteOpen = false; superAgent.openSettings(tab: .vault) }
+          paletteRow("软件设置 (⌘,)") { desk.paletteOpen = false; superAgent.openSettings(tab: .general) }
+          paletteRow(superAgent.dockCollapsed ? "展开左侧运行时轨 (⌘⇧B)" : "折叠左侧运行时轨 (⌘⇧B)") { desk.paletteOpen = false; superAgent.dockCollapsed.toggle() }
+          Divider().padding(.vertical, 4)
+          paletteRow("让 Codex 预审 MR!17（模拟只读备料）") {
+            desk.paletteOpen = false
+            Task { await desk.sendChiefMessage("让 Codex 预审 MR!17") }
+          }
+          paletteRow("模拟收到新消息打断（测试感知过时保护）") {
+            desk.paletteOpen = false
+            superAgent.route = .normal
+            desk.simulateIncomingChange()
+            onNavigateDesk(.queue)
+          }
+        }.padding(8)
+      }.frame(maxHeight: 400)
     }
     .frame(width: 500)
     .background(.white, in: RoundedRectangle(cornerRadius: 18))

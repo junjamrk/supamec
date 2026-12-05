@@ -1,0 +1,2469 @@
+import AppKit
+import CoreGraphics
+import CryptoKit
+import Foundation
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Navigation & Tabs
+
+public enum SuperRoute: Equatable, Sendable {
+  case normal
+  case me
+  case runtime(String)
+  case session(String)
+}
+
+public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
+  case pages, routines, skills, connectors, memory
+  public var id: String { rawValue }
+  public var title: String {
+    switch self {
+    case .pages: return "活页面与文件"
+    case .routines: return "自动化"
+    case .skills: return "技能与 Agent"
+    case .connectors: return "连接器"
+    case .memory: return "记忆与知识"
+    }
+  }
+  public var subtitle: String {
+    switch self {
+    case .pages: return "Pages · Files"
+    case .routines: return "定时 · 事件 · 规则"
+    case .skills: return "SKILL.md · 蓝图"
+    case .connectors: return "三档权限管理"
+    case .memory: return "画像 · .md · 口径"
+    }
+  }
+  public var sfSymbol: String {
+    switch self {
+    case .pages: return "rectangle.grid.2x2"
+    case .routines: return "clock.arrow.2.circlepath"
+    case .skills: return "sparkles"
+    case .connectors: return "powerplug"
+    case .memory: return "book.closed"
+    }
+  }
+}
+
+public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
+  case general, appearance, vault, privacy, about
+  public var id: String { rawValue }
+  public var label: String {
+    switch self {
+    case .general: return "通用"
+    case .appearance: return "外观"
+    case .vault: return "Vault"
+    case .privacy: return "隐私与审计"
+    case .about: return "关于"
+    }
+  }
+}
+
+public enum SuperProfileTab: String, CaseIterable, Identifiable, Sendable {
+  case me, assistant
+  public var id: String { rawValue }
+  public var label: String { self == .me ? "我的资料" : "助手形象" }
+}
+
+// MARK: - Profile & Identity (Identity.md)
+
+public enum OwnerAvatarKind: String, Codable, Equatable, Sendable {
+  case mono, preset, file
+}
+
+public enum OwnerAvatarPreset: String, CaseIterable, Codable, Identifiable, Equatable, Sendable {
+  case aurora, mint, dusk, slate
+  public var id: String { rawValue }
+  public var label: String {
+    switch self {
+    case .aurora: return "极光紫"
+    case .mint: return "晨雾绿"
+    case .dusk: return "暮霞桃"
+    case .slate: return "静谧蓝"
+    }
+  }
+  public var colors: [Color] {
+    switch self {
+    case .aurora: return [Color(rgb: 0x5945c6), Color(rgb: 0x9b7bf7), Color(rgb: 0xe8a4e8)]
+    case .mint: return [Color(rgb: 0x17634e), Color(rgb: 0x2f9b7c), Color(rgb: 0x8be0c0)]
+    case .dusk: return [Color(rgb: 0xc25142), Color(rgb: 0xe58a66), Color(rgb: 0xf7cb9e)]
+    case .slate: return [Color(rgb: 0x253657), Color(rgb: 0x4a6fa5), Color(rgb: 0x98b8e2)]
+    }
+  }
+}
+
+public enum AssistantAvatarKind: String, Codable, Equatable, Sendable {
+  case asset, file
+}
+
+public struct SuperProfile: Codable, Equatable, Sendable {
+  public var name: String
+  public var title: String
+  public var role: String
+  public var rhythm: String
+  public var timezone: String
+  public var avatarKind: OwnerAvatarKind
+  public var avatarText: String
+  public var avatarColorHex: String
+  public var avatarPreset: OwnerAvatarPreset
+  public var avatarFileName: String?
+  public var assistantName: String
+  public var assistantRole: String
+  public var assistantAvatarKind: AssistantAvatarKind
+  public var assistantAvatarAsset: String
+  public var assistantAvatarFileName: String?
+  public var pauseMemory: Bool
+  public var lastOrganizedAt: Date
+
+  public static let defaultSwatches: [(hex: String, name: String)] = [
+    ("#17634e", "翡翠绿"),
+    ("#5945c6", "鸢尾紫"),
+    ("#141414", "墨黑"),
+    ("#8f4736", "陶土红"),
+    ("#3b5f8a", "黛蓝"),
+    ("#905b20", "琥珀棕"),
+  ]
+
+  public static let assistantAssets: [(id: String, name: String)] = [
+    ("hermes", "Hermes"),
+    ("codex", "Codex"),
+    ("claude", "Claude"),
+    ("manus", "Manus"),
+    ("chatgpt", "Spark"),
+  ]
+
+  public static func initial(now: Date = Date()) -> SuperProfile {
+    SuperProfile(
+      name: "我",
+      title: "我的 Super Agent",
+      role: "技术负责人 · 研发平台",
+      rhythm: "09:30 - 12:00",
+      timezone: "Asia/Shanghai (UTC+8)",
+      avatarKind: .mono,
+      avatarText: "我",
+      avatarColorHex: "#17634e",
+      avatarPreset: .aurora,
+      avatarFileName: nil,
+      assistantName: "Personal Agent",
+      assistantRole: "幕僚长与任务路由器",
+      assistantAvatarKind: .asset,
+      assistantAvatarAsset: "hermes",
+      assistantAvatarFileName: nil,
+      pauseMemory: false,
+      lastOrganizedAt: now.addingTimeInterval(-8 * 3600)
+    )
+  }
+
+  public func renderIdentityMarkdown() -> String {
+    let avDesc: String
+    switch avatarKind {
+    case .file: avDesc = "自定义上传头像 (\(avatarFileName ?? "avatar-owner.jpg"))"
+    case .preset: avDesc = "渐变预设 (\(avatarPreset.rawValue))"
+    case .mono: avDesc = "单字头像「\(avatarText)」(\(avatarColorHex))"
+    }
+    let paDesc = assistantAvatarKind == .file
+      ? "自定义上传头像 (\(assistantAvatarFileName ?? "avatar-assistant.jpg"))"
+      : "内置形象 (\(assistantAvatarAsset))"
+    return [
+      "# Identity.md",
+      "",
+      "- 称呼: \(name)（\(role)）",
+      "- 空间标题: \(title)",
+      "- 个人头像: \(avDesc)",
+      "- 助手名称: \(assistantName)（\(assistantRole)）",
+      "- 助手头像: \(paDesc)",
+      "- 时区: \(timezone)",
+      "- 深度工作时段: \(rhythm)",
+      "- 简报窗口: 08:30 早报 / 19:00 晚报",
+      "",
+    ].joined(separator: "\n")
+  }
+}
+
+// MARK: - Q2 Opus-Consensus Execution Domain (Runtime = Host × CLI, Session + Turn + Artifact)
+
+public enum CliPreset: String, Codable, CaseIterable, Equatable, Sendable {
+  case codex, claude, opencode, custom
+  public var defaultName: String {
+    switch self {
+    case .codex: return "Codex"
+    case .claude: return "Claude"
+    case .opencode: return "OpenCode"
+    case .custom: return "CLI"
+    }
+  }
+  public var hasHoverSprite: Bool { self == .codex || self == .claude }
+  public var isPixelSprite: Bool { self == .claude }
+  public var frameCount: Int { self == .claude ? 16 : 14 }
+  public var fps: Double { self == .claude ? 8.0 : 12.0 }
+}
+
+public enum RuntimeAuthState: String, Codable, Equatable, Sendable {
+  case ok
+  case loginRequired = "login_required"
+  case offline
+}
+
+public enum RuntimeChannel: String, Codable, Equatable, Sendable {
+  case acp, native, pty
+}
+
+public enum EnforcementLevel: String, Codable, Equatable, Sendable {
+  case hard, approval, prompt
+  public var tooltip: String {
+    switch self {
+    case .hard: return "hard · 沙箱硬隔离"
+    case .approval: return "approval · 审批拦截"
+    case .prompt: return "prompt · 提示约束"
+    }
+  }
+}
+
+public struct RuntimeCapability: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { name }
+  public let name: String
+  public let enforcement: EnforcementLevel
+  public let note: String
+}
+
+public struct SuperHost: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var label: String
+  public var shortLabel: String
+  public var isLocal: Bool
+  public var sshTarget: String?
+  public var latencyMs: Int
+}
+
+public struct SuperRuntime: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let hostId: String
+  public let preset: CliPreset
+  public var name: String
+  public var version: String
+  public var binaryPath: String?
+  public var detectedOnDisk: Bool
+  public var channel: RuntimeChannel
+  public var auth: RuntimeAuthState
+  public var authHint: String?
+  public var hidden: Bool
+  public var recentCwds: [String]
+  public var capabilities: [RuntimeCapability]
+}
+
+public enum SandboxMode: String, Codable, CaseIterable, Equatable, Sendable {
+  case readOnly = "read_only"
+  case workspaceWrite = "workspace_write"
+  public var label: String { self == .readOnly ? "只读沙箱" : "工作区可写" }
+}
+
+public enum SessionStatus: String, Codable, Equatable, Sendable {
+  case working, blocked, idle, done, lost
+}
+
+public enum SessionLinkState: String, Codable, Equatable, Sendable {
+  case attached, detached
+}
+
+public enum SessionOrigin: String, Codable, Equatable, Sendable {
+  case userDock = "user_dock"
+  case router
+  case agent // ephemeral child: only allows once | reject!
+}
+
+public enum PermissionDecision: String, Codable, Equatable, Sendable {
+  case once, session, reject
+}
+
+public struct KnowledgeSnapshotRef: Codable, Equatable, Identifiable, Sendable {
+  public var id: String
+  public var rev: Int
+  public var hours: Double?
+}
+
+public struct SuperArtifact: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let turnId: String
+  public let kind: String // "diff" | "draft" | "test_report" | "file"
+  public let title: String
+  public let summary: String
+  public let sha256: String
+  public let uri: String
+  public let createdAt: Date
+}
+
+public struct SuperPermissionRequest: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let sessionId: String
+  public let turnId: String
+  public let tool: String
+  public let command: String
+  public let cwd: String
+  public let network: Bool
+  public let summary: String
+  public let options: [PermissionDecision]
+  public var decision: PermissionDecision?
+  public var downstreamSent: String? // ALWAYS "allow_once" or "deny" — NEVER "allow_always"!
+  public var autoAnsweredByHubCache: Bool
+  public var note: String?
+  public var decidedAt: Date?
+}
+
+public struct TurnStep: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let at: Date
+  public let ok: Bool
+  public let text: String
+}
+
+public struct SuperTurn: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let sessionId: String
+  public let seq: Int
+  public let prompt: String
+  public var contextRev: Int?
+  public var knowledgeSnapshot: [KnowledgeSnapshotRef]
+  public var stale: Bool
+  public var staleReason: String?
+  public var status: String // "running" | "blocked" | "completed" | "interrupted"
+  public var enforcement: EnforcementLevel
+  public var steps: [TurnStep]
+  public var response: String?
+  public var permission: SuperPermissionRequest?
+  public var artifacts: [SuperArtifact]
+  public let startedAt: Date
+  public var finishedAt: Date?
+}
+
+public struct DiffLine: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let kind: String // "hdr" | "ctx" | "add" | "del"
+  public let oldNo: Int?
+  public let newNo: Int?
+  public let text: String
+}
+
+public struct DiffComment: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let lineId: String
+  public let text: String
+  public let at: Date
+}
+
+public struct PtyLogLine: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let at: Date
+  public let kind: String // "sys" | "in" | "out" | "warn" | "ok"
+  public let text: String
+}
+
+public struct WorktreeInfo: Codable, Equatable, Sendable {
+  public let branch: String
+  public let path: String
+}
+
+public struct SuperSession: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var title: String
+  public let runtimeId: String
+  public var specId: String?
+  public var episodeId: String?
+  public var episodeTitle: String?
+  public var parentSessionId: String?
+  public let cwd: String
+  public var worktree: WorktreeInfo?
+  public let nativeSessionId: String
+  public var status: SessionStatus
+  public var link: SessionLinkState
+  public var ptyAttachable: Bool
+  public var ptyNeedsOtp: Bool
+  public let origin: SessionOrigin
+  public var sandbox: SandboxMode
+  public var isLiveMode: Bool
+  public var diffAdded: Int
+  public var diffRemoved: Int
+  public var diffLines: [DiffLine]
+  public var diffComments: [DiffComment]
+  public var hubApprovalCache: [String]
+  public var turns: [SuperTurn]
+  public var ptyLog: [PtyLogLine]
+  public let createdAt: Date
+  public var updatedAt: Date
+}
+
+public enum AgentSpecKind: String, Codable, Equatable, Sendable {
+  case configured, ephemeral, externalService = "external_service"
+  public var label: String {
+    switch self {
+    case .configured: return "已配置"
+    case .ephemeral: return "临时子 Agent"
+    case .externalService: return "外部服务 · V2"
+    }
+  }
+}
+
+public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var name: String
+  public var kind: AgentSpecKind
+  public var summary: String
+  public var defaultRuntimeId: String?
+  public var iconAsset: String?
+  public var enforcement: EnforcementLevel
+}
+
+public struct HubAuditEntry: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let at: Date
+  public let text: String
+}
+
+// MARK: - Super Agent "我" Assets (Meta Muse + xAI Grok Bot)
+
+public enum LivePageKind: String, Codable, Equatable, Sendable {
+  case tracker, briefing, report, custom
+  public var accentColors: [Color] {
+    switch self {
+    case .tracker: return [Color(rgb: 0x5945c6), Color(rgb: 0x9d8cf2)]
+    case .briefing: return [Color(rgb: 0x17634e), Color(rgb: 0x54a88d)]
+    case .report: return [Color(rgb: 0xd4892a), Color(rgb: 0xf0b86b)]
+    case .custom: return [Color(rgb: 0x3b5f8a), Color(rgb: 0x7da1cf)]
+    }
+  }
+  public var dotColor: Color {
+    switch self {
+    case .tracker: return Color(rgb: 0x5945c6)
+    case .briefing: return Color(rgb: 0x17634e)
+    case .report: return Color(rgb: 0xd4892a)
+    case .custom: return Color(rgb: 0x3b5f8a)
+    }
+  }
+}
+
+public struct LivePageSection: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { heading }
+  public var heading: String
+  public var bullets: [String]
+}
+
+public struct LivePage: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var title: String
+  public var subtitle: String
+  public var kind: LivePageKind
+  public var pinned: Bool
+  public var autoRefresh: String
+  public var updatedAt: Date
+  public var summary: String
+  public var sections: [LivePageSection]
+  public var sourceLabel: String
+}
+
+public struct SharedFileEntry: Identifiable, Equatable, Sendable {
+  public let id: String
+  public let name: String
+  public let folder: String
+  public let url: URL
+  public let sizeBytes: Int64
+  public let updatedAt: Date
+  public var preview: String
+  public var sizeLabel: String {
+    if sizeBytes < 1024 { return "\(max(1, sizeBytes)) B" }
+    return String(format: "%.1f KB", Double(sizeBytes) / 1024.0)
+  }
+  public var badgeExt: String {
+    let ext = url.pathExtension.uppercased()
+    return ext.isEmpty ? "FILE" : String(ext.prefix(4))
+  }
+}
+
+public enum RoutineTriggerKind: String, Codable, Equatable, Sendable {
+  case schedule, event
+}
+
+public struct RoutineDryRun: Codable, Equatable, Sendable {
+  public var scanned: Int
+  public var matched: Int
+  public var examples: [String]
+}
+
+public struct RoutineRunLog: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let at: Date
+  public let durationMs: Int
+  public let status: String
+  public let summary: String
+}
+
+public struct SuperRoutine: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var name: String
+  public var triggerKind: RoutineTriggerKind
+  public var triggerLabel: String
+  public var runtimeId: String
+  public var enabled: Bool
+  public var description: String
+  public var instruction: String
+  public var dryRunSample: RoutineDryRun
+  public var runs: [RoutineRunLog]
+}
+
+public struct SuperSkill: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var command: String
+  public var name: String
+  public var summary: String
+  public var enabled: Bool
+  public var usageCount: Int
+  public var source: String
+  public var fileName: String
+  public var markdown: String
+}
+
+public enum ConnectorLevel: String, Codable, CaseIterable, Equatable, Sendable {
+  case off, read, interact
+  public var rank: Int {
+    switch self {
+    case .off: return 0
+    case .read: return 1
+    case .interact: return 2
+    }
+  }
+  public var label: String {
+    switch self {
+    case .off: return "关闭"
+    case .read: return "只读"
+    case .interact: return "可交互"
+    }
+  }
+}
+
+public struct SuperConnector: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var name: String
+  public var category: String
+  public var desc: String
+  public var level: ConnectorLevel
+  public let maxLevel: ConnectorLevel
+  public var lockReason: String?
+  public var statusText: String
+  public var accountHint: String
+  public var glyph: String
+  public var tintHex: String
+}
+
+public enum MemorySectionKind: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+  case rhythm, focus, style
+  public var id: String { rawValue }
+  public var heading: String {
+    switch self {
+    case .rhythm: return "身份与工作节奏"
+    case .focus: return "当前重心"
+    case .style: return "沟通与表达偏好"
+    }
+  }
+}
+
+public struct MemorySentence: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var section: MemorySectionKind
+  public var text: String
+  public var source: String
+  public var updatedAt: Date
+}
+
+public enum VaultSecretKind: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+  case token, ssh, sso, session
+  public var id: String { rawValue }
+  public var label: String {
+    switch self {
+    case .token: return "Token"
+    case .ssh: return "SSH"
+    case .sso: return "SSO"
+    case .session: return "Session"
+    }
+  }
+}
+
+public struct VaultSecret: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public var name: String
+  public var kind: VaultSecretKind
+  public var masked: String
+  public var scope: String
+  public var lastUsedAt: Date
+  public var expiresLabel: String
+}
+
+public struct SuperUndoMemory: Equatable {
+  public let item: MemorySentence
+  public let message: String
+}
+
+// MARK: - Helpers
+
+public enum SuperImageHelper {
+  public static func color(hex: String, fallback: Color? = nil) -> Color {
+    let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+    guard cleaned.count == 6, let val = Int(cleaned, radix: 16) else { return fallback ?? Color(rgb: 0x17634e) }
+    return Color(rgb: val)
+  }
+
+  public static func sha256Short(_ value: String, length: Int = 8) -> String {
+    let digest = SHA256.hash(data: Data(value.utf8))
+    return String(digest.map { String(format: "%02x", $0) }.joined().prefix(length))
+  }
+
+  /// Center-crops any supported local image file (PNG/JPEG/WebP/HEIC) to a square retina JPEG.
+  public static func cropToSquareJPEG(sourceURL: URL, targetPixels: Int = 160) throws -> Data {
+    guard let src = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+      throw NSError(domain: "SuperAgent", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法读取或解析所选图片"])
+    }
+    let side = min(cg.width, cg.height)
+    let cropRect = CGRect(
+      x: max(0, (cg.width - side) / 2),
+      y: max(0, (cg.height - side) / 2),
+      width: side,
+      height: side
+    )
+    let cropped = cg.cropping(to: cropRect) ?? cg
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+      data: nil,
+      width: targetPixels,
+      height: targetPixels,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+      throw NSError(domain: "SuperAgent", code: 11, userInfo: [NSLocalizedDescriptionKey: "无法创建裁切画布"])
+    }
+    ctx.interpolationQuality = .high
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: targetPixels, height: targetPixels))
+    ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: targetPixels, height: targetPixels))
+    guard let outCG = ctx.makeImage() else {
+      throw NSError(domain: "SuperAgent", code: 12, userInfo: [NSLocalizedDescriptionKey: "裁切输出失败"])
+    }
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+      throw NSError(domain: "SuperAgent", code: 13, userInfo: [NSLocalizedDescriptionKey: "JPEG 编码器不可用"])
+    }
+    let opts = [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary
+    CGImageDestinationAddImage(dest, outCG, opts)
+    guard CGImageDestinationFinalize(dest) else {
+      throw NSError(domain: "SuperAgent", code: 14, userInfo: [NSLocalizedDescriptionKey: "写入裁切图片失败"])
+    }
+    return data as Data
+  }
+
+  public static func relativeTime(_ date: Date, now: Date = Date()) -> String {
+    let diff = max(0, now.timeIntervalSince(date))
+    let mins = Int(diff / 60)
+    if mins < 1 { return "刚刚" }
+    if mins < 60 { return "\(mins) 分钟前" }
+    let hrs = mins / 60
+    if hrs < 24 { return "\(hrs) 小时前" }
+    return "\(hrs / 24) 天前"
+  }
+}
+
+// MARK: - SuperAgentStore (Disk-Backed under ~/.superagent/)
+
+@MainActor
+public final class SuperAgentStore: ObservableObject {
+  public let rootURL: URL
+  private let fm = FileManager.default
+  private var avatarCache: [String: NSImage] = [:]
+  private var runningProcesses: [String: Process] = [:]
+  private var toastTask: Task<Void, Never>?
+  private var undoMemoryTask: Task<Void, Never>?
+
+  // Navigation & overlays
+  @Published public var route: SuperRoute = .normal
+  @Published public var lastNonMeRoute: SuperRoute = .normal
+  @Published public var meSection: SuperMeSection = .pages
+  @Published public var selectedPageId: String? = nil
+  @Published public var dockCollapsed: Bool = false {
+    didSet { UserDefaults.standard.set(dockCollapsed, forKey: "desktop.dockCollapsed") }
+  }
+  @Published public var settingsOpen: Bool = false
+  @Published public var settingsTab: SuperSettingsTab = .general
+  @Published public var profileOpen: Bool = false
+  @Published public var profileTab: SuperProfileTab = .me
+  @Published public var addCliOpen: Bool = false
+  @Published public var createPageRequested: Bool = false
+  @Published public var toastMessage: String? = nil
+  @Published public var pendingMemoryUndo: SuperUndoMemory? = nil
+  @Published public var avatarVersion: Int = 0
+  @Published public var flashSentenceId: String? = nil
+
+  // Super Agent Assets
+  @Published public var profile: SuperProfile
+  @Published public var pages: [LivePage] = []
+  @Published public var sharedFiles: [SharedFileEntry] = []
+  @Published public var routines: [SuperRoutine] = []
+  @Published public var skills: [SuperSkill] = []
+  @Published public var connectors: [SuperConnector] = []
+  @Published public var memorySentences: [MemorySentence] = []
+  @Published public var identityMarkdown: String = ""
+  @Published public var soulMarkdown: String = ""
+  @Published public var memoryMarkdown: String = ""
+  @Published public var vault: [VaultSecret] = []
+
+  // Q2 Runtime / Session / Turn / Spec / Audit
+  @Published public var hosts: [SuperHost] = []
+  @Published public var runtimes: [SuperRuntime] = []
+  @Published public var sessions: [SuperSession] = []
+  @Published public var specs: [SuperAgentSpec] = []
+  @Published public var hubAuditLog: [HubAuditEntry] = []
+
+  public static func defaultRootURL() -> URL {
+    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".superagent", isDirectory: true)
+  }
+
+  public init(rootDirectory: URL? = nil, autoProbe: Bool = true) {
+    self.rootURL = rootDirectory ?? Self.defaultRootURL()
+    self.profile = SuperProfile.initial()
+    self.dockCollapsed = UserDefaults.standard.bool(forKey: "desktop.dockCollapsed")
+    bootstrapFromDiskOrSeed()
+    if autoProbe {
+      Task { [weak self] in await self?.probeLocalCLIs() }
+    }
+  }
+
+  // MARK: - Computed Summaries
+
+  public var activeRoutinesCount: Int { routines.filter(\.enabled).count }
+  public var activeConnectorsCount: Int { connectors.filter { $0.level != .off }.count }
+  public var pinnedPages: [LivePage] { pages.filter(\.pinned) }
+  public var totalMarkdownLines: Int {
+    let a = identityMarkdown.trimmingCharacters(in: .newlines).components(separatedBy: "\n").count
+    let b = soulMarkdown.trimmingCharacters(in: .newlines).components(separatedBy: "\n").count
+    let c = memoryMarkdown.trimmingCharacters(in: .newlines).components(separatedBy: "\n").count
+    return a + b + c
+  }
+  public var blockedSessionsCount: Int { sessions.filter { $0.status == .blocked || $0.ptyNeedsOtp }.count }
+  public var workingSessionsCount: Int { sessions.filter { $0.status == .working }.count }
+
+  public func sessions(for runtimeId: String) -> [SuperSession] {
+    sessions.filter { $0.runtimeId == runtimeId }
+  }
+
+  public func activeCount(for runtimeId: String) -> Int {
+    sessions.filter { $0.runtimeId == runtimeId && ($0.status == .working || $0.status == .blocked) }.count
+  }
+
+  public func allCliArtifacts() -> [(artifact: SuperArtifact, session: SuperSession, runtime: SuperRuntime?, turnSeq: Int)] {
+    var out: [(SuperArtifact, SuperSession, SuperRuntime?, Int)] = []
+    for s in sessions {
+      let rt = runtimes.first { $0.id == s.runtimeId }
+      for t in s.turns {
+        for a in t.artifacts {
+          out.append((a, s, rt, t.seq))
+        }
+      }
+    }
+    return out.sorted { $0.0.createdAt > $1.0.createdAt }
+  }
+
+  public func dockEdgeColor() -> Color {
+    if blockedSessionsCount > 0 { return Color(rgb: 0xd4892a) }
+    if workingSessionsCount > 0 { return Theme.agent }
+    return Theme.green.opacity(0.65)
+  }
+
+  // MARK: - Toast
+
+  public func showToast(_ text: String) {
+    toastTask?.cancel()
+    toastMessage = text
+    toastTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 2_600_000_000)
+      if !Task.isCancelled, self?.toastMessage == text {
+        self?.toastMessage = nil
+      }
+    }
+  }
+
+  // MARK: - Navigation Helpers
+
+  public func toggleMe() {
+    if route == .me {
+      exitMe()
+    } else {
+      openMe()
+    }
+  }
+
+  public func openMe(section: SuperMeSection? = nil, pageId: String? = nil) {
+    if route != .me { lastNonMeRoute = route }
+    if let section { meSection = section }
+    selectedPageId = pageId
+    route = .me
+  }
+
+  public func exitMe() {
+    route = lastNonMeRoute == .me ? .normal : lastNonMeRoute
+  }
+
+  public func openRuntime(_ id: String) {
+    route = .runtime(id)
+  }
+
+  public func openSession(_ id: String) {
+    route = .session(id)
+  }
+
+  public func openSettings(tab: SuperSettingsTab = .general) {
+    settingsTab = tab
+    settingsOpen = true
+  }
+
+  public func openProfile(tab: SuperProfileTab = .me) {
+    profileTab = tab
+    profileOpen = true
+  }
+
+  // MARK: - Avatar Disk Loading
+
+  public func ownerAvatarImage() -> NSImage? {
+    guard profile.avatarKind == .file, let name = profile.avatarFileName else { return nil }
+    return loadCachedAvatar(fileName: name)
+  }
+
+  public func assistantAvatarImage() -> NSImage? {
+    guard profile.assistantAvatarKind == .file, let name = profile.assistantAvatarFileName else { return nil }
+    return loadCachedAvatar(fileName: name)
+  }
+
+  private func loadCachedAvatar(fileName: String) -> NSImage? {
+    let key = "\(fileName)#\(avatarVersion)"
+    if let hit = avatarCache[key] { return hit }
+    let url = rootURL.appendingPathComponent(fileName)
+    guard let img = NSImage(contentsOf: url) else { return nil }
+    avatarCache[key] = img
+    return img
+  }
+
+  // MARK: - Identity Mutations
+
+  public func saveProfile(_ updated: SuperProfile, newOwnerImage: Data? = nil, newAssistantImage: Data? = nil) throws {
+    try ensureDirectories()
+    var next = updated
+    if let data = newOwnerImage {
+      let name = "avatar-owner.jpg"
+      try data.write(to: rootURL.appendingPathComponent(name), options: .atomic)
+      next.avatarKind = .file
+      next.avatarFileName = name
+    } else if next.avatarKind != .file, let old = next.avatarFileName {
+      try? fm.removeItem(at: rootURL.appendingPathComponent(old))
+      next.avatarFileName = nil
+    }
+    if let data = newAssistantImage {
+      let name = "avatar-assistant.jpg"
+      try data.write(to: rootURL.appendingPathComponent(name), options: .atomic)
+      next.assistantAvatarKind = .file
+      next.assistantAvatarFileName = name
+    } else if next.assistantAvatarKind != .file, let old = next.assistantAvatarFileName {
+      try? fm.removeItem(at: rootURL.appendingPathComponent(old))
+      next.assistantAvatarFileName = nil
+    }
+    next.name = next.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "我" : String(next.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+    next.title = next.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "我的 Super Agent" : String(next.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+    let cleanAv = next.avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
+    next.avatarText = cleanAv.isEmpty ? String(next.name.prefix(1)) : String(cleanAv.prefix(2))
+    next.assistantName = next.assistantName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Personal Agent" : String(next.assistantName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(28))
+
+    profile = next
+    avatarCache.removeAll()
+    avatarVersion += 1
+    identityMarkdown = profile.renderIdentityMarkdown()
+    try writeText(identityMarkdown, to: rootURL.appendingPathComponent("Identity.md"))
+    persistJSON(profile, file: "profile.json")
+    showToast("已更新头像与身份，并同步至 Identity.md")
+  }
+
+  public func resetProfileToDefault() {
+    let keepPause = profile.pauseMemory
+    let keepOrg = profile.lastOrganizedAt
+    if let old = profile.avatarFileName { try? fm.removeItem(at: rootURL.appendingPathComponent(old)) }
+    if let old = profile.assistantAvatarFileName { try? fm.removeItem(at: rootURL.appendingPathComponent(old)) }
+    var fresh = SuperProfile.initial()
+    fresh.pauseMemory = keepPause
+    fresh.lastOrganizedAt = keepOrg
+    profile = fresh
+    avatarCache.removeAll()
+    avatarVersion += 1
+    identityMarkdown = profile.renderIdentityMarkdown()
+    try? writeText(identityMarkdown, to: rootURL.appendingPathComponent("Identity.md"))
+    persistJSON(profile, file: "profile.json")
+    showToast("已恢复默认头像与身份设定")
+  }
+
+  // MARK: - Pages & Shared Files
+
+  public func togglePinPage(_ id: String) {
+    guard let idx = pages.firstIndex(where: { $0.id == id }) else { return }
+    pages[idx].pinned.toggle()
+    persistJSON(pages, file: "pages.json")
+  }
+
+  public func refreshPage(_ id: String) {
+    guard let idx = pages.firstIndex(where: { $0.id == id }) else { return }
+    pages[idx].updatedAt = Date()
+    persistJSON(pages, file: "pages.json")
+    showToast("活页面已同步最新状态")
+  }
+
+  @discardableResult
+  public func createPage(title: String, prompt: String) -> LivePage? {
+    let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanPrompt.isEmpty else { return nil }
+    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let page = LivePage(
+      id: "page_\(UUID().uuidString.prefix(6).lowercased())",
+      title: cleanTitle.isEmpty ? String(cleanPrompt.prefix(18)) : String(cleanTitle.prefix(48)),
+      subtitle: "由 \(profile.assistantName) 动态生成 · 自动同步",
+      kind: .custom,
+      pinned: true,
+      autoRefresh: "每日 09:00 及相关事态变化时刷新",
+      updatedAt: Date(),
+      summary: "根据指令「\(cleanPrompt)」装配的持续活页面。后续变更将直接刷新本页，不再刷屏聊天记录。",
+      sections: [
+        LivePageSection(heading: "初始追踪要点", bullets: [
+          "已关联本机 Core 实时事态与飞书会话锚点。",
+          "已绑定本机与远端开发机活跃 CLI 产物快照。",
+          "可在「自动化」中为本页设置定时或事件刷新频率。",
+        ]),
+      ],
+      sourceLabel: "\(profile.assistantName) · 动态装配"
+    )
+    pages.insert(page, at: 0)
+    persistJSON(pages, file: "pages.json")
+    showToast("已生成活页面并钉选到左侧栏")
+    return page
+  }
+
+  public func deletePage(_ id: String) {
+    pages.removeAll { $0.id == id }
+    if selectedPageId == id { selectedPageId = nil }
+    persistJSON(pages, file: "pages.json")
+    showToast("已删除活页面")
+  }
+
+  public func createSharedFile(name: String, folder: String, content: String) {
+    let safeName = sanitizeFileName(name)
+    guard !safeName.isEmpty else { return }
+    let safeFolder = sanitizeFileName(folder)
+    let base = rootURL.appendingPathComponent("files", isDirectory: true)
+    let dir = safeFolder.isEmpty ? base : base.appendingPathComponent(safeFolder, isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let target = dir.appendingPathComponent(safeName)
+    let body = content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "# \(safeName)\n" : content
+    try? writeText(body, to: target)
+    reloadSharedFiles()
+    showToast("已存入 ~/.superagent/files/\(safeName)")
+  }
+
+  public func importSharedFile(from url: URL) {
+    let safeName = sanitizeFileName(url.lastPathComponent)
+    guard !safeName.isEmpty else { return }
+    let dir = rootURL.appendingPathComponent("files", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let dst = dir.appendingPathComponent(safeName)
+    if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+    do {
+      try fm.copyItem(at: url, to: dst)
+      reloadSharedFiles()
+      showToast("已导入 \(safeName) 到共享区")
+    } catch {
+      showToast("导入失败：\(error.localizedDescription)")
+    }
+  }
+
+  public func deleteSharedFile(_ id: String) {
+    guard let entry = sharedFiles.first(where: { $0.id == id }) else { return }
+    try? fm.removeItem(at: entry.url)
+    reloadSharedFiles()
+    showToast("已删除共享文件 \(entry.name)")
+  }
+
+  public func reloadSharedFiles() {
+    let base = rootURL.appendingPathComponent("files", isDirectory: true)
+    var found: [SharedFileEntry] = []
+    if let enumerator = fm.enumerator(at: base, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
+      for case let fileURL as URL in enumerator {
+        let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+        guard vals?.isRegularFile == true else { continue }
+        let rel = fileURL.path.replacingOccurrences(of: base.path + "/", with: "")
+        let parts = rel.components(separatedBy: "/")
+        let folder = parts.count > 1 ? parts[0] : "共享根目录"
+        let size = Int64(vals?.fileSize ?? 0)
+        let mod = vals?.contentModificationDate ?? Date()
+        let textPreview: String
+        if size <= 128_000, let raw = try? String(contentsOf: fileURL, encoding: .utf8) {
+          textPreview = String(raw.prefix(2000))
+        } else {
+          textPreview = "（二进制或大文件，可点「在 Finder 中显示」查看）"
+        }
+        found.append(SharedFileEntry(id: rel, name: fileURL.lastPathComponent, folder: folder, url: fileURL, sizeBytes: size, updatedAt: mod, preview: textPreview))
+      }
+    }
+    sharedFiles = found.sorted { $0.updatedAt > $1.updatedAt }
+  }
+
+  // MARK: - Routines
+
+  public func toggleRoutine(_ id: String) {
+    guard let idx = routines.firstIndex(where: { $0.id == id }) else { return }
+    routines[idx].enabled.toggle()
+    persistJSON(routines, file: "routines.json")
+  }
+
+  public func runRoutineNow(_ id: String) {
+    guard let idx = routines.firstIndex(where: { $0.id == id }) else { return }
+    let dur = Int.random(in: 580...1180)
+    let r = routines[idx]
+    let log = RoutineRunLog(
+      id: "rr_\(UUID().uuidString.prefix(6).lowercased())",
+      at: Date(),
+      durationMs: dur,
+      status: "ok",
+      summary: "手动试跑完成（\(String(format: "%.2f", Double(dur) / 1000.0))s）· 命中 \(r.dryRunSample.matched) 项，独立子线程只读执行"
+    )
+    routines[idx].runs.insert(log, at: 0)
+    if r.id == "rt_release_page", let pIdx = pages.firstIndex(where: { $0.id == "page_release_a" }) {
+      pages[pIdx].updatedAt = Date()
+      persistJSON(pages, file: "pages.json")
+    }
+    appendAudit("Routine「\(r.name)」手动试跑完成（\(r.runtimeId)）")
+    persistJSON(routines, file: "routines.json")
+    showToast("试跑完成，结果已记入执行记录")
+  }
+
+  public func createRoutine(name: String, triggerKind: RoutineTriggerKind, triggerLabel: String, runtimeId: String, instruction: String) {
+    let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let inst = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !n.isEmpty, !inst.isEmpty else { return }
+    let trig = triggerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let item = SuperRoutine(
+      id: "rt_\(UUID().uuidString.prefix(6).lowercased())",
+      name: String(n.prefix(48)),
+      triggerKind: triggerKind,
+      triggerLabel: trig.isEmpty ? (triggerKind == .schedule ? "工作日 09:00" : "事件 · 飞书提及我") : String(trig.prefix(40)),
+      runtimeId: runtimeId,
+      enabled: true,
+      description: String(inst.prefix(80)),
+      instruction: String(inst.prefix(300)),
+      dryRunSample: RoutineDryRun(scanned: 22, matched: 3, examples: ["过去 7 天共匹配 3 条高相关事件", "默认独立子线程只读执行，不触发真实外发"]),
+      runs: []
+    )
+    routines.insert(item, at: 0)
+    persistJSON(routines, file: "routines.json")
+    showToast("已创建自动化「\(item.name)」")
+  }
+
+  public func deleteRoutine(_ id: String) {
+    routines.removeAll { $0.id == id }
+    persistJSON(routines, file: "routines.json")
+    showToast("已删除自动化")
+  }
+
+  // MARK: - Skills & AgentSpecs (Real ~/.superagent/skills/*.md & agents/*.md)
+
+  public func toggleSkill(_ id: String) {
+    guard let idx = skills.firstIndex(where: { $0.id == id }) else { return }
+    skills[idx].enabled.toggle()
+    persistSkills()
+  }
+
+  public func saveSkillMarkdown(_ id: String, markdown: String) {
+    guard let idx = skills.firstIndex(where: { $0.id == id }) else { return }
+    skills[idx].markdown = markdown
+    let dir = rootURL.appendingPathComponent("skills", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? writeText(markdown, to: dir.appendingPathComponent(skills[idx].fileName))
+    persistSkills()
+    showToast("已保存 ~/.superagent/skills/\(skills[idx].fileName)")
+  }
+
+  public func createSkill(command: String, name: String, summary: String, source: String = "手动创建 · SKILL.md", markdown: String? = nil) {
+    let rawCmd = command.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !rawCmd.isEmpty, !cleanName.isEmpty else { return }
+    let cmd = "/\(String(rawCmd.prefix(28)))"
+    let slug = sanitizeFileName(rawCmd).lowercased()
+    let fileName = "\(slug.isEmpty ? "skill" : slug).md"
+    let sum = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+    let body = markdown ?? "# \(cmd)\n\n## 目标\n\(sum.isEmpty ? cleanName : sum)\n\n## 步骤\n1. 读取上下文与关联事态。\n2. 在隔离环境中只读核验。\n3. 输出结构化结论与下一步建议。\n"
+    let sk = SuperSkill(
+      id: "sk_\(UUID().uuidString.prefix(6).lowercased())",
+      command: cmd,
+      name: String(cleanName.prefix(48)),
+      summary: sum.isEmpty ? cleanName : String(sum.prefix(120)),
+      enabled: true,
+      usageCount: 1,
+      source: source,
+      fileName: fileName,
+      markdown: body
+    )
+    skills.insert(sk, at: 0)
+    let dir = rootURL.appendingPathComponent("skills", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? writeText(body, to: dir.appendingPathComponent(fileName))
+    persistSkills()
+    showToast("已沉淀技能 \(cmd)")
+  }
+
+  public func deleteSkill(_ id: String) {
+    if let hit = skills.first(where: { $0.id == id }) {
+      let url = rootURL.appendingPathComponent("skills", isDirectory: true).appendingPathComponent(hit.fileName)
+      try? fm.removeItem(at: url)
+    }
+    skills.removeAll { $0.id == id }
+    persistSkills()
+    showToast("已删除技能")
+  }
+
+  public func promoteSpec(_ specId: String) {
+    guard let idx = specs.firstIndex(where: { $0.id == specId }), specs[idx].kind == .ephemeral else { return }
+    specs[idx].kind = .configured
+    let sp = specs[idx]
+    let dir = rootURL.appendingPathComponent("agents", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let md = "---\nid: \(sp.id)\nname: \(sp.name)\ndefaultRuntime: \(sp.defaultRuntimeId ?? "local:claude")\nenforcement: \(sp.enforcement.rawValue)\n---\n\n# \(sp.name)\n\n\(sp.summary)\n"
+    try? writeText(md, to: dir.appendingPathComponent("\(sanitizeFileName(sp.id)).md"))
+    appendAudit("临时子 Agent「\(sp.name)」已固化至 ~/.superagent/agents/\(sanitizeFileName(sp.id)).md")
+    persistJSON(specs, file: "specs.json")
+    showToast("已固化为正式 Agent 蓝图")
+  }
+
+  // MARK: - Connectors (3-tier off / read / interact with hard guardrail)
+
+  @discardableResult
+  public func setConnectorLevel(_ id: String, level: ConnectorLevel) -> Bool {
+    guard let idx = connectors.firstIndex(where: { $0.id == id }) else { return false }
+    let c = connectors[idx]
+    if level.rank > c.maxLevel.rank {
+      showToast(c.lockReason ?? "该连接器权限上限已锁定")
+      return false
+    }
+    connectors[idx].level = level
+    switch level {
+    case .off: connectors[idx].statusText = "已关闭"
+    case .read: connectors[idx].statusText = c.maxLevel == .read ? "只读锁定" : "只读已连接"
+    case .interact: connectors[idx].statusText = "可交互 · 受门禁保护"
+    }
+    appendAudit("连接器「\(c.name)」权限调整为 \(level.rawValue)")
+    persistJSON(connectors, file: "connectors.json")
+    let msg = level == .off ? "已关闭 \(c.name)" : level == .read ? "\(c.name) 已设为只读" : "\(c.name) 已开启可交互（受门禁保护）"
+    showToast(msg)
+    return true
+  }
+
+  // MARK: - Memory & Knowledge (Real ~/.superagent/{Identity,Soul,Memory}.md)
+
+  public func setPauseMemory(_ paused: Bool) {
+    profile.pauseMemory = paused
+    persistJSON(profile, file: "profile.json")
+    showToast(paused ? "已暂停新记忆记录（已有内容保留）" : "已恢复后台自动整理")
+  }
+
+  public func organizeMemoryNow() {
+    profile.lastOrganizedAt = Date()
+    persistJSON(profile, file: "profile.json")
+    showToast("Active Memory 已完成去重与整理")
+  }
+
+  /// Parses conversational input: "忘掉 xxx" forgets matching sentence; otherwise remembers and infers section.
+  public func submitMemoryInput(_ raw: String) {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return }
+
+    let forgetPrefixes = ["忘掉", "忘记", "删除记忆"]
+    for prefix in forgetPrefixes where text.hasPrefix(prefix) {
+      let kw = String(text.dropFirst(prefix.count))
+        .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:")))
+        .lowercased()
+      if !kw.isEmpty, let hit = memorySentences.first(where: { $0.text.lowercased().contains(kw) }) {
+        deleteMemorySentence(hit.id, label: "已忘掉：\(String(hit.text.prefix(16)))…")
+        return
+      }
+    }
+
+    var cleaned = text
+    for p in ["请记住", "记住"] where cleaned.hasPrefix(p) {
+      cleaned = String(cleaned.dropFirst(p.count))
+        .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:")))
+    }
+    guard !cleaned.isEmpty else { return }
+
+    let section: MemorySectionKind
+    if cleaned.contains("时段") || cleaned.contains("每天") || cleaned.contains("每周") || cleaned.contains("作息") || cleaned.contains("开发机") || cleaned.contains("早报") || cleaned.contains("晚报") {
+      section = .rhythm
+    } else if cleaned.contains("语气") || cleaned.contains("风格") || cleaned.contains("简洁") || cleaned.contains("回复") || cleaned.contains("周报") || cleaned.contains("不要") || cleaned.contains("避免") || cleaned.contains("偏好") || cleaned.contains("习惯") {
+      section = .style
+    } else {
+      section = .focus
+    }
+    let normalized = cleaned.hasSuffix("。") ? cleaned : "\(cleaned)。"
+    let item = MemorySentence(
+      id: "ms_\(UUID().uuidString.prefix(6).lowercased())",
+      section: section,
+      text: String(normalized.prefix(240)),
+      source: "刚刚通过指令记住",
+      updatedAt: Date()
+    )
+    memorySentences.append(item)
+    syncMemoryMarkdownToDisk()
+    flashSentenceId = item.id
+    showToast("已记住并写入 Memory.md")
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 1_400_000_000)
+      if self?.flashSentenceId == item.id { self?.flashSentenceId = nil }
+    }
+  }
+
+  public func editMemorySentence(_ id: String, text: String) {
+    let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty, let idx = memorySentences.firstIndex(where: { $0.id == id }) else { return }
+    memorySentences[idx].text = String(cleaned.prefix(240))
+    memorySentences[idx].source = "手动修改"
+    memorySentences[idx].updatedAt = Date()
+    syncMemoryMarkdownToDisk()
+    showToast("已更新并写入 Memory.md")
+  }
+
+  public func deleteMemorySentence(_ id: String, label: String = "已忘掉该条记忆") {
+    guard let removed = memorySentences.first(where: { $0.id == id }) else { return }
+    memorySentences.removeAll { $0.id == id }
+    syncMemoryMarkdownToDisk()
+    undoMemoryTask?.cancel()
+    pendingMemoryUndo = SuperUndoMemory(item: removed, message: label)
+    undoMemoryTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 5_000_000_000)
+      if !Task.isCancelled, self?.pendingMemoryUndo?.item.id == removed.id {
+        self?.pendingMemoryUndo = nil
+      }
+    }
+  }
+
+  public func undoDeleteMemory() {
+    undoMemoryTask?.cancel()
+    guard let pending = pendingMemoryUndo else { return }
+    pendingMemoryUndo = nil
+    if !memorySentences.contains(where: { $0.id == pending.item.id }) {
+      memorySentences.append(pending.item)
+      syncMemoryMarkdownToDisk()
+      showToast("已恢复记忆")
+    }
+  }
+
+  public func saveRawMarkdown(fileName: String, content: String) {
+    guard ["Identity.md", "Soul.md", "Memory.md"].contains(fileName) else { return }
+    if fileName == "Identity.md" { identityMarkdown = content }
+    else if fileName == "Soul.md" { soulMarkdown = content }
+    else { memoryMarkdown = content }
+    try? writeText(content, to: rootURL.appendingPathComponent(fileName))
+    profile.lastOrganizedAt = Date()
+    persistJSON(profile, file: "profile.json")
+    showToast("已保存 ~/.superagent/\(fileName)")
+  }
+
+  private func syncMemoryMarkdownToDisk() {
+    var lines = [
+      "# Memory.md",
+      "",
+      "<!-- 仅存本机私有笔记，由 Active Memory 自动整理；禁止直接作为 WAL 外发依据 -->",
+      "",
+    ]
+    for sec in MemorySectionKind.allCases {
+      let rows = memorySentences.filter { $0.section == sec }
+      guard !rows.isEmpty else { continue }
+      lines.append("## \(sec.heading)")
+      for r in rows { lines.append("- \(r.text)") }
+      lines.append("")
+    }
+    memoryMarkdown = lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
+    try? writeText(memoryMarkdown, to: rootURL.appendingPathComponent("Memory.md"))
+    persistJSON(memorySentences, file: "memory-sentences.json")
+  }
+
+  // MARK: - Vault (Zero-Exposure Masked Credentials, 0600 POSIX permissions)
+
+  public func addVaultSecret(name: String, kind: VaultSecretKind, scope: String, rawSecret: String) {
+    let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let raw = rawSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !n.isEmpty, !raw.isEmpty else { return }
+    let tail = raw.count >= 4 ? String(raw.suffix(4)) : "••••"
+    let sc = scope.trimmingCharacters(in: .whitespacesAndNewlines)
+    let entry = VaultSecret(
+      id: "vk_\(UUID().uuidString.prefix(6).lowercased())",
+      name: String(n.prefix(48)),
+      kind: kind,
+      masked: "\(kind.rawValue)_••••••••••\(tail)",
+      scope: sc.isEmpty ? "仅授权主机代理层注入" : String(sc.prefix(80)),
+      lastUsedAt: Date(),
+      expiresLabel: "本机 0600 存储（模型不可见）"
+    )
+    vault.insert(entry, at: 0)
+    persistVaultMetadata()
+    storeRawSecretProtected(id: entry.id, value: raw)
+    showToast("凭证已脱敏存入 Vault（模型不可见）")
+  }
+
+  public func deleteVaultSecret(_ id: String) {
+    vault.removeAll { $0.id == id }
+    persistVaultMetadata()
+    removeRawSecretProtected(id: id)
+    showToast("已从 Vault 移除凭证")
+  }
+
+  private func persistVaultMetadata() {
+    persistJSON(vault, file: "vault.json", posixMode: 0o600)
+  }
+
+  private func storeRawSecretProtected(id: String, value: String) {
+    let url = rootURL.appendingPathComponent(".vault-secrets.json")
+    var map: [String: String] = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    map[id] = value
+    if let data = try? JSONEncoder().encode(map) {
+      try? data.write(to: url, options: .atomic)
+      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+  }
+
+  private func removeRawSecretProtected(id: String) {
+    let url = rootURL.appendingPathComponent(".vault-secrets.json")
+    guard var map = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: String].self, from: $0) }) else { return }
+    map.removeValue(forKey: id)
+    if let data = try? JSONEncoder().encode(map) {
+      try? data.write(to: url, options: .atomic)
+      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+  }
+
+  // MARK: - Local macOS CLI Auto-Detection (Non-Blocking)
+
+  public func probeLocalCLIs() async {
+    let home = fm.homeDirectoryForCurrentUser.path
+    let candidates: [(preset: CliPreset, names: [String])] = [
+      (.claude, ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]),
+      (.codex, ["\(home)/.nvm/versions/node/v24.15.0/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]),
+      (.opencode, ["\(home)/.nvm/versions/node/v24.15.0/bin/opencode", "\(home)/.opencode/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"]),
+    ]
+    let pathDirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+    var nvmBins: [String] = []
+    let nvmRoot = "\(home)/.nvm/versions/node"
+    if let versions = try? fm.contentsOfDirectory(atPath: nvmRoot) {
+      nvmBins = versions.sorted().reversed().map { "\(nvmRoot)/\($0)/bin" }
+    }
+
+    let found: [CliPreset: String] = await Task.detached(priority: .utility) {
+      let localFM = FileManager.default
+      var map: [CliPreset: String] = [:]
+      for (preset, explicit) in candidates {
+        let binName = preset.rawValue
+        let dynamicPaths = (pathDirs + nvmBins).map { "\($0)/\(binName)" }
+        for path in explicit + dynamicPaths {
+          if localFM.isExecutableFile(atPath: path) {
+            map[preset] = path
+            break
+          }
+        }
+      }
+      return map
+    }.value
+
+    for i in runtimes.indices where runtimes[i].hostId == "local" {
+      let preset = runtimes[i].preset
+      if let path = found[preset] {
+        runtimes[i].binaryPath = path
+        runtimes[i].detectedOnDisk = true
+        runtimes[i].auth = .ok
+        runtimes[i].authHint = "已探测到本机可执行文件"
+      } else {
+        runtimes[i].detectedOnDisk = false
+      }
+    }
+  }
+
+  // MARK: - Q2 Runtime / Session / Turn / Permission / Stale Operations
+
+  public func syncRouterSeedSnapshots(
+    chatEpisodeId: String?,
+    chatContextRev: Int?,
+    chatKnowledge: KnowledgeSnapshotRef?,
+    mrEpisodeId: String?,
+    mrContextRev: Int?
+  ) {
+    if let idx = sessions.firstIndex(where: { $0.id == "sess_lin_local" && $0.origin == .router }) {
+      if sessions[idx].episodeId == nil, let chatEpisodeId {
+        sessions[idx].episodeId = chatEpisodeId
+        if !sessions[idx].turns.isEmpty {
+          sessions[idx].turns[0].contextRev = chatContextRev ?? 1
+        }
+      }
+      if !sessions[idx].turns.isEmpty, sessions[idx].turns[0].knowledgeSnapshot.isEmpty, let chatKnowledge {
+        sessions[idx].turns[0].knowledgeSnapshot = [chatKnowledge]
+      }
+    }
+    if let idx = sessions.firstIndex(where: { $0.id == "sess_mr17_bj02" && $0.origin == .router }) {
+      if sessions[idx].episodeId == nil, let mrEpisodeId {
+        sessions[idx].episodeId = mrEpisodeId
+        if !sessions[idx].turns.isEmpty {
+          sessions[idx].turns[0].contextRev = mrContextRev ?? 1
+        }
+      }
+    }
+  }
+
+  public func reconcileKnowledgeStaleness(revisions: [String: Int], contextRevs: [String: Int]) {
+    for sIdx in sessions.indices {
+      let epId = sessions[sIdx].episodeId
+      for tIdx in sessions[sIdx].turns.indices {
+        var reasons: [String] = []
+        for snap in sessions[sIdx].turns[tIdx].knowledgeSnapshot {
+          if let latest = revisions[snap.id], latest != snap.rev {
+            reasons.append("签名知识「\(snap.id)」已升至 v\(latest)（本轮锁定 v\(snap.rev)）")
+          }
+        }
+        if let epId, let bound = sessions[sIdx].turns[tIdx].contextRev,
+           let latestRev = contextRevs[epId], latestRev > bound {
+          reasons.append("关联事态收到新消息 rev.\(latestRev)（本轮锁定 rev.\(bound)）")
+        }
+        if !reasons.isEmpty {
+          sessions[sIdx].turns[tIdx].stale = true
+          sessions[sIdx].turns[tIdx].staleReason = reasons.joined(separator: "；")
+        }
+      }
+    }
+  }
+
+  public func toggleRuntimeAuth(_ id: String, auth: RuntimeAuthState) {
+    guard let idx = runtimes.firstIndex(where: { $0.id == id }) else { return }
+    runtimes[idx].auth = auth
+    runtimes[idx].authHint = auth == .ok ? nil : auth == .loginRequired ? "需要通过终端完成 SSO 登录" : "探针离线"
+    appendAudit("运行时 \(id) 状态切换为 \(auth.rawValue)")
+    showToast("\(runtimes[idx].name) 状态已更新")
+  }
+
+  public func toggleRuntimeHidden(_ id: String) {
+    guard let idx = runtimes.firstIndex(where: { $0.id == id }) else { return }
+    runtimes[idx].hidden.toggle()
+  }
+
+  public func addHostOrRuntime(hostId: String, hostLabel: String, sshTarget: String?, preset: CliPreset, name: String) {
+    let hid = sanitizeFileName(hostId).lowercased()
+    guard !hid.isEmpty else { return }
+    if !hosts.contains(where: { $0.id == hid }) {
+      hosts.append(SuperHost(id: hid, label: hostLabel.isEmpty ? hid : hostLabel, shortLabel: String(hid.prefix(6)), isLocal: false, sshTarget: sshTarget, latencyMs: 24))
+    }
+    let rid = "\(hid):\(preset.rawValue)"
+    guard !runtimes.contains(where: { $0.id == rid }) else {
+      showToast("运行时 \(rid) 已存在")
+      return
+    }
+    let rt = SuperRuntime(
+      id: rid,
+      hostId: hid,
+      preset: preset,
+      name: name.isEmpty ? preset.defaultName : name,
+      version: "acp",
+      binaryPath: nil,
+      detectedOnDisk: false,
+      channel: .acp,
+      auth: .ok,
+      authHint: sshTarget.map { "SSH: \($0)" },
+      hidden: false,
+      recentCwds: ["/srv/repos"],
+      capabilities: [
+        RuntimeCapability(name: "ACP JSON-RPC", enforcement: .hard, note: "stdio over SSH"),
+        RuntimeCapability(name: "工具审批拦截", enforcement: .approval, note: "仅下发 allow_once"),
+      ]
+    )
+    runtimes.append(rt)
+    appendAudit("新增运行时槽 \(rid)")
+    showToast("已接入 \(rid)")
+  }
+
+  /// Atomic Session + Turn #1 creation (zero zombie sessions per Opus consensus).
+  @discardableResult
+  public func createSession(
+    runtimeId: String,
+    cwd: String,
+    prompt: String,
+    sandbox: SandboxMode = .readOnly,
+    worktreeBranch: String = "",
+    episodeId: String? = nil,
+    episodeTitle: String? = nil,
+    knowledgeSnapshot: [KnowledgeSnapshotRef] = [],
+    contextRev: Int? = nil,
+    origin: SessionOrigin = .userDock,
+    parentSessionId: String? = nil,
+    liveMode: Bool = false
+  ) -> SuperSession? {
+    let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanCwd.isEmpty, !cleanPrompt.isEmpty,
+          let rtIdx = runtimes.firstIndex(where: { $0.id == runtimeId }),
+          runtimes[rtIdx].auth == .ok else { return nil }
+    let rt = runtimes[rtIdx]
+    if !rt.recentCwds.contains(cleanCwd) { runtimes[rtIdx].recentCwds.insert(cleanCwd, at: 0) }
+
+    // Opus #9: unattached sessions MUST inject empty knowledgeSnapshot
+    let lockedSnap = episodeId == nil ? [] : knowledgeSnapshot
+    let now = Date()
+    let sessId = "sess_\(UUID().uuidString.prefix(8).lowercased())"
+    let turnId = "turn_\(UUID().uuidString.prefix(8).lowercased())"
+    let branch = worktreeBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = episodeTitle.map { "\($0.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? $0) · \(rt.name)" }
+      ?? String(cleanPrompt.prefix(24))
+    let useLive = liveMode && rt.hostId == "local" && rt.detectedOnDisk && rt.binaryPath != nil
+
+    let turn = SuperTurn(
+      id: turnId,
+      sessionId: sessId,
+      seq: 1,
+      prompt: cleanPrompt,
+      contextRev: episodeId == nil ? nil : (contextRev ?? 1),
+      knowledgeSnapshot: lockedSnap,
+      stale: false,
+      staleReason: nil,
+      status: "running",
+      enforcement: rt.preset == .codex && sandbox == .readOnly ? .hard : .approval,
+      steps: [
+        TurnStep(
+          id: UUID().uuidString,
+          at: now,
+          ok: true,
+          text: useLive
+            ? "启动本机真实 \(rt.name) 进程 @ \(cleanCwd)"
+            : (episodeId != nil
+              ? "已通过 \(rt.channel.rawValue.uppercased()) 创建 Session 与 Turn #1（锁定 \(lockedSnap.count) 条签名知识）"
+              : "已创建直连 Session 与 Turn #1（未挂载事态，knowledgeSnapshot 为空）")
+        ),
+      ],
+      response: nil,
+      permission: nil,
+      artifacts: [],
+      startedAt: now,
+      finishedAt: nil
+    )
+
+    let session = SuperSession(
+      id: sessId,
+      title: title,
+      runtimeId: runtimeId,
+      specId: nil,
+      episodeId: episodeId,
+      episodeTitle: episodeTitle,
+      parentSessionId: parentSessionId,
+      cwd: cleanCwd,
+      worktree: branch.isEmpty ? nil : WorktreeInfo(branch: branch, path: "\(cleanCwd)/.worktrees/\(branch.replacingOccurrences(of: "/", with: "-"))"),
+      nativeSessionId: "\(rt.preset == .claude ? "cc" : "thr")_\(UUID().uuidString.prefix(10).lowercased())",
+      status: .working,
+      link: .attached,
+      ptyAttachable: true,
+      ptyNeedsOtp: false,
+      origin: origin,
+      sandbox: sandbox,
+      isLiveMode: useLive,
+      diffAdded: 0,
+      diffRemoved: 0,
+      diffLines: [],
+      diffComments: [],
+      hubApprovalCache: [],
+      turns: [turn],
+      ptyLog: [
+        PtyLogLine(id: UUID().uuidString, at: now, kind: "sys", text: "[\(useLive ? "live-cli" : rt.channel.rawValue)] session/new @ \(rt.hostId):\(cleanCwd) (\(sandbox.rawValue))"),
+        PtyLogLine(id: UUID().uuidString, at: now, kind: "in", text: "> \(cleanPrompt)"),
+      ],
+      createdAt: now,
+      updatedAt: now
+    )
+
+    sessions.insert(session, at: 0)
+    appendAudit("原子创建 \(sessId) + Turn #1 (\(runtimeId), origin=\(origin.rawValue)\(useLive ? ", live" : ""))")
+    if useLive {
+      executeLiveLocalCLI(sessionId: sessId, turnId: turnId, runtime: rt, cwd: cleanCwd, prompt: cleanPrompt)
+    } else {
+      scheduleSimulatedTurn(sessionId: sessId, turnId: turnId, runtime: rt, prompt: cleanPrompt, isEphemeral: origin == .agent)
+    }
+    return session
+  }
+
+  public func sendTurn(sessionId: String, prompt: String, knowledgeSnapshot: [KnowledgeSnapshotRef] = [], contextRev: Int? = nil) {
+    let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty, let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+    let sess = sessions[sIdx]
+    guard sess.link == .attached, sess.status != .lost,
+          let rt = runtimes.first(where: { $0.id == sess.runtimeId }) else { return }
+
+    let now = Date()
+    let seq = (sess.turns.last?.seq ?? 0) + 1
+    let turnId = "turn_\(UUID().uuidString.prefix(8).lowercased())"
+    let lockedSnap = sess.episodeId == nil ? [] : knowledgeSnapshot
+    let turn = SuperTurn(
+      id: turnId,
+      sessionId: sess.id,
+      seq: seq,
+      prompt: clean,
+      contextRev: sess.episodeId == nil ? nil : (contextRev ?? 1),
+      knowledgeSnapshot: lockedSnap,
+      stale: false,
+      staleReason: nil,
+      status: "running",
+      enforcement: sess.sandbox == .readOnly ? .hard : .approval,
+      steps: [TurnStep(id: UUID().uuidString, at: now, ok: true, text: "发出 Turn #\(seq)（锁定 \(lockedSnap.count) 条签名知识）")],
+      response: nil,
+      permission: nil,
+      artifacts: [],
+      startedAt: now,
+      finishedAt: nil
+    )
+    sessions[sIdx].turns.append(turn)
+    sessions[sIdx].status = .working
+    sessions[sIdx].updatedAt = now
+    sessions[sIdx].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: now, kind: "in", text: "> [Turn #\(seq)] \(clean)"))
+
+    if sess.isLiveMode && rt.hostId == "local" && rt.binaryPath != nil {
+      executeLiveLocalCLI(sessionId: sess.id, turnId: turnId, runtime: rt, cwd: sess.cwd, prompt: clean)
+    } else {
+      scheduleSimulatedTurn(sessionId: sess.id, turnId: turnId, runtime: rt, prompt: clean, isEphemeral: sess.origin == .agent)
+    }
+  }
+
+  /// Hub-owned permission decision: ALWAYS sends "allow_once" (never "allow_always").
+  /// Ephemeral child sessions (origin == .agent) strictly reject .session caching!
+  @discardableResult
+  public func resolvePermission(permissionId: String, decision: PermissionDecision, note: String = "") -> Bool {
+    for sIdx in sessions.indices {
+      for tIdx in sessions[sIdx].turns.indices {
+        guard var perm = sessions[sIdx].turns[tIdx].permission, perm.id == permissionId else { continue }
+        if decision == .session && sessions[sIdx].origin == .agent {
+          showToast("临时子 Agent 仅允许单次放行或拒绝")
+          return false
+        }
+        let now = Date()
+        perm.decision = decision
+        perm.decidedAt = now
+        perm.note = note.isEmpty ? nil : note
+        perm.downstreamSent = decision == .reject ? "deny" : "allow_once"
+        sessions[sIdx].turns[tIdx].permission = perm
+
+        if decision == .reject {
+          sessions[sIdx].turns[tIdx].status = "interrupted"
+          sessions[sIdx].turns[tIdx].finishedAt = now
+          sessions[sIdx].turns[tIdx].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: false, text: "本人已拒绝执行\(note.isEmpty ? "" : "（\(note)）")"))
+          sessions[sIdx].status = .idle
+          sessions[sIdx].updatedAt = now
+          sessions[sIdx].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: now, kind: "warn", text: "[acp] permission \(permissionId) denied"))
+          appendAudit("审批 \(permissionId): reject (deny)")
+          return true
+        }
+
+        if decision == .session {
+          let key = "\(perm.tool):go test"
+          if !sessions[sIdx].hubApprovalCache.contains(key) { sessions[sIdx].hubApprovalCache.append(key) }
+          sessions[sIdx].turns[tIdx].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: true, text: "已记录 Hub 本地会话缓存；向下游 CLI 发送 allow_once（永不发 allow_always）"))
+          appendAudit("审批 \(permissionId): session(Hub缓存) -> 下游 allow_once")
+        } else {
+          sessions[sIdx].turns[tIdx].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: true, text: "本人批准「仅本次允许」；向下游 CLI 发送 allow_once"))
+          appendAudit("审批 \(permissionId): once -> 下游 allow_once")
+        }
+        sessions[sIdx].turns[tIdx].status = "running"
+        sessions[sIdx].status = .working
+        sessions[sIdx].updatedAt = now
+        sessions[sIdx].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: now, kind: "ok", text: "[acp] respond_approval \(permissionId) -> allow_once"))
+
+        let sid = sessions[sIdx].id
+        let tid = sessions[sIdx].turns[tIdx].id
+        let rid = sessions[sIdx].runtimeId
+        Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: 750_000_000)
+          guard let self,
+                let si = self.sessions.firstIndex(where: { $0.id == sid }),
+                let ti = self.sessions[si].turns.firstIndex(where: { $0.id == tid }),
+                self.sessions[si].turns[ti].status == "running" else { return }
+          let hash = SuperImageHelper.sha256Short("report:\(sid):\(tid)")
+          let doneAt = Date()
+          self.sessions[si].turns[ti].status = "completed"
+          self.sessions[si].turns[ti].finishedAt = doneAt
+          self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: doneAt, ok: true, text: "PASS · 14/14 竞态单测全绿（0 data race，0.42s）"))
+          self.sessions[si].turns[ti].response = "命令已通过并全部绿灯。Diff 与测试报告已附 sha256 哈希，可直接回到幕僚台核对草稿并签发。"
+          self.sessions[si].turns[ti].artifacts.append(SuperArtifact(
+            id: "art_\(UUID().uuidString.prefix(8).lowercased())",
+            turnId: tid,
+            kind: "test_report",
+            title: "go test -race 报告",
+            summary: "14 passed, 0 failed, 0 race (0.42s)",
+            sha256: hash,
+            uri: "artifact://\(rid)/\(sid)/race.log",
+            createdAt: doneAt
+          ))
+          self.sessions[si].status = .done
+          self.sessions[si].updatedAt = doneAt
+          self.sessions[si].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: doneAt, kind: "ok", text: "ok   pkg/retry  0.421s  (14 tests, -race clean) · sha256=\(hash)"))
+        }
+        return true
+      }
+    }
+    return false
+  }
+
+  public func resumeSession(_ id: String) {
+    guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+    sessions[idx].status = .idle
+    sessions[idx].link = .attached
+    sessions[idx].updatedAt = Date()
+    sessions[idx].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: Date(), kind: "ok", text: "[acp] session/resume \(sessions[idx].nativeSessionId) -> attached"))
+    appendAudit("已恢复会话 \(id)")
+    showToast("已恢复会话连接")
+  }
+
+  public func toggleSessionLink(_ id: String) {
+    guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+    let next: SessionLinkState = sessions[idx].link == .attached ? .detached : .attached
+    sessions[idx].link = next
+    sessions[idx].updatedAt = Date()
+    sessions[idx].ptyLog.append(PtyLogLine(
+      id: UUID().uuidString,
+      at: Date(),
+      kind: next == .detached ? "warn" : "ok",
+      text: next == .detached ? "[ssh] 隧道闪断 link=detached（远端保活，最后已知 status=\(sessions[idx].status.rawValue)）" : "[ssh] 隧道已重连 link=attached"
+    ))
+  }
+
+  public func addDiffComment(sessionId: String, lineId: String, text: String) {
+    let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty, let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+    sessions[idx].diffComments.append(DiffComment(id: UUID().uuidString, lineId: lineId, text: clean, at: Date()))
+    showToast("已添加行级批注")
+  }
+
+  public func attachSessionToEpisode(sessionId: String, episodeId: String, episodeTitle: String, contextRev: Int) {
+    guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+    sessions[idx].episodeId = episodeId
+    sessions[idx].episodeTitle = episodeTitle
+    if let lastIdx = sessions[idx].turns.indices.last, sessions[idx].turns[lastIdx].contextRev == nil {
+      sessions[idx].turns[lastIdx].contextRev = contextRev
+    }
+    appendAudit("Session \(sessionId) 补挂至事态「\(episodeTitle)」")
+    showToast("已挂载到事态")
+  }
+
+  public func interruptSession(_ id: String) {
+    if let proc = runningProcesses[id], proc.isRunning {
+      proc.terminate()
+      runningProcesses.removeValue(forKey: id)
+    }
+    guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+    if let last = sessions[idx].turns.indices.last, sessions[idx].turns[last].status == "running" {
+      sessions[idx].turns[last].status = "interrupted"
+      sessions[idx].turns[last].finishedAt = Date()
+      sessions[idx].turns[last].steps.append(TurnStep(id: UUID().uuidString, at: Date(), ok: false, text: "已由本人手动中断"))
+    }
+    sessions[idx].status = .idle
+    sessions[idx].updatedAt = Date()
+    showToast("已中断当前轮次")
+  }
+
+  /// Native macOS Terminal escape hatch — opens Terminal.app directly at cwd (or SSH target hint).
+  public func openInSystemTerminal(cwd: String, sshTarget: String? = nil) {
+    let expanded = (cwd as NSString).expandingTildeInPath
+    let targetDir = fm.fileExists(atPath: expanded) ? expanded : fm.homeDirectoryForCurrentUser.path
+    if let ssh = sshTarget, !ssh.isEmpty {
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString("ssh \(ssh) -t 'cd \(cwd) && exec $SHELL -l'", forType: .string)
+      showToast("已复制远端 SSH 命令并打开终端")
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    proc.arguments = ["-a", "Terminal", targetDir]
+    try? proc.run()
+  }
+
+  public func revealSuperAgentFolderInFinder(subpath: String? = nil) {
+    let url = subpath.map { rootURL.appendingPathComponent($0) } ?? rootURL
+    try? fm.createDirectory(at: url.hasDirectoryPath ? url : rootURL, withIntermediateDirectories: true)
+    NSWorkspace.shared.activateFileViewerSelecting([url])
+  }
+
+  private func scheduleSimulatedTurn(sessionId: String, turnId: String, runtime: SuperRuntime, prompt: String, isEphemeral: Bool) {
+    let lower = prompt.lowercased()
+    let needsShell = ["test", "race", "build", "run", "单测", "审批", "patch", "lint"].contains { lower.contains($0) }
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 850_000_000)
+      guard let self,
+            let si = self.sessions.firstIndex(where: { $0.id == sessionId }),
+            let ti = self.sessions[si].turns.firstIndex(where: { $0.id == turnId }),
+            self.sessions[si].turns[ti].status == "running" else { return }
+      let now = Date()
+      let cached = !isEphemeral && self.sessions[si].hubApprovalCache.contains("shell:go test")
+      if needsShell && !cached {
+        let permId = "perm_\(UUID().uuidString.prefix(8).lowercased())"
+        let cmd = runtime.hostId == "bj02" ? "go test ./pkg/retry/... -race -count=1" : "swift test --filter DeskStoreTests"
+        self.sessions[si].turns[ti].status = "blocked"
+        self.sessions[si].turns[ti].permission = SuperPermissionRequest(
+          id: permId,
+          sessionId: sessionId,
+          turnId: turnId,
+          tool: "shell",
+          command: cmd,
+          cwd: self.sessions[si].worktree?.path ?? self.sessions[si].cwd,
+          network: false,
+          summary: isEphemeral ? "临时子 Agent 请求只读校验（仅允许单次或拒绝）" : "在断网沙箱中运行测试命令",
+          options: isEphemeral ? [.once, .reject] : [.once, .session, .reject],
+          decision: nil,
+          downstreamSent: nil,
+          autoAnsweredByHubCache: false,
+          note: nil,
+          decidedAt: nil
+        )
+        self.sessions[si].status = .blocked
+        self.sessions[si].updatedAt = now
+        self.appendAudit("\(runtime.id) Turn #\(self.sessions[si].turns[ti].seq) 进入 blocked 等待审批")
+        return
+      }
+      if needsShell && cached {
+        self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: true, text: "命中 Hub 本地审批缓存：向下游发送 allow_once"))
+        self.appendAudit("Hub 缓存代答 \(sessionId)，下游发送 allow_once")
+      }
+      let hash = SuperImageHelper.sha256Short("\(sessionId):\(turnId):\(prompt)")
+      self.sessions[si].turns[ti].status = "completed"
+      self.sessions[si].turns[ti].finishedAt = now
+      self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: true, text: "完成 · sha256:\(hash)"))
+      self.sessions[si].turns[ti].response = self.sessions[si].episodeId != nil
+        ? "已基于锁定上下文（签名知识 \(self.sessions[si].turns[ti].knowledgeSnapshot.count) 条）完成只读核查与产出。"
+        : "已完成直连排错（未挂载事态，未注入业务知识）。如需关联外发草稿，请先挂载到事态。"
+      self.sessions[si].turns[ti].artifacts.append(SuperArtifact(
+        id: "art_\(UUID().uuidString.prefix(8).lowercased())",
+        turnId: turnId,
+        kind: isEphemeral ? "test_report" : (self.sessions[si].episodeId != nil ? "draft" : "file"),
+        title: "Turn #\(self.sessions[si].turns[ti].seq) 执行产物",
+        summary: String(prompt.prefix(48)),
+        sha256: hash,
+        uri: "artifact://\(runtime.id)/\(sessionId)/t\(self.sessions[si].turns[ti].seq)",
+        createdAt: now
+      ))
+      self.sessions[si].status = .done
+      self.sessions[si].updatedAt = now
+    }
+  }
+
+  /// Real local macOS CLI subprocess execution (invoked ONLY when user explicitly selects live mode & hits Send).
+  private func executeLiveLocalCLI(sessionId: String, turnId: String, runtime: SuperRuntime, cwd: String, prompt: String) {
+    guard let bin = runtime.binaryPath else { return }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: bin)
+    let expanded = (cwd as NSString).expandingTildeInPath
+    if fm.fileExists(atPath: expanded) { proc.currentDirectoryURL = URL(fileURLWithPath: expanded) }
+    switch runtime.preset {
+    case .claude:
+      proc.arguments = ["-p", prompt, "--output-format", "text"]
+    case .codex:
+      proc.arguments = ["exec", prompt]
+    case .opencode:
+      proc.arguments = ["run", prompt]
+    case .custom:
+      proc.arguments = [prompt]
+    }
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+    runningProcesses[sessionId] = proc
+
+    outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+      let chunk = handle.availableData
+      guard !chunk.isEmpty, let str = String(data: chunk, encoding: .utf8) else { return }
+      Task { @MainActor [weak self] in
+        guard let self,
+              let si = self.sessions.firstIndex(where: { $0.id == sessionId }),
+              let ti = self.sessions[si].turns.firstIndex(where: { $0.id == turnId }) else { return }
+        self.sessions[si].turns[ti].response = (self.sessions[si].turns[ti].response ?? "") + str
+        self.sessions[si].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: Date(), kind: "out", text: str.trimmingCharacters(in: .newlines)))
+      }
+    }
+
+    proc.terminationHandler = { [weak self] p in
+      outPipe.fileHandleForReading.readabilityHandler = nil
+      let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+      let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let exitCode = p.terminationStatus
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        self.runningProcesses.removeValue(forKey: sessionId)
+        guard let si = self.sessions.firstIndex(where: { $0.id == sessionId }),
+              let ti = self.sessions[si].turns.firstIndex(where: { $0.id == turnId }) else { return }
+        let now = Date()
+        if self.sessions[si].turns[ti].status == "running" {
+          let ok = exitCode == 0
+          self.sessions[si].turns[ti].status = ok ? "completed" : "interrupted"
+          self.sessions[si].turns[ti].finishedAt = now
+          let body = self.sessions[si].turns[ti].response ?? ""
+          if !ok && !errText.isEmpty {
+            self.sessions[si].turns[ti].response = body.isEmpty ? "stderr:\n\(errText)" : "\(body)\n\nstderr:\n\(errText)"
+          }
+          let hash = SuperImageHelper.sha256Short(self.sessions[si].turns[ti].response ?? "\(sessionId):\(turnId)")
+          self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: now, ok: ok, text: ok ? "进程退出 0 · sha256:\(hash)" : "进程退出 \(exitCode)"))
+          if ok && !body.isEmpty {
+            self.sessions[si].turns[ti].artifacts.append(SuperArtifact(
+              id: "art_\(UUID().uuidString.prefix(8).lowercased())",
+              turnId: turnId,
+              kind: "file",
+              title: "\(runtime.name) 真实输出 #\(self.sessions[si].turns[ti].seq)",
+              summary: String(body.prefix(56)),
+              sha256: hash,
+              uri: "artifact://\(runtime.id)/\(sessionId)/live-\(self.sessions[si].turns[ti].seq)",
+              createdAt: now
+            ))
+          }
+          self.sessions[si].status = ok ? .done : .idle
+          self.sessions[si].updatedAt = now
+        }
+      }
+    }
+
+    do {
+      try proc.run()
+    } catch {
+      runningProcesses.removeValue(forKey: sessionId)
+      if let si = sessions.firstIndex(where: { $0.id == sessionId }),
+         let ti = sessions[si].turns.firstIndex(where: { $0.id == turnId }) {
+        sessions[si].turns[ti].status = "interrupted"
+        sessions[si].turns[ti].response = "启动失败：\(error.localizedDescription)"
+        sessions[si].status = .idle
+      }
+    }
+  }
+
+  public func appendAudit(_ text: String) {
+    hubAuditLog.insert(HubAuditEntry(id: "aud_\(UUID().uuidString.prefix(6).lowercased())", at: Date(), text: text), at: 0)
+    if hubAuditLog.count > 40 { hubAuditLog = Array(hubAuditLog.prefix(40)) }
+  }
+
+  // MARK: - Reset Demo Overlay (Preserves ~/.superagent/ User Files Unless Confirmed!)
+
+  public func resetDemoSessionsAndOverlay() {
+    for (_, p) in runningProcesses where p.isRunning { p.terminate() }
+    runningProcesses.removeAll()
+    seedExecutionDemoData()
+    selectedPageId = nil
+    showToast("已重置演示 Session 与叠加态（保留你的 ~/.superagent 本地文件）")
+  }
+
+  // MARK: - Disk Bootstrap & Seeding
+
+  private func ensureDirectories() throws {
+    try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    try fm.createDirectory(at: rootURL.appendingPathComponent("files", isDirectory: true), withIntermediateDirectories: true)
+    try fm.createDirectory(at: rootURL.appendingPathComponent("skills", isDirectory: true), withIntermediateDirectories: true)
+    try fm.createDirectory(at: rootURL.appendingPathComponent("agents", isDirectory: true), withIntermediateDirectories: true)
+  }
+
+  private func writeText(_ text: String, to url: URL) throws {
+    try text.write(to: url, atomically: true, encoding: .utf8)
+  }
+
+  private func persistJSON<T: Encodable>(_ value: T, file: String, posixMode: Int? = nil) {
+    try? ensureDirectories()
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    encoder.dateEncodingStrategy = .iso8601
+    let url = rootURL.appendingPathComponent(file)
+    if let data = try? encoder.encode(value) {
+      try? data.write(to: url, options: .atomic)
+      if let posixMode {
+        try? fm.setAttributes([.posixPermissions: posixMode], ofItemAtPath: url.path)
+      }
+    }
+  }
+
+  private func loadJSON<T: Decodable>(_ type: T.Type, file: String) -> T? {
+    let url = rootURL.appendingPathComponent(file)
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    return try? decoder.decode(type, from: data)
+  }
+
+  private func persistSkills() {
+    persistJSON(skills, file: "skills-meta.json")
+  }
+
+  private func sanitizeFileName(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let forbidden = CharacterSet(charactersIn: "/:\\\0\n\r")
+    let cleaned = trimmed.components(separatedBy: forbidden).joined(separator: "-")
+    if cleaned == "." || cleaned == ".." { return "" }
+    return String(cleaned.prefix(64))
+  }
+
+  private func bootstrapFromDiskOrSeed(now: Date = Date()) {
+    try? ensureDirectories()
+
+    if let loaded: SuperProfile = loadJSON(SuperProfile.self, file: "profile.json") {
+      profile = loaded
+    } else {
+      profile = SuperProfile.initial(now: now)
+      persistJSON(profile, file: "profile.json")
+    }
+
+    let idURL = rootURL.appendingPathComponent("Identity.md")
+    if let s = try? String(contentsOf: idURL, encoding: .utf8) {
+      identityMarkdown = s
+    } else {
+      identityMarkdown = profile.renderIdentityMarkdown()
+      try? writeText(identityMarkdown, to: idURL)
+    }
+
+    let soulURL = rootURL.appendingPathComponent("Soul.md")
+    if let s = try? String(contentsOf: soulURL, encoding: .utf8) {
+      soulMarkdown = s
+    } else {
+      soulMarkdown = [
+        "# Soul.md",
+        "",
+        "## 表达风格",
+        "- 先给明确结论，再列关键依据与时间点。",
+        "- 用短句和主动语态，不写空话套话，不堆装饰性表情。",
+        "- 重要判断附上原始消息或代码行号引用。",
+        "",
+        "## 不可绕过的边界",
+        "- 绝不代点飞书审批或未授权的外部写操作。",
+        "- 全部外发草稿必须经过 5 秒本地撤回缓冲与 WAL 幂等记录。",
+        "- 未关联事态的临时 CLI 会话禁止直接外发消息。",
+        "- 临时子 Agent 仅允许单次放行或拒绝，禁止会话级自动放行。",
+        "",
+      ].joined(separator: "\n")
+      try? writeText(soulMarkdown, to: soulURL)
+    }
+
+    if let loadedMem: [MemorySentence] = loadJSON([MemorySentence].self, file: "memory-sentences.json") {
+      memorySentences = loadedMem
+    } else {
+      memorySentences = [
+        MemorySentence(id: "ms_1", section: .rhythm, text: "担任研发平台技术负责人，每天 09:30 至 12:00 为深度工作时段，非阻塞事项汇总到 12:15 或晚报处理。", source: "初始设定", updatedAt: now.addingTimeInterval(-5 * 86400)),
+        MemorySentence(id: "ms_2", section: .rhythm, text: "后端核心仓 backend-core 托管在远程开发机 devbox-bj-02，涉及重试与并发改动优先执行 go test -race。", source: "昨晚自动整理 · sess_mr17_bj02", updatedAt: now.addingTimeInterval(-8 * 3600)),
+        MemorySentence(id: "ms_3", section: .focus, text: "本周最高优先级是推进发布 A 灰度与 MR!17 安全合入，审批单 APR_801 须等 MR!17 评审完成后再处理。", source: "昨晚自动整理 · 幕僚台", updatedAt: now.addingTimeInterval(-6 * 3600)),
+        MemorySentence(id: "ms_4", section: .focus, text: "正在日常 dogfooding Pachat Core 纯 SwiftUI 桌面端与本机 CLI 接入。", source: "对话沉淀", updatedAt: now.addingTimeInterval(-86400)),
+        MemorySentence(id: "ms_5", section: .style, text: "对外回复与周报习惯先给 1 句明确结论，再列关键风险与截止时间，避免空洞套话与装饰性表情。", source: "对话指令", updatedAt: now.addingTimeInterval(-4 * 86400)),
+        MemorySentence(id: "ms_6", section: .style, text: "小林发送周报核对后常在 10 分钟内补发 v2 数据表链接，起草前优先确认是否为最新版本。", source: "自动观察 · 飞书会话", updatedAt: now.addingTimeInterval(-2 * 86400)),
+      ]
+      persistJSON(memorySentences, file: "memory-sentences.json")
+    }
+    let memURL = rootURL.appendingPathComponent("Memory.md")
+    if let s = try? String(contentsOf: memURL, encoding: .utf8) {
+      memoryMarkdown = s
+    } else {
+      syncMemoryMarkdownToDisk()
+    }
+
+    if let loadedPages: [LivePage] = loadJSON([LivePage].self, file: "pages.json") {
+      pages = loadedPages
+    } else {
+      pages = [
+        LivePage(
+          id: "page_release_a", title: "发布 A 实时追踪页", subtitle: "由 Routine 与本机 Core 自动刷新",
+          kind: .tracker, pinned: true, autoRefresh: "每 30 分钟及飞书/MR 变更时刷新",
+          updatedAt: now.addingTimeInterval(-4 * 60),
+          summary: "聚合发布 A 窗口内的待审代码、未结飞书请求、条件审批门禁与开发机活跃 Session，结论不再埋在聊天记录里。",
+          sections: [
+            LivePageSection(heading: "关键依赖链", bullets: [
+              "前置关卡 demo/work!17（pkg/retry 超时重试上限）正在 devbox-bj-02 等待单测审批。",
+              "审批单 APR_801 建议挂条件 Watch，待 MR!17 通过后自动唤醒拍板。",
+              "同人重复请求已自动合并为单份草稿，减少重复沟通。",
+            ]),
+            LivePageSection(heading: "已核验风险", bullets: [
+              "MaxRetries == 0 时需要明确兜底上限为 3 次，避免重试风暴。",
+              "若聊天中出现新版数据表链接，相关草稿与 Turn 会自动锁死提示复核。",
+            ]),
+          ],
+          sourceLabel: "Core 实时账本 + bj02:codex"
+        ),
+        LivePage(
+          id: "page_daily_brief", title: "每日早晚报 · 活刊", subtitle: "每天 08:30 / 19:00 自动归档",
+          kind: .briefing, pinned: true, autoRefresh: "每日 08:30 与 19:00",
+          updatedAt: now.addingTimeInterval(-52 * 60),
+          summary: "将跨飞书、审批与代码仓的新增、升级与自动完结事项沉淀为安静的封刊读本，可随时展开全屏阅读器。",
+          sections: [
+            LivePageSection(heading: "阅读约定", bullets: [
+              "仅收录需要你知情或拍板的高信号变化，低优静默项折入尾注。",
+              "支持一键把非紧急事项推迟到晚报窗口，保护上午深度工作。",
+            ]),
+          ],
+          sourceLabel: "Core /api/briefings"
+        ),
+        LivePage(
+          id: "page_mr17_report", title: "MR!17 边界与重试复核页", subtitle: "来自 devbox-bj-02 · wt/mr-17-retry",
+          kind: .report, pinned: false, autoRefresh: "新 commit 推送时更新",
+          updatedAt: now.addingTimeInterval(-19 * 60),
+          summary: "针对 backend-core/pkg/retry 的改动摘要、边界断言检查与竞态测试状态，审批放行后自动回填最新测试报告。",
+          sections: [
+            LivePageSection(heading: "改动范围 (+14 -2)", bullets: [
+              "pkg/retry/client.go 补齐默认最大重试次数兜底与退避抖动保护。",
+              "pkg/retry/client_test.go 新增 MaxRetries 边界用例，待执行 -race 校验。",
+            ]),
+          ],
+          sourceLabel: "Session sess_mr17_bj02"
+        ),
+      ]
+      persistJSON(pages, file: "pages.json")
+    }
+
+    // Seed starter files into ~/.superagent/files only if folder is completely empty
+    let filesDir = rootURL.appendingPathComponent("files", isDirectory: true)
+    if ((try? fm.contentsOfDirectory(atPath: filesDir.path)) ?? []).isEmpty {
+      let relDir = filesDir.appendingPathComponent("发布 A", isDirectory: true)
+      let archDir = filesDir.appendingPathComponent("架构笔记", isDirectory: true)
+      try? fm.createDirectory(at: relDir, withIntermediateDirectories: true)
+      try? fm.createDirectory(at: archDir, withIntermediateDirectories: true)
+      try? writeText("# 发布 A 灰度检查清单\n\n1. MR!17 补齐重试上限断言并通过 go test -race\n2. 核对小林最新 v2 周报口径\n3. 确认灰度回滚开关与值班联系人\n4. 审批单 APR_801 由本人最终确认放行\n", to: relDir.appendingPathComponent("release-a-checklist.md"))
+      try? writeText("project,channel,reminder_hours,owner\n发布 A,chat,48,me\n发布 A,approval,24,me\n研发平台,codebase-mr,24,me\n", to: relDir.appendingPathComponent("team-sla-baseline.csv"))
+      try? writeText("# ACP 接入备忘\n\n- 主通道使用 JSON-RPC 2.0 over stdio / SSH\n- 远端 devbox-bj-02 由 systemd --user 保活，避免合盖 SIGHUP\n- 遇 SSO 或 OTP 交互时一键打开系统终端接管\n", to: archDir.appendingPathComponent("acp-runtime-notes.md"))
+    }
+    reloadSharedFiles()
+
+    if let loadedRt: [SuperRoutine] = loadJSON([SuperRoutine].self, file: "routines.json") {
+      routines = loadedRt
+    } else {
+      routines = [
+        SuperRoutine(
+          id: "rt_briefing", name: "早晚报自动编排", triggerKind: .schedule, triggerLabel: "工作日 08:30 · 19:00",
+          runtimeId: "local:claude", enabled: true,
+          description: "按优先级汇总飞书未结请求、代码评审与已自动完结项，刷新「每日早晚报 · 活刊」。",
+          instruction: "读取过去一个窗口内 Core 账本变化，合并同人重复消息，将非紧急项归入静默摘要，不触发任何外部发送。",
+          dryRunSample: RoutineDryRun(scanned: 46, matched: 7, examples: ["汇总 2 条小林重复请求为 1 项", "标出 demo/work!17 为关键前置", "自动折叠 19 条已完结通知"]),
+          runs: [RoutineRunLog(id: "rr_1", at: now.addingTimeInterval(-52 * 60), durationMs: 1420, status: "ok", summary: "已生成最近窗口快照，归并节省重复提醒")]
+        ),
+        SuperRoutine(
+          id: "rt_mr_prereview", name: "MR 新提交自动预审", triggerKind: .event, triggerLabel: "事件 · Codebase MR 提及我",
+          runtimeId: "bj02:codex", enabled: true,
+          description: "检测到指派给我的新 MR 或新 commit 时，在 devbox-bj-02 自动建隔离 worktree 做只读预审。",
+          instruction: "执行只读 diff 审查并列出缺失边界测试；涉及运行测试命令前必须暂停等待本人审批。",
+          dryRunSample: RoutineDryRun(scanned: 14, matched: 3, examples: ["demo/work!17（已触发预审）", "infra/gateway!88（命中只读审查）", "docs/readme!12（纯文档跳过）"]),
+          runs: [RoutineRunLog(id: "rr_3", at: now.addingTimeInterval(-26 * 60), durationMs: 2150, status: "ok", summary: "已拉起 sess_mr17_bj02 并定位 MaxRetries 边界，等待单测审批")]
+        ),
+        SuperRoutine(
+          id: "rt_release_page", name: "刷新「发布 A 实时追踪页」", triggerKind: .event, triggerLabel: "每 30 分钟 · 事态变更触发",
+          runtimeId: "local:claude", enabled: true,
+          description: "一旦 MR!17、APR_801 或小林会话状态变化，自动更新活页面中的依赖链与风险段。",
+          instruction: "仅同步经 Core SoR 核验的状态，若上下文版本升级则标记旧草稿待复核。",
+          dryRunSample: RoutineDryRun(scanned: 28, matched: 5, examples: ["同步 MR!17 +14 -2 变更", "更新 APR_801 条件 Watch 提示", "记录小林会话待核验状态"]),
+          runs: [RoutineRunLog(id: "rr_4", at: now.addingTimeInterval(-4 * 60), durationMs: 680, status: "ok", summary: "已同步最新待拍板状态至活页面")]
+        ),
+        SuperRoutine(
+          id: "rt_friday_hygiene", name: "周五代码与记忆整理", triggerKind: .schedule, triggerLabel: "每周五 17:30",
+          runtimeId: "local:codex", enabled: false,
+          description: "扫描本周临时 worktree 与过时私有笔记，给出清理建议清单，默认不自动删除。",
+          instruction: "列出超过 7 天未活跃的 worktree 与过期 deadline 记录，生成只读清理报告。",
+          dryRunSample: RoutineDryRun(scanned: 19, matched: 2, examples: ["wt/debug-canvas-zoom（已停止 9 天）", "1 条过期临时笔记"]),
+          runs: []
+        ),
+      ]
+      persistJSON(routines, file: "routines.json")
+    }
+
+    if let loadedSk: [SuperSkill] = loadJSON([SuperSkill].self, file: "skills-meta.json") {
+      skills = loadedSk.map { sk in
+        var copy = sk
+        let url = rootURL.appendingPathComponent("skills", isDirectory: true).appendingPathComponent(sk.fileName)
+        if let raw = try? String(contentsOf: url, encoding: .utf8) { copy.markdown = raw }
+        return copy
+      }
+    } else {
+      skills = [
+        SuperSkill(id: "sk_mr_review", command: "/mr-review", name: "Go 并发与重试边界预审", summary: "检查 timeout、retry 上限、context 取消与 data race，输出最小改动补丁建议。", enabled: true, usageCount: 18, source: "builtin · SKILL.md", fileName: "mr-review.md", markdown: "# /mr-review\n\n## 目标\n在隔离 worktree 中只读审查 Go MR，重点定位并发竞态与重试风暴。\n\n## 步骤\n1. 阅读变更文件与调用方。\n2. 核对 MaxRetries、退避上限与 context.Done() 处理。\n3. 如需执行 `go test -race`，发起显式审批请求。\n4. 输出「结论 + 风险行号 + 建议断言」三段式摘要。\n"),
+        SuperSkill(id: "sk_merge_reply", command: "/merge-reply", name: "同人多条飞书消息合并回复", summary: "将同一协作者的碎片追问收拢为 1 条结构化回复草稿，附引用锚点。", enabled: true, usageCount: 31, source: "从历史会话沉淀", fileName: "merge-reply.md", markdown: "# /merge-reply\n\n## 规则\n- 先给 1 句总体结论与预计时间。\n- 按要点逐项回应，保留原消息锚点。\n- 若检测到对方短时间内补发新版链接，暂停草稿并提示复核。\n- 控制在 5 行以内。\n"),
+        SuperSkill(id: "sk_release_page", command: "/release-page", name: "生成发布窗口活追踪页", summary: "拉取指定项目的 MR、审批与关键群聊，装配成持续自动刷新的 Page。", enabled: true, usageCount: 9, source: "从发布 A 沉淀", fileName: "release-page.md", markdown: "# /release-page\n\n## 输入\n- 项目名（如 `发布 A`）\n\n## 输出结构\n1. 核心阻塞与依赖链\n2. 待我拍板清单\n3. 关联 CLI 运行态与测试状态\n4. 风险与回滚检查\n"),
+      ]
+      let skDir = rootURL.appendingPathComponent("skills", isDirectory: true)
+      for s in skills { try? writeText(s.markdown, to: skDir.appendingPathComponent(s.fileName)) }
+      persistSkills()
+    }
+
+    if let loadedConn: [SuperConnector] = loadJSON([SuperConnector].self, file: "connectors.json") {
+      connectors = loadedConn
+    } else {
+      connectors = [
+        SuperConnector(id: "conn_lark", name: "飞书 Lark", category: "消息与协作", desc: "读取会话与提醒上下文；设为「可交互」时外发仍受 5 秒撤回缓冲与本地 WAL 保护。", level: .read, maxLevel: .interact, lockReason: nil, statusText: "实时 SSE 在线", accountHint: "Core 只读感知源", glyph: "飞", tintHex: "#e8f3ec"),
+        SuperConnector(id: "conn_codebase", name: "Codebase & Git", category: "研发与代码", desc: "读取 MR Diff、CI 结果并在隔离 Git worktree 内创建本地改动与补测。", level: .interact, maxLevel: .interact, lockReason: nil, statusText: "已就绪 · worktree 隔离", accountHint: "本机 + devbox-bj-02", glyph: "G", tintHex: "#efebff"),
+        SuperConnector(id: "conn_approval", name: "飞书审批", category: "消息与协作", desc: "实时追踪待我审批单与前置依赖；按安全红线锁定只读，绝不代点同意。", level: .read, maxLevel: .read, lockReason: "安全红线已锁定：审批动作必须由本人亲自确认", statusText: "只读锁定", accountHint: "仅追踪与条件唤醒", glyph: "审", tintHex: "#fef6e7"),
+        SuperConnector(id: "conn_devbox", name: "devbox-bj-02 节点", category: "算力与主机", desc: "通过 SSH 隧道连接远程 Linux 开发机，由 systemd --user 常驻保活 CLI 进程。", level: .interact, maxLevel: .interact, lockReason: nil, statusText: "18ms · SSH 在线", accountHint: "ACP + 终端逃生舱", glyph: "B2", tintHex: "#eaedff"),
+        SuperConnector(id: "conn_calendar", name: "Mac 日历与本地文件", category: "本机环境", desc: "同步会议安排以避开深度工作时段，按需读取授权目录内的参考文档。", level: .off, maxLevel: .interact, lockReason: nil, statusText: "未开启", accountHint: "仅授权文件夹可见", glyph: "历", tintHex: "#f2f2f5"),
+        SuperConnector(id: "conn_mcp", name: "MCP 工具扩展", category: "扩展协议", desc: "挂载内部文档、监控告警或数据库只读查询等 Model Context Protocol 服务。", level: .read, maxLevel: .interact, lockReason: nil, statusText: "2 个本地服务已连接", accountHint: "仅只读查询工具", glyph: "M", tintHex: "#f4effe"),
+      ]
+      persistJSON(connectors, file: "connectors.json")
+    }
+
+    if let loadedVault: [VaultSecret] = loadJSON([VaultSecret].self, file: "vault.json") {
+      vault = loadedVault
+    } else {
+      vault = [
+        VaultSecret(id: "vk_ssh_bj02", name: "devbox-bj-02 SSH 密钥", kind: .ssh, masked: "SHA256:9fA2••••••••••k8Q1", scope: "仅 SSH 隧道与远程 Node Daemon", lastUsedAt: now.addingTimeInterval(-180), expiresLabel: "长期有效 · 硬件钥匙保护"),
+        VaultSecret(id: "vk_sso_corp", name: "内部 Go Proxy SSO 令牌", kind: .sso, masked: "sso_live_••••••••••4c9e", scope: "bj02 依赖拉取（代理层注入）", lastUsedAt: now.addingTimeInterval(-48 * 60), expiresLabel: "剩余 11h 42m"),
+        VaultSecret(id: "vk_git_pat", name: "Codebase 只读访问令牌", kind: .token, masked: "cb_pat_••••••••••7b12", scope: "MR Diff / CI 状态查询", lastUsedAt: now.addingTimeInterval(-14 * 60), expiresLabel: "28 天后轮换"),
+        VaultSecret(id: "vk_lark_ro", name: "飞书只读感知会话", kind: .session, masked: "lark_ro_••••••••••f7ce", scope: "Core 本地消息同步（禁外发）", lastUsedAt: now.addingTimeInterval(-60), expiresLabel: "活跃中"),
+      ]
+      persistVaultMetadata()
+    }
+
+    if let loadedSpecs: [SuperAgentSpec] = loadJSON([SuperAgentSpec].self, file: "specs.json") {
+      specs = loadedSpecs
+    } else {
+      specs = [
+        SuperAgentSpec(id: "spec_mr_rev", name: "mr-reviewer", kind: .configured, summary: "在隔离 worktree 中只读审查代码变更、边界断言与并发竞态。", defaultRuntimeId: "bj02:codex", iconAsset: "codex", enforcement: .hard),
+        SuperAgentSpec(id: "spec_chat_draft", name: "chat-synthesizer", kind: .configured, summary: "归并同一协作者的多条飞书请求，按签名知识起草带引用回复。", defaultRuntimeId: "local:claude", iconAsset: "claude", enforcement: .approval),
+        SuperAgentSpec(id: "spec_approval_prep", name: "approval-prep", kind: .configured, summary: "为飞书审批单整理前置依赖清单，严格禁止代点审批。", defaultRuntimeId: "local:claude", iconAsset: "manus", enforcement: .hard),
+        SuperAgentSpec(id: "spec_eph_race", name: "retry-race-auditor", kind: .ephemeral, summary: "临时派生的只读竞态核查子 Agent，仅允许单次放行或拒绝。", defaultRuntimeId: "bj02:codex", iconAsset: nil, enforcement: .approval),
+      ]
+      persistJSON(specs, file: "specs.json")
+    }
+
+    seedExecutionDemoData(now: now)
+  }
+
+  private func seedExecutionDemoData(now: Date = Date()) {
+    let home = fm.homeDirectoryForCurrentUser.path
+    hosts = [
+      SuperHost(id: "local", label: "本机 Mac", shortLabel: "本机", isLocal: true, sshTarget: nil, latencyMs: 1),
+      SuperHost(id: "bj02", label: "devbox-bj-02", shortLabel: "bj02", isLocal: false, sshTarget: "dev@devbox-bj-02", latencyMs: 18),
+    ]
+    runtimes = [
+      SuperRuntime(
+        id: "local:codex", hostId: "local", preset: .codex, name: "Codex", version: "0.172.0",
+        binaryPath: nil, detectedOnDisk: false, channel: .acp, auth: .ok, authHint: nil, hidden: false,
+        recentCwds: ["\(home)/Documents", "\(home)"],
+        capabilities: [
+          RuntimeCapability(name: "Seatbelt 只读沙箱", enforcement: .hard, note: "断网文件系统隔离"),
+          RuntimeCapability(name: "命令执行审批", enforcement: .approval, note: "仅下发 allow_once"),
+          RuntimeCapability(name: "JSON-RPC app-server", enforcement: .hard, note: "常驻 daemon 支持"),
+        ]
+      ),
+      SuperRuntime(
+        id: "local:claude", hostId: "local", preset: .claude, name: "Claude", version: "2.1.335",
+        binaryPath: nil, detectedOnDisk: false, channel: .acp, auth: .ok, authHint: nil, hidden: false,
+        recentCwds: ["\(home)/Documents", "\(home)"],
+        capabilities: [
+          RuntimeCapability(name: "stream-json / ACP", enforcement: .hard, note: "双向结构化事件"),
+          RuntimeCapability(name: "工具调用审批", enforcement: .approval, note: "Hub 本地缓存"),
+          RuntimeCapability(name: "Soul.md 语气约束", enforcement: .prompt, note: "草稿风格指导"),
+        ]
+      ),
+      SuperRuntime(
+        id: "local:opencode", hostId: "local", preset: .opencode, name: "OpenCode", version: "acp",
+        binaryPath: nil, detectedOnDisk: false, channel: .acp, auth: .ok, authHint: nil, hidden: false,
+        recentCwds: ["\(home)/Documents"],
+        capabilities: [
+          RuntimeCapability(name: "原生 opencode acp", enforcement: .hard, note: "标准 LSP 式协议"),
+          RuntimeCapability(name: "写入前确认", enforcement: .approval, note: "默认只读"),
+        ]
+      ),
+      SuperRuntime(
+        id: "bj02:codex", hostId: "bj02", preset: .codex, name: "Codex", version: "0.172.0",
+        binaryPath: "/usr/local/bin/codex", detectedOnDisk: false, channel: .acp, auth: .ok, authHint: "systemd --user 保活", hidden: false,
+        recentCwds: ["/srv/repos/backend-core", "/srv/repos/gateway"],
+        capabilities: [
+          RuntimeCapability(name: "bwrap 断网沙箱", enforcement: .hard, note: "独立 Git worktree"),
+          RuntimeCapability(name: "命令执行审批", enforcement: .approval, note: "仅下发 allow_once"),
+        ]
+      ),
+      SuperRuntime(
+        id: "bj02:claude", hostId: "bj02", preset: .claude, name: "Claude", version: "2.1.335",
+        binaryPath: "/usr/local/bin/claude", detectedOnDisk: false, channel: .pty, auth: .loginRequired, authHint: "远端 SSO 令牌过期，请在终端重新登录", hidden: false,
+        recentCwds: ["/srv/repos/backend-core"],
+        capabilities: [
+          RuntimeCapability(name: "PTY 登录恢复", enforcement: .approval, note: "支持一键打开终端"),
+        ]
+      ),
+      SuperRuntime(
+        id: "bj02:opencode", hostId: "bj02", preset: .opencode, name: "OpenCode", version: "acp",
+        binaryPath: nil, detectedOnDisk: false, channel: .acp, auth: .offline, authHint: "远端探针未启动", hidden: false,
+        recentCwds: ["/srv/repos/backend-core"],
+        capabilities: [
+          RuntimeCapability(name: "ACP 通道", enforcement: .hard, note: "离线"),
+        ]
+      ),
+    ]
+
+    let perm = SuperPermissionRequest(
+      id: "perm_mr17_race",
+      sessionId: "sess_mr17_bj02",
+      turnId: "turn_mr17_1",
+      tool: "shell",
+      command: "go test ./pkg/retry/... -race -count=1",
+      cwd: "/srv/repos/backend-core/.worktrees/wt-mr-17-retry",
+      network: false,
+      summary: "在断网沙箱 worktree 中运行 Go 竞态单测",
+      options: [.once, .session, .reject],
+      decision: nil,
+      downstreamSent: nil,
+      autoAnsweredByHubCache: false,
+      note: nil,
+      decidedAt: nil
+    )
+
+    sessions = [
+      SuperSession(
+        id: "sess_mr17_bj02",
+        title: "MR!17 超时重试预审与单测",
+        runtimeId: "bj02:codex",
+        specId: "spec_mr_rev",
+        episodeId: nil,
+        episodeTitle: "研发项目 · demo/work!17",
+        parentSessionId: nil,
+        cwd: "/srv/repos/backend-core",
+        worktree: WorktreeInfo(branch: "wt/mr-17-retry", path: "/srv/repos/backend-core/.worktrees/wt-mr-17-retry"),
+        nativeSessionId: "thr_91a84b0c",
+        status: .blocked,
+        link: .attached,
+        ptyAttachable: true,
+        ptyNeedsOtp: false,
+        origin: .router,
+        sandbox: .readOnly,
+        isLiveMode: false,
+        diffAdded: 14,
+        diffRemoved: 2,
+        diffLines: [
+          DiffLine(id: "d0", kind: "hdr", oldNo: nil, newNo: nil, text: "@@ pkg/retry/client.go +38,10 @@"),
+          DiffLine(id: "d1", kind: "ctx", oldNo: 38, newNo: 38, text: "func (c *Client) Do(ctx context.Context, req *Request) error {"),
+          DiffLine(id: "d2", kind: "del", oldNo: 39, newNo: nil, text: "  limit := c.cfg.MaxRetries"),
+          DiffLine(id: "d3", kind: "add", oldNo: nil, newNo: 39, text: "  limit := c.cfg.MaxRetries"),
+          DiffLine(id: "d4", kind: "add", oldNo: nil, newNo: 40, text: "  if limit <= 0 { limit = defaultMaxRetries } // cap = 3"),
+          DiffLine(id: "d5", kind: "ctx", oldNo: 40, newNo: 41, text: "  for attempt := 0; attempt <= limit; attempt++ {"),
+          DiffLine(id: "d6", kind: "add", oldNo: nil, newNo: 42, text: "    if err := ctx.Err(); err != nil { return err }"),
+        ],
+        diffComments: [],
+        hubApprovalCache: [],
+        turns: [
+          SuperTurn(
+            id: "turn_mr17_1",
+            sessionId: "sess_mr17_bj02",
+            seq: 1,
+            prompt: "只读预审 demo/work!17 的 pkg/retry 变更，检查 MaxRetries 兜底并跑 -race 单测。",
+            contextRev: 1,
+            knowledgeSnapshot: [],
+            stale: false,
+            staleReason: nil,
+            status: "blocked",
+            enforcement: .hard,
+            steps: [
+              TurnStep(id: "st1", at: now.addingTimeInterval(-18 * 60), ok: true, text: "已在 devbox-bj-02 创建 worktree wt/mr-17-retry"),
+              TurnStep(id: "st2", at: now.addingTimeInterval(-17 * 60), ok: true, text: "发现 MaxRetries == 0 时缺少默认上限兜底（建议 cap = 3）"),
+              TurnStep(id: "st3", at: now.addingTimeInterval(-16 * 60), ok: true, text: "等待本人批准执行 go test ./pkg/retry/... -race"),
+            ],
+            response: nil,
+            permission: perm,
+            artifacts: [
+              SuperArtifact(id: "art_mr17_diff", turnId: "turn_mr17_1", kind: "diff", title: "pkg/retry/client.go & client_test.go", summary: "收紧默认最大重试次数为 3 并补超时边界断言", sha256: "aefefbbb", uri: "artifact://bj02:codex/sess_mr17_bj02/diff", createdAt: now.addingTimeInterval(-16 * 60)),
+            ],
+            startedAt: now.addingTimeInterval(-18 * 60),
+            finishedAt: nil
+          ),
+        ],
+        ptyLog: [
+          PtyLogLine(id: "pl1", at: now.addingTimeInterval(-18 * 60), kind: "sys", text: "[acp] connected dev@devbox-bj-02 (systemd --user)"),
+          PtyLogLine(id: "pl2", at: now.addingTimeInterval(-16 * 60), kind: "warn", text: "[acp] awaiting PermissionRequest perm_mr17_race: go test ./pkg/retry/... -race -count=1"),
+        ],
+        createdAt: now.addingTimeInterval(-18 * 60),
+        updatedAt: now.addingTimeInterval(-16 * 60)
+      ),
+      SuperSession(
+        id: "sess_lin_local",
+        title: "小林合并请求预核与起草",
+        runtimeId: "local:claude",
+        specId: "spec_chat_draft",
+        episodeId: nil,
+        episodeTitle: "发布 A · 小林",
+        parentSessionId: nil,
+        cwd: "\(home)/Documents",
+        worktree: nil,
+        nativeSessionId: "cc_48f201da",
+        status: .done,
+        link: .attached,
+        ptyAttachable: true,
+        ptyNeedsOtp: false,
+        origin: .router,
+        sandbox: .readOnly,
+        isLiveMode: false,
+        diffAdded: 0,
+        diffRemoved: 0,
+        diffLines: [],
+        diffComments: [],
+        hubApprovalCache: [],
+        turns: [
+          SuperTurn(
+            id: "turn_lin_1",
+            sessionId: "sess_lin_local",
+            seq: 1,
+            prompt: "合并小林的两条周报口径追问，对齐签名知识时限并起草简短回复。",
+            contextRev: 1,
+            knowledgeSnapshot: [],
+            stale: false,
+            staleReason: nil,
+            status: "completed",
+            enforcement: .approval,
+            steps: [
+              TurnStep(id: "sl1", at: now.addingTimeInterval(-35 * 60), ok: true, text: "已读取签名知识快照并归并 2 条重复请求"),
+              TurnStep(id: "sl2", at: now.addingTimeInterval(-34 * 60), ok: true, text: "已生成回复草稿（未通过 WAL 外发）"),
+            ],
+            response: "已合并小林两条请求并生成带引用锚点的回复草稿，可在幕僚台一键确认或改稿。",
+            permission: nil,
+            artifacts: [
+              SuperArtifact(id: "art_lin_draft", turnId: "turn_lin_1", kind: "draft", title: "合并回复草稿 · 小林", summary: "基于签名知识快照起草，尚未通过 WAL 外发", sha256: "05842c8b", uri: "artifact://local:claude/sess_lin_local/draft", createdAt: now.addingTimeInterval(-34 * 60)),
+            ],
+            startedAt: now.addingTimeInterval(-35 * 60),
+            finishedAt: now.addingTimeInterval(-34 * 60)
+          ),
+        ],
+        ptyLog: [
+          PtyLogLine(id: "pl3", at: now.addingTimeInterval(-34 * 60), kind: "ok", text: "Turn #1 completed · sha256=05842c8b"),
+        ],
+        createdAt: now.addingTimeInterval(-35 * 60),
+        updatedAt: now.addingTimeInterval(-34 * 60)
+      ),
+      SuperSession(
+        id: "sess_zoom_lost",
+        title: "排查 SwiftUI Canvas 缩放抖动",
+        runtimeId: "local:codex",
+        specId: nil,
+        episodeId: nil,
+        episodeTitle: nil,
+        parentSessionId: nil,
+        cwd: "\(home)/Documents",
+        worktree: WorktreeInfo(branch: "debug/canvas-zoom", path: "\(home)/Documents/.worktrees/debug-canvas-zoom"),
+        nativeSessionId: "thr_02c99e1a",
+        status: .lost,
+        link: .attached,
+        ptyAttachable: false,
+        ptyNeedsOtp: false,
+        origin: .userDock,
+        sandbox: .readOnly,
+        isLiveMode: false,
+        diffAdded: 0,
+        diffRemoved: 0,
+        diffLines: [],
+        diffComments: [],
+        hubApprovalCache: [],
+        turns: [],
+        ptyLog: [
+          PtyLogLine(id: "pl4", at: now.addingTimeInterval(-3 * 3600), kind: "warn", text: "[acp] process exited cleanly; nativeSessionId=thr_02c99e1a resumable"),
+        ],
+        createdAt: now.addingTimeInterval(-4 * 3600),
+        updatedAt: now.addingTimeInterval(-3 * 3600)
+      ),
+    ]
+
+    hubAuditLog = [
+      HubAuditEntry(id: "aud_1", at: now.addingTimeInterval(-16 * 60), text: "bj02:codex Turn #1 进入 blocked，等待审批 perm_mr17_race"),
+      HubAuditEntry(id: "aud_2", at: now.addingTimeInterval(-34 * 60), text: "local:claude Turn #1 只读草稿完成 (sha256:05842c8b)"),
+    ]
+  }
+}

@@ -179,9 +179,18 @@ final class CoreHostWorkspace {
 struct DeskHostOverlays: View {
   @ObservedObject var inbox: Inbox
   @ObservedObject var desk: DeskStore
+  @ObservedObject var superAgent: SuperAgentStore
   let reader: CoreInbox
 
+  init(inbox: Inbox, desk: DeskStore, reader: CoreInbox) {
+    self.inbox = inbox
+    self.desk = desk
+    self.superAgent = reader.superAgent
+    self.reader = reader
+  }
+
   private func openDesk(_ sub: DeskSubView) {
+    superAgent.route = .normal
     inbox.contacts = false
     if inbox.identity != "me" { inbox.selectIdentity("me") }
     desk.subView = sub
@@ -189,9 +198,21 @@ struct DeskHostOverlays: View {
   }
 
   private func openChief() {
+    superAgent.route = .normal
     inbox.contacts = false
     if inbox.identity != "me" { inbox.selectIdentity("me") }
     inbox.openReminders(ledger: false)
+  }
+
+  private func focusSlot(_ index: Int) {
+    let visible = superAgent.runtimes.filter { !$0.hidden }
+    guard index >= 0, index < visible.count else { return }
+    let rt = visible[index]
+    if let blocked = superAgent.sessions(for: rt.id).first(where: { $0.status == .blocked }) {
+      superAgent.openSession(blocked.id)
+    } else {
+      superAgent.openRuntime(rt.id)
+    }
   }
 
   var body: some View {
@@ -199,17 +220,266 @@ struct DeskHostOverlays: View {
       Button("") { openDesk(.queue) }.keyboardShortcut("1", modifiers: .command)
       Button("") { openDesk(.canvas) }.keyboardShortcut("2", modifiers: .command)
       Button("") { openChief() }.keyboardShortcut("3", modifiers: .command)
+      Button("") { superAgent.toggleMe() }.keyboardShortcut("0", modifiers: .command)
       Button("") { desk.paletteOpen = true }.keyboardShortcut("k", modifiers: .command)
+      Button("") { superAgent.dockCollapsed.toggle() }.keyboardShortcut("b", modifiers: [.command, .shift])
+      Button("") { superAgent.openSettings(tab: .general) }.keyboardShortcut(",", modifiers: .command)
+      Group {
+        Button("") { focusSlot(0) }.keyboardShortcut("1", modifiers: .control)
+        Button("") { focusSlot(1) }.keyboardShortcut("2", modifiers: .control)
+        Button("") { focusSlot(2) }.keyboardShortcut("3", modifiers: .control)
+        Button("") { focusSlot(3) }.keyboardShortcut("4", modifiers: .control)
+        Button("") { focusSlot(4) }.keyboardShortcut("5", modifiers: .control)
+        Button("") { focusSlot(5) }.keyboardShortcut("6", modifiers: .control)
+        Button("") { focusSlot(6) }.keyboardShortcut("7", modifiers: .control)
+        Button("") { focusSlot(7) }.keyboardShortcut("8", modifiers: .control)
+        Button("") { focusSlot(8) }.keyboardShortcut("9", modifiers: .control)
+      }
     }
     .frame(width: 0, height: 0)
     .opacity(0)
     .accessibilityHidden(true)
+    .onReceive(NotificationCenter.default.publisher(for: .pachatOpenSettings)) { _ in
+      DesktopSettingsPresentation.shared.close()
+      superAgent.openSettings(tab: .general)
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .pachatOpenAbout)) { _ in
+      DesktopSettingsPresentation.shared.close()
+      superAgent.openSettings(tab: .about)
+    }
     .sheet(isPresented: $desk.paletteOpen) {
       ChiefPaletteSheet(inbox: reader, onNavigateDesk: openDesk, onNavigateChief: openChief)
     }
     .sheet(isPresented: $desk.walSheetOpen) {
       DeskWalLogSheet(inbox: reader)
     }
+  }
+}
+
+/// Reactive sidebar container switching cleanly between normal Pachat sidebar and "我" Super Agent sidebar.
+struct SuperAgentSidebarHost<NormalSidebar: View>: View {
+  @ObservedObject var superAgent: SuperAgentStore
+  let reduceMotion: Bool
+  let onExitMe: () -> Void
+  @ViewBuilder let normalSidebar: () -> NormalSidebar
+
+  var body: some View {
+    ZStack {
+      if superAgent.route == .me {
+        SuperAgentMeSidebar(store: superAgent, reduceMotion: reduceMotion, onExitMe: onExitMe)
+          .frame(width: 274)
+          .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .leading)))
+      } else {
+        normalSidebar()
+          .frame(width: 274)
+          .transition(reduceMotion ? .identity : .opacity)
+      }
+    }
+    .frame(width: 274)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.17), value: superAgent.route == .me)
+  }
+}
+
+/// Reactive pinned desk/assistant controls synced to live SuperAgentStore route & assistant name.
+struct SuperAgentNormalPinnedHost: View {
+  @ObservedObject var inbox: Inbox
+  @ObservedObject var superAgent: SuperAgentStore
+  let reader: CoreInbox
+  let reduceMotion: Bool
+  let english: Bool
+
+  private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      let askPrefix = english ? "Ask " : "问 "
+      DeskPaletteButton(title: askPrefix + superAgent.profile.assistantName) {
+        reader.desk.paletteOpen = true
+      }
+      DeskPinnedRow(
+        kind: .desk,
+        selected: superAgent.route == .normal && inbox.identity == "me" && inbox.remindersOpen && inbox.ledgerOpen,
+        inbox: reader
+      ) {
+        withAnimation(motion) {
+          superAgent.route = .normal
+          if inbox.identity != "me" { inbox.selectIdentity("me") }
+          inbox.openReminders(ledger: true)
+        }
+      }
+      DeskPinnedRow(
+        kind: .agent,
+        selected: superAgent.route == .normal && inbox.identity == "me" && inbox.remindersOpen && !inbox.ledgerOpen,
+        inbox: reader
+      ) {
+        withAnimation(motion) {
+          superAgent.route = .normal
+          if inbox.identity != "me" { inbox.selectIdentity("me") }
+          inbox.openReminders(ledger: false)
+        }
+      }
+      SuperAgentSidebarSessions(store: superAgent, reduceMotion: reduceMotion)
+    }
+  }
+}
+
+/// Reactive main-stage container routing .me / .runtime / .session cleanly atop normal Pachat views.
+struct SuperAgentStageHost<NormalStage: View>: View {
+  @ObservedObject var inbox: Inbox
+  @ObservedObject var superAgent: SuperAgentStore
+  let reader: CoreInbox
+  let reduceMotion: Bool
+  @ViewBuilder let normalStage: () -> NormalStage
+
+  private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
+
+  private func openDeskEpisode(_ epId: String?, sub: DeskSubView) {
+    withAnimation(motion) {
+      superAgent.route = .normal
+      inbox.contacts = false
+      if inbox.identity != "me" { inbox.selectIdentity("me") }
+      if let epId { reader.desk.selectedId = epId }
+      reader.desk.subView = sub
+      inbox.openReminders(ledger: true)
+    }
+  }
+
+  var body: some View {
+    let customActive = superAgent.route != .normal
+    ZStack {
+      normalStage()
+        .opacity(customActive ? 0 : 1)
+        .disabled(customActive)
+        .allowsHitTesting(!customActive)
+        .accessibilityHidden(customActive)
+
+      switch superAgent.route {
+      case .normal:
+        EmptyView()
+      case .me:
+        SuperAgentMeStageView(inbox: reader, reduceMotion: reduceMotion) { epId, sub in
+          openDeskEpisode(epId, sub: sub)
+        }
+        .transition(.opacity)
+      case .runtime(let id):
+        SuperAgentRuntimeStageView(runtimeId: id, store: superAgent, desk: reader.desk) {
+          openDeskEpisode(nil, sub: .queue)
+        }
+        .transition(.opacity)
+      case .session(let id):
+        SuperAgentSessionStageView(sessionId: id, store: superAgent, desk: reader.desk) { epId in
+          openDeskEpisode(epId, sub: .queue)
+        }
+        .transition(.opacity)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .animation(motion, value: superAgent.route)
+  }
+}
+
+/// Centered dimmed modal & toast layer matching native Pachat 0.4.0 rounded-24 aesthetic.
+struct SuperAgentModalHost: View {
+  @ObservedObject var inbox: Inbox
+  @ObservedObject var superAgent: SuperAgentStore
+  @ObservedObject var desk: DeskStore
+  @ObservedObject var prefs = DesktopPreferences.shared
+  let reader: CoreInbox
+  let reduceMotion: Bool
+
+  private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
+
+  var body: some View {
+    ZStack {
+      if superAgent.settingsOpen {
+        modalBackdrop { superAgent.settingsOpen = false }
+        SuperAgentSettingsModal(
+          store: superAgent,
+          desk: desk,
+          bridge: SuperSettingsBridge(
+            showInMenuBar: $prefs.showInMenuBar,
+            notifications: prefs.notifications,
+            sound: $prefs.sound,
+            expandLongMessages: $prefs.expandLongMessages,
+            language: $prefs.language,
+            messageFontSize: $prefs.messageFontSize,
+            reduceMotion: $prefs.reduceMotion,
+            strictHideOnResign: inbox.strictHideOnResign,
+            coreURL: reader.coreURLString,
+            accountID: inbox.accountFeed?.account,
+            versionLabel: "0.4.0 (\(prefs.buildNumber))",
+            onToggleNotifications: { on in Task { await prefs.setNotifications(on) } },
+            onToggleStrictHide: { inbox.toggleStrictHideOnResign() },
+            onResetDemo: { desk.resetOverlays() }
+          ),
+          onClose: { superAgent.settingsOpen = false }
+        )
+        .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
+      }
+
+      if superAgent.profileOpen {
+        modalBackdrop { superAgent.profileOpen = false }
+        SuperAgentProfileModal(store: superAgent) {
+          superAgent.profileOpen = false
+        }
+        .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
+      }
+
+      if superAgent.addCliOpen {
+        modalBackdrop { superAgent.addCliOpen = false }
+        SuperAgentAddCliSheet(store: superAgent) {
+          superAgent.addCliOpen = false
+        }
+        .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
+      }
+
+      // Floating bottom-center undo & micro toast
+      VStack(spacing: 8) {
+        Spacer()
+        if let undo = superAgent.pendingMemoryUndo {
+          HStack(spacing: 12) {
+            Text(verbatim: undo.message)
+              .font(Theme.font(12, .semibold))
+              .foregroundStyle(.white)
+            Button("撤销 (5s)") {
+              superAgent.undoDeleteMemory()
+            }
+            .font(Theme.font(11.5, .bold))
+            .foregroundStyle(Color(rgb: 0xd8ccff))
+          }
+          .padding(.horizontal, 16).padding(.vertical, 10)
+          .background(Color(rgb: 0x141414).opacity(0.94), in: Capsule())
+          .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+          .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+        if let toast = superAgent.toastMessage {
+          Text(verbatim: toast)
+            .font(Theme.font(12, .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 9)
+            .background(Color(rgb: 0x141414).opacity(0.9), in: Capsule())
+            .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .allowsHitTesting(false)
+        }
+      }
+      .padding(.bottom, 22)
+    }
+    .animation(motion, value: superAgent.settingsOpen)
+    .animation(motion, value: superAgent.profileOpen)
+    .animation(motion, value: superAgent.addCliOpen)
+    .animation(motion, value: superAgent.toastMessage)
+    .animation(motion, value: superAgent.pendingMemoryUndo?.item.id)
+  }
+
+  private func modalBackdrop(action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Color(rgb: 0x141028).opacity(0.28).contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .focusable(false)
+    .accessibilityHidden(true)
+    .ignoresSafeArea()
   }
 }
 

@@ -87,6 +87,7 @@ final class LocalCoreDelegate: NSObject, URLSessionTaskDelegate {
 
 public final class CoreReadClient {
   private let origin: URL
+  public var baseURLString: String { origin.absoluteString }
   private let token: String
   private let session: URLSession
 
@@ -324,6 +325,20 @@ public final class CoreInbox: ObservableObject {
 
   let ledger: LedgerReader
   public lazy var desk: DeskStore = DeskStore(client: api, inbox: self)
+  private var _superAgent: SuperAgentStore?
+  public var superAgent: SuperAgentStore {
+    if let existing = _superAgent { return existing }
+    let created = SuperAgentStore()
+    _superAgent = created
+    return created
+  }
+  var loadedSuperAgent: SuperAgentStore? { _superAgent }
+  public var coreURLString: String { api.baseURLString }
+  public func resetSuperAgentToNormal() {
+    if let sa = _superAgent, sa.route != .normal {
+      sa.route = .normal
+    }
+  }
   public init(client: CoreReadClient) { api = client; ledger = LedgerReader(client) }
 
   public func refresh() async {

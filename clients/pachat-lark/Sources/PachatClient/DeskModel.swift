@@ -957,6 +957,7 @@ public final class DeskStore: ObservableObject {
       verificationIncomplete = page.verificationIncomplete == true
       errorMessage = nil
       reproject()
+      syncSuperAgentStaleness()
       await refreshSuperAgent()
     } catch {
       guard refreshGeneration == gen, !Task.isCancelled else { return }
@@ -1209,6 +1210,25 @@ public final class DeskStore: ObservableObject {
     selectedId = target.id
     subView = .queue
     reproject()
+    syncSuperAgentStaleness()
+  }
+
+  func syncSuperAgentStaleness() {
+    guard let sa = inbox?.loadedSuperAgent else { return }
+    let chatEp = episodes.first(where: { $0.systemOfRecord == "chat" && $0.person == "小林" })
+      ?? episodes.first(where: { $0.systemOfRecord == "chat" })
+    let mrEp = episodes.first(where: { $0.systemOfRecord == "codebase-mr" })
+    let chatKw = (chatEp?.knowledge ?? knowledge.values.first(where: { $0.id.contains("聊天") }) ?? knowledge.values.first)
+      .map { KnowledgeSnapshotRef(id: $0.id, rev: $0.revision, hours: $0.hours) }
+    sa.syncRouterSeedSnapshots(
+      chatEpisodeId: chatEp?.id,
+      chatContextRev: chatEp.map { overlay.contextRevs[$0.id] ?? 1 },
+      chatKnowledge: chatKw,
+      mrEpisodeId: mrEp?.id,
+      mrContextRev: mrEp.map { overlay.contextRevs[$0.id] ?? 1 }
+    )
+    let revMap = Dictionary(uniqueKeysWithValues: knowledge.map { ($0.key, $0.value.revision) })
+    sa.reconcileKnowledgeStaleness(revisions: revMap, contextRevs: overlay.contextRevs)
   }
 
   func startApproveBuffer(for ep: DeskEpisode) {
