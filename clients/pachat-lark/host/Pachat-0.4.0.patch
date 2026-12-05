@@ -108,11 +108,11 @@
 +        }) {
 +          sidebar
 +        }
-@@ -141 +151,2 @@
+@@ -141 +151,49 @@
 -        conversation
 +        rail.frame(width: 84)
 +        sidebar.frame(width: 280)
-@@ -142,0 +154,54 @@
++      }
 +      let activeWorker = (!inbox.live && inbox.personalInbox != nil && inbox.identity != "me") ? DeskWorker(rawValue: inbox.identity) : nil
 +      let hideConversation = inbox.remindersOpen || activeWorker != nil
 +      let mainStage = ZStack {
@@ -159,7 +159,7 @@
 +            }
 +          }
 +        }
-+      }
+@@ -142,0 +201,7 @@
 +      if !inbox.live, let reader = inbox.personalInbox {
 +        SuperAgentStageHost(inbox: inbox, superAgent: reader.superAgent, reader: reader, reduceMotion: reduceAll) {
 +          mainStage
@@ -188,7 +188,11 @@
 +              }
 +              Divider()
 +            }
-@@ -347,9 +430,19 @@
+@@ -312,0 +396 @@
++      if inbox.live || inbox.personalInbox == nil {
+@@ -333,0 +418 @@
++      }
+@@ -347,9 +432,19 @@
 -            Button {
 -              inbox.groupEditor = GroupDestination(chat: nil)
 -            } label: {
@@ -217,11 +221,11 @@
 +              }.padding(.horizontal, 3).padding(.bottom, 6)
 +            }
 +            if inbox.rooms.isEmpty && (!inbox.hasPersonalDesk || inbox.found != nil || inbox.listError) {
-@@ -366,0 +460,3 @@
+@@ -366,0 +462,3 @@
 +            if inbox.hasPersonalDesk && !inbox.rooms.isEmpty {
 +              DeskSidebarLabel(text: prefs.text("飞书会话", "Lark chats"))
 +            }
-@@ -367,0 +464,9 @@
+@@ -367,0 +466,9 @@
 +            if let feed=inbox.accountFeed, inbox.canOpenReminders, feed.enabled || feed.directoryError != nil {
 +              if let problem=feed.directoryError { hint(problem) }
 +              if feed.hasMoreRooms {
@@ -231,18 +235,18 @@
 +              Button(prefs.text("刷新会话", "Refresh chats")) { Task { await feed.directory(); await inbox.readSelectedAccountRoom() } }
 +                .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top,8).disabled(feed.loadingRooms)
 +            }
-@@ -393 +498 @@
+@@ -393 +500 @@
 -    let chosen = c.id == inbox.selected
 +    let chosen = !inbox.remindersOpen && c.id == inbox.selected && (inbox.personalInbox?.superAgent.route ?? .normal) == .normal
-@@ -556 +661 @@
+@@ -556 +663 @@
 -          localPeople: inbox.people.filter {
 +          draftOnly: inbox.isAccountRoom(chat.id), localPeople: inbox.people.filter {
-@@ -564 +669 @@
+@@ -564 +671 @@
 -        if let room = inbox.details {
 +        if let room = inbox.details, !inbox.isAccountRoom(room.id) || inbox.accountRooms.contains(where:{$0.id==room.id}) {
-@@ -571,0 +677 @@
+@@ -571,0 +679 @@
 +    if inbox.isAccountRoom(inbox.selected) { return prefs.text("飞书 · 可阅读与保存草稿","Lark · history and drafts") }
-@@ -594 +700,7 @@
+@@ -594 +702,7 @@
 -    if inbox.timeline.isEmpty
 +    if inbox.selectedAccountRoom != nil,let feed=inbox.accountFeed,feed.historyError != nil {
 +      VStack { Text(verbatim:feed.historyError ?? "").font(Theme.font(13)).foregroundStyle(Theme.muted)
@@ -251,20 +255,20 @@
 +    } else if inbox.selectedAccountRoom != nil, inbox.accountFeed?.loadingHistory == true, inbox.timeline.isEmpty {
 +      LoadingRows(compact:false).padding(24).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
 +    } else if inbox.timeline.isEmpty
-@@ -620 +732,2 @@
+@@ -620 +734,2 @@
 -            : prefs.text("发送第一条消息，开始这段对话。", "Send the first message to start this conversation."))
 +            : inbox.isAccountRoom(inbox.selected) ? prefs.text("此会话当前没有可读的历史消息。","There are no visible messages in this chat.")
 +              : prefs.text("发送第一条消息，开始这段对话。", "Send the first message to start this conversation."))
-@@ -628 +741,4 @@
+@@ -628 +743,4 @@
 -              if inbox.live, let id = inbox.selected, (inbox.timeline.first?.position ?? 0) > 1,
 +              if inbox.selectedAccountRoom != nil, inbox.accountFeed?.hasOlderMessages == true {
 +                Button(prefs.text("加载较早的消息", "Load earlier messages")) { Task { await inbox.readSelectedAccountRoom(older:true) } }
 +                  .font(Theme.font(12)).foregroundStyle(Theme.agent).disabled(inbox.accountFeed?.loadingHistory == true)
 +              } else if inbox.live, let id = inbox.selected, (inbox.timeline.first?.position ?? 0) > 1,
-@@ -648 +764 @@
+@@ -648 +766 @@
 -                  }
 +                  }, readOnlySource: inbox.isAccountRoom(m.chatId)
-@@ -651,5 +767,11 @@
+@@ -651,5 +769,11 @@
 -                  MessageActionMenu(
 -                    actions: actions, message: m, live: inbox.live, api: inbox.api,
 -                    rooms: inbox.allRooms, commit: inbox.commit)
@@ -281,15 +285,15 @@
 +                    Divider()
 +                    Button(prefs.text("交给本机 Agent…", "Open in local agent…")) { openAgents(m.body) }
 +                  }
-@@ -810,0 +933 @@
+@@ -810,0 +935 @@
 +  var readOnlySource = false
-@@ -822 +945 @@
+@@ -822 +947 @@
 -      if !message.own && (sample || hover) {
 +      if !readOnlySource && !message.own && (sample || hover) {
-@@ -847 +970 @@
+@@ -847 +972 @@
 -    let body = message.body
 +    let body = readOnlySource ? message.text : message.body
-@@ -879 +1002 @@
+@@ -879 +1004 @@
 -    if let content = message.richContent {
 +    if !readOnlySource, let content = message.richContent {
 --- a/Inbox.swift
