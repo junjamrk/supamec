@@ -9,6 +9,7 @@ import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import { replyWaitStatusSchema } from '../domain.ts'
 import type { Op, Ref } from '../domain.ts'
+import { createEngine } from '../engine.ts'
 import { intentMigration } from '../intents/drafts.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundEchoRegistry } from '../outbound/echo.ts'
@@ -32,7 +33,7 @@ import {
   assertSendModeAllowed,
   resolveSendPolicy,
 } from '../outbound/send-mode.ts'
-import type { WriteResult } from '../ports.ts'
+import type { UserSessionConnector, WriteResult } from '../ports.ts'
 import { migrate } from '../storage/migrate.ts'
 import { Store } from '../storage/store.ts'
 
@@ -352,8 +353,19 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
       const store = new Store(join(dir, 'super-agent.sqlite'))
       try {
         const clock = new VirtualClock(1_750_000_000_000)
+        const timeline: string[] = []
+        const sleepCalls: number[] = []
         const { connector: manualConn, calls: manualCalls } = makeConnector('manual')
-        const { connector: autoConn, calls: autoCalls } = makeConnector('auto')
+        const { connector: rawAutoConn, calls: autoCalls } = makeConnector('auto')
+        const autoConn: OutboundConnector = {
+          async write(target, op, key, grant) {
+            timeline.push(`write:${key}`)
+            return rawAutoConn.write(target, op, key, grant)
+          },
+          reconcile(key) {
+            return rawAutoConn.reconcile(key)
+          },
+        }
         const breaker = new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true })
         const gate = new OutboundGate({
           store: store.outbound,
@@ -363,6 +375,10 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           breaker,
           sendModes: store.sendModes,
           echoRegistry: store.echoRegistry,
+          sleep: async ms => {
+            sleepCalls.push(ms)
+            timeline.push(`sleep:${ms}`)
+          },
         })
 
         // Promote (PEER_A, checkin) to auto-silent.
@@ -402,10 +418,12 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(auto1.transportPlan.channel, 'lark_cli_auto')
         assert.equal(auto1.transportPlan.command, 'lark-cli')
         assert.equal(auto1.transportPlan.jitterMs, 0)
+        assert.equal(sleepCalls.length, 0)
         assert.ok(auto1.transportPlan.cliArgs?.includes('--as'))
         assert.ok(auto1.transportPlan.cliArgs?.includes('user'))
         assert.ok(auto1.transportPlan.cliArgs?.includes('--idempotency-key'))
         assert.equal(autoCalls.length, 1)
+        assert.ok(autoCalls[0]!.key.length > 0)
         const dispatchedText1 = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
         assert.ok(dispatchedText1.endsWith(AI_CLONE_SUFFIX))
 
@@ -482,6 +500,11 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.ok(auto2.transportPlan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
         assert.ok(auto2.transportPlan.banRiskWarning)
         assert.equal(autoCalls.length, 2)
+        assert.equal(sleepCalls.length, 1)
+        assert.ok(sleepCalls[0]! >= LARKX_AUTO_MIN_JITTER_MS)
+        const sleepIdx = timeline.indexOf(`sleep:${sleepCalls[0]!}`)
+        const write2Idx = timeline.indexOf(`write:${auto2.intent.idempotencyKey}`)
+        assert.ok(sleepIdx !== -1 && write2Idx !== -1 && sleepIdx < write2Idx, 'jitter sleep must precede autoSendConnector.write')
 
         // 3) 2-send breaker on DM_CHAT_A is now tripped -> 3rd send on DM_CHAT_A is blocked,
         //    while DM_CHAT_B (different stream) can STILL auto-send!
@@ -734,6 +757,226 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         })
       } finally {
         store.close()
+      }
+    })
+  })
+
+  it('wires autoSendConnector in createEngine (lark-cli default, larkx opt-in w/ >=3s sleep, fail-closed when observeOnly)', async () => {
+    await withTempDir(async dir => {
+      const makeSessionConnector = (prefix: string): { conn: UserSessionConnector, writes: Array<{ target: Ref, op: Op, key: string }> } => {
+        let seq = 0
+        const writes: Array<{ target: Ref, op: Op, key: string }> = []
+        const conn: UserSessionConnector = {
+          async me() { return { owner: PEER_A, grantVersion: 'g1' } },
+          async resolve() { return null },
+          async streams() { return { items: [], gaps: [] } },
+          async probe() { return { live: 'none', history: 'none', actions: {} } },
+          async status() { return { link: 'online' } },
+          async *watch() {},
+          async backfill() { return { items: [], gaps: [] } },
+          async write(target, op, key) {
+            seq += 1
+            writes.push({ target, op, key })
+            return { state: 'confirmed', receipt: `ref:feishu/t1/message/${prefix}-${seq}` }
+          },
+          async reconcile() { return { state: 'unknown' } },
+          async revoke() {},
+        }
+        return { conn, writes }
+      }
+
+      const cli = makeSessionConnector('cli')
+      const larkx = makeSessionConnector('larkx')
+      const { connector: manualConn } = makeConnector('manual')
+      const sleepSpy: number[] = []
+      let stopDuringSleep = false
+
+      const clock = new VirtualClock(1_750_000_000_000)
+      const engine = createEngine({
+        connectors: { 'feishu-cli': cli.conn, larkx: larkx.conn },
+        capabilities: [],
+        clock,
+        dbPath: join(dir, 'live-engine.sqlite'),
+        apiPort: 0,
+        personalAccess: { owner: OWNER, token: 'tok-engine', canView: () => true },
+        personalWorker: {
+          owner: OWNER,
+          policy: {
+            knowledgeEnabled: false,
+            settings: () => ({ version: 'v1', privateEnabled: true }),
+            canRead: () => false,
+            readSource: async () => null,
+          },
+          cardRouter: { tenant: 't1', defaultProject: PROJECT, observeOnly: false },
+          outbound: {
+            connector: manualConn,
+            sleep: async ms => {
+              sleepSpy.push(ms)
+              if (stopDuringSleep) {
+                engine.outboundGate()?.setStop(OWNER, true, 'stopped_during_jitter')
+              }
+            },
+          },
+        },
+      })
+      await engine.start()
+      try {
+        const gate = engine.outboundGate()
+        assert.ok(gate)
+
+        for (let i = 0; i < 10; i += 1) {
+          gate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
+        }
+        gate.setSendModePolicy(OWNER, {
+          contactRef: PEER_A,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+        })
+
+        // 1. Live default routes to feishu-cli (lark-cli --as user --idempotency-key) + 〔AI分身〕, zero sleep.
+        const cliRes = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'engine/cli-1',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '同步最新进展' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+        })
+        assert.equal(cliRes.executed, true)
+        assert.equal(cliRes.transportPlan.command, 'lark-cli')
+        assert.ok(cliRes.transportPlan.cliArgs?.includes('--as'))
+        assert.ok(cliRes.transportPlan.cliArgs?.includes('--idempotency-key'))
+        assert.equal(cli.writes.length, 1)
+        assert.equal(larkx.writes.length, 0)
+        assert.equal(sleepSpy.length, 0)
+        assert.ok(cli.writes[0]!.op.kind === 'send' && cli.writes[0]!.op.text.endsWith(AI_CLONE_SUFFIX))
+
+        // 2. Opt-in larkx routes to larkx after >=3000ms jitter sleep.
+        gate.setAllowLarkxAutoSend(OWNER, true)
+        const larkxRes = await gate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'engine/larkx-1',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '已确认，稍后同步' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+        })
+        assert.equal(larkxRes.executed, true)
+        assert.equal(larkxRes.transportPlan.command, 'larkx')
+        assert.equal(larkx.writes.length, 1)
+        assert.equal(sleepSpy.length, 1)
+        assert.ok(sleepSpy[0]! >= LARKX_AUTO_MIN_JITTER_MS)
+
+        // 3. Stop triggered during larkx jitter sleep aborts BEFORE write!
+        for (let i = 0; i < 10; i += 1) {
+          gate.recordPromotionEvent(OWNER, { contactRef: PEER_B, category: 'checkin', modified: false })
+        }
+        gate.setSendModePolicy(OWNER, {
+          contactRef: PEER_B,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+        })
+        stopDuringSleep = true
+        await assert.rejects(
+          gate.executeAutoSend({
+            owner: OWNER,
+            initiatedBy: 'agent',
+            project: PROJECT,
+            sourceRef: 'engine/stop-during-sleep',
+            target: DM_CHAT_B,
+            targetKind: 'dm',
+            op: { kind: 'send', text: '应在睡眠期间被中止' },
+            knowledgeRevisions: ['k@1'],
+            audience: [PEER_B],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_B, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            contactRef: PEER_B,
+            category: 'checkin',
+          }),
+          err => err instanceof OutboundError && err.status === 423 && err.code === 'stopped',
+        )
+        assert.equal(larkx.writes.length, 1)
+      } finally {
+        await engine.stop()
+      }
+
+      // 4. observeOnly: true makes engine autoSendConnector fail-closed (unsupported, zero connector writes).
+      const obsCli = makeSessionConnector('obs-cli')
+      const obsLarkx = makeSessionConnector('obs-larkx')
+      const obsEngine = createEngine({
+        connectors: { 'feishu-cli': obsCli.conn, larkx: obsLarkx.conn },
+        capabilities: [],
+        clock,
+        dbPath: join(dir, 'obs-engine.sqlite'),
+        apiPort: 0,
+        personalAccess: { owner: OWNER, token: 'tok-obs', canView: () => true },
+        personalWorker: {
+          owner: OWNER,
+          policy: {
+            knowledgeEnabled: false,
+            settings: () => ({ version: 'v1', privateEnabled: true }),
+            canRead: () => false,
+            readSource: async () => null,
+          },
+          cardRouter: { tenant: 't1', defaultProject: PROJECT, observeOnly: true },
+          outbound: {
+            connector: manualConn,
+            sleep: async () => {},
+          },
+        },
+      })
+      await obsEngine.start()
+      try {
+        const obsGate = obsEngine.outboundGate()!
+        for (let i = 0; i < 10; i += 1) {
+          obsGate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
+        }
+        obsGate.setSendModePolicy(OWNER, {
+          contactRef: PEER_A,
+          category: 'checkin',
+          initiative: 'proactive',
+          sendMode: 'auto-silent',
+        })
+        const obsRes = await obsGate.executeAutoSend({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'engine/obs-1',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: '观察模式不得外发' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: PEER_A,
+          category: 'checkin',
+        })
+        assert.equal(obsRes.executed, false)
+        assert.equal(obsCli.writes.length, 0)
+        assert.equal(obsLarkx.writes.length, 0)
+      } finally {
+        await obsEngine.stop()
       }
     })
   })

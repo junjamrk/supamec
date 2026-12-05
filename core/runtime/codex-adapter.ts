@@ -1,0 +1,759 @@
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { resolve } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import {
+  AsyncEventQueue,
+  terminateProcessGroup,
+  type RuntimeAdapter,
+  type RuntimeEvent,
+  type RuntimeProbeInput,
+  type RuntimeProbeResult,
+  type RuntimeSessionHandle,
+  type RuntimeStartInput,
+  type RuntimeSteerInput,
+  type SandboxTier,
+} from './adapter.ts'
+import {
+  assertDeterministicCanaryProbe,
+  assertNoNestedSandbox,
+  buildCodexSandboxSpec,
+  defaultBinaryResolver,
+  runDeterministicCanaryProbe,
+  type SandboxBinaryResolver,
+  type SandboxCommandRunner,
+} from './sandbox.ts'
+
+export type CodexSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => ChildProcess
+
+export interface CodexRuntimeAdapterOptions {
+  id?: string
+  defaultCommand?: string
+  rpcTimeoutMs?: number
+  spawnFn?: CodexSpawnFn
+  binaryResolver?: SandboxBinaryResolver
+  probeRunner?: SandboxCommandRunner
+}
+
+interface PendingRpc {
+  method: string
+  resolve: (result: Record<string, unknown>) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
+}
+
+interface CodexSessionState {
+  handle: RuntimeSessionHandle
+  child: ChildProcess
+  queue: AsyncEventQueue<RuntimeEvent>
+  pendingRpcs: Map<number, PendingRpc>
+  nextRpcId: number
+  stdoutBuf: string
+  stdoutDecoder: StringDecoder
+  cwd: string
+  sandboxMode: 'read-only' | 'workspace-write'
+  model: string | undefined
+  serverTurnId: string | undefined
+  itemToolNames: Map<string, string>
+  finalText: string
+  aborted: boolean
+  disposed: boolean
+  exitedEmitted: boolean
+}
+
+export class CodexRuntimeAdapter implements RuntimeAdapter {
+  readonly id: string
+  private readonly defaultCommand: string
+  private readonly rpcTimeoutMs: number
+  private readonly spawnFn: CodexSpawnFn
+  private readonly binaryResolver: SandboxBinaryResolver
+  private readonly probeRunner: SandboxCommandRunner | undefined
+  private readonly sessions = new Map<string, CodexSessionState>()
+
+  constructor(opts: CodexRuntimeAdapterOptions = {}) {
+    this.id = opts.id ?? 'codex'
+    this.defaultCommand = opts.defaultCommand ?? 'codex'
+    this.rpcTimeoutMs = opts.rpcTimeoutMs ?? 15_000
+    this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
+    this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
+    this.probeRunner = opts.probeRunner
+  }
+
+  async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
+    const tier: SandboxTier = input.sandboxTier ?? 'seatbelt_ro'
+    assertNoNestedSandbox('codex', tier, input.env)
+
+    const env = input.env ?? process.env
+    const codexPath = this.binaryResolver(this.defaultCommand, env)
+    const seatbeltPath =
+      this.binaryResolver('/usr/bin/sandbox-exec', env) ?? this.binaryResolver('sandbox-exec', env)
+
+    const missingDependencies: string[] = []
+    if (!codexPath) missingDependencies.push('codex')
+    if (!seatbeltPath) missingDependencies.push('sandbox-exec')
+
+    if (input.skipCanary) {
+      return {
+        available: missingDependencies.length === 0,
+        missingDependencies,
+        canaryPassed: missingDependencies.length === 0,
+        canaryDetail: 'Canary skipped by caller',
+        supportedTiers: ['seatbelt_ro', 'seatbelt_rw'],
+      }
+    }
+
+    const canary = await runDeterministicCanaryProbe({
+      runtimeId: 'codex',
+      sandboxTier: tier,
+      command: this.defaultCommand,
+      cwd: input.cwd,
+      workBrainDir: input.workBrainDir,
+      homeDir: input.homeDir,
+      env,
+      runner: this.probeRunner,
+      binaryResolver: this.binaryResolver,
+    })
+
+    return {
+      available: canary.passed,
+      missingDependencies: canary.missingDependencies,
+      canaryPassed: canary.passed,
+      canaryDetail: canary.detail,
+      supportedTiers: ['seatbelt_ro', 'seatbelt_rw'],
+    }
+  }
+
+  async start(input: RuntimeStartInput): Promise<RuntimeSessionHandle> {
+    const cwd = resolve(input.worktreePath ?? input.cwd)
+    const spec = buildCodexSandboxSpec({
+      command: input.command ?? this.defaultCommand,
+      cwd,
+      sandboxTier: input.sandboxTier,
+      workBrainDir: input.workBrainDir,
+      homeDir: input.homeDir,
+      codexHomeDir: input.codexHomeDir,
+      model: input.model,
+      maxSensitivity: input.maxSensitivity,
+      extraReadAllowlist: input.extraReadAllowlist,
+      extraArgs: [
+        ...(input.commandArgs ?? []),
+        'app-server',
+        '--stdio',
+        ...(input.extraArgs ?? []),
+      ],
+      envAllowlist: input.envAllowlist,
+      baseEnv: input.baseEnv,
+    })
+
+    if (!input.skipCanary) {
+      await assertDeterministicCanaryProbe({
+        runtimeId: 'codex',
+        sandboxTier: input.sandboxTier,
+        command: spec.command,
+        cwd,
+        workBrainDir: input.workBrainDir,
+        homeDir: input.homeDir,
+        env: input.baseEnv,
+        runner: this.probeRunner,
+        binaryResolver: this.binaryResolver,
+      })
+    }
+
+    // Never wrap Codex inside srt / sandbox-exec! Launch codex app-server natively.
+    const child = this.spawnFn(spec.command, spec.args, {
+      cwd,
+      env: spec.env,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    const pid = child.pid
+    const pgid = pid
+
+    const handle: RuntimeSessionHandle = {
+      sessionId: input.sessionId,
+      runId: input.runId,
+      runtimeId: this.id,
+      pid,
+      pgid,
+      nativeSessionId: input.nativeSessionId,
+      sandboxTier: input.sandboxTier,
+      worktreePath: input.worktreePath,
+    }
+
+    const state: CodexSessionState = {
+      handle,
+      child,
+      queue: new AsyncEventQueue<RuntimeEvent>(),
+      pendingRpcs: new Map(),
+      nextRpcId: 1,
+      stdoutBuf: '',
+      stdoutDecoder: new StringDecoder('utf8'),
+      cwd,
+      sandboxMode: spec.sandboxMode,
+      model: input.model,
+      serverTurnId: undefined,
+      itemToolNames: new Map(),
+      finalText: '',
+      aborted: false,
+      disposed: false,
+      exitedEmitted: false,
+    }
+    this.sessions.set(input.sessionId, state)
+
+    child.stdin?.on('error', () => {
+      // ignore EPIPE
+    })
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      state.stdoutBuf += typeof chunk === 'string' ? chunk : state.stdoutDecoder.write(chunk)
+      let nl: number
+      while ((nl = state.stdoutBuf.indexOf('\n')) !== -1) {
+        const line = state.stdoutBuf.slice(0, nl).trim()
+        state.stdoutBuf = state.stdoutBuf.slice(nl + 1)
+        if (line) {
+          this.handleInboundLine(state, line)
+        }
+      }
+    })
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = (typeof chunk === 'string' ? chunk : chunk.toString('utf8')).trim()
+      if (text && !state.disposed) {
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          code: 'stderr',
+          message: text.slice(0, 2000),
+          fatal: false,
+        })
+      }
+    })
+
+    child.on('error', (err) => {
+      this.rejectPendingRpcs(state, `codex app-server error: ${err.message}`)
+      state.queue.push({
+        type: 'error',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts: new Date().toISOString(),
+        code: 'spawn_error',
+        message: err.message,
+        fatal: true,
+      })
+    })
+
+    child.on('close', (code, signal) => {
+      this.rejectPendingRpcs(state, `codex app-server exited (code=${String(code)})`)
+      if (!state.exitedEmitted) {
+        state.exitedEmitted = true
+        state.queue.push({
+          type: 'exited',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          exitCode: code,
+          signal,
+        })
+      }
+      state.queue.close()
+    })
+
+    try {
+      await this.sendRpc(state, 'initialize', {
+        clientInfo: { name: 'aiu-spy-core', version: '2.0.0' },
+        capabilities: null,
+      })
+      this.sendNotification(state, 'initialized', {})
+
+      let threadId = input.nativeSessionId?.trim() || ''
+      if (threadId) {
+        try {
+          await this.sendRpc(state, 'thread/resume', {
+            threadId,
+            cwd,
+          })
+        } catch {
+          threadId = ''
+        }
+      }
+
+      if (!threadId) {
+        const started = await this.sendRpc(state, 'thread/start', {
+          cwd,
+          sandbox: spec.sandboxMode,
+          approvalPolicy: 'never',
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.systemPrompt ? { developerInstructions: input.systemPrompt } : {}),
+        })
+        const threadObj =
+          started.thread && typeof started.thread === 'object'
+            ? (started.thread as Record<string, unknown>)
+            : {}
+        threadId =
+          (typeof started.threadId === 'string' && started.threadId) ||
+          (typeof threadObj.id === 'string' && threadObj.id) ||
+          `codex_${input.sessionId}`
+      }
+
+      handle.nativeSessionId = threadId
+      state.queue.push({
+        type: 'started',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts: new Date().toISOString(),
+        pid,
+        pgid,
+        nativeSessionId: threadId,
+      })
+
+      const turnRes = await this.sendRpc(state, 'turn/start', {
+        threadId,
+        cwd,
+        approvalPolicy: 'never',
+        ...(input.model ? { model: input.model } : {}),
+        input: [{ type: 'text', text: input.prompt, text_elements: [] }],
+      })
+      const turnObj =
+        turnRes.turn && typeof turnRes.turn === 'object'
+          ? (turnRes.turn as Record<string, unknown>)
+          : {}
+      const serverTurnId =
+        (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+        (typeof turnObj.id === 'string' && turnObj.id) ||
+        undefined
+      if (serverTurnId) {
+        state.serverTurnId = serverTurnId
+      }
+
+      return handle
+    } catch (err) {
+      await this.dispose(handle)
+      throw err
+    }
+  }
+
+  async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state || state.disposed) {
+      throw new Error(`Codex session not active: ${handle.sessionId}`)
+    }
+    const threadId = state.handle.nativeSessionId
+    if (!threadId) {
+      throw new Error(`Codex session has no nativeSessionId/threadId: ${handle.sessionId}`)
+    }
+
+    const prefix =
+      input.action === 'conclude_now'
+        ? '[CONCLUDE NOW] '
+        : input.action === 'rethink'
+          ? '[RETHINK] '
+          : ''
+    const text = `${prefix}${input.message}`
+
+    if (state.serverTurnId) {
+      try {
+        await this.sendRpc(state, 'turn/steer', {
+          threadId,
+          expectedTurnId: state.serverTurnId,
+          input: [{ type: 'text', text, text_elements: [] }],
+        })
+      } catch {
+        const turnRes = await this.sendRpc(state, 'turn/start', {
+          threadId,
+          cwd: state.cwd,
+          approvalPolicy: 'never',
+          ...(state.model ? { model: state.model } : {}),
+          input: [{ type: 'text', text, text_elements: [] }],
+        })
+        const turnObj =
+          turnRes.turn && typeof turnRes.turn === 'object'
+            ? (turnRes.turn as Record<string, unknown>)
+            : {}
+        state.serverTurnId =
+          (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+          (typeof turnObj.id === 'string' && turnObj.id) ||
+          state.serverTurnId
+      }
+    } else {
+      const turnRes = await this.sendRpc(state, 'turn/start', {
+        threadId,
+        cwd: state.cwd,
+        approvalPolicy: 'never',
+        ...(state.model ? { model: state.model } : {}),
+        input: [{ type: 'text', text, text_elements: [] }],
+      })
+      const turnObj =
+        turnRes.turn && typeof turnRes.turn === 'object'
+          ? (turnRes.turn as Record<string, unknown>)
+          : {}
+      state.serverTurnId =
+        (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+        (typeof turnObj.id === 'string' && turnObj.id) ||
+        undefined
+    }
+
+    state.queue.push({
+      type: 'steered',
+      sessionId: handle.sessionId,
+      runId: handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      message: input.message,
+    })
+  }
+
+  events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state) {
+      const empty = new AsyncEventQueue<RuntimeEvent>(1)
+      empty.close()
+      return empty
+    }
+    return state.queue
+  }
+
+  async abort(handle: RuntimeSessionHandle, reason = 'aborted'): Promise<void> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state || state.aborted || state.disposed) return
+    state.aborted = true
+
+    if (state.handle.nativeSessionId && state.serverTurnId) {
+      try {
+        await this.sendRpc(state, 'turn/interrupt', {
+          threadId: state.handle.nativeSessionId,
+          turnId: state.serverTurnId,
+        })
+      } catch {
+        // ignore if already closing
+      }
+    }
+
+    state.queue.push({
+      type: 'aborted',
+      sessionId: handle.sessionId,
+      runId: handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      reason,
+    })
+
+    await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 150 })
+  }
+
+  async dispose(handle: RuntimeSessionHandle): Promise<void> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state) return
+    state.disposed = true
+    this.sessions.delete(handle.sessionId)
+    this.rejectPendingRpcs(state, 'Codex session disposed')
+    try {
+      state.child.stdin?.end()
+    } catch {
+      // ignore
+    }
+    await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 200 })
+    state.queue.close()
+  }
+
+  private sendFrame(state: CodexSessionState, frame: Record<string, unknown>): void {
+    const stdin = state.child.stdin
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      throw new Error('Codex app-server stdin is not writable')
+    }
+    stdin.write(`${JSON.stringify(frame)}\n`)
+  }
+
+  private sendNotification(
+    state: CodexSessionState,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    this.sendFrame(state, { jsonrpc: '2.0', method, params })
+  }
+
+  private sendRpc(
+    state: CodexSessionState,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return new Promise((resolvePromise, reject) => {
+      const id = state.nextRpcId++
+      const timer = setTimeout(() => {
+        state.pendingRpcs.delete(id)
+        reject(new Error(`Codex app-server RPC ${method} timed out after ${this.rpcTimeoutMs}ms`))
+      }, this.rpcTimeoutMs)
+      timer.unref?.()
+
+      state.pendingRpcs.set(id, {
+        method,
+        resolve: resolvePromise,
+        reject,
+        timer,
+      })
+
+      try {
+        this.sendFrame(state, { jsonrpc: '2.0', id, method, params })
+      } catch (err) {
+        clearTimeout(timer)
+        state.pendingRpcs.delete(id)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+  }
+
+  private rejectPendingRpcs(state: CodexSessionState, reason: string): void {
+    for (const [id, pending] of state.pendingRpcs.entries()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error(`${pending.method}: ${reason}`))
+      state.pendingRpcs.delete(id)
+    }
+  }
+
+  private handleInboundLine(state: CodexSessionState, line: string): void {
+    let msg: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      msg = parsed as Record<string, unknown>
+    } catch {
+      return
+    }
+
+    if (msg.id !== undefined && msg.method === undefined) {
+      const reqId = Number(msg.id)
+      const pending = state.pendingRpcs.get(reqId)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      state.pendingRpcs.delete(reqId)
+      if (msg.error && typeof msg.error === 'object') {
+        const errObj = msg.error as Record<string, unknown>
+        pending.reject(
+          new Error(typeof errObj.message === 'string' ? errObj.message : JSON.stringify(errObj)),
+        )
+      } else {
+        const res =
+          msg.result && typeof msg.result === 'object'
+            ? (msg.result as Record<string, unknown>)
+            : {}
+        pending.resolve(res)
+      }
+      return
+    }
+
+    // Fail-closed: auto-decline server-initiated approval requests
+    if (msg.id !== undefined && typeof msg.method === 'string') {
+      try {
+        this.sendFrame(state, {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { decision: 'decline' },
+        })
+      } catch {
+        // ignore
+      }
+      return
+    }
+
+    if (typeof msg.method === 'string') {
+      const params =
+        msg.params && typeof msg.params === 'object'
+          ? (msg.params as Record<string, unknown>)
+          : {}
+      this.handleNotification(state, msg.method, params)
+    }
+  }
+
+  private handleNotification(
+    state: CodexSessionState,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    const { handle } = state
+    const ts = new Date().toISOString()
+
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const delta = typeof params.delta === 'string' ? params.delta : ''
+      if (delta) {
+        state.queue.push({
+          type: 'delta',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          text: delta,
+          channel: 'reasoning',
+        })
+      }
+      return
+    }
+
+    if (method === 'item/agentMessage/delta') {
+      const delta = typeof params.delta === 'string' ? params.delta : ''
+      if (delta) {
+        state.finalText += delta
+        state.queue.push({
+          type: 'delta',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          text: delta,
+          channel: 'output',
+        })
+      }
+      return
+    }
+
+    if (method === 'item/started') {
+      const item =
+        params.item && typeof params.item === 'object'
+          ? (params.item as Record<string, unknown>)
+          : null
+      if (!item) return
+      const itemType = String(item.type ?? '')
+      const callId = typeof item.id === 'string' ? item.id : undefined
+      if (
+        itemType === 'commandExecution' ||
+        itemType === 'command_execution' ||
+        itemType === 'mcpToolCall' ||
+        itemType === 'webSearch' ||
+        itemType === 'fileChange'
+      ) {
+        const toolName =
+          itemType === 'commandExecution' || itemType === 'command_execution'
+            ? 'shell'
+            : itemType === 'mcpToolCall'
+              ? String(item.tool ?? item.server ?? 'mcp')
+              : itemType === 'webSearch'
+                ? 'web_search'
+                : 'file_change'
+        if (callId) state.itemToolNames.set(callId, toolName)
+        state.queue.push({
+          type: 'tool_call',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          toolName,
+          callId,
+          input: item.command ?? item.arguments ?? item.query,
+        })
+      }
+      return
+    }
+
+    if (method === 'item/completed') {
+      const item =
+        params.item && typeof params.item === 'object'
+          ? (params.item as Record<string, unknown>)
+          : null
+      if (!item) return
+      const itemType = String(item.type ?? '')
+      const callId = typeof item.id === 'string' ? item.id : undefined
+      if (itemType === 'agentMessage' || itemType === 'agent_message') {
+        if (typeof item.text === 'string' && item.text) {
+          state.finalText = item.text
+        }
+      } else if (
+        itemType === 'commandExecution' ||
+        itemType === 'command_execution' ||
+        itemType === 'mcpToolCall' ||
+        itemType === 'fileChange'
+      ) {
+        const toolName =
+          (callId && state.itemToolNames.get(callId)) ||
+          (itemType === 'mcpToolCall'
+            ? String(item.tool ?? 'mcp')
+            : itemType === 'fileChange'
+              ? 'file_change'
+              : 'shell')
+        const exitCode = typeof item.exitCode === 'number' ? item.exitCode : 0
+        state.queue.push({
+          type: 'tool_result',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          toolName,
+          callId,
+          output: item.aggregatedOutput ?? item.result,
+          isError: exitCode !== 0 || item.isError === true,
+        })
+      }
+      return
+    }
+
+    if (method === 'turn/completed') {
+      const turnObj =
+        params.turn && typeof params.turn === 'object'
+          ? (params.turn as Record<string, unknown>)
+          : {}
+      const status = String(turnObj.status ?? 'completed').toLowerCase()
+      state.serverTurnId = undefined
+      if (status === 'failed') {
+        const errObj =
+          turnObj.error && typeof turnObj.error === 'object'
+            ? (turnObj.error as Record<string, unknown>)
+            : null
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          code: 'turn_failed',
+          message:
+            (errObj && typeof errObj.message === 'string' && errObj.message) ||
+            'Codex turn failed',
+          fatal: false,
+        })
+      } else if (status === 'interrupted') {
+        if (!state.aborted) {
+          state.aborted = true
+          state.queue.push({
+            type: 'aborted',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            reason: 'turn_interrupted',
+          })
+        }
+      } else if (!state.aborted && !state.disposed) {
+        state.queue.push({
+          type: 'completed',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          text: state.finalText || undefined,
+          nativeSessionId: handle.nativeSessionId,
+        })
+      }
+      return
+    }
+
+    if (method === 'error') {
+      state.queue.push({
+        type: 'error',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts,
+        code: typeof params.code === 'string' ? params.code : 'codex_error',
+        message: typeof params.message === 'string' ? params.message : JSON.stringify(params),
+        fatal: false,
+      })
+    }
+  }
+}

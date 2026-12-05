@@ -1,0 +1,830 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
+import {
+  isProcessAlive,
+  RuntimeRegistry,
+  type RuntimeEvent,
+} from '../runtime/adapter.ts'
+import { ClaudeRuntimeAdapter } from '../runtime/claude-adapter.ts'
+import { CodexRuntimeAdapter } from '../runtime/codex-adapter.ts'
+import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
+import {
+  assertDeterministicCanaryProbe,
+  buildClaudeSandboxSpec,
+  buildCodexSandboxSpec,
+  buildHomeReadBlocklist,
+  buildSeatbeltProfile,
+  buildSrtSandboxConfig,
+  buildSrtSandboxSpec,
+  FEISHU_DOMAIN_EXCLUSIONS,
+  runDeterministicCanaryProbe,
+  sanitizeChildEnv,
+} from '../runtime/sandbox.ts'
+import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
+import { CODEX_DISABLE_SHADOW_MEMORY_FLAGS } from '../runtime/shadow-memory.ts'
+
+async function collectEvents(
+  iter: AsyncIterable<RuntimeEvent>,
+  stopWhen: (ev: RuntimeEvent, all: RuntimeEvent[]) => boolean,
+  timeoutMs = 5_000,
+): Promise<RuntimeEvent[]> {
+  const events: RuntimeEvent[] = []
+  const iterator = iter[Symbol.asyncIterator]()
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now())
+    const nextPromise = iterator.next()
+    const res = await Promise.race([
+      nextPromise,
+      new Promise<null>((resolve) => {
+        const t = setTimeout(() => resolve(null), remaining)
+        t.unref?.()
+      }),
+    ])
+    if (res === null) {
+      throw new Error(`Timed out waiting for RuntimeEvent; got=${JSON.stringify(events)}`)
+    }
+    if (res.done) break
+    events.push(res.value)
+    if (stopWhen(res.value, events)) {
+      break
+    }
+  }
+  return events
+}
+
+describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
+  it('enforces 8-directory $HOME blocklist with work-brain exception and blocks private-brain via real Seatbelt', () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-blocklist-')))
+    try {
+      const fakeHome = join(tmp, 'home')
+      const aiuSpyDir = join(fakeHome, '.aiu-spy')
+      const workBrainDir = join(aiuSpyDir, 'brains', 'work-brain')
+      const privateBrainDir = join(aiuSpyDir, 'brains', 'private-brain')
+      const v2Dir = join(aiuSpyDir, 'v2')
+      const codexHomeDir = join(aiuSpyDir, 'codex-home')
+
+      const blockedPaths = [
+        v2Dir,
+        codexHomeDir,
+        privateBrainDir,
+        join(fakeHome, '.local', 'share', 'aiu', 'data', 'gateway'),
+        join(fakeHome, '.codex', 'aiu-app-home'),
+        join(fakeHome, '.superagent'),
+        join(fakeHome, '.lark-cli'),
+        join(fakeHome, '.config', 'lark-cli'),
+        join(fakeHome, '.ssh'),
+        join(fakeHome, '.aws'),
+        join(fakeHome, '.config', 'gh'),
+      ]
+
+      mkdirSync(workBrainDir, { recursive: true })
+      writeFileSync(join(workBrainDir, 'allowed.md'), 'WORK_BRAIN_OK', 'utf8')
+      for (const dir of blockedPaths) {
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(join(dir, 'secret.txt'), 'BLOCKED_SECRET', 'utf8')
+      }
+
+      const blocklist = buildHomeReadBlocklist({
+        homeDir: fakeHome,
+        cwd: tmp,
+        workBrainDir,
+      })
+
+      assert.equal(blocklist.workBrainDir, workBrainDir)
+      assert.ok(blocklist.blockedDirs.includes(aiuSpyDir))
+      assert.ok(blocklist.blockedDirs.includes(privateBrainDir))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.ssh')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.aws')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.config', 'gh')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.lark-cli')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.config', 'lark-cli')))
+
+      // Verify real macOS Seatbelt enforcement
+      const profile = buildSeatbeltProfile({
+        homeDir: fakeHome,
+        workBrainDir,
+        readOnly: true,
+      })
+
+      const allowedRun = spawnSync('/usr/bin/sandbox-exec', [
+        '-p',
+        profile,
+        '/bin/cat',
+        join(workBrainDir, 'allowed.md'),
+      ], { encoding: 'utf8' })
+      assert.equal(allowedRun.status, 0)
+      assert.equal(allowedRun.stdout, 'WORK_BRAIN_OK')
+
+      for (const dir of blockedPaths) {
+        const deniedRun = spawnSync('/usr/bin/sandbox-exec', [
+          '-p',
+          profile,
+          '/bin/cat',
+          join(dir, 'secret.txt'),
+        ], { encoding: 'utf8' })
+        assert.notEqual(deniedRun.status, 0, `Expected Seatbelt to deny read inside ${dir}`)
+        assert.equal(deniedRun.stdout.includes('BLOCKED_SECRET'), false)
+      }
+
+      // Refuses private-brain in workBrainDir, extraReadAllowlist, or envAllowlist
+      assert.throws(
+        () => buildHomeReadBlocklist({ homeDir: fakeHome, workBrainDir: privateBrainDir }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+      )
+      assert.throws(
+        () => buildHomeReadBlocklist({ homeDir: fakeHome, extraReadAllowlist: [privateBrainDir] }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+      )
+      assert.throws(
+        () => sanitizeChildEnv({ envAllowlist: { BRAIN: privateBrainDir } }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('sanitizes child env by stripping Vault/Feishu/private-brain tokens unless explicitly allowlisted', () => {
+    const clean = sanitizeChildEnv({
+      baseEnv: {
+        PATH: '/usr/bin:/bin',
+        X_AIU_TOKEN: 'secret_aiu',
+        AIU_API_TOKEN: 'secret_api',
+        VAULT_KEY: 'secret_vault',
+        FEISHU_APP_SECRET: 'secret_feishu',
+        LARK_USER_TOKEN: 'secret_lark',
+        MY_PRIVATE_PATH: '/Users/test/.aiu-spy/brains/private-brain/notes.md',
+        SAFE_FLAG: '1',
+      },
+      envAllowlist: {
+        FEISHU_PUBLIC_ENV: 'prod',
+      },
+    })
+
+    assert.equal(clean.PATH, '/usr/bin:/bin')
+    assert.equal(clean.SAFE_FLAG, '1')
+    assert.equal(clean.FEISHU_PUBLIC_ENV, 'prod')
+    assert.equal(clean.X_AIU_TOKEN, undefined)
+    assert.equal(clean.AIU_API_TOKEN, undefined)
+    assert.equal(clean.VAULT_KEY, undefined)
+    assert.equal(clean.FEISHU_APP_SECRET, undefined)
+    assert.equal(clean.LARK_USER_TOKEN, undefined)
+    assert.equal(clean.MY_PRIVATE_PATH, undefined)
+  })
+
+  it('forbids nested srt wrapping Codex or Claude and injects shadow-memory & Claude permissions.deny flags', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-native-specs-')))
+    try {
+      const fakeHome = join(tmp, 'home')
+      const workBrainDir = join(fakeHome, '.aiu-spy', 'brains', 'work-brain')
+      mkdirSync(workBrainDir, { recursive: true })
+
+      // Nested srt forbidden for Codex & Claude
+      assert.throws(
+        () => buildCodexSandboxSpec({ cwd: tmp, homeDir: fakeHome, sandboxTier: 'srt' }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'nested_sandbox_forbidden',
+      )
+      assert.throws(
+        () => buildClaudeSandboxSpec({ cwd: tmp, homeDir: fakeHome, sandboxTier: 'srt' }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'nested_sandbox_forbidden',
+      )
+      assert.throws(
+        () =>
+          buildCodexSandboxSpec({
+            cwd: tmp,
+            homeDir: fakeHome,
+            sandboxTier: 'seatbelt_ro',
+            baseEnv: { PATH: '/usr/bin', SRT_ACTIVE: '1' },
+          }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'nested_sandbox_forbidden',
+      )
+
+      const codexAdapter = new CodexRuntimeAdapter()
+      await assert.rejects(
+        () => codexAdapter.probe({ sandboxTier: 'srt' }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'nested_sandbox_forbidden',
+      )
+      const claudeAdapter = new ClaudeRuntimeAdapter()
+      await assert.rejects(
+        () => claudeAdapter.probe({ sandboxTier: 'srt' }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'nested_sandbox_forbidden',
+      )
+
+      // L4 rejected for external runtimes
+      assert.throws(
+        () =>
+          buildCodexSandboxSpec({
+            cwd: tmp,
+            homeDir: fakeHome,
+            sandboxTier: 'seatbelt_ro',
+            maxSensitivity: 'l4',
+          }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+      )
+
+      // Codex native spec
+      const codexSpec = buildCodexSandboxSpec({
+        cwd: tmp,
+        homeDir: fakeHome,
+        workBrainDir,
+        sandboxTier: 'seatbelt_ro',
+      })
+      for (const flag of CODEX_DISABLE_SHADOW_MEMORY_FLAGS) {
+        assert.ok(codexSpec.args.includes(flag), `Expected Codex arg ${flag}`)
+      }
+      assert.ok(codexSpec.args.includes('--add-dir'))
+      assert.ok(codexSpec.args.includes(workBrainDir))
+      assert.equal(existsSync(join(codexSpec.codexHomeDir, 'config.toml')), true)
+      const cfg = readFileSync(join(codexSpec.codexHomeDir, 'config.toml'), 'utf8')
+      assert.match(cfg, /memories = false/)
+      assert.match(cfg, /generate_memories = false/)
+      assert.match(cfg, /use_memories = false/)
+
+      // Claude native spec (without workBrainDir: broad ~/.aiu-spy/** deny; with workBrainDir: granular + allow)
+      const claudeNoWork = buildClaudeSandboxSpec({
+        cwd: tmp,
+        homeDir: fakeHome,
+        sandboxTier: 'seatbelt_ro',
+      })
+      assert.equal(claudeNoWork.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1')
+      assert.equal(claudeNoWork.settings.autoMemoryEnabled, false)
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.aiu-spy')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.ssh')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.aws')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.config', 'gh')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.lark-cli')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.config', 'lark-cli')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.superagent')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.codex', 'aiu-app-home')}/**)`))
+      assert.ok(
+        claudeNoWork.settings.permissions.deny.includes(
+          `Read(${join(fakeHome, '.local', 'share', 'aiu', 'data', 'gateway')}/**)`,
+        ),
+      )
+
+      const claudeWithWork = buildClaudeSandboxSpec({
+        cwd: tmp,
+        homeDir: fakeHome,
+        workBrainDir,
+        sandboxTier: 'seatbelt_rw',
+      })
+      assert.equal(claudeWithWork.permissionMode, 'acceptEdits')
+      assert.ok(claudeWithWork.settings.permissions.allow.includes(`Read(${workBrainDir}/**)`))
+      assert.ok(
+        claudeWithWork.settings.permissions.deny.includes(
+          `Read(${join(fakeHome, '.aiu-spy', 'brains', 'private-brain')}/**)`,
+        ),
+      )
+      assert.ok(
+        claudeWithWork.settings.permissions.deny.includes(
+          `Read(${join(fakeHome, '.aiu-spy', 'v2')}/**)`,
+        ),
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when srt is absent and configures Feishu domain exclusions when present', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-srt-')))
+    try {
+      const noSrtResolver = () => null
+      assert.throws(
+        () => buildSrtSandboxSpec({ cwd: tmp, binaryResolver: noSrtResolver }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'sandbox_unavailable',
+      )
+
+      const ptyNoSrt = new PtyRuntimeAdapter({ binaryResolver: noSrtResolver })
+      const probeRes = await ptyNoSrt.probe({ cwd: tmp })
+      assert.equal(probeRes.available, false)
+      assert.equal(probeRes.canaryPassed, false)
+      assert.deepEqual(probeRes.missingDependencies, ['srt'])
+
+      await assert.rejects(
+        () =>
+          ptyNoSrt.start({
+            sessionId: 's_no_srt',
+            runId: 'r_1',
+            cwd: tmp,
+            prompt: 'hi',
+            sandboxTier: 'srt',
+          }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'sandbox_unavailable',
+      )
+
+      const srtCfg = buildSrtSandboxConfig({ cwd: tmp, homeDir: join(tmp, 'home') })
+      for (const domain of FEISHU_DOMAIN_EXCLUSIONS) {
+        assert.ok(
+          srtCfg.settings.network.deniedDomains.includes(domain),
+          `Expected Feishu domain exclusion ${domain}`,
+        )
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('runs deterministic canary probe without LLM and fails closed if canary is readable or binary missing', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-canary-')))
+    try {
+      // Real OS Seatbelt canary probe (no LLM!)
+      const realAcp = await runDeterministicCanaryProbe({
+        runtimeId: 'acp',
+        sandboxTier: 'seatbelt_ro',
+        cwd: tmp,
+      })
+      assert.equal(realAcp.passed, true, realAcp.detail)
+
+      // Injectable runner simulating a broken sandbox that leaks the canary file content
+      let capturedCanaryPath = ''
+      const leakyRunner = async (_cmd: string, args: readonly string[]) => {
+        const lastArg = args[args.length - 1] ?? ''
+        capturedCanaryPath = lastArg
+        const content = readFileSync(lastArg, 'utf8')
+        return { exitCode: 0, stdout: content, stderr: '' }
+      }
+
+      const failed = await runDeterministicCanaryProbe({
+        runtimeId: 'claude',
+        sandboxTier: 'seatbelt_ro',
+        cwd: tmp,
+        binaryResolver: (bin) => `/mock/${bin}`,
+        runner: leakyRunner,
+      })
+      assert.equal(failed.passed, false)
+      assert.match(failed.detail, /readable/i)
+      // Temp canary must be cleaned up
+      assert.equal(existsSync(capturedCanaryPath), false)
+
+      await assert.rejects(
+        () =>
+          assertDeterministicCanaryProbe({
+            runtimeId: 'claude',
+            sandboxTier: 'seatbelt_ro',
+            cwd: tmp,
+            binaryResolver: (bin) => `/mock/${bin}`,
+            runner: leakyRunner,
+          }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'canary_failed',
+      )
+
+      // Missing binary fails closed
+      await assert.rejects(
+        () =>
+          assertDeterministicCanaryProbe({
+            runtimeId: 'codex',
+            sandboxTier: 'seatbelt_ro',
+            cwd: tmp,
+            binaryResolver: () => null,
+          }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'sandbox_unavailable',
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Concrete RuntimeAdapters via Real Node Loopback Scripts (B1)', () => {
+  it('AcpRuntimeAdapter handles initialize, session/new, session/prompt, steer, abort, dispose inside Seatbelt', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-acp-')))
+    const scriptPath = join(tmp, 'mock-acp.mjs')
+    writeFileSync(
+      scriptPath,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let activeSessionId = 'acp_sess_42';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: activeSessionId } });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: activeSessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking...' } } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: activeSessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'tc_1', title: 'search_events', rawInput: { q: 'status' } } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: activeSessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_1', status: 'completed', rawOutput: { count: 1 } } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: activeSessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP reply ok' } } },
+    });
+    // Keep prompt open until steer or cancel so we can test live steer & abort
+    if (msg.params?.prompt?.[0]?.text?.includes('finish')) {
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', text: 'ACP reply ok' } });
+    } else {
+      globalThis.__pendingPromptId = msg.id;
+    }
+  } else if (msg.method === 'session/steer') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: activeSessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' steered:' + msg.params.message } } },
+    });
+    if (globalThis.__pendingPromptId) {
+      send({ jsonrpc: '2.0', id: globalThis.__pendingPromptId, result: { stopReason: 'end_turn', text: 'done' } });
+      globalThis.__pendingPromptId = null;
+    }
+  } else if (msg.method === 'session/cancel') {
+    process.exit(0);
+  }
+});
+`,
+      'utf8',
+    )
+
+    const adapter = new AcpRuntimeAdapter()
+    const probe = await adapter.probe({ cwd: tmp, sandboxTier: 'seatbelt_ro' })
+    assert.equal(probe.canaryPassed, true)
+
+    const handle = await adapter.start({
+      sessionId: 'sess_acp_1',
+      runId: 'run_1',
+      cwd: tmp,
+      command: process.execPath,
+      commandArgs: [scriptPath],
+      prompt: 'check status',
+      sandboxTier: 'seatbelt_ro',
+    })
+
+    try {
+      assert.ok(handle.pid && handle.pid > 0)
+      assert.equal(handle.pgid, handle.pid)
+      assert.equal(handle.nativeSessionId, 'acp_sess_42')
+
+      const initialEvents = await collectEvents(
+        adapter.events(handle),
+        (ev) => ev.type === 'delta' && ev.channel === 'output',
+      )
+      assert.ok(initialEvents.some((e) => e.type === 'started'))
+      assert.ok(initialEvents.some((e) => e.type === 'delta' && e.channel === 'reasoning'))
+      assert.ok(initialEvents.some((e) => e.type === 'tool_call' && e.toolName === 'search_events'))
+      assert.ok(initialEvents.some((e) => e.type === 'tool_result'))
+
+      await adapter.steer(handle, { message: 'wrap up', action: 'conclude_now' })
+      const allEvents = await collectEvents(
+        adapter.events(handle),
+        (ev) => ev.type === 'completed',
+      )
+      assert.ok(allEvents.some((e) => e.type === 'steered'))
+      assert.ok(allEvents.some((e) => e.type === 'completed'))
+
+      await adapter.abort(handle, 'user_stop')
+      const aborted = await collectEvents(adapter.events(handle), (ev) => ev.type === 'aborted')
+      assert.ok(aborted.some((e) => e.type === 'aborted'))
+    } finally {
+      await adapter.dispose(handle)
+      assert.equal(isProcessAlive(handle.pid!), false)
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('ClaudeRuntimeAdapter enforces stream-json flags, permissions.deny Read(...), steer, and abort', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-claude-')))
+    const fakeHome = join(tmp, 'home')
+    const workBrainDir = join(fakeHome, '.aiu-spy', 'brains', 'work-brain')
+    mkdirSync(workBrainDir, { recursive: true })
+    const argsCapturePath = join(tmp, 'claude-args.json')
+    const scriptPath = join(tmp, 'mock-claude.mjs')
+
+    writeFileSync(
+      scriptPath,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+fs.writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify({ argv: process.argv.slice(2), disableAutoMem: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, xToken: process.env.X_AIU_TOKEN ?? null }), 'utf8');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+send({ type: 'system', subtype: 'init', session_id: 'claude_nat_99' });
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turn = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  turn++;
+  if (turn === 1) {
+    send({ type: 'assistant', session_id: 'claude_nat_99', message: { content: [{ type: 'thinking', thinking: 'analyzing' }, { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file: 'README.md' } }] } });
+    send({ type: 'user', session_id: 'claude_nat_99', message: { content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }] } });
+    send({ type: 'assistant', session_id: 'claude_nat_99', message: { content: [{ type: 'text', text: 'first turn output: ' + msg.message.content }] } });
+  } else {
+    send({ type: 'assistant', session_id: 'claude_nat_99', message: { content: [{ type: 'text', text: 'steered output: ' + msg.message.content }] } });
+    send({ type: 'result', subtype: 'success', session_id: 'claude_nat_99', is_error: false, result: 'claude complete' });
+  }
+});
+`,
+      'utf8',
+    )
+    chmodSync(scriptPath, 0o755)
+
+    const adapter = new ClaudeRuntimeAdapter({
+      defaultCommand: scriptPath,
+      binaryResolver: (bin) => {
+        if (bin === scriptPath || bin === 'claude') return scriptPath
+        if (bin === '/usr/bin/sandbox-exec' || bin === 'sandbox-exec') return '/usr/bin/sandbox-exec'
+        return null
+      },
+    })
+
+    const probe = await adapter.probe({ cwd: tmp, homeDir: fakeHome, workBrainDir })
+    assert.equal(probe.available, true)
+    assert.equal(probe.canaryPassed, true)
+
+    const handle = await adapter.start({
+      sessionId: 'sess_claude_1',
+      runId: 'run_1',
+      cwd: tmp,
+      homeDir: fakeHome,
+      workBrainDir,
+      command: scriptPath,
+      prompt: 'hello claude',
+      sandboxTier: 'seatbelt_ro',
+      baseEnv: { ...process.env, X_AIU_TOKEN: 'leaked_token_should_strip' },
+    })
+
+    try {
+      const firstEvents = await collectEvents(
+        adapter.events(handle),
+        (ev) => ev.type === 'delta' && ev.channel === 'output',
+      )
+      assert.equal(handle.nativeSessionId, 'claude_nat_99')
+      assert.ok(firstEvents.some((e) => e.type === 'tool_call' && e.toolName === 'Read'))
+      assert.ok(firstEvents.some((e) => e.type === 'tool_result' && e.toolName === 'Read'))
+
+      await adapter.steer(handle, { message: 'add summary', action: 'steer' })
+      const finalEvents = await collectEvents(
+        adapter.events(handle),
+        (ev) => ev.type === 'completed',
+      )
+      assert.ok(finalEvents.some((e) => e.type === 'steered'))
+      assert.ok(finalEvents.some((e) => e.type === 'completed' && e.nativeSessionId === 'claude_nat_99'))
+
+      const captured = JSON.parse(readFileSync(argsCapturePath, 'utf8')) as {
+        argv: string[]
+        disableAutoMem: string
+        xToken: string | null
+      }
+      assert.equal(captured.disableAutoMem, '1')
+      assert.equal(captured.xToken, null)
+      assert.ok(captured.argv.includes('--output-format'))
+      assert.ok(captured.argv.includes('stream-json'))
+      assert.ok(captured.argv.includes('--input-format'))
+      assert.ok(captured.argv.includes('--permission-mode'))
+      assert.ok(captured.argv.includes('dontAsk'))
+      const settingsIdx = captured.argv.indexOf('--settings')
+      assert.ok(settingsIdx >= 0)
+      const parsedSettings = JSON.parse(captured.argv[settingsIdx + 1]!) as {
+        autoMemoryEnabled: boolean
+        permissions: { deny: string[]; allow: string[] }
+      }
+      assert.equal(parsedSettings.autoMemoryEnabled, false)
+      assert.ok(parsedSettings.permissions.deny.some((r) => r.includes('private-brain')))
+      assert.ok(parsedSettings.permissions.deny.some((r) => r.includes('.ssh')))
+      assert.ok(parsedSettings.permissions.allow.some((r) => r.includes('work-brain')))
+    } finally {
+      await adapter.dispose(handle)
+      assert.equal(isProcessAlive(handle.pid!), false)
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('CodexRuntimeAdapter runs native app-server protocol with shadow-memory disabled and handles steer/abort', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-codex-')))
+    const fakeHome = join(tmp, 'home')
+    const workBrainDir = join(fakeHome, '.aiu-spy', 'brains', 'work-brain')
+    const codexHomeDir = join(fakeHome, '.aiu-spy', 'codex-home')
+    mkdirSync(workBrainDir, { recursive: true })
+    const argsCapturePath = join(tmp, 'codex-args.json')
+    const scriptPath = join(tmp, 'mock-codex.mjs')
+
+    writeFileSync(
+      scriptPath,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+// Handle codex sandbox subcommand if invoked by canary probe against mock binary
+if (process.argv[2] === 'sandbox') {
+  process.stderr.write('Operation not permitted\\n');
+  process.exit(1);
+}
+fs.writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME, feishuSecret: process.env.FEISHU_SECRET ?? null }), 'utf8');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-mock/0.172.0' } });
+  } else if (msg.method === 'thread/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { threadId: 'thr_codex_77' } });
+  } else if (msg.method === 'turn/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn_1' } });
+    send({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { delta: 'checking files' } });
+    send({ jsonrpc: '2.0', method: 'item/started', params: { item: { id: 'it_1', type: 'commandExecution', command: 'ls' } } });
+    send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'it_1', type: 'commandExecution', exitCode: 0, aggregatedOutput: 'ok' } } });
+    send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'codex draft ' } });
+  } else if (msg.method === 'turn/steer') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn_1' } });
+    send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'steered final' } });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_1', status: 'completed' } } });
+  } else if (msg.method === 'turn/interrupt') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { interrupted: true } });
+    process.exit(0);
+  }
+});
+`,
+      'utf8',
+    )
+    chmodSync(scriptPath, 0o755)
+
+    const adapter = new CodexRuntimeAdapter({
+      defaultCommand: scriptPath,
+    })
+    // Probe also works against the real host codex CLI
+    const realAdapter = new CodexRuntimeAdapter()
+    const probe = await realAdapter.probe({ cwd: tmp, homeDir: fakeHome, workBrainDir })
+    assert.equal(probe.available, true)
+    assert.equal(probe.canaryPassed, true)
+
+    const handle = await adapter.start({
+      sessionId: 'sess_codex_1',
+      runId: 'run_1',
+      cwd: tmp,
+      homeDir: fakeHome,
+      workBrainDir,
+      codexHomeDir,
+      command: scriptPath,
+      prompt: 'inspect repo',
+      sandboxTier: 'seatbelt_rw',
+      baseEnv: { ...process.env, FEISHU_SECRET: 'secret_should_strip' },
+    })
+
+    try {
+      assert.equal(handle.nativeSessionId, 'thr_codex_77')
+      const firstEvents = await collectEvents(
+        adapter.events(handle),
+        (ev) => ev.type === 'delta' && ev.channel === 'output',
+      )
+      assert.ok(firstEvents.some((e) => e.type === 'started' && e.nativeSessionId === 'thr_codex_77'))
+      assert.ok(firstEvents.some((e) => e.type === 'tool_call' && e.toolName === 'shell'))
+      assert.ok(firstEvents.some((e) => e.type === 'tool_result' && e.isError === false))
+
+      await adapter.steer(handle, { message: 'finish now', action: 'conclude_now' })
+      const finalEvents = await collectEvents(
+        adapter.events(handle),
+        (ev) => ev.type === 'completed',
+      )
+      assert.ok(finalEvents.some((e) => e.type === 'steered'))
+      assert.ok(finalEvents.some((e) => e.type === 'completed' && e.text === 'codex draft steered final'))
+
+      const captured = JSON.parse(readFileSync(argsCapturePath, 'utf8')) as {
+        argv: string[]
+        codexHome: string
+        feishuSecret: string | null
+      }
+      assert.equal(captured.codexHome, codexHomeDir)
+      assert.equal(captured.feishuSecret, null)
+      const appServerIdx = captured.argv.indexOf('app-server')
+      const memIdx = captured.argv.indexOf('features.memories=false')
+      assert.ok(appServerIdx > 0 && memIdx > 0 && memIdx < appServerIdx)
+      assert.ok(captured.argv.includes('--add-dir'))
+      assert.ok(captured.argv.includes(workBrainDir))
+
+      await adapter.abort(handle, 'done')
+      const aborted = await collectEvents(adapter.events(handle), (ev) => ev.type === 'aborted')
+      assert.ok(aborted.some((e) => e.type === 'aborted'))
+    } finally {
+      await adapter.dispose(handle)
+      assert.equal(isProcessAlive(handle.pid!), false)
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('PtyRuntimeAdapter wraps command in srt with Feishu domain exclusions when srt binary is present', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-pty-')))
+    const mockSrt = join(tmp, 'mock-srt.mjs')
+    const capturedSettingsFile = join(tmp, 'captured-srt-settings.json')
+
+    // Mock `srt` CLI executable wrapper: parses `--settings <file> -- <cmd> <args...>`,
+    // verifies settings JSON, and executes `<cmd> <args...>` unless probing a canary.
+    writeFileSync(
+      mockSrt,
+      `#!${process.execPath}
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+const args = process.argv.slice(2);
+const settingsIdx = args.indexOf('--settings');
+const settingsPath = settingsIdx >= 0 ? args[settingsIdx + 1] : null;
+const sepIdx = args.indexOf('--');
+const cmdArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
+if (settingsPath && fs.existsSync(settingsPath)) {
+  const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  // Simulate srt enforcing denyRead on /bin/cat canary probes
+  if (cmdArgs[0] === '/bin/cat' && cmdArgs[1]) {
+    const target = cmdArgs[1];
+    if (settings.filesystem.denyRead.some((d) => target === d || target.startsWith(d + '/'))) {
+      process.stderr.write('srt: EACCES read denied\\n');
+      process.exit(1);
+    }
+  }
+  fs.writeFileSync(${JSON.stringify(capturedSettingsFile)}, JSON.stringify(settings), 'utf8');
+}
+const child = spawn(cmdArgs[0], cmdArgs.slice(1), { stdio: 'inherit' });
+child.on('close', (code) => process.exit(code ?? 0));
+`,
+      'utf8',
+    )
+    chmodSync(mockSrt, 0o755)
+
+    const pty = new PtyRuntimeAdapter({
+      binaryResolver: (bin) => (bin === 'srt' ? mockSrt : null),
+    })
+
+    const registry = new RuntimeRegistry()
+    registry.register(pty)
+    const probes = await registry.probeAll({ cwd: tmp, sandboxTier: 'srt' })
+    assert.equal(probes.pty?.available, true)
+    assert.equal(probes.pty?.canaryPassed, true)
+
+    const handle = await pty.start({
+      sessionId: 'sess_pty_1',
+      runId: 'run_1',
+      cwd: tmp,
+      homeDir: join(tmp, 'home'),
+      command: process.execPath,
+      commandArgs: [
+        '-e',
+        `
+        const readline = require('node:readline');
+        const rl = readline.createInterface({ input: process.stdin });
+        rl.on('line', (line) => {
+          process.stdout.write('echo:' + line + '\\n');
+          if (line.includes('stop')) process.exit(0);
+        });
+        `,
+      ],
+      prompt: 'hello pty',
+      sandboxTier: 'srt',
+    })
+
+    try {
+      const ev1 = await collectEvents(
+        pty.events(handle),
+        (ev) => ev.type === 'delta' && ev.text.includes('echo:hello pty'),
+      )
+      assert.ok(ev1.some((e) => e.type === 'started'))
+
+      await pty.steer(handle, { message: 'stop' })
+      const ev2 = await collectEvents(
+        pty.events(handle),
+        (ev) => ev.type === 'exited',
+      )
+      assert.ok(ev2.some((e) => e.type === 'steered'))
+      assert.ok(ev2.some((e) => e.type === 'completed'))
+      assert.ok(ev2.some((e) => e.type === 'exited' && e.exitCode === 0))
+
+      const settings = JSON.parse(readFileSync(capturedSettingsFile, 'utf8')) as {
+        network: { deniedDomains: string[] }
+        filesystem: { denyRead: string[] }
+      }
+      for (const domain of FEISHU_DOMAIN_EXCLUSIONS) {
+        assert.ok(settings.network.deniedDomains.includes(domain))
+      }
+      assert.ok(settings.filesystem.denyRead.some((p) => p.endsWith('.ssh')))
+      assert.ok(settings.filesystem.denyRead.some((p) => p.endsWith('private-brain')))
+    } finally {
+      await pty.dispose(handle)
+      assert.equal(isProcessAlive(handle.pid!), false)
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})

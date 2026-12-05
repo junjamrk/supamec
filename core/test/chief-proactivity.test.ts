@@ -241,23 +241,83 @@ it('caps proactivity at Level 2, coalesces bursts in 10m window, respects quiet 
   assert.equal(burst.burstCount, 2)
   assert.equal(after.action, 'notify_now')
 
-  // Graded digest summarizes L1, L2, folded L3, and pending Review Learnings.
+  // Graded digest summarizes semantic dispositions (interrupt, ledger, brief, suppress) with zero L0-L3 keys or labels.
   store.superAgent.proposeLearning({
     owner, section: 'fact', key: 'release_day', proposedValue: '每周四发布', reason: '群聊高频出现', sourceRef: 'ev1', origin: 'im_inferred', at: dayMs,
   })
-  const cL3 = store.superAgent.upsertCandidate({
+  const cInterrupt = store.superAgent.upsertCandidate({
+    owner, project: 'P', tier: 'L1', sourceKind: 'recognized_card', stream: dm, anchor: null, entityKey: 'ent_int',
+    sender: peer, template: 'oncall', title: '修复 P0 告警', quote: '', reason: '紧急处理',
+    confidence: 'high', urgency: 'immediate', dueAt: null, evidence: [], occurredAt: '2026-12-04T02:00:00.000Z', updatedAt: dayMs,
+  })
+  const cBrief = store.superAgent.upsertCandidate({
     owner, project: 'P', tier: 'L3', sourceKind: 'broadcast', stream: dm, anchor: null, entityKey: null,
-    sender: peer, template: null, title: '@所有人 填写问卷', quote: '', reason: '全员广播',
+    sender: peer, template: null, title: '@所有人 填写问卷', quote: '', reason: '@所有人 行动项（默认归入 L3 待核）',
     confidence: 'medium', urgency: 'soon', dueAt: null, evidence: [], occurredAt: '2026-12-04T02:00:00.000Z', updatedAt: dayMs,
   })
-  const funnel = buildFunnelView([], [cL3], dayMs, 3)
+  const obPending = {
+    id: 'ob-pending-1',
+    direction: 'owe_other' as const,
+    category: 'request' as const,
+    conclusion: '确认发布窗口',
+    systemOfRecord: 'chat',
+    entityKey: 'ent_pend',
+    pendingSince: '2026-12-04T01:00:00.000Z',
+    evidence: [{ kind: 'event' as const, ref: msg('1') }],
+    streams: [dm],
+    priority: 'P2' as const,
+    priorityReason: '常规处理',
+    state: 'pending_me' as const,
+    history: [{ state: 'pending_me' as const, occurredAt: '2026-12-04T01:00:00.000Z', reason: '收到请求', evidence: [{ kind: 'event' as const, ref: msg('1') }] }],
+    project: 'P',
+  }
+  const obWaiting = {
+    id: 'ob-waiting-1',
+    direction: 'owed_by_other' as const,
+    category: 'waiting' as const,
+    conclusion: '等对方补充测试报告',
+    systemOfRecord: 'chat',
+    entityKey: 'ent_wait',
+    pendingSince: '2026-12-04T01:30:00.000Z',
+    evidence: [{ kind: 'event' as const, ref: msg('2') }],
+    streams: [dm],
+    priority: 'P2' as const,
+    priorityReason: '等待对方',
+    state: 'waiting_other' as const,
+    history: [{ state: 'waiting_other' as const, occurredAt: '2026-12-04T01:30:00.000Z', reason: '等待', evidence: [{ kind: 'event' as const, ref: msg('2') }] }],
+    project: 'P',
+  }
+  const funnel = buildFunnelView([obPending, obWaiting], [cInterrupt, cBrief], dayMs, 3)
   const digest = buildGradedDigest(store, owner, new Date(dayMs), funnel, { timeZone: 'Asia/Shanghai' })
   assert.equal(digest.slot, 'morning')
-  assert.equal(digest.counts.L3, 1)
+  assert.equal(digest.counts.interrupt, 1)
+  assert.equal(digest.counts.ledger, 2)
+  assert.equal(digest.counts.brief, 1)
+  assert.equal(digest.counts.suppress, 3)
+  assert.equal(digest.counts.owe_other, 1)
+  assert.equal(digest.counts.owed_by_other, 1)
   assert.equal(digest.counts.pending_learnings, 1)
   assert.equal(digest.counts.sensitivity_blocked, 3)
+  assert.equal(digest.sections.interrupt.length, 1)
+  assert.equal(digest.sections.interrupt[0]?.disposition, 'interrupt')
+  assert.equal(digest.sections.ledger.pending_me.length, 1)
+  assert.equal(digest.sections.ledger.pending_me[0]?.disposition, 'ledger')
+  assert.equal(digest.sections.ledger.waiting_other.length, 1)
+  assert.equal(digest.sections.ledger.waiting_other[0]?.disposition, 'ledger')
+  assert.equal(digest.sections.brief.length, 1)
+  assert.equal(digest.sections.brief[0]?.disposition, 'brief')
   assert.match(digest.text, /早报/)
-  assert.match(digest.text, /待核抽屉\(L3\) 1/)
+  assert.match(digest.text, /待你处理 2/)
+  assert.match(digest.text, /等对方 1/)
+  assert.match(digest.text, /简报 1/)
+  assert.match(digest.text, /已替你挡下 3 条/)
+
+  const serializedDigest = JSON.stringify(digest)
+  assert.equal(/\b[LT][0-3]\b/.test(serializedDigest), false, `Found legacy L0-L3/T0-T3 token in digest: ${serializedDigest}`)
+  for (const legacyKey of ['immediate_L1', 'owe_other_L2', 'owed_by_other_L2', 'folded_L3_preview', 'L1', 'L2', 'L3']) {
+    assert.equal(Object.hasOwn(digest.counts, legacyKey), false, `Unexpected legacy count key: ${legacyKey}`)
+    assert.equal(Object.hasOwn(digest.sections, legacyKey), false, `Unexpected legacy section key: ${legacyKey}`)
+  }
 })
 
 it('initializes 028-proactivity-and-desk idempotently, reuses proactive_cooldowns, and supports semantic disposition triggers', t => {

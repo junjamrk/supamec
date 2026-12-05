@@ -13,6 +13,7 @@ import type { ArgusBinding } from './derive/recognizers/index.ts'
 import { ChiefAgent, type ChiefAskInput, type ChiefAskResult } from './chief/agent.ts'
 import type { ChiefToolContext, SensitivityLevel } from './chief/tools.ts'
 import type { ChatModelPort } from './model/aiu-gateway.ts'
+import { AutoSendBreaker } from './outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from './outbound/gate.ts'
 import type { Ref } from './domain.ts'
 import { SourceRunner } from './sources.ts'
@@ -55,6 +56,11 @@ interface PersonalWorkerOptions {
   /** OutboundGate WAL + startup recovery for owner-approved drafts. */
   outbound?: {
     connector: OutboundConnector
+    autoSendConnector?: OutboundConnector
+    larkCliConnector?: OutboundConnector
+    larkxConnector?: OutboundConnector
+    observeOnly?: boolean
+    sleep?: (ms: number) => Promise<void>
     approvalTtlMs?: number
     grantVersion?: string
   }
@@ -265,6 +271,65 @@ function personalScheduler(agent: PersonalAgent, clock: Clock, options: Personal
   }
 }
 
+export interface EngineAutoSendConnectorDeps {
+  owner: string
+  store: { getAllowLarkxAutoSend(owner: string): boolean }
+  observeOnly?: boolean
+  manualConnector: OutboundConnector
+  autoSendConnector?: OutboundConnector
+  larkCliConnector?: OutboundConnector
+  larkxConnector?: OutboundConnector
+  connectors: Record<string, UserSessionConnector>
+}
+
+/**
+ * Routes `auto-silent` outbound writes:
+ * - Fail-closed dry-run when `observeOnly: true`.
+ * - Explicit `autoSendConnector` override if provided.
+ * - Live default: `lark-cli --as user --idempotency-key` (`larkCliConnector` / `connectors['feishu-cli']` / `connectors['lark-cli']` / fallback).
+ * - Opt-in `allowLarkxAutoSend`: `larkx` (`larkxConnector` / `connectors['larkx']` / fallback).
+ */
+export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps): OutboundConnector {
+  if (deps.observeOnly === true) {
+    return {
+      async write() {
+        return { state: 'unsupported' }
+      },
+      async reconcile() {
+        return { state: 'unknown' }
+      },
+    }
+  }
+  if (deps.autoSendConnector) {
+    return deps.autoSendConnector
+  }
+  const larkCliConn: OutboundConnector =
+    deps.larkCliConnector
+    ?? deps.connectors['feishu-cli']
+    ?? deps.connectors['lark-cli']
+    ?? deps.manualConnector
+  const larkxConn: OutboundConnector =
+    deps.larkxConnector
+    ?? deps.connectors['larkx']
+    ?? deps.manualConnector
+
+  return {
+    write(target, op, idempotencyKey, grant) {
+      const useLarkx = deps.store.getAllowLarkxAutoSend(deps.owner)
+      const selected = useLarkx ? larkxConn : larkCliConn
+      return selected.write(target, op, idempotencyKey, grant)
+    },
+    async reconcile(idempotencyKey) {
+      const useLarkx = deps.store.getAllowLarkxAutoSend(deps.owner)
+      const primary = useLarkx ? larkxConn : larkCliConn
+      const secondary = useLarkx ? larkCliConn : larkxConn
+      const res = await primary.reconcile(idempotencyKey)
+      if (res.state !== 'unknown' || secondary === primary) return res
+      return secondary.reconcile(idempotencyKey)
+    },
+  }
+}
+
 export function createEngine(options: EngineOptions) {
   let starting: Promise<string> | undefined
   let stopping: Promise<void> | undefined
@@ -272,6 +337,7 @@ export function createEngine(options: EngineOptions) {
   let activePersonal: PersonalAgent | undefined
   let activeDocuments: ProjectDocuments | undefined
   let activeDiscovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
+  let activeOutboundGate: OutboundGate | undefined
   function personal(owner?: string) {
     if (!activePersonal || stopping || !options.personalWorker) throw Error('Personal worker is not running')
     if (owner !== undefined && owner !== options.personalWorker.owner) throw Error('Unexpected personal input owner')
@@ -298,6 +364,7 @@ export function createEngine(options: EngineOptions) {
       activePersonal = undefined
       activeDocuments = undefined
       activeDiscovery = undefined
+      activeOutboundGate = undefined
       try {
         try {
           await briefings?.stop()
@@ -345,16 +412,35 @@ export function createEngine(options: EngineOptions) {
       }
       let outboundGate: OutboundGate | undefined
       if (config?.outbound) {
+        const observeOnly =
+          config.outbound.observeOnly
+          ?? config.cardRouter?.observeOnly
+          ?? (config.chatIntake?.scopes.length
+            ? config.chatIntake.scopes.every(s => s.observeOnly === true)
+            : false)
+        const autoSendConnector = createEngineAutoSendConnector({
+          owner: config.owner,
+          store: store.outbound,
+          observeOnly,
+          manualConnector: config.outbound.connector,
+          autoSendConnector: config.outbound.autoSendConnector,
+          larkCliConnector: config.outbound.larkCliConnector,
+          larkxConnector: config.outbound.larkxConnector,
+          connectors: options.connectors,
+        })
         outboundGate = new OutboundGate({
           store: store.outbound,
           connector: config.outbound.connector,
+          autoSendConnector,
           clock: options.clock,
-          breaker: store.breaker,
+          breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: !observeOnly }),
           drafts: store.personal.drafts,
           approvalTtlMs: config.outbound.approvalTtlMs,
+          sleep: config.outbound.sleep,
           contextRevProvider: (o, scopeKey) => store.superAgent.getContextRev(o, scopeKey),
         })
         await outboundGate.recoverOnStartup(config.owner)
+        activeOutboundGate = outboundGate
       }
       const chief = config?.chief
         ? wrapValidatedChief(
@@ -485,6 +571,9 @@ export function createEngine(options: EngineOptions) {
         if (agent.watch(watchId)?.owner !== options.personalWorker?.owner) throw Error('Unknown personal watch')
         return agent.signal(watchId, ref, options.clock.now().getTime())
       },
+    },
+    outboundGate(): OutboundGate | undefined {
+      return activeOutboundGate
     },
     start(): Promise<string> {
       if (stopping) return stopping.then(() => this.start())

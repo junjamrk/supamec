@@ -3,6 +3,12 @@ import type { Op, Ref, SendMode } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { Clock, UserSessionConnector, WriteResult } from '../ports.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
+import {
+  evaluateAntiPingPong,
+  type AntiPingPongDecision,
+  type AntiPingPongInput,
+  type ConversationTurnSample,
+} from '../proactivity/anti-pingpong.ts'
 import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
 import type { AutoSendBreaker, BreakerState, StreamBreakerDetails } from './breaker.ts'
 import { OutboundEchoRegistry } from './echo.ts'
@@ -70,6 +76,7 @@ export interface OutboundGateDeps {
   sendModes?: SendModeStore
   echoRegistry?: OutboundEchoRegistry
   autoSendConnector?: OutboundConnector
+  sleep?: (ms: number) => Promise<void>
 }
 
 export interface CreateDraftInput {
@@ -101,6 +108,14 @@ export interface CreateDraftInput {
   memoryTrustTags?: readonly string[]
   hasMentionAll?: boolean
   requestedJitterMs?: number
+  inboundMessageId?: string
+  inboundReplyTo?: string
+  inboundAuthorKind?: 'human' | 'bot' | 'agent'
+  inboundIsSelf?: boolean
+  inboundText?: string
+  recentTurns?: readonly ConversationTurnSample[]
+  consecutiveBotTurns?: number
+  maxConsecutiveBotTurns?: number
 }
 
 export interface ExecuteAutoSendResult {
@@ -162,6 +177,7 @@ export class OutboundGate {
   private readonly sendModes?: SendModeStore
   private readonly echoRegistry?: OutboundEchoRegistry
   private readonly approvalTtlMs: number
+  private readonly sleep: (ms: number) => Promise<void>
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
 
   constructor(deps: OutboundGateDeps) {
@@ -180,15 +196,16 @@ export class OutboundGate {
     this.sendModes = deps.sendModes ?? (deps.store.hasV2Schema() ? new SendModeStore(deps.store.rawDb) : undefined)
     this.echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     this.approvalTtlMs = ttl
+    this.sleep = deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve()))
   }
 
   private nowMs(): number {
     return this.clock.now().getTime()
   }
 
-  private async safeReconcile(idempotencyKey: string): Promise<WriteResult> {
+  private async safeReconcile(idempotencyKey: string, connector: OutboundConnector = this.connector): Promise<WriteResult> {
     try {
-      const raw = await this.connector.reconcile(idempotencyKey)
+      const raw = await connector.reconcile(idempotencyKey)
       return writeResultSchema.parse(raw)
     } catch {
       return { state: 'unknown' }
@@ -251,7 +268,7 @@ export class OutboundGate {
       const raw = await conn.write(intent.target, op, intent.idempotencyKey, intent.grantVersion)
       result = writeResultSchema.parse(raw)
     } catch {
-      result = await this.safeReconcile(intent.idempotencyKey)
+      result = await this.safeReconcile(intent.idempotencyKey, conn)
     }
     return this.recordOutcome(intent.owner, intent.idempotencyKey, result, {
       sendChannel: options?.sendChannel ?? intent.sendChannel ?? 'larkx_manual',
@@ -266,9 +283,53 @@ export class OutboundGate {
     return draft.revision !== expectedRevision || draft.staleRefs.length > 0
   }
 
+  private evaluateAutoSendAntiPingPong(params: {
+    owner: string
+    target: Ref
+    sourceRef: string
+    op: Op
+    at: number
+    inboundMessageId?: string
+    inboundReplyTo?: string
+    inboundAuthorKind?: 'human' | 'bot' | 'agent'
+    inboundIsSelf?: boolean
+    inboundText?: string
+    recentTurns?: readonly ConversationTurnSample[]
+    consecutiveBotTurns?: number
+    maxConsecutiveBotTurns?: number
+  }): AntiPingPongDecision {
+    const inferredMessageId =
+      params.inboundMessageId
+      ?? (params.sourceRef.startsWith('ref:') && params.sourceRef.includes('/message/') ? params.sourceRef : undefined)
+    const inferredReplyTo =
+      params.inboundReplyTo
+      ?? (params.op.kind === 'reply' && params.op.target !== undefined ? params.op.target : undefined)
+    const inferredAuthorKind =
+      params.inboundAuthorKind
+      ?? (params.op.kind === 'reply' && params.op.target !== undefined && params.inboundMessageId === undefined
+        ? 'agent'
+        : 'human')
+    const antiInput: AntiPingPongInput = {
+      owner: params.owner,
+      stream: params.target,
+      ...(inferredMessageId !== undefined ? { messageId: inferredMessageId } : {}),
+      ...(inferredReplyTo !== undefined ? { replyTo: inferredReplyTo } : {}),
+      authorKind: inferredAuthorKind,
+      ...(params.inboundIsSelf !== undefined ? { isSelf: params.inboundIsSelf } : {}),
+      text: params.inboundText ?? '',
+      nowMs: params.at,
+      ...(params.recentTurns !== undefined ? { recentTurns: params.recentTurns } : {}),
+      ...(params.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: params.consecutiveBotTurns } : {}),
+      ...(params.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: params.maxConsecutiveBotTurns } : {}),
+    }
+    const db = this.store.hasV2Schema() ? this.store.rawDb : undefined
+    return evaluateAntiPingPong(antiInput, db)
+  }
+
   private resolveDraftTransportPlan(params: {
     owner: string
     target: Ref
+    sourceRef: string
     op: Op
     idempotencyKey: string
     redLines: ReturnType<typeof evaluateRedLines>
@@ -278,6 +339,14 @@ export class OutboundGate {
     requestedSendMode?: SendMode
     memoryTrustTags?: readonly string[]
     requestedJitterMs?: number
+    inboundMessageId?: string
+    inboundReplyTo?: string
+    inboundAuthorKind?: 'human' | 'bot' | 'agent'
+    inboundIsSelf?: boolean
+    inboundText?: string
+    recentTurns?: readonly ConversationTurnSample[]
+    consecutiveBotTurns?: number
+    maxConsecutiveBotTurns?: number
     at: number
   }): SendTransportPlan {
     if (params.requestedSendMode !== undefined) {
@@ -295,7 +364,7 @@ export class OutboundGate {
     const breakerDecision = this.breaker.canAutoSend(params.owner, params.target)
     const allowLarkxAutoSend = this.store.getAllowLarkxAutoSend(params.owner)
     const text = extractOpText(params.op)
-    return resolveSendPolicy({
+    const plan = resolveSendPolicy({
       policy,
       ...(params.requestedSendMode !== undefined ? { requestedSendMode: params.requestedSendMode } : {}),
       ...(params.isChildSession !== undefined ? { isChildSession: params.isChildSession } : {}),
@@ -309,6 +378,23 @@ export class OutboundGate {
       ...(params.op.kind === 'reply' && params.op.target !== undefined ? { replyMessageId: params.op.target } : {}),
       text,
     })
+    if (plan.effectiveSendMode === 'auto-silent') {
+      const antiPingPong = this.evaluateAutoSendAntiPingPong(params)
+      if (!antiPingPong.allowAutoReply) {
+        return {
+          effectiveSendMode: 'default',
+          requiresHumanApproval: true,
+          channel: 'larkx_manual',
+          command: 'larkx',
+          appendAiCloneSuffix: false,
+          suffix: '',
+          jitterMs: 0,
+          downgradedFrom: 'auto-silent',
+          downgradedReason: `anti_pingpong_${antiPingPong.reason}`,
+        }
+      }
+    }
+    return plan
   }
 
   evaluateDraftPlan(input: CreateDraftInput): SendTransportPlan {
@@ -345,6 +431,7 @@ export class OutboundGate {
     return this.resolveDraftTransportPlan({
       owner: input.owner,
       target: parsedTarget,
+      sourceRef: input.sourceRef,
       op: parsedOp,
       idempotencyKey,
       redLines,
@@ -354,6 +441,14 @@ export class OutboundGate {
       ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
       ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
+      ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
+      ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
+      ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
+      ...(input.inboundIsSelf !== undefined ? { inboundIsSelf: input.inboundIsSelf } : {}),
+      ...(input.inboundText !== undefined ? { inboundText: input.inboundText } : {}),
+      ...(input.recentTurns !== undefined ? { recentTurns: input.recentTurns } : {}),
+      ...(input.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: input.consecutiveBotTurns } : {}),
+      ...(input.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: input.maxConsecutiveBotTurns } : {}),
       at: this.nowMs(),
     })
   }
@@ -409,6 +504,7 @@ export class OutboundGate {
     const transportPlan = this.resolveDraftTransportPlan({
       owner: input.owner,
       target: parsedTarget.data,
+      sourceRef: input.sourceRef,
       op: parsedOp.data,
       idempotencyKey,
       redLines,
@@ -418,6 +514,14 @@ export class OutboundGate {
       ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
       ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
+      ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
+      ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
+      ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
+      ...(input.inboundIsSelf !== undefined ? { inboundIsSelf: input.inboundIsSelf } : {}),
+      ...(input.inboundText !== undefined ? { inboundText: input.inboundText } : {}),
+      ...(input.recentTurns !== undefined ? { recentTurns: input.recentTurns } : {}),
+      ...(input.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: input.consecutiveBotTurns } : {}),
+      ...(input.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: input.maxConsecutiveBotTurns } : {}),
       at,
     })
 
@@ -539,16 +643,77 @@ export class OutboundGate {
       }
     }
 
+    const antiPingPong = this.evaluateAutoSendAntiPingPong({
+      owner: saved.owner,
+      target: saved.target,
+      sourceRef: saved.sourceRef,
+      op: saved.op,
+      at,
+      ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
+      ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
+      ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
+      ...(input.inboundIsSelf !== undefined ? { inboundIsSelf: input.inboundIsSelf } : {}),
+      ...(input.inboundText !== undefined ? { inboundText: input.inboundText } : {}),
+      ...(input.recentTurns !== undefined ? { recentTurns: input.recentTurns } : {}),
+      ...(input.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: input.consecutiveBotTurns } : {}),
+      ...(input.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: input.maxConsecutiveBotTurns } : {}),
+    })
+    if (!antiPingPong.allowAutoReply) {
+      return {
+        executed: false,
+        intent: saved,
+        transportPlan: {
+          ...transportPlan,
+          effectiveSendMode: 'default',
+          requiresHumanApproval: true,
+          channel: 'larkx_manual',
+          command: 'larkx',
+          appendAiCloneSuffix: false,
+          suffix: '',
+          jitterMs: 0,
+          downgradedFrom: 'auto-silent',
+          downgradedReason: `anti_pingpong_${antiPingPong.reason}`,
+        },
+      }
+    }
+
+    if (transportPlan.jitterMs > 0) {
+      await this.sleep(transportPlan.jitterMs)
+      if (this.store.isStopped(saved.owner)) {
+        throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+      }
+      const postSleepBreaker = this.breaker.canAutoSend(saved.owner, saved.target)
+      if (!postSleepBreaker.allowed) {
+        return {
+          executed: false,
+          intent: saved,
+          transportPlan: {
+            ...transportPlan,
+            effectiveSendMode: 'default',
+            requiresHumanApproval: true,
+            channel: 'larkx_manual',
+            command: 'larkx',
+            appendAiCloneSuffix: false,
+            suffix: '',
+            jitterMs: 0,
+            downgradedFrom: 'auto-silent',
+            downgradedReason: postSleepBreaker.reason,
+          },
+        }
+      }
+    }
+
+    const sendAt = this.nowMs()
     const expected: ApprovalBinding = {
       draftRevision: saved.draftRevision,
       knowledgeRevisions: saved.knowledgeRevisions,
       audience: saved.audience,
       grantVersion: saved.grantVersion,
     }
-    this.store.markApproved(saved.owner, saved.idempotencyKey, expected, at, false)
-    this.breaker.recordAutoSend(saved.owner, at, saved.target)
+    this.store.markApproved(saved.owner, saved.idempotencyKey, expected, sendAt, false)
+    this.breaker.recordAutoSend(saved.owner, sendAt, saved.target)
     const submitted = this.store.markSubmitted(saved.owner, saved.idempotencyKey, this.nowMs())
-    const suffixedOp = applyAiCloneSuffixToOp(submitted.op)
+    const suffixedOp = transportPlan.appendAiCloneSuffix ? applyAiCloneSuffixToOp(submitted.op) : submitted.op
     const outcome = await this.dispatchSubmitted(submitted, {
       connector: this.autoSendConnector,
       opOverride: suffixedOp,
@@ -720,7 +885,11 @@ export class OutboundGate {
     const report: RecoveryReport = { reconciled: [], submitted: [], reverted: [], paused: [] }
 
     for (const intent of this.store.listIntents(owner, { state: 'submitted' })) {
-      const result = await this.safeReconcile(intent.idempotencyKey)
+      const conn =
+        intent.sendChannel === 'lark_cli_auto' || intent.sendChannel === 'larkx_auto_risk'
+          ? this.autoSendConnector
+          : this.connector
+      const result = await this.safeReconcile(intent.idempotencyKey, conn)
       report.reconciled.push(this.recordOutcome(owner, intent.idempotencyKey, result))
     }
 

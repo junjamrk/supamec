@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { formatRef, instantSchema, parseRef, plainText, type Change, type Obligation, type Ref } from '../domain.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
+import {
+  evaluateAntiPingPong,
+  type AntiPingPongDecision,
+  type ConversationTurnSample,
+} from '../proactivity/anti-pingpong.ts'
 import type { Store } from '../storage/store.ts'
 import type { OwnerMemoryRecord } from '../storage/super-agent.ts'
 import { classifyFunnelTier, type ConfidenceLevel, type FunnelTier, type UrgencyLevel } from './funnel.ts'
@@ -43,6 +49,8 @@ export type ChatScope = {
   observeOnly?: boolean
   /** Optional path to `work-brain` markdown KB directory for alias/context lookup. */
   workBrainDir?: string
+  /** Optional SQLite DB containing `outbound_echo_registry` for 1-hop anti-ping-pong checks. */
+  echoDb?: DatabaseSync
 }
 
 export interface IntakeEntityAlias {
@@ -70,6 +78,7 @@ export interface IntakeMemoryContext {
   entityAliases: IntakeEntityAlias[]
   memories: IntakeMemoryItem[]
   activeRules: IntakeRuleHint[]
+  echoDb?: DatabaseSync
 }
 export type ChatLine = {
   id: Ref
@@ -83,6 +92,7 @@ export type ChatLine = {
   position?: number
   replyTo?: Ref
   thread?: Ref
+  authorKind?: 'human' | 'bot' | 'agent'
 }
 export type DeadlineBasis = 'explicit' | 'next_day_end' | 'relative' | 'inferred'
 export type ChatItem = {
@@ -114,7 +124,7 @@ export type ChatSignal = {
   promptVersion: string
 }
 
-export type Eligibility = 'direct' | 'broadcast' | 'ambient_mention' | 'unaddressed'
+export type Eligibility = 'direct' | 'broadcast' | 'ambient_mention' | 'unaddressed' | 'suppressed'
 
 export function digest(parts: unknown): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
@@ -162,6 +172,7 @@ export function line(row: Change, options: LineOptions = {}): ChatLine | null {
     ...(hasCard ? { isCardFallback: true } : {}),
     ...(row.replyTo && { replyTo: row.replyTo }),
     ...(row.thread && { thread: row.thread }),
+    ...(row.authorKind !== 'human' ? { authorKind: row.authorKind } : {}),
   }
 }
 
@@ -282,7 +293,7 @@ export function loadIntakeMemoryContext(
   store: Store,
   scope: ChatScope,
   lines: readonly ChatLine[] = [],
-  options: { workBrainDir?: string, maxMemories?: number } = {},
+  options: { workBrainDir?: string, maxMemories?: number, echoDb?: DatabaseSync } = {},
 ): IntakeMemoryContext {
   const ownerAliases = new Set<string>()
   const entityAliases: IntakeEntityAlias[] = []
@@ -380,11 +391,18 @@ export function loadIntakeMemoryContext(
     if (memories.length < 16) memories.push(mem)
   }
 
+  const echoDb =
+    options.echoDb
+    ?? scope.echoDb
+    ?? (store as unknown as { outbound?: { rawDb?: DatabaseSync }, db?: DatabaseSync }).outbound?.rawDb
+    ?? (store as unknown as { db?: DatabaseSync }).db
+
   return {
     ownerAliases: [...ownerAliases],
     entityAliases,
     memories,
     activeRules,
+    ...(echoDb ? { echoDb } : {}),
   }
 }
 
@@ -449,6 +467,47 @@ export function isBroadcastMessage(l: ChatLine): boolean {
   })
 }
 
+function buildRecentTurnsForLine(
+  l: ChatLine,
+  proofs: Map<Ref, ChatLine>,
+): ConversationTurnSample[] {
+  return [...proofs.values()]
+    .filter(p => p.id !== l.id && p.at <= l.at)
+    .sort((a, b) => a.at.localeCompare(b.at) || (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id))
+    .slice(-10)
+    .map(p => ({
+      messageId: p.id,
+      authorKind: p.authorKind ?? 'human',
+      isSelf: p.own,
+      text: p.text,
+    }))
+}
+
+export function evaluateIntakeAntiPingPong(
+  l: ChatLine,
+  scope: Pick<ChatScope, 'owner' | 'stream' | 'echoDb'>,
+  proofs: Map<Ref, ChatLine>,
+  memory?: IntakeMemoryContext,
+  nowMsOverride?: number,
+): AntiPingPongDecision {
+  const parsedAt = Date.parse(l.at)
+  const nowMs = nowMsOverride ?? (Number.isFinite(parsedAt) ? parsedAt : Date.now())
+  return evaluateAntiPingPong(
+    {
+      owner: scope.owner,
+      stream: scope.stream,
+      messageId: l.id,
+      ...(l.replyTo !== undefined ? { replyTo: l.replyTo } : {}),
+      authorKind: l.authorKind ?? 'human',
+      isSelf: l.own,
+      text: l.text,
+      nowMs,
+      recentTurns: buildRecentTurnsForLine(l, proofs),
+    },
+    memory?.echoDb ?? scope.echoDb,
+  )
+}
+
 export function intakeEligibility(
   l: ChatLine,
   scope: ChatScope,
@@ -456,6 +515,8 @@ export function intakeEligibility(
   proofs: Map<Ref, ChatLine>,
   memory?: IntakeMemoryContext,
 ): Eligibility {
+  const antiPingPong = evaluateIntakeAntiPingPong(l, scope, proofs, memory)
+  if (!antiPingPong.allowIntake) return 'suppressed'
   if (l.isCardFallback) return 'broadcast'
   if (l.own !== (l.author === scope.sessionOwner)) return 'unaddressed'
   if (roomKind === 'dm' || l.own || l.mentions.includes(scope.sessionOwner)) return 'direct'
@@ -683,6 +744,7 @@ export function accepted(
     if (!choices.length) continue
     const linked = forward?.anchor === l.id && (l.own || l.author === forward.peer)
     const elig = intakeEligibility(l, scope, roomKind, all, memory)
+    if (elig === 'suppressed') continue
     const eligible = linked || elig === 'direct' || elig === 'broadcast' || (scope.wideIntake === true && (elig === 'ambient_mention' || elig === 'unaddressed'))
     if (!eligible) continue
 

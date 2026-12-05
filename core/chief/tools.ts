@@ -4,6 +4,14 @@ import { freshnessOf, type Capabilities } from '../capabilities.ts'
 import type { Clock } from '../clock.ts'
 import { buildFunnelView } from '../derive/funnel.ts'
 import { messageRefSchema, participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
+import type { DualBrainKB } from '../knowledge/dual-brain.ts'
+import {
+  extractMemoryTrustTags,
+  TRUST_TAGS,
+  type MemoryCitation,
+  type MemoryCitationLike,
+  type TrustTag,
+} from '../knowledge/trust.ts'
 import type { ToolDefinitionSpec } from '../model/aiu-gateway.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
@@ -38,15 +46,97 @@ export interface ChiefToolContext {
   /** Optional ceiling (`'normal'` blocks `l4`/`unknown` chats — ready for Phase 2 external harness MCP wrap). */
   readonly maxSensitivity?: SensitivityLevel
   readonly streamSensitivity?: (stream: Ref) => SensitivityLevel
+  readonly entitySensitivity?: (entityKey: string) => SensitivityLevel
   readonly excludedStreams?: () => readonly Ref[]
+  readonly dualBrain?: DualBrainKB
+  readonly memoryCitations?: readonly MemoryCitationLike[]
+  readonly onMemoryCitation?: (citation: MemoryCitation) => void
+  readonly getCitedMemoryTrustTags?: () => readonly TrustTag[]
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
 }
 
-function isStreamAllowed(stream: Ref, ctx: ChiefToolContext): boolean {
-  if (ctx.maxSensitivity !== 'normal') return true
-  const level = ctx.streamSensitivity ? ctx.streamSensitivity(stream) : 'unknown'
+function isSensitivityAllowed(level: SensitivityLevel, maxSensitivity?: SensitivityLevel): boolean {
+  if (!maxSensitivity || maxSensitivity === 'l4') return true
+  if (maxSensitivity === 'unknown') return level !== 'l4'
   return level === 'normal'
+}
+
+function isStreamAllowed(stream: Ref | string, ctx: ChiefToolContext): boolean {
+  if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
+  const level = ctx.streamSensitivity ? ctx.streamSensitivity(stream as Ref) : 'unknown'
+  return isSensitivityAllowed(level, ctx.maxSensitivity)
+}
+
+function isEntityAllowed(entityKey: string, ctx: ChiefToolContext): boolean {
+  if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
+  if (ctx.entitySensitivity) {
+    const level = ctx.entitySensitivity(entityKey)
+    if (!isSensitivityAllowed(level, ctx.maxSensitivity)) return false
+  }
+  if (/(?:^|[:/_-])l4(?:$|[:/_-])|private[-_]brain/iu.test(entityKey)) {
+    return false
+  }
+  const observeHits = ctx.store.superAgent.listObserve(ctx.owner, { limit: 500 })
+  for (const row of observeHits) {
+    if (row.entityKey !== entityKey) continue
+    if (row.sensitivityBlocked || !isSensitivityAllowed(row.sensitivity, ctx.maxSensitivity)) {
+      return false
+    }
+    if (row.stream && !isStreamAllowed(row.stream, ctx)) {
+      return false
+    }
+  }
+  const candidateHits = ctx.store.superAgent.listCandidates(ctx.owner, { limit: 2000 })
+  for (const cand of candidateHits) {
+    if (cand.entityKey !== entityKey) continue
+    if (cand.stream && !isStreamAllowed(cand.stream, ctx)) {
+      return false
+    }
+  }
+  const ledgerGroups = ctx.store.ledger('1970-01-01T00:00:00.000Z')
+  const allObs = [
+    ...ledgerGroups.pending_me,
+    ...ledgerGroups.waiting_other,
+    ...ledgerGroups.done_today,
+    ...ledgerGroups.life,
+  ]
+  for (const ob of allObs) {
+    if (ob.entityKey !== entityKey) continue
+    if (ob.streams.some(s => !isStreamAllowed(s, ctx))) {
+      return false
+    }
+  }
+  if (!ctx.entitySensitivity) {
+    const level = ctx.streamSensitivity ? ctx.streamSensitivity(entityKey as Ref) : 'unknown'
+    if (!isSensitivityAllowed(level, ctx.maxSensitivity)) return false
+  }
+  return true
+}
+
+function isMemoryRecordAllowed(
+  record: { project: string, key: string, sourceRef: string, sensitivity?: SensitivityLevel },
+  ctx: ChiefToolContext,
+): boolean {
+  if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
+  let level: SensitivityLevel = record.sensitivity ?? 'normal'
+  if (level === 'normal') {
+    const combined = `${record.project}\0${record.key}\0${record.sourceRef}`
+    if (/\b(?:l4|private-brain|private_brain|secret|credential|password)\b/iu.test(combined)) {
+      level = 'l4'
+    } else if (ctx.streamSensitivity && record.sourceRef.startsWith('ref:')) {
+      level = ctx.streamSensitivity(record.sourceRef as Ref)
+    }
+  }
+  return isSensitivityAllowed(level, ctx.maxSensitivity)
+}
+
+function scrubLegacyTierTokens(text: string): string {
+  return text
+    .replace(/（默认归入\s*L[0-3]\s*待核）/gu, '（简报待核）')
+    .replace(/\b[LT][0-3]\b/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
 }
 
 function resolveAuthorName(row: Change, store: Store): string | undefined {
@@ -93,9 +183,9 @@ const getThreadSchema = z.object({
 }).strict()
 
 const listObligationsSchema = z.object({
-  tier: z.enum(['all', 'L1', 'L2', 'L3', 'done_today', 'snoozed']).optional().describe('按分级过滤（默认 all）'),
+  disposition: z.enum(['all', 'interrupt', 'pending_me', 'waiting_other', 'brief', 'done_today', 'snoozed']).optional().describe('按语义处置过滤（默认 all）'),
   project: z.string().trim().min(1).optional().describe('可选：按项目名过滤'),
-  limit: z.number().int().min(1).max(50).optional().describe('每级最多返回条数（默认 25）'),
+  limit: z.number().int().min(1).max(50).optional().describe('每类最多返回条数（默认 25）'),
 }).strict()
 
 const getEntityStatusSchema = z.object({
@@ -126,6 +216,7 @@ const createDraftSchema = z.object({
   contextScopeKey: z.string().trim().min(1).max(256).optional().describe('可选：用于防过期的上下文锁键（默认 target）'),
   ownerHasSentToTarget: z.boolean().optional().describe('本人是否曾向该私聊对象发过消息'),
   ownerHasPostedInTarget: z.boolean().optional().describe('本人是否曾在该群发过消息'),
+  memoryTrustTags: z.array(z.enum(TRUST_TAGS)).optional().describe('本草稿引用的记忆可信标签（用于 Loophole 5 安全降级）'),
 }).strict()
 
 export function createChiefTools(): readonly McpShapeTool[] {
@@ -178,7 +269,7 @@ export function createChiefTools(): readonly McpShapeTool[] {
 
   const listObligations: McpShapeTool<z.infer<typeof listObligationsSchema>> = {
     name: 'list_obligations',
-    description: '纯本地读取物化后的 L1/L2/L3 分级待办漏斗、今日已完成与已延后项（不触发实时外部请求）。只读。',
+    description: '纯本地读取物化后的语义分层待办（立即打断/待你处理/等对方/简报）、今日已完成与已延后项（不触发实时外部请求）。只读。',
     inputSchema: listObligationsSchema,
     readOnly: true,
     execute(input, ctx) {
@@ -195,47 +286,122 @@ export function createChiefTools(): readonly McpShapeTool[] {
             const stats = ctx.store.superAgent.observeStats(ctx.owner)
             return buildFunnelView(obs, cands, now.getTime(), stats.sensitivityBlocked)
           })()
+
+      let sensitivityFiltered = 0
+      const isFunnelEntryAllowed = (entry: (typeof funnel.L1)[number]): boolean => {
+        if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
+        const streams = new Set<string>()
+        if (entry.stream) streams.add(entry.stream)
+        if (entry.candidate?.stream) streams.add(entry.candidate.stream)
+        if (entry.item?.streams) {
+          for (const s of entry.item.streams) streams.add(s)
+        }
+        const entityKey = entry.candidate?.entityKey ?? entry.item?.entityKey ?? null
+        if (streams.size === 0 && !entityKey) {
+          sensitivityFiltered += 1
+          return false
+        }
+        for (const s of streams) {
+          if (!isStreamAllowed(s, ctx)) {
+            sensitivityFiltered += 1
+            return false
+          }
+        }
+        if (entityKey && !isEntityAllowed(entityKey, ctx)) {
+          sensitivityFiltered += 1
+          return false
+        }
+        return true
+      }
+
+      const isObligationAllowed = (ob: (typeof funnel.done_today)[number]): boolean => {
+        if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
+        if (ob.streams.length === 0 && !ob.entityKey) {
+          sensitivityFiltered += 1
+          return false
+        }
+        if (ob.streams.some(s => !isStreamAllowed(s, ctx))) {
+          sensitivityFiltered += 1
+          return false
+        }
+        if (ob.entityKey && !isEntityAllowed(ob.entityKey, ctx)) {
+          sensitivityFiltered += 1
+          return false
+        }
+        return true
+      }
+
+      const interruptAll = funnel.dispositions.interrupt.filter(isFunnelEntryAllowed)
+      const ledgerAllowed = funnel.dispositions.ledger.filter(isFunnelEntryAllowed)
+      const pendingMeAll = ledgerAllowed.filter(entry =>
+        entry.item?.state !== 'waiting_other' && entry.item?.direction !== 'owed_by_other',
+      )
+      const waitingOtherAll = ledgerAllowed.filter(entry =>
+        entry.item?.state === 'waiting_other' || entry.item?.direction === 'owed_by_other',
+      )
+      const briefAll = funnel.dispositions.brief.filter(isFunnelEntryAllowed)
+      const doneTodayAll = funnel.done_today.filter(isObligationAllowed)
+      const snoozedAll = funnel.snoozed.filter(isObligationAllowed)
+
       const filterProject = <T extends { project?: string }>(items: readonly T[]) =>
         (input.project ? items.filter(i => i.project === input.project) : items).slice(0, cap)
-      const summarizeFunnel = (items: typeof funnel.L1) =>
+
+      const summarizeFunnel = (
+        items: typeof funnel.L1,
+        semanticDisposition: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief',
+      ) =>
         filterProject(items).map(entry => {
           ctx.onCitation?.(entry.id)
           return {
-            tier: entry.tier,
+            disposition: semanticDisposition,
             kind: entry.kind,
             id: entry.id,
-            title: entry.title,
+            title: scrubLegacyTierTokens(entry.title),
             project: entry.project,
             category: entry.category,
             confidence: entry.confidence,
             urgency: entry.urgency,
             freshness: entry.freshness ?? 'UNVERIFIED',
             dueAt: entry.dueAt ?? null,
-            reason: entry.reason ?? '',
+            reason: scrubLegacyTierTokens(entry.reason ?? ''),
             ...(entry.candidate?.entityKey ? { entityKey: entry.candidate.entityKey } : {}),
             ...(entry.candidate?.anchor ? { anchor: entry.candidate.anchor, stream: entry.candidate.stream } : {}),
             ...(entry.item?.entityKey ? { entityKey: entry.item.entityKey, direction: entry.item.direction } : {}),
           }
         })
-      const mode = input.tier ?? 'all'
+
+      const counts = {
+        interrupt: interruptAll.length,
+        pending_me: pendingMeAll.length,
+        waiting_other: waitingOtherAll.length,
+        brief: briefAll.length,
+        suppress: funnel.counts.suppress + sensitivityFiltered,
+        done_today: doneTodayAll.length,
+        snoozed: snoozedAll.length,
+        total_open: interruptAll.length + pendingMeAll.length + waitingOtherAll.length + briefAll.length,
+        sensitivity_blocked: funnel.counts.sensitivity_blocked + sensitivityFiltered,
+      }
+
+      const mode = input.disposition ?? 'all'
       return {
         asOf: now.toISOString(),
-        counts: funnel.counts,
-        ...(mode === 'all' || mode === 'L1' ? { L1: summarizeFunnel(funnel.L1) } : {}),
-        ...(mode === 'all' || mode === 'L2' ? { L2: summarizeFunnel(funnel.L2) } : {}),
-        ...(mode === 'all' || mode === 'L3' ? { L3: summarizeFunnel(funnel.L3) } : {}),
+        counts,
+        ...(mode === 'all' || mode === 'interrupt' ? { interrupt: summarizeFunnel(interruptAll, 'interrupt') } : {}),
+        ...(mode === 'all' || mode === 'pending_me' ? { pending_me: summarizeFunnel(pendingMeAll, 'pending_me') } : {}),
+        ...(mode === 'all' || mode === 'waiting_other' ? { waiting_other: summarizeFunnel(waitingOtherAll, 'waiting_other') } : {}),
+        ...(mode === 'all' || mode === 'brief' ? { brief: summarizeFunnel(briefAll, 'brief') } : {}),
         ...(mode === 'all' || mode === 'done_today' ? {
-          done_today: funnel.done_today.slice(0, cap).map(o => ({
+          done_today: doneTodayAll.slice(0, cap).map(o => ({
             id: o.id,
-            title: o.conclusion,
+            title: scrubLegacyTierTokens(o.conclusion),
             category: o.category,
             entityKey: o.entityKey,
           })),
         } : {}),
         ...(mode === 'all' || mode === 'snoozed' ? {
-          snoozed: funnel.snoozed.slice(0, cap).map(o => ({
+          snoozed: snoozedAll.slice(0, cap).map(o => ({
             id: o.id,
-            title: o.conclusion,
+            title: scrubLegacyTierTokens(o.conclusion),
             category: o.category,
             entityKey: o.entityKey,
           })),
@@ -250,6 +416,9 @@ export function createChiefTools(): readonly McpShapeTool[] {
     inputSchema: getEntityStatusSchema,
     readOnly: true,
     async execute(input, ctx) {
+      if (!isEntityAllowed(input.entityKey, ctx)) {
+        return { found: false, blocked: true, reason: 'sensitivity_restricted' }
+      }
       const contextRev = ctx.store.superAgent.getContextRev(ctx.owner, input.entityKey)
       if (input.refresh && ctx.caps) {
         try {
@@ -305,11 +474,26 @@ export function createChiefTools(): readonly McpShapeTool[] {
     execute(input, ctx) {
       const at = ctx.clock.now().getTime()
       if (input.action === 'list') {
+        const allItems = ctx.store.superAgent.listMemory(ctx.owner, {
+          section: input.section as MemorySection | undefined,
+          project: input.project,
+        })
+        const items = allItems.filter(rec => isMemoryRecordAllowed(rec, ctx))
+        for (const rec of items) {
+          const trustTag: TrustTag = rec.sourceRef.startsWith('dream:')
+            ? 'agent_dreamed'
+            : rec.sourceRef.startsWith('im:')
+              ? 'third_party_untrusted'
+              : 'owner_verified'
+          ctx.onMemoryCitation?.({
+            trustTag,
+            sensitivity: isMemoryRecordAllowed(rec, { ...ctx, maxSensitivity: 'normal' }) ? 'normal' : 'l4',
+            slug: `${rec.section}/${rec.project}/${rec.key}`,
+            sourceRef: rec.sourceRef,
+          })
+        }
         return {
-          items: ctx.store.superAgent.listMemory(ctx.owner, {
-            section: input.section as MemorySection | undefined,
-            project: input.project,
-          }),
+          items,
           pendingLearnings: ctx.store.superAgent.listLearnings(ctx.owner, 'pending').length,
         }
       }
@@ -331,7 +515,7 @@ export function createChiefTools(): readonly McpShapeTool[] {
         key: input.key,
         value: input.value,
         reason: input.reason,
-        sourceRef: input.sourceRef,
+        sourceRef: input.sourceRef ?? (ctx.origin === 'agent_inferred' ? 'agent:inferred' : undefined),
         origin: ctx.origin,
         at,
       })
@@ -350,14 +534,44 @@ export function createChiefTools(): readonly McpShapeTool[] {
       if (!ctx.outboundGate) {
         return { ok: false, error: 'OutboundGate 未启用，当前无法创建草稿' }
       }
-      if (ctx.origin !== 'owner_local') {
-        throw new OutboundError(403, 'p1_manual_only', '只有本人主动发起的会话允许创建外发草稿')
+      if (ctx.origin !== 'owner_local' && ctx.origin !== 'agent_inferred') {
+        throw new OutboundError(403, 'p1_manual_only', '只有本人主动发起的会话或受控 Agent 会话允许创建外发草稿')
       }
+      const targetSensitivity: SensitivityLevel = ctx.streamSensitivity
+        ? ctx.streamSensitivity(input.target)
+        : 'unknown'
+      if (ctx.maxSensitivity === 'normal' && targetSensitivity === 'l4') {
+        throw new OutboundError(403, 'p1_manual_only', '高敏会话禁止从外部受限会话创建草稿')
+      }
+      const isAgentOrigin = ctx.origin === 'agent_inferred'
       const scopeKey = input.contextScopeKey ?? input.target
       const contextRev = ctx.store.superAgent.getContextRev(ctx.owner, scopeKey)
       const op = input.replyTo
         ? { kind: 'reply' as const, target: input.replyTo, text: input.text }
         : { kind: 'send' as const, text: input.text }
+
+      // Loophole 5: collect all cited memory trustTags from input, session citations, and dual-brain sourceRef
+      const collectedTrustTags = new Set<TrustTag>([
+        ...(input.memoryTrustTags ?? []),
+        ...extractMemoryTrustTags(ctx.memoryCitations ?? []),
+        ...(ctx.getCitedMemoryTrustTags?.() ?? []),
+      ])
+      if (ctx.dualBrain) {
+        const refMatch = /^(?:kb:)?(work|private):([^\s]+)$/u.exec(input.sourceRef.trim())
+        if (refMatch) {
+          const brain = refMatch[1] as 'work' | 'private'
+          const slug = refMatch[2]!
+          const caller = ctx.origin === 'owner_local' && ctx.maxSensitivity === 'l4' ? 'owner' : 'external'
+          if (!(caller === 'external' && brain === 'private')) {
+            const page = ctx.dualBrain.readPage(brain, slug, caller)
+            if (page) {
+              collectedTrustTags.add(page.trustTag)
+            }
+          }
+        }
+      }
+      const memoryTrustTags = [...collectedTrustTags].sort()
+
       const intent = ctx.outboundGate.createDraft({
         owner: ctx.owner,
         initiatedBy: 'owner',
@@ -372,11 +586,15 @@ export function createChiefTools(): readonly McpShapeTool[] {
         provenance: [{
           kind: 'conversation',
           ref: input.target,
-          sensitivity: ctx.streamSensitivity ? ctx.streamSensitivity(input.target) : 'normal',
+          sensitivity: targetSensitivity,
         }],
         actionKind: input.actionKind ?? 'message',
         contextScopeKey: scopeKey,
         contextRev,
+        contactRef: input.target,
+        category: 'general',
+        ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
+        ...(isAgentOrigin ? { isChildSession: true, requestedSendMode: 'default' as const } : {}),
         ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
         ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
       })
@@ -387,6 +605,9 @@ export function createChiefTools(): readonly McpShapeTool[] {
         state: intent.state,
         requiresApproval: true,
         sent: false,
+        origin: ctx.origin,
+        sendMode: intent.sendMode ?? 'default',
+        ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
         contextScopeKey: scopeKey,
         contextRev,
         redLines: intent.redLines,

@@ -12,6 +12,7 @@ import {
   type VerdictViolation,
 } from '../contract/verdict.ts'
 import type { Ref } from '../domain.ts'
+import { extractMemoryTrustTags, type TrustTag } from '../knowledge/trust.ts'
 import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage } from '../model/aiu-gateway.ts'
 import type { OwnerMemoryRecord } from '../storage/super-agent.ts'
 import { createChiefTools, toModelToolSpecs, type ChiefToolContext, type McpShapeTool, type SensitivityLevel } from './tools.ts'
@@ -286,7 +287,7 @@ function collectToolGrounding(
     return
   }
   if (toolName === 'list_obligations') {
-    for (const bucket of ['L1', 'L2', 'L3', 'done_today', 'snoozed'] as const) {
+    for (const bucket of ['interrupt', 'pending_me', 'waiting_other', 'brief', 'done_today', 'snoozed'] as const) {
       const list = Array.isArray(obj[bucket]) ? obj[bucket] : []
       for (const rawEntry of list) {
         if (!rawEntry || typeof rawEntry !== 'object') continue
@@ -429,18 +430,49 @@ export class ChiefAgent {
     const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
 
     const memory = baseCtx.store.superAgent.listMemory(baseCtx.owner)
+    const effectiveMaxSens = baseCtx.maxSensitivity ?? (input.sensitivity === 'normal' ? 'normal' : undefined)
     const rankedMemory = scoreMemoryRelevance(memory, question, {
       defaultProject: baseCtx.defaultProject,
-      maxSensitivity: baseCtx.maxSensitivity ?? (input.sensitivity === 'normal' ? 'normal' : undefined),
+      maxSensitivity: effectiveMaxSens,
       maxTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
     })
-    const instructions = buildChiefInstructions(rankedMemory.selected.map(m => m.line))
+
+    const citedTrustTags = new Set<TrustTag>(extractMemoryTrustTags(baseCtx.memoryCitations ?? []))
+    const memoryLines = rankedMemory.selected.map(m => m.line)
+    if (baseCtx.dualBrain) {
+      const caller = baseCtx.origin === 'owner_local' ? 'owner' : 'external'
+      const kbMaxSens: SensitivityLevel = caller === 'external'
+        ? 'normal'
+        : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
+      const brief = await baseCtx.dualBrain.brief(question, {
+        owner: baseCtx.owner,
+        caller,
+        maxSensitivity: kbMaxSens,
+        limit: 4,
+        maxChars: 900,
+      })
+      for (const hit of brief.citations) {
+        citedTrustTags.add(hit.trustTag)
+        citations.add(`${hit.brain}:${hit.slug}`)
+        memoryLines.push(`[kb:${hit.brain}/${hit.slug} | ${hit.trustTag}] ${hit.title}: ${hit.excerpt}`)
+      }
+    }
+
+    const instructions = buildChiefInstructions(memoryLines)
 
     const citedObligations: ChiefObligationSummary[] = []
     const citedEntityKeys = new Set<string>()
     const citedEventRefs = new Set<string>()
     const ctx: ChiefToolContext = {
       ...baseCtx,
+      onMemoryCitation: citation => {
+        citedTrustTags.add(citation.trustTag)
+        baseCtx.onMemoryCitation?.(citation)
+      },
+      getCitedMemoryTrustTags: () => {
+        const extra = baseCtx.getCitedMemoryTrustTags?.() ?? []
+        return [...new Set([...citedTrustTags, ...extra])]
+      },
       onCitation: ref => {
         if (!ref) return
         citations.add(ref)

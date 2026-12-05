@@ -124,7 +124,9 @@ function resolveRequestProvenance(
     ? 'owner_local'
     : sourceLabel === 'system_observation'
       ? 'system_observation'
-      : 'im_inferred'
+      : sourceLabel === 'mcp_tool' || sourceLabel === 'agent_run' || (!nonOwnerSource && Boolean(agentSessionHeader))
+        ? 'agent_inferred'
+        : 'im_inferred'
 
   return {
     origin,

@@ -5,6 +5,7 @@ import { freshnessOf, type Capabilities } from './capabilities.ts'
 import { deskResponse, type DeskBriefItem, type DeskCard, type DeskResponse } from './api-schemas.ts'
 import { buildFunnelView, type ConfidenceLevel, type FunnelTier, type GradedFunnelView, type UrgencyLevel } from './derive/funnel.ts'
 import { CorrectionError } from './knowledge/correction.ts'
+import { formatDreamBriefSummary } from './knowledge/dream.ts'
 import type { actionRequest } from './storage/snoozes.ts'
 import type { z } from 'zod'
 import type { ReplySource } from './watch/reply-source.ts'
@@ -533,18 +534,20 @@ export function buildDeskView(
       stream: entry.stream ?? entry.candidate?.stream ?? entry.item?.streams[0] ?? null,
       entityKey: entry.candidate?.entityKey ?? entry.item?.entityKey ?? null,
     })),
-    ...store.superAgent.listLearnings(owner, 'pending').map(learning => ({
-      id: learning.id,
-      kind: 'learning' as const,
-      title: `${learning.key}: ${learning.proposedValue}`,
-      project: learning.project,
-      category: learning.section,
-      disposition: 'brief' as const,
-      reason: scrubLegacyTierTokens(learning.reason),
-      dueAt: null,
-      stream: null,
-      entityKey: null,
-    })),
+    ...store.superAgent.listDreamRuns(owner, { status: 'committed', limit: 5 })
+      .filter(dream => dream.pagesUpdated > 0)
+      .map(dream => ({
+        id: dream.dreamId,
+        kind: 'dream' as const,
+        title: formatDreamBriefSummary(dream),
+        project: 'memory',
+        category: 'kb_dream',
+        disposition: 'brief' as const,
+        reason: scrubLegacyTierTokens(dream.diffSummary || `分支 ${dream.branchName} (${dream.headSha?.slice(0, 7) ?? 'pending'})`),
+        dueAt: null,
+        stream: null,
+        entityKey: null,
+      })),
   ]
 
   const stats = store.superAgent.observeStats(owner)

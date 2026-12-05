@@ -51,7 +51,32 @@ import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundEchoRegistry } from '../outbound/echo.ts'
 import { SendModeStore } from '../outbound/send-mode.ts'
 import { proactivityDeskMigration } from '../proactivity/engine.ts'
-import { SuperAgentStore, superAgentMigration } from './super-agent.ts'
+import { ensureReviewLearningsOriginSupport, livingKbMigration, SuperAgentStore, superAgentMigration } from './super-agent.ts'
+import { dynamicHarnessMigration } from '../harness/schema.ts'
+import { HarnessStore } from '../harness/store.ts'
+
+export const MIGRATIONS = [
+  signalMigration,
+  contextMigration,
+  evidenceMigration,
+  discoveryMigration,
+  discoveryHints,
+  responsibilityMigration,
+  snoozeMigration,
+  replyWaitMigration,
+  chatMigration,
+  chatActionsMigration,
+  chatLinksMigration,
+  briefingMigration,
+  ignoreRuleMigration,
+  ...personalMigrations,
+  outboundMigration,
+  outboundV2Migration,
+  superAgentMigration,
+  proactivityDeskMigration,
+  dynamicHarnessMigration,
+  livingKbMigration,
+] as const
 
 export class Store {
   private db: DatabaseSync
@@ -67,10 +92,12 @@ export class Store {
   readonly echoRegistry: OutboundEchoRegistry
   readonly sendModes: SendModeStore
   readonly superAgent: SuperAgentStore
+  readonly harness: HarnessStore
   constructor(path: string) {
     this.db = new DatabaseSync(path)
     try {
-      migrate(this.db, [signalMigration,contextMigration,evidenceMigration,discoveryMigration,discoveryHints,responsibilityMigration,snoozeMigration,replyWaitMigration,chatMigration,chatActionsMigration,chatLinksMigration,briefingMigration,ignoreRuleMigration,...personalMigrations,outboundMigration,outboundV2Migration,superAgentMigration,proactivityDeskMigration])
+      migrate(this.db, MIGRATIONS)
+      ensureReviewLearningsOriginSupport(this.db)
       this.briefings=new BriefingStore(this.db)
       this.personal = new PersonalAgent(this.db)
       this.responsibilities = new Responsibilities(this.db,row=>{
@@ -85,6 +112,7 @@ export class Store {
       this.echoRegistry = new OutboundEchoRegistry(this.db)
       this.sendModes = new SendModeStore(this.db)
       this.superAgent = new SuperAgentStore(this.db)
+      this.harness = new HarnessStore(this.db)
       this.personal.setConflictListener(event => {
         const entityKey = `ref:aiu/knowledge/entity/${encodeURIComponent(event.project + '/' + event.subject)}`
         if (!event.claims || event.claims.length < 2) {

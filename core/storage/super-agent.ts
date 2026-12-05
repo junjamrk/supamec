@@ -15,7 +15,7 @@ export type CandidateSourceKind =
   | 'knowledge_conflict'
   | 'sor_conflict'
 export type MemorySection = 'user' | 'soul' | 'memory' | 'fact'
-export type MemoryOrigin = 'owner_local' | 'im_inferred' | 'system_observation'
+export type MemoryOrigin = 'owner_local' | 'im_inferred' | 'agent_inferred' | 'system_observation'
 
 export const superAgentMigration: Migration = {
   id: '026-super-agent-core',
@@ -146,7 +146,7 @@ export const superAgentMigration: Migration = {
       proposed_value TEXT NOT NULL,
       reason TEXT NOT NULL,
       source_ref TEXT NOT NULL,
-      origin TEXT NOT NULL CHECK (origin IN ('owner_local','im_inferred','system_observation')),
+      origin TEXT NOT NULL CHECK (origin IN ('owner_local','im_inferred','agent_inferred','system_observation')),
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','note_only','dismissed')),
       created_at INTEGER NOT NULL,
       decided_at INTEGER
@@ -174,6 +174,120 @@ export const superAgentMigration: Migration = {
     );
     CREATE INDEX chat_signal_extras_item ON chat_signal_extras(scope, version, item);
   `,
+}
+
+const LIVING_KB_SQL = `
+  CREATE TABLE IF NOT EXISTS kb_people_aliases (
+    alias_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    open_id TEXT NOT NULL,
+    canonical_name TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (owner, open_id, alias)
+  );
+  CREATE INDEX IF NOT EXISTS kb_people_aliases_lookup ON kb_people_aliases(owner, open_id);
+  CREATE INDEX IF NOT EXISTS kb_people_aliases_alias ON kb_people_aliases(owner, alias);
+
+  CREATE TABLE IF NOT EXISTS kb_anchors (
+    anchor_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    brain TEXT NOT NULL CHECK (brain IN ('private','work')),
+    page_slug TEXT NOT NULL,
+    code_anchor TEXT,
+    line_hash TEXT,
+    discourse_ref TEXT,
+    status TEXT NOT NULL CHECK (status IN ('verified','drifted','healed','stale')),
+    last_checked_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS kb_anchors_lookup ON kb_anchors(owner, brain, page_slug);
+  CREATE INDEX IF NOT EXISTS kb_anchors_discourse ON kb_anchors(owner, discourse_ref);
+
+  CREATE TABLE IF NOT EXISTS kb_dream_runs (
+    dream_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('idle','session_end','nightly','manual')),
+    branch_name TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT,
+    worktree_path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('running','committed','auto_reverted','manual_reverted','failed')),
+    pages_updated INTEGER NOT NULL DEFAULT 0,
+    diff_summary TEXT NOT NULL,
+    files_changed_json TEXT NOT NULL,
+    eval_score_before REAL,
+    eval_score_after REAL,
+    regression_sample_path TEXT,
+    created_at INTEGER NOT NULL,
+    reverted_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS kb_dream_runs_owner ON kb_dream_runs(owner, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS kb_settings (
+    owner TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS kb_session_commits (
+    pointer_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    cli_kind TEXT NOT NULL,
+    brain TEXT NOT NULL CHECK (brain IN ('private','work')),
+    commit_sha TEXT NOT NULL,
+    branch_name TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS kb_session_commits_lookup ON kb_session_commits(owner, session_id, created_at DESC);
+`
+
+export const livingKbMigration: Migration = {
+  id: '030-living-knowledge-base',
+  dependsOn: ['008-knowledge', '026-super-agent-core'],
+  sql: LIVING_KB_SQL,
+}
+
+export function ensureReviewLearningsOriginSupport(db: DatabaseSync): void {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='review_learnings'").get() as { sql?: string } | undefined
+  if (!row?.sql || row.sql.includes("'agent_inferred'")) return
+  const nested = db.isTransaction
+  db.exec(nested ? 'SAVEPOINT upgrade_review_learnings' : 'BEGIN IMMEDIATE')
+  try {
+    db.exec(`
+      CREATE TABLE review_learnings_v2 (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        section TEXT NOT NULL CHECK (section IN ('user','soul','memory','fact')),
+        project TEXT NOT NULL DEFAULT 'global',
+        key TEXT NOT NULL,
+        proposed_value TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        source_ref TEXT NOT NULL,
+        origin TEXT NOT NULL CHECK (origin IN ('owner_local','im_inferred','agent_inferred','system_observation')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','note_only','dismissed')),
+        created_at INTEGER NOT NULL,
+        decided_at INTEGER
+      );
+      INSERT INTO review_learnings_v2 SELECT * FROM review_learnings;
+      DROP TABLE review_learnings;
+      ALTER TABLE review_learnings_v2 RENAME TO review_learnings;
+      CREATE INDEX IF NOT EXISTS review_learnings_owner ON review_learnings(owner, status, created_at DESC);
+    `)
+    db.exec(nested ? 'RELEASE upgrade_review_learnings' : 'COMMIT')
+  } catch (error) {
+    db.exec(nested ? 'ROLLBACK TO upgrade_review_learnings; RELEASE upgrade_review_learnings' : 'ROLLBACK')
+    throw error
+  }
+}
+
+export function ensureLivingKbSchema(db: DatabaseSync): void {
+  db.exec(LIVING_KB_SQL)
+  ensureReviewLearningsOriginSupport(db)
 }
 
 export interface ObserveEntry {
@@ -275,6 +389,65 @@ export interface DeadLetterBatch {
   dead: boolean
   createdAt: number
   updatedAt: number
+}
+
+export interface KbPersonAliasRecord {
+  aliasId: string
+  owner: string
+  openId: string
+  canonicalName: string
+  alias: string
+  sourceRef: string
+  confidence: number
+  updatedAt: number
+}
+
+export type KbAnchorStatus = 'verified' | 'drifted' | 'healed' | 'stale'
+
+export interface KbAnchorRecord {
+  anchorId: string
+  owner: string
+  brain: 'private' | 'work'
+  pageSlug: string
+  codeAnchor: string | null
+  lineHash: string | null
+  discourseRef: string | null
+  status: KbAnchorStatus
+  lastCheckedAt: number
+}
+
+export type KbDreamTriggerKind = 'idle' | 'session_end' | 'nightly' | 'manual'
+export type KbDreamStatus = 'running' | 'committed' | 'auto_reverted' | 'manual_reverted' | 'failed'
+
+export interface KbDreamRunRecord {
+  dreamId: string
+  owner: string
+  triggerKind: KbDreamTriggerKind
+  branchName: string
+  baseSha: string
+  headSha: string | null
+  worktreePath: string
+  status: KbDreamStatus
+  pagesUpdated: number
+  diffSummary: string
+  filesChanged: string[]
+  evalScoreBefore: number | null
+  evalScoreAfter: number | null
+  regressionSamplePath: string | null
+  createdAt: number
+  revertedAt: number | null
+}
+
+export interface KbSessionCommitRecord {
+  pointerId: string
+  owner: string
+  sessionId: string
+  cliKind: string
+  brain: 'private' | 'work'
+  commitSha: string
+  branchName: string | null
+  summary: string
+  createdAt: number
 }
 
 function stableId(prefix: string, parts: unknown): string {
@@ -745,6 +918,9 @@ export class SuperAgentStore {
     origin: MemoryOrigin
     at: number
   }): ReviewLearningRecord {
+    if (input.origin === 'agent_inferred') {
+      ensureReviewLearningsOriginSupport(this.db)
+    }
     const id = `lrn_${randomUUID().replace(/-/g, '').slice(0, 20)}`
     const project = (input.project ?? 'global').trim() || 'global'
     this.db.prepare(`
@@ -849,5 +1025,420 @@ export class SuperAgentStore {
       WHERE scope=? AND version=? AND (? IS NULL OR item=?)
       ORDER BY signal_id
     `).all(scope, version, item ?? null, item ?? null).map(r => JSON.parse(String(r.data)))
+  }
+
+  private hasTable(tableName: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName)
+  }
+
+  // ---- Living Knowledge Base pause settings & dream queries ----
+  isMemoryPaused(owner: string): { owner: string, paused: boolean, reason: string, updatedAt: number } {
+    if (!this.hasTable('kb_settings')) {
+      return { owner, paused: false, reason: '', updatedAt: 0 }
+    }
+    const row = this.db.prepare('SELECT paused, reason, updated_at FROM kb_settings WHERE owner = ?').get(owner)
+    if (!row) {
+      return { owner, paused: false, reason: '', updatedAt: 0 }
+    }
+    return {
+      owner,
+      paused: Number(row.paused) === 1,
+      reason: String(row.reason ?? ''),
+      updatedAt: Number(row.updated_at ?? 0),
+    }
+  }
+
+  setMemoryPaused(owner: string, paused: boolean, at: number, reason = ''): { owner: string, paused: boolean, reason: string, updatedAt: number } {
+    ensureLivingKbSchema(this.db)
+    this.db.prepare(`
+      INSERT INTO kb_settings(owner, paused, reason, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(owner) DO UPDATE SET
+        paused = excluded.paused,
+        reason = excluded.reason,
+        updated_at = excluded.updated_at
+    `).run(owner, paused ? 1 : 0, reason.trim(), at)
+    return { owner, paused, reason: reason.trim(), updatedAt: at }
+  }
+
+  // ---- Living Knowledge Base: Strict open_id People Index ----
+  upsertPersonAlias(input: {
+    aliasId?: string
+    owner: string
+    openId: string
+    canonicalName: string
+    alias: string
+    sourceRef: string
+    confidence?: number
+    updatedAt: number
+  }): KbPersonAliasRecord {
+    ensureLivingKbSchema(this.db)
+    const openId = input.openId.trim()
+    const canonicalName = input.canonicalName.trim()
+    const alias = input.alias.trim()
+    if (!openId) throw new Error('openId is required')
+    if (!canonicalName) throw new Error('canonicalName is required')
+    if (!alias) throw new Error('alias is required')
+    const aliasId = input.aliasId ?? stableId('pal', [input.owner, openId, alias])
+    const confidence = input.confidence ?? 1.0
+    this.db.prepare(`
+      INSERT INTO kb_people_aliases(alias_id, owner, open_id, canonical_name, alias, source_ref, confidence, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner, open_id, alias) DO UPDATE SET
+        canonical_name = excluded.canonical_name,
+        source_ref = excluded.source_ref,
+        confidence = excluded.confidence,
+        updated_at = excluded.updated_at
+    `).run(aliasId, input.owner, openId, canonicalName, alias, input.sourceRef.trim(), confidence, input.updatedAt)
+    const row = this.db.prepare(`
+      SELECT * FROM kb_people_aliases WHERE owner = ? AND open_id = ? AND alias = ?
+    `).get(input.owner, openId, alias)!
+    return this.mapPersonAlias(row)
+  }
+
+  listPeopleByOpenId(owner: string, openId: string): KbPersonAliasRecord[] {
+    if (!this.hasTable('kb_people_aliases')) return []
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_people_aliases WHERE owner = ? AND open_id = ? ORDER BY updated_at DESC, alias ASC
+    `).all(owner, openId.trim())
+    return rows.map(r => this.mapPersonAlias(r))
+  }
+
+  listPeopleAliases(owner: string): KbPersonAliasRecord[] {
+    if (!this.hasTable('kb_people_aliases')) return []
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_people_aliases WHERE owner = ? ORDER BY open_id ASC, updated_at DESC, alias ASC
+    `).all(owner)
+    return rows.map(r => this.mapPersonAlias(r))
+  }
+
+  findPeopleByAlias(owner: string, query: string): KbPersonAliasRecord[] {
+    if (!this.hasTable('kb_people_aliases')) return []
+    const q = query.trim()
+    if (!q) return []
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_people_aliases
+      WHERE owner = ? AND (alias = ? OR canonical_name = ?)
+      ORDER BY confidence DESC, updated_at DESC, open_id ASC
+    `).all(owner, q, q)
+    return rows.map(r => this.mapPersonAlias(r))
+  }
+
+  private mapPersonAlias(r: Record<string, unknown>): KbPersonAliasRecord {
+    return {
+      aliasId: String(r.alias_id),
+      owner: String(r.owner),
+      openId: String(r.open_id),
+      canonicalName: String(r.canonical_name),
+      alias: String(r.alias),
+      sourceRef: String(r.source_ref),
+      confidence: Number(r.confidence),
+      updatedAt: Number(r.updated_at),
+    }
+  }
+
+  // ---- Living Knowledge Base: Bidirectional Anchors ----
+  upsertKbAnchor(input: {
+    anchorId?: string
+    owner: string
+    brain: 'private' | 'work'
+    pageSlug: string
+    codeAnchor?: string | null
+    lineHash?: string | null
+    discourseRef?: string | null
+    status?: KbAnchorStatus
+    lastCheckedAt: number
+  }): KbAnchorRecord {
+    ensureLivingKbSchema(this.db)
+    const anchorId = input.anchorId ?? stableId('anc', [
+      input.owner,
+      input.brain,
+      input.pageSlug,
+      input.codeAnchor ?? '',
+      input.discourseRef ?? '',
+    ])
+    this.db.prepare(`
+      INSERT INTO kb_anchors(anchor_id, owner, brain, page_slug, code_anchor, line_hash, discourse_ref, status, last_checked_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(anchor_id) DO UPDATE SET
+        brain = excluded.brain,
+        page_slug = excluded.page_slug,
+        code_anchor = excluded.code_anchor,
+        line_hash = excluded.line_hash,
+        discourse_ref = excluded.discourse_ref,
+        status = excluded.status,
+        last_checked_at = excluded.last_checked_at
+    `).run(
+      anchorId,
+      input.owner,
+      input.brain,
+      input.pageSlug.trim(),
+      input.codeAnchor ?? null,
+      input.lineHash ?? null,
+      input.discourseRef ?? null,
+      input.status ?? 'verified',
+      input.lastCheckedAt,
+    )
+    return this.getKbAnchor(input.owner, anchorId)!
+  }
+
+  getKbAnchor(owner: string, anchorId: string): KbAnchorRecord | null {
+    if (!this.hasTable('kb_anchors')) return null
+    const row = this.db.prepare('SELECT * FROM kb_anchors WHERE owner = ? AND anchor_id = ?').get(owner, anchorId)
+    return row ? this.mapKbAnchor(row) : null
+  }
+
+  listKbAnchors(
+    owner: string,
+    opts: { brain?: 'private' | 'work', pageSlug?: string, discourseRef?: string, codeAnchor?: string } = {},
+  ): KbAnchorRecord[] {
+    if (!this.hasTable('kb_anchors')) return []
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_anchors
+      WHERE owner = ?
+        AND (? IS NULL OR brain = ?)
+        AND (? IS NULL OR page_slug = ?)
+        AND (? IS NULL OR discourse_ref = ?)
+        AND (? IS NULL OR code_anchor = ?)
+      ORDER BY last_checked_at DESC, anchor_id ASC
+    `).all(
+      owner,
+      opts.brain ?? null,
+      opts.brain ?? null,
+      opts.pageSlug ?? null,
+      opts.pageSlug ?? null,
+      opts.discourseRef ?? null,
+      opts.discourseRef ?? null,
+      opts.codeAnchor ?? null,
+      opts.codeAnchor ?? null,
+    )
+    return rows.map(r => this.mapKbAnchor(r))
+  }
+
+  updateKbAnchorStatus(
+    owner: string,
+    anchorId: string,
+    update: { status: KbAnchorStatus, codeAnchor?: string | null, lineHash?: string | null, lastCheckedAt: number },
+  ): KbAnchorRecord | null {
+    ensureLivingKbSchema(this.db)
+    const current = this.getKbAnchor(owner, anchorId)
+    if (!current) return null
+    const nextCodeAnchor = update.codeAnchor !== undefined ? update.codeAnchor : current.codeAnchor
+    const nextLineHash = update.lineHash !== undefined ? update.lineHash : current.lineHash
+    this.db.prepare(`
+      UPDATE kb_anchors
+      SET status = ?, code_anchor = ?, line_hash = ?, last_checked_at = ?
+      WHERE owner = ? AND anchor_id = ?
+    `).run(update.status, nextCodeAnchor, nextLineHash, update.lastCheckedAt, owner, anchorId)
+    return this.getKbAnchor(owner, anchorId)
+  }
+
+  private mapKbAnchor(r: Record<string, unknown>): KbAnchorRecord {
+    return {
+      anchorId: String(r.anchor_id),
+      owner: String(r.owner),
+      brain: String(r.brain) as 'private' | 'work',
+      pageSlug: String(r.page_slug),
+      codeAnchor: r.code_anchor == null ? null : String(r.code_anchor),
+      lineHash: r.line_hash == null ? null : String(r.line_hash),
+      discourseRef: r.discourse_ref == null ? null : String(r.discourse_ref),
+      status: String(r.status) as KbAnchorStatus,
+      lastCheckedAt: Number(r.last_checked_at),
+    }
+  }
+
+  // ---- Living Knowledge Base: Dream Runs ----
+  insertDreamRun(input: {
+    dreamId: string
+    owner: string
+    triggerKind: KbDreamTriggerKind
+    branchName: string
+    baseSha: string
+    headSha?: string | null
+    worktreePath: string
+    status: KbDreamStatus
+    pagesUpdated?: number
+    diffSummary?: string
+    filesChanged?: readonly string[]
+    evalScoreBefore?: number | null
+    evalScoreAfter?: number | null
+    regressionSamplePath?: string | null
+    createdAt: number
+    revertedAt?: number | null
+  }): KbDreamRunRecord {
+    ensureLivingKbSchema(this.db)
+    this.db.prepare(`
+      INSERT INTO kb_dream_runs(
+        dream_id, owner, trigger_kind, branch_name, base_sha, head_sha, worktree_path,
+        status, pages_updated, diff_summary, files_changed_json,
+        eval_score_before, eval_score_after, regression_sample_path, created_at, reverted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.dreamId,
+      input.owner,
+      input.triggerKind,
+      input.branchName,
+      input.baseSha,
+      input.headSha ?? null,
+      input.worktreePath,
+      input.status,
+      input.pagesUpdated ?? 0,
+      input.diffSummary ?? '',
+      JSON.stringify(input.filesChanged ?? []),
+      input.evalScoreBefore ?? null,
+      input.evalScoreAfter ?? null,
+      input.regressionSamplePath ?? null,
+      input.createdAt,
+      input.revertedAt ?? null,
+    )
+    return this.getDreamRun(input.owner, input.dreamId)!
+  }
+
+  updateDreamRun(
+    owner: string,
+    dreamId: string,
+    patch: {
+      headSha?: string | null
+      status?: KbDreamStatus
+      pagesUpdated?: number
+      diffSummary?: string
+      filesChanged?: readonly string[]
+      evalScoreBefore?: number | null
+      evalScoreAfter?: number | null
+      regressionSamplePath?: string | null
+      revertedAt?: number | null
+    },
+  ): KbDreamRunRecord | null {
+    ensureLivingKbSchema(this.db)
+    const current = this.getDreamRun(owner, dreamId)
+    if (!current) return null
+    this.db.prepare(`
+      UPDATE kb_dream_runs SET
+        head_sha = ?,
+        status = ?,
+        pages_updated = ?,
+        diff_summary = ?,
+        files_changed_json = ?,
+        eval_score_before = ?,
+        eval_score_after = ?,
+        regression_sample_path = ?,
+        reverted_at = ?
+      WHERE owner = ? AND dream_id = ?
+    `).run(
+      patch.headSha !== undefined ? patch.headSha : current.headSha,
+      patch.status ?? current.status,
+      patch.pagesUpdated ?? current.pagesUpdated,
+      patch.diffSummary ?? current.diffSummary,
+      JSON.stringify(patch.filesChanged ?? current.filesChanged),
+      patch.evalScoreBefore !== undefined ? patch.evalScoreBefore : current.evalScoreBefore,
+      patch.evalScoreAfter !== undefined ? patch.evalScoreAfter : current.evalScoreAfter,
+      patch.regressionSamplePath !== undefined ? patch.regressionSamplePath : current.regressionSamplePath,
+      patch.revertedAt !== undefined ? patch.revertedAt : current.revertedAt,
+      owner,
+      dreamId,
+    )
+    return this.getDreamRun(owner, dreamId)
+  }
+
+  getDreamRun(owner: string, dreamId: string): KbDreamRunRecord | null {
+    if (!this.hasTable('kb_dream_runs')) return null
+    const row = this.db.prepare('SELECT * FROM kb_dream_runs WHERE owner = ? AND dream_id = ?').get(owner, dreamId)
+    return row ? this.mapDreamRun(row) : null
+  }
+
+  listDreamRuns(owner: string, opts: { status?: KbDreamStatus, limit?: number } = {}): KbDreamRunRecord[] {
+    if (!this.hasTable('kb_dream_runs')) return []
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)))
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_dream_runs
+      WHERE owner = ? AND (? IS NULL OR status = ?)
+      ORDER BY created_at DESC, dream_id DESC
+      LIMIT ?
+    `).all(owner, opts.status ?? null, opts.status ?? null, limit)
+    return rows.map(r => this.mapDreamRun(r))
+  }
+
+  private mapDreamRun(r: Record<string, unknown>): KbDreamRunRecord {
+    return {
+      dreamId: String(r.dream_id),
+      owner: String(r.owner),
+      triggerKind: String(r.trigger_kind) as KbDreamTriggerKind,
+      branchName: String(r.branch_name),
+      baseSha: String(r.base_sha),
+      headSha: r.head_sha == null ? null : String(r.head_sha),
+      worktreePath: String(r.worktree_path),
+      status: String(r.status) as KbDreamStatus,
+      pagesUpdated: Number(r.pages_updated ?? 0),
+      diffSummary: String(r.diff_summary ?? ''),
+      filesChanged: JSON.parse(String(r.files_changed_json ?? '[]')) as string[],
+      evalScoreBefore: r.eval_score_before == null ? null : Number(r.eval_score_before),
+      evalScoreAfter: r.eval_score_after == null ? null : Number(r.eval_score_after),
+      regressionSamplePath: r.regression_sample_path == null ? null : String(r.regression_sample_path),
+      createdAt: Number(r.created_at),
+      revertedAt: r.reverted_at == null ? null : Number(r.reverted_at),
+    }
+  }
+
+  // ---- Living Knowledge Base: Cross-CLI Session-to-Commit Pointers (Surpass 3) ----
+  recordSessionCommit(input: {
+    pointerId?: string
+    owner: string
+    sessionId: string
+    cliKind: string
+    brain: 'private' | 'work'
+    commitSha: string
+    branchName?: string | null
+    summary?: string
+    createdAt: number
+  }): KbSessionCommitRecord {
+    ensureLivingKbSchema(this.db)
+    const pointerId = input.pointerId ?? `sc_${randomUUID().replace(/-/g, '').slice(0, 20)}`
+    this.db.prepare(`
+      INSERT INTO kb_session_commits(pointer_id, owner, session_id, cli_kind, brain, commit_sha, branch_name, summary, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      pointerId,
+      input.owner,
+      input.sessionId.trim(),
+      input.cliKind.trim(),
+      input.brain,
+      input.commitSha.trim(),
+      input.branchName ?? null,
+      (input.summary ?? '').trim(),
+      input.createdAt,
+    )
+    const row = this.db.prepare('SELECT * FROM kb_session_commits WHERE pointer_id = ?').get(pointerId)!
+    return this.mapSessionCommit(row)
+  }
+
+  listSessionCommits(
+    owner: string,
+    opts: { sessionId?: string, brain?: 'private' | 'work', limit?: number } = {},
+  ): KbSessionCommitRecord[] {
+    if (!this.hasTable('kb_session_commits')) return []
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)))
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_session_commits
+      WHERE owner = ?
+        AND (? IS NULL OR session_id = ?)
+        AND (? IS NULL OR brain = ?)
+      ORDER BY created_at DESC, pointer_id DESC
+      LIMIT ?
+    `).all(owner, opts.sessionId ?? null, opts.sessionId ?? null, opts.brain ?? null, opts.brain ?? null, limit)
+    return rows.map(r => this.mapSessionCommit(r))
+  }
+
+  private mapSessionCommit(r: Record<string, unknown>): KbSessionCommitRecord {
+    return {
+      pointerId: String(r.pointer_id),
+      owner: String(r.owner),
+      sessionId: String(r.session_id),
+      cliKind: String(r.cli_kind),
+      brain: String(r.brain) as 'private' | 'work',
+      commitSha: String(r.commit_sha),
+      branchName: r.branch_name == null ? null : String(r.branch_name),
+      summary: String(r.summary ?? ''),
+      createdAt: Number(r.created_at),
+    }
   }
 }

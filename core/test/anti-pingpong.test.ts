@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import { formatRef } from '../domain.ts'
+import { VirtualClock } from '../clock.ts'
+import {
+  accepted,
+  directed,
+  intakeEligibility,
+  line,
+  loadIntakeMemoryContext,
+  type ChatLine,
+  type ChatScope,
+} from '../derive/chat-intake.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
+import { formatRef, type Change } from '../domain.ts'
+import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
+import { AutoSendBreaker } from '../outbound/breaker.ts'
+import type { ModelPort, UserSessionConnector } from '../ports.ts'
 import {
   AI_AVATAR_MARKER,
   countConsecutiveBotTurns,
@@ -11,6 +28,7 @@ import {
   hashReplyPrefix4Lines,
   stripAiAvatarMarker,
 } from '../proactivity/anti-pingpong.ts'
+import { Store } from '../storage/store.ts'
 
 const owner = 'owner'
 const dm = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'conversation', nativeId: 'dm_1' })
@@ -205,5 +223,317 @@ describe('1-hop anti-ping-pong guard', () => {
     } finally {
       db.close()
     }
+  })
+
+  it('wires evaluateAntiPingPong into chat-intake and ChatWorker to suppress 1-hop echoes while allowing human replies', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'anti-pingpong-intake-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+
+    const me = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'participant', nativeId: 'u_owner' })
+    const peer = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'participant', nativeId: 'peer_1' })
+    const bot = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'participant', nativeId: 'bot_1' })
+    const nowMs = Date.parse('2026-12-05T10:00:00.000Z')
+    const atIso = new Date(nowMs).toISOString()
+
+    // Record our outbound AI echo in outbound_echo_registry
+    store.echoRegistry.record({
+      owner,
+      messageId: msg('echo_live_1'),
+      stream: dm,
+      text: `第一行：已同步状态\n第二行：等待确认\n第三行：请知悉\n第四行：谢谢\n第五行：补充 ${AI_AVATAR_MARKER}`,
+      sourceIntentId: 'intent_live_1',
+      sendChannel: 'lark_cli_auto',
+      createdAt: nowMs,
+    })
+
+    const scope: ChatScope = {
+      owner,
+      project: 'P1',
+      connector: 'feishu-cli',
+      sessionOwner: me,
+      stream: dm,
+      aliases: [],
+      sensitivity: 'normal',
+      wideIntake: true,
+    }
+
+    const aiMarkerLine: ChatLine = {
+      id: msg('m_marker'),
+      author: peer,
+      own: false,
+      at: atIso,
+      text: `请帮忙看下发布单 ${AI_AVATAR_MARKER}`,
+      mentions: [me],
+    }
+    const registryEchoLine: ChatLine = {
+      id: msg('echo_live_2'),
+      author: me,
+      own: true,
+      at: new Date(nowMs + 1_000).toISOString(),
+      // Matches 4-line reply_prefix_hash without carrying the marker!
+      text: '第一行：已同步状态\n第二行：等待确认\n第三行：请知悉\n第四行：谢谢',
+      mentions: [],
+    }
+    const botReplyToEcho: ChatLine = {
+      id: msg('m_bot_reply'),
+      author: bot,
+      own: false,
+      authorKind: 'bot',
+      replyTo: msg('echo_live_1'),
+      at: new Date(nowMs + 2_000).toISOString(),
+      text: '自动确认收到',
+      mentions: [me],
+    }
+    const humanReplyToEcho: ChatLine = {
+      id: msg('m_human_reply'),
+      author: peer,
+      own: false,
+      authorKind: 'human',
+      replyTo: msg('echo_live_1'),
+      at: new Date(nowMs + 3_000).toISOString(),
+      text: '好的，请帮我核对一下发布单',
+      mentions: [me],
+    }
+
+    const memCtx = loadIntakeMemoryContext(store, scope, [aiMarkerLine, registryEchoLine, botReplyToEcho, humanReplyToEcho])
+    const proofs = new Map<typeof dm, ChatLine>()
+
+    assert.equal(intakeEligibility(aiMarkerLine, scope, 'dm', proofs, memCtx), 'suppressed')
+    assert.equal(directed(aiMarkerLine, scope, 'dm', proofs, memCtx), false)
+    assert.equal(intakeEligibility(registryEchoLine, scope, 'dm', proofs, memCtx), 'suppressed')
+    assert.equal(intakeEligibility(botReplyToEcho, scope, 'dm', proofs, memCtx), 'suppressed')
+    assert.equal(intakeEligibility(humanReplyToEcho, scope, 'dm', proofs, memCtx), 'direct')
+    assert.equal(directed(humanReplyToEcho, scope, 'dm', proofs, memCtx), true)
+
+    const acceptedSignals = accepted(
+      scope,
+      'v1',
+      'mock-model',
+      'dm',
+      [aiMarkerLine, registryEchoLine, botReplyToEcho, humanReplyToEcho],
+      [],
+      [],
+      [
+        { kind: 'request', anchor: aiMarkerLine.id, refersTo: null, summary: '标记 echo', quote: '请帮忙看下发布单', counterparty: peer, dueAt: null },
+        { kind: 'commitment', anchor: registryEchoLine.id, refersTo: null, summary: '前缀 echo', quote: '已同步状态', counterparty: peer, dueAt: null },
+        { kind: 'request', anchor: botReplyToEcho.id, refersTo: null, summary: 'Bot 回声', quote: '自动确认收到', counterparty: bot, dueAt: null },
+        { kind: 'request', anchor: humanReplyToEcho.id, refersTo: null, summary: '核对发布单', quote: '请帮我核对一下发布单', counterparty: peer, dueAt: null },
+      ],
+      undefined,
+      memCtx,
+    )
+    assert.equal(acceptedSignals.length, 1)
+    assert.equal(acceptedSignals[0]?.anchor, humanReplyToEcho.id)
+
+    // End-to-end ChatWorker check: echoed messages never reach the triage model!
+    const workerDir = mkdtempSync(join(tmpdir(), 'anti-pingpong-worker-'))
+    t.after(() => rmSync(workerDir, { recursive: true, force: true }))
+    const workerStore = new Store(join(workerDir, 'worker.sqlite'))
+    t.after(() => workerStore.close())
+    const clock = new VirtualClock(nowMs + 10_000)
+
+    workerStore.directory(dm, { ref: dm, kind: 'dm', title: 'DM 1' }, clock.now().toISOString())
+    workerStore.echoRegistry.record({
+      owner,
+      messageId: msg('echo_worker_1'),
+      stream: dm,
+      text: `已发送的自动回复 ${AI_AVATAR_MARKER}`,
+      sourceIntentId: 'intent_w1',
+      sendChannel: 'lark_cli_auto',
+      createdAt: nowMs,
+    })
+
+    const rows: Change[] = [
+      {
+        id: msg('echo_worker_1'),
+        kind: 'message.created',
+        stream: dm,
+        author: me,
+        authorKind: 'human',
+        isSelf: true,
+        occurredAt: new Date(nowMs + 100).toISOString(),
+        cursor: JSON.stringify(['dm_1', 1, msg('echo_worker_1')]),
+        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: `已发送的自动回复 ${AI_AVATAR_MARKER}` }] }] },
+      },
+      {
+        id: msg('peer_marker_1'),
+        kind: 'message.created',
+        stream: dm,
+        author: peer,
+        authorKind: 'human',
+        isSelf: false,
+        occurredAt: new Date(nowMs + 200).toISOString(),
+        cursor: JSON.stringify(['dm_1', 2, msg('peer_marker_1')]),
+        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: `对方AI分身消息 ${AI_AVATAR_MARKER}` }] }] },
+      },
+      {
+        id: msg('human_live_1'),
+        kind: 'message.created',
+        stream: dm,
+        author: peer,
+        authorKind: 'human',
+        isSelf: false,
+        occurredAt: new Date(nowMs + 300).toISOString(),
+        cursor: JSON.stringify(['dm_1', 3, msg('human_live_1')]),
+        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请帮我确认上线时间' }] }] },
+      },
+    ]
+    for (const r of rows) {
+      workerStore.ingest('feishu-cli', r, dm, true, clock.now().toISOString(), me)
+    }
+
+    const client: UserSessionConnector = {
+      archiveAccess: 'private',
+      async me() { return { owner: me, grantVersion: 'v1' } },
+      async resolve() { return dm },
+      async streams() { return { items: [dm], gaps: [] } },
+      async conversation() { return { ref: dm, kind: 'dm', title: 'DM 1' } },
+      async probe() { return { live: 'none', history: 'range', actions: {} } },
+      async status() { return { link: 'online' } },
+      async *watch() {},
+      async backfill() { return { items: [], gaps: [] } },
+      async write() { return { state: 'unsupported' } },
+      async reconcile() { return { state: 'unknown' } },
+      async revoke() {},
+      async confirmMessages(_owner, inputRows) { return new Set(inputRows.map(r => r.id)) },
+    }
+    const modelSeenAnchors: string[] = []
+    const spyModel: ModelPort = {
+      model: 'spy-triage',
+      async generate(req) {
+        const parsed = JSON.parse(req.context) as { new?: ChatLine[] }
+        for (const item of parsed.new ?? []) modelSeenAnchors.push(item.id)
+        return req.output.parse({ items: [] })
+      },
+    }
+
+    const worker = new ChatWorker(
+      workerStore,
+      clock,
+      { scopes: [{ ...scope, wideIntake: false }], model: spyModel, deterministicFallback: false },
+      { 'feishu-cli': client },
+      () => true,
+    )
+    worker.registered('feishu-cli', me, dm, 'v1')
+    for (const r of rows) {
+      assert.ok(line(r))
+      worker.ingest('feishu-cli', me, r, clock.now().getTime(), 'v1')
+    }
+    worker.start()
+    await clock.advanceBy(130_000)
+    await worker.stop()
+
+    assert.deepEqual(modelSeenAnchors, [msg('human_live_1')])
+  })
+
+  it('blocks OutboundGate.executeAutoSend on 1-hop echoes, AI markers, bot replies to echoes, and consecutive bot turns', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'anti-pingpong-gate-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'gate.sqlite'))
+    t.after(() => store.close())
+
+    const peer = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'participant', nativeId: 'peer_1' })
+    const clock = new VirtualClock(1_750_000_000_000)
+    const nowMs = clock.now().getTime()
+    const autoWrites: string[] = []
+    const autoConn: OutboundConnector = {
+      async write(_target, _op, key) {
+        autoWrites.push(key)
+        return { state: 'confirmed', receipt: msg('sent_1') }
+      },
+      async reconcile() { return { state: 'unknown' } },
+    }
+    const breaker = new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true })
+    const gate = new OutboundGate({
+      store: store.outbound,
+      connector: autoConn,
+      autoSendConnector: autoConn,
+      clock,
+      breaker,
+      sendModes: store.sendModes,
+      echoRegistry: store.echoRegistry,
+    })
+
+    for (let i = 0; i < 10; i += 1) {
+      gate.recordPromotionEvent(owner, { contactRef: peer, category: 'checkin', modified: false })
+    }
+    gate.setSendModePolicy(owner, {
+      contactRef: peer,
+      category: 'checkin',
+      initiative: 'proactive',
+      sendMode: 'auto-silent',
+    })
+
+    // Seed an outbound echo entry
+    store.echoRegistry.record({
+      owner,
+      messageId: msg('echo_prev'),
+      stream: dm,
+      text: `已收到 ${AI_AVATAR_MARKER}`,
+      sourceIntentId: 'intent_prev',
+      sendChannel: 'lark_cli_auto',
+      createdAt: nowMs,
+    })
+
+    const baseDraft = {
+      owner,
+      initiatedBy: 'agent' as const,
+      project: 'P1',
+      target: dm,
+      targetKind: 'dm' as const,
+      knowledgeRevisions: ['k@1'],
+      audience: [peer],
+      grantVersion: 'g1',
+      provenance: [{ kind: 'conversation' as const, ref: dm, sensitivity: 'normal' as const }],
+      ownerHasSentToTarget: true,
+      contactRef: peer,
+      category: 'checkin',
+    }
+
+    // 1. Inbound message carrying 〔AI分身〕 marker
+    const markerBlocked = await gate.executeAutoSend({
+      ...baseDraft,
+      sourceRef: 'inbound/marker',
+      op: { kind: 'send', text: '收到' },
+      inboundText: `同步一下 ${AI_AVATAR_MARKER}`,
+    })
+    assert.equal(markerBlocked.executed, false)
+    assert.equal(markerBlocked.transportPlan.downgradedReason, 'anti_pingpong_ai_avatar_marker')
+
+    // 2. Inbound messageId matching outbound_echo_registry
+    const echoBlocked = await gate.executeAutoSend({
+      ...baseDraft,
+      sourceRef: msg('echo_prev'),
+      op: { kind: 'send', text: '再确认' },
+    })
+    assert.equal(echoBlocked.executed, false)
+    assert.equal(echoBlocked.transportPlan.downgradedReason, 'anti_pingpong_outbound_echo')
+
+    // 3. Auto-reply targeting an outbound AI echo
+    const replyToEchoBlocked = await gate.executeAutoSend({
+      ...baseDraft,
+      sourceRef: 'inbound/bot-echo',
+      op: { kind: 'reply', target: msg('echo_prev'), text: '自动回复' },
+    })
+    assert.equal(replyToEchoBlocked.executed, false)
+    assert.equal(replyToEchoBlocked.transportPlan.downgradedReason, 'anti_pingpong_bot_reply_to_ai_echo')
+
+    // 4. Consecutive bot-turn guard >= 2
+    const turnsBlocked = await gate.executeAutoSend({
+      ...baseDraft,
+      sourceRef: 'inbound/turns',
+      op: { kind: 'send', text: '继续自动回复' },
+      inboundAuthorKind: 'human',
+      inboundText: '好的',
+      recentTurns: [
+        { authorKind: 'bot', text: 'bot 1' },
+        { authorKind: 'human', isSelf: true, text: `bot 2 ${AI_AVATAR_MARKER}` },
+      ],
+    })
+    assert.equal(turnsBlocked.executed, false)
+    assert.equal(turnsBlocked.transportPlan.downgradedReason, 'anti_pingpong_consecutive_bot_turns')
+    assert.equal(autoWrites.length, 0)
   })
 })

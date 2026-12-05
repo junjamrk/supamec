@@ -1,0 +1,1836 @@
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import type { SendMode } from '../domain.ts'
+import type { OutboundGate } from '../outbound/gate.ts'
+import {
+  RuntimeRegistry,
+  terminateProcessGroup,
+  type RuntimeSessionHandle,
+  type SandboxTier,
+} from '../runtime/adapter.ts'
+import type { HarnessAgentLoop } from './agent-loop.ts'
+import {
+  clampChildSendMode,
+  type HardWriteGateKind,
+  type HarnessEvent,
+  type HarnessRun,
+  type HarnessSession,
+  type HarnessState,
+  type HarnessTrustTag,
+  isExternalCliRuntime,
+  isSensitivityPermitted,
+  mergeTaintTags,
+  normalizeTaintTags,
+  type ProviderCeiling,
+  resolveProviderSensitivityCeiling,
+  SANDBOX_PRIVILEGE_RANK,
+  sensitivityFromTaintTags,
+  type SharedTask,
+  type SpawnMode,
+  type SpawnSource,
+  type WorkflowMode,
+  type WorkspaceMode,
+} from './schema.ts'
+import { HarnessStore, sha256Hex } from './store.ts'
+
+export type HarnessPolicyErrorCode =
+  | 'depth_exceeded'
+  | 'children_exceeded'
+  | 'concurrency_exceeded'
+  | 'budget_exceeded'
+  | 'taint_violation'
+  | 'privilege_escalation'
+  | 'outbox_frozen'
+  | 'write_gate_blocked'
+  | 'sandbox_violation'
+  | 'workflow_shell_forbidden'
+  | 'tool_not_registered'
+  | 'invalid_state'
+  | 'not_found'
+
+export class HarnessPolicyError extends Error {
+  readonly code: HarnessPolicyErrorCode
+  readonly invariant: 'I1' | 'I2' | 'I3' | 'I4' | 'I5' | 'I6' | 'I7'
+  readonly loophole?: 'L1' | 'L2' | 'L3' | 'L4'
+
+  constructor(
+    code: HarnessPolicyErrorCode,
+    invariant: HarnessPolicyError['invariant'],
+    message: string,
+    loophole?: 'L1' | 'L2' | 'L3' | 'L4',
+  ) {
+    super(message)
+    this.name = 'HarnessPolicyError'
+    this.code = code
+    this.invariant = invariant
+    this.loophole = loophole
+  }
+}
+
+export const FORBIDDEN_SHELL_TOOLS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'dash',
+  'ksh',
+  'csh',
+  'tcsh',
+  'cmd',
+  'powershell',
+  'pwsh',
+  'shell',
+  'exec',
+  'eval',
+  'spawn_shell',
+  'run_shell',
+  'run_command',
+  'child_process',
+  'system',
+])
+
+export interface RegisteredEngineTool<I = Record<string, unknown>, O = unknown> {
+  readonly name: string
+  readonly description: string
+  readonly readOnly?: boolean
+  execute(input: I, ctx: EngineToolInvocationContext): Promise<O> | O
+}
+
+export interface EngineToolInvocationContext {
+  readonly engine: HarnessEngine
+  readonly runId: string
+  readonly sessionId?: string
+  readonly source: SpawnSource
+}
+
+export interface OutboundDispatchRequest {
+  runId: string
+  sessionId: string
+  actionKey: string
+  idempotencyKey: string
+  payload: unknown
+}
+
+export interface OutboundDispatchResult {
+  dispatched: boolean
+  idempotencyKey: string
+  receipt?: string
+  requiresHumanApproval?: boolean
+  detail?: string
+}
+
+export type OutboundExecutor = (
+  request: OutboundDispatchRequest,
+  run: HarnessRun,
+  session: HarnessSession,
+) => Promise<OutboundDispatchResult> | OutboundDispatchResult
+
+export interface WorktreePreparationInput {
+  repoCwd: string
+  sessionId: string
+  runId: string
+  branchName?: string
+  baseRef?: string
+}
+
+export interface WorktreePreparationResult {
+  worktreePath: string
+  usedGitWorktree: boolean
+  branchName?: string
+}
+
+export type WorktreePreparer = (input: WorktreePreparationInput) => WorktreePreparationResult
+
+export interface HarnessEngineOptions {
+  store: HarnessStore
+  bootEpoch?: string
+  maxConcurrentSessions?: number
+  stallThresholdMs?: number
+  maxNoProgressPolls?: number
+  nowMs?: () => number
+  runtimeRegistry?: RuntimeRegistry
+  outboundGate?: OutboundGate
+  outboundExecutor?: OutboundExecutor
+  worktreePreparer?: WorktreePreparer
+  terminateProcess?: (pid?: number, pgid?: number) => Promise<void>
+  runCanaryProbeOnSpawn?: boolean
+}
+
+export interface StartRunInput {
+  runId?: string
+  owner: string
+  title: string
+  goal?: string
+  originStream?: string | null
+  originRef?: string | null
+  maxDepth?: number
+  maxChildren?: number
+  budgetTokens?: number
+  rootSession?: {
+    sessionId?: string
+    agentSpecId?: string | null
+    runtimeId?: string
+    model?: string
+    providerCeiling?: ProviderCeiling
+    role?: string
+    workspaceMode?: WorkspaceMode
+    cwd?: string
+    sandboxTier?: SandboxTier
+    nativeSessionId?: string | null
+    taintTags?: readonly string[]
+    maxSensitivity?: ProviderCeiling
+    sendMode?: SendMode
+    budgetTokens?: number
+  }
+}
+
+export interface SpawnInput {
+  runId: string
+  parentSessionId?: string | null
+  source?: SpawnSource
+  mode: SpawnMode
+  count?: number
+  tasks?: Array<{
+    taskId?: string
+    title: string
+    description?: string
+    requiredRole?: string
+    dependsOn?: readonly string[]
+  }>
+  agentSpecId?: string
+  runtimeId?: string
+  model?: string
+  providerCeiling?: ProviderCeiling
+  role?: string
+  workspaceMode?: WorkspaceMode
+  cwd?: string
+  sandboxTier?: SandboxTier
+  nativeSessionId?: string | null
+  taintTags?: readonly string[]
+  maxSensitivity?: ProviderCeiling
+  sendMode?: SendMode
+  budgetTokens?: number
+  summary?: string
+  skipCanaryProbe?: boolean
+}
+
+export interface SpawnResult {
+  sessions: HarnessSession[]
+  tasks: SharedTask[]
+}
+
+export interface WaitConditionInput {
+  runId: string
+  forSessionId?: string
+  waitFor: 'board_message' | 'task_done' | 'task_update' | 'session_state' | 'any_event'
+  targetSessionId?: string
+  targetTaskId?: string
+  targetState?: HarnessState
+  topic?: string
+  afterSeq?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export interface WaitResult {
+  matched: boolean
+  timedOut: boolean
+  tokensConsumed: 0
+  event?: HarnessEvent
+  boardMessages?: ReturnType<HarnessStore['readBoardMessages']>
+  task?: SharedTask | null
+  session?: HarnessSession | null
+}
+
+export interface WorkflowStepInput {
+  id?: string
+  tool: string
+  args?: Record<string, unknown>
+}
+
+export interface RunWorkflowInput {
+  runId: string
+  sessionId?: string
+  source?: SpawnSource
+  mode: WorkflowMode
+  steps: readonly WorkflowStepInput[]
+}
+
+export interface WorkflowStepOutcome {
+  id: string
+  tool: string
+  output: unknown
+}
+
+export interface StallDetectionReport {
+  checked: number
+  blockedSessions: HarnessSession[]
+}
+
+export function defaultWorktreePreparer(input: WorktreePreparationInput): WorktreePreparationResult {
+  const baseCwd = resolve(input.repoCwd)
+  const worktreesRoot = join(dirname(baseCwd), '.aiu-worktrees', input.runId)
+  const worktreePath = join(worktreesRoot, input.sessionId)
+  mkdirSync(worktreesRoot, { recursive: true })
+
+  let isGitRepo = false
+  try {
+    const out = execFileSync('git', ['-C', baseCwd, 'rev-parse', '--is-inside-work-tree'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    }).trim()
+    isGitRepo = out === 'true'
+  } catch {
+    isGitRepo = false
+  }
+
+  if (isGitRepo) {
+    const branchName = input.branchName ?? `harness/${input.runId}/${input.sessionId}`.replace(/[^a-zA-Z0-9/_-]/g, '-')
+    if (!existsSync(worktreePath)) {
+      try {
+        execFileSync(
+          'git',
+          ['-C', baseCwd, 'worktree', 'add', '-b', branchName, worktreePath, input.baseRef ?? 'HEAD'],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        )
+        return { worktreePath, usedGitWorktree: true, branchName }
+      } catch {
+        // Fall back to clean directory if HEAD is unborn or worktree creation fails
+      }
+    }
+  }
+
+  mkdirSync(worktreePath, { recursive: true })
+  return { worktreePath, usedGitWorktree: false }
+}
+
+interface SessionProgressTracker {
+  lastProgressAt: number
+  lastSignature: string
+  noProgressPolls: number
+}
+
+export class HarnessEngine {
+  readonly store: HarnessStore
+  readonly bootEpoch: string
+  readonly maxConcurrentSessions: number
+  readonly stallThresholdMs: number
+  readonly maxNoProgressPolls: number
+  private readonly nowMs: () => number
+  private readonly runtimeRegistry?: RuntimeRegistry
+  private readonly outboundGate?: OutboundGate
+  private readonly outboundExecutor?: OutboundExecutor
+  private readonly worktreePreparer: WorktreePreparer
+  private readonly terminateProcess: (pid?: number, pgid?: number) => Promise<void>
+  private readonly runCanaryProbeOnSpawn: boolean
+
+  private readonly tools = new Map<string, RegisteredEngineTool>()
+  private readonly loops = new Map<string, HarnessAgentLoop>()
+  private readonly runtimeHandles = new Map<string, RuntimeSessionHandle>()
+  private readonly progress = new Map<string, SessionProgressTracker>()
+  private readonly eventListeners = new Set<(event: HarnessEvent) => void>()
+
+  constructor(options: HarnessEngineOptions) {
+    this.store = options.store
+    this.bootEpoch = options.bootEpoch ?? `boot_${randomUUID()}`
+    this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? 12)
+    this.stallThresholdMs = Math.max(1, options.stallThresholdMs ?? 60_000)
+    this.maxNoProgressPolls = Math.max(1, options.maxNoProgressPolls ?? 3)
+    this.nowMs = options.nowMs ?? (() => Date.now())
+    this.runtimeRegistry = options.runtimeRegistry
+    this.outboundGate = options.outboundGate
+    this.outboundExecutor = options.outboundExecutor
+    this.worktreePreparer = options.worktreePreparer ?? defaultWorktreePreparer
+    this.terminateProcess = options.terminateProcess ?? ((pid, pgid) => terminateProcessGroup(pid, pgid))
+    this.runCanaryProbeOnSpawn = options.runCanaryProbeOnSpawn ?? false
+  }
+
+  // ---- Engine Tool Registry ----
+
+  registerTool<I = Record<string, unknown>, O = unknown>(tool: RegisteredEngineTool<I, O>): void {
+    const name = tool.name.trim()
+    if (!name) throw new Error('Tool name must be non-empty')
+    if (FORBIDDEN_SHELL_TOOLS.has(name.toLowerCase())) {
+      throw new HarnessPolicyError(
+        'workflow_shell_forbidden',
+        'I7',
+        `Cannot register forbidden bare-shell tool: ${name}`,
+        'L4',
+      )
+    }
+    this.tools.set(name, tool as RegisteredEngineTool)
+  }
+
+  getRegisteredTool(name: string): RegisteredEngineTool | undefined {
+    return this.tools.get(name)
+  }
+
+  listRegisteredTools(): string[] {
+    return [...this.tools.keys()].sort()
+  }
+
+  // ---- Active loop / runtime bindings ----
+
+  attachLoop(sessionId: string, loop: HarnessAgentLoop): void {
+    this.loops.set(sessionId, loop)
+  }
+
+  attachRuntimeHandle(sessionId: string, handle: RuntimeSessionHandle): void {
+    this.runtimeHandles.set(sessionId, handle)
+  }
+
+  subscribeEvents(listener: (event: HarnessEvent) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
+  private emitAndRecordEvent(
+    input: Parameters<HarnessStore['appendEvent']>[0],
+  ): HarnessEvent {
+    const event = this.store.appendEvent({
+      ...input,
+      nowMs: input.nowMs ?? this.nowMs(),
+    })
+    for (const listener of [...this.eventListeners]) {
+      try {
+        listener(event)
+      } catch {
+        // Never let observer exceptions break kernel event persistence
+      }
+    }
+    return event
+  }
+
+  // ---- Run & AgentSpec Lifecycle ----
+
+  startRun(input: StartRunInput): { run: HarnessRun; rootSession: HarnessSession | null } {
+    const now = this.nowMs()
+    const run = this.store.createRun({
+      runId: input.runId,
+      owner: input.owner,
+      title: input.title,
+      goal: input.goal ?? '',
+      state: 'running',
+      originStream: input.originStream ?? null,
+      originRef: input.originRef ?? null,
+      maxDepth: input.maxDepth ?? 2,
+      maxChildren: input.maxChildren ?? 6,
+      budgetTokens: input.budgetTokens ?? 100_000,
+      nowMs: now,
+    })
+
+    this.emitAndRecordEvent({
+      runId: run.runId,
+      kind: 'run.started',
+      payload: { owner: run.owner, title: run.title, maxDepth: run.maxDepth, maxChildren: run.maxChildren },
+      nowMs: now,
+    })
+
+    if (!input.rootSession) {
+      return { run, rootSession: null }
+    }
+
+    const activeGlobal = this.store.countActiveGlobalSessions()
+    if (activeGlobal >= this.maxConcurrentSessions) {
+      throw new HarnessPolicyError(
+        'concurrency_exceeded',
+        'I5',
+        `Global active session cap (${this.maxConcurrentSessions}) reached`,
+      )
+    }
+
+    const rs = input.rootSession
+    const runtimeId = rs.runtimeId ?? 'internal'
+    const model = rs.model ?? 'Aiden/aiu-gpt-6-astra'
+    const providerCeiling = rs.providerCeiling ?? resolveProviderSensitivityCeiling(model, runtimeId)
+    const taintTags = normalizeTaintTags(rs.taintTags)
+    const effectiveSens = sensitivityFromTaintTags(taintTags, rs.maxSensitivity ?? 'normal')
+    if (isExternalCliRuntime(runtimeId) && effectiveSens === 'l4') {
+      throw new HarnessPolicyError(
+        'taint_violation',
+        'I3',
+        `External CLI runtime '${runtimeId}' cannot start with L4 sensitivity`,
+        'L2',
+      )
+    }
+    if (!isSensitivityPermitted(effectiveSens, providerCeiling)) {
+      throw new HarnessPolicyError(
+        'taint_violation',
+        'I3',
+        `Root session sensitivity '${effectiveSens}' exceeds provider ceiling '${providerCeiling}'`,
+      )
+    }
+
+    const sandboxTier: SandboxTier = rs.sandboxTier ?? (isExternalCliRuntime(runtimeId) ? 'seatbelt_ro' : 'seatbelt_rw')
+    this.validateSandboxFloor(runtimeId, sandboxTier)
+
+    const rootSession = this.store.createSession({
+      sessionId: rs.sessionId,
+      runId: run.runId,
+      parentSessionId: null,
+      depth: 0,
+      agentSpecId: rs.agentSpecId ?? null,
+      runtimeId,
+      model,
+      providerCeiling,
+      role: rs.role ?? 'coordinator',
+      workspaceMode: rs.workspaceMode ?? 'inherit',
+      cwd: rs.cwd ?? process.cwd(),
+      sandboxTier,
+      nativeSessionId: rs.nativeSessionId ?? null,
+      bootEpoch: this.bootEpoch,
+      taintTags,
+      maxSensitivity: effectiveSens,
+      sendMode: rs.sendMode ?? 'default',
+      budgetTokens: rs.budgetTokens ?? run.budgetTokens,
+      state: 'running',
+      nowMs: now,
+    })
+
+    this.progress.set(rootSession.sessionId, {
+      lastProgressAt: now,
+      lastSignature: 'created',
+      noProgressPolls: 0,
+    })
+
+    this.emitAndRecordEvent({
+      runId: run.runId,
+      sessionId: rootSession.sessionId,
+      kind: 'session.started',
+      taintTags: rootSession.taintTags,
+      payload: { depth: 0, role: rootSession.role, runtimeId: rootSession.runtimeId, model: rootSession.model },
+      nowMs: now,
+    })
+
+    return { run, rootSession }
+  }
+
+  defineAgent(input: Parameters<HarnessStore['upsertAgentSpec']>[0] & { runId?: string }): ReturnType<HarnessStore['upsertAgentSpec']> {
+    const now = this.nowMs()
+    const spec = this.store.upsertAgentSpec({ ...input, nowMs: now })
+    if (input.runId) {
+      this.emitAndRecordEvent({
+        runId: input.runId,
+        kind: 'agent_spec.defined',
+        payload: { specId: spec.specId, name: spec.name, role: spec.role, runtimeId: spec.runtimeId },
+        nowMs: now,
+      })
+    }
+    return spec
+  }
+
+  // ---- Sandbox Floor (I7) ----
+
+  private validateSandboxFloor(runtimeId: string, sandboxTier: SandboxTier): void {
+    const lower = runtimeId.trim().toLowerCase()
+    if ((lower === 'codex' || lower === 'claude') && sandboxTier === 'srt') {
+      throw new HarnessPolicyError(
+        'sandbox_violation',
+        'I7',
+        `${runtimeId} must use native sandbox (seatbelt_ro/seatbelt_rw), never nested srt`,
+      )
+    }
+    if ((lower === 'pty' || lower === 'opencode') && sandboxTier !== 'srt' && sandboxTier !== 'microvm' && sandboxTier !== 'ssh_remote') {
+      throw new HarnessPolicyError(
+        'sandbox_violation',
+        'I7',
+        `${runtimeId} requires srt (or microvm/ssh_remote) sandbox floor; got ${sandboxTier}`,
+      )
+    }
+  }
+
+  // ---- Spawn (I1, I3+L2, I4, I5, I7) ----
+
+  async spawn(input: SpawnInput): Promise<SpawnResult> {
+    const now = this.nowMs()
+    const source: SpawnSource = input.source ?? 'agent'
+    const run = this.store.getRun(input.runId)
+    if (!run) {
+      throw new HarnessPolicyError('not_found', 'I1', `Run not found: ${input.runId}`)
+    }
+    if (run.state === 'stopped' || run.outboxFrozen) {
+      throw new HarnessPolicyError('invalid_state', 'I5', `Cannot spawn in stopped/frozen run: ${run.runId}`)
+    }
+
+    const parent = input.parentSessionId ? this.store.getSession(input.parentSessionId) : null
+    if (input.parentSessionId && !parent) {
+      throw new HarnessPolicyError('not_found', 'I1', `Parent session not found: ${input.parentSessionId}`)
+    }
+    if (parent && parent.runId !== run.runId) {
+      throw new HarnessPolicyError('invalid_state', 'I1', 'Parent session belongs to a different run')
+    }
+    if (parent && parent.state === 'stopped') {
+      throw new HarnessPolicyError('invalid_state', 'I1', 'Cannot spawn child under a stopped parent session')
+    }
+
+    const spec = input.agentSpecId ? this.store.getAgentSpec(input.agentSpecId) : null
+    if (input.agentSpecId && !spec) {
+      throw new HarnessPolicyError('not_found', 'I1', `AgentSpec not found: ${input.agentSpecId}`)
+    }
+
+    const spawnCount =
+      input.mode === 'n'
+        ? Math.max(1, Math.floor(input.count ?? 1))
+        : input.mode === 'tasks'
+          ? Math.max(1, input.tasks?.length ?? input.count ?? 1)
+          : 1
+
+    const depth = parent ? parent.depth + 1 : 0
+    // I1: depth & children bounds (owner_ui + Add Agent still respects run bounds unless top-level)
+    if (depth > run.maxDepth) {
+      throw new HarnessPolicyError(
+        'depth_exceeded',
+        'I1',
+        `Depth ${depth} exceeds run.maxDepth (${run.maxDepth})`,
+      )
+    }
+    const existingChildren = this.store.countRunChildren(run.runId)
+    if (parent && existingChildren + spawnCount > run.maxChildren) {
+      throw new HarnessPolicyError(
+        'children_exceeded',
+        'I1',
+        `Spawning ${spawnCount} children would exceed run.maxChildren (${run.maxChildren}, existing=${existingChildren})`,
+      )
+    }
+
+    // I5: global concurrency cap
+    const activeGlobal = this.store.countActiveGlobalSessions()
+    if (activeGlobal + spawnCount > this.maxConcurrentSessions) {
+      throw new HarnessPolicyError(
+        'concurrency_exceeded',
+        'I5',
+        `Global concurrency cap (${this.maxConcurrentSessions}) exceeded (active=${activeGlobal}, requested=${spawnCount})`,
+      )
+    }
+
+    const targetRuntimeId = input.runtimeId ?? spec?.runtimeId ?? parent?.runtimeId ?? 'internal'
+    const targetModel = input.model ?? spec?.model ?? parent?.model ?? 'Aiden/aiu-gpt-6-astra'
+    const targetProviderCeiling =
+      input.providerCeiling ??
+      resolveProviderSensitivityCeiling(targetModel, targetRuntimeId)
+
+    const targetSandboxTier: SandboxTier =
+      input.sandboxTier ??
+      spec?.sandboxTier ??
+      parent?.sandboxTier ??
+      (isExternalCliRuntime(targetRuntimeId) ? 'seatbelt_ro' : 'seatbelt_rw')
+
+    // I7: sandbox floor validation
+    this.validateSandboxFloor(targetRuntimeId, targetSandboxTier)
+
+    // Optional real RuntimeAdapter deterministic probe if registered & enabled
+    if (this.runCanaryProbeOnSpawn && !input.skipCanaryProbe && this.runtimeRegistry) {
+      const adapter = this.runtimeRegistry.get(targetRuntimeId)
+      if (adapter) {
+        const probe = await adapter.probe({
+          cwd: input.cwd ?? parent?.cwd ?? process.cwd(),
+          sandboxTier: targetSandboxTier,
+        })
+        if (!probe.available || !probe.canaryPassed) {
+          throw new HarnessPolicyError(
+            'sandbox_violation',
+            'I7',
+            `Sandbox probe failed for runtime ${targetRuntimeId}: ${probe.canaryDetail ?? 'unavailable'}`,
+          )
+        }
+      }
+    }
+
+    // I4: Monotonic permissions (only explicit owner_ui bypasses child monotonic ceiling)
+    if (input.sendMode === 'auto-60s') {
+      throw new HarnessPolicyError('privilege_escalation', 'I4', "SendMode 'auto-60s' is globally disallowed")
+    }
+
+    if (parent && source !== 'owner_ui') {
+      // Sandbox monotonicity
+      if (SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier]) {
+        throw new HarnessPolicyError(
+          'privilege_escalation',
+          'I4',
+          `Child sandboxTier '${targetSandboxTier}' exceeds parent '${parent.sandboxTier}'`,
+        )
+      }
+      // Sensitivity ceiling monotonicity
+      const requestedMaxSens = input.maxSensitivity ?? spec?.maxSensitivity
+      if (
+        requestedMaxSens !== undefined &&
+        !isSensitivityPermitted(requestedMaxSens, parent.maxSensitivity)
+      ) {
+        throw new HarnessPolicyError(
+          'privilege_escalation',
+          'I4',
+          `Child maxSensitivity '${requestedMaxSens}' exceeds parent '${parent.maxSensitivity}'`,
+        )
+      }
+    }
+
+    const childSendMode: SendMode = parent
+      ? clampChildSendMode(input.sendMode, parent.sendMode, source)
+      : (input.sendMode ?? 'default')
+
+    // I3 + Loophole 2: Taint inheritance on spawn / fork
+    const inheritedTags = parent ? parent.taintTags : []
+    const combinedTaintTags = mergeTaintTags(inheritedTags, input.taintTags ?? [])
+    const baseSensFloor =
+      parent && source !== 'owner_ui'
+        ? parent.maxSensitivity
+        : (input.maxSensitivity ?? spec?.maxSensitivity ?? parent?.maxSensitivity ?? 'normal')
+    const effectiveSensitivity = sensitivityFromTaintTags(combinedTaintTags, baseSensFloor)
+
+    // Loophole 2: fork (or child spawn) inherits full parent taint and FORBIDS 'l4' when target runtime is an external CLI
+    if (isExternalCliRuntime(targetRuntimeId) && effectiveSensitivity === 'l4') {
+      this.emitAndRecordEvent({
+        runId: run.runId,
+        sessionId: parent?.sessionId ?? null,
+        kind: 'security.loophole2_blocked',
+        taintTags: combinedTaintTags,
+        payload: {
+          mode: input.mode,
+          targetRuntimeId,
+          targetModel,
+          effectiveSensitivity,
+        },
+        nowMs: now,
+      })
+      throw new HarnessPolicyError(
+        'taint_violation',
+        'I3',
+        `Loophole 2 blocked: cannot ${input.mode === 'fork' ? 'fork' : 'spawn'} L4-tainted context to external CLI runtime '${targetRuntimeId}'`,
+        'L2',
+      )
+    }
+
+    if (!isSensitivityPermitted(effectiveSensitivity, targetProviderCeiling)) {
+      throw new HarnessPolicyError(
+        'taint_violation',
+        'I3',
+        `Session sensitivity '${effectiveSensitivity}' exceeds target provider ceiling '${targetProviderCeiling}' (${targetModel})`,
+        input.mode === 'fork' ? 'L2' : undefined,
+      )
+    }
+
+    // I5 + I4: Budget slicing
+    let perChildBudget = input.budgetTokens
+    if (parent && source !== 'owner_ui') {
+      const siblingAllocated = this.store
+        .listChildSessions(parent.sessionId)
+        .reduce((acc, c) => acc + c.budgetTokens, 0)
+      const parentRemaining = Math.max(0, parent.budgetTokens - parent.usedTokens - siblingAllocated)
+      if (perChildBudget !== undefined) {
+        if (perChildBudget * spawnCount > parentRemaining) {
+          throw new HarnessPolicyError(
+            'budget_exceeded',
+            'I4',
+            `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${parentRemaining})`,
+          )
+        }
+      } else {
+        perChildBudget = Math.floor(parentRemaining / spawnCount)
+      }
+    } else if (perChildBudget === undefined) {
+      perChildBudget = Math.max(10_000, Math.floor(run.budgetTokens / Math.max(1, spawnCount)))
+    }
+
+    const baseCwd = resolve(input.cwd ?? parent?.cwd ?? process.cwd())
+    const workspaceMode: WorkspaceMode = input.workspaceMode ?? 'inherit'
+    const createdTasks: SharedTask[] = []
+    if (input.mode === 'tasks' && input.tasks && input.tasks.length > 0) {
+      for (const t of input.tasks) {
+        createdTasks.push(
+          this.store.createTask({
+            taskId: t.taskId,
+            runId: run.runId,
+            title: t.title,
+            description: t.description,
+            requiredRole: t.requiredRole ?? input.role ?? spec?.role ?? null,
+            dependsOn: t.dependsOn,
+            nowMs: now,
+          }),
+        )
+      }
+    }
+
+    const createdSessions: HarnessSession[] = []
+    for (let idx = 0; idx < spawnCount; idx++) {
+      const sessionId = `sess_${randomUUID()}`
+      let worktreePath: string | null = null
+      let effectiveCwd = baseCwd
+      if (workspaceMode === 'worktree') {
+        const wt = this.worktreePreparer({
+          repoCwd: baseCwd,
+          sessionId,
+          runId: run.runId,
+        })
+        worktreePath = wt.worktreePath
+        effectiveCwd = wt.worktreePath
+      }
+
+      const taskForShard = input.mode === 'tasks' ? createdTasks[idx] : undefined
+      const sess = this.store.createSession({
+        sessionId,
+        runId: run.runId,
+        parentSessionId: parent?.sessionId ?? null,
+        depth,
+        agentSpecId: spec?.specId ?? null,
+        runtimeId: targetRuntimeId,
+        model: targetModel,
+        providerCeiling: targetProviderCeiling,
+        role: taskForShard?.requiredRole ?? input.role ?? spec?.role ?? parent?.role ?? 'worker',
+        workspaceMode,
+        cwd: effectiveCwd,
+        worktreePath,
+        sandboxTier: targetSandboxTier,
+        nativeSessionId: input.mode === 'fork' ? (input.nativeSessionId ?? null) : (input.nativeSessionId ?? null),
+        bootEpoch: this.bootEpoch,
+        taintTags: combinedTaintTags,
+        maxSensitivity: effectiveSensitivity,
+        sendMode: childSendMode,
+        budgetTokens: perChildBudget,
+        state: 'running',
+        summary: input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null),
+        nowMs: now,
+      })
+
+      this.progress.set(sess.sessionId, {
+        lastProgressAt: now,
+        lastSignature: 'spawned',
+        noProgressPolls: 0,
+      })
+
+      if (taskForShard) {
+        this.store.claimTask({
+          taskId: taskForShard.taskId,
+          sessionId: sess.sessionId,
+          expectedVersion: taskForShard.version,
+          nowMs: now,
+        })
+      }
+
+      this.emitAndRecordEvent({
+        runId: run.runId,
+        sessionId: sess.sessionId,
+        kind: input.mode === 'fork' ? 'session.forked' : 'session.spawned',
+        taintTags: sess.taintTags,
+        payload: {
+          mode: input.mode,
+          source,
+          parentSessionId: parent?.sessionId ?? null,
+          depth,
+          runtimeId: sess.runtimeId,
+          model: sess.model,
+          workspaceMode: sess.workspaceMode,
+          worktreePath: sess.worktreePath,
+          sandboxTier: sess.sandboxTier,
+          sendMode: sess.sendMode,
+          budgetTokens: sess.budgetTokens,
+          forkedFromNativeSessionId: input.mode === 'fork' ? parent?.nativeSessionId ?? null : undefined,
+        },
+        nowMs: now,
+      })
+
+      createdSessions.push(sess)
+    }
+
+    const refreshedTasks = createdTasks.map((t) => this.store.getTask(t.taskId) ?? t)
+    return { sessions: createdSessions, tasks: refreshedTasks }
+  }
+
+  // ---- Board & Peer Messaging (I3 + Loophole 3) ----
+
+  postBoard(input: {
+    runId: string
+    fromSessionId: string
+    toSessionId?: string | null
+    topic?: string
+    body: string
+    trustTag?: HarnessTrustTag
+    taintTags?: readonly string[]
+  }): ReturnType<HarnessStore['postBoardMessage']> {
+    const now = this.nowMs()
+    const sender = this.store.getSession(input.fromSessionId)
+    if (!sender || sender.runId !== input.runId) {
+      throw new HarnessPolicyError('not_found', 'I3', `Sender session not found in run: ${input.fromSessionId}`)
+    }
+    const sensitivityTag = sender.maxSensitivity === 'l4'
+      ? ['l4']
+      : sender.maxSensitivity === 'unknown'
+        ? ['unknown']
+        : []
+    const stampedTaint = mergeTaintTags(sender.taintTags, [...sensitivityTag, ...(input.taintTags ?? [])])
+
+    const msg = this.store.postBoardMessage({
+      runId: input.runId,
+      fromSessionId: input.fromSessionId,
+      toSessionId: input.toSessionId ?? null,
+      topic: input.topic ?? 'general',
+      body: input.body,
+      trustTag: input.trustTag ?? 'agent_dreamed',
+      taintTags: stampedTaint,
+      nowMs: now,
+    })
+
+    this.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: input.fromSessionId,
+      kind: 'board.posted',
+      taintTags: stampedTaint,
+      payload: {
+        msgId: msg.msgId,
+        toSessionId: msg.toSessionId,
+        topic: msg.topic,
+        trustTag: msg.trustTag,
+      },
+      nowMs: now,
+    })
+    return msg
+  }
+
+  readBoard(input: {
+    runId: string
+    sessionId: string
+    topic?: string
+    sinceMs?: number
+    unackedOnly?: boolean
+    ack?: boolean
+    limit?: number
+  }): {
+    messages: ReturnType<HarnessStore['readBoardMessages']>
+    session: HarnessSession
+    mergedTaintTags: string[]
+  } {
+    const now = this.nowMs()
+    const reader = this.store.getSession(input.sessionId)
+    if (!reader || reader.runId !== input.runId) {
+      throw new HarnessPolicyError('not_found', 'I3', `Reader session not found in run: ${input.sessionId}`)
+    }
+
+    const messages = this.store.readBoardMessages(input.runId, {
+      forSessionId: input.sessionId,
+      topic: input.topic,
+      sinceMs: input.sinceMs,
+      unackedOnly: input.unackedOnly,
+      limit: input.limit,
+    })
+
+    // Loophole 3: check taint of incoming messages against reader's providerCeiling / external CLI status,
+    // and monotonically merge taint tags into reading session.
+    const incomingTags: string[] = []
+    for (const msg of messages) {
+      const msgSens = sensitivityFromTaintTags(msg.taintTags, 'normal')
+      if (isExternalCliRuntime(reader.runtimeId) && msgSens === 'l4') {
+        this.emitAndRecordEvent({
+          runId: input.runId,
+          sessionId: reader.sessionId,
+          kind: 'security.loophole3_blocked',
+          taintTags: msg.taintTags,
+          payload: { msgId: msg.msgId, readerRuntimeId: reader.runtimeId, reason: 'external_cli_cannot_read_l4_board' },
+          nowMs: now,
+        })
+        throw new HarnessPolicyError(
+          'taint_violation',
+          'I3',
+          `Loophole 3 blocked: external CLI session '${reader.sessionId}' cannot read L4-tainted board message '${msg.msgId}'`,
+          'L3',
+        )
+      }
+      if (!isSensitivityPermitted(msgSens, reader.providerCeiling)) {
+        this.emitAndRecordEvent({
+          runId: input.runId,
+          sessionId: reader.sessionId,
+          kind: 'security.loophole3_blocked',
+          taintTags: msg.taintTags,
+          payload: {
+            msgId: msg.msgId,
+            msgSensitivity: msgSens,
+            readerCeiling: reader.providerCeiling,
+          },
+          nowMs: now,
+        })
+        throw new HarnessPolicyError(
+          'taint_violation',
+          'I3',
+          `Loophole 3 blocked: board message '${msg.msgId}' (${msgSens}) exceeds session provider ceiling '${reader.providerCeiling}'`,
+          'L3',
+        )
+      }
+      for (const t of msg.taintTags) incomingTags.push(t)
+    }
+
+    const updatedSession =
+      incomingTags.length > 0
+        ? (this.store.addSessionTaint(reader.sessionId, incomingTags, now) ?? reader)
+        : reader
+
+    if (input.ack) {
+      for (const msg of messages) {
+        this.store.ackBoardMessage(msg.msgId, now)
+      }
+    }
+
+    this.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: reader.sessionId,
+      kind: 'board.read',
+      taintTags: updatedSession.taintTags,
+      payload: { count: messages.length, mergedTaintTags: updatedSession.taintTags },
+      nowMs: now,
+    })
+
+    return {
+      messages,
+      session: updatedSession,
+      mergedTaintTags: updatedSession.taintTags,
+    }
+  }
+
+  // ---- Shared Tasks (Atomic CAS DAG) ----
+
+  createTask(input: {
+    taskId?: string
+    runId: string
+    sessionId?: string
+    title: string
+    description?: string
+    requiredRole?: string | null
+    dependsOn?: readonly string[]
+  }): SharedTask {
+    const now = this.nowMs()
+    const run = this.store.getRun(input.runId)
+    if (!run) {
+      throw new HarnessPolicyError('not_found', 'I1', `Run not found: ${input.runId}`)
+    }
+    const task = this.store.createTask({
+      taskId: input.taskId,
+      runId: input.runId,
+      title: input.title,
+      description: input.description,
+      requiredRole: input.requiredRole,
+      dependsOn: input.dependsOn,
+      nowMs: now,
+    })
+    this.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: input.sessionId ?? null,
+      kind: 'task.created',
+      payload: { taskId: task.taskId, title: task.title, version: task.version, status: task.status },
+      nowMs: now,
+    })
+    return task
+  }
+
+  claimTask(input: {
+    runId: string
+    taskId: string
+    sessionId: string
+    expectedVersion?: number
+  }): ReturnType<HarnessStore['claimTask']> {
+    const now = this.nowMs()
+    const res = this.store.claimTask({
+      taskId: input.taskId,
+      sessionId: input.sessionId,
+      expectedVersion: input.expectedVersion,
+      nowMs: now,
+    })
+    if (res.claimed && res.task) {
+      this.emitAndRecordEvent({
+        runId: input.runId,
+        sessionId: input.sessionId,
+        kind: 'task.claimed',
+        payload: {
+          taskId: res.task.taskId,
+          version: res.task.version,
+          status: res.task.status,
+          claimedBySessionId: input.sessionId,
+        },
+        nowMs: now,
+      })
+    }
+    return res
+  }
+
+  updateTask(input: {
+    runId: string
+    taskId: string
+    sessionId?: string
+    expectedVersion: number
+    status?: SharedTask['status']
+    resultSummary?: string | null
+    claimedBySessionId?: string | null
+  }): ReturnType<HarnessStore['updateTask']> {
+    const now = this.nowMs()
+    const res = this.store.updateTask({
+      taskId: input.taskId,
+      expectedVersion: input.expectedVersion,
+      status: input.status,
+      resultSummary: input.resultSummary,
+      claimedBySessionId: input.claimedBySessionId,
+      nowMs: now,
+    })
+    if (res.updated && res.task) {
+      this.emitAndRecordEvent({
+        runId: input.runId,
+        sessionId: input.sessionId ?? null,
+        kind: 'task.updated',
+        payload: {
+          taskId: res.task.taskId,
+          version: res.task.version,
+          status: res.task.status,
+          resultSummary: res.task.resultSummary,
+        },
+        nowMs: now,
+      })
+    }
+    return res
+  }
+
+  // ---- Model Hot-Switch (I3 + Loophole 1) ----
+
+  switchModel(input: {
+    sessionId: string
+    targetModel: string
+    targetProviderCeiling?: ProviderCeiling
+  }): HarnessSession {
+    const now = this.nowMs()
+    const session = this.store.getSession(input.sessionId)
+    if (!session) {
+      throw new HarnessPolicyError('not_found', 'I3', `Session not found: ${input.sessionId}`)
+    }
+    if (session.state === 'stopped') {
+      throw new HarnessPolicyError('invalid_state', 'I3', `Cannot switch model on stopped session: ${input.sessionId}`)
+    }
+
+    const targetCeiling = resolveProviderSensitivityCeiling(
+      input.targetModel,
+      session.runtimeId,
+      input.targetProviderCeiling,
+    )
+    const effectiveSens = sensitivityFromTaintTags(session.taintTags, session.maxSensitivity)
+
+    // Loophole 1: verify session taint/sensitivity <= target provider ceiling before switching
+    if (!isSensitivityPermitted(effectiveSens, targetCeiling)) {
+      this.emitAndRecordEvent({
+        runId: session.runId,
+        sessionId: session.sessionId,
+        kind: 'security.loophole1_blocked',
+        taintTags: session.taintTags,
+        payload: {
+          fromModel: session.model,
+          targetModel: input.targetModel,
+          effectiveSensitivity: effectiveSens,
+          targetCeiling,
+        },
+        nowMs: now,
+      })
+      throw new HarnessPolicyError(
+        'taint_violation',
+        'I3',
+        `Loophole 1 blocked: session '${session.sessionId}' with sensitivity '${effectiveSens}' cannot switch to model '${input.targetModel}' (ceiling '${targetCeiling}')`,
+        'L1',
+      )
+    }
+
+    const updated = this.store.updateSession(
+      session.sessionId,
+      {
+        model: input.targetModel,
+        providerCeiling: targetCeiling,
+      },
+      now,
+    )!
+
+    const activeLoop = this.loops.get(session.sessionId)
+    activeLoop?.switchModel(input.targetModel)
+
+    this.emitAndRecordEvent({
+      runId: session.runId,
+      sessionId: session.sessionId,
+      kind: 'session.model_switched',
+      taintTags: updated.taintTags,
+      payload: {
+        fromModel: session.model,
+        toModel: updated.model,
+        providerCeiling: updated.providerCeiling,
+      },
+      nowMs: now,
+    })
+
+    return updated
+  }
+
+  // ---- Steer / Interrupt / Kill ----
+
+  async steerSession(sessionId: string, message: string, action: 'steer' | 'conclude_now' | 'rethink' = 'steer'): Promise<HarnessSession> {
+    const now = this.nowMs()
+    const session = this.store.getSession(sessionId)
+    if (!session) throw new HarnessPolicyError('not_found', 'I5', `Session not found: ${sessionId}`)
+    if (session.state === 'stopped') {
+      throw new HarnessPolicyError('invalid_state', 'I5', `Cannot steer stopped session: ${sessionId}`)
+    }
+
+    const loop = this.loops.get(sessionId)
+    loop?.steer(message)
+
+    const adapter = this.runtimeRegistry?.get(session.runtimeId)
+    const handle = this.runtimeHandles.get(sessionId)
+    if (adapter && handle) {
+      await adapter.steer(handle, { message, action })
+    }
+
+    const updated =
+      session.state === 'waiting' || session.state === 'blocked'
+        ? this.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
+        : session
+
+    this.recordProgress(sessionId, `steer:${sha256Hex(message).slice(0, 12)}`)
+    this.emitAndRecordEvent({
+      runId: session.runId,
+      sessionId,
+      kind: 'session.steered',
+      taintTags: updated.taintTags,
+      payload: { action, message },
+      nowMs: now,
+    })
+    return updated
+  }
+
+  async interruptSession(sessionId: string, reason = 'Interrupted by owner'): Promise<HarnessSession> {
+    const now = this.nowMs()
+    const session = this.store.getSession(sessionId)
+    if (!session) throw new HarnessPolicyError('not_found', 'I5', `Session not found: ${sessionId}`)
+    if (session.state === 'stopped') return session
+
+    this.loops.get(sessionId)?.abort()
+    const adapter = this.runtimeRegistry?.get(session.runtimeId)
+    const handle = this.runtimeHandles.get(sessionId)
+    if (adapter && handle) {
+      await adapter.abort(handle, reason)
+    }
+
+    const updated = this.store.updateSession(
+      sessionId,
+      { state: 'waiting', summary: reason },
+      now,
+    )!
+
+    this.emitAndRecordEvent({
+      runId: session.runId,
+      sessionId,
+      kind: 'session.interrupted',
+      taintTags: updated.taintTags,
+      payload: { reason },
+      nowMs: now,
+    })
+    return updated
+  }
+
+  async killSession(sessionId: string, opts: { reason?: string; cascadeChildren?: boolean } = {}): Promise<HarnessSession[]> {
+    const now = this.nowMs()
+    const root = this.store.getSession(sessionId)
+    if (!root) throw new HarnessPolicyError('not_found', 'I5', `Session not found: ${sessionId}`)
+
+    const toStop: HarnessSession[] = [root]
+    if (opts.cascadeChildren !== false) {
+      const queue = [root.sessionId]
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        for (const child of this.store.listChildSessions(cur)) {
+          toStop.push(child)
+          queue.push(child.sessionId)
+        }
+      }
+    }
+
+    const stopped: HarnessSession[] = []
+    for (const s of toStop) {
+      if (s.state === 'stopped') {
+        stopped.push(s)
+        continue
+      }
+      this.loops.get(s.sessionId)?.abort()
+      const adapter = this.runtimeRegistry?.get(s.runtimeId)
+      const handle = this.runtimeHandles.get(s.sessionId)
+      if (adapter && handle) {
+        try {
+          await adapter.abort(handle, opts.reason ?? 'killed')
+          await adapter.dispose(handle)
+        } catch {
+          // ensure process group termination still executes
+        }
+      }
+      if (s.pid || s.pgid) {
+        await this.terminateProcess(s.pid ?? undefined, s.pgid ?? undefined)
+      }
+      const next = this.store.updateSession(
+        s.sessionId,
+        {
+          state: 'stopped',
+          stopRequestedAt: now,
+          pid: null,
+          pgid: null,
+          summary: opts.reason ?? s.summary ?? 'Killed',
+        },
+        now,
+      )!
+      this.emitAndRecordEvent({
+        runId: s.runId,
+        sessionId: s.sessionId,
+        kind: 'session.killed',
+        taintTags: next.taintTags,
+        payload: { reason: opts.reason ?? 'killed' },
+        nowMs: now,
+      })
+      stopped.push(next)
+    }
+
+    return stopped
+  }
+
+  // ---- One-Click Stop (I5) ----
+
+  async stopRun(runId: string, reason = 'Stopped by owner'): Promise<{ run: HarnessRun; stoppedSessions: HarnessSession[] }> {
+    const now = this.nowMs()
+    const run = this.store.getRun(runId)
+    if (!run) {
+      throw new HarnessPolicyError('not_found', 'I5', `Run not found: ${runId}`)
+    }
+
+    // Freeze outbox first so no concurrent external action can slip out
+    this.store.freezeRunOutbox(runId, now)
+    if (this.outboundGate) {
+      this.outboundGate.setStop(run.owner, true, reason)
+    }
+
+    const sessions = this.store.listSessions({ runId })
+    const stoppedSessions: HarnessSession[] = []
+
+    for (const s of sessions) {
+      if (s.state === 'stopped') {
+        stoppedSessions.push(s)
+        continue
+      }
+      this.loops.get(s.sessionId)?.abort()
+      const adapter = this.runtimeRegistry?.get(s.runtimeId)
+      const handle = this.runtimeHandles.get(s.sessionId)
+      if (adapter && handle) {
+        try {
+          await adapter.abort(handle, reason)
+          await adapter.dispose(handle)
+        } catch {
+          // continue terminating process group
+        }
+      }
+      if (s.pid || s.pgid) {
+        await this.terminateProcess(s.pid ?? undefined, s.pgid ?? undefined)
+      }
+      const updated = this.store.updateSession(
+        s.sessionId,
+        {
+          state: 'stopped',
+          stopRequestedAt: now,
+          pid: null,
+          pgid: null,
+          summary: reason,
+        },
+        now,
+      )!
+      stoppedSessions.push(updated)
+    }
+
+    const updatedRun = this.store.updateRunState(runId, 'stopped', {
+      outboxFrozen: true,
+      nowMs: now,
+    })!
+
+    this.emitAndRecordEvent({
+      runId,
+      kind: 'run.stopped',
+      payload: {
+        reason,
+        outboxFrozen: true,
+        stoppedSessionIds: stoppedSessions.map((s) => s.sessionId),
+      },
+      nowMs: now,
+    })
+
+    return { run: updatedRun, stoppedSessions }
+  }
+
+  // ---- Stall / No-Progress Detection (I5: transition to blocked + notify owner; NEVER force-kill) ----
+
+  recordProgress(sessionId: string, signature?: string): void {
+    const now = this.nowMs()
+    const existing = this.progress.get(sessionId)
+    const nextSig = signature ?? `tick:${now}`
+    if (existing && existing.lastSignature === nextSig) {
+      existing.noProgressPolls += 1
+      return
+    }
+    this.progress.set(sessionId, {
+      lastProgressAt: now,
+      lastSignature: nextSig,
+      noProgressPolls: 0,
+    })
+  }
+
+  recordNoProgressPoll(sessionId: string): void {
+    const now = this.nowMs()
+    const existing = this.progress.get(sessionId)
+    if (!existing) {
+      this.progress.set(sessionId, {
+        lastProgressAt: now,
+        lastSignature: 'initial',
+        noProgressPolls: 1,
+      })
+      return
+    }
+    existing.noProgressPolls += 1
+  }
+
+  detectStalls(runId: string, opts: { stallThresholdMs?: number; maxNoProgressPolls?: number } = {}): StallDetectionReport {
+    const now = this.nowMs()
+    const thresholdMs = opts.stallThresholdMs ?? this.stallThresholdMs
+    const maxPolls = opts.maxNoProgressPolls ?? this.maxNoProgressPolls
+    const running = this.store.listSessions({ runId, state: 'running' })
+    const blockedSessions: HarnessSession[] = []
+
+    for (const s of running) {
+      const tracker = this.progress.get(s.sessionId)
+      const lastAt = tracker?.lastProgressAt ?? s.updatedAt
+      const noProgPolls = tracker?.noProgressPolls ?? 0
+      const stalledByTime = now - lastAt >= thresholdMs
+      const stalledByPolls = noProgPolls >= maxPolls
+      if (!stalledByTime && !stalledByPolls) continue
+
+      const reason = stalledByTime
+        ? `Stall detected: no progress for ${now - lastAt}ms (threshold ${thresholdMs}ms)`
+        : `Stall detected: ${noProgPolls} consecutive no-progress polls`
+
+      const blocked = this.store.updateSession(
+        s.sessionId,
+        { state: 'blocked', blockedReason: reason },
+        now,
+      )!
+      blockedSessions.push(blocked)
+
+      this.emitAndRecordEvent({
+        runId,
+        sessionId: s.sessionId,
+        kind: 'session.blocked',
+        taintTags: blocked.taintTags,
+        payload: { reason, forceKilled: false },
+        nowMs: now,
+      })
+      this.emitAndRecordEvent({
+        runId,
+        sessionId: s.sessionId,
+        kind: 'owner.notification',
+        taintTags: blocked.taintTags,
+        payload: {
+          severity: 'attention',
+          sessionId: s.sessionId,
+          role: s.role,
+          message: `Session ${s.sessionId} (${s.role}) is blocked: ${reason}`,
+        },
+        nowMs: now,
+      })
+    }
+
+    if (blockedSessions.length > 0) {
+      const all = this.store.listSessions({ runId })
+      if (!all.some((s) => s.state === 'running' || s.state === 'waiting')) {
+        this.store.updateRunState(runId, 'blocked', {
+          blockedReason: blockedSessions[0]?.blockedReason ?? 'Stall detected',
+          nowMs: now,
+        })
+      }
+    }
+
+    return { checked: running.length, blockedSessions }
+  }
+
+  // ---- Side-Effect Boundary (I2) ----
+
+  async executeExternalAction(input: {
+    runId: string
+    sessionId: string
+    actionKey: string
+    payload: unknown
+    idempotencyKey?: string
+  }): Promise<OutboundDispatchResult> {
+    const now = this.nowMs()
+    const run = this.store.getRun(input.runId)
+    if (!run) {
+      throw new HarnessPolicyError('not_found', 'I2', `Run not found: ${input.runId}`)
+    }
+    if (run.outboxFrozen || run.state === 'stopped') {
+      throw new HarnessPolicyError(
+        'outbox_frozen',
+        'I2',
+        `Outbox is frozen for run '${run.runId}'; irreversible external actions are blocked`,
+      )
+    }
+    const session = this.store.getSession(input.sessionId)
+    if (!session || session.runId !== run.runId) {
+      throw new HarnessPolicyError('not_found', 'I2', `Session not found in run: ${input.sessionId}`)
+    }
+    if (session.state === 'stopped') {
+      throw new HarnessPolicyError('invalid_state', 'I2', `Stopped session cannot dispatch external actions`)
+    }
+    if (this.outboundGate && this.outboundGate.getStop(run.owner).stopped) {
+      throw new HarnessPolicyError('outbox_frozen', 'I2', `Global OutboundGate is stopped for owner '${run.owner}'`)
+    }
+
+    const idempotencyKey =
+      input.idempotencyKey?.trim() || `harness:${run.runId}:${session.sessionId}:${input.actionKey}`
+
+    if (!this.outboundExecutor) {
+      throw new HarnessPolicyError(
+        'outbox_frozen',
+        'I2',
+        'No OutboundGate / OutboundExecutor configured; failing closed for irreversible external action',
+      )
+    }
+
+    const result = await this.outboundExecutor(
+      {
+        runId: run.runId,
+        sessionId: session.sessionId,
+        actionKey: input.actionKey,
+        idempotencyKey,
+        payload: input.payload,
+      },
+      run,
+      session,
+    )
+
+    this.emitAndRecordEvent({
+      runId: run.runId,
+      sessionId: session.sessionId,
+      kind: 'outbound.dispatched',
+      taintTags: session.taintTags,
+      payload: {
+        actionKey: input.actionKey,
+        idempotencyKey: result.idempotencyKey,
+        dispatched: result.dispatched,
+        requiresHumanApproval: result.requiresHumanApproval ?? false,
+      },
+      artifactSha256: sha256Hex(input.payload),
+      nowMs: now,
+    })
+
+    return result
+  }
+
+  // ---- Write Gates & Reversible Writes (I6) ----
+
+  checkWriteGate(input: {
+    runId: string
+    sessionId?: string
+    targetPath: string
+    gateKind?: HardWriteGateKind
+    sourceTrustTag?: HarnessTrustTag
+    ownerApproved?: boolean
+  }): void {
+    const now = this.nowMs()
+    let gateKind: HardWriteGateKind | undefined = input.gateKind
+
+    if (!gateKind) {
+      const lowerPath = input.targetPath.toLowerCase()
+      if (
+        lowerPath.includes('soul.md') ||
+        lowerPath.endsWith('/soul') ||
+        lowerPath.includes('send-policy') ||
+        lowerPath.includes('send_mode')
+      ) {
+        gateKind = 'soul_or_send_policy'
+      } else if (input.sourceTrustTag === 'third_party_untrusted' && lowerPath.includes('rule')) {
+        gateKind = 'third_party_rule_instruction'
+      }
+    }
+
+    if (gateKind && !input.ownerApproved) {
+      this.emitAndRecordEvent({
+        runId: input.runId,
+        sessionId: input.sessionId ?? null,
+        kind: 'write_gate.blocked',
+        payload: { gateKind, targetPath: input.targetPath },
+        nowMs: now,
+      })
+      throw new HarnessPolicyError(
+        'write_gate_blocked',
+        'I6',
+        `Hard write gate '${gateKind}' requires explicit owner approval for '${input.targetPath}'`,
+      )
+    }
+  }
+
+  recordReversibleWrite(input: {
+    runId: string
+    sessionId?: string
+    targetPath: string
+    content: string
+    previousSha256?: string | null
+    gateKind?: HardWriteGateKind
+    sourceTrustTag?: HarnessTrustTag
+    ownerApproved?: boolean
+  }): HarnessEvent {
+    this.checkWriteGate(input)
+    const now = this.nowMs()
+    const artifactSha256 = sha256Hex(input.content)
+    return this.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: input.sessionId ?? null,
+      kind: 'workspace.reversible_write',
+      payload: {
+        targetPath: input.targetPath,
+        revertible: true,
+        previousSha256: input.previousSha256 ?? null,
+        artifactSha256,
+      },
+      artifactSha256,
+      nowMs: now,
+    })
+  }
+
+  // ---- Zero-Token Async Wait ----
+
+  async wait(input: WaitConditionInput): Promise<WaitResult> {
+    const timeoutMs = Math.max(0, input.timeoutMs ?? 5_000)
+    const afterSeq = input.afterSeq ?? 0
+
+    const checkImmediate = (): WaitResult | null => {
+      if (input.waitFor === 'board_message') {
+        const msgs = this.store.readBoardMessages(input.runId, {
+          forSessionId: input.forSessionId,
+          topic: input.topic,
+          unackedOnly: true,
+        })
+        if (msgs.length > 0) {
+          return { matched: true, timedOut: false, tokensConsumed: 0, boardMessages: msgs }
+        }
+      } else if (input.waitFor === 'task_done' && input.targetTaskId) {
+        const task = this.store.getTask(input.targetTaskId)
+        if (task && task.status === 'done') {
+          return { matched: true, timedOut: false, tokensConsumed: 0, task }
+        }
+      } else if (input.waitFor === 'session_state' && input.targetSessionId && input.targetState) {
+        const sess = this.store.getSession(input.targetSessionId)
+        if (sess && sess.state === input.targetState) {
+          return { matched: true, timedOut: false, tokensConsumed: 0, session: sess }
+        }
+      } else if (afterSeq > 0) {
+        const recent = this.store.listEvents(input.runId, { afterSeq })
+        const match = recent.find((ev) => this.matchesWaitEvent(ev, input))
+        if (match) {
+          return { matched: true, timedOut: false, tokensConsumed: 0, event: match }
+        }
+      }
+      return null
+    }
+
+    const immediate = checkImmediate()
+    if (immediate) return immediate
+
+    if (timeoutMs === 0 || input.signal?.aborted) {
+      return { matched: false, timedOut: true, tokensConsumed: 0 }
+    }
+
+    return new Promise<WaitResult>((resolveWait) => {
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+
+      const cleanup = () => {
+        unsubscribe()
+        if (timer) clearTimeout(timer)
+        input.signal?.removeEventListener('abort', onAbort)
+      }
+
+      const finish = (res: WaitResult) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolveWait(res)
+      }
+
+      const onAbort = () => {
+        finish({ matched: false, timedOut: true, tokensConsumed: 0 })
+      }
+
+      const unsubscribe = this.subscribeEvents((event) => {
+        if (event.runId !== input.runId || event.seq <= afterSeq) return
+        if (!this.matchesWaitEvent(event, input)) return
+        if (input.waitFor === 'board_message') {
+          const msgs = this.store.readBoardMessages(input.runId, {
+            forSessionId: input.forSessionId,
+            topic: input.topic,
+          })
+          finish({ matched: true, timedOut: false, tokensConsumed: 0, event, boardMessages: msgs })
+          return
+        }
+        if ((input.waitFor === 'task_done' || input.waitFor === 'task_update') && input.targetTaskId) {
+          finish({
+            matched: true,
+            timedOut: false,
+            tokensConsumed: 0,
+            event,
+            task: this.store.getTask(input.targetTaskId),
+          })
+          return
+        }
+        if (input.waitFor === 'session_state' && input.targetSessionId) {
+          finish({
+            matched: true,
+            timedOut: false,
+            tokensConsumed: 0,
+            event,
+            session: this.store.getSession(input.targetSessionId),
+          })
+          return
+        }
+        finish({ matched: true, timedOut: false, tokensConsumed: 0, event })
+      })
+
+      input.signal?.addEventListener('abort', onAbort, { once: true })
+      timer = setTimeout(() => {
+        finish({ matched: false, timedOut: true, tokensConsumed: 0 })
+      }, timeoutMs)
+      timer.unref?.()
+    })
+  }
+
+  private matchesWaitEvent(event: HarnessEvent, input: WaitConditionInput): boolean {
+    if (input.waitFor === 'any_event') return true
+    if (input.waitFor === 'board_message') {
+      if (event.kind !== 'board.posted') return false
+      const payload = event.payload as { toSessionId?: string | null; topic?: string } | null
+      if (input.forSessionId && payload?.toSessionId && payload.toSessionId !== input.forSessionId) {
+        return false
+      }
+      if (input.topic && payload?.topic !== input.topic) return false
+      return true
+    }
+    if (input.waitFor === 'task_done' || input.waitFor === 'task_update') {
+      if (event.kind !== 'task.updated' && event.kind !== 'task.created' && event.kind !== 'task.claimed') {
+        return false
+      }
+      const payload = event.payload as { taskId?: string; status?: string } | null
+      if (input.targetTaskId && payload?.taskId !== input.targetTaskId) return false
+      if (input.waitFor === 'task_done' && payload?.status !== 'done') return false
+      return true
+    }
+    if (input.waitFor === 'session_state') {
+      if (input.targetSessionId && event.sessionId !== input.targetSessionId) return false
+      const sess = input.targetSessionId ? this.store.getSession(input.targetSessionId) : null
+      if (input.targetState && sess?.state !== input.targetState) return false
+      return true
+    }
+    return false
+  }
+
+  // ---- Code-Orchestrated Workflow (I7 + Loophole 4) ----
+
+  async runWorkflow(input: RunWorkflowInput): Promise<{ mode: WorkflowMode; results: WorkflowStepOutcome[] }> {
+    const now = this.nowMs()
+    const run = this.store.getRun(input.runId)
+    if (!run) {
+      throw new HarnessPolicyError('not_found', 'I7', `Run not found: ${input.runId}`)
+    }
+    if (run.state === 'stopped') {
+      throw new HarnessPolicyError('invalid_state', 'I5', `Cannot run workflow in stopped run: ${run.runId}`)
+    }
+
+    // Loophole 4: validate every step strictly resolves to a registered engine tool (never bare shell)
+    for (let i = 0; i < input.steps.length; i++) {
+      const step = input.steps[i]!
+      const toolName = step.tool.trim()
+      const lower = toolName.toLowerCase()
+      if (
+        !toolName ||
+        FORBIDDEN_SHELL_TOOLS.has(lower) ||
+        lower.startsWith('shell:') ||
+        lower.startsWith('bash:') ||
+        lower.startsWith('sh:') ||
+        /[;|&`$\n]/.test(toolName)
+      ) {
+        this.emitAndRecordEvent({
+          runId: input.runId,
+          sessionId: input.sessionId ?? null,
+          kind: 'security.loophole4_blocked',
+          payload: { stepIndex: i, tool: step.tool, reason: 'bare_shell_forbidden' },
+          nowMs: now,
+        })
+        throw new HarnessPolicyError(
+          'workflow_shell_forbidden',
+          'I7',
+          `Loophole 4 blocked: workflow step '${step.tool}' cannot spawn bare shells or arbitrary commands`,
+          'L4',
+        )
+      }
+      if (!this.tools.has(toolName)) {
+        this.emitAndRecordEvent({
+          runId: input.runId,
+          sessionId: input.sessionId ?? null,
+          kind: 'security.loophole4_blocked',
+          payload: { stepIndex: i, tool: step.tool, reason: 'unregistered_tool' },
+          nowMs: now,
+        })
+        throw new HarnessPolicyError(
+          'tool_not_registered',
+          'I7',
+          `Loophole 4 blocked: workflow tool '${toolName}' is not a registered engine tool`,
+          'L4',
+        )
+      }
+    }
+
+    const ctx: EngineToolInvocationContext = {
+      engine: this,
+      runId: input.runId,
+      sessionId: input.sessionId,
+      source: input.source ?? 'agent',
+    }
+
+    let results: WorkflowStepOutcome[]
+    if (input.mode === 'parallel') {
+      results = await Promise.all(
+        input.steps.map(async (step, idx) => {
+          const id = step.id ?? `step_${idx}`
+          const tool = this.tools.get(step.tool.trim())!
+          const output = await tool.execute(step.args ?? {}, ctx)
+          return { id, tool: tool.name, output }
+        }),
+      )
+    } else {
+      results = []
+      let prevOutput: unknown = undefined
+      for (let idx = 0; idx < input.steps.length; idx++) {
+        const step = input.steps[idx]!
+        const id = step.id ?? `step_${idx}`
+        const tool = this.tools.get(step.tool.trim())!
+        const args: Record<string, unknown> = {
+          ...(step.args ?? {}),
+          ...(prevOutput !== undefined && step.args?.previousResult === undefined
+            ? { previousResult: prevOutput }
+            : {}),
+        }
+        const output = await tool.execute(args, ctx)
+        prevOutput = output
+        results.push({ id, tool: tool.name, output })
+      }
+    }
+
+    this.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: input.sessionId ?? null,
+      kind: 'workflow.completed',
+      payload: { mode: input.mode, stepCount: results.length },
+      nowMs: this.nowMs(),
+    })
+
+    return { mode: input.mode, results }
+  }
+}

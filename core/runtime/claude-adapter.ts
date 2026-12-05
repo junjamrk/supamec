@@ -1,0 +1,514 @@
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { resolve } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import {
+  AsyncEventQueue,
+  terminateProcessGroup,
+  type RuntimeAdapter,
+  type RuntimeEvent,
+  type RuntimeProbeInput,
+  type RuntimeProbeResult,
+  type RuntimeSessionHandle,
+  type RuntimeStartInput,
+  type RuntimeSteerInput,
+  type SandboxTier,
+} from './adapter.ts'
+import {
+  assertDeterministicCanaryProbe,
+  assertNoNestedSandbox,
+  buildClaudeSandboxSpec,
+  defaultBinaryResolver,
+  runDeterministicCanaryProbe,
+  type SandboxBinaryResolver,
+  type SandboxCommandRunner,
+} from './sandbox.ts'
+
+export type ClaudeSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => ChildProcess
+
+export interface ClaudeRuntimeAdapterOptions {
+  id?: string
+  defaultCommand?: string
+  spawnFn?: ClaudeSpawnFn
+  binaryResolver?: SandboxBinaryResolver
+  probeRunner?: SandboxCommandRunner
+}
+
+interface ClaudeSessionState {
+  handle: RuntimeSessionHandle
+  child: ChildProcess
+  queue: AsyncEventQueue<RuntimeEvent>
+  stdoutBuf: string
+  stdoutDecoder: StringDecoder
+  toolNamesById: Map<string, string>
+  startedEmitted: boolean
+  completedEmitted: boolean
+  aborted: boolean
+  disposed: boolean
+  exitedEmitted: boolean
+}
+
+export class ClaudeRuntimeAdapter implements RuntimeAdapter {
+  readonly id: string
+  private readonly defaultCommand: string
+  private readonly spawnFn: ClaudeSpawnFn
+  private readonly binaryResolver: SandboxBinaryResolver
+  private readonly probeRunner: SandboxCommandRunner | undefined
+  private readonly sessions = new Map<string, ClaudeSessionState>()
+
+  constructor(opts: ClaudeRuntimeAdapterOptions = {}) {
+    this.id = opts.id ?? 'claude'
+    this.defaultCommand = opts.defaultCommand ?? 'claude'
+    this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
+    this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
+    this.probeRunner = opts.probeRunner
+  }
+
+  async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
+    const tier: SandboxTier = input.sandboxTier ?? 'seatbelt_ro'
+    assertNoNestedSandbox('claude', tier, input.env)
+
+    const env = input.env ?? process.env
+    const claudePath = this.binaryResolver(this.defaultCommand, env)
+    const seatbeltPath =
+      this.binaryResolver('/usr/bin/sandbox-exec', env) ?? this.binaryResolver('sandbox-exec', env)
+
+    const missingDependencies: string[] = []
+    if (!claudePath) missingDependencies.push('claude')
+    if (!seatbeltPath) missingDependencies.push('sandbox-exec')
+
+    if (input.skipCanary) {
+      return {
+        available: missingDependencies.length === 0,
+        missingDependencies,
+        canaryPassed: missingDependencies.length === 0,
+        canaryDetail: 'Canary skipped by caller',
+        supportedTiers: ['seatbelt_ro', 'seatbelt_rw'],
+      }
+    }
+
+    const canary = await runDeterministicCanaryProbe({
+      runtimeId: 'claude',
+      sandboxTier: tier,
+      command: this.defaultCommand,
+      cwd: input.cwd,
+      workBrainDir: input.workBrainDir,
+      homeDir: input.homeDir,
+      env,
+      runner: this.probeRunner,
+      binaryResolver: this.binaryResolver,
+    })
+
+    return {
+      available: canary.passed,
+      missingDependencies: canary.missingDependencies,
+      canaryPassed: canary.passed,
+      canaryDetail: canary.detail,
+      supportedTiers: ['seatbelt_ro', 'seatbelt_rw'],
+    }
+  }
+
+  async start(input: RuntimeStartInput): Promise<RuntimeSessionHandle> {
+    const spec = buildClaudeSandboxSpec({
+      command: input.command ?? this.defaultCommand,
+      cwd: input.worktreePath ?? input.cwd,
+      sandboxTier: input.sandboxTier,
+      workBrainDir: input.workBrainDir,
+      homeDir: input.homeDir,
+      model: input.model,
+      nativeSessionId: input.nativeSessionId,
+      systemPrompt: input.systemPrompt,
+      maxSensitivity: input.maxSensitivity,
+      extraReadAllowlist: input.extraReadAllowlist,
+      extraArgs: [...(input.commandArgs ?? []), ...(input.extraArgs ?? [])],
+      envAllowlist: input.envAllowlist,
+      baseEnv: input.baseEnv,
+    })
+
+    if (!input.skipCanary) {
+      await assertDeterministicCanaryProbe({
+        runtimeId: 'claude',
+        sandboxTier: input.sandboxTier,
+        command: spec.command,
+        cwd: input.cwd,
+        workBrainDir: input.workBrainDir,
+        homeDir: input.homeDir,
+        env: input.baseEnv,
+        runner: this.probeRunner,
+        binaryResolver: this.binaryResolver,
+      })
+    }
+
+    // Never wrap Claude inside srt / sandbox-exec! Launch Claude binary directly with native flags & permissions.deny.
+    const cwd = resolve(input.worktreePath ?? input.cwd)
+    const child = this.spawnFn(spec.command, spec.args, {
+      cwd,
+      env: spec.env,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    const pid = child.pid
+    const pgid = pid
+
+    const handle: RuntimeSessionHandle = {
+      sessionId: input.sessionId,
+      runId: input.runId,
+      runtimeId: this.id,
+      pid,
+      pgid,
+      nativeSessionId: input.nativeSessionId,
+      sandboxTier: input.sandboxTier,
+      worktreePath: input.worktreePath,
+    }
+
+    const state: ClaudeSessionState = {
+      handle,
+      child,
+      queue: new AsyncEventQueue<RuntimeEvent>(),
+      stdoutBuf: '',
+      stdoutDecoder: new StringDecoder('utf8'),
+      toolNamesById: new Map(),
+      startedEmitted: false,
+      completedEmitted: false,
+      aborted: false,
+      disposed: false,
+      exitedEmitted: false,
+    }
+    this.sessions.set(input.sessionId, state)
+
+    child.stdin?.on('error', () => {
+      // ignore EPIPE
+    })
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      state.stdoutBuf += typeof chunk === 'string' ? chunk : state.stdoutDecoder.write(chunk)
+      let nl: number
+      while ((nl = state.stdoutBuf.indexOf('\n')) !== -1) {
+        const line = state.stdoutBuf.slice(0, nl).trim()
+        state.stdoutBuf = state.stdoutBuf.slice(nl + 1)
+        if (line) {
+          this.handleStreamJsonLine(state, line)
+        }
+      }
+    })
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = (typeof chunk === 'string' ? chunk : chunk.toString('utf8')).trim()
+      if (text && !state.disposed) {
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          code: 'stderr',
+          message: text.slice(0, 2000),
+          fatal: false,
+        })
+      }
+    })
+
+    child.on('error', (err) => {
+      state.queue.push({
+        type: 'error',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts: new Date().toISOString(),
+        code: 'spawn_error',
+        message: err.message,
+        fatal: true,
+      })
+    })
+
+    child.on('close', (code, signal) => {
+      if (!state.exitedEmitted) {
+        state.exitedEmitted = true
+        state.queue.push({
+          type: 'exited',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          exitCode: code,
+          signal,
+        })
+      }
+      state.queue.close()
+    })
+
+    state.startedEmitted = true
+    state.queue.push({
+      type: 'started',
+      sessionId: handle.sessionId,
+      runId: handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      pid,
+      pgid,
+      nativeSessionId: handle.nativeSessionId,
+    })
+
+    this.writeStreamJsonUserMessage(state, input.prompt)
+
+    return handle
+  }
+
+  async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state || state.disposed) {
+      throw new Error(`Claude session not active: ${handle.sessionId}`)
+    }
+    const prefix =
+      input.action === 'conclude_now'
+        ? '[CONCLUDE NOW] '
+        : input.action === 'rethink'
+          ? '[RETHINK] '
+          : ''
+    this.writeStreamJsonUserMessage(state, `${prefix}${input.message}`)
+    state.queue.push({
+      type: 'steered',
+      sessionId: handle.sessionId,
+      runId: handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      message: input.message,
+    })
+  }
+
+  events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state) {
+      const empty = new AsyncEventQueue<RuntimeEvent>(1)
+      empty.close()
+      return empty
+    }
+    return state.queue
+  }
+
+  async abort(handle: RuntimeSessionHandle, reason = 'aborted'): Promise<void> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state || state.aborted || state.disposed) return
+    state.aborted = true
+
+    state.queue.push({
+      type: 'aborted',
+      sessionId: handle.sessionId,
+      runId: handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      reason,
+    })
+
+    try {
+      state.child.stdin?.end()
+    } catch {
+      // ignore
+    }
+    await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 150 })
+  }
+
+  async dispose(handle: RuntimeSessionHandle): Promise<void> {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state) return
+    state.disposed = true
+    this.sessions.delete(handle.sessionId)
+    try {
+      state.child.stdin?.end()
+    } catch {
+      // ignore
+    }
+    await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 200 })
+    state.queue.close()
+  }
+
+  private writeStreamJsonUserMessage(state: ClaudeSessionState, text: string): void {
+    const stdin = state.child.stdin
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      throw new Error('Claude stream-json stdin is not writable')
+    }
+    const payload = {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: text,
+      },
+    }
+    stdin.write(`${JSON.stringify(payload)}\n`)
+  }
+
+  private handleStreamJsonLine(state: ClaudeSessionState, line: string): void {
+    let msg: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      msg = parsed as Record<string, unknown>
+    } catch {
+      return
+    }
+
+    const { handle } = state
+    const ts = new Date().toISOString()
+
+    if (typeof msg.session_id === 'string' && msg.session_id && !handle.nativeSessionId) {
+      handle.nativeSessionId = msg.session_id
+    }
+
+    const msgType = String(msg.type ?? '')
+
+    if (msgType === 'system' && msg.subtype === 'init') {
+      if (typeof msg.session_id === 'string' && msg.session_id) {
+        handle.nativeSessionId = msg.session_id
+      }
+      return
+    }
+
+    if (msgType === 'stream_event') {
+      const ev =
+        msg.event && typeof msg.event === 'object'
+          ? (msg.event as Record<string, unknown>)
+          : null
+      if (ev?.type === 'content_block_delta') {
+        const delta =
+          ev.delta && typeof ev.delta === 'object'
+            ? (ev.delta as Record<string, unknown>)
+            : null
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+          state.queue.push({
+            type: 'delta',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            text: delta.text,
+            channel: 'output',
+          })
+        } else if (
+          delta?.type === 'thinking_delta' &&
+          typeof delta.thinking === 'string' &&
+          delta.thinking
+        ) {
+          state.queue.push({
+            type: 'delta',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            text: delta.thinking,
+            channel: 'reasoning',
+          })
+        }
+      }
+      return
+    }
+
+    if (msgType === 'assistant') {
+      const messageObj =
+        msg.message && typeof msg.message === 'object'
+          ? (msg.message as Record<string, unknown>)
+          : null
+      const content = Array.isArray(messageObj?.content) ? messageObj.content : []
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue
+        const b = block as Record<string, unknown>
+        if (b.type === 'text' && typeof b.text === 'string' && b.text) {
+          state.queue.push({
+            type: 'delta',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            text: b.text,
+            channel: 'output',
+          })
+        } else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking) {
+          state.queue.push({
+            type: 'delta',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            text: b.thinking,
+            channel: 'reasoning',
+          })
+        } else if (b.type === 'tool_use') {
+          const toolName = String(b.name ?? 'tool')
+          const callId = typeof b.id === 'string' ? b.id : undefined
+          if (callId) state.toolNamesById.set(callId, toolName)
+          state.queue.push({
+            type: 'tool_call',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            toolName,
+            callId,
+            input: b.input,
+          })
+        }
+      }
+      return
+    }
+
+    if (msgType === 'user') {
+      const messageObj =
+        msg.message && typeof msg.message === 'object'
+          ? (msg.message as Record<string, unknown>)
+          : null
+      const content = Array.isArray(messageObj?.content) ? messageObj.content : []
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue
+        const b = block as Record<string, unknown>
+        if (b.type === 'tool_result') {
+          const callId = typeof b.tool_use_id === 'string' ? b.tool_use_id : undefined
+          const toolName = (callId && state.toolNamesById.get(callId)) || 'tool'
+          state.queue.push({
+            type: 'tool_result',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts,
+            toolName,
+            callId,
+            output: b.content,
+            isError: b.is_error === true,
+          })
+        }
+      }
+      return
+    }
+
+    if (msgType === 'result') {
+      if (typeof msg.session_id === 'string' && msg.session_id) {
+        handle.nativeSessionId = msg.session_id
+      }
+      if (msg.is_error === true) {
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          code: typeof msg.subtype === 'string' ? msg.subtype : 'claude_error',
+          message: typeof msg.result === 'string' ? msg.result : 'Claude turn failed',
+          fatal: false,
+        })
+      } else if (!state.aborted && !state.disposed) {
+        state.completedEmitted = true
+        state.queue.push({
+          type: 'completed',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts,
+          text: typeof msg.result === 'string' ? msg.result : undefined,
+          nativeSessionId: handle.nativeSessionId,
+        })
+      }
+    }
+  }
+}
