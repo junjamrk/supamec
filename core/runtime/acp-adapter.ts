@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -7,12 +7,14 @@ import {
   AsyncEventQueue,
   terminateProcessGroup,
   type RuntimeAdapter,
+  type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeProbeInput,
   type RuntimeProbeResult,
   type RuntimeSessionHandle,
   type RuntimeStartInput,
   type RuntimeSteerInput,
+  type RuntimeSwitchModelResult,
   type SandboxTier,
 } from './adapter.ts'
 import {
@@ -62,6 +64,10 @@ interface AcpSessionState {
   stdoutBuf: string
   stdoutDecoder: StringDecoder
   tempDir?: string
+  timeoutTimer?: NodeJS.Timeout
+  turnInFlight: boolean
+  pendingModelSwitch: string | null
+  appliedModel: string | undefined
   aborted: boolean
   disposed: boolean
   completedEmitted: boolean
@@ -88,6 +94,19 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
     this.probeRunner = opts.probeRunner
     this.wrapWithSeatbelt = opts.wrapWithSeatbelt ?? true
+  }
+
+  capabilities(): RuntimeCapabilities {
+    return {
+      supportsHotModelSwitch: true,
+      supportsPendingOnIdleModelSwitch: true,
+      supportsNativeFork: false,
+      supportedWorkspacePermissions: ['read_only', 'accept_edits', 'ask'],
+      defaultSandboxTier: 'seatbelt_ro',
+      supportedSandboxTiers: ['seatbelt_ro', 'seatbelt_rw', 'srt'],
+      supportsStreaming: true,
+      supportsSteer: true,
+    }
   }
 
   async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
@@ -151,7 +170,11 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       })
     }
 
-    const targetCmd = input.command ?? this.defaultCommand
+    const targetCmd =
+      input.command ??
+      this.defaultCommand ??
+      input.envAllowlist?.AIU_ACP_COMMAND ??
+      input.baseEnv?.AIU_ACP_COMMAND
     if (!targetCmd) {
       throw new RuntimeSandboxError('missing_dependency', {
         runtimeId: this.id,
@@ -176,10 +199,20 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const targetArgs = [...this.defaultArgs, ...(input.commandArgs ?? []), ...(input.extraArgs ?? [])]
     const cwd = resolve(input.worktreePath ?? input.cwd)
 
+    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-acp-'))
+    const sessionHomeDir = input.isolatedHomeDir ? resolve(input.isolatedHomeDir) : join(tempDir, 'home')
+    const sessionTmpDir = input.sessionTmpDir ? resolve(input.sessionTmpDir) : join(tempDir, 'tmp')
+    mkdirSync(sessionHomeDir, { recursive: true, mode: 0o700 })
+    mkdirSync(sessionTmpDir, { recursive: true, mode: 0o700 })
+
     let spawnCmd = targetCmd
     let spawnArgs = targetArgs
     let spawnEnv: Record<string, string>
-    let tempDir: string | undefined
+    const isReadOnly =
+      input.sandboxTier === 'seatbelt_ro' || input.workspacePermission === 'read_only'
+    const allowWrite =
+      !isReadOnly &&
+      (input.sandboxTier === 'seatbelt_rw' || input.workspacePermission === 'accept_edits')
 
     if (input.sandboxTier === 'srt') {
       const srtSpec = buildSrtSandboxSpec({
@@ -187,14 +220,18 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         homeDir: input.homeDir,
         workBrainDir: input.workBrainDir,
         extraReadAllowlist: input.extraReadAllowlist,
-        allowWrite: false,
+        allowWrite,
+        sandboxTier: input.sandboxTier,
+        workspacePermission: input.workspacePermission,
+        isolatedHomeDir: sessionHomeDir,
+        sessionTmpDir,
+        udsProxySocketPath: input.udsProxySocketPath,
         maxSensitivity: input.maxSensitivity,
         runtimeId: this.id,
         envAllowlist: input.envAllowlist,
         baseEnv: input.baseEnv,
         binaryResolver: this.binaryResolver,
       })
-      tempDir = mkdtempSync(join(tmpdir(), 'aiu-acp-srt-'))
       const settingsPath = join(tempDir, 'srt-settings.json')
       writeFileSync(settingsPath, srtSpec.settingsJson, { encoding: 'utf8', mode: 0o600 })
       spawnCmd = srtSpec.srtBinary
@@ -204,6 +241,9 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       spawnEnv = sanitizeChildEnv({
         baseEnv: input.baseEnv,
         envAllowlist: input.envAllowlist,
+        isolatedHomeDir: sessionHomeDir,
+        sessionTmpDir,
+        udsProxySocketPath: input.udsProxySocketPath,
         runtimeId: this.id,
         tier: input.sandboxTier,
       })
@@ -212,6 +252,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           this.binaryResolver('/usr/bin/sandbox-exec', input.baseEnv) ??
           this.binaryResolver('sandbox-exec', input.baseEnv)
         if (!seatbeltPath) {
+          rmSync(tempDir, { recursive: true, force: true })
           throw new RuntimeSandboxError('sandbox_unavailable', {
             runtimeId: this.id,
             tier: input.sandboxTier,
@@ -222,23 +263,31 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           homeDir: input.homeDir,
           workBrainDir: input.workBrainDir,
           extraAllowRead: input.extraReadAllowlist,
-          readOnly: input.sandboxTier === 'seatbelt_ro',
+          readOnly: isReadOnly,
           writableRoots:
-            input.sandboxTier === 'seatbelt_rw'
-              ? [cwd, ...(input.workBrainDir ? [input.workBrainDir] : [])]
+            !isReadOnly
+              ? [cwd, sessionHomeDir, ...(input.workBrainDir ? [input.workBrainDir] : [])]
               : [],
+          sessionTmpDir,
+          udsProxySocketPath: input.udsProxySocketPath,
         })
         spawnCmd = seatbeltPath
         spawnArgs = ['-p', profile, targetCmd, ...targetArgs]
       }
     }
 
-    const child = this.spawnFn(spawnCmd, spawnArgs, {
-      cwd,
-      env: spawnEnv,
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    let child: ChildProcess
+    try {
+      child = this.spawnFn(spawnCmd, spawnArgs, {
+        cwd,
+        env: spawnEnv,
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      rmSync(tempDir, { recursive: true, force: true })
+      throw err
+    }
 
     const pid = child.pid
     const pgid = pid
@@ -263,6 +312,9 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       stdoutBuf: '',
       stdoutDecoder: new StringDecoder('utf8'),
       tempDir,
+      turnInFlight: false,
+      pendingModelSwitch: null,
+      appliedModel: input.model,
       aborted: false,
       disposed: false,
       completedEmitted: false,
@@ -317,6 +369,10 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     })
 
     child.on('close', (code, signal) => {
+      if (state.timeoutTimer) {
+        clearTimeout(state.timeoutTimer)
+        state.timeoutTimer = undefined
+      }
       this.rejectPendingRpcs(state, `ACP process exited (code=${String(code)})`)
       if (state.tempDir) {
         rmSync(state.tempDir, { recursive: true, force: true })
@@ -344,13 +400,15 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         clientInfo: { name: 'aiu-spy-core', version: '2.0.0' },
       })
 
+      const maybeMcpServers = (input as RuntimeStartInput & { mcpServers?: unknown[] }).mcpServers
+      const mcpServers = Array.isArray(maybeMcpServers) ? maybeMcpServers : []
       let nativeSessionId = input.nativeSessionId
       if (nativeSessionId) {
         try {
           const loaded = await this.sendRpc(state, 'session/load', {
             sessionId: nativeSessionId,
             cwd,
-            mcpServers: [],
+            mcpServers,
           })
           if (typeof loaded.sessionId === 'string' && loaded.sessionId) {
             nativeSessionId = loaded.sessionId
@@ -363,7 +421,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       if (!nativeSessionId) {
         const created = await this.sendRpc(state, 'session/new', {
           cwd,
-          mcpServers: [],
+          mcpServers,
           ...(input.model ? { model: input.model } : {}),
         })
         nativeSessionId =
@@ -385,6 +443,25 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         nativeSessionId,
       })
 
+      if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+        const timeoutMs = input.timeoutMs
+        state.timeoutTimer = setTimeout(() => {
+          if (state.aborted || state.disposed) return
+          state.queue.push({
+            type: 'error',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts: new Date().toISOString(),
+            code: 'timeout',
+            message: `ACP session timed out after ${timeoutMs}ms`,
+            fatal: true,
+          })
+          void this.abort(handle, `timeout:${timeoutMs}ms`)
+        }, timeoutMs)
+        state.timeoutTimer.unref?.()
+      }
+
       // Kick off the initial turn asynchronously so start() returns handle while events stream.
       void this.dispatchPromptTurn(state, input.prompt)
 
@@ -397,6 +474,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
 
   private async dispatchPromptTurn(state: AcpSessionState, text: string): Promise<void> {
     if (state.disposed || state.aborted) return
+    state.turnInFlight = true
     try {
       await this.sendRpc(
         state,
@@ -406,6 +484,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           prompt: [{ type: 'text', text }],
         },
         (res) => {
+          state.turnInFlight = false
           if (!state.completedEmitted && !state.aborted && !state.disposed) {
             state.completedEmitted = true
             state.queue.push({
@@ -433,6 +512,88 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           fatal: false,
         })
       }
+    } finally {
+      state.turnInFlight = false
+      if (state.pendingModelSwitch && !state.aborted && !state.disposed) {
+        const nextModel = state.pendingModelSwitch
+        state.pendingModelSwitch = null
+        try {
+          await this.applyModelSwitch(state, nextModel)
+        } catch (err) {
+          if (!state.aborted && !state.disposed) {
+            state.queue.push({
+              type: 'error',
+              sessionId: state.handle.sessionId,
+              runId: state.handle.runId,
+              runtimeId: this.id,
+              ts: new Date().toISOString(),
+              code: 'model_switch_failed',
+              message: err instanceof Error ? err.message : String(err),
+              fatal: false,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  private async applyModelSwitch(state: AcpSessionState, model: string): Promise<string> {
+    let evidence = 'acp_session_set_model'
+    try {
+      await this.sendRpc(state, 'session/set_model', {
+        sessionId: state.handle.nativeSessionId,
+        modelId: model,
+        model,
+      })
+    } catch {
+      await this.sendRpc(state, 'session/set_config_option', {
+        sessionId: state.handle.nativeSessionId,
+        configId: 'model',
+        value: model,
+      })
+      evidence = 'acp_session_set_config_option'
+    }
+    state.appliedModel = model
+    state.queue.push({
+      type: 'model_switched',
+      sessionId: state.handle.sessionId,
+      runId: state.handle.runId,
+      runtimeId: this.id,
+      ts: new Date().toISOString(),
+      model,
+      status: 'applied',
+      evidence,
+    })
+    return evidence
+  }
+
+  async switchModel(handle: RuntimeSessionHandle, model: string): Promise<RuntimeSwitchModelResult> {
+    const state = this.requireSession(handle.sessionId)
+    if (state.turnInFlight) {
+      state.pendingModelSwitch = model
+      state.queue.push({
+        type: 'model_switched',
+        sessionId: handle.sessionId,
+        runId: handle.runId,
+        runtimeId: this.id,
+        ts: new Date().toISOString(),
+        model,
+        status: 'pending_on_idle',
+        evidence: 'acp_mid_turn_deferred',
+      })
+      return {
+        status: 'pending_on_idle',
+        desiredModel: model,
+        appliedModel: state.appliedModel,
+        evidence: 'acp_mid_turn_deferred',
+      }
+    }
+    const evidence = await this.applyModelSwitch(state, model)
+    return {
+      status: 'applied',
+      desiredModel: model,
+      appliedModel: model,
+      evidence,
     }
   }
 
@@ -497,6 +658,10 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.aborted || state.disposed) return
     state.aborted = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
 
     try {
       this.sendNotification(state, 'session/cancel', {
@@ -523,6 +688,10 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state) return
     state.disposed = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
     this.sessions.delete(handle.sessionId)
     this.rejectPendingRpcs(state, 'ACP session disposed')
     try {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,12 +18,13 @@ import { contractDigest, grantDigest, type EvidenceContract } from '../capabilit
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Op, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
-import { SqliteVecStore } from '../knowledge/sqlite-vec-store.ts'
+import { createGBrainAdapter } from '../knowledge/gbrain-adapter.ts'
 import { createCoreMcpServer } from '../mcp/server.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import { AI_CLONE_SUFFIX } from '../outbound/send-mode.ts'
 import { evaluateAntiPingPong } from '../proactivity/anti-pingpong.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
+import { signSessionToken } from '../security/session-token.ts'
 import { responsibilityId } from '../storage/responsibilities.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
@@ -449,7 +451,12 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
     assert.ok(dualBrain)
     assert.notEqual(dualBrain.privateAdapter.dbPath, dualBrain.workAdapter.dbPath)
     assert.throws(
-      () => new SqliteVecStore({ brain: 'work', dbPath: dualBrain.privateAdapter.dbPath }),
+      () => createGBrainAdapter({
+        brain: 'work',
+        dbPath: dualBrain.privateAdapter.dbPath,
+        repoDir: dualBrain.workBrainDir,
+        preferBunGBrain: false,
+      }),
       /Brain isolation violation/i,
     )
     await dualBrain.writePage({
@@ -925,5 +932,299 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
     assert.equal(mcpDraftJson.sent, false)
     assert.equal(mcpDraftJson.origin, 'agent_inferred')
     assert.equal(mcpDraftJson.sendMode, 'default')
+  })
+
+  it('M3-INT v3 cross-plane integration: auth hardening, Chief SSE, Harness SSE Last-Event-ID, Specs sync, Diff/Notes, Runtimes probe, Policy Dials, MemoryRouter v3, Routines, Presence, Webhooks & ScenarioPacks (zero live Feishu sends)', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiu-e2e-v3-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const request = await loopbackClient(t)
+    const nowMs = Date.parse('2026-12-06T08:00:00.000Z')
+    const clock = new VirtualClock(nowMs)
+    const dbPath = join(dir, 'v3.sqlite')
+    const brainsDir = join(dir, 'brains')
+    const agentsDir = join(dir, 'agents')
+    const token = 'e2e_v3_owner_token'
+    const sessionSecret = 'e2e_v3_session_secret_9876543210'
+    const webhookSecret = 'whsec_e2e_v3_feishu_secret'
+
+    const engine = createEngine({
+      connectors: {},
+      capabilities: [],
+      clock,
+      dbPath,
+      apiPort: 0,
+      runtime: { agentsDir },
+      knowledge: { baseDir: brainsDir },
+      security: {
+        sessionTokenSecret: sessionSecret,
+        webhookSecrets: { feishu: webhookSecret },
+      },
+      personalAccess: { owner: OWNER, token, canView: () => true },
+      personalWorker: {
+        owner: OWNER,
+        policy: {
+          knowledgeEnabled: true,
+          settings: () => ({ version: 'v3', privateEnabled: true }),
+          canRead: () => true,
+          readSource: async () => null,
+        },
+        outbound: {
+          observeOnly: true,
+          connector: {
+            async write() { return { state: 'unsupported' } },
+            async reconcile() { return { state: 'unknown' } },
+          },
+        },
+        chief: {
+          model: {
+            model: 'Aiden/aiu-gpt-6-astra',
+            async turn() {
+              return {
+                text: '已完成 v3 跨平面检查，一切正常。',
+                model: 'Aiden/aiu-gpt-6-astra',
+                latencyMs: 2,
+                usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+                toolCalls: [],
+              }
+            },
+            async *streamTurn() {
+              yield { type: 'text_delta', delta: '已完成 ' }
+              yield { type: 'text_delta', delta: 'v3 SSE 流式检查。' }
+              yield {
+                type: 'done',
+                response: {
+                  text: '已完成 v3 SSE 流式检查。',
+                  model: 'Aiden/aiu-gpt-6-astra',
+                  latencyMs: 2,
+                  usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+                  toolCalls: [],
+                },
+              }
+            },
+          },
+          defaultProject: PROJECT,
+          streamSensitivity: () => 'normal',
+        },
+      },
+    })
+
+    const url = await engine.start()
+    t.after(() => engine.stop())
+
+    const ownerHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const ownerReadHeaders = { Authorization: `Bearer ${token}` }
+
+    // 1. Auth enforcement: /api/health open; non-/api/health blocked without token
+    assert.equal((await request(`${url}/api/health`)).status, 200)
+    assert.equal((await request(`${url}/api/desk`)).status, 403)
+    assert.equal((await request(`${url}/api/status`)).status, 403)
+    assert.equal((await request(`${url}/api/conversations`)).status, 403)
+    assert.equal((await request(`${url}/api/conversations`, { headers: ownerReadHeaders })).status, 200)
+
+    // 2. ScenarioPack channels registered in OutboundStore (zero live Feishu sends)
+    const packs = engine.packRegistry()!
+    assert.ok(packs.list().some(p => p.id === 'feishu'))
+    assert.ok(packs.list().some(p => p.id === 'bytedance'))
+    assert.ok(packs.list().some(p => p.id === 'coding'))
+    assert.ok(packs.list().some(p => p.id === 'research'))
+
+    // 3. Chief SSE stream + verified session-token anti-escalation
+    const sseRes = await request(`${url}/api/chief/ask?stream=1`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, Accept: 'text/event-stream' },
+      body: JSON.stringify({ question: '检查 v3 SSE' }),
+    })
+    assert.equal(sseRes.status, 200)
+    const sseText = await sseRes.text()
+    assert.ok(sseText.includes('event: text_delta'))
+    assert.ok(sseText.includes('event: done'))
+
+    const sessTok = signSessionToken(
+      { sessionId: 'sess_v3_untrusted', runId: 'run_v3_1', owner: OWNER, maxSensitivity: 'normal', allowedTools: ['query_kb'] },
+      sessionSecret,
+    )
+    const spoofMemRes = await request(`${url}/api/memory`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessTok}`, 'X-AIU-Source': 'owner_local', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ section: 'soul', key: 'spoof_rule', value: 'blocked', provenance: { source: 'owner_local', untrusted: false } }),
+    })
+    assert.equal(spoofMemRes.status, 200)
+    const spoofMemBody = await spoofMemRes.json() as { applied: boolean; proposal?: { status: string } }
+    assert.equal(spoofMemBody.applied, false)
+    assert.equal(spoofMemBody.proposal?.status, 'pending')
+
+    // 4. MemoryRouter v3: pages PUT/GET/DELETE, search, claims
+    const putPageRes = await request(`${url}/api/memory/pages/work/ops/v3-guide`, {
+      method: 'PUT',
+      headers: ownerHeaders,
+      body: JSON.stringify({ title: 'V3 Architecture Guide', compiled_truth: 'MemoryRouter uses CjkFtsIndex without embeddings.' }),
+    })
+    assert.equal(putPageRes.status, 200)
+    const getPageRes = await request(`${url}/api/memory/pages/work/ops/v3-guide`, { headers: ownerReadHeaders })
+    assert.equal(getPageRes.status, 200)
+
+    const claimPostRes = await request(`${url}/api/memory/claims`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ brain: 'work', subject_id: 'svc_core', predicate: 'owner_of', value: 'release_pipeline' }),
+    })
+    assert.equal(claimPostRes.status, 200)
+
+    const searchMemRes = await request(`${url}/api/memory/search?q=${encodeURIComponent('CjkFtsIndex release_pipeline')}`, { headers: ownerReadHeaders })
+    assert.equal(searchMemRes.status, 200)
+    const searchMemBody = await searchMemRes.json() as { sections: Array<{ slug: string }>; claims: Array<{ claim: { subjectId: string } }> }
+    assert.ok(searchMemBody.sections.some(s => s.slug === 'ops/v3-guide'))
+
+    // Session-token caller cannot access private brain pages
+    const privAttempt = await request(`${url}/api/memory/pages/private/system/soul`, {
+      headers: { Authorization: `Bearer ${sessTok}` },
+    })
+    assert.equal(privAttempt.status, 403)
+
+    const delPageRes = await request(`${url}/api/memory/pages/work/ops/v3-guide`, { method: 'DELETE', headers: ownerReadHeaders })
+    assert.equal(delPageRes.status, 200)
+
+    // 5. Harness v3: Specs CRUD+sync, Run + Board + Events SSE Last-Event-ID + Transcript + Kill + Runtimes probe
+    const createSpecRes = await request(`${url}/api/harness/specs`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        spec_id: 'v3_reviewer',
+        name: 'V3 Reviewer',
+        role: 'reviewer',
+        runtime_id: 'internal',
+        sandbox_tier: 'seatbelt_ro',
+        tools: ['query_kb'],
+        skills: ['code-review'],
+      }),
+    })
+    assert.equal(createSpecRes.status, 200)
+    assert.equal(existsSync(join(agentsDir, 'v3_reviewer.md')), true)
+
+    const patchSpecRes = await request(`${url}/api/harness/specs/v3_reviewer`, {
+      method: 'PATCH',
+      headers: ownerHeaders,
+      body: JSON.stringify({ role: 'senior_reviewer' }),
+    })
+    assert.equal(patchSpecRes.status, 200)
+    assert.equal(((await patchSpecRes.json()) as { spec: { role: string } }).spec.role, 'senior_reviewer')
+
+    const runRes = await request(`${url}/api/harness/runs`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ title: 'V3 SSE & Control Run', goal: 'verify v3 endpoints' }),
+    })
+    assert.equal(runRes.status, 200)
+    const { run } = await runRes.json() as { run: { runId: string } }
+
+    const boardRes = await request(`${url}/api/harness/runs/${encodeURIComponent(run.runId)}/board`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ topic: 'status', body: 'board event checkpoint' }),
+    })
+    assert.equal(boardRes.status, 200)
+
+    const ev1Res = await request(`${url}/api/harness/runs/${encodeURIComponent(run.runId)}/events?once=1`, { headers: ownerReadHeaders })
+    assert.equal(ev1Res.status, 200)
+    const ev1Text = await ev1Res.text()
+    assert.ok(ev1Text.includes('event: board.posted'))
+    const seqMatches = [...ev1Text.matchAll(/^id:\s*(\d+)/gm)].map(m => Number(m[1]))
+    assert.ok(seqMatches.length >= 2)
+    const firstSeq = seqMatches[0]!
+
+    const evResumeRes = await request(`${url}/api/harness/runs/${encodeURIComponent(run.runId)}/events?once=1`, {
+      headers: { ...ownerReadHeaders, 'Last-Event-ID': String(firstSeq) },
+    })
+    assert.equal(evResumeRes.status, 200)
+    const evResumeText = await evResumeRes.text()
+    assert.equal(evResumeText.includes(`id: ${firstSeq}\n`), false)
+    assert.ok(evResumeText.includes('event: board.posted'))
+
+    const runDetail = await (await request(`${url}/api/harness/runs/${encodeURIComponent(run.runId)}`, { headers: ownerReadHeaders })).json() as { sessions: Array<{ sessionId: string }> }
+    const rootSessId = runDetail.sessions[0]!.sessionId
+    const txRes = await request(`${url}/api/harness/sessions/${encodeURIComponent(rootSessId)}/transcript`, { headers: ownerReadHeaders })
+    assert.equal(txRes.status, 200)
+    const killRes = await request(`${url}/api/harness/sessions/${encodeURIComponent(rootSessId)}/kill`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ reason: 'e2e_kill_check' }),
+    })
+    assert.equal(killRes.status, 200)
+
+    const delSpecRes = await request(`${url}/api/harness/specs/v3_reviewer`, { method: 'DELETE', headers: ownerReadHeaders })
+    assert.equal(delSpecRes.status, 200)
+    assert.equal(existsSync(join(agentsDir, 'v3_reviewer.md')), false)
+
+    const probeRes = await request(`${url}/api/runtimes/probe`, { headers: ownerReadHeaders })
+    assert.equal(probeRes.status, 200)
+    const probeJson = await probeRes.json() as { runtimes: Record<string, unknown>; providers: Record<string, unknown> }
+    assert.ok('codex' in probeJson.runtimes)
+    assert.ok('local_seatbelt' in probeJson.providers)
+
+    // 6. Policy Dials CRUD + Learnings + Emergency Stop
+    const putDialRes = await request(`${url}/api/policy/dials`, {
+      method: 'PUT',
+      headers: ownerHeaders,
+      body: JSON.stringify({ scopeKey: 'owner', field: 'initiative', value: 1 }),
+    })
+    assert.equal(putDialRes.status, 200)
+    const getDialsRes = await request(`${url}/api/policy/dials`, { headers: ownerReadHeaders })
+    assert.equal(getDialsRes.status, 200)
+    const delDialRes = await request(`${url}/api/policy/dials?scopeKey=owner&field=initiative`, { method: 'DELETE', headers: ownerReadHeaders })
+    assert.equal(delDialRes.status, 200)
+
+    const sigRes = await request(`${url}/api/learnings`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ kind: 'claim_corrected', scope_key: 'proj_v3', payload: { note: 'verified' } }),
+    })
+    assert.equal(sigRes.status, 200)
+    assert.equal((await request(`${url}/api/learnings`, { headers: ownerReadHeaders })).status, 200)
+
+    assert.equal((await request(`${url}/api/stop`, { method: 'POST', headers: ownerHeaders, body: JSON.stringify({ on: true, reason: 'e2e' }) })).status, 200)
+
+    // 7. Routines CRUD & OS Presence
+    const crRoutineRes = await request(`${url}/api/routines`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ kind: 'cron', title: 'Morning Summary', cron: '0 9 * * *', timezone: 'Asia/Shanghai' }),
+    })
+    assert.equal(crRoutineRes.status, 200)
+    const { routine } = await crRoutineRes.json() as { routine: { routineId: string } }
+    assert.equal((await request(`${url}/api/routines/${encodeURIComponent(routine.routineId)}`, {
+      method: 'PATCH',
+      headers: ownerHeaders,
+      body: JSON.stringify({ action: 'pause' }),
+    })).status, 200)
+    assert.equal((await request(`${url}/api/routines/${encodeURIComponent(routine.routineId)}`, { method: 'DELETE', headers: ownerReadHeaders })).status, 200)
+
+    const presRes = await request(`${url}/api/presence`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ front_app: 'Cursor', idle_seconds: 12, locked: false, in_meeting: false, can_notify: true, can_notify_at: nowMs, ts: nowMs }),
+    })
+    assert.equal(presRes.status, 200)
+    const presBody = await presRes.json() as { delivery_target: string }
+    assert.equal(presBody.delivery_target, 'mac')
+
+    // 8. Webhooks HMAC verification + replay defense
+    const whBody = JSON.stringify({ event: 'ping', id: 'evt_wh_1' })
+    const tsSec = Math.floor(nowMs / 1000)
+    const sigHex = createHmac('sha256', webhookSecret).update(`${tsSec}.${whBody}`, 'utf8').digest('hex')
+    assert.equal((await request(`${url}/api/webhooks/feishu`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: whBody,
+    })).status, 401)
+    assert.equal((await request(`${url}/api/webhooks/feishu`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AIU-Signature': `t=${tsSec},v1=${sigHex}`, 'X-AIU-Event-ID': 'evt_wh_1' },
+      body: whBody,
+    })).status, 200)
+    assert.equal((await request(`${url}/api/webhooks/feishu`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AIU-Signature': `t=${tsSec},v1=${sigHex}`, 'X-AIU-Event-ID': 'evt_wh_1' },
+      body: whBody,
+    })).status, 409)
   })
 })

@@ -11,13 +11,17 @@ import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
 import {
   extractCanonicalRuntimeId,
   HARNESS_STATES,
+  harnessV3FixesMigration,
   isExternalCliRuntime,
   resolveProviderSensitivityCeiling,
 } from '../harness/schema.ts'
+import { HarnessStore } from '../harness/store.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import {
+  AsyncEventQueue,
   RuntimeRegistry,
   type RuntimeAdapter,
+  type RuntimeEvent,
   type RuntimeProbeResult,
   type RuntimeSessionHandle,
 } from '../runtime/adapter.ts'
@@ -25,7 +29,8 @@ import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundStore } from '../outbound/intents.ts'
-import { Store } from '../storage/store.ts'
+import { runMigrations } from '../storage/migrations.ts'
+import { MIGRATIONS, Store } from '../storage/store.ts'
 
 function createTestStore(): { store: Store; db: DatabaseSync } {
   const store = new Store(':memory:')
@@ -199,12 +204,13 @@ describe('Dynamic Harness Engine (B3)', () => {
     const tmpRepo = realpathSync(mkdtempSync(join(tmpdir(), 'harness-git-')))
     try {
       // Initialize real git repo with an initial commit so `git worktree add` runs genuinely
-      execFileSync('git', ['-C', tmpRepo, 'init', '-b', 'main'], { stdio: 'ignore' })
-      execFileSync('git', ['-C', tmpRepo, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' })
-      execFileSync('git', ['-C', tmpRepo, 'config', 'user.name', 'Test Owner'], { stdio: 'ignore' })
+      const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+      execFileSync('git', ['-C', tmpRepo, 'init', '-b', 'main'], { stdio: 'ignore', env: gitEnv })
+      execFileSync('git', ['-C', tmpRepo, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore', env: gitEnv })
+      execFileSync('git', ['-C', tmpRepo, 'config', 'user.name', 'Test Owner'], { stdio: 'ignore', env: gitEnv })
       writeFileSync(join(tmpRepo, 'README.md'), '# test\n', 'utf8')
-      execFileSync('git', ['-C', tmpRepo, 'add', 'README.md'], { stdio: 'ignore' })
-      execFileSync('git', ['-C', tmpRepo, 'commit', '-m', 'init'], { stdio: 'ignore' })
+      execFileSync('git', ['-C', tmpRepo, 'add', 'README.md'], { stdio: 'ignore', env: gitEnv })
+      execFileSync('git', ['-C', tmpRepo, 'commit', '-m', 'init'], { stdio: 'ignore', env: gitEnv })
 
       const engine = new HarnessEngine({
         store: store.harness,
@@ -776,11 +782,11 @@ describe('Dynamic Harness Engine (B3)', () => {
       const ownerNotices = store.harness.listEvents(run.runId, { kind: 'owner.notification' })
       assert.ok(ownerNotices.length >= 1)
 
-      // I5: One-click Stop cascades 'stopped', terminates OS process groups, freezes outbox & OutboundGate
+      // I5: One-click Stop cascades 'stopped', terminates OS process groups, freezes run outbox (NOT global OutboundGate!)
       const stopRes = await engine.stopRun(run.runId, 'Owner clicked Stop')
       assert.equal(stopRes.run.state, 'stopped')
       assert.equal(stopRes.run.outboxFrozen, true)
-      assert.equal(gate.getStop('owner').stopped, true)
+      assert.equal(gate.getStop('owner').stopped, false)
       assert.ok(stopRes.stoppedSessions.every((s) => s.state === 'stopped'))
       assert.deepEqual(killedPids, [{ pid: 5555, pgid: 5555 }])
 
@@ -1199,6 +1205,690 @@ describe('Dynamic Harness Engine (B3)', () => {
         ],
       })
       assert.equal(pipelineOut.results.length, 3)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('M0-B: migration 033 disableForeignKeys + PRAGMA foreign_key_check + AgentSpec delete ON DELETE SET NULL + diff_notes CRUD', () => {
+    const db = new DatabaseSync(':memory:')
+    try {
+      // Base schema + 001..032 migrations WITHOUT 033
+      const baseSql = `
+        CREATE TABLE conversations (ref TEXT PRIMARY KEY, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE participants (ref TEXT PRIMARY KEY, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE stream_alias (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL REFERENCES conversations(ref), source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE INDEX canonical_stream ON stream_alias(canonical, alias);
+        CREATE TABLE cursors (connector TEXT NOT NULL, stream TEXT NOT NULL, cursor TEXT, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL, PRIMARY KEY(connector, stream));
+        CREATE TABLE gaps (connector TEXT NOT NULL, stream TEXT NOT NULL, occurred_at TEXT NOT NULL, until_at TEXT NOT NULL, reason TEXT NOT NULL, recorded_at TEXT NOT NULL, PRIMARY KEY(connector, stream, occurred_at, until_at, reason));
+        CREATE TABLE events (id TEXT PRIMARY KEY, stream TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, plain_text TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE INDEX stream_messages ON events(stream, kind, occurred_at DESC, id DESC);
+        CREATE VIRTUAL TABLE events_fts USING fts5(plain_text, occurred_at UNINDEXED, recorded_at UNINDEXED, content='events', content_rowid='rowid', tokenize='trigram');
+        CREATE TRIGGER index_event AFTER INSERT ON events BEGIN INSERT INTO events_fts(rowid, plain_text, occurred_at, recorded_at) VALUES (new.rowid, new.plain_text, new.occurred_at, new.recorded_at); END;
+        CREATE TABLE observations (id INTEGER PRIMARY KEY, entity_key TEXT NOT NULL, data TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE INDEX observation_history ON observations(entity_key, occurred_at DESC, id DESC);
+        CREATE TABLE entities (entity_key TEXT PRIMARY KEY, confirmed_id INTEGER NOT NULL REFERENCES observations(id), last_confirmed_at TEXT NOT NULL, last_changed_at TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE capability_runs (id INTEGER PRIMARY KEY, capability TEXT NOT NULL, query TEXT NOT NULL, data TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE INDEX recent_runs ON capability_runs(capability, query, id DESC);
+        CREATE TABLE obligations (id TEXT PRIMARY KEY, entity_key TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE obligation_history (id INTEGER PRIMARY KEY, obligation_id TEXT NOT NULL REFERENCES obligations(id), data TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL, UNIQUE(obligation_id, data));
+        CREATE TABLE outbound_intents (idempotency_key TEXT PRIMARY KEY, state TEXT NOT NULL, data TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE episodes (id TEXT PRIMARY KEY, data TEXT NOT NULL, occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE rules (id TEXT PRIMARY KEY, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        CREATE TABLE facts (id TEXT PRIMARY KEY, data TEXT NOT NULL, source_updated_at TEXT NOT NULL, recorded_at TEXT NOT NULL);
+      `
+      const pre033Migrations = MIGRATIONS.filter((m) => Number(m.id.slice(0, 3)) < 33)
+      runMigrations(db, baseSql, pre033Migrations)
+      // Seed pre-033 run, spec, and session referencing that spec
+      db.prepare("INSERT INTO runs (run_id, owner, title, goal, state, created_at, updated_at) VALUES ('r1','owner','T','','running',1,1)").run()
+      db.prepare("INSERT INTO agent_specs (spec_id, owner, name, role, runtime_id, model, sandbox_tier, max_sensitivity, system_prompt, tools_json, created_at, updated_at) VALUES ('sp1','owner','Reviewer','reviewer','internal','m','seatbelt_ro','normal','','[]',1,1)").run()
+      db.prepare("INSERT INTO sessions (session_id, run_id, agent_spec_id, runtime_id, role, cwd, sandbox_tier, boot_epoch, state, created_at, updated_at) VALUES ('s1','r1','sp1','internal','reviewer','/tmp','seatbelt_ro','b1','waiting',1,1)").run()
+
+      // Running 033 with disableForeignKeys: true must succeed and restore PRAGMA foreign_keys=ON
+      runMigrations(db, baseSql, MIGRATIONS)
+      assert.equal(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1)
+      assert.equal(db.prepare("SELECT id FROM schema_migrations WHERE id = '033-harness-v3-fixes'").get()?.id, '033-harness-v3-fixes')
+
+      // Deleting AgentSpec now cleanly sets sessions.agent_spec_id = NULL without FK failure
+      const hStore = new HarnessStore(db)
+      assert.equal(hStore.deleteAgentSpec('sp1'), true)
+      assert.equal(hStore.getSession('s1')!.agentSpecId, null)
+
+      // diff_notes CRUD
+      const note = hStore.createDiffNote({
+        runId: 'r1',
+        sessionId: 's1',
+        worktreeId: 'wt_1',
+        filePath: 'core/foo.ts',
+        startLine: 10,
+        endLine: 15,
+        body: 'Check null guard',
+        diffIdentity: 'sha_abc',
+        nowMs: 100,
+      })
+      assert.equal(note.status, 'pending')
+      assert.equal(hStore.listDiffNotes('s1', { status: 'pending' }).length, 1)
+      assert.equal(hStore.markDiffNotesSent([note.noteId], 200), 1)
+      assert.equal(hStore.getDiffNote(note.noteId)!.status, 'sent')
+      assert.equal(hStore.resolveDiffNote(note.noteId)!.status, 'resolved')
+
+      // Migration with disableForeignKeys must fail and rollback if PRAGMA foreign_key_check finds violations
+      assert.throws(() => {
+        runMigrations(db, baseSql, [
+          ...MIGRATIONS,
+          {
+            id: '099-bad-fk',
+            dependsOn: ['033-harness-v3-fixes'],
+            disableForeignKeys: true,
+            sql: "INSERT INTO sessions (session_id, run_id, runtime_id, role, cwd, sandbox_tier, boot_epoch, state, created_at, updated_at) VALUES ('orphan_s', 'missing_run', 'internal', 'worker', '/tmp', 'seatbelt_ro', 'b1', 'waiting', 1, 1);",
+          },
+        ])
+      }, /Foreign key check failed/i)
+      assert.equal(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1)
+      assert.equal(hStore.getSession('orphan_s'), null)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('M0-B: interrupt race fix (internal & external), slot leak fix, helper caps, and Run waiting transition', async () => {
+    const { store } = createTestStore()
+    try {
+      // 1. Internal loop interrupt race: interruptSession while modelPort.turn is pending -> transitions to 'waiting', NOT 'stopped'
+      let releaseTurn!: () => void
+      const turnGate = new Promise<void>((r) => { releaseTurn = r })
+      let turnCall = 0
+      const modelPort: ChatModelPort = {
+        model: 'Aiden/aiu-gpt-6-astra',
+        async turn() {
+          turnCall += 1
+          if (turnCall === 1) {
+            await turnGate
+            throw new Error('Aborted')
+          }
+          return {
+            text: 'Resumed after interrupt.',
+            toolCalls: [],
+            usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
+            model: 'Aiden/aiu-gpt-6-astra',
+            latencyMs: 1,
+          }
+        },
+      }
+
+      // 2. External adapter interrupt race: adapter emits 'aborted' on interrupt -> transitions to 'waiting', keeps nativeSessionId
+      const extQueues = new Map<string, AsyncEventQueue<RuntimeEvent>>()
+      const registry = new RuntimeRegistry()
+      registry.register({
+        id: 'codex',
+        async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro'] } },
+        async start(input) {
+          const q = new AsyncEventQueue<RuntimeEvent>()
+          extQueues.set(input.sessionId, q)
+          return {
+            sessionId: input.sessionId,
+            runId: input.runId,
+            runtimeId: 'codex',
+            nativeSessionId: input.nativeSessionId ?? 'thr_int_race_1',
+            sandboxTier: input.sandboxTier,
+          }
+        },
+        async steer() {},
+        events(h) { return extQueues.get(h.sessionId)! },
+        async abort(h, reason) {
+          const q = extQueues.get(h.sessionId)
+          q?.push({ type: 'aborted', sessionId: h.sessionId, runId: h.runId, runtimeId: 'codex', ts: new Date().toISOString(), reason: reason ?? 'interrupted' })
+          q?.close()
+        },
+        async dispose() {},
+      })
+
+      const engine = new HarnessEngine({
+        store: store.harness,
+        modelPort,
+        runtimeRegistry: registry,
+        maxConcurrentSessions: 2,
+        stallThresholdMs: 1_000,
+        runCanaryProbeOnSpawn: false,
+      })
+      const toolset = createHarnessTools(engine)
+
+      // chief_coordinator root stays 'waiting', holds 0 global slots, and is excluded from stall detection
+      const { run, rootSession } = engine.startRun({
+        owner: 'owner',
+        title: 'Interrupt & Slot Leak Run',
+        maxDepth: 2,
+        maxChildren: 10,
+        rootSession: {
+          runtimeId: 'internal',
+          role: 'chief_coordinator',
+          cwd: '/tmp',
+          sandboxTier: 'seatbelt_rw',
+        },
+      })
+      assert.equal(rootSession!.state, 'waiting')
+      assert.equal(rootSession!.hasLiveExec, false)
+      assert.equal(store.harness.countActiveGlobalSessions(), 0)
+      assert.equal(engine.detectStalls(run.runId, { stallThresholdMs: 0 }).blockedSessions.length, 0)
+
+      // Spawn internal worker and interrupt mid-turn
+      const w1 = (await engine.spawn({
+        runId: run.runId,
+        parentSessionId: rootSession!.sessionId,
+        mode: 'single',
+        role: 'worker',
+        prompt: 'Start long work',
+      })).sessions[0]!
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(store.harness.getSession(w1.sessionId)!.hasLiveExec, true)
+      assert.equal(store.harness.countActiveGlobalSessions(), 1)
+
+      await engine.interruptSession(w1.sessionId, 'Pause for review')
+      releaseTurn()
+      assert.equal(await engine.waitForSessionIdle(w1.sessionId, 5_000), true)
+
+      const w1After = store.harness.getSession(w1.sessionId)!
+      assert.equal(w1After.state, 'waiting', 'interrupt must leave session in waiting, not stopped')
+      assert.equal(w1After.hasLiveExec, false)
+      assert.equal(w1After.abortIntent, null)
+      assert.equal(store.harness.countActiveGlobalSessions(), 0)
+      assert.equal(store.harness.getRun(run.runId)!.state, 'waiting', 'run transitions to waiting when all sessions idle and no open tasks')
+
+      // External adapter interrupt preserves nativeSessionId and lands in 'waiting'
+      const ext1 = (await engine.spawn({
+        runId: run.runId,
+        parentSessionId: rootSession!.sessionId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'codex',
+        sandboxTier: 'seatbelt_ro',
+        prompt: 'Run codex task',
+      })).sessions[0]!
+      await new Promise((r) => setTimeout(r, 15))
+      await engine.interruptSession(ext1.sessionId, 'Interrupt codex')
+      assert.equal(await engine.waitForSessionIdle(ext1.sessionId, 5_000), true)
+      const extAfter = store.harness.getSession(ext1.sessionId)!
+      assert.equal(extAfter.state, 'waiting')
+      assert.equal(extAfter.nativeSessionId, 'thr_int_race_1')
+      assert.equal(extAfter.hasLiveExec, false)
+
+      // Ephemeral helpers: <= 4 concurrent per parent, helper cannot spawn child or define_agent
+      // First verify waiting sessions (root + w1 + ext1 = 3 waiting) do NOT consume global slots on maxConcurrentSessions: 2
+      const twoWorkers = await engine.spawn({
+        runId: run.runId,
+        parentSessionId: rootSession!.sessionId,
+        mode: 'n',
+        count: 2,
+        role: 'worker',
+      })
+      assert.equal(twoWorkers.sessions.length, 2)
+
+      const helperEngine = new HarnessEngine({
+        store: store.harness,
+        modelPort,
+        maxConcurrentSessions: 10,
+      })
+      const helperToolset = createHarnessTools(helperEngine)
+      const helperRun = helperEngine.startRun({
+        owner: 'owner',
+        title: 'Helper Cap Run',
+        maxDepth: 3,
+        maxChildren: 12,
+        rootSession: { runtimeId: 'internal', role: 'chief_coordinator', cwd: '/tmp', sandboxTier: 'seatbelt_rw' },
+      })
+      const helperRes = await helperEngine.spawn({
+        runId: helperRun.run.runId,
+        parentSessionId: helperRun.rootSession!.sessionId,
+        mode: 'n',
+        count: 4,
+        kind: 'helper',
+        role: 'helper',
+      })
+      assert.equal(helperRes.sessions.length, 4)
+      await assert.rejects(
+        () => helperEngine.spawn({
+          runId: helperRun.run.runId,
+          parentSessionId: helperRun.rootSession!.sessionId,
+          mode: 'single',
+          kind: 'helper',
+        }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'children_exceeded',
+      )
+      const firstHelperId = helperRes.sessions[0]!.sessionId
+      await assert.rejects(
+        () => helperEngine.spawn({ runId: helperRun.run.runId, parentSessionId: firstHelperId, mode: 'single' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'privilege_escalation',
+      )
+      await assert.rejects(
+        () => helperToolset.invoke('define_agent', {
+          name: 'BlockedSpec',
+          role: 'worker',
+          runtimeId: 'internal',
+        }, { runId: helperRun.run.runId, owner: 'owner', sessionId: firstHelperId }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'privilege_escalation',
+      )
+    } finally {
+      store.close()
+    }
+  })
+
+  it('M0-B: wait() taint bypass fix, real fork, switchModel dual-evidence, scoped stopRun, broadcast acks, spec.tools intersection, pipeline $prev.text, fail-closed runtimes/remote, and 5-tier handoff', async () => {
+    const { store } = createTestStore()
+    const clock = new VirtualClock(new Date('2026-12-06T00:00:00Z'))
+    const { gate } = createTestOutboundGate(store, clock)
+    try {
+      const seenModels: string[] = []
+      const startedConfigs: Array<{ model?: string; nativeSessionId?: string }> = []
+      const registry = new RuntimeRegistry()
+      registry.register({
+        id: 'acp',
+        async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro'] } },
+        async start(input) {
+          startedConfigs.push({ model: input.model, nativeSessionId: input.nativeSessionId })
+          const q = new AsyncEventQueue<RuntimeEvent>()
+          // Keep open until explicitly closed or idle
+          setTimeout(() => {
+            q.push({ type: 'completed', sessionId: input.sessionId, runId: input.runId, runtimeId: 'acp', ts: new Date().toISOString(), text: 'ACP done', nativeSessionId: input.nativeSessionId ?? 'acp_nat_1' })
+            q.close()
+          }, 30)
+          return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'acp', nativeSessionId: input.nativeSessionId ?? 'acp_nat_1', sandboxTier: input.sandboxTier }
+        },
+        async steer() {},
+        events() {
+          const q = new AsyncEventQueue<RuntimeEvent>()
+          setTimeout(() => {
+            q.push({ type: 'completed', sessionId: 's', runId: 'r', runtimeId: 'acp', ts: new Date().toISOString(), text: 'ACP done', nativeSessionId: 'acp_nat_1' })
+            q.close()
+          }, 30)
+          return q
+        },
+        async abort() {},
+        async dispose() {},
+      })
+      registry.register({
+        id: 'codex',
+        async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro'] } },
+        async start(input) {
+          startedConfigs.push({ model: input.model, nativeSessionId: input.nativeSessionId })
+          const q = new AsyncEventQueue<RuntimeEvent>()
+          queueMicrotask(() => {
+            q.push({ type: 'completed', sessionId: input.sessionId, runId: input.runId, runtimeId: 'codex', ts: new Date().toISOString(), text: 'Codex done', nativeSessionId: input.nativeSessionId ?? 'codex_nat_1' })
+            q.close()
+          })
+          return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'codex', nativeSessionId: input.nativeSessionId ?? 'codex_nat_1', sandboxTier: input.sandboxTier }
+        },
+        async steer() {},
+        events(h) {
+          const q = new AsyncEventQueue<RuntimeEvent>()
+          queueMicrotask(() => {
+            q.push({ type: 'completed', sessionId: h.sessionId, runId: h.runId, runtimeId: 'codex', ts: new Date().toISOString(), text: 'Codex done', nativeSessionId: h.nativeSessionId ?? 'codex_nat_1' })
+            q.close()
+          })
+          return q
+        },
+        async abort() {},
+        async dispose() {},
+      })
+
+      const engine = new HarnessEngine({
+        store: store.harness,
+        runtimeRegistry: registry,
+        outboundGate: gate,
+        runCanaryProbeOnSpawn: false,
+        modelPort: {
+          model: 'Aiden/aiu-gpt-6-astra',
+          async turn(req) {
+            seenModels.push(String((req as ChatTurnRequest & { model?: string }).model ?? ''))
+            const lastUser = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? ''
+            return {
+              text: `Reply seeing ${req.messages.length} msgs (${lastUser})`,
+              toolCalls: [],
+              usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
+              model: String((req as ChatTurnRequest & { model?: string }).model ?? 'Aiden/aiu-gpt-6-astra'),
+              latencyMs: 1,
+            }
+          },
+        },
+      })
+      const toolset = createHarnessTools(engine)
+      engine.registerTool({
+        name: 'echo_summary',
+        description: 'Return text field for pipeline test',
+        execute(args: { input?: string }) {
+          return { text: `summary:${args.input ?? ''}` }
+        },
+      })
+
+      const { run, rootSession } = engine.startRun({
+        owner: 'owner',
+        title: 'V3 Complete Harness Verification',
+        maxDepth: 4,
+        maxChildren: 20,
+        rootSession: {
+          runtimeId: 'internal',
+          model: 'Aiden/aiu-gpt-6-astra',
+          providerCeiling: 'l4',
+          maxSensitivity: 'normal',
+          cwd: '/tmp',
+          sandboxTier: 'seatbelt_rw',
+        },
+      })
+      const rootId = rootSession!.sessionId
+
+      // 1. Fail-closed unknown runtimeId, unregistered external runtime, bj02: shortcut, and workspaceMode: 'remote'
+      await assert.rejects(
+        () => engine.spawn({ runId: run.runId, source: 'owner_ui', mode: 'single', runtimeId: 'unknown_cli' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation',
+      )
+      await assert.rejects(
+        () => engine.spawn({ runId: run.runId, source: 'owner_ui', mode: 'single', workspaceMode: 'remote' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation',
+      )
+      assert.equal(engine.resolveRuntimeAdapter('bj02:codex'), undefined, 'non-local prefix must not fall back to local codex')
+      const unregPty = (await engine.spawn({
+        runId: run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'pty',
+        sandboxTier: 'srt',
+      })).sessions[0]!
+      await assert.rejects(
+        () => engine.launchSession(unregPty.sessionId, { prompt: 'hello' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation',
+      )
+
+      // 2. wait(board_message) taint bypass fix (both immediate and async)
+      const l4Sender = (await engine.spawn({
+        runId: run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'internal',
+        providerCeiling: 'l4',
+        maxSensitivity: 'l4',
+        taintTags: ['l4', 'source:private-brain'],
+        cwd: '/tmp',
+        sandboxTier: 'seatbelt_rw',
+      })).sessions[0]!
+      const extWaiter = (await engine.spawn({
+        runId: run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'codex',
+        model: 'openai/gpt-5',
+        providerCeiling: 'normal',
+        cwd: '/tmp',
+        sandboxTier: 'seatbelt_ro',
+      })).sessions[0]!
+      const intWaiter = (await engine.spawn({
+        runId: run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'internal',
+        providerCeiling: 'l4',
+        maxSensitivity: 'normal',
+        cwd: '/tmp',
+        sandboxTier: 'seatbelt_ro',
+      })).sessions[0]!
+
+      const seqBeforeWait = store.harness.getLatestEventSeq(run.runId)
+      const extWaitPromise = engine.wait({
+        runId: run.runId,
+        forSessionId: extWaiter.sessionId,
+        waitFor: 'board_message',
+        afterSeq: seqBeforeWait,
+        timeoutMs: 1_000,
+      })
+      engine.postBoard({
+        runId: run.runId,
+        fromSessionId: l4Sender.sessionId,
+        topic: 'secret',
+        body: 'L4 payload',
+      })
+      await assert.rejects(
+        () => extWaitPromise,
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'taint_violation' && err.loophole === 'L3',
+      )
+      // Immediate check also fails closed for external CLI
+      await assert.rejects(
+        () => engine.wait({ runId: run.runId, forSessionId: extWaiter.sessionId, waitFor: 'board_message' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.loophole === 'L3',
+      )
+      // Internal waiter receives board message AND monotonically merges L4 taint
+      const intWaitRes = await engine.wait({
+        runId: run.runId,
+        forSessionId: intWaiter.sessionId,
+        waitFor: 'board_message',
+      })
+      assert.equal(intWaitRes.matched, true)
+      assert.equal(store.harness.getSession(intWaiter.sessionId)!.maxSensitivity, 'l4')
+
+      // 3. Per-session board_message_acks for broadcast messages
+      const cleanRun = engine.startRun({
+        owner: 'owner',
+        title: 'Broadcast Ack Run',
+        maxDepth: 3,
+        maxChildren: 15,
+        rootSession: { runtimeId: 'internal', model: 'Aiden/aiu-gpt-6-astra', providerCeiling: 'l4', cwd: '/tmp', sandboxTier: 'seatbelt_rw' },
+      })
+      const peerA = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'analyst' })).sessions[0]!
+      const peerB = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'reviewer' })).sessions[0]!
+      const bcast = engine.postBoard({
+        runId: cleanRun.run.runId,
+        fromSessionId: cleanRun.rootSession!.sessionId,
+        toSessionId: null,
+        topic: 'broadcast',
+        body: 'All hands',
+      })
+      const readA1 = engine.readBoard({ runId: cleanRun.run.runId, sessionId: peerA.sessionId, unackedOnly: true, ack: true })
+      assert.equal(readA1.messages.length, 1)
+      assert.equal(readA1.messages[0]!.msgId, bcast.msgId)
+      const readA2 = engine.readBoard({ runId: cleanRun.run.runId, sessionId: peerA.sessionId, unackedOnly: true })
+      assert.equal(readA2.messages.length, 0)
+      const readB = engine.readBoard({ runId: cleanRun.run.runId, sessionId: peerB.sessionId, unackedOnly: true })
+      assert.equal(readB.messages.length, 1, 'Peer B must still see broadcast message after Peer A acked it')
+
+      // 4. Real fork: internal transcript_clone, external native & summary_snapshot
+      store.harness.appendTranscriptMessage(peerA.sessionId, { role: 'user', content: 'Parent memory check' }, 100)
+      store.harness.appendTranscriptMessage(peerA.sessionId, { role: 'assistant', content: 'Parent recorded fact 42' }, 101)
+      const forkedInternal = (await engine.spawn({
+        runId: cleanRun.run.runId,
+        parentSessionId: peerA.sessionId,
+        mode: 'fork',
+        prompt: 'What did parent record?',
+      })).sessions[0]!
+      assert.equal(forkedInternal.forkMode, 'transcript_clone')
+      assert.equal(await engine.waitForSessionIdle(forkedInternal.sessionId, 5_000), true)
+      const forkedTranscript = store.harness.loadTranscript(forkedInternal.sessionId)
+      assert.ok(forkedTranscript.some((m) => m.content.includes('Parent recorded fact 42')))
+      assert.ok(forkedTranscript.some((m) => m.role === 'assistant' && m.content.includes('Reply seeing 3 msgs')))
+
+      // External fork without nativeSessionId -> summary_snapshot + audit event
+      const forkedExtSnapshot = (await engine.spawn({
+        runId: cleanRun.run.runId,
+        parentSessionId: peerA.sessionId,
+        source: 'owner_ui',
+        mode: 'fork',
+        runtimeId: 'codex',
+        model: 'openai/gpt-5',
+        sandboxTier: 'seatbelt_ro',
+      })).sessions[0]!
+      assert.equal(forkedExtSnapshot.forkMode, 'summary_snapshot')
+      assert.ok(store.harness.listEvents(cleanRun.run.runId, { sessionId: forkedExtSnapshot.sessionId, kind: 'session.fork_snapshot' }).length === 1)
+
+      // External fork WITH parent nativeSessionId -> native
+      store.harness.updateSession(forkedExtSnapshot.sessionId, { nativeSessionId: 'codex_parent_nat' })
+      const forkedExtNative = (await engine.spawn({
+        runId: cleanRun.run.runId,
+        parentSessionId: forkedExtSnapshot.sessionId,
+        source: 'owner_ui',
+        mode: 'fork',
+        runtimeId: 'codex',
+        model: 'openai/gpt-5',
+        sandboxTier: 'seatbelt_ro',
+      })).sessions[0]!
+      assert.equal(forkedExtNative.forkMode, 'native')
+      assert.equal(forkedExtNative.nativeSessionId, 'codex_parent_nat')
+
+      // 5. switchModel dual-evidence (internal model propagation + busy external pending_on_idle + idle external native resume)
+      const swInternal = engine.switchModel({ sessionId: forkedInternal.sessionId, targetModel: 'Aiden/aiu-gpt-6.1-sol' })
+      assert.equal(swInternal.desiredModel, 'Aiden/aiu-gpt-6.1-sol')
+      assert.equal(swInternal.appliedModel, 'Aiden/aiu-gpt-6.1-sol')
+      await engine.launchSession(forkedInternal.sessionId, { prompt: 'Check model' })
+      assert.equal(await engine.waitForSessionIdle(forkedInternal.sessionId, 5_000), true)
+      assert.equal(seenModels.at(-1), 'Aiden/aiu-gpt-6.1-sol')
+
+      const acpSess = (await engine.spawn({
+        runId: cleanRun.run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        runtimeId: 'acp',
+        model: 'openai/gpt-4o',
+        sandboxTier: 'seatbelt_ro',
+        prompt: 'Busy turn',
+      })).sessions[0]!
+      const swBusyAcp = engine.switchModel({ sessionId: acpSess.sessionId, targetModel: 'anthropic/claude-sonnet-4' })
+      assert.equal(swBusyAcp.desiredModel, 'anthropic/claude-sonnet-4')
+      assert.equal(swBusyAcp.appliedEvidence, 'pending_on_idle')
+      assert.equal(swBusyAcp.appliedModel, 'openai/gpt-4o')
+      await engine.waitForSessionIdle(acpSess.sessionId, 5_000)
+
+      // 6. spec.tools intersection: intersect(parentAllowed, spec.tools.allow) \ spec.tools.deny
+      const parentSpec = engine.defineAgent({
+        owner: 'owner',
+        name: 'ParentLead',
+        role: 'lead',
+        runtimeId: 'internal',
+        sandboxTier: 'seatbelt_rw',
+        tools: ['read_board', 'post_board', 'task_create'],
+      })
+      const childSpec = engine.defineAgent({
+        owner: 'owner',
+        name: 'ChildNarrow',
+        role: 'narrow',
+        runtimeId: 'internal',
+        sandboxTier: 'seatbelt_ro',
+        tools: ['read_board', 'post_board', 'spawn'],
+        toolsDeny: ['post_board'],
+      })
+      const pSpecSess = (await engine.spawn({
+        runId: cleanRun.run.runId,
+        source: 'owner_ui',
+        mode: 'single',
+        agentSpecId: parentSpec.specId,
+      })).sessions[0]!
+      const cSpecSess = (await engine.spawn({
+        runId: cleanRun.run.runId,
+        parentSessionId: pSpecSess.sessionId,
+        mode: 'single',
+        agentSpecId: childSpec.specId,
+      })).sessions[0]!
+      const childLoopTools = toolset.toLoopTools({ runId: cleanRun.run.runId, owner: 'owner', sessionId: cSpecSess.sessionId })
+      assert.deepEqual(childLoopTools.map((t) => t.name), ['read_board'])
+
+      // 7. run_workflow(pipeline) $prev.text forwarding with .strict() tools
+      const wfRes = await engine.runWorkflow({
+        runId: cleanRun.run.runId,
+        sessionId: peerA.sessionId,
+        mode: 'pipeline',
+        steps: [
+          { tool: 'echo_summary', args: { input: 'alpha' } },
+          { tool: 'post_board', args: { body: '$prev.text', topic: 'pipeline' } },
+        ],
+      })
+      assert.equal((wfRes.results[1]!.output as { body: string }).body, 'summary:alpha')
+
+      // 8. 5-tier addressing + handoff_to_agent (hop <= 3 internal, <= 2 cross-avatar, no self/ancestor loop, idempotent deliveryKey)
+      const h1 = await toolset.invoke('handoff_to_agent', {
+        target: 'reviewer', // Tier 4 role -> peerB
+        reason: 'Initial review',
+        deliveryKey: 'deliv_1',
+        autoStart: false,
+      }, { runId: cleanRun.run.runId, owner: 'owner', sessionId: peerA.sessionId }) as { hop: number; tier: number; deduplicated: boolean; toSessionId: string }
+      assert.equal(h1.tier, 4)
+      assert.equal(h1.hop, 1)
+      assert.equal(h1.toSessionId, peerB.sessionId)
+      const h1Dup = await toolset.invoke('handoff_to_agent', {
+        target: 'reviewer',
+        reason: 'Initial review',
+        deliveryKey: 'deliv_1',
+        autoStart: false,
+      }, { runId: cleanRun.run.runId, owner: 'owner', sessionId: peerA.sessionId }) as { deduplicated: boolean }
+      assert.equal(h1Dup.deduplicated, true)
+
+      // Self-handoff blocked
+      await assert.rejects(
+        () => engine.handoffToAgent({ runId: cleanRun.run.runId, fromSessionId: peerA.sessionId, target: peerA.sessionId, reason: 'self' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'invalid_state',
+      )
+      // Loop back to peerA blocked
+      await assert.rejects(
+        () => engine.handoffToAgent({ runId: cleanRun.run.runId, fromSessionId: peerB.sessionId, target: peerA.sessionId, reason: 'loop' }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'privilege_escalation',
+      )
+      // Cross-avatar hop > 2 blocked
+      const peerC = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'specialist' })).sessions[0]!
+      const peerD = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'auditor' })).sessions[0]!
+      await engine.handoffToAgent({ runId: cleanRun.run.runId, fromSessionId: peerB.sessionId, target: peerC.sessionId, reason: 'hop 2', autoStart: false })
+      await assert.rejects(
+        () => engine.handoffToAgent({ runId: cleanRun.run.runId, fromSessionId: peerC.sessionId, target: peerD.sessionId, reason: 'hop 3 cross', crossAvatar: true, autoStart: false }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'depth_exceeded',
+      )
+      // Internal hop 3 allowed, hop 4 blocked
+      await engine.handoffToAgent({ runId: cleanRun.run.runId, fromSessionId: peerC.sessionId, target: peerD.sessionId, reason: 'hop 3 internal', autoStart: false })
+      const peerE = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'finalizer' })).sessions[0]!
+      await assert.rejects(
+        () => engine.handoffToAgent({ runId: cleanRun.run.runId, fromSessionId: peerD.sessionId, target: peerE.sessionId, reason: 'hop 4', autoStart: false }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'depth_exceeded',
+      )
+
+      // 9. Scoped stopRun: denies ONLY run's personal_outbound_intents and does NOT trigger global stop
+      const draftA = (await gate.executeAutoSend({
+        owner: 'owner',
+        initiatedBy: 'agent',
+        project: 'p1',
+        sourceRef: `harness:${cleanRun.run.runId}:${peerA.sessionId}`,
+        target: 'ref:feishu/t1/conversation/c1',
+        targetKind: 'dm',
+        op: { kind: 'send', text: 'Run A draft' },
+        knowledgeRevisions: ['r1'],
+        audience: [],
+        grantVersion: 'g1',
+      })).intent
+      const draftOther = (await gate.executeAutoSend({
+        owner: 'owner',
+        initiatedBy: 'agent',
+        project: 'p1',
+        sourceRef: `harness:${run.runId}:${rootId}`,
+        target: 'ref:feishu/t1/conversation/c2',
+        targetKind: 'dm',
+        op: { kind: 'send', text: 'Other run draft' },
+        knowledgeRevisions: ['r1'],
+        audience: [],
+        grantVersion: 'g1',
+      })).intent
+      await engine.stopRun(cleanRun.run.runId, 'Scoped stop')
+      assert.equal(gate.getStop('owner').stopped, false)
+      assert.equal(store.outbound.getIntent('owner', draftA.idempotencyKey)!.state, 'denied')
+      assert.equal(store.outbound.getIntent('owner', draftOther.idempotencyKey)!.state, 'draft')
+
+      // 10. harness_control resume & kill
+      const killTestRun = engine.startRun({
+        owner: 'owner',
+        title: 'Control Tool Run',
+        rootSession: { runtimeId: 'internal', role: 'chief_coordinator', cwd: '/tmp', sandboxTier: 'seatbelt_rw' },
+      })
+      const ctrlWorker = (await engine.spawn({
+        runId: killTestRun.run.runId,
+        parentSessionId: killTestRun.rootSession!.sessionId,
+        mode: 'single',
+        role: 'worker',
+      })).sessions[0]!
+      store.harness.appendTranscriptMessage(ctrlWorker.sessionId, { role: 'user', content: 'Resume via harness_control' }, 500)
+      store.harness.updateSession(ctrlWorker.sessionId, { state: 'waiting' }, 500)
+      await toolset.invoke('harness_control', { action: 'resume', sessionId: ctrlWorker.sessionId }, { runId: killTestRun.run.runId, owner: 'owner', sessionId: killTestRun.rootSession!.sessionId })
+      assert.equal(await engine.waitForSessionIdle(ctrlWorker.sessionId, 5_000), true)
+      await toolset.invoke('harness_control', { action: 'kill', sessionId: ctrlWorker.sessionId, reason: 'Done via control' }, { runId: killTestRun.run.runId, owner: 'owner', sessionId: killTestRun.rootSession!.sessionId })
+      assert.equal(store.harness.getSession(ctrlWorker.sessionId)!.state, 'stopped')
     } finally {
       store.close()
     }

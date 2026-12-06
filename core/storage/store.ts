@@ -46,16 +46,19 @@ import { BriefingStore,briefingMigration } from '../notifications/briefings.ts'
 import { ChatLinks,chatLinksMigration } from './chat-links.ts'
 import { chatActionsMigration } from './chat-actions-migration.ts'
 import { ChatQueue, chatMigration } from './chat-intake.ts'
-import { OutboundStore, outboundMigration, outboundV2Migration } from '../outbound/intents.ts'
+import { OutboundStore, outboundMigration, outboundV2Migration, policyAndChannelsMigration } from '../outbound/intents.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundEchoRegistry } from '../outbound/echo.ts'
 import { SendModeStore } from '../outbound/send-mode.ts'
 import { proactivityDeskMigration } from '../proactivity/engine.ts'
+import { routinesAndAttentionMigration } from '../proactivity/routines.ts'
+import { memoryV3Migration } from '../knowledge/claims-store.ts'
 import { ensureReviewLearningsOriginSupport, livingKbMigration, SuperAgentStore, superAgentMigration } from './super-agent.ts'
 import {
   durableAgentLoopMigration,
   durableRequestBootEpochMigration,
   dynamicHarnessMigration,
+  harnessV3FixesMigration,
 } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
 
@@ -82,10 +85,15 @@ export const MIGRATIONS = [
   livingKbMigration,
   durableAgentLoopMigration,
   durableRequestBootEpochMigration,
+  harnessV3FixesMigration,
+  memoryV3Migration,
+  policyAndChannelsMigration,
+  routinesAndAttentionMigration,
 ] as const
 
 export class Store {
   private db: DatabaseSync
+  get rawDb(): DatabaseSync { return this.db }
   readonly briefings:BriefingStore
   readonly responsibilities: Responsibilities
   readonly personal: PersonalAgent

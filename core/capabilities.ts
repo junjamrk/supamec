@@ -37,11 +37,29 @@ export class Capabilities {
   private timers = new Set<() => void>()
   private stopped = false
   private privateNames: Set<string>
+  private schedulableNames: Set<string>
   private contracts = new Map<string, Map<string, EvidenceContract>>()
 
   constructor(shared: Capability[], clock: Clock, store: Store, publish: (event: ApiEvent) => void, personal: Capability[] = []) {
+    const personalSet = new Set(personal)
     const adapters = [...shared,...personal]
-    this.privateNames = new Set(personal.map(cap => cap.descriptor.name))
+    this.privateNames = new Set(
+      adapters
+        .filter(cap => {
+          const scope = cap.descriptor.aclScope ?? (personalSet.has(cap) ? 'owner' : 'shared')
+          return scope === 'owner'
+        })
+        .map(cap => cap.descriptor.name),
+    )
+    this.schedulableNames = new Set(
+      adapters
+        .filter(cap => {
+          if (cap.descriptor.schedulable !== undefined) return cap.descriptor.schedulable
+          if (cap.descriptor.aclScope === 'owner') return true
+          return !personalSet.has(cap)
+        })
+        .map(cap => cap.descriptor.name),
+    )
     if (new Set(adapters.map(cap => cap.descriptor.name)).size !== adapters.length) throw new Error('Duplicate capability name')
     this.adapters = new Map(adapters.filter(cap => cap.descriptor.enabled !== false).map(cap => [cap.descriptor.name, cap]))
     for (const capability of this.adapters.values()) {
@@ -126,11 +144,13 @@ export class Capabilities {
       this.store.runResult(name, { at, query, count: added.length, status: failed ? 'error' : 'ok', error: failed?.error }, at)
       return added
     })
-    for (const data of events) this.publish({ type: 'observation.recorded', data })
+    for (const data of events) {
+      if (!this.privateNames.has(name)) this.publish({ type: 'observation.recorded', data })
+    }
     return events
   }
   private async schedule(cap: Capability, query: DiscoveryQuery) {
-    if (this.stopped || cap.descriptor.enabled === false || this.privateNames.has(cap.descriptor.name)) return
+    if (this.stopped || cap.descriptor.enabled === false || !this.schedulableNames.has(cap.descriptor.name)) return
     const task = this.run(cap, query.name, () => cap.discover(query.name), {
       entityKey: formatRef({ platform: 'core', tenant: cap.descriptor.name, kind: 'entity', nativeId: `discovery/${query.name}` }),
       entityType: 'discovery', freshness: query.freshness,
@@ -244,11 +264,14 @@ export class Capabilities {
     }
     return task
   }
-  async entity(key: string) {
+  async entity(key: string, options?: { authorized?: boolean }) {
     let projection = this.store.entity(key)
     const route = this.route(key)
-    if ((route && this.privateNames.has(route.capability.descriptor.name)) ||
-        (projection && this.privateNames.has(projection.observation.source.capability))) return undefined
+    const isOwnerOnly = Boolean(
+      (route && this.privateNames.has(route.capability.descriptor.name)) ||
+      (projection && this.privateNames.has(projection.observation.source.capability)),
+    )
+    if (isOwnerOnly && !options?.authorized) return undefined
     if (!projection) {
       if (!route || route.capability.descriptor.enabled === false || this.stopped) return undefined
       const record = await this.refresh(route.capability, { entityKey: key, entityType: route.entityType, freshness: route.freshness }, route)

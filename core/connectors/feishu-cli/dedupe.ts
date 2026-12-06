@@ -184,6 +184,164 @@ export function reconcileCrossSpace(
   return { matches, uniqueOfficial, ambiguousOfficial, unmappedOfficial }
 }
 
+export interface BidirectionalStreamAliases {
+  ocToNumeric: Map<Ref, Ref>
+  numericToOc: Map<Ref, Ref>
+}
+
+export interface StreamAliasFingerprint {
+  stream: Ref
+  canonicalStream: Ref
+  pairedStream: Ref | null
+  fingerprint: string
+}
+
+export interface StreamAliasCandidate {
+  officialStream: Ref
+  numericStream: Ref
+  matchedFingerprints: number
+  sampleDigests: string[]
+}
+
+export interface PreIngestReconciliation {
+  toIngest: Array<{ change: Change, canonicalStream: Ref }>
+  skippedDuplicates: CrossSpaceMatch[]
+  reconciliation: CrossSpaceReconciliation
+}
+
+function isOfficialToNumericPair(officialStream: Ref, numericStream: Ref): boolean {
+  try {
+    const source = parseRef(officialStream)
+    const target = parseRef(numericStream)
+    return (
+      source.kind === 'conversation' &&
+      target.kind === 'conversation' &&
+      source.platform === target.platform &&
+      source.tenant === target.tenant &&
+      chatID.safeParse(source.nativeId).success &&
+      numericChatId.test(target.nativeId)
+    )
+  } catch {
+    return false
+  }
+}
+
+export function buildBidirectionalStreamAliases(confirmedAliases: StreamAliasMap): BidirectionalStreamAliases {
+  const ocToNumeric = new Map<Ref, Ref>()
+  const numericToOc = new Map<Ref, Ref>()
+  for (const [left, right] of confirmedAliases) {
+    if (isOfficialToNumericPair(left, right)) {
+      ocToNumeric.set(left, right)
+      numericToOc.set(right, left)
+    } else if (isOfficialToNumericPair(right, left)) {
+      ocToNumeric.set(right, left)
+      numericToOc.set(left, right)
+    }
+  }
+  return { ocToNumeric, numericToOc }
+}
+
+export function resolveBidirectionalStreamAlias(
+  stream: Ref,
+  confirmedAliases: StreamAliasMap,
+): { canonicalStream: Ref, pairedStream: Ref | null, direction: 'oc_to_numeric' | 'numeric_to_oc' | 'unmapped' } {
+  const index = buildBidirectionalStreamAliases(confirmedAliases)
+  const numeric = index.ocToNumeric.get(stream)
+  if (numeric) return { canonicalStream: numeric, pairedStream: numeric, direction: 'oc_to_numeric' }
+  const oc = index.numericToOc.get(stream)
+  if (oc) return { canonicalStream: stream, pairedStream: oc, direction: 'numeric_to_oc' }
+  return { canonicalStream: stream, pairedStream: null, direction: 'unmapped' }
+}
+
+export function streamAliasFingerprint(
+  stream: Ref,
+  confirmedAliases: StreamAliasMap = new Map(),
+): StreamAliasFingerprint {
+  const resolved = resolveBidirectionalStreamAlias(stream, confirmedAliases)
+  const pair = resolved.pairedStream
+    ? [stream, resolved.pairedStream].sort()
+    : [resolved.canonicalStream]
+  return {
+    stream,
+    canonicalStream: resolved.canonicalStream,
+    pairedStream: resolved.pairedStream,
+    fingerprint: sha256(JSON.stringify(pair)),
+  }
+}
+
+export function fingerprintStreamCandidates(
+  nativeChanges: readonly Change[],
+  officialChanges: readonly Change[],
+): StreamAliasCandidate[] {
+  const nativeBySig = new Map<string, Set<Ref>>()
+  for (const change of nativeChanges) {
+    try {
+      const parts = parseRef(change.stream)
+      if (parts.kind !== 'conversation' || !numericChatId.test(parts.nativeId)) continue
+      const fp = messageFingerprint(change)
+      if (!fp) continue
+      const sig = JSON.stringify([parts.platform, parts.tenant, fp.second, fp.kind, fp.contentKind, fp.textDigest])
+      const set = nativeBySig.get(sig) ?? new Set<Ref>()
+      set.add(change.stream)
+      nativeBySig.set(sig, set)
+    } catch {
+      continue
+    }
+  }
+
+  const pairCounts = new Map<string, { officialStream: Ref, numericStream: Ref, digests: Set<string> }>()
+  for (const change of officialChanges) {
+    try {
+      const parts = parseRef(change.stream)
+      if (parts.kind !== 'conversation' || !chatID.safeParse(parts.nativeId).success) continue
+      const fp = messageFingerprint(change)
+      if (!fp) continue
+      const sig = JSON.stringify([parts.platform, parts.tenant, fp.second, fp.kind, fp.contentKind, fp.textDigest])
+      const matchedStreams = nativeBySig.get(sig)
+      if (!matchedStreams || matchedStreams.size !== 1) continue
+      const numericStream = [...matchedStreams][0]!
+      const pairKey = `${change.stream}\0${numericStream}`
+      const entry = pairCounts.get(pairKey) ?? { officialStream: change.stream, numericStream, digests: new Set<string>() }
+      entry.digests.add(fp.textDigest)
+      pairCounts.set(pairKey, entry)
+    } catch {
+      continue
+    }
+  }
+
+  return [...pairCounts.values()]
+    .map(entry => ({
+      officialStream: entry.officialStream,
+      numericStream: entry.numericStream,
+      matchedFingerprints: entry.digests.size,
+      sampleDigests: [...entry.digests].slice(0, 5),
+    }))
+    .sort((a, b) => b.matchedFingerprints - a.matchedFingerprints || a.officialStream.localeCompare(b.officialStream))
+}
+
+export function reconcileBeforeIngest(
+  nativeChanges: readonly Change[],
+  incomingChanges: readonly Change[],
+  confirmedAliases: StreamAliasMap,
+): PreIngestReconciliation {
+  const { ocToNumeric } = buildBidirectionalStreamAliases(confirmedAliases)
+  const reconciliation = reconcileCrossSpace(nativeChanges, incomingChanges, ocToNumeric)
+  const matchedOfficialIds = new Set(reconciliation.matches.map(m => m.officialId))
+  const toIngest: Array<{ change: Change, canonicalStream: Ref }> = []
+
+  for (const change of incomingChanges) {
+    if (matchedOfficialIds.has(change.id)) continue
+    const canonicalStream = ocToNumeric.get(change.stream) ?? change.stream
+    toIngest.push({ change, canonicalStream })
+  }
+
+  return {
+    toIngest,
+    skippedDuplicates: reconciliation.matches,
+    reconciliation,
+  }
+}
+
 function assertNonNegativeCount(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new RangeError(`${label} must be a non-negative safe integer`)

@@ -12,7 +12,9 @@ import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { DatabaseSync } from 'node:sqlite'
 import {
+  AUTONOMY_MAX_LEVEL,
   buildGradedDigest,
+  DeferredAgencyCoordinator,
   ensureProactivitySchema,
   evaluateProactiveTrigger,
   getTriageCheckpoint,
@@ -21,6 +23,29 @@ import {
   proactivityDeskMigration,
   upsertTriageCheckpoint,
 } from '../proactivity/engine.ts'
+import {
+  CHECKIN_AUTO_PARK_MS,
+  CHECKIN_IDLE_THRESHOLD_MS,
+  DAILY_CHECKIN_ALLOWED_TOOLS,
+  detectOutboundFollowupIntent,
+  ensureRoutinesAndAttentionSchema,
+  routinesAndAttentionMigration,
+  RoutineScheduler,
+} from '../proactivity/routines.ts'
+import {
+  AmbientJudge,
+  collapseNoResponse,
+  NO_RESPONSE,
+  resolveGroupAddressing,
+} from '../proactivity/ambient-judge.ts'
+import { AttentionEngine } from '../proactivity/attention.ts'
+import { createFrontAppTracker, updatePresenceSnapshot } from '../proactivity/live.ts'
+import {
+  evaluateAntiPingPong,
+  hasAiAvatarMarker,
+  stripAiAvatarMarker,
+} from '../proactivity/anti-pingpong.ts'
+import { ensureMemoryV3Schema } from '../knowledge/claims-store.ts'
 import { Store } from '../storage/store.ts'
 
 const owner = 'alice'
@@ -219,8 +244,13 @@ it('caps proactivity at Level 2, coalesces bursts in 10m window, respects quiet 
   assert.equal(isDeepCodingApp('Visual Studio Code'), true)
   assert.equal(isDeepCodingApp('Feishu'), false)
 
-  // Level 4 permanently disabled; Level 3 demands owner approval.
-  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'g', ref: 'r0', title: 'x', requestedLevel: 4, nowMs: dayMs }).action, 'blocked_auto_send')
+  // Initiative 0..4: Level 4 dispatches Deferred Agency (never unapproved auto-send); direct bypass blocked; Level 3 demands owner approval.
+  assert.equal(AUTONOMY_MAX_LEVEL, 4)
+  const level4 = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'g', ref: 'r0', title: 'x', requestedLevel: 4, preDraftText: '草稿内容', nowMs: dayMs })
+  assert.equal(level4.action, 'deferred_agency')
+  assert.equal(level4.autoSent, false)
+  assert.equal(level4.activeCardCount, 1)
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'g', ref: 'r0', title: 'x', directAutoSendWithoutGate: true, nowMs: dayMs }).action, 'blocked_auto_send')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'g', ref: 'r0', title: 'x', requestedLevel: 3, nowMs: dayMs }).action, 'require_owner_approval')
 
   // L3 never pops up; L2 defers to digest.
@@ -354,4 +384,542 @@ it('initializes 028-proactivity-and-desk idempotently, reuses proactive_cooldown
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'brief', groupKey: 's2', ref: 'r2', title: 'x', nowMs: dayMs }).action, 'drawer_only')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'ledger', groupKey: 's3', ref: 'r3', title: 'x', nowMs: dayMs }).action, 'defer_to_digest')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's4', ref: 'r4', title: 'x', nowMs: dayMs }).action, 'notify_now')
+})
+
+it('runs migration 036 and RoutineScheduler 5 triggers (cron overlap, watch_diff zero-wake, sla_due 3-step, daily_checkin 14d park, outbound followup sniff)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'routines-036-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+
+  const db = (store as unknown as { db: DatabaseSync }).db
+  assert.equal(routinesAndAttentionMigration.id, '036-routines-and-attention')
+  assert.deepEqual(routinesAndAttentionMigration.dependsOn, ['028-proactivity-and-desk', '033-harness-v3-fixes'])
+  ensureRoutinesAndAttentionSchema(db)
+  ensureRoutinesAndAttentionSchema(db)
+
+  const tableNames = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('routines', 'attention_ledger') ORDER BY name")
+    .all()
+    .map(r => String(r.name))
+  assert.deepEqual(tableNames, ['attention_ledger', 'routines'])
+
+  const baseMs = Date.parse('2026-12-07T02:00:00.000Z') // 10:00 UTC+8, Monday
+  const scheduler = new RoutineScheduler(db, { nowMs: () => baseMs })
+
+  // 1. cron: idempotent per (routine_id, occurrence_iso) + skips if previous round still active
+  const cronRoutine = scheduler.createRoutine({
+    owner,
+    kind: 'cron',
+    title: 'Hourly Sync',
+    scheduleExpr: '0 * * * *',
+    nowMs: baseMs,
+  })
+  let cronCalls = 0
+  const firstCron = await scheduler.runCronTick(owner, baseMs, {
+    onTrigger: () => { cronCalls += 1 },
+  })
+  assert.equal(firstCron[0]?.executed, true)
+  assert.equal(cronCalls, 1)
+
+  const dupCron = await scheduler.runCronTick(owner, baseMs, {
+    onTrigger: () => { cronCalls += 1 },
+  })
+  assert.equal(dupCron[0]?.executed, false)
+  assert.equal(dupCron[0]?.skippedReason, 'duplicate_occurrence')
+
+  // Overlap skip on next hour while previous round active
+  const nextHourMs = baseMs + 3_600_000
+  scheduler.markRoundActive(cronRoutine.routineId)
+  const overlapCron = await scheduler.runCronTick(owner, nextHourMs, {
+    onTrigger: () => { cronCalls += 1 },
+  })
+  assert.equal(overlapCron[0]?.executed, false)
+  assert.equal(overlapCron[0]?.skippedReason, 'previous_round_active')
+  scheduler.markRoundFinished(cronRoutine.routineId)
+  assert.equal(cronCalls, 1)
+
+  // 2. event trigger
+  scheduler.createRoutine({
+    owner,
+    kind: 'event',
+    title: 'Deploy Failure Watcher',
+    match: { eventKind: 'ci.failed', textPattern: 'prod' },
+    nowMs: baseMs,
+  })
+  const evMiss = await scheduler.dispatchEvent(owner, { kind: 'ci.failed', text: 'staging' }, baseMs)
+  assert.equal(evMiss[0]?.executed, false)
+  const evHit = await scheduler.dispatchEvent(owner, { kind: 'ci.failed', text: 'prod canary failed' }, baseMs)
+  assert.equal(evHit[0]?.executed, true)
+
+  // 3. watch_diff: zero LLM/token wake when unchanged, wakes on diff
+  const diffRoutine = scheduler.createRoutine({
+    owner,
+    kind: 'watch_diff',
+    title: 'OnCall Roster Diff',
+    match: { wakeOnFirst: true },
+    nowMs: baseMs,
+  })
+  let llmWakeCount = 0
+  const snap1 = await scheduler.evaluateWatchDiff(diffRoutine.routineId, () => ({ oncall: 'alice', rev: 1 }), {
+    nowMs: baseMs,
+    onDiff: () => { llmWakeCount += 1 },
+  })
+  assert.equal(snap1.changed, true)
+  assert.equal(snap1.woken, true)
+  assert.equal(snap1.llmInvoked, true)
+  assert.equal(llmWakeCount, 1)
+
+  const snapUnchanged = await scheduler.evaluateWatchDiff(diffRoutine.routineId, () => ({ rev: 1, oncall: 'alice' }), {
+    nowMs: baseMs + 60_000,
+    onDiff: () => { llmWakeCount += 1 },
+  })
+  assert.equal(snapUnchanged.changed, false)
+  assert.equal(snapUnchanged.woken, false)
+  assert.equal(snapUnchanged.llmInvoked, false)
+  assert.equal(llmWakeCount, 1)
+
+  const snapChanged = await scheduler.evaluateWatchDiff(diffRoutine.routineId, () => ({ oncall: 'bob', rev: 2 }), {
+    nowMs: baseMs + 120_000,
+    onDiff: () => { llmWakeCount += 1 },
+  })
+  assert.equal(snapChanged.changed, true)
+  assert.equal(snapChanged.woken, true)
+  assert.equal(llmWakeCount, 2)
+
+  // 4. sla_due: scans Watch + funnel_candidates.due_at with 3-step ladder (T-2h -> T -> T+24h)
+  const dueAtMs = baseMs + 4 * 3_600_000
+  store.superAgent.upsertCandidate({
+    id: 'cand_sla_1',
+    owner,
+    project: 'Core',
+    tier: 'L2',
+    sourceKind: 'recognized_card',
+    stream: dm,
+    anchor: null,
+    entityKey: 'ent_sla_1',
+    sender: peer,
+    template: 'approval',
+    title: '发布审批单',
+    quote: '',
+    reason: '待审批',
+    confidence: 'high',
+    urgency: 'today',
+    dueAt: new Date(dueAtMs).toISOString(),
+    evidence: [],
+    occurredAt: new Date(baseMs).toISOString(),
+    updatedAt: baseMs,
+  })
+  store.personal.watches.create({
+    id: 'watch_sla_1',
+    owner,
+    project: 'Core',
+    entity: 'ent_w_sla',
+    subject: 'release-signoff',
+    goalRef: dm,
+    predicate: { kind: 'elapsed', anchor: 'start' },
+    requires: { pending: true },
+  })
+  db.prepare('UPDATE watches SET data = ? WHERE id = ?').run(
+    JSON.stringify({
+      id: 'watch_sla_1',
+      owner,
+      project: 'Core',
+      entity: 'ent_w_sla',
+      subject: 'release-signoff',
+      goalRef: dm,
+      dueAt: new Date(dueAtMs).toISOString(),
+      predicate: { kind: 'elapsed', anchor: 'start' },
+      requires: { pending: true },
+    }),
+    'watch_sla_1',
+  )
+
+  const step1 = await scheduler.runSlaDueScan(owner, dueAtMs - 90 * 60_000) // T-1.5h -> T-2h soft
+  assert.equal(step1.length, 2)
+  assert.ok(step1.every(s => s.step === 'T-2h' && s.tone === 'soft' && s.emitted))
+
+  const step1Dup = await scheduler.runSlaDueScan(owner, dueAtMs - 60 * 60_000)
+  assert.ok(step1Dup.every(s => s.emitted === false))
+
+  const step2 = await scheduler.runSlaDueScan(owner, dueAtMs + 10 * 60_000) // T standard
+  assert.ok(step2.every(s => s.step === 'T' && s.tone === 'standard' && s.emitted))
+
+  const step3 = await scheduler.runSlaDueScan(owner, dueAtMs + 25 * 3_600_000) // T+24h draft reminder
+  assert.ok(step3.every(s => s.step === 'T+24h' && s.tone === 'draft_reminder' && s.emitted && Boolean(s.draftReminderText)))
+
+  // 5. daily_checkin: hourly scan >=12h idle, skips busy / <24h checked / <7d failed, auto-parks at 14d, toolset restricted
+  const checkinRoutine = scheduler.createRoutine({
+    owner,
+    kind: 'daily_checkin',
+    title: 'Wait PR Check-in',
+    nowMs: baseMs,
+  })
+  const busySkip = await scheduler.runDailyCheckinScan(owner, baseMs + CHECKIN_IDLE_THRESHOLD_MS + 1000, {
+    forceScan: true,
+    isBusy: true,
+    items: [{ itemId: 'i1', routineId: checkinRoutine.routineId, title: 'PR #1', idleSinceMs: baseMs }],
+  })
+  assert.equal(busySkip[0]?.action, 'skipped')
+  assert.equal(busySkip[0]?.reason, 'owner_busy')
+
+  const recentCheckSkip = await scheduler.runDailyCheckinScan(owner, baseMs + CHECKIN_IDLE_THRESHOLD_MS + 1000, {
+    forceScan: true,
+    items: [{
+      itemId: 'i2',
+      title: 'PR #2',
+      idleSinceMs: baseMs,
+      lastCheckedAtMs: baseMs + CHECKIN_IDLE_THRESHOLD_MS - 3_600_000,
+    }],
+  })
+  assert.equal(recentCheckSkip[0]?.reason, 'checked_within_24h')
+
+  const recentFailSkip = await scheduler.runDailyCheckinScan(owner, baseMs + 2 * 86_400_000, {
+    forceScan: true,
+    items: [{
+      itemId: 'i3',
+      title: 'PR #3',
+      idleSinceMs: baseMs,
+      lastFailureAtMs: baseMs + 86_400_000,
+    }],
+  })
+  assert.equal(recentFailSkip[0]?.reason, 'failed_within_7d')
+
+  let capturedTools: readonly string[] = []
+  const askRes = await scheduler.runDailyCheckinScan(owner, baseMs + CHECKIN_IDLE_THRESHOLD_MS + 5_000, {
+    forceScan: true,
+    items: [{ itemId: 'i4', title: 'PR #4', idleSinceMs: baseMs }],
+    evaluateCheckin: ({ allowedTools }) => {
+      capturedTools = allowedTools
+      return { tool: 'ask_user', message: 'PR #4 已经静置超过 12 小时，需要我继续跟进吗？' }
+    },
+  })
+  assert.deepEqual(capturedTools, DAILY_CHECKIN_ALLOWED_TOOLS)
+  assert.equal(askRes[0]?.action, 'ask_user')
+
+  const parkRes = await scheduler.runDailyCheckinScan(owner, baseMs + CHECKIN_AUTO_PARK_MS + 1_000, {
+    forceScan: true,
+    items: [{ itemId: checkinRoutine.routineId, routineId: checkinRoutine.routineId, title: 'Old Item', idleSinceMs: baseMs }],
+  })
+  assert.equal(parkRes[0]?.action, 'parked')
+  assert.equal(scheduler.getRoutine(checkinRoutine.routineId)?.state, 'parked')
+
+  // 6. Outbound follow-up sniffing -> 1-click white-box watch confirmation capsule
+  const sniff = detectOutboundFollowupIntent({
+    text: '方案我发给你了，明早麻烦确认下是否可以上线',
+    target: dm,
+    nowMs: baseMs,
+  })
+  assert.equal(sniff.detected, true)
+  assert.equal(sniff.kind, 'waiting_reply')
+  assert.ok(sniff.dueAt)
+  assert.equal(sniff.capsule?.kind, 'watch_confirmation')
+  assert.equal(sniff.capsule?.confirmAction.endpoint, '/api/routines')
+})
+
+it('enforces AmbientJudge policies, quiescence batching, atomic observed->received with SoR guard, 5-tier addressing, and NO_RESPONSE collapse', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ambient-judge-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+  const db = (store as unknown as { db: DatabaseSync }).db
+
+  let nowMs = 1_750_000_000_000
+  const room = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'conversation', nativeId: 'oc_amb_1' })
+  const judge = new AmbientJudge(db, {
+    defaultGroupPolicy: 'mentions_only',
+    defaultBotPolicy: 'group_updates',
+    quiescenceMs: 10_000,
+    nowMs: () => nowMs,
+  })
+
+  // Unaddressed message under mentions_only is ignored
+  const ignored = judge.observeMessage({
+    owner,
+    stream: room,
+    eventId: 'ev_1',
+    senderId: peer,
+    text: '大家中午吃什么',
+    ownerRefs: [me],
+    ownerNames: ['Alice'],
+    nowMs,
+  })
+  assert.equal(ignored.accepted, false)
+  assert.equal(ignored.reason, 'mentions_only_unaddressed')
+
+  // Bot under group_updates is collapsed (context-only, never engaged)
+  const botUpdate = judge.observeMessage({
+    owner,
+    stream: room,
+    eventId: 'ev_bot_1',
+    senderId: 'bot_ci',
+    authorKind: 'bot',
+    text: 'CI build passed',
+    nowMs,
+  })
+  assert.equal(botUpdate.status, 'collapsed')
+
+  // Switch group to every_message and bot to treat_like_person
+  judge.setGroupPolicy(owner, room, { groupPolicy: 'every_message', botPolicy: 'treat_like_person', nowMs })
+
+  // AI avatar marker (including 〔AI分身 · h1〕) is blocked by anti-ping-pong
+  const markerSkip = judge.observeMessage({
+    owner,
+    stream: room,
+    eventId: 'ev_marker',
+    senderId: peer,
+    text: '已同步发布单 〔AI分身 · h1〕',
+    nowMs,
+  })
+  assert.equal(markerSkip.accepted, false)
+
+  // Observe message without SoR evidence -> fails silent even if judge tries to engage!
+  judge.observeMessage({
+    owner,
+    stream: room,
+    eventId: 'ev_no_sor',
+    senderId: peer,
+    text: '请看下线上告警',
+    sorEvidenceRefs: [],
+    nowMs,
+  })
+  // Quiescence debounce blocks evaluation before 10s
+  const tooEarly = await judge.evaluateRoom(owner, room, {
+    nowMs: nowMs + 3_000,
+    judge: () => ({ engage: true, reason: 'alert', triggerEventId: 'ev_no_sor' }),
+  })
+  assert.equal(tooEarly.evaluated, false)
+
+  // After quiescence: SoR evidence absent -> fails silent, remains 'observed'
+  const noSorRes = await judge.evaluateRoom(owner, room, {
+    nowMs: nowMs + 15_000,
+    judge: () => ({ engage: true, reason: 'alert', triggerEventId: 'ev_no_sor' }),
+  })
+  assert.equal(noSorRes.engaged, false)
+  assert.equal(noSorRes.reason, 'missing_sor_evidence_fail_silent')
+  assert.equal(judge.getObservation(owner, room, 'ev_no_sor')?.status, 'observed')
+
+  // Judge unavailable -> fails silent
+  const noJudgeRes = await judge.evaluateRoom(owner, room, { nowMs: nowMs + 15_000 })
+  assert.equal(noJudgeRes.engaged, false)
+  assert.equal(noJudgeRes.reason, 'judge_unavailable_fail_silent')
+
+  // Add message with valid SoR evidence -> atomically flips observed -> received
+  nowMs += 20_000
+  judge.observeMessage({
+    owner,
+    stream: room,
+    eventId: 'ev_with_sor',
+    senderId: peer,
+    text: 'OnCall 单 #42 需要确认回滚',
+    sorEvidenceRefs: ['sor:oncall:42'],
+    nowMs,
+  })
+  const engaged = await judge.evaluateRoom(owner, room, {
+    nowMs: nowMs + 12_000,
+    judge: () => ({ engage: true, reason: 'Verified SoR oncall #42', triggerEventId: 'ev_with_sor' }),
+  })
+  assert.equal(engaged.engaged, true)
+  assert.equal(engaged.triggerEventId, 'ev_with_sor')
+  assert.deepEqual(engaged.promotedIds, ['ev_with_sor'])
+  assert.equal(judge.getObservation(owner, room, 'ev_with_sor')?.status, 'received')
+
+  // Deterministic 5-tier group addressing + NO_RESPONSE zero-bubble collapse
+  const participants = [
+    { sessionId: 'sess_1', agentSpecId: 'spec_oncall', participantRef: me, displayName: 'Alice', role: 'oncall' },
+  ]
+  assert.equal(resolveGroupAddressing({ text: 'hi', targetSessionId: 'sess_1', participants }).tier, 1)
+  assert.equal(resolveGroupAddressing({ text: 'hi', mentions: [me], participants }).tier, 2)
+  assert.equal(resolveGroupAddressing({ text: '@Alice 看一下', participants }).tier, 3)
+  assert.equal(resolveGroupAddressing({ text: '@oncall 介入', participants }).tier, 4)
+  assert.equal(resolveGroupAddressing({ text: '@所有人 填写统计', participants }).tier, 5)
+  assert.equal(resolveGroupAddressing({ text: '@所有人 填写统计', participants }).broadcast, true)
+  assert.deepEqual(collapseNoResponse(NO_RESPONSE), { suppressed: true, text: null })
+  assert.deepEqual(collapseNoResponse('   '), { suppressed: true, text: null })
+  assert.deepEqual(collapseNoResponse('有效回复'), { suppressed: false, text: '有效回复' })
+})
+
+it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppression, coalesced digest, single-device & StateProbe), Deferred Agency <=1 card, and 〔AI分身 · hN〕 matching', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'attention-v3-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+  const db = (store as unknown as { db: DatabaseSync }).db
+  ensureMemoryV3Schema(db)
+
+  const nowMs = Date.parse('2026-12-07T02:00:00.000Z') // Monday 10:00 Asia/Shanghai
+  // Seed VIP weight in kb_people_v2
+  db.prepare(`
+    INSERT INTO kb_people_v2(person_id, owner, display_name, role_summary, vip_weight, page_slug, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(`person:${owner}:${peer}`, owner, 'Boss Lin', 'VP', 2.5, 'people/ou_vip', new Date(nowMs).toISOString())
+
+  const attention = new AttentionEngine(db, {
+    timeZone: 'Asia/Shanghai',
+    interruptPerWorkday: 8,
+    calibrateDays: 7,
+    calibrateMinSamples: 10,
+    calibrateMinPositiveRate: 0.8,
+    nowMs: () => nowMs,
+  })
+
+  // Before 7-day calibration >=80% unlocks -> non-P0 interrupts stay digest-only (calibrationPending=true)
+  const preCal = attention.evaluate({
+    owner,
+    senderId: peer,
+    intent: 'decision',
+    ddlHours: 1,
+    confidence: 1,
+    scopeKey: dm,
+    ref: 'm_precal',
+    title: 'VIP 请求审批',
+    now: nowMs,
+  })
+  assert.equal(preCal.vipWeight, 2.5)
+  assert.equal(preCal.score, 15) // 2.5 * 3 * 2 * 1
+  assert.equal(preCal.rawChannel, 'interrupt')
+  assert.equal(preCal.calibrationPending, true)
+  assert.equal(preCal.channel, 'digest')
+  assert.ok(preCal.coalescedDigestId)
+
+  // Seed 9 positive + 1 negative = 90% (>=80%) across 10 calibration samples -> unlocks!
+  for (let i = 0; i < 9; i += 1) {
+    attention.recordCalibrationSample(owner, true, { nowMs: nowMs - (10 - i) * 3_600_000 })
+  }
+  attention.recordCalibrationSample(owner, false, { nowMs: nowMs - 1_000 })
+  const calStatus = attention.getCalibrationStatus(owner, nowMs)
+  assert.equal(calStatus.unlocked, true)
+  assert.equal(calStatus.positiveRate, 0.9)
+
+  // StateProbe presence updates via proactivity/live.ts replace osascript polling
+  const tracker = createFrontAppTracker({ enabled: false, owner, attentionEngine: attention, nowMs: () => nowMs })
+  const snap = updatePresenceSnapshot(owner, {
+    frontApp: 'Feishu',
+    inMeeting: false,
+    micActive: false,
+    locked: false,
+    idleSeconds: 5,
+    canNotify: true,
+    canNotifyAt: nowMs,
+    updatedAt: nowMs,
+  }, { nowMs, attentionEngine: attention, tracker })
+  assert.equal(tracker.isNativeProbeActive(), true)
+  assert.equal(snap.source, 'state_probe')
+  assert.equal(attention.selectDeliveryTarget(owner, undefined, nowMs), 'mac')
+
+  // Meeting / micActive / locked / HID idle suppress or reroute to remote + record coalesced digest
+  const inMeetingDec = attention.evaluate({
+    owner,
+    senderId: peer,
+    intent: 'decision',
+    ddlHours: 1,
+    scopeKey: dm,
+    ref: 'm_mtg',
+    title: '会议中消息',
+    presence: { inMeeting: true, micActive: true, updatedAt: nowMs, canNotify: true, canNotifyAt: nowMs },
+    now: nowMs,
+  })
+  assert.equal(inMeetingDec.channel, 'digest')
+  assert.ok(inMeetingDec.suppressedBy.includes('meeting'))
+  assert.ok(inMeetingDec.suppressedBy.includes('mic_active'))
+  assert.equal(inMeetingDec.delivery, 'remote')
+
+  // Daily quota = 8/workday; 9th non-P0 interrupt is throttled & coalesced, while P0 breaks through!
+  for (let i = 0; i < 8; i += 1) {
+    const okDec = attention.evaluate({
+      owner,
+      senderId: peer,
+      intent: 'decision',
+      ddlHours: 1,
+      scopeKey: `${dm}:${i}`,
+      ref: `m_q_${i}`,
+      title: `紧急决策 ${i}`,
+      presence: { frontApp: 'Feishu', inMeeting: false, micActive: false, locked: false, idleSeconds: 1, canNotify: true, canNotifyAt: nowMs, updatedAt: nowMs },
+      now: nowMs,
+    })
+    assert.equal(okDec.channel, 'interrupt')
+    assert.equal(okDec.delivery, 'mac')
+  }
+  const quotaExceeded = attention.evaluate({
+    owner,
+    senderId: peer,
+    intent: 'decision',
+    ddlHours: 1,
+    scopeKey: `${dm}:8`,
+    ref: 'm_q_8',
+    title: '第9条被配额合并',
+    now: nowMs,
+  })
+  assert.equal(quotaExceeded.quotaExceeded, true)
+  assert.equal(quotaExceeded.channel, 'digest')
+
+  const p0Breakthrough = attention.evaluate({
+    owner,
+    intent: 'inform',
+    isP0: true,
+    scopeKey: 'p0-oncall',
+    ref: 'm_p0',
+    title: 'P0 线上故障',
+    presence: { inMeeting: true, locked: true, updatedAt: nowMs, canNotify: true, canNotifyAt: nowMs },
+    now: nowMs,
+  })
+  assert.equal(p0Breakthrough.channel, 'interrupt')
+
+  // Coalesced items are preserved in CoalescedDigestSummary (never silently dropped)
+  const coalesced = attention.getCoalescedDigestSummary(owner)
+  assert.ok(coalesced.totalCount >= 3)
+
+  // Deferred Agency: Level 4 dispatches read-only helper and keeps <=1 active card per conversation, autoSent=false
+  const coordinator = new DeferredAgencyCoordinator(store)
+  let helperSawReadOnly = false
+  const card1 = await coordinator.process({
+    owner,
+    conversationKey: dm,
+    stream: dm,
+    project: 'Core',
+    title: '发布确认卡',
+    initiativeLevel: 4,
+    sourceRef: msg('da_1'),
+    preDraftText: '已核对指标，建议放行',
+    nowMs,
+    runReadOnlyHelper: ({ readOnly, allowedTools }) => {
+      helperSawReadOnly = readOnly && !allowedTools.includes('create_draft')
+      return { evidence: ['kb:release-checklist', 'metric:error-rate-0.01%'] }
+    },
+  })
+  assert.equal(helperSawReadOnly, true)
+  assert.equal(card1?.autoSent, false)
+  assert.equal(card1?.preResearchDispatched, true)
+
+  const card2 = await coordinator.process({
+    owner,
+    conversationKey: dm,
+    stream: dm,
+    project: 'Core',
+    title: '发布确认卡（补充证据）',
+    initiativeLevel: 4,
+    sourceRef: msg('da_2'),
+    nowMs: nowMs + 1_000,
+    runReadOnlyHelper: () => ({ evidence: ['ci:green'] }),
+  })
+  assert.equal(card2?.cardId, card1?.cardId)
+  assert.equal(coordinator.listActiveCardsForConversation(owner, dm).length, 1)
+  assert.ok(card2?.evidence.includes('ci:green'))
+
+  // anti-ping-pong matches both 〔AI分身〕 and 〔AI分身 · h1〕 / 〔AI分身 · h2〕
+  assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身〕'), true)
+  assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身 · h1〕'), true)
+  assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身 · h12〕'), true)
+  assert.equal(stripAiAvatarMarker('收到，已确认 〔AI分身 · h1〕'), '收到，已确认')
+  const h1Blocked = evaluateAntiPingPong({
+    owner,
+    stream: dm,
+    messageId: msg('h1_echo'),
+    authorKind: 'human',
+    isSelf: false,
+    text: '自动同步结果 〔AI分身 · h1〕',
+    nowMs,
+  }, db)
+  assert.equal(h1Blocked.blocked, true)
+  assert.equal(h1Blocked.reason, 'ai_avatar_marker')
 })

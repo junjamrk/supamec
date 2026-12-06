@@ -136,7 +136,11 @@ const doneEvidenceSchema = z.discriminatedUnion('kind', [
 export const obligationHistorySchema = z.object({
   state: z.enum([...obligationStates, 'released']), occurredAt: instantSchema, reason: z.string(), reasonEn:z.string().optional(), evidence: z.array(evidenceSchema),
 })
-export const categorySchema = z.enum(['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life'])
+export const BUILTIN_CATEGORIES = ['approval', 'security', 'oncall', 'build', 'mr', 'request', 'commitment', 'waiting', 'life'] as const
+export const categories = BUILTIN_CATEGORIES
+export type BuiltinCategory = typeof BUILTIN_CATEGORIES[number]
+export type Category = BuiltinCategory | (string & {})
+export const categorySchema: z.ZodType<Category> = z.string().trim().regex(/^[a-z][a-z0-9_.:-]{0,63}$/u)
 export interface CardSignal {
   id: string
   events: [Ref]
@@ -187,9 +191,20 @@ export type Initiative = z.infer<typeof initiativeSchema>
 export const sendModes = ['strict', 'default', 'auto-60s', 'auto-silent'] as const
 export const sendModeSchema = z.enum(sendModes)
 export type SendMode = z.infer<typeof sendModeSchema>
-export const sendChannels = ['lark_cli_auto', 'larkx_manual', 'larkx_auto_risk'] as const
-export const sendChannelSchema = z.enum(sendChannels)
-export type SendChannel = z.infer<typeof sendChannelSchema>
+export const BUILTIN_SEND_CHANNELS = ['lark_cli_auto', 'larkx_manual', 'larkx_auto_risk'] as const
+export const sendChannels = BUILTIN_SEND_CHANNELS
+export type BuiltinSendChannel = typeof BUILTIN_SEND_CHANNELS[number]
+export type SendChannel = BuiltinSendChannel
+export type ExtensibleSendChannel = BuiltinSendChannel | (string & {})
+export const sendChannelSchema: z.ZodType<ExtensibleSendChannel> = z.string().trim().regex(/^[a-z][a-z0-9_.:-]{0,63}$/u)
+export const actionIntentSchema = z.object({
+  channel: sendChannelSchema,
+  kind: z.string().trim().min(1),
+  target: z.string().trim().min(1),
+  payload: z.record(z.string(), z.unknown()),
+  redLines: z.array(redLineCodeSchema).default([]),
+}).strict()
+export type ActionIntent = z.infer<typeof actionIntentSchema>
 export const replyWaitStatuses = ['waiting', 'answered', 'answered_unverified', 'expired'] as const
 export const replyWaitStatusSchema = z.enum(replyWaitStatuses)
 export type ReplyWaitStatus = z.infer<typeof replyWaitStatusSchema>

@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, request as httpRequest } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, request as httpRequest, type Server } from 'node:http'
+import type { AddressInfo, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { duplexPair } from 'node:stream'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import { opSchema } from '../domain.ts'
 import type { Op, Ref } from '../domain.ts'
 import type { WriteResult } from '../ports.ts'
+import { DiffService } from '../harness/diff-service.ts'
+import { ensureDynamicHarnessSchema } from '../harness/schema.ts'
+import { AgentSpecSyncService, AgentSpecValidationError } from '../harness/spec-sync.ts'
+import { HarnessStore } from '../harness/store.ts'
 import { DraftRepository, intentMigration } from '../intents/drafts.ts'
 import { migrate } from '../storage/migrate.ts'
+import { UnifiedPolicyGate } from '../policy/gate.ts'
 import {
   AutoSendBreaker,
   applyAutoSend,
@@ -19,6 +26,7 @@ import {
   evaluateAutoSend,
   initialBreakerState,
 } from '../outbound/breaker.ts'
+import { OutboundEchoRegistry } from '../outbound/echo.ts'
 import { OutboundGate, P1_GATE, P1_INITIATIVE, RECOVERY_APPROVAL_TTL_MS } from '../outbound/gate.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import { handleOutboundRoute } from '../outbound/http.ts'
@@ -27,11 +35,13 @@ import {
   OutboundError,
   OutboundStore,
   computeIntentIdempotencyKey,
+  ensurePolicyAndChannelsSchema,
   evaluateGroupAudience,
   evaluateRedLines,
   feishuKey,
   outboundMigration,
   outboundV2Migration,
+  policyAndChannelsMigration,
 } from '../outbound/intents.ts'
 
 const OWNER = 'owner-alice'
@@ -84,7 +94,9 @@ function makeConnector(handlers?: {
   return { connector, writeCalls, reconcileCalls }
 }
 
-function sendLoopbackRequest(
+const activeHttpServers = new Map<number, Server>()
+
+function sendLoopbackRequestOnce(
   port: number,
   options: {
     method: string
@@ -92,8 +104,10 @@ function sendLoopbackRequest(
     headers?: Record<string, string>
     body?: string
   },
+  useInMemorySocket: boolean,
 ): Promise<{ status: number, cacheControl: string | undefined, json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
+    const server = activeHttpServers.get(port)
     const req = httpRequest(
       {
         host: '127.0.0.1',
@@ -101,6 +115,15 @@ function sendLoopbackRequest(
         method: options.method,
         path: options.path,
         headers: options.headers,
+        ...(useInMemorySocket && server
+          ? {
+              createConnection: () => {
+                const [client, peer] = duplexPair()
+                server.emit('connection', peer)
+                return client as Socket
+              },
+            }
+          : {}),
       },
       res => {
         const chunks: Buffer[] = []
@@ -121,6 +144,25 @@ function sendLoopbackRequest(
     if (options.body !== undefined) req.write(options.body)
     req.end()
   })
+}
+
+async function sendLoopbackRequest(
+  port: number,
+  options: {
+    method: string
+    path: string
+    headers?: Record<string, string>
+    body?: string
+  },
+): Promise<{ status: number, cacheControl: string | undefined, json: Record<string, unknown> }> {
+  try {
+    return await sendLoopbackRequestOnce(port, options, false)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EPERM' && activeHttpServers.has(port)) {
+      return await sendLoopbackRequestOnce(port, options, true)
+    }
+    throw err
+  }
 }
 
 async function withHttpServer(
@@ -148,9 +190,11 @@ async function withHttpServer(
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address() as AddressInfo
+  activeHttpServers.set(address.port, server)
   try {
     await run(address.port)
   } finally {
+    activeHttpServers.delete(address.port)
     await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())))
   }
 }
@@ -1229,5 +1273,470 @@ describe('PR E1 outbound gate', () => {
         db.close()
       }
     })
+  })
+
+  it('M1-B: runs migration 035-policy-and-channels, supports ActionIntent/channels, runId freeze, claim/page staleness, disclosure rules & learning signals', async () => {
+    await withTempDbPath(async dbPath => {
+      // Start with 025 + 027 and seed legacy echo + draft rows, then migrate 035.
+      const db = openMigratedDb(dbPath)
+      try {
+        const store0 = new OutboundStore(db)
+        assert.equal(store0.hasV2Schema(), true)
+        assert.equal(store0.hasV3Schema(), false)
+
+        const legacyEcho = new OutboundEchoRegistry(db)
+        legacyEcho.record({
+          owner: OWNER,
+          messageId: 'ref:feishu/t1/message/pre-035',
+          stream: DM_CHAT,
+          text: 'legacy message',
+          sendChannel: 'larkx_manual',
+          createdAt: 1_000,
+        })
+
+        // Apply 035 migration and verify idempotency of ensurePolicyAndChannelsSchema
+        migrate(db, [intentMigration, outboundMigration, outboundV2Migration, policyAndChannelsMigration])
+        ensurePolicyAndChannelsSchema(db)
+
+        const store = new OutboundStore(db)
+        assert.equal(store.hasV3Schema(), true)
+        const channels = store.listChannels().map(c => c.channelId)
+        for (const expected of ['lark_cli_auto', 'larkx_manual', 'larkx_auto_risk', 'github_pr', 'codebase_mr', 'research_digest']) {
+          assert.ok(channels.includes(expected), `Missing seeded channel ${expected}`)
+        }
+
+        // Echo registry no longer rejects non-Feishu channels via SQL CHECK constraint
+        db.prepare(`
+          INSERT INTO outbound_echo_registry(
+            owner, message_id, stream, content_hash, reply_prefix_hash, source_intent_id, send_channel, expires_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(OWNER, 'gh-pr-1', 'ref:github/org/conversation/repo#1', 'h1', 'p1', null, 'github_pr', 9_999_999, 2_000)
+        assert.equal(legacyEcho.listActive(OWNER, DM_CHAT, 2_000).length, 1)
+
+        const clock = new VirtualClock(1_750_000_000_000)
+        let currentClaimRev = '1'
+        let currentPageSha = 'sha-page-1'
+        let dreamReverted = false
+        const { connector, writeCalls } = makeConnector()
+        const policyGate = new UnifiedPolicyGate(db, { nowMs: () => clock.now().getTime() })
+        const gate = new OutboundGate({
+          store,
+          connector,
+          clock,
+          breaker: new AutoSendBreaker(db),
+          policyGate,
+          knowledgeRevisionProvider: () => ({
+            claimRevisions: { 'claim/1': currentClaimRev },
+            kbPageShas: { 'work:arch': currentPageSha },
+            dreamReverted,
+          }),
+        })
+
+        // 1) ActionIntent + github_pr channel preserves actual channel (no larkx_manual mislabeling)
+        const prDraft = gate.createDraft({
+          owner: OWNER,
+          initiatedBy: 'owner',
+          project: PROJECT,
+          sourceRef: 'harness:run-1:sess-1',
+          runId: 'run-1',
+          target: 'ref:github/org/conversation/repo-1' as Ref,
+          targetKind: 'agent',
+          op: { kind: 'send', text: 'Open PR for feature X' },
+          knowledgeRevisions: ['work:arch@sha-page-1'],
+          audience: [USER_1],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: 'ref:github/org/conversation/repo-1', sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          sendChannel: 'github_pr',
+          actionIntent: {
+            channel: 'github_pr',
+            kind: 'open_pr',
+            target: 'org/repo#123',
+            payload: { title: 'Feature X' },
+            redLines: [],
+          },
+          claimRevisions: { 'claim/1': '1' },
+          kbPageShas: { 'work:arch': 'sha-page-1' },
+        })
+        assert.equal(prDraft.sendChannel, 'github_pr')
+        assert.equal(prDraft.runId, 'run-1')
+        assert.equal(prDraft.originalBody, 'Open PR for feature X')
+
+        // 2) Scoped runId freeze cancels run-1 without touching run-2
+        const run2Draft = gate.createDraft({
+          owner: OWNER,
+          initiatedBy: 'owner',
+          project: PROJECT,
+          sourceRef: 'harness:run-2:sess-2',
+          runId: 'run-2',
+          target: DM_CHAT,
+          targetKind: 'dm',
+          op: { kind: 'send', text: 'Run 2 message with SECRET_TOKEN_XYZ' },
+          knowledgeRevisions: ['k@1'],
+          audience: [USER_1],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          sendChannel: 'codebase_mr',
+          claimRevisions: { 'claim/1': '1' },
+          kbPageShas: { 'work:arch': 'sha-page-1' },
+        })
+        assert.equal(gate.freezeRun(OWNER, 'run-1', 'run_1_stopped'), 1)
+        assert.equal(gate.getIntent(OWNER, prDraft.idempotencyKey)?.state, 'denied')
+        assert.equal(gate.getIntent(OWNER, run2Draft.idempotencyKey)?.state, 'draft')
+
+        // 3) Disclosure rules: hard_block prevents submit; redact replaces sensitive token
+        policyGate.upsertDisclosureRule({
+          ruleId: 'dr-block',
+          owner: OWNER,
+          scopeKey: 'owner',
+          pattern: 'SECRET_TOKEN_XYZ',
+          label: 'secret_token',
+          action: 'hard_block',
+        })
+        await assert.rejects(
+          () => gate.approveAndSubmit(OWNER, run2Draft.idempotencyKey, {
+            draftRevision: 1,
+            knowledgeRevisions: ['k@1'],
+            audience: [USER_1],
+            grantVersion: 'g1',
+          }),
+          err => err instanceof OutboundError && err.status === 403 && err.code === 'conflict',
+        )
+        assert.equal(writeCalls.length, 0)
+
+        // Edit draft to remove hard-blocked token and hit a redact rule instead
+        policyGate.deleteDisclosureRule(OWNER, 'dr-block')
+        policyGate.upsertDisclosureRule({
+          ruleId: 'dr-redact',
+          owner: OWNER,
+          scopeKey: 'owner',
+          pattern: 'INTERNAL_CODENAME',
+          label: 'codename',
+          action: 'redact',
+        })
+        gate.editDraft(OWNER, run2Draft.idempotencyKey, { kind: 'send', text: 'Run 2 message for INTERNAL_CODENAME' })
+        const approvedRun2 = await gate.approveAndSubmit(OWNER, run2Draft.idempotencyKey, {
+          draftRevision: 1,
+          knowledgeRevisions: ['k@1'],
+          audience: [USER_1],
+          grantVersion: 'g1',
+        })
+        assert.equal(approvedRun2.state, 'confirmed')
+        assert.equal(approvedRun2.sendChannel, 'codebase_mr')
+        assert.equal(writeCalls.length, 1)
+        assert.equal(writeCalls[0]!.op.kind === 'send' ? writeCalls[0]!.op.text : '', 'Run 2 message for [REDACTED:codename]')
+
+        // Verify draft_edited signal was emitted
+        const editSignals = policyGate.listLearningSignals(OWNER, { kind: 'draft_edited' })
+        assert.equal(editSignals.length, 1)
+        assert.equal(editSignals[0]!.payload.originalBody, 'Run 2 message with SECRET_TOKEN_XYZ')
+
+        // 4) claimRevisions / kbPageShas / dreamReverted staleness invalidates draft before submit
+        const boundDraft = gate.createDraft({
+          owner: OWNER,
+          initiatedBy: 'owner',
+          project: PROJECT,
+          sourceRef: 'kb:claim/1',
+          target: DM_CHAT,
+          targetKind: 'dm',
+          op: { kind: 'send', text: 'Synced answer' },
+          knowledgeRevisions: ['claim/1@1'],
+          audience: [USER_1],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          claimRevisions: { 'claim/1': '1' },
+          kbPageShas: { 'work:arch': 'sha-page-1' },
+        })
+        currentClaimRev = '2'
+        await assert.rejects(
+          () => gate.approveAndSubmit(OWNER, boundDraft.idempotencyKey, {
+            draftRevision: 1,
+            knowledgeRevisions: ['claim/1@1'],
+            audience: [USER_1],
+            grantVersion: 'g1',
+          }),
+          err => err instanceof OutboundError && err.status === 409 && err.code === 'stale_approval',
+        )
+        currentClaimRev = '1'
+        dreamReverted = true
+        await assert.rejects(
+          () => gate.approveAndSubmit(OWNER, boundDraft.idempotencyKey, {
+            draftRevision: 1,
+            knowledgeRevisions: ['claim/1@1'],
+            audience: [USER_1],
+            grantVersion: 'g1',
+          }),
+          err => err instanceof OutboundError && err.status === 409 && err.code === 'stale_approval',
+        )
+      } finally {
+        db.close()
+      }
+    })
+  })
+
+  it('M1-B: AgentSpecSyncService syncs YAML+Markdown <-> agent_specs with sandbox validation, LWW conflict preservation, fs.watch, and clean deletion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiu-spec-sync-'))
+    const agentsDir = join(dir, 'agents')
+    const db = new DatabaseSync(join(dir, 'harness.sqlite'))
+    ensureDynamicHarnessSchema(db)
+    const store = new HarnessStore(db)
+    let now = 1_750_000_000_000
+    const sync = new AgentSpecSyncService({
+      store,
+      agentsDir,
+      defaultOwner: OWNER,
+      debounceMs: 20,
+      nowMs: () => now,
+    })
+    try {
+
+      // 1) File -> DB sync via YAML frontmatter + Markdown prompt
+      mkdirSync(agentsDir, { recursive: true })
+      writeFileSync(
+        join(agentsDir, 'spec-coder.md'),
+        [
+          '---',
+          'spec_id: spec-coder',
+          `owner: ${OWNER}`,
+          'name: Coder Agent',
+          'role: coder',
+          'runtime_id: opencode',
+          'sandbox_tier: srt',
+          'max_sensitivity: normal',
+          'tools:',
+          '  - repo_search',
+          '  - file_read',
+          'updated_at: 2025-06-15T10:00:00.000Z',
+          '---',
+          '',
+          'You are an isolated coder.',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+
+      const bootReport = sync.syncAll()
+      assert.equal(bootReport.errors.length, 0)
+      assert.equal(bootReport.conflicts.length, 0)
+      const coder = store.getAgentSpec('spec-coder')
+      assert.ok(coder)
+      assert.equal(coder.runtimeId, 'opencode')
+      assert.equal(coder.sandboxTier, 'srt')
+      assert.equal(coder.systemPrompt, 'You are an isolated coder.')
+      assert.deepEqual(coder.tools, ['repo_search', 'file_read'])
+
+      // 2) Invalid sandbox tier for pty/opencode fails closed
+      writeFileSync(
+        join(agentsDir, 'spec-bad.md'),
+        [
+          '---',
+          'spec_id: spec-bad',
+          'runtime_id: pty',
+          'sandbox_tier: seatbelt_ro',
+          '---',
+          'Invalid',
+        ].join('\n'),
+        'utf8',
+      )
+      assert.throws(() => sync.syncFileToDb(join(agentsDir, 'spec-bad.md')), AgentSpecValidationError)
+      rmSync(join(agentsDir, 'spec-bad.md'))
+
+      // 3) DB -> File sync (UI/Chief define_agent)
+      now += 10_000
+      store.upsertAgentSpec({
+        specId: 'spec-researcher',
+        owner: OWNER,
+        name: 'Researcher',
+        role: 'research',
+        runtimeId: 'internal',
+        sandboxTier: 'seatbelt_ro',
+        systemPrompt: 'Summarize wiki sources.',
+        tools: ['query_kb'],
+        nowMs: now,
+      })
+      const dbToFile = sync.syncDbToFile('spec-researcher')
+      assert.equal(dbToFile.action, 'db_to_file')
+      assert.equal(existsSync(join(agentsDir, 'spec-researcher.md')), true)
+
+      // 4) Concurrent conflict preservation (both DB and file modified since last synced sha256)
+      now += 10_000
+      store.upsertAgentSpec({
+        specId: 'spec-researcher',
+        owner: OWNER,
+        name: 'Researcher DB Edit',
+        role: 'research',
+        runtimeId: 'internal',
+        sandboxTier: 'seatbelt_ro',
+        systemPrompt: 'DB edit prompt.',
+        tools: ['query_kb'],
+        nowMs: now - 5_000, // older than file edit below
+      })
+      const fileUpdatedIso = new Date(now).toISOString()
+      writeFileSync(
+        join(agentsDir, 'spec-researcher.md'),
+        [
+          '---',
+          'spec_id: spec-researcher',
+          `owner: ${OWNER}`,
+          'name: Researcher File Edit',
+          'role: research',
+          'runtime_id: internal',
+          'sandbox_tier: seatbelt_ro',
+          `updated_at: ${fileUpdatedIso}`,
+          '---',
+          '',
+          'File edit prompt.',
+        ].join('\n'),
+        'utf8',
+      )
+      const conflictRes = sync.syncFileToDb(join(agentsDir, 'spec-researcher.md'))
+      assert.equal(conflictRes.conflict, true)
+      assert.equal(conflictRes.winner, 'file')
+      assert.ok(conflictRes.conflictPath && existsSync(conflictRes.conflictPath))
+      assert.ok(readFileSync(conflictRes.conflictPath!, 'utf8').includes('DB edit prompt.'))
+      assert.equal(store.getAgentSpec('spec-researcher')?.systemPrompt, 'File edit prompt.')
+
+      // 5) fs.watch updates DB on file edit and clean delete propagates
+      sync.startWatch()
+      now += 5_000
+      writeFileSync(
+        join(agentsDir, 'spec-coder.md'),
+        [
+          '---',
+          'spec_id: spec-coder',
+          `owner: ${OWNER}`,
+          'name: Coder Watch Updated',
+          'role: coder',
+          'runtime_id: opencode',
+          'sandbox_tier: srt',
+          `updated_at: ${new Date(now).toISOString()}`,
+          '---',
+          '',
+          'Updated via fs.watch.',
+        ].join('\n'),
+        'utf8',
+      )
+      for (let i = 0; i < 80; i += 1) {
+        if (store.getAgentSpec('spec-coder')?.systemPrompt === 'Updated via fs.watch.') break
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      assert.equal(store.getAgentSpec('spec-coder')?.systemPrompt, 'Updated via fs.watch.')
+
+      sync.deleteSpec('spec-coder', { soft: true, nowMs: now + 1_000 })
+      assert.equal(existsSync(join(agentsDir, 'spec-coder.md')), false)
+      assert.equal(store.getAgentSpec('spec-coder'), null)
+      assert.ok(store.getAgentSpec('spec-coder', { includeDeleted: true })?.deletedAt)
+    } finally {
+      sync.close()
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('M1-B: DiffService inspects isolated git worktree diffs, sends line-range notes without clobbering concurrent pending notes, and verifies push snapshots', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiu-diff-svc-'))
+    const repoDir = join(dir, 'repo')
+    const db = new DatabaseSync(join(dir, 'harness.sqlite'))
+    const git = (args: string[]) =>
+      execFileSync('git', ['-C', repoDir, ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      }).trim()
+
+    try {
+      mkdirSync(repoDir, { recursive: true })
+      git(['init', '-b', 'main'])
+      writeFileSync(join(repoDir, 'app.ts'), 'export const a = 1\nexport const b = 2\n', 'utf8')
+      git(['add', 'app.ts'])
+      git(['commit', '-m', 'init'])
+      const mainSha = git(['rev-parse', 'HEAD'])
+
+      git(['checkout', '-b', 'feat/work'])
+      writeFileSync(join(repoDir, 'app.ts'), 'export const a = 10\nexport const b = 2\nexport const c = 3\n', 'utf8')
+      git(['add', 'app.ts'])
+      git(['commit', '-m', 'feat change'])
+      const featSha = git(['rev-parse', 'HEAD'])
+      // Also add uncommitted edit + untracked file
+      writeFileSync(join(repoDir, 'app.ts'), 'export const a = 10\nexport const b = 20\nexport const c = 3\n', 'utf8')
+      writeFileSync(join(repoDir, 'new-file.ts'), 'export const x = true\n', 'utf8')
+
+      ensureDynamicHarnessSchema(db)
+      const store = new HarnessStore(db)
+      store.createRun({ runId: 'run-diff', owner: OWNER, title: 'Diff Test' })
+      store.createSession({
+        sessionId: 'sess-diff',
+        runId: 'run-diff',
+        runtimeId: 'internal',
+        role: 'coder',
+        cwd: repoDir,
+        worktreePath: repoDir,
+        sandboxTier: 'seatbelt_rw',
+        bootEpoch: 'boot-1',
+      })
+
+      const diffSvc = new DiffService({ store, nowMs: () => 1_750_000_000_000 })
+      const diff = diffSvc.getSessionDiff('sess-diff')
+      assert.equal(diff.baseSha, mainSha)
+      assert.equal(diff.headSha, featSha)
+      assert.equal(diff.branch, 'feat/work')
+      assert.ok(diff.unifiedDiff.includes('export const b = 20'))
+      assert.ok(diff.unifiedDiff.includes('new-file.ts'))
+      assert.deepEqual(diff.files.map(f => f.path), ['app.ts', 'new-file.ts'])
+
+      const note1 = diffSvc.addDiffNote({
+        sessionId: 'sess-diff',
+        filePath: 'app.ts',
+        startLine: 2,
+        endLine: 3,
+        body: 'Rename b to beta',
+        diffIdentity: diff.diffIdentity,
+      })
+      assert.equal(note1.status, 'pending')
+
+      let steeredPrompt = ''
+      let concurrentNoteId = ''
+      const sendRes = await diffSvc.sendDiffNotesToAgent('sess-diff', async (_sid, prompt) => {
+        steeredPrompt = prompt
+        // Simulate concurrent user note added while steer is in flight
+        const concurrent = diffSvc.addDiffNote({
+          sessionId: 'sess-diff',
+          filePath: 'new-file.ts',
+          startLine: 1,
+          endLine: 1,
+          body: 'Add JSDoc comment',
+          diffIdentity: diff.diffIdentity,
+        })
+        concurrentNoteId = concurrent.noteId
+      })
+      assert.equal(sendRes.sentCount, 1)
+      assert.deepEqual(sendRes.noteIds, [note1.noteId])
+      assert.ok(steeredPrompt.includes('app.ts:2-3'))
+      assert.ok(steeredPrompt.includes('Rename b to beta'))
+      assert.equal(store.getDiffNote(note1.noteId)?.status, 'sent')
+      assert.equal(store.getDiffNote(concurrentNoteId)?.status, 'pending')
+
+      // Push snapshot verification: matches expected HEAD + branch, fails on drift
+      const okSnap = diffSvc.verifyPushSnapshot(repoDir, featSha, 'feat/work')
+      assert.equal(okSnap.ok, true)
+      const driftedSha = diffSvc.verifyPushSnapshot(repoDir, mainSha, 'feat/work')
+      assert.equal(driftedSha.ok, false)
+      assert.equal(driftedSha.reason, 'head_sha_drifted')
+      const driftedBranch = diffSvc.verifyPushSnapshot(repoDir, featSha, 'main')
+      assert.equal(driftedBranch.ok, false)
+      assert.equal(driftedBranch.reason, 'branch_drifted')
+    } finally {
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

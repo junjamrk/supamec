@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, request as httpRequest } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { createServer, request as httpRequest, type Server } from 'node:http'
+import type { AddressInfo, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { duplexPair } from 'node:stream'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import { replyWaitStatusSchema } from '../domain.ts'
@@ -23,6 +24,7 @@ import {
   evaluateRedLines,
   outboundMigration,
   outboundV2Migration,
+  policyAndChannelsMigration,
 } from '../outbound/intents.ts'
 import {
   AI_CLONE_SUFFIX,
@@ -33,6 +35,7 @@ import {
   assertSendModeAllowed,
   resolveSendPolicy,
 } from '../outbound/send-mode.ts'
+import { UNATTENDED_EXPIRATION_MS, UnifiedPolicyGate } from '../policy/gate.ts'
 import type { UserSessionConnector, WriteResult } from '../ports.ts'
 import { migrate } from '../storage/migrate.ts'
 import { Store } from '../storage/store.ts'
@@ -77,7 +80,9 @@ function makeConnector(prefix = 'msg') {
   return { connector, calls }
 }
 
-function sendLoopbackRequest(
+const activeHttpServers = new Map<number, Server>()
+
+function sendLoopbackRequestOnce(
   port: number,
   options: {
     method: string
@@ -85,8 +90,10 @@ function sendLoopbackRequest(
     headers?: Record<string, string>
     body?: string
   },
+  useInMemorySocket: boolean,
 ): Promise<{ status: number, json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
+    const server = activeHttpServers.get(port)
     const req = httpRequest(
       {
         host: '127.0.0.1',
@@ -94,6 +101,15 @@ function sendLoopbackRequest(
         method: options.method,
         path: options.path,
         headers: options.headers,
+        ...(useInMemorySocket && server
+          ? {
+              createConnection: () => {
+                const [client, peer] = duplexPair()
+                server.emit('connection', peer)
+                return client as Socket
+              },
+            }
+          : {}),
       },
       res => {
         const chunks: Buffer[] = []
@@ -110,6 +126,25 @@ function sendLoopbackRequest(
     if (options.body !== undefined) req.write(options.body)
     req.end()
   })
+}
+
+async function sendLoopbackRequest(
+  port: number,
+  options: {
+    method: string
+    path: string
+    headers?: Record<string, string>
+    body?: string
+  },
+): Promise<{ status: number, json: Record<string, unknown> }> {
+  try {
+    return await sendLoopbackRequestOnce(port, options, false)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EPERM' && activeHttpServers.has(port)) {
+      return await sendLoopbackRequestOnce(port, options, true)
+    }
+    throw err
+  }
 }
 
 async function withHttpServer(
@@ -129,9 +164,11 @@ async function withHttpServer(
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address() as AddressInfo
+  activeHttpServers.set(address.port, server)
   try {
     await run(address.port)
   } finally {
+    activeHttpServers.delete(address.port)
     await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())))
   }
 }
@@ -1051,6 +1088,436 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(autoCalls.length, 1)
       } finally {
         store.close()
+      }
+    })
+  })
+
+  it('M1-B: UnifiedPolicyGate sparse inheritance, Tool Gate precedence, 30m expiration, promotion proposals, 3-rejection demotion, and auto-60s visible_at + HTTP endpoints', async () => {
+    await withTempDir(async dir => {
+      const db = openStandaloneV2Db(join(dir, 'policy-v3.sqlite'))
+      try {
+        migrate(db, [intentMigration, outboundMigration, outboundV2Migration, policyAndChannelsMigration])
+        const clock = new VirtualClock(1_750_000_000_000)
+        const store = new OutboundStore(db)
+        const breaker = new AutoSendBreaker(db, { autoSendEnabled: true })
+        const policyGate = new UnifiedPolicyGate(db, { nowMs: () => clock.now().getTime() })
+        const { connector: manualConn, calls: manualCalls } = makeConnector('manual-v3')
+        const { connector: autoConn, calls: autoCalls } = makeConnector('auto-v3')
+
+        const gate = new OutboundGate({
+          store,
+          connector: manualConn,
+          autoSendConnector: autoConn,
+          clock,
+          breaker,
+          policyGate,
+        })
+
+        // 1) Cold-start defaults & sparse inheritance
+        const cold = policyGate.resolveDials(OWNER, ['session:s1', 'contact:peer1', 'channel:larkx_manual'])
+        assert.equal(cold.sendMode.value, 'default')
+        assert.equal(cold.sendMode.source, 'factory')
+        assert.equal(cold.initiative.value, 1)
+        assert.equal(cold.initiative.source, 'factory')
+        assert.equal(cold.allowAuto60s.value, false)
+        assert.equal(cold.allowAuto60s.source, 'factory')
+
+        policyGate.setDial(OWNER, 'owner', 'initiative', 2)
+        policyGate.setDial(OWNER, 'contact:peer1', 'sendMode', 'strict')
+        const sparse = policyGate.resolveDials(OWNER, ['session:s1', 'contact:peer1', 'channel:larkx_manual'])
+        assert.equal(sparse.sendMode.value, 'strict')
+        assert.equal(sparse.sendMode.source, 'contact:peer1')
+        assert.equal(sparse.initiative.value, 2)
+        assert.equal(sparse.initiative.source, 'owner')
+        assert.equal(sparse.allowAuto60s.value, false)
+        assert.equal(sparse.allowAuto60s.source, 'factory')
+
+        assert.equal(policyGate.resetDial(OWNER, 'contact:peer1', 'sendMode'), true)
+        assert.equal(policyGate.resolveDials(OWNER, ['contact:peer1']).sendMode.source, 'factory')
+
+        // 2) Deterministic Tool Gate precedence:
+        // deny > R1-R6 > taint narrowing > site > tool > connector > category > require_approval > always_allow
+        policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'category', targetPattern: 'repo_read', effect: 'always_allow' })
+        policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'connector', targetPattern: 'github', effect: 'require_approval' })
+        policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'tool', targetPattern: 'read_file', effect: 'always_allow' })
+        policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'site', targetPattern: 'prod.internal', effect: 'require_approval' })
+        policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'deny', targetPattern: 'rm_rf', effect: 'deny' })
+
+        // tool wins over connector when no site matches
+        const toolWins = policyGate.evaluateToolCall({ owner: OWNER, tool: 'read_file', connector: 'github', category: 'repo_read' })
+        assert.equal(toolWins.decision, 'always_allow')
+        assert.equal(toolWins.winningScopeLevel, 'tool')
+
+        // site wins over tool
+        const siteWins = policyGate.evaluateToolCall({ owner: OWNER, tool: 'read_file', site: 'prod.internal', connector: 'github' })
+        assert.equal(siteWins.decision, 'require_approval')
+        assert.equal(siteWins.winningScopeLevel, 'site')
+
+        // within same level, require_approval > always_allow
+        policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'tool', targetPattern: 'read_file', effect: 'require_approval' })
+        const reqBeatsAllow = policyGate.evaluateToolCall({ owner: OWNER, tool: 'read_file' })
+        assert.equal(reqBeatsAllow.decision, 'require_approval')
+
+        // taint narrowing forces auto-silent -> default and requires approval
+        policyGate.setDial(OWNER, 'owner', 'sendMode', 'auto-silent')
+        const tainted = policyGate.evaluateToolCall({
+          owner: OWNER,
+          tool: 'safe_read',
+          taintTags: ['external_untrusted'],
+        })
+        assert.equal(tainted.decision, 'require_approval')
+        assert.equal(tainted.taintNarrowed, true)
+        assert.equal(tainted.effectiveSendMode, 'default')
+
+        // R1-R6 redline cannot be bypassed
+        const redlineTool = policyGate.evaluateToolCall({
+          owner: OWNER,
+          tool: 'safe_read',
+          redLineInput: {
+            target: DM_CHAT_A,
+            targetKind: 'dm',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            text: 'We will ship by Friday EOD',
+          },
+        })
+        assert.equal(redlineTool.decision, 'require_approval')
+        assert.ok(redlineTool.redLines.some(r => r.code === 'commitment'))
+
+        // deny wins over everything + batch takes strictest
+        const batch = policyGate.evaluateToolBatch([
+          { owner: OWNER, tool: 'other', category: 'repo_read' },
+          { owner: OWNER, tool: 'rm_rf', category: 'repo_read' },
+        ])
+        assert.equal(batch.decision, 'deny')
+        assert.equal(batch.strictestIndex, 1)
+
+        // reset owner sendMode back to default
+        policyGate.resetDial(OWNER, 'owner', 'sendMode')
+
+        // 3) Unattended 30m expiration (excluded from explicit rejection count & demotion)
+        const expDraft = gate.createDraft({
+          owner: OWNER,
+          initiatedBy: 'owner',
+          project: PROJECT,
+          sourceRef: 'exp/1',
+          target: DM_CHAT_A,
+          targetKind: 'dm',
+          op: { kind: 'send', text: 'expiring draft' },
+          knowledgeRevisions: ['k@1'],
+          audience: [PEER_A],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contextScopeKey: 'scope:exp',
+        })
+        await clock.advanceBy(UNATTENDED_EXPIRATION_MS + 1_000)
+        const expiredList = gate.expireUnattended(OWNER)
+        assert.equal(expiredList.length, 1)
+        assert.equal(expiredList[0]!.state, 'denied')
+        assert.equal(expiredList[0]!.expired, true)
+        assert.equal(expiredList[0]!.rejectedExplicit, false)
+        assert.equal(policyGate.resolveDials(OWNER, ['scope:exp']).initiative.value, 2) // NOT demoted!
+
+        // 4) 3 consecutive explicit human rejections auto-demote initiative by 1 (floor 0)
+        policyGate.setDial(OWNER, 'scope:demote', 'initiative', 1)
+        for (let i = 1; i <= 3; i += 1) {
+          await clock.advanceBy(1_000)
+          const d = gate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'owner',
+            project: PROJECT,
+            sourceRef: `rej/${i}`,
+            target: DM_CHAT_A,
+            targetKind: 'dm',
+            op: { kind: 'send', text: `reject me ${i}` },
+            knowledgeRevisions: ['k@1'],
+            audience: [PEER_A],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            contextScopeKey: 'scope:demote',
+          })
+          const rej = gate.rejectDraft(OWNER, d.idempotencyKey, 'bad_tone')
+          assert.equal(rej.rejectedExplicit, true)
+        }
+        assert.equal(policyGate.resolveDials(OWNER, ['scope:demote']).initiative.value, 0)
+        const demotionAudit = policyGate.listLearningProposals(OWNER, { kind: 'initiative_demotion', scopeKey: 'scope:demote' })
+        assert.equal(demotionAudit.length, 1)
+        assert.equal(demotionAudit[0]!.payload.previousLevel, 1)
+        assert.equal(demotionAudit[0]!.payload.nextLevel, 0)
+
+        // 5) Promotion proposal (>=10 unmodified in 14d, >=9/10 last adopted, 0 redlines -> propose-only)
+        for (let i = 1; i <= 10; i += 1) {
+          await clock.advanceBy(1_000)
+          const d = gate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'owner',
+            project: PROJECT,
+            sourceRef: `promo/${i}`,
+            target: DM_CHAT_B,
+            targetKind: 'dm',
+            op: { kind: 'send', text: `Clean status update #${i}` },
+            knowledgeRevisions: ['k@1'],
+            audience: [PEER_B],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_B, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            contextScopeKey: 'scope:promo',
+          })
+          await gate.approveAndSubmit(OWNER, d.idempotencyKey, {
+            draftRevision: 1,
+            knowledgeRevisions: ['k@1'],
+            audience: [PEER_B],
+            grantVersion: 'g1',
+          })
+        }
+        // Propose-only: sendMode stays 'default' until human confirms!
+        assert.equal(policyGate.resolveDials(OWNER, ['scope:promo']).sendMode.value, 'default')
+        const openProposals = policyGate.listLearningProposals(OWNER, {
+          status: 'open',
+          kind: 'send_mode_promotion',
+          scopeKey: 'scope:promo',
+        })
+        assert.equal(openProposals.length, 1)
+        policyGate.confirmLearningProposal(OWNER, openProposals[0]!.proposalId)
+        assert.equal(policyGate.resolveDials(OWNER, ['scope:promo']).sendMode.value, 'auto-silent')
+
+        // 6) auto-60s via HTTP /api/policy/dials + POST /api/outbound/:id/visible + fallback to default if missed
+        const access: OutboundAccess = { owner: OWNER, token: 'tok-v3-http' }
+        await withHttpServer(gate, access, async port => {
+          const headers = {
+            host: `127.0.0.1:${port}`,
+            'x-aiu-token': access.token,
+            'content-type': 'application/json',
+          }
+
+          // Enable allowAuto60s + auto-60s at owner scope via PUT /api/policy/dials
+          const setAllow = await sendLoopbackRequest(port, {
+            method: 'PUT',
+            path: '/api/policy/dials',
+            headers,
+            body: JSON.stringify({ scopeKey: 'owner', field: 'allowAuto60s', value: true }),
+          })
+          assert.equal(setAllow.status, 200)
+
+          const getDials = await sendLoopbackRequest(port, {
+            method: 'GET',
+            path: '/api/policy/dials?scopeChain=owner',
+            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+          })
+          assert.equal(getDials.status, 200)
+          assert.equal(((getDials.json.resolved as Record<string, { value: unknown }>).allowAuto60s)?.value, true)
+
+          // Draft with auto-60s + no red lines
+          const draft60 = gate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'agent',
+            project: PROJECT,
+            sourceRef: 'auto60/1',
+            target: DM_CHAT_A,
+            targetKind: 'dm',
+            op: { kind: 'send', text: '60秒撤回窗口消息' },
+            knowledgeRevisions: ['k@1'],
+            audience: [PEER_A],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            requestedSendMode: 'auto-60s',
+          })
+          assert.equal(draft60.sendMode, 'auto-60s')
+          assert.equal(draft60.visibleAt ?? null, null)
+
+          // Before visible_at is reported, tryExecuteAuto60s does not send
+          const beforeVis = await gate.tryExecuteAuto60s(OWNER, draft60.idempotencyKey)
+          assert.equal(beforeVis.executed, false)
+          assert.equal(beforeVis.reason, 'awaiting_visible_at')
+          assert.equal(autoCalls.length, 0)
+
+          // Report visibility via POST /api/outbound/:id/visible
+          const visRes = await sendLoopbackRequest(port, {
+            method: 'POST',
+            path: `/api/outbound/${draft60.idempotencyKey}/visible`,
+            headers,
+            body: JSON.stringify({}),
+          })
+          assert.equal(visRes.status, 200)
+          assert.equal(typeof visRes.json.visibleAt, 'number')
+
+          // Immediately after visible_at: undo window is active
+          await clock.advanceBy(30_000)
+          const midWindow = await gate.tryExecuteAuto60s(OWNER, draft60.idempotencyKey)
+          assert.equal(midWindow.executed, false)
+          assert.equal(midWindow.reason, 'undo_window_active')
+
+          // After 60s from visible_at: auto-sends tagged with 〔AI分身 · h1〕
+          await clock.advanceBy(31_000)
+          const sent60 = await gate.tryExecuteAuto60s(OWNER, draft60.idempotencyKey)
+          assert.equal(sent60.executed, true)
+          assert.equal(sent60.intent.state, 'confirmed')
+          assert.equal(autoCalls.length, 1)
+          const sent60Text = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
+          assert.ok(sent60Text.endsWith('〔AI分身 · h1〕'))
+
+          // Missed visibility (sleep/lock): falls back to 'default' (manual)
+          const missedDraft = gate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'agent',
+            project: PROJECT,
+            sourceRef: 'auto60/missed',
+            target: DM_CHAT_A,
+            targetKind: 'dm',
+            op: { kind: 'send', text: '息屏未展示的消息' },
+            knowledgeRevisions: ['k@1'],
+            audience: [PEER_A],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            requestedSendMode: 'auto-60s',
+          })
+          await clock.advanceBy(65_000)
+          const missedRes = await gate.tryExecuteAuto60s(OWNER, missedDraft.idempotencyKey)
+          assert.equal(missedRes.executed, false)
+          assert.equal(missedRes.reason, 'visibility_window_missed_fallback_default')
+          assert.equal(missedRes.intent.sendMode, 'default')
+          assert.equal(autoCalls.length, 1)
+
+          // Reset dial via DELETE /api/policy/dials
+          const delDial = await sendLoopbackRequest(port, {
+            method: 'DELETE',
+            path: '/api/policy/dials?scopeKey=owner&field=allowAuto60s',
+            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+          })
+          assert.equal(delDial.status, 200)
+          assert.equal(delDial.json.deleted, true)
+          assert.equal(policyGate.resolveDials(OWNER, ['owner']).allowAuto60s.value, false)
+          assert.ok(manualCalls.length >= 10)
+        })
+
+        // 7) policy_dials promotions & 3-rejection demotions take precedence even when outbound_send_modes has a prior row!
+        policyGate.resetDial(OWNER, 'owner', 'initiative')
+        const sendModes = new SendModeStore(db)
+        const shadowPeer = 'ref:feishu/t1/participant/shadow_peer' as Ref
+        const shadowChat = 'ref:feishu/t1/conversation/shadow_chat' as Ref
+        await clock.advanceBy(1_000)
+        sendModes.setPolicy({
+          owner: OWNER,
+          contactRef: shadowPeer,
+          category: 'checkin',
+          initiative: 'normal',
+          sendMode: 'default',
+          at: clock.now().getTime(),
+        })
+        assert.equal(sendModes.getPolicy(OWNER, shadowPeer, 'checkin', clock.now().getTime()).updatedAt > 0, true)
+
+        const shadowGate = new OutboundGate({
+          store,
+          connector: manualConn,
+          autoSendConnector: autoConn,
+          clock,
+          breaker,
+          sendModes,
+          policyGate,
+        })
+
+        // Promote via UnifiedPolicyGate (10 unmodified approvals) and confirm proposal
+        for (let i = 1; i <= 10; i += 1) {
+          await clock.advanceBy(1_000)
+          const d = shadowGate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'owner',
+            project: PROJECT,
+            sourceRef: `shadow-promo/${i}`,
+            target: shadowChat,
+            targetKind: 'dm',
+            op: { kind: 'send', text: `Shadow promo #${i}` },
+            knowledgeRevisions: ['k@1'],
+            audience: [shadowPeer],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: shadowChat, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            contactRef: shadowPeer,
+            category: 'checkin',
+            contextScopeKey: `contact:${shadowPeer}`,
+          })
+          await shadowGate.approveAndSubmit(OWNER, d.idempotencyKey, {
+            draftRevision: 1,
+            knowledgeRevisions: ['k@1'],
+            audience: [shadowPeer],
+            grantVersion: 'g1',
+          })
+        }
+        const shadowProp = policyGate.listLearningProposals(OWNER, {
+          status: 'open',
+          kind: 'send_mode_promotion',
+          scopeKey: `contact:${shadowPeer}`,
+        })[0]
+        assert.ok(shadowProp)
+        await clock.advanceBy(1_000)
+        policyGate.confirmLearningProposal(OWNER, shadowProp.proposalId, clock.now().getTime())
+
+        const promotedPlan = shadowGate.evaluateDraftPlan({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'shadow-promo/check',
+          target: shadowChat,
+          targetKind: 'dm',
+          op: { kind: 'send', text: 'Should use auto-silent from policy_dials' },
+          knowledgeRevisions: ['k@1'],
+          audience: [shadowPeer],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: shadowChat, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: shadowPeer,
+          category: 'checkin',
+        })
+        assert.equal(promotedPlan.effectiveSendMode, 'auto-silent')
+        assert.equal(promotedPlan.requiresHumanApproval, false)
+
+        // Now 3 explicit rejections demote initiative to 0 ('strict') and override send_modes immediately
+        for (let i = 1; i <= 3; i += 1) {
+          await clock.advanceBy(1_000)
+          const d = shadowGate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'owner',
+            project: PROJECT,
+            sourceRef: `shadow-rej/${i}`,
+            target: shadowChat,
+            targetKind: 'dm',
+            op: { kind: 'send', text: `Reject shadow ${i}` },
+            knowledgeRevisions: ['k@1'],
+            audience: [shadowPeer],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: shadowChat, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
+            contactRef: shadowPeer,
+            category: 'checkin',
+            contextScopeKey: `contact:${shadowPeer}`,
+          })
+          shadowGate.rejectDraft(OWNER, d.idempotencyKey, 'unwanted')
+        }
+        const demotedPlan = shadowGate.evaluateDraftPlan({
+          owner: OWNER,
+          initiatedBy: 'agent',
+          project: PROJECT,
+          sourceRef: 'shadow-rej/check',
+          target: shadowChat,
+          targetKind: 'dm',
+          op: { kind: 'send', text: 'Should be downgraded to strict by demotion' },
+          knowledgeRevisions: ['k@1'],
+          audience: [shadowPeer],
+          grantVersion: 'g1',
+          provenance: [{ kind: 'conversation', ref: shadowChat, sensitivity: 'normal' }],
+          ownerHasSentToTarget: true,
+          contactRef: shadowPeer,
+          category: 'checkin',
+        })
+        assert.equal(policyGate.resolveDials(OWNER, [`contact:${shadowPeer}`]).initiative.value, 0)
+        assert.equal(demotedPlan.effectiveSendMode, 'strict')
+        assert.equal(demotedPlan.requiresHumanApproval, true)
+      } finally {
+        db.close()
       }
     })
   })

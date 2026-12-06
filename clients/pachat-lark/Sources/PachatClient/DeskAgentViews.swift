@@ -313,16 +313,30 @@ public struct PersonalAgentChatView: View {
       VStack(alignment: msg.own ? .trailing : .leading, spacing: 4) {
         HStack(spacing: 6) {
           Text(verbatim: msg.own ? superAgent.profile.name : superAgent.profile.assistantName).font(Theme.font(12.5, .semibold))
+          if msg.isOfflineError {
+            Badge(text: "Core 离线", foreground: Color(rgb: 0xc0352b), background: Color(rgb: 0xfdeeed))
+          }
           Text(verbatim: DeskProjection.shortTime(msg.at)).font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
         VStack(alignment: .leading, spacing: 4) {
-          Text(verbatim: msg.text).font(Theme.font(14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-          if let ref = msg.ref {
+          Text(verbatim: msg.text.isEmpty && desk.chiefThinking ? "思考与检索中…" : msg.text)
+            .font(Theme.font(14))
+            .foregroundStyle(msg.isOfflineError ? Color(rgb: 0x7f1d1d) : Theme.ink)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+          if let ref = msg.ref, !msg.isOfflineError {
             Text(verbatim: "依据：\(ref)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.agent)
           }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(msg.own ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf5f5f7), in: Bubble(own: msg.own))
+        .background(
+          msg.isOfflineError ? Color(rgb: 0xfef2f2) : (msg.own ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf5f5f7)),
+          in: Bubble(own: msg.own)
+        )
+        .overlay(
+          Bubble(own: msg.own)
+            .stroke(msg.isOfflineError ? Color(rgb: 0xc0352b).opacity(0.35) : .clear, lineWidth: 1)
+        )
       }
       if msg.own { SuperOwnerAvatarView(store: superAgent, size: 34) }
     }
@@ -334,6 +348,19 @@ public struct PersonalAgentChatView: View {
 
     return VStack(alignment: .leading, spacing: 8) {
       DeskFlowLayout(spacing: 7, lineSpacing: 6) {
+        Button {
+          desk.ownerSensitivityL4.toggle()
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: desk.ownerSensitivityL4 ? "lock.open.fill" : "lock.fill")
+              .font(.system(size: 10))
+            Text(desk.ownerSensitivityL4 ? "上下文权限: L4 全量" : "上下文权限: Normal")
+          }
+          .font(Theme.font(11.5, .semibold))
+          .foregroundStyle(desk.ownerSensitivityL4 ? Theme.agent : Theme.muted)
+          .padding(.horizontal, 10).frame(height: 26)
+          .background(desk.ownerSensitivityL4 ? Theme.purple : Color(rgb: 0xf2f2f5), in: Capsule())
+        }
         if kwChat != nil {
           Button("把聊天提醒时限改为 \(nextH) 小时（写 Core）") {
             Task { await desk.sendChiefMessage("把聊天提醒时限改为 \(nextH) 小时") }
@@ -708,7 +735,7 @@ public struct DeskWalLogSheet: View {
         Button("关闭") { desk.walSheetOpen = false }.font(Theme.font(12)).foregroundStyle(Theme.muted)
       }
       if desk.overlay.walReceipts.isEmpty {
-        Text("暂无已批准的外发草稿。在幕僚台点「批准外发」并等待 5 秒缓冲后将记录在此（绝不向真实飞书发消息）。")
+        Text("暂无已批准的外发草稿。在幕僚台点「批准外发」并等待 5 秒缓冲后将记录在此。")
           .font(Theme.font(12.5)).foregroundStyle(Theme.muted).padding(.vertical, 16)
       } else {
         ScrollView {
@@ -721,7 +748,16 @@ public struct DeskWalLogSheet: View {
                   Text(verbatim: DeskProjection.shortTime(w.recordedAt)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
                 }
                 Text(verbatim: w.text).font(Theme.font(13))
-                Text(verbatim: "key: \(w.idempotencyKey) · 未真发飞书").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.muted)
+              HStack(spacing: 6) {
+                if let badge = w.provenanceBadge {
+                  Text(verbatim: badge)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Theme.agent)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Theme.purple, in: Capsule())
+                }
+                Text(verbatim: "key: \(w.idempotencyKey)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.muted)
+              }
               }.padding(12).background(Color(rgb: 0xf5f5f7), in: RoundedRectangle(cornerRadius: 12))
             }
           }

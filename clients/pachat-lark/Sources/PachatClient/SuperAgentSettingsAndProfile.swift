@@ -223,7 +223,19 @@ public struct SuperAgentSettingsModal: View {
         Divider().padding(.vertical, 4)
         toggleRow("提醒提示音", subtitle: "新提醒到达时播放默认系统提示音", isOn: bridge.sound)
         Divider().padding(.vertical, 4)
-        toggleRow("自动展开长消息", subtitle: "在飞书只读会话中完整显示长文本", isOn: bridge.expandLongMessages)
+        toggleRow("自动展开长消息", subtitle: "在只读会话中完整显示长文本", isOn: bridge.expandLongMessages)
+        Divider().padding(.vertical, 4)
+        toggleRow(
+          "幕僚对话全量上下文 (L4 隐私上限)",
+          subtitle: "允许本人直接访问私密上下文（l4）；关闭则降为普通视图（normal）",
+          isOn: Binding(
+            get: { desk.ownerSensitivityL4 },
+            set: {
+              desk.ownerSensitivityL4 = $0
+              store.ownerSensitivityL4 = $0
+            }
+          )
+        )
       }
 
       settingsTile {
@@ -364,7 +376,7 @@ public struct SuperAgentSettingsModal: View {
   }
 
   private var privacyTab: some View {
-    let fullID = bridge.accountID ?? "未连接飞书账号"
+    let fullID = bridge.accountID ?? "未连接通道账号"
     let shortID: String = {
       guard let id = bridge.accountID, id.count > 16 else { return fullID }
       return "\(id.prefix(8))…\(id.suffix(6))"
@@ -383,7 +395,7 @@ public struct SuperAgentSettingsModal: View {
           }
           Divider()
           HStack(spacing: 8) {
-            Text("飞书账号 ID").font(Theme.font(12.5, .semibold))
+            Text("通道账号 ID").font(Theme.font(12.5, .semibold))
             Spacer()
             Text(verbatim: shortID)
               .font(.system(size: 11, design: .monospaced))
@@ -415,7 +427,7 @@ public struct SuperAgentSettingsModal: View {
       settingsTile {
         DisclosureGroup("本地 WAL 外发记录（\(desk.walCount)）", isExpanded: $showWal) {
           if desk.overlay.walReceipts.isEmpty {
-            Text("暂无已批准记录。外发草稿均受 5 秒缓冲保护，演示不会真发飞书。")
+            Text("暂无已批准记录。外发草稿均受 5 秒本地撤回缓冲与 WAL 门禁保护。")
               .font(Theme.font(11.5)).foregroundStyle(Theme.muted).padding(.top, 6)
           } else {
             VStack(alignment: .leading, spacing: 6) {

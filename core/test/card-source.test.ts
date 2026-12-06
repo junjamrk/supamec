@@ -383,8 +383,11 @@ for (const hours of [48,72]) {
     assert.ok(result.evidenceRefs.includes(s.first.id))
     assert.match(result.evidenceRefs[1]!,/^observation\/private\/\d+$/u)
     const path = s.url+'/api/entities/'+encodeURIComponent(entity)
-    assert.equal((await request(path)).status,404)
-    assert.deepEqual(await (await request(path+'/observations')).json(),{items:[]})
+    const headers = {'X-Aiu-Token': s.token}
+    assert.equal((await request(path)).status,403)
+    assert.equal((await request(path,{headers})).status,404)
+    assert.equal((await request(path+'/observations')).status,403)
+    assert.deepEqual(await (await request(path+'/observations',{headers})).json(),{items:[]})
     await s.boot(start+72*hour+1)
     assert.deepEqual(await s.inbox(),notices)
   })
@@ -458,7 +461,9 @@ it('opens an off-page card by exact ID and alias, reverses to the same visible d
     new URLSearchParams({event,...(d===undefined?{}:{decision:String(d)})})
   const headers={'X-Aiu-Token':s.token}
   const url=route(alias,s.first.id,decision.id)
-  const latest=messagesResponse.parse(await (await request(s.url+'/api/conversations/'+encodeURIComponent(binding.stream)+'/messages?limit=50')).json())
+  const messagesUrl=s.url+'/api/conversations/'+encodeURIComponent(binding.stream)+'/messages?limit=50'
+  assert.equal((await request(messagesUrl)).status,403)
+  const latest=messagesResponse.parse(await (await request(messagesUrl,{headers})).json())
   assert.equal(latest.items.length,50)
   assert.ok(!latest.items.some((m:Change)=>m.id===s.first.id))
   assert.equal((await request(url)).status,403)

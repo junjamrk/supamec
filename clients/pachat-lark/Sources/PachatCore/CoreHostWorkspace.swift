@@ -21,7 +21,7 @@ final class UnavailableAccountTransport: URLProtocol, @unchecked Sendable {
 final class CoreHostWorkspace {
   nonisolated static var connectionError: NSError {
     NSError(domain: "PachatCore", code: 1, userInfo: [NSLocalizedDescriptionKey:
-      "请在 Core 的账号配置中启用飞书会话。"])
+      "请在 Core 的账号配置中启用消息通道会话。"])
   }
   let store: Inbox
   private let domain: String
@@ -31,6 +31,7 @@ final class CoreHostWorkspace {
   private var accountRefresh:Task<Void,Never>?
   private var accountObservers:[NSObjectProtocol]=[]
   private var workspaceObservers:[NSObjectProtocol]=[]
+  private var stateProbe: StateProbe?
 
   convenience init() throws {
     let env = ProcessInfo.processInfo.environment
@@ -55,6 +56,9 @@ final class CoreHostWorkspace {
       store.openReminders(persist:false,ledger:showLedger)
     }
     installAccountFeed(AccountChatFeed(client:api))
+    let probe = StateProbe(client: api)
+    stateProbe = probe
+    probe.start()
   }
 
   func installAccountFeed(_ feed:AccountChatFeed) {

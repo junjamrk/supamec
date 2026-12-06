@@ -105,12 +105,14 @@ struct Badge: View {
       .frame(height: 19).background(background, in: Capsule()).fixedSize()
   }
 }
+import PachatClient
+
 enum ChatPanel: Identifiable {
-  case agents(String, String?, String?)
+  case cockpit(String, String?)
   case chart
   var id: String {
     switch self {
-    case .agents: return "agents"
+    case .cockpit: return "cockpit"
     case .chart: return "chart"
     }
   }
@@ -235,12 +237,35 @@ struct ChatView: View {
     }
     .sheet(item: $panel) { which in
       switch which {
-      case .agents(let prompt, let agent, let localRoom):
-        AgentCenter(
-          api: inbox.api, initialText: prompt, preferredAgent: agent,
-          onInsert: localRoom.map { room in
-            { agent, job, output in inbox.postAgent(agent, job, output, to: room) }
-          })
+      case .cockpit(_, let runtimeFilter):
+        VStack(spacing: 0) {
+          HStack {
+            Text(prefs.text("Dynamic Harness 驾驶舱", "Dynamic Harness Cockpit"))
+              .font(Theme.font(15, .bold))
+            Spacer()
+            Button(prefs.text("关闭", "Close")) { panel = nil }
+              .keyboardShortcut(.cancelAction)
+          }
+          .padding(.horizontal, 18)
+          .padding(.vertical, 12)
+          Divider()
+          if let reader = inbox.personalInbox {
+            ScrollView {
+              SuperAgentHarnessCockpitView(
+                store: reader.superAgent,
+                desk: reader.desk,
+                filterRuntimeId: runtimeFilter
+              )
+              .padding(16)
+            }
+          } else {
+            Text(prefs.text("请先连接本机 Core 工作区以打开 Agent 驾驶舱。", "Connect local Core workspace to open the Agent Cockpit."))
+              .font(Theme.font(13))
+              .foregroundStyle(Theme.muted)
+              .padding(28)
+          }
+        }
+        .frame(minWidth: 720, minHeight: 520)
       case .chart:
         VStack(alignment: .trailing) {
           Button(prefs.text("关闭", "Close")) { panel = nil }.keyboardShortcut(.cancelAction)
@@ -258,8 +283,8 @@ struct ChatView: View {
     }
   }
   private func openAgents(_ prompt: String = "") {
-    panel = .agents(
-      prompt, inbox.identity == "me" ? nil : inbox.identity, inbox.live ? nil : inbox.selected)
+    let runtimeFilter = inbox.identity == "me" ? nil : "local:\(inbox.identity)"
+    panel = .cockpit(prompt, runtimeFilter)
   }
   private func retry() async {
     guard !retrying else { return }
@@ -382,7 +407,7 @@ struct ChatView: View {
             Button(prefs.text("设置", "Settings")) {
               NotificationCenter.default.post(name: .pachatOpenSettings, object: nil)
             }
-            Button(prefs.text("飞书连接", "Lark connection")) { inbox.openLogin() }
+            Button(prefs.text("通道连接", "Channel connection")) { inbox.openLogin() }
           }
       }.padding(.bottom, 16)
     }.background(Theme.rail).overlay(alignment: .trailing) {
@@ -430,7 +455,7 @@ struct ChatView: View {
       }
       if inbox.live && !inbox.contacts && groupSearch {
         HStack {
-          TextField(prefs.text("搜索飞书群", "Find Lark groups"), text: $inbox.query).onSubmit {
+          TextField(prefs.text("搜索群组", "Find groups"), text: $inbox.query).onSubmit {
             Task { await inbox.search() }
           }
           Button(prefs.text("搜索", "Search")) { Task { await inbox.search() } }
@@ -472,13 +497,13 @@ struct ChatView: View {
               }
             }
             if inbox.hasPersonalDesk && !inbox.rooms.isEmpty {
-              DeskSidebarLabel(text: prefs.text("飞书会话", "Lark chats"))
+              DeskSidebarLabel(text: prefs.text("外部会话", "Channel chats"))
             }
             ForEach(inbox.rooms) { chat in roomRow(chat) }
             if let feed=inbox.accountFeed, inbox.canOpenReminders, feed.enabled || feed.directoryError != nil {
               if let problem=feed.directoryError { hint(problem) }
               if feed.hasMoreRooms {
-                Button(prefs.text("更多飞书会话", "More Lark chats")) { Task { await feed.directory(more:true) } }
+                Button(prefs.text("更多外部会话", "More channel chats")) { Task { await feed.directory(more:true) } }
                   .font(Theme.font(12)).foregroundStyle(Theme.agent).padding(.top,8).disabled(feed.loadingRooms)
               }
               Button(prefs.text("刷新会话", "Refresh chats")) { Task { await feed.directory(); await inbox.readSelectedAccountRoom() } }
@@ -578,7 +603,7 @@ struct ChatView: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 11) {
         VStack(alignment: .leading, spacing: 5) {
-          Text(inbox.room?.title ?? prefs.text("飞书消息", "Lark messages")).font(
+          Text(inbox.room?.title ?? prefs.text("外部消息", "Channel messages")).font(
             Theme.font(19, .semibold)
           ).tracking(-0.35).lineLimit(1)
           Text(subtitle).font(Theme.font(14)).foregroundStyle(Theme.muted).lineLimit(1)
@@ -607,19 +632,19 @@ struct ChatView: View {
           Button(prefs.text("查找消息", "Find in chat")) { toggleFind() }.keyboardShortcut(
             "f", modifiers: .command)
           if inbox.live {
-            Button(prefs.text("搜索飞书群", "Find Lark groups")) {
+            Button(prefs.text("搜索群组", "Find groups")) {
               inbox.contacts = false
               groupSearch.toggle()
             }
           }
-          Button(prefs.text("本机 Agent", "Local agents")) { openAgents() }
+          Button(prefs.text("Agent 驾驶舱", "Agent Cockpit")) { openAgents() }
           if let room = inbox.room {
             Button(prefs.text("会话详情", "Chat details")) {
               inbox.details = inbox.details?.id == room.id ? nil : room
             }
           }
           Divider()
-          Button(prefs.text("飞书连接与工作区", "Lark connection & workspace")) { inbox.openLogin() }
+          Button(prefs.text("工作区与通道连接", "Workspace & channel connection")) { inbox.openLogin() }
           Button(prefs.text("设置", "Settings")) {
             NotificationCenter.default.post(name: .pachatOpenSettings, object: nil)
           }
@@ -688,8 +713,8 @@ struct ChatView: View {
         reduced || prefs.reduceMotion ? nil : .easeOut(duration: 0.22), value: inbox.details?.id)
   }
   private var subtitle: String {
-    if inbox.isAccountRoom(inbox.selected) { return prefs.text("飞书 · 可阅读与保存草稿","Lark · history and drafts") }
-    if inbox.live { return prefs.text("飞书 · 消息与文件", "Lark · messages and files") }
+    if inbox.isAccountRoom(inbox.selected) { return prefs.text("外部通道 · 可阅读与保存草稿","Channel · history and drafts") }
+    if inbox.live { return prefs.text("外部通道 · 消息与文件", "Channel · messages and files") }
     if let id = inbox.selected, let people = inbox.local.members[id] {
       let agents = people.filter { ["codex", "claude", "chatgpt", "manus", "hermes"].contains($0) }
         .count
@@ -844,7 +869,7 @@ struct ChatView: View {
         "此账号的监听器正在其他进程中使用。释放后可重新连接。",
         "Another process is listening on this account. Reconnect when it is free.")
     case "expired":
-      return prefs.text("飞书登录已失效，请点右上角重新扫码。", "Sign in again to continue receiving Lark messages.")
+      return prefs.text("通道登录已失效，请点右上角重新扫码。", "Sign in again to continue receiving channel messages.")
     case "retry":
       return prefs.text(
         "正在重连，恢复后会补取会话历史。", "Reconnecting. Chat history will sync when the connection recovers.")
@@ -854,7 +879,7 @@ struct ChatView: View {
   private var connectionSheet: some View {
     VStack(alignment: .leading, spacing: 16) {
       HStack {
-        Text(prefs.text("飞书消息流", "Lark connection")).font(Theme.font(21, .bold))
+        Text(prefs.text("通道消息流", "Channel connection")).font(Theme.font(21, .bold))
         Spacer()
         Button {
           inbox.closeSheet()
@@ -894,7 +919,7 @@ struct ChatView: View {
             inbox.login?.loginPending == true
               ? prefs.text("等待扫码", "Waiting for scan")
               : inbox.login?.signedIn == true && inbox.login?.feed != "expired"
-                ? prefs.text("打开飞书消息", "Open Lark") : prefs.text("获取登录二维码", "Get sign-in code")
+                ? prefs.text("打开消息通道", "Open Channel") : prefs.text("获取登录二维码", "Get sign-in code")
           )
           .padding(.vertical, 8).padding(.horizontal, 15).foregroundStyle(.white).background(
             Theme.ink, in: Capsule())

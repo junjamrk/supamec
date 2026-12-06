@@ -45,7 +45,7 @@ func makeWindow(
     contentRect: NSRect(origin: .zero, size: size),
     styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
     backing: .buffered, defer: false)
-  window.title = "Pachat · 飞书消息"
+  window.title = "Pachat · Super Agent"
   window.titleVisibility = .hidden
   window.titlebarAppearsTransparent = true
   window.titlebarSeparatorStyle = .none

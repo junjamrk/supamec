@@ -10,7 +10,7 @@
  */
 
 import { isIP } from 'node:net'
-import { FEISHU_DOMAIN_EXCLUSIONS } from './sandbox.ts'
+import { ALL_ISOLATED_DOMAIN_EXCLUSIONS } from './sandbox.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
 
 export const RFC1918_CIDRS_V4: readonly string[] = [
@@ -33,21 +33,18 @@ export const BLOCKED_CIDRS_V6: readonly string[] = [
   'fc00::/7',
   'fe80::/10',
   'ff00::/8',
+  '::ffff:0.0.0.0/104',
   '::ffff:127.0.0.0/104',
   '::ffff:10.0.0.0/104',
+  '::ffff:100.64.0.0/106',
   '::ffff:172.16.0.0/108',
   '::ffff:192.168.0.0/112',
   '::ffff:169.254.0.0/112',
+  '::ffff:224.0.0.0/100',
 ]
 
 export const ISOLATED_FEISHU_DOMAINS: readonly string[] = [
-  ...FEISHU_DOMAIN_EXCLUSIONS,
-  '*.feishu-boe.cn',
-  '*.feishu-pre.cn',
-  '*.larkoffice-boe.com',
-  '*.lark-internal.net',
-  '*.bytedance.net',
-  '*.byted.org',
+  ...ALL_ISOLATED_DOMAIN_EXCLUSIONS,
 ]
 
 export interface NftEgressPolicyOptions {
@@ -64,6 +61,7 @@ export interface NftEgressPolicyOptions {
   extraBlockedCidrsV4?: readonly string[]
   extraBlockedCidrsV6?: readonly string[]
   extraBlockedDomains?: readonly string[]
+  resolvedDomainIps?: Readonly<Record<string, readonly string[]>>
   runtimeId?: string
 }
 
@@ -124,35 +122,97 @@ function ipv4CidrsOverlap(aRaw: string, bRaw: string): boolean {
   return ((a.network & mask) >>> 0) === ((b.network & mask) >>> 0)
 }
 
-function normalizeIpv6Prefix(raw: string): string | null {
-  const trimmed = raw.trim().toLowerCase()
-  const [ipPart, prefixPart] = trimmed.includes('/') ? trimmed.split('/', 2) : [trimmed, '128']
-  if (!ipPart || isIP(ipPart) !== 6) return null
-  if (prefixPart === undefined || !/^\d{1,3}$/.test(prefixPart)) return null
-  const prefix = Number(prefixPart)
-  if (prefix < 0 || prefix > 128) return null
-  return `${ipPart}/${prefix}`
+const IPV6_ALL_ONES = (1n << 128n) - 1n
+
+function parseIpv6ToBigInt(ip: string): bigint | null {
+  const cleaned = ip.trim().toLowerCase().split('%', 1)[0] ?? ''
+  if (!cleaned || isIP(cleaned) !== 6) return null
+
+  const dblIdx = cleaned.indexOf('::')
+  if (dblIdx !== -1 && cleaned.indexOf('::', dblIdx + 2) !== -1) {
+    return null
+  }
+
+  const expandSide = (side: string): number[] | null => {
+    if (!side) return []
+    const groups = side.split(':')
+    const out: number[] = []
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i]!
+      if (g.includes('.')) {
+        if (i !== groups.length - 1) return null
+        const v4 = parseIpv4ToUint32(g)
+        if (v4 === null) return null
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(g)) return null
+        out.push(Number.parseInt(g, 16))
+      }
+    }
+    return out
+  }
+
+  let hextets: number[]
+  if (dblIdx === -1) {
+    const parsed = expandSide(cleaned)
+    if (!parsed || parsed.length !== 8) return null
+    hextets = parsed
+  } else {
+    const left = expandSide(cleaned.slice(0, dblIdx))
+    const right = expandSide(cleaned.slice(dblIdx + 2))
+    if (!left || !right) return null
+    const zerosNeeded = 8 - (left.length + right.length)
+    if (zerosNeeded < 1) return null
+    hextets = [...left, ...new Array<number>(zerosNeeded).fill(0), ...right]
+  }
+
+  if (hextets.length !== 8) return null
+  let acc = 0n
+  for (const h of hextets) {
+    acc = (acc << 16n) | BigInt(h)
+  }
+  return acc
 }
 
-function isBlockedIpv6Prefix(cidrV6: string): boolean {
-  const lower = cidrV6.trim().toLowerCase()
-  const addr = lower.split('/', 1)[0] ?? ''
-  return (
-    addr === '::'
-    || addr === '::1'
-    || addr.startsWith('fc')
-    || addr.startsWith('fd')
-    || addr.startsWith('fe8')
-    || addr.startsWith('fe9')
-    || addr.startsWith('fea')
-    || addr.startsWith('feb')
-    || addr.startsWith('ff')
-    || addr.startsWith('::ffff:127.')
-    || addr.startsWith('::ffff:10.')
-    || addr.startsWith('::ffff:169.254.')
-    || addr.startsWith('::ffff:192.168.')
-    || /^::ffff:172\.(?:1[6-9]|2\d|3[0-1])\./.test(addr)
-  )
+function ipv6Mask(prefix: number): bigint {
+  if (prefix <= 0) return 0n
+  if (prefix >= 128) return IPV6_ALL_ONES
+  return (IPV6_ALL_ONES << BigInt(128 - prefix)) & IPV6_ALL_ONES
+}
+
+function parseCidrV6(raw: string): { network: bigint; prefix: number; normalized: string } | null {
+  const trimmed = raw.trim().toLowerCase()
+  const [ipPart, prefixPart] = trimmed.includes('/') ? trimmed.split('/', 2) : [trimmed, '128']
+  if (!ipPart || prefixPart === undefined || !/^\d{1,3}$/.test(prefixPart)) return null
+  const prefix = Number(prefixPart)
+  if (prefix < 0 || prefix > 128) return null
+  const ipNum = parseIpv6ToBigInt(ipPart)
+  if (ipNum === null) return null
+  const mask = ipv6Mask(prefix)
+  const network = ipNum & mask
+  return { network, prefix, normalized: `${ipPart}/${prefix}` }
+}
+
+function ipv6CidrsOverlap(aRaw: string, bRaw: string): boolean {
+  const a = parseCidrV6(aRaw)
+  const b = parseCidrV6(bRaw)
+  if (!a || !b) return false
+  const minPrefix = Math.min(a.prefix, b.prefix)
+  const mask = ipv6Mask(minPrefix)
+  return (a.network & mask) === (b.network & mask)
+}
+
+function normalizeIpv6Prefix(raw: string): string | null {
+  return parseCidrV6(raw)?.normalized ?? null
+}
+
+function isBlockedIpv6Prefix(cidrV6: string, extraBlocked: readonly string[] = []): boolean {
+  for (const blocked of [...BLOCKED_CIDRS_V6, ...extraBlocked]) {
+    if (ipv6CidrsOverlap(cidrV6, blocked)) {
+      return true
+    }
+  }
+  return false
 }
 
 export function domainMatchesPattern(domain: string, pattern: string): boolean {
@@ -231,7 +291,7 @@ export function buildRakazoNftEgressRuleset(options: NftEgressPolicyOptions = {}
         detail: `Invalid IPv6 CIDR in nft allowlist: ${raw}`,
       })
     }
-    if (isolated && isBlockedIpv6Prefix(parsed)) {
+    if (isolated && isBlockedIpv6Prefix(parsed, options.extraBlockedCidrsV6)) {
       throw new RuntimeSandboxError('policy_violation', {
         runtimeId,
         tier: 'microvm',
@@ -271,7 +331,7 @@ export function buildRakazoNftEgressRuleset(options: NftEgressPolicyOptions = {}
         detail: `Invalid IPv6 DNS server in nft allowlist: ${raw}`,
       })
     }
-    if (isolated && isBlockedIpv6Prefix(parsed)) {
+    if (isolated && isBlockedIpv6Prefix(parsed, options.extraBlockedCidrsV6)) {
       throw new RuntimeSandboxError('policy_violation', {
         runtimeId,
         tier: 'microvm',
@@ -295,9 +355,54 @@ export function buildRakazoNftEgressRuleset(options: NftEgressPolicyOptions = {}
     allowedDomains.push(domain)
   }
 
+  if (options.resolvedDomainIps) {
+    for (const [rawDomain, ips] of Object.entries(options.resolvedDomainIps)) {
+      const domain = rawDomain.trim().toLowerCase()
+      if (!domain) continue
+      const isBlockedDomain = blockedDomains.some(pat => domainMatchesPattern(domain, pat))
+      const isAllowedDomain = !isBlockedDomain && allowedDomains.some(pat => domainMatchesPattern(domain, pat))
+      for (const rawIp of ips) {
+        const ip = rawIp.trim()
+        const kind = isIP(ip)
+        if (kind === 4) {
+          const parsed4 = parseCidrV4(`${ip}/32`)
+          if (!parsed4) continue
+          if (isBlockedDomain) {
+            if (!blockedCidrsV4.includes(parsed4.normalized)) blockedCidrsV4.push(parsed4.normalized)
+          } else if (isAllowedDomain) {
+            if (isolated && blockedCidrsV4.some(blocked => ipv4CidrsOverlap(parsed4.normalized, blocked))) {
+              throw new RuntimeSandboxError('policy_violation', {
+                runtimeId,
+                tier: 'microvm',
+                detail: `Refusing resolved private/metadata IPv4 ${ip} for domain ${domain}`,
+              })
+            }
+            if (!allowedCidrsV4.includes(parsed4.normalized)) allowedCidrsV4.push(parsed4.normalized)
+          }
+        } else if (kind === 6) {
+          const parsed6 = normalizeIpv6Prefix(`${ip}/128`)
+          if (!parsed6) continue
+          if (isBlockedDomain) {
+            if (!blockedCidrsV6.includes(parsed6)) blockedCidrsV6.push(parsed6)
+          } else if (isAllowedDomain) {
+            if (isolated && isBlockedIpv6Prefix(parsed6, options.extraBlockedCidrsV6)) {
+              throw new RuntimeSandboxError('policy_violation', {
+                runtimeId,
+                tier: 'microvm',
+                detail: `Refusing resolved private/metadata IPv6 ${ip} for domain ${domain}`,
+              })
+            }
+            if (!allowedCidrsV6.includes(parsed6)) allowedCidrsV6.push(parsed6)
+          }
+        }
+      }
+    }
+  }
+
   const lines: string[] = [
     '#!/usr/sbin/nft -f',
     '# Rakazo Apache-2.0 derived default-drop microVM egress isolation ruleset',
+    `table inet ${tableName}`,
     `flush table inet ${tableName}`,
     `table inet ${tableName} {`,
     `  chain ${chainName} {`,
@@ -403,12 +508,10 @@ export function isEgressTargetAllowed(spec: NftRulesetSpec, target: string): boo
   }
 
   if (ipKind === 6) {
-    if (trimmed === '::1') return spec.allowLoopback
-    if (isBlockedIpv6Prefix(`${trimmed}/128`)) return false
-    return spec.allowedCidrsV6.some(c => {
-      const prefixIp = c.split('/', 1)[0]?.toLowerCase()
-      return prefixIp === trimmed || trimmed.startsWith(prefixIp?.replace(/::$/u, ':') ?? '')
-    })
+    const ipNum = parseIpv6ToBigInt(trimmed)
+    if (ipNum === 1n) return spec.allowLoopback
+    if (isBlockedIpv6Prefix(`${trimmed}/128`, spec.blockedCidrsV6)) return false
+    return spec.allowedCidrsV6.some(c => ipv6CidrsOverlap(`${trimmed}/128`, c))
   }
 
   if (spec.blockedDomains.some(pat => domainMatchesPattern(trimmed, pat))) {

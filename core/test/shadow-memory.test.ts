@@ -16,6 +16,7 @@ import {
   buildIsolatedCodexConfigToml,
   buildSanitizedClaudeSpawnSpec,
   buildSanitizedCodexSpawnSpec,
+  buildSanitizedEnv,
   CODEX_DISABLE_SHADOW_MEMORY_FLAGS,
   materializeIsolatedCodexHome,
   purgeShadowMemoryFiles,
@@ -158,6 +159,29 @@ describe('Shadow Memory Isolation (R2.8)', () => {
     })
     assert.equal(claudeSpec.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1')
     assert.deepEqual(claudeSpec.args, ['--settings', '{"autoMemoryEnabled":false}', '-p', 'hello'])
+  })
+
+  it('enforces strict ENV_ALLOWLIST and git isolation defaults in buildSanitizedEnv', () => {
+    const clean = buildSanitizedEnv({
+      PATH: '/usr/bin',
+      HOME: '/tmp/session-home',
+      AIU_CORE_TOKEN: 'leaked_core',
+      OPENAI_API_KEY: 'leaked_openai',
+      ANTHROPIC_API_KEY: 'leaked_anthropic',
+      SSH_AUTH_SOCK: '/tmp/ssh.sock',
+      FEISHU_APP_SECRET: 'leaked_feishu',
+      EXTRA_HOST_VAR: 'should_not_pass',
+    })
+    assert.equal(clean.PATH, '/usr/bin')
+    assert.equal(clean.HOME, '/tmp/session-home')
+    assert.equal(clean.GIT_CONFIG_GLOBAL, '/dev/null')
+    assert.equal(clean.GIT_CONFIG_NOSYSTEM, '1')
+    assert.equal(clean.AIU_CORE_TOKEN, undefined)
+    assert.equal(clean.OPENAI_API_KEY, undefined)
+    assert.equal(clean.ANTHROPIC_API_KEY, undefined)
+    assert.equal(clean.SSH_AUTH_SOCK, undefined)
+    assert.equal(clean.FEISHU_APP_SECRET, undefined)
+    assert.equal(clean.EXTRA_HOST_VAR, undefined)
   })
 })
 

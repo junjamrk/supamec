@@ -1,5 +1,13 @@
 import { execFile } from 'node:child_process'
+import {
+  normalizePresenceSnapshot,
+  type AttentionEngine,
+  type PresenceSnapshot,
+  type PresenceSnapshotInput,
+} from './attention.ts'
 import type { ProactiveDecision } from './engine.ts'
+
+export type { PresenceSnapshot, PresenceSnapshotInput }
 
 export interface ProactiveNotificationRecord {
   at: number
@@ -57,25 +65,95 @@ export function createMacOsNotifier(): MacOsNotifier {
 
 export interface FrontAppTracker {
   current(): string | undefined
+  presence(): PresenceSnapshot | undefined
+  isNativeProbeActive(): boolean
+  updatePresence(snapshot: PresenceSnapshotInput, nowMs?: number): PresenceSnapshot
   refresh(): void
   stop(): void
 }
 
+const latestPresenceRegistry = new Map<string, PresenceSnapshot>()
+
 /**
- * Non-blocking cached reader for the active macOS foreground application.
- * Used by `ProactivityPolicy.frontApp` to demote non-P0 notifications while deep coding.
+ * Updates cached OS presence snapshot (e.g. from Swift `StateProbe` via `POST /api/presence`).
+ * Optionally forwards directly into `AttentionEngine` and/or `FrontAppTracker`, replacing
+ * mandatory `osascript` foreground polling.
+ */
+export function updatePresenceSnapshot(
+  owner: string,
+  input: PresenceSnapshotInput,
+  opts: {
+    nowMs?: number
+    attentionEngine?: AttentionEngine
+    tracker?: FrontAppTracker
+  } = {},
+): PresenceSnapshot {
+  const now = opts.nowMs ?? Date.now()
+  if (opts.tracker) {
+    const snap = opts.tracker.updatePresence({ ...input, owner }, now)
+    latestPresenceRegistry.set(owner, snap)
+    if (opts.attentionEngine) {
+      opts.attentionEngine.recordPresenceSnapshot(owner, snap, now)
+    }
+    return snap
+  }
+  const snap = opts.attentionEngine
+    ? opts.attentionEngine.recordPresenceSnapshot(owner, input, now)
+    : normalizePresenceSnapshot(owner, input, now)
+  latestPresenceRegistry.set(owner, snap)
+  return snap
+}
+
+export function getPresenceSnapshot(owner: string): PresenceSnapshot | undefined {
+  return latestPresenceRegistry.get(owner)
+}
+
+/**
+ * Non-blocking cached reader for the active macOS foreground application & OS presence.
+ * Accepts native `StateProbe` snapshots via `updatePresence()`; once a native `StateProbe`
+ * snapshot is received, periodic `osascript` polling is automatically disabled.
  */
 export function createFrontAppTracker(options: {
   enabled?: boolean
   pollIntervalMs?: number
+  owner?: string
+  attentionEngine?: AttentionEngine
+  nowMs?: () => number
+  onPresence?: (snapshot: PresenceSnapshot) => void
 } = {}): FrontAppTracker {
-  const enabled = options.enabled === true && process.platform === 'darwin'
+  const owner = options.owner ?? 'owner'
+  const nowMs = options.nowMs ?? (() => Date.now())
   let latest: string | undefined
+  let latestSnapshot: PresenceSnapshot | undefined
+  let nativeProbeActive = false
   let inflight = false
   let timer: NodeJS.Timeout | undefined
 
+  const applySnapshot = (raw: PresenceSnapshotInput, at: number): PresenceSnapshot => {
+    const snap = normalizePresenceSnapshot(owner, raw, at)
+    latestSnapshot = snap
+    if (snap.frontApp) {
+      latest = snap.frontApp
+    }
+    latestPresenceRegistry.set(owner, snap)
+    if (options.attentionEngine) {
+      options.attentionEngine.recordPresenceSnapshot(owner, snap, at)
+    }
+    options.onPresence?.(snap)
+    return snap
+  }
+
+  const stopPolling = () => {
+    if (timer) {
+      clearInterval(timer)
+      timer = undefined
+    }
+  }
+
   const refresh = () => {
-    if (!enabled || inflight) return
+    if (options.enabled !== true || process.platform !== 'darwin' || nativeProbeActive || inflight) {
+      return
+    }
     inflight = true
     const child = execFile(
       '/usr/bin/osascript',
@@ -83,15 +161,17 @@ export function createFrontAppTracker(options: {
       { timeout: 2_000 },
       (err, stdout) => {
         inflight = false
-        if (err) return
+        if (err || nativeProbeActive) return
         const name = stdout.trim()
-        if (name) latest = name
+        if (name) {
+          applySnapshot({ frontApp: name, source: 'osascript' }, nowMs())
+        }
       },
     )
     child.unref?.()
   }
 
-  if (enabled) {
+  if (options.enabled === true && process.platform === 'darwin') {
     refresh()
     const interval = Math.max(5_000, options.pollIntervalMs ?? 15_000)
     timer = setInterval(refresh, interval)
@@ -99,14 +179,16 @@ export function createFrontAppTracker(options: {
   }
 
   return {
-    current: () => latest,
-    refresh,
-    stop() {
-      if (timer) {
-        clearInterval(timer)
-        timer = undefined
-      }
+    current: () => latestSnapshot?.frontApp || latest,
+    presence: () => latestSnapshot,
+    isNativeProbeActive: () => nativeProbeActive,
+    updatePresence(snapshot, at = nowMs()) {
+      nativeProbeActive = true
+      stopPolling()
+      return applySnapshot({ ...snapshot, source: snapshot.source ?? 'state_probe' }, at)
     },
+    refresh,
+    stop: stopPolling,
   }
 }
 

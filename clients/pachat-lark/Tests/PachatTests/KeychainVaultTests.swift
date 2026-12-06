@@ -74,7 +74,7 @@ private func makeVaultTestDir() throws -> URL {
   let root = try makeVaultTestDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: InMemoryVaultStorage())
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: InMemoryVaultStorage(), demoMode: true)
   let rtIdx = try #require(store.runtimes.firstIndex(where: { $0.id == "local:codex" }))
   store.runtimes[rtIdx].detectedOnDisk = true
   store.runtimes[rtIdx].binaryPath = "/bin/echo"

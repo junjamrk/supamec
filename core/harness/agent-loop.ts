@@ -31,7 +31,7 @@ import {
   type TranscriptContext,
   type Usage,
 } from '@earendil-works/pi-ai'
-import type { ChatModelPort, ChatTurnMessage, ToolDefinitionSpec } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnMessage, ChatTurnRequest, ChatTurnUsage, StreamChunk, ToolCallItem, ToolDefinitionSpec } from '../model/aiu-gateway.ts'
 import type {
   DurableToolCheckpoint,
   DurableToolStatus,
@@ -95,10 +95,19 @@ export function resolveToolReplayPolicy(tool: { replay?: ToolReplayPolicy; readO
 export type HarnessLoopEvent =
   | { type: 'turn_start'; turn: number }
   | { type: 'text_delta'; delta: string }
+  | { type: 'reasoning_delta'; delta: string }
   | { type: 'tool_start'; toolName: string; toolCallId: string; args: unknown }
   | { type: 'tool_end'; toolName: string; toolCallId: string; result: unknown; isError: boolean; elapsedMs: number }
   | { type: 'tool_replayed'; toolName: string; toolCallId: string }
   | { type: 'tool_interrupted'; toolName: string; toolCallId: string }
+  | {
+      type: 'context_compacted'
+      level: 'soft_70' | 'hard_85'
+      estimatedTokensBefore: number
+      estimatedTokensAfter: number
+      clearedToolResults: number
+      summarizedMessages: number
+    }
   | { type: 'turn_end'; turn: number; usage: { input: number; cachedInput: number; output: number; total: number } }
   | { type: 'completed'; text: string; turns: number; totalTokens: number; resumed: boolean }
   | { type: 'aborted'; reason: string }
@@ -116,6 +125,10 @@ export interface HarnessAgentLoopOptions {
   maxTurns?: number
   budgetTokens?: number
   timeoutMs?: number
+  contextWindowTokens?: number
+  compactionThreshold70?: number
+  compactionThreshold85?: number
+  keepRecentMessages?: number
   nowMs?: () => number
   /** Optional formatter applied to serialized tool outputs before feeding back to the LLM (e.g. truncation + meter). */
   formatToolOutput?: (raw: string, meta: { turn: number; toolName: string; toolCallId: string }) => string
@@ -148,7 +161,7 @@ function emptyPiUsage(): Usage {
   }
 }
 
-function buildPiModel(modelId: string): Model<'openai-completions'> {
+function buildPiModel(modelId: string, contextWindow = 128_000): Model<'openai-completions'> {
   return {
     id: modelId || 'Aiden/aiu-gpt-6-astra',
     name: modelId || 'Aiden/aiu-gpt-6-astra',
@@ -158,8 +171,163 @@ function buildPiModel(modelId: string): Model<'openai-completions'> {
     reasoning: false,
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
+    contextWindow,
     maxTokens: 8_192,
+  }
+}
+
+export interface ContextCompactionResult {
+  messages: ChatTurnMessage[]
+  compacted: boolean
+  level?: 'soft_70' | 'hard_85'
+  estimatedTokensBefore: number
+  estimatedTokensAfter: number
+  clearedToolResults: number
+  summarizedMessages: number
+}
+
+function estimateTurnTokens(instructions: string, messages: readonly ChatTurnMessage[]): number {
+  let chars = instructions.length
+  for (const m of messages) {
+    if (m.role === 'user') {
+      chars += m.content.length + 16
+    } else if (m.role === 'assistant') {
+      chars += m.content.length + 16
+      if (m.toolCalls) {
+        for (const tc of m.toolCalls) {
+          chars += tc.name.length + tc.argumentsJson.length + 16
+        }
+      }
+    } else {
+      chars += m.name.length + m.output.length + 16
+    }
+  }
+  return Math.ceil(chars / 4)
+}
+
+function adjustRecentSplitIndex(messages: readonly ChatTurnMessage[], targetIdx: number): number {
+  let idx = Math.max(0, Math.min(messages.length, targetIdx))
+  while (idx > 0 && idx < messages.length && messages[idx]!.role === 'tool') {
+    idx -= 1
+  }
+  return idx
+}
+
+export function compactContextMessages(
+  messages: readonly ChatTurnMessage[],
+  opts: {
+    instructions?: string
+    contextWindowTokens?: number
+    threshold70?: number
+    threshold85?: number
+    keepRecentMessages?: number
+    observedInputTokens?: number
+  } = {},
+): ContextCompactionResult {
+  const windowTokens = Math.max(1_000, opts.contextWindowTokens ?? 128_000)
+  const threshold70 = opts.threshold70 ?? 0.70
+  const threshold85 = opts.threshold85 ?? 0.85
+  const keepRecent = Math.max(2, opts.keepRecentMessages ?? 6)
+  const instructions = opts.instructions ?? ''
+
+  const charEstimate = estimateTurnTokens(instructions, messages)
+  const estimatedTokensBefore = Math.max(opts.observedInputTokens ?? 0, charEstimate)
+  const ratio = estimatedTokensBefore / windowTokens
+
+  if (ratio < threshold70 || messages.length <= keepRecent) {
+    return {
+      messages: [...messages],
+      compacted: false,
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+      clearedToolResults: 0,
+      summarizedMessages: 0,
+    }
+  }
+
+  // Tier 1 (70%): clear large historical tool results outside the recent window
+  const recentStartIdx = adjustRecentSplitIndex(messages, messages.length - keepRecent)
+  let clearedToolResults = 0
+  const tier1: ChatTurnMessage[] = messages.map((msg, idx) => {
+    if (idx < recentStartIdx && msg.role === 'tool' && msg.output.length > 200) {
+      clearedToolResults += 1
+      return {
+        ...msg,
+        output: `[compacted tool result for ${msg.name} (${msg.output.length} chars); full record preserved in durable_transcript]`,
+      }
+    }
+    return msg
+  })
+
+  const afterTier1Tokens = estimateTurnTokens(instructions, tier1)
+  const afterTier1Ratio = afterTier1Tokens / windowTokens
+
+  if (afterTier1Ratio < threshold85 || tier1.length <= keepRecent + 1) {
+    return {
+      messages: tier1,
+      compacted: clearedToolResults > 0,
+      ...(clearedToolResults > 0 ? { level: 'soft_70' as const } : {}),
+      estimatedTokensBefore,
+      estimatedTokensAfter: afterTier1Tokens,
+      clearedToolResults,
+      summarizedMessages: 0,
+    }
+  }
+
+  // Tier 2 (85%): summarize middle turns into a deterministic state summary while preserving first user prompt & recent window
+  const headCount = tier1[0]?.role === 'user' && recentStartIdx > 1 ? 1 : 0
+  const middle = tier1.slice(headCount, recentStartIdx)
+  if (middle.length === 0) {
+    return {
+      messages: tier1,
+      compacted: clearedToolResults > 0,
+      ...(clearedToolResults > 0 ? { level: 'soft_70' as const } : {}),
+      estimatedTokensBefore,
+      estimatedTokensAfter: afterTier1Tokens,
+      clearedToolResults,
+      summarizedMessages: 0,
+    }
+  }
+
+  const userNotes: string[] = []
+  const assistantNotes: string[] = []
+  const toolsUsed = new Set<string>()
+  for (const m of middle) {
+    if (m.role === 'user' && m.content.trim()) {
+      userNotes.push(m.content.trim().slice(0, 140))
+    } else if (m.role === 'assistant') {
+      if (m.content.trim()) assistantNotes.push(m.content.trim().slice(0, 140))
+      for (const tc of m.toolCalls ?? []) toolsUsed.add(tc.name)
+    } else if (m.role === 'tool') {
+      toolsUsed.add(m.name)
+    }
+  }
+
+  const summaryLines = [
+    `[Compacted State Summary — ${middle.length} earlier messages preserved in durable_transcript]`,
+    ...(userNotes.length > 0 ? [`- Earlier user instructions: ${userNotes.slice(-4).join(' | ')}`] : []),
+    ...(toolsUsed.size > 0 ? [`- Tools invoked: ${[...toolsUsed].sort().join(', ')}`] : []),
+    ...(assistantNotes.length > 0 ? [`- Key prior findings: ${assistantNotes.slice(-4).join(' | ')}`] : []),
+  ]
+  const summaryMessage: ChatTurnMessage = {
+    role: 'user',
+    content: summaryLines.join('\n'),
+  }
+
+  const compactedMessages: ChatTurnMessage[] = [
+    ...tier1.slice(0, headCount),
+    summaryMessage,
+    ...tier1.slice(recentStartIdx),
+  ]
+  const estimatedTokensAfter = estimateTurnTokens(instructions, compactedMessages)
+  return {
+    messages: compactedMessages,
+    compacted: true,
+    level: 'hard_85',
+    estimatedTokensBefore,
+    estimatedTokensAfter,
+    clearedToolResults,
+    summarizedMessages: middle.length,
   }
 }
 
@@ -341,6 +509,13 @@ export function createChatModelPortStreamFn(
     tools?: readonly HarnessLoopTool[]
     sensitivity?: 'normal' | 'l4' | 'unknown'
     defaultSystemPrompt?: string
+    getModel?: () => string
+    contextWindowTokens?: number
+    compactionThreshold70?: number
+    compactionThreshold85?: number
+    keepRecentMessages?: number
+    getLastInputTokens?: () => number
+    onContextCompacted?: (info: Omit<ContextCompactionResult, 'messages' | 'compacted'> & { level: 'soft_70' | 'hard_85' }) => void | Promise<void>
     remainingTimeoutMs?: () => number | undefined
     onAssistantResponse?: (msg: { text: string; toolCalls: DurableTranscriptToolCall[] }) => void
   } = {},
@@ -375,16 +550,155 @@ export function createChatModelPortStreamFn(
         }
 
         const instructions = getCurrentSystemPrompt(transcript.messages) || opts.defaultSystemPrompt || ''
-        const turnMessages = toChatTurnMessages(transcript.messages)
-        const remaining = opts.remainingTimeoutMs?.()
-
-        const response = await modelPort.turn({
+        const rawMessages = toChatTurnMessages(transcript.messages)
+        const compaction = compactContextMessages(rawMessages, {
           instructions,
-          messages: turnMessages,
+          contextWindowTokens: opts.contextWindowTokens ?? model.contextWindow,
+          threshold70: opts.compactionThreshold70,
+          threshold85: opts.compactionThreshold85,
+          keepRecentMessages: opts.keepRecentMessages,
+          observedInputTokens: opts.getLastInputTokens?.(),
+        })
+        if (compaction.compacted && compaction.level) {
+          await opts.onContextCompacted?.({
+            level: compaction.level,
+            estimatedTokensBefore: compaction.estimatedTokensBefore,
+            estimatedTokensAfter: compaction.estimatedTokensAfter,
+            clearedToolResults: compaction.clearedToolResults,
+            summarizedMessages: compaction.summarizedMessages,
+          })
+        }
+
+        const remaining = opts.remainingTimeoutMs?.()
+        const activeModel = opts.getModel?.() || model.id
+        const requestPayload: ChatTurnRequest & { model?: string } = {
+          instructions,
+          messages: compaction.messages,
           tools: toolSpecs,
           sensitivity: opts.sensitivity ?? 'normal',
+          ...(activeModel ? { model: activeModel } : {}),
           ...(remaining !== undefined ? { timeoutMs: Math.max(1_000, remaining) } : {}),
-        })
+        }
+
+        if (typeof modelPort.streamTurn === 'function') {
+          let text = ''
+          const toolCalls: ToolCallItem[] = []
+          let usageCounts: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+          let responseModel = activeModel || model.id
+          let startedPushed = false
+
+          const makePartial = (): AssistantMessage => ({
+            role: 'assistant',
+            content: text ? [{ type: 'text', text }] : [],
+            api: model.api,
+            provider: model.provider,
+            model: responseModel,
+            usage: emptyPiUsage(),
+            stopReason: 'stop',
+            timestamp: startedAt,
+          })
+
+          for await (const chunk of modelPort.streamTurn(requestPayload) as AsyncIterable<StreamChunk>) {
+            if (streamOptions?.signal?.aborted) {
+              throw new Error('Aborted during stream')
+            }
+            if (chunk.type === 'text_delta' && chunk.delta.length > 0) {
+              text += chunk.delta
+              const partial = makePartial()
+              if (!startedPushed) {
+                startedPushed = true
+                stream.push({ type: 'start', partial })
+              }
+              stream.push({
+                type: 'text_delta',
+                contentIndex: 0,
+                delta: chunk.delta,
+                partial,
+              })
+            } else if (chunk.type === 'tool_call') {
+              toolCalls.push(chunk.call)
+            } else if (chunk.type === 'usage') {
+              usageCounts = {
+                inputTokens: chunk.usage.inputTokens ?? usageCounts.inputTokens,
+                cachedInputTokens: chunk.usage.cachedInputTokens ?? usageCounts.cachedInputTokens,
+                outputTokens: chunk.usage.outputTokens ?? usageCounts.outputTokens,
+                totalTokens: chunk.usage.totalTokens ?? usageCounts.totalTokens,
+              }
+            } else if (chunk.type === 'done' && chunk.response) {
+              if (!text && chunk.response.text) {
+                text = chunk.response.text
+              }
+              if (toolCalls.length === 0 && chunk.response.toolCalls.length > 0) {
+                toolCalls.push(...chunk.response.toolCalls)
+              }
+              if (chunk.response.model) {
+                responseModel = chunk.response.model
+              }
+              usageCounts = {
+                inputTokens: chunk.response.usage.inputTokens ?? usageCounts.inputTokens,
+                cachedInputTokens: chunk.response.usage.cachedInputTokens ?? usageCounts.cachedInputTokens,
+                outputTokens: chunk.response.usage.outputTokens ?? usageCounts.outputTokens,
+                totalTokens: chunk.response.usage.totalTokens ?? usageCounts.totalTokens,
+              }
+            }
+          }
+
+          // Write-ahead durability: persist assistant message BEFORE allowing tool calls to begin.
+          opts.onAssistantResponse?.({
+            text,
+            toolCalls: toolCalls.map((tc) => ({
+              callId: tc.callId,
+              name: tc.name,
+              argumentsJson: tc.argumentsJson || '{}',
+            })),
+          })
+
+          const content: Array<TextContent | ToolCall> = []
+          if (text) content.push({ type: 'text', text })
+          for (const tc of toolCalls) {
+            content.push({
+              type: 'toolCall',
+              id: tc.callId,
+              name: tc.name,
+              arguments: parseJsonObjectSafe(tc.argumentsJson || '{}'),
+            })
+          }
+          const usage: Usage = {
+            input: usageCounts.inputTokens,
+            output: usageCounts.outputTokens,
+            cacheRead: usageCounts.cachedInputTokens,
+            cacheWrite: 0,
+            totalTokens: usageCounts.totalTokens || (usageCounts.inputTokens + usageCounts.outputTokens),
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          }
+          const stopReason = toolCalls.length > 0 ? 'toolUse' : 'stop'
+          const assistantMessage: AssistantMessage = {
+            role: 'assistant',
+            content,
+            api: model.api,
+            provider: model.provider,
+            model: responseModel,
+            usage,
+            stopReason,
+            timestamp: startedAt,
+          }
+          if (!startedPushed) {
+            stream.push({ type: 'start', partial: assistantMessage })
+            if (text) {
+              stream.push({
+                type: 'text_delta',
+                contentIndex: 0,
+                delta: text,
+                partial: assistantMessage,
+              })
+            }
+          }
+          stream.push({ type: 'done', reason: stopReason, message: assistantMessage })
+          stream.end(assistantMessage)
+          return
+        }
+
+        const response = await modelPort.turn(requestPayload)
 
         // Write-ahead durability: persist assistant message BEFORE allowing tool calls to begin.
         opts.onAssistantResponse?.({
@@ -488,6 +802,7 @@ export class HarnessAgentLoop {
   private stoppedReason: HarnessAgentLoopResult['stoppedReason'] = 'completed'
   private timedOut = false
   private lastText = ''
+  private lastTurnInputTokens = 0
   private errorMessage: string | undefined
   private toolStartTimes = new Map<string, number>()
   private persistedToolCallIds = new Set<string>()
@@ -616,6 +931,13 @@ export class HarnessAgentLoop {
       tools,
       sensitivity: this.options.sensitivity ?? 'normal',
       defaultSystemPrompt: this.options.systemPrompt,
+      getModel: () => this.modelId,
+      contextWindowTokens: this.options.contextWindowTokens,
+      compactionThreshold70: this.options.compactionThreshold70,
+      compactionThreshold85: this.options.compactionThreshold85,
+      keepRecentMessages: this.options.keepRecentMessages,
+      getLastInputTokens: () => this.lastTurnInputTokens,
+      onContextCompacted: (info) => this.emit({ type: 'context_compacted', ...info }),
       remainingTimeoutMs: () => {
         if (this.timeoutMs === undefined) return undefined
         return Math.max(0, this.timeoutMs - Math.max(0, this.nowMs() - this.startedAt))
@@ -638,7 +960,7 @@ export class HarnessAgentLoop {
       toolExecution: 'sequential',
       initialState: {
         systemPrompt: this.options.systemPrompt ?? '',
-        model: buildPiModel(this.modelId),
+        model: buildPiModel(this.modelId, this.options.contextWindowTokens),
         tools: agentTools,
         ...(initialMessages.length > 0 ? { messages: initialMessages } : {}),
       },
@@ -648,6 +970,7 @@ export class HarnessAgentLoop {
         : undefined,
       finishTurn: async (turn) => {
         this.turns += 1
+        this.lastTurnInputTokens = turn.message.usage.input
         this.inputTokens += turn.message.usage.input
         this.cachedInputTokens += turn.message.usage.cacheRead
         this.outputTokens += turn.message.usage.output
@@ -796,13 +1119,22 @@ export class HarnessAgentLoop {
 
   switchModel(modelId: string): void {
     this.modelId = modelId
-    this.agent.state.model = buildPiModel(modelId)
+    this.agent.state.model = buildPiModel(modelId, this.options.contextWindowTokens)
+  }
+
+  clearPendingSteer(): void {
+    this.pendingSteerMessages.clear()
+    const maybeClear = (this.agent as unknown as { clearSteeringQueue?: () => void }).clearSteeringQueue
+    if (typeof maybeClear === 'function') {
+      maybeClear.call(this.agent)
+    }
   }
 
   private resetCounters(): void {
     this.startedAt = this.nowMs()
     this.turns = 0
     this.inputTokens = 0
+    this.lastTurnInputTokens = 0
     this.cachedInputTokens = 0
     this.outputTokens = 0
     this.totalTokens = 0

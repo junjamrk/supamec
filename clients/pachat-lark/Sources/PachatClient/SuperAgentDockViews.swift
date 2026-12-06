@@ -2194,7 +2194,14 @@ public struct HarnessAddAgentSheet: View {
   @State private var specId: String = ""
   @State private var runtimeId: String = ""
   @State private var model: String = ""
+  @State private var prompt: String = ""
+  @State private var standbyMode: Bool = false
   @State private var submitting = false
+
+  private var canSubmit: Bool {
+    let hasPrompt = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return !submitting && !specId.isEmpty && !runtimeId.isEmpty && (hasPrompt || standbyMode)
+  }
 
   public init(
     store: SuperAgentStore,
@@ -2244,21 +2251,36 @@ public struct HarnessAddAgentSheet: View {
           .font(.system(size: 12, design: .monospaced))
           .padding(.horizontal, 10).frame(height: 32)
           .background(Color(rgb: 0xf4f4f6), in: RoundedRectangle(cornerRadius: 8))
+
+        Toggle("待命模式（不立即启动，显式保持 waiting）", isOn: $standbyMode)
+          .font(Theme.font(11.5, .medium))
+
+        if !standbyMode {
+          Text("初始任务 Prompt（非待命模式必填）").font(Theme.font(12, .semibold))
+          TextField("例如：只读审查 pkg/retry 的并发与重试边界", text: $prompt)
+            .textFieldStyle(.plain)
+            .font(Theme.font(12))
+            .padding(.horizontal, 10).frame(height: 34)
+            .background(Color(rgb: 0xf4f4f6), in: RoundedRectangle(cornerRadius: 8))
+        }
       }
 
       HStack {
         Spacer()
         Button("取消", action: onClose).modifier(DeskPillStyle())
         Button(submitting ? "加入中…" : "确认加入面板") {
-          guard !submitting, !specId.isEmpty, !runtimeId.isEmpty else { return }
+          guard canSubmit else { return }
           submitting = true
           Task {
             let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             let ok = await store.addAgentToBoard(
               runId: runId,
               specId: specId,
               runtimeId: runtimeId,
-              model: trimmedModel.isEmpty ? nil : trimmedModel
+              model: trimmedModel.isEmpty ? nil : trimmedModel,
+              prompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
+              standby: standbyMode
             )
             submitting = false
             if ok { onClose() }
@@ -2266,8 +2288,8 @@ public struct HarnessAddAgentSheet: View {
         }
         .font(Theme.font(12.5, .semibold)).foregroundStyle(.white)
         .padding(.horizontal, 15).frame(height: 30)
-        .background((specId.isEmpty || runtimeId.isEmpty) ? Color(rgb: 0xd0d0d5) : Theme.agent, in: Capsule())
-        .disabled(submitting || specId.isEmpty || runtimeId.isEmpty)
+        .background(canSubmit ? Theme.agent : Color(rgb: 0xd0d0d5), in: Capsule())
+        .disabled(!canSubmit)
       }
     }
     .padding(20)
@@ -2316,6 +2338,9 @@ public struct SuperAgentHarnessCockpitView: View {
   @State private var steerAction: String = "steer"
   @State private var modelDraft: String = ""
   @State private var addAgentOpen = false
+  @State private var createRunOpen = false
+  @State private var newRunTitle = ""
+  @State private var newRunGoal = ""
 
   private let quickModels = ["claude-sonnet", "claude-opus", "gpt-5", "codex-mini", "aiden/model-v2"]
 
@@ -2379,6 +2404,16 @@ public struct SuperAgentHarnessCockpitView: View {
             .frame(width: 26, height: 26).background(Color(rgb: 0xf2f2f5), in: Circle())
         }.help("刷新 Harness 运行态")
 
+        Button {
+          createRunOpen = true
+        } label: {
+          Text("+ New Run")
+            .font(Theme.font(11.5, .semibold))
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(Color(rgb: 0xf2f2f5), in: Capsule())
+        }
+
         if let run = activeRun {
           Button("+ Add Agent") {
             addAgentOpen = true
@@ -2394,6 +2429,24 @@ public struct SuperAgentHarnessCockpitView: View {
           .padding(.horizontal, 12).frame(height: 26)
           .background(run.state == .stopped ? Color(rgb: 0xd0d0d5) : Color(rgb: 0xc0352b), in: Capsule())
           .disabled(run.state == .stopped)
+        }
+      }
+
+      if !store.harnessLiveEvents.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            ForEach(store.harnessLiveEvents.prefix(5)) { ev in
+              HStack(spacing: 5) {
+                Circle().fill(Theme.agent).frame(width: 6, height: 6)
+                Text(verbatim: "\(ev.event): \(ev.summary)")
+                  .font(Theme.font(10.5))
+                  .foregroundStyle(Theme.ink)
+                  .lineLimit(1)
+              }
+              .padding(.horizontal, 8).padding(.vertical, 4)
+              .background(Theme.purple.opacity(0.65), in: Capsule())
+            }
+          }
         }
       }
 
@@ -2481,6 +2534,23 @@ public struct SuperAgentHarnessCockpitView: View {
             .font(Theme.font(11, .semibold)).foregroundStyle(.white)
             .padding(.horizontal, 10).frame(height: 24)
             .background(Theme.ink, in: Capsule())
+
+            if hs.state == .stopped || hs.state == .waiting || hs.state == .blocked {
+              Button("Resume") {
+                Task { _ = await store.resumeHarnessSession(sessionId: hs.sessionId) }
+              }
+              .font(Theme.font(11, .semibold)).foregroundStyle(.white)
+              .padding(.horizontal, 10).frame(height: 24)
+              .background(Theme.green, in: Capsule())
+            }
+            if hs.state != .stopped {
+              Button("Kill") {
+                Task { _ = await store.killHarnessSession(sessionId: hs.sessionId) }
+              }
+              .font(Theme.font(11, .semibold)).foregroundStyle(.white)
+              .padding(.horizontal, 10).frame(height: 24)
+              .background(Color(rgb: 0xc0352b), in: Capsule())
+            }
           }
 
           // Cockpit sub-tabs
@@ -2521,6 +2591,47 @@ public struct SuperAgentHarnessCockpitView: View {
           addAgentOpen = false
         }
       }
+    }
+    .sheet(isPresented: $createRunOpen) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("新建协作 Run (Dynamic Harness)").font(Theme.font(15, .bold))
+        TextField("Run 标题（例如：MR!17 并发审查）", text: $newRunTitle)
+          .textFieldStyle(.roundedBorder)
+        TextField("目标描述（可选）", text: $newRunGoal)
+          .textFieldStyle(.roundedBorder)
+        HStack {
+          Spacer()
+          Button("取消") { createRunOpen = false }.modifier(DeskPillStyle())
+          Button("创建") {
+            let t = newRunTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return }
+            let g = newRunGoal.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task {
+              if let created = await store.createHarnessRun(title: t, goal: g) {
+                selectedRunId = created.runId
+                newRunTitle = ""
+                newRunGoal = ""
+                createRunOpen = false
+              }
+            }
+          }
+          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+          .padding(.horizontal, 14).frame(height: 28)
+          .background(Theme.agent, in: Capsule())
+          .disabled(newRunTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+      .padding(20)
+      .frame(width: 400)
+      .buttonStyle(.plain)
+    }
+    .task(id: activeRun?.runId) {
+      if let runId = activeRun?.runId, store.isCoreAPIConfigured {
+        store.subscribeHarnessEvents(runId: runId)
+      }
+    }
+    .onDisappear {
+      store.stopHarnessEventStream()
     }
     .onAppear {
       if selectedRunId.isEmpty { selectedRunId = initialRunId ?? store.harnessRuns.first?.runId ?? "" }
@@ -2605,46 +2716,42 @@ public struct SuperAgentHarnessCockpitView: View {
   }
 
   private func cockpitDiffTab(session: HarnessSession) -> some View {
-    let linked = store.sessions.first {
-      $0.id == session.sessionId || (!($0.nativeSessionId.isEmpty) && $0.nativeSessionId == session.nativeSessionId)
-    }
-    return VStack(alignment: .leading, spacing: 8) {
-      if let wt = session.worktreePath, !wt.isEmpty {
-        Text(verbatim: "Worktree: \(wt)")
-          .font(.system(size: 11, design: .monospaced))
-          .foregroundStyle(Theme.agent)
-      }
-      if let linked, !linked.diffLines.isEmpty {
-        ForEach(linked.diffLines) { line in
-          Text(verbatim: "\(line.kind == "add" ? "+" : line.kind == "del" ? "-" : " ") \(line.text)")
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(line.kind == "add" ? Theme.green : line.kind == "del" ? Color(rgb: 0xc0352b) : Theme.ink)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-      } else {
-        Text(verbatim: session.summary ?? "当前会话暂无代码 Diff，仅保留只读或结构化输出。")
-          .font(Theme.font(12)).foregroundStyle(Theme.muted)
-      }
-    }
-    .padding(10)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(.white, in: RoundedRectangle(cornerRadius: 10))
+    DiffReviewView(store: store, sessionId: session.sessionId)
   }
 
   private func cockpitStreamTab(session: HarnessSession) -> some View {
     let linked = store.sessions.first {
       $0.id == session.sessionId || (!($0.nativeSessionId.isEmpty) && $0.nativeSessionId == session.nativeSessionId)
     }
-    return VStack(alignment: .leading, spacing: 5) {
-      Text(verbatim: "[harness] session=\(session.sessionId) state=\(session.state.rawValue) epoch=\(session.bootEpoch) pid=\(session.pid.map(String.init) ?? "-")")
-        .font(.system(size: 11, design: .monospaced))
-        .foregroundStyle(Color(rgb: 0x94a3b8))
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text(verbatim: "[harness] session=\(session.sessionId) state=\(session.state.rawValue) epoch=\(session.bootEpoch) pid=\(session.pid.map(String.init) ?? "-")")
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(Color(rgb: 0x94a3b8))
+        Spacer()
+        Button("拉取 PTY 原始日志") {
+          Task { _ = await store.fetchSessionTranscript(sessionId: session.sessionId) }
+        }
+        .font(Theme.font(10.5, .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8).frame(height: 22)
+        .background(Color.white.opacity(0.14), in: Capsule())
+      }
       if let reason = session.blockedReason, !reason.isEmpty {
         Text(verbatim: "[blocked] \(reason)")
           .font(.system(size: 11, design: .monospaced))
           .foregroundStyle(Color(rgb: 0xf5c46b))
       }
-      if let linked {
+      if let transcript = store.sessionTranscripts[session.sessionId], !transcript.isEmpty {
+        ScrollView {
+          Text(verbatim: transcript)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(Color(rgb: 0xe2e8f0))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxHeight: 200)
+      } else if let linked {
         ForEach(linked.ptyLog) { row in
           Text(verbatim: "[\(DeskProjection.shortTime(row.at))] \(row.text)")
             .font(.system(size: 11, design: .monospaced))

@@ -1,3 +1,4 @@
+import PachatClient
 import SwiftUI
 
 /// Each room independently opts in. Only an exact command typed by the owner can start a task.
@@ -47,10 +48,12 @@ final class RoomListener: ObservableObject {
   }
   private let defaults: UserDefaults
   private let api: Backend
+  var coreClient: CoreReadClient?
   private var watching: Set<String> = []
-  init(api: Backend, defaults: UserDefaults) {
+  init(api: Backend, defaults: UserDefaults, coreClient: CoreReadClient? = nil) {
     self.api = api
     self.defaults = defaults
+    self.coreClient = coreClient
     saved =
       defaults.data(forKey: "roomListener.v1").flatMap {
         try? JSONDecoder().decode(Saved.self, from: $0)
@@ -92,14 +95,30 @@ final class RoomListener: ObservableObject {
         drain(key, finished)
       }
       do {
-        var request = api.request("local-agents/run", post: true)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-          "id": command.agent, "prompt": command.prompt,
+        guard let core = coreClient else {
+          throw BackendError(message: "Core Harness 未连接，请连接本机 Core 后再运行 /\(command.agent)。")
+        }
+        let runPayload = try JSONSerialization.data(withJSONObject: [
+          "title": "Room /\(command.agent)",
+          "goal": command.prompt,
+          "originStream": key,
         ])
-        let reply = try JSONDecoder().decode(AgentReceipt.self, from: await api.data(request))
-        saved.last[key]?.job = reply.id
-        try await observe(key, reply.id, finished)
+        let (runData, _) = try await core.requestData(["api", "harness", "runs"], method: "POST", body: runPayload)
+        guard let runObj = try? JSONSerialization.jsonObject(with: runData) as? [String: Any],
+              let run = runObj["run"] as? [String: Any],
+              let runId = (run["runId"] as? String) ?? (run["run_id"] as? String),
+              !runId.isEmpty else {
+          throw BackendError(message: "Core Harness 未返回有效 runId。")
+        }
+        let agentPayload = try JSONSerialization.data(withJSONObject: [
+          "runtime_id": "local:\(command.agent)",
+          "prompt": command.prompt,
+          "source": "owner_ui",
+          "auto_start": true,
+        ])
+        _ = try await core.requestData(["api", "harness", "runs", runId, "agents"], method: "POST", body: agentPayload)
+        saved.last[key]?.job = runId
+        try await observe(key, runId, finished)
       } catch { fail(key, error) }
     }
   }
@@ -127,18 +146,28 @@ final class RoomListener: ObservableObject {
   private func observe(
     _ key: String, _ id: String, _ finished: @escaping (String, String, String) -> Void
   ) async throws {
+    guard let core = coreClient else {
+      throw BackendError(message: "Core Harness 未连接。")
+    }
     while let pending = saved.last[key], pending.job == id {
-      var req = api.request("local-agents/state")
-      req.setValue("1", forHTTPHeaderField: "X-Pachat-Local")
-      let state = try JSONDecoder().decode(AgentSnapshot.self, from: await api.data(req))
-      guard let job = state.jobs.first(where: { $0.id == id }) else {
+      let (data, _) = try await core.requestData(["api", "harness", "runs", id], method: "GET")
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let sessions = obj["sessions"] as? [[String: Any]] else {
         throw BackendError(message: "任务记录已过期。")
       }
-      if !["running", "stopping"].contains(job.status) {
-        saved.last[key]?.status = job.status
-        saved.last[key]?.output = job.status == "completed" ? job.output : job.detail
-        if job.status == "completed" { finished(pending.agent, id, job.output) }
-        return
+      if let sess = sessions.first {
+        let state = (sess["state"] as? String) ?? "running"
+        let summary = (sess["summary"] as? String) ?? ""
+        let blockedReason = (sess["blockedReason"] as? String) ?? (sess["blocked_reason"] as? String) ?? ""
+        if state != "running" {
+          let resolvedStatus = (state == "stopped" && !blockedReason.isEmpty) ? "failed" : "completed"
+          saved.last[key]?.status = resolvedStatus
+          saved.last[key]?.output = summary.isEmpty ? blockedReason : summary
+          if resolvedStatus == "completed" && !summary.isEmpty {
+            finished(pending.agent, id, summary)
+          }
+          return
+        }
       }
       try await Task.sleep(nanoseconds: 800_000_000)
     }
@@ -160,8 +189,8 @@ struct RoomListenerToggle: View {
         isOn: Binding(get: { listener.enabled(scope) }, set: { _ in listener.toggle(scope) }))
       Text(
         prefs.text(
-          "你发出的 /codex 或 /claude 命令会将后面的文字交给已启用的 CLI 及其模型服务。飞书结果先返回草稿区。",
-          "Your /codex or /claude command sends its text to the enabled CLI and its model provider. Lark results are available to add to your draft."
+          "你发出的 /codex 或 /claude 命令会将后面的文字交给 Core Harness 统一调度。结果先返回草稿区。",
+          "Your /codex or /claude command dispatches its text through Core Harness. Results are available to add to your draft."
         )
       )
       .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)

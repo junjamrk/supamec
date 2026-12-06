@@ -1,16 +1,28 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
+import type { ScenarioPackRegistry } from '../packs/types.ts'
 import {
   harnessAddAgentRequest,
+  harnessBoardPostRequest,
   harnessCreateRunRequest,
+  harnessDiffNoteCreateRequest,
+  harnessDiffNoteSendRequest,
+  harnessKillSessionRequest,
+  harnessPatchSpecRequest,
   harnessSteerRequest,
   harnessStopRunRequest,
   harnessSwitchModelRequest,
   harnessUpsertSpecRequest,
+  learningSignalPostRequest,
+  memoryClaimPostRequest,
   memoryDreamRequest,
   memoryDreamRevertRequest,
+  memoryPagePutRequest,
   memoryPauseRequest,
+  presenceUpdateRequest,
+  routineCreateRequest,
+  routinePatchRequest,
 } from './api-schemas.ts'
 import type { Capabilities } from './capabilities.ts'
 import type { ChiefAgent } from './chief/agent.ts'
@@ -19,17 +31,36 @@ import type { Clock } from './clock.ts'
 import type { CardRouter } from './derive/card-router.ts'
 import { buildFunnelView } from './derive/funnel.ts'
 import type { Ref } from './domain.ts'
+import type { DiffService } from './harness/diff-service.ts'
 import { HarnessEngine, HarnessPolicyError } from './harness/engine.ts'
+import type { AgentSpecSyncService } from './harness/spec-sync.ts'
 import type { HarnessToolset } from './harness/tools.ts'
+import type { ClaimPredicate } from './knowledge/claims-store.ts'
 import type { DualBrainKB } from './knowledge/dual-brain.ts'
 import { DreamEngine, formatDreamBriefSummary, type DreamPageConsolidation } from './knowledge/dream.ts'
+import type { MemoryRouter } from './knowledge/memory-router.ts'
+import type { BrainKind } from './knowledge/trust.ts'
+import type { McpClientHub } from './mcp/client-hub.ts'
+import type { UnifiedBriefingService } from './notifications/briefings.ts'
 import type { OutboundGate } from './outbound/gate.ts'
 import { handleOutboundRoute } from './outbound/http.ts'
 import type { PersonalAccess } from './personal-api.ts'
 import { buildDeskView, type PersonalLedger } from './personal-ledger.ts'
+import { PluginRegistry, verifyWebhookRequest, WebhookDeduplicator } from './plugins/sdk.ts'
+import type { UnifiedPolicyGate } from './policy/gate.ts'
+import type { AmbientJudge } from './proactivity/ambient-judge.ts'
+import type { AttentionEngine } from './proactivity/attention.ts'
 import { buildGradedDigest, type DigestSlot } from './proactivity/engine.ts'
-import type { RuntimeRegistry } from './runtime/adapter.ts'
+import { getPresenceSnapshot, updatePresenceSnapshot, type FrontAppTracker } from './proactivity/live.ts'
+import type { RoutineMatchConfig, RoutineRecord, RoutineScheduler } from './proactivity/routines.ts'
+import { COMPUTER_PROVIDERS, getRuntimeCapabilities, type RuntimeRegistry } from './runtime/adapter.ts'
 import { RuntimeSandboxError } from './runtime/sandbox-error.ts'
+import {
+  extractSessionTokenFromHeaders,
+  verifySessionToken,
+  type SessionTokenClaims,
+} from './security/session-token.ts'
+import type { SkillLoader } from './skills/loader.ts'
 import type { Store } from './storage/store.ts'
 import type { FunnelTier, MemoryOrigin, ReviewLearningRecord } from './storage/super-agent.ts'
 
@@ -39,6 +70,9 @@ export interface SuperAgentApiDeps {
   readonly store: Store
   readonly clock: Clock
   readonly caps: Capabilities
+  readonly authToken?: string
+  readonly owner?: string
+  readonly sessionTokenSecret?: string
   readonly ledger?: PersonalLedger
   readonly outboundGate?: OutboundGate
   readonly cardRouter?: CardRouter
@@ -47,7 +81,25 @@ export interface SuperAgentApiDeps {
   readonly harnessTools?: HarnessToolset
   readonly runtimeRegistry?: RuntimeRegistry
   readonly dualBrain?: DualBrainKB
+  readonly memoryRouter?: MemoryRouter
   readonly dreamEngine?: DreamEngine
+  readonly specSync?: AgentSpecSyncService
+  readonly diffService?: DiffService
+  readonly policyGate?: UnifiedPolicyGate
+  readonly routineScheduler?: RoutineScheduler
+  readonly attentionEngine?: AttentionEngine
+  readonly frontAppTracker?: FrontAppTracker
+  readonly pluginRegistry?: PluginRegistry
+  readonly packRegistry?: ScenarioPackRegistry
+  readonly skillLoader?: SkillLoader
+  readonly mcpClientHub?: McpClientHub
+  readonly ambientJudge?: AmbientJudge
+  readonly briefingService?: UnifiedBriefingService
+  readonly onTriggerRoutine?: (routine: RoutineRecord, opts?: { nowMs?: number }) => Promise<unknown> | unknown
+  readonly webhookSecrets?: Readonly<Record<string, string>>
+  readonly webhookDeduplicator?: WebhookDeduplicator
+  readonly onWebhookEvent?: (packId: string, payload: unknown, headers: IncomingMessage['headers']) => Promise<unknown> | unknown
+  readonly runProbe?: () => Promise<Record<string, unknown>> | Record<string, unknown>
   readonly defaultProject?: string
   readonly grantVersion?: string
   readonly timeZone?: string
@@ -86,6 +138,7 @@ const chiefAskSchema = z.object({
   request_id: z.string().trim().min(1).max(160).optional(),
   sessionId: z.string().trim().min(1).max(160).optional(),
   session_id: z.string().trim().min(1).max(160).optional(),
+  stream: z.boolean().optional(),
   maxTurns: z.number().int().min(1).max(16).optional(),
   timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
   maxTotalTokens: z.number().int().min(1_000).max(200_000).optional(),
@@ -106,13 +159,45 @@ function headerValue(header: string | string[] | undefined): string | undefined 
   return undefined
 }
 
+interface RequestAuthResult {
+  owner: string
+  isOwnerToken: boolean
+  sessionClaims: SessionTokenClaims | null
+}
+
+interface ResolvedProvenance {
+  origin: MemoryOrigin
+  sourceLabel: string
+  untrusted: boolean
+  maxSensitivity: SensitivityLevel
+  sessionId?: string
+  runId?: string
+  allowedTools?: readonly string[]
+  sourceRef?: string
+}
+
 function resolveRequestProvenance(
   req: IncomingMessage,
+  auth: RequestAuthResult,
   bodyProvenance?: ProvenanceContext,
-): { origin: MemoryOrigin, sourceLabel: string, untrusted: boolean, sourceRef?: string } {
+): ResolvedProvenance {
+  if (!auth.isOwnerToken && auth.sessionClaims) {
+    const claims = auth.sessionClaims
+    return {
+      origin: 'agent_inferred',
+      sourceLabel: 'session_token',
+      untrusted: true,
+      maxSensitivity: claims.maxSensitivity,
+      sessionId: claims.sessionId,
+      runId: claims.runId,
+      allowedTools: claims.allowedTools,
+      sourceRef: bodyProvenance?.sourceRef ?? `session:${claims.sessionId}`,
+    }
+  }
+
+  // Owner token path: NEVER trust `x-aiu-source` header; only explicit untrusted/agent markers downgrade.
   const rawUntrustedHeader = headerValue(req.headers['x-aiu-untrusted'])?.toLowerCase()
   const headerUntrusted = rawUntrustedHeader === '1' || rawUntrustedHeader === 'true'
-  const headerSource = headerValue(req.headers['x-aiu-source'])?.toLowerCase()
   const agentSessionHeader = headerValue(req.headers['x-aiu-agent-session'])
 
   let headerProv: ProvenanceContext | undefined
@@ -131,8 +216,7 @@ function resolveRequestProvenance(
   const candidateSources = [
     bodyProvenance?.source,
     headerProv?.source,
-    headerSource,
-  ].filter((s): s is string => typeof s === 'string' && s.length > 0)
+  ].filter((s): s is NonNullable<ProvenanceContext['source']> => typeof s === 'string' && s.length > 0)
 
   const nonOwnerSource = candidateSources.find(s => !TRUSTED_OWNER_SOURCES.has(s))
   const untrusted =
@@ -158,6 +242,10 @@ function resolveRequestProvenance(
     origin,
     sourceLabel,
     untrusted,
+    maxSensitivity: untrusted ? 'normal' : 'l4',
+    ...(bodyProvenance?.sessionId || headerProv?.sessionId || agentSessionHeader
+      ? { sessionId: bodyProvenance?.sessionId ?? headerProv?.sessionId ?? agentSessionHeader }
+      : {}),
     sourceRef: bodyProvenance?.sourceRef ?? headerProv?.sourceRef,
   }
 }
@@ -179,6 +267,26 @@ function authenticated(received: string | string[] | undefined, expected: string
 function respond(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
   res.end(JSON.stringify(value))
+}
+
+async function readRawBody(req: IncomingMessage): Promise<string> {
+  const contentLength = Number(req.headers['content-length'])
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    req.resume()
+    throw new ApiError(413, 'Request too large')
+  }
+  let size = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > MAX_BODY_BYTES) {
+      req.resume()
+      throw new ApiError(413, 'Request too large')
+    }
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 async function readJson(req: IncomingMessage): Promise<unknown> {
@@ -248,23 +356,46 @@ function extractRequestToken(req: IncomingMessage): string | undefined {
   return undefined
 }
 
-function checkAuth(req: IncomingMessage, res: ServerResponse, access: PersonalAccess | undefined): access is PersonalAccess {
-  if (!access || !access.owner) {
+function authenticateRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  access: PersonalAccess | undefined,
+  deps: SuperAgentApiDeps,
+): RequestAuthResult | null {
+  const expectedOwner = access?.owner ?? deps.owner
+  const expectedOwnerToken = deps.authToken ?? access?.token
+  if (!expectedOwner && !expectedOwnerToken && !deps.sessionTokenSecret) {
     respond(res, 404, { error: 'Not found' })
-    return false
+    return null
   }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
-  const receivedToken = extractRequestToken(req)
-  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(receivedToken, access.token)) {
+  if (!localHost || (port && Number(localHost[1] ?? 80) !== port)) {
     respond(res, 403, { error: 'Forbidden' })
-    return false
+    return null
   }
   if (req.method === 'POST' && req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`) {
     respond(res, 403, { error: 'Forbidden' })
-    return false
+    return null
   }
-  return true
+
+  const receivedToken = extractRequestToken(req)
+  if (expectedOwner && expectedOwnerToken && authenticated(receivedToken, expectedOwnerToken)) {
+    return { owner: expectedOwner, isOwnerToken: true, sessionClaims: null }
+  }
+
+  if (deps.sessionTokenSecret) {
+    const rawSessionTok = extractSessionTokenFromHeaders(req.headers)
+    if (rawSessionTok) {
+      const verified = verifySessionToken(rawSessionTok, deps.sessionTokenSecret)
+      if (verified.ok && (!expectedOwner || verified.claims.owner === expectedOwner)) {
+        return { owner: verified.claims.owner, isOwnerToken: false, sessionClaims: verified.claims }
+      }
+    }
+  }
+
+  respond(res, 403, { error: 'Forbidden' })
+  return null
 }
 
 function harnessErrorStatus(err: HarnessPolicyError): number {
@@ -290,7 +421,23 @@ function harnessErrorStatus(err: HarnessPolicyError): number {
   }
 }
 
-const OWNED_RESOURCES = new Set(['desk', 'funnel', 'mutes', 'observe', 'chief', 'memory', 'learnings', 'digest', 'harness'])
+const OWNED_RESOURCES = new Set([
+  'desk',
+  'funnel',
+  'mutes',
+  'observe',
+  'chief',
+  'memory',
+  'learnings',
+  'digest',
+  'harness',
+  'runtimes',
+  'routines',
+  'presence',
+  'webhooks',
+  'kb',
+  'packs',
+])
 
 export async function handleSuperAgentRoute(
   req: IncomingMessage,
@@ -309,15 +456,92 @@ export async function handleSuperAgentRoute(
       || path[2] === 'stop'
       || path[2] === 'send-modes'
       || path[2] === 'outbound'
+      || (path[2] === 'policy' && path[3] === 'dials')
     )
   ) {
-    return handleOutboundRoute(req, res, path, deps.outboundGate, access ? { owner: access.owner, token: access.token } : undefined)
+    const outboundOwner = access?.owner ?? deps.owner
+    const outboundToken = deps.authToken ?? access?.token
+    const requestTok = extractRequestToken(req)
+    if (outboundToken && requestTok && authenticated(requestTok, outboundToken) && req.headers['x-aiu-token'] === undefined) {
+      req.headers['x-aiu-token'] = outboundToken
+    }
+    return handleOutboundRoute(
+      req,
+      res,
+      path,
+      deps.outboundGate,
+      outboundOwner && outboundToken ? { owner: outboundOwner, token: outboundToken } : undefined,
+    )
   }
+
   const resource = path[2]
   if (!resource || !OWNED_RESOURCES.has(resource)) return false
-  if (!checkAuth(req, res, access)) return true
 
-  const owner = access.owner
+  // Webhooks authenticate via pack HMAC signature rather than owner bearer token.
+  if (resource === 'webhooks') {
+    if (path.length !== 4 || !path[3]) {
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+    if (req.method !== 'POST') {
+      respond(res, 405, { error: 'Method not allowed' })
+      return true
+    }
+    const packId = path[3]
+    const secret = deps.webhookSecrets?.[packId]
+    if (!secret) {
+      respond(res, 404, { error: `Unknown webhook pack '${packId}'` })
+      return true
+    }
+    try {
+      const rawBody = await readRawBody(req)
+      const sigHeader = headerValue(req.headers['x-aiu-signature']) ?? headerValue(req.headers['x-webhook-signature'])
+      const tsHeader = headerValue(req.headers['x-aiu-timestamp']) ?? headerValue(req.headers['x-webhook-timestamp'])
+      const eventId = headerValue(req.headers['x-aiu-event-id']) ?? headerValue(req.headers['x-webhook-id'])
+      const verified = verifyWebhookRequest({
+        secret,
+        rawBody,
+        signatureHeader: sigHeader,
+        timestampHeader: tsHeader,
+        eventId,
+        nowMs: deps.clock.now().getTime(),
+        deduplicator: deps.webhookDeduplicator,
+      })
+      if (!verified.ok) {
+        const status = verified.reason === 'duplicate_replay' ? 409 : 401
+        respond(res, status, { error: 'Webhook verification failed', reason: verified.reason })
+        return true
+      }
+      let payload: unknown = {}
+      if (rawBody.trim().length > 0) {
+        try {
+          payload = JSON.parse(rawBody)
+        } catch {
+          respond(res, 400, { error: 'Invalid webhook JSON payload' })
+          return true
+        }
+      }
+      const outcome = deps.onWebhookEvent ? await deps.onWebhookEvent(packId, payload, req.headers) : undefined
+      respond(res, 200, {
+        ok: true,
+        pack_id: packId,
+        body_hash: verified.bodyHash,
+        ...(outcome !== undefined ? { outcome } : {}),
+      })
+      return true
+    } catch (error) {
+      if (error instanceof ApiError) {
+        respond(res, error.status, { error: error.message })
+        return true
+      }
+      throw error
+    }
+  }
+
+  const auth = authenticateRequest(req, res, access, deps)
+  if (!auth) return true
+
+  const owner = auth.owner
   const now = deps.clock.now()
   const nowMs = now.getTime()
 
@@ -446,7 +670,86 @@ export async function handleSuperAgentRoute(
       return true
     }
 
+    const handleDreamRoute = async (dreamSubPath: readonly string[]): Promise<boolean> => {
+      if (dreamSubPath.length === 2 && dreamSubPath[1] === 'diff') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!deps.dreamEngine) {
+          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+          return true
+        }
+        try {
+          const diffRes = deps.dreamEngine.getDreamDiff(owner, dreamSubPath[0]!)
+          respond(res, 200, {
+            dream_id: diffRes.dreamId,
+            brain: diffRes.brain,
+            status: diffRes.status,
+            pages_updated: diffRes.pagesUpdated,
+            base_sha: diffRes.baseSha,
+            head_sha: diffRes.headSha,
+            diff_summary: diffRes.diffSummary,
+            diff: diffRes.diff,
+            files_changed: diffRes.filesChanged,
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes('not found')) {
+            respond(res, 404, { error: msg })
+          } else {
+            throw err
+          }
+        }
+        return true
+      }
+      if (dreamSubPath.length === 2 && dreamSubPath[1] === 'revert') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!deps.dreamEngine) {
+          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+          return true
+        }
+        const prov = resolveRequestProvenance(req, auth)
+        if (prov.untrusted) {
+          respond(res, 403, { error: 'Untrusted provenance cannot revert dream consolidation', invariant: 'I6' })
+          return true
+        }
+        const parsed = memoryDreamRevertRequest.safeParse(await readJsonOptional(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid dream revert payload')
+        try {
+          const revertRes = await deps.dreamEngine.revertDreamRun(owner, dreamSubPath[0]!, {
+            reason: parsed.data.reason,
+            nowMs,
+          })
+          respond(res, 200, {
+            dream_id: revertRes.run.dreamId,
+            status: revertRes.run.status,
+            regression_sample_path: revertRes.regressionSamplePath,
+            revert_commit_sha: revertRes.revertCommitSha,
+            dream_run: revertRes.run,
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes('not found')) {
+            respond(res, 404, { error: msg })
+          } else if (msg.includes('no commit to revert')) {
+            respond(res, 409, { error: msg })
+          } else {
+            throw err
+          }
+        }
+        return true
+      }
+      return false
+    }
+
+    if (resource === 'kb') {
+      if (path[3] === 'dream' && path[4] && await handleDreamRoute(path.slice(4))) {
+        return true
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
     if (resource === 'memory') {
+      const activeDualBrain = deps.memoryRouter?.dualBrain ?? deps.dualBrain
       if (path.length === 3 && req.method === 'GET') {
         const rawSec = url.searchParams.get('section')
         const section = rawSec && ['user', 'soul', 'memory', 'fact'].includes(rawSec)
@@ -454,16 +757,17 @@ export async function handleSuperAgentRoute(
           : undefined
         const project = url.searchParams.get('project') || undefined
         const includeReverted = url.searchParams.get('all') === '1'
-        respond(res, 200, {
-          items: deps.store.superAgent.listMemory(owner, { section, project, includeReverted }),
-        })
+        const items = deps.memoryRouter
+          ? deps.memoryRouter.listCompatMemory(owner, { section, project, includeReverted })
+          : deps.store.superAgent.listMemory(owner, { section, project, includeReverted })
+        respond(res, 200, { items })
         return true
       }
       if (path.length === 3 && req.method === 'POST') {
         const parsed = memoryWriteSchema.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid memory payload')
-        const prov = resolveRequestProvenance(req, parsed.data.provenance)
-        const resWrite = deps.store.superAgent.writeMemory({
+        const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
+        const writeInput = {
           owner,
           section: parsed.data.section,
           project: parsed.data.project,
@@ -477,8 +781,182 @@ export async function handleSuperAgentRoute(
           sourceRef: parsed.data.sourceRef ?? prov.sourceRef ?? `${prov.sourceLabel}:http`,
           origin: prov.origin,
           at: nowMs,
-        })
+        }
+        const resWrite = deps.memoryRouter
+          ? deps.memoryRouter.writeCompatMemory(writeInput)
+          : deps.store.superAgent.writeMemory(writeInput)
         respond(res, 200, resWrite)
+        return true
+      }
+      if (path.length === 4 && path[3] === 'search') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const query = (url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim()
+        const limitRaw = Number(url.searchParams.get('limit') ?? 10)
+        const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(50, Math.floor(limitRaw))) : 10
+        const brainParam = url.searchParams.get('brain')
+        const brains: BrainKind[] | undefined =
+          brainParam === 'private' || brainParam === 'work' ? [brainParam] : undefined
+        const prov = resolveRequestProvenance(req, auth)
+        const caller = prov.untrusted ? 'external' : 'owner'
+        const maxSensitivity = prov.untrusted ? 'normal' : prov.maxSensitivity
+        if (deps.memoryRouter) {
+          const retrieved = await deps.memoryRouter.retrieve({
+            owner,
+            query,
+            caller,
+            maxSensitivity,
+            ...(brains ? { brains } : {}),
+            limit,
+          })
+          respond(res, 200, retrieved)
+          return true
+        }
+        if (activeDualBrain) {
+          const resSearch = await activeDualBrain.search({
+            query,
+            caller,
+            maxSensitivity,
+            ...(brains ? { brains } : {}),
+            limit,
+          })
+          respond(res, 200, resSearch)
+          return true
+        }
+        respond(res, 503, { error: 'MemoryRouter / DualBrainKB is not configured on this host' })
+        return true
+      }
+      if (path.length === 4 && path[3] === 'claims') {
+        const claimsStore = deps.memoryRouter?.claims
+        if (!claimsStore) {
+          respond(res, 503, { error: 'MemoryRouter / ClaimsStore is not configured on this host' })
+          return true
+        }
+        if (req.method === 'GET') {
+          const prov = resolveRequestProvenance(req, auth)
+          const brainParam = url.searchParams.get('brain')
+          const brains: BrainKind[] = brainParam === 'private'
+            ? (prov.untrusted ? [] : ['private'])
+            : brainParam === 'work'
+              ? ['work']
+              : (prov.untrusted ? ['work'] : ['work', 'private'])
+          const items = brains.length > 0
+            ? claimsStore.queryActiveClaims({
+                owner,
+                brains,
+                maxSensitivity: prov.untrusted ? 'normal' : prov.maxSensitivity,
+                isExternalCaller: prov.untrusted,
+                limit: 100,
+              })
+            : []
+          respond(res, 200, { items })
+          return true
+        }
+        if (req.method === 'POST') {
+          const prov = resolveRequestProvenance(req, auth)
+          if (prov.untrusted) {
+            respond(res, 403, { error: 'Untrusted caller cannot mutate KB claims directly', invariant: 'I6' })
+            return true
+          }
+          const parsed = memoryClaimPostRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid claim payload')
+          const d = parsed.data
+          if (d.action === 'retract') {
+            const claimId = d.claim_id ?? d.claimId
+            if (!claimId) throw new ApiError(400, 'claimId is required for retract')
+            const retracted = claimsStore.retractClaim(owner, claimId, {
+              atIso: now.toISOString(),
+            })
+            if (!retracted) { respond(res, 404, { error: 'Claim not found' }); return true }
+            respond(res, 200, { claim: retracted })
+            return true
+          }
+          const subjectId = d.subject_id ?? d.subjectId
+          const predicate = d.predicate as ClaimPredicate | undefined
+          if (!subjectId || !predicate) {
+            throw new ApiError(400, 'subjectId and predicate are required to reconcile claim')
+          }
+          const recRes = claimsStore.reconcileClaim({
+            owner,
+            brain: d.brain,
+            subjectId,
+            predicate,
+            qualifier: d.qualifier,
+            value: d.value ?? '',
+            effect: d.effect,
+            trustTag: d.trust_tag ?? d.trustTag ?? 'owner_verified',
+            sensitivity: d.sensitivity,
+            occurredAt: now.toISOString(),
+            recordedAt: now.toISOString(),
+            sourceRef: d.source_ref ?? d.sourceRef ?? 'owner:http',
+          })
+          respond(res, 200, recRes)
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+      if (path.length >= 5 && path[3] === 'pages') {
+        if (!activeDualBrain) {
+          respond(res, 503, { error: 'DualBrainKB is not configured on this host' })
+          return true
+        }
+        const prov = resolveRequestProvenance(req, auth)
+        const caller = prov.untrusted ? 'external' : 'owner'
+        const rawRest = path.slice(4).filter(Boolean)
+        let brain: BrainKind = url.searchParams.get('brain') === 'private' ? 'private' : 'work'
+        let slugParts = rawRest
+        if (rawRest[0] === 'work' || rawRest[0] === 'private') {
+          brain = rawRest[0]
+          slugParts = rawRest.slice(1)
+        }
+        const slug = slugParts.join('/').trim()
+        if (!slug) {
+          respond(res, 400, { error: 'Page slug is required' })
+          return true
+        }
+        if (caller === 'external' && brain === 'private') {
+          respond(res, 403, { error: 'External caller cannot access private-brain', invariant: 'I3' })
+          return true
+        }
+        if (req.method === 'GET') {
+          const page = activeDualBrain.readPage(brain, slug, caller)
+          if (!page) { respond(res, 404, { error: 'KB page not found' }); return true }
+          respond(res, 200, { page })
+          return true
+        }
+        if (prov.untrusted) {
+          respond(res, 403, { error: 'Untrusted caller cannot write or delete KB pages directly', invariant: 'I6' })
+          return true
+        }
+        if (req.method === 'PUT') {
+          const parsed = memoryPagePutRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid KB page payload')
+          const d = parsed.data
+          const written = await activeDualBrain.writePage({
+            brain,
+            slug,
+            title: d.title,
+            compiledTruth: d.compiled_truth ?? d.compiledTruth,
+            timelineEntry: d.timeline_entry ?? d.timelineEntry,
+            appendTimeline: d.append_timeline ?? d.appendTimeline,
+            wikilinks: d.wikilinks,
+            sensitivity: d.sensitivity,
+            trustTag: d.trust_tag ?? d.trustTag ?? 'owner_verified',
+            sourceRef: d.source_ref ?? d.sourceRef ?? `${brain}:${slug}`,
+            caller: 'owner',
+            commitMessage: d.commit_message ?? d.commitMessage,
+            nowMs,
+          })
+          respond(res, 200, { page: written })
+          return true
+        }
+        if (req.method === 'DELETE') {
+          const deleted = await activeDualBrain.deletePage(brain, slug, `kb(${brain}): delete ${slug} via API`)
+          if (!deleted) { respond(res, 404, { error: 'KB page not found' }); return true }
+          respond(res, 200, { deleted: true, brain, slug })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
         return true
       }
       if (path.length === 4 && path[3] === 'status') {
@@ -529,7 +1007,7 @@ export async function handleSuperAgentRoute(
           respond(res, 503, { error: 'DreamEngine is not configured on this host' })
           return true
         }
-        const prov = resolveRequestProvenance(req)
+        const prov = resolveRequestProvenance(req, auth)
         if (prov.untrusted) {
           respond(res, 403, { error: 'Untrusted provenance cannot trigger dream consolidation', invariant: 'I6' })
           return true
@@ -579,70 +1057,14 @@ export async function handleSuperAgentRoute(
         }
         return true
       }
-      if (path.length === 6 && path[3] === 'dream' && path[4] && path[5] === 'diff') {
-        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
-        if (!deps.dreamEngine) {
-          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
-          return true
-        }
-        try {
-          const diffRes = deps.dreamEngine.getDreamDiff(owner, path[4])
-          respond(res, 200, {
-            dream_id: diffRes.dreamId,
-            brain: diffRes.brain,
-            status: diffRes.status,
-            pages_updated: diffRes.pagesUpdated,
-            base_sha: diffRes.baseSha,
-            head_sha: diffRes.headSha,
-            diff_summary: diffRes.diffSummary,
-            diff: diffRes.diff,
-            files_changed: diffRes.filesChanged,
-          })
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (msg.includes('not found')) {
-            respond(res, 404, { error: msg })
-          } else {
-            throw err
-          }
-        }
-        return true
-      }
-      if (path.length === 6 && path[3] === 'dream' && path[4] && path[5] === 'revert') {
-        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-        if (!deps.dreamEngine) {
-          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
-          return true
-        }
-        const parsed = memoryDreamRevertRequest.safeParse(await readJsonOptional(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid dream revert payload')
-        try {
-          const revertRes = await deps.dreamEngine.revertDreamRun(owner, path[4], {
-            reason: parsed.data.reason,
-            nowMs,
-          })
-          respond(res, 200, {
-            dream_id: revertRes.run.dreamId,
-            status: revertRes.run.status,
-            regression_sample_path: revertRes.regressionSamplePath,
-            revert_commit_sha: revertRes.revertCommitSha,
-            dream_run: revertRes.run,
-          })
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (msg.includes('not found')) {
-            respond(res, 404, { error: msg })
-          } else if (msg.includes('no commit to revert')) {
-            respond(res, 409, { error: msg })
-          } else {
-            throw err
-          }
-        }
+      if (path.length === 6 && path[3] === 'dream' && path[4] && await handleDreamRoute(path.slice(4))) {
         return true
       }
       if (path.length === 5 && path[4] === 'undo' && path[3]) {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-        const record = deps.store.superAgent.undoMemory(owner, path[3], nowMs)
+        const record = deps.memoryRouter
+          ? deps.memoryRouter.undoCompatMemory(owner, path[3], nowMs)
+          : deps.store.superAgent.undoMemory(owner, path[3], nowMs)
         if (!record) { respond(res, 404, { error: 'Memory record not found' }); return true }
         respond(res, 200, { record })
         return true
@@ -727,19 +1149,188 @@ export async function handleSuperAgentRoute(
         if (req.method === 'POST') {
           const parsed = harnessUpsertSpecRequest.safeParse(await readJson(req))
           if (!parsed.success) throw new ApiError(400, 'Invalid agent spec payload')
+          const d = parsed.data
           const spec = deps.harness.defineAgent({
-            specId: parsed.data.spec_id ?? parsed.data.specId,
+            specId: d.spec_id ?? d.specId,
             owner,
-            name: parsed.data.name,
-            role: parsed.data.role,
-            runtimeId: (parsed.data.runtime_id ?? parsed.data.runtimeId)!,
-            model: parsed.data.model ?? '',
-            sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier ?? 'seatbelt_ro',
-            maxSensitivity: parsed.data.max_sensitivity ?? parsed.data.maxSensitivity ?? 'normal',
-            systemPrompt: parsed.data.system_prompt ?? parsed.data.systemPrompt ?? '',
-            tools: parsed.data.tools ?? [],
+            name: d.name,
+            role: d.role,
+            runtimeId: (d.runtime_id ?? d.runtimeId)!,
+            model: d.model ?? '',
+            sandboxTier: d.sandbox_tier ?? d.sandboxTier ?? 'seatbelt_ro',
+            maxSensitivity: d.max_sensitivity ?? d.maxSensitivity ?? 'normal',
+            systemPrompt: d.system_prompt ?? d.systemPrompt ?? '',
+            tools: d.tools ?? [],
+            ...(d.tools_deny ?? d.toolsDeny ? { toolsDeny: d.tools_deny ?? d.toolsDeny } : {}),
+            ...(d.mcp_servers ?? d.mcpServers ? { mcpServers: d.mcp_servers ?? d.mcpServers } : {}),
+            ...(d.skills ? { skills: d.skills } : {}),
+            ...(d.triggers ? { triggers: d.triggers } : {}),
+            ...((d.daily_checkins ?? d.dailyCheckins) !== undefined
+              ? { dailyCheckins: d.daily_checkins ?? d.dailyCheckins }
+              : {}),
           })
-          respond(res, 200, { spec })
+          const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
+          respond(res, 200, { spec: synced })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+
+      if (path.length === 5 && path[3] === 'specs' && path[4]) {
+        const specId = path[4]
+        const existing = deps.harness.store.getAgentSpec(specId)
+        if (!existing || existing.owner !== owner) {
+          respond(res, 404, { error: 'Agent spec not found' })
+          return true
+        }
+        if (req.method === 'GET') {
+          respond(res, 200, { spec: existing })
+          return true
+        }
+        if (req.method === 'PATCH') {
+          const parsed = harnessPatchSpecRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid agent spec patch payload')
+          const d = parsed.data
+          const spec = deps.harness.defineAgent({
+            specId,
+            owner,
+            name: d.name ?? existing.name,
+            role: d.role ?? existing.role,
+            runtimeId: d.runtime_id ?? d.runtimeId ?? existing.runtimeId,
+            model: d.model ?? existing.model,
+            sandboxTier: d.sandbox_tier ?? d.sandboxTier ?? existing.sandboxTier,
+            maxSensitivity: d.max_sensitivity ?? d.maxSensitivity ?? existing.maxSensitivity,
+            systemPrompt: d.system_prompt ?? d.systemPrompt ?? existing.systemPrompt,
+            tools: d.tools ?? existing.tools,
+            toolsDeny: d.tools_deny ?? d.toolsDeny ?? existing.toolsDeny,
+            mcpServers: d.mcp_servers ?? d.mcpServers ?? existing.mcpServers,
+            skills: d.skills ?? existing.skills,
+            triggers: d.triggers ?? existing.triggers,
+            dailyCheckins: d.daily_checkins ?? d.dailyCheckins ?? existing.dailyCheckins,
+          })
+          const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
+          respond(res, 200, { spec: synced })
+          return true
+        }
+        if (req.method === 'DELETE') {
+          const deleted = deps.specSync
+            ? deps.specSync.deleteSpec(specId, { soft: true, nowMs })
+            : deps.harness.store.deleteAgentSpec(specId, { soft: true, nowMs })
+          if (!deleted) {
+            respond(res, 404, { error: 'Agent spec not found' })
+            return true
+          }
+          respond(res, 200, { deleted: true, spec_id: specId })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'events') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const run = deps.harness.store.getRun(path[4])
+        if (!run || run.owner !== owner) {
+          respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        const rawLastId = headerValue(req.headers['last-event-id']) ?? url.searchParams.get('afterSeq')
+        const parsedAfterSeq = rawLastId !== undefined ? Number(rawLastId) : 0
+        const afterSeq = Number.isFinite(parsedAfterSeq) && parsedAfterSeq > 0 ? Math.floor(parsedAfterSeq) : 0
+        if (url.searchParams.get('format') === 'json') {
+          const events = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 500 })
+          respond(res, 200, { events })
+          return true
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        })
+        res.write(': connected\n\n')
+        let lastSentSeq = afterSeq
+        const backlog = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 1000 })
+        for (const ev of backlog) {
+          lastSentSeq = Math.max(lastSentSeq, ev.seq)
+          res.write(`id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`)
+        }
+        if (url.searchParams.get('once') === '1') {
+          res.end()
+          return true
+        }
+        const unsubscribe = deps.harness.subscribeEvents((ev) => {
+          if (ev.runId !== run.runId || ev.seq <= lastSentSeq) return
+          lastSentSeq = ev.seq
+          if (!res.writableEnded) {
+            res.write(`id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`)
+          }
+        })
+        req.on('close', () => {
+          unsubscribe()
+          if (!res.writableEnded) res.end()
+        })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'board') {
+        const run = deps.harness.store.getRun(path[4])
+        if (!run || run.owner !== owner) {
+          respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        if (req.method === 'GET') {
+          const limitRaw = Number(url.searchParams.get('limit') ?? 200)
+          const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, Math.floor(limitRaw))) : 200
+          const messages = deps.harness.store.readBoardMessages(run.runId, { limit })
+          respond(res, 200, { messages })
+          return true
+        }
+        if (req.method === 'POST') {
+          const parsed = harnessBoardPostRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid board message payload')
+          const prov = resolveRequestProvenance(req, auth)
+          const d = parsed.data
+          let fromSessionId = prov.sessionId
+            ?? d.from_session_id
+            ?? d.fromSessionId
+            ?? deps.harness.store.listSessions({ runId: run.runId })[0]?.sessionId
+          if (!fromSessionId) {
+            const ownerUiSess = deps.harness.store.createSession({
+              runId: run.runId,
+              parentSessionId: null,
+              depth: 0,
+              kind: 'coordinator',
+              runtimeId: 'internal',
+              model: 'Aiden/aiu-gpt-6-astra',
+              providerCeiling: 'l4',
+              role: 'owner_ui',
+              workspaceMode: 'inherit',
+              cwd: process.cwd(),
+              sandboxTier: 'seatbelt_rw',
+              bootEpoch: deps.harness.bootEpoch,
+              taintTags: [],
+              maxSensitivity: 'normal',
+              sendMode: 'default',
+              budgetTokens: run.budgetTokens,
+              state: 'waiting',
+              hasLiveExec: false,
+              nowMs,
+            })
+            fromSessionId = ownerUiSess.sessionId
+          }
+          const trustTag = prov.untrusted
+            ? (d.trust_tag ?? d.trustTag ?? 'third_party_untrusted')
+            : (d.trust_tag ?? d.trustTag ?? 'owner_verified')
+          const message = deps.harness.postBoard({
+            runId: run.runId,
+            fromSessionId,
+            toSessionId: d.to_session_id ?? d.toSessionId ?? null,
+            topic: d.topic,
+            body: d.body,
+            trustTag,
+          })
+          respond(res, 200, { message })
           return true
         }
         respond(res, 405, { error: 'Method not allowed' })
@@ -861,6 +1452,129 @@ export async function handleSuperAgentRoute(
         return true
       }
 
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'kill') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        const parsed = harnessKillSessionRequest.safeParse(await readJsonOptional(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid kill payload')
+        const stopped = await deps.harness.killSession(existingSess.sessionId, {
+          reason: parsed.data.reason,
+          cascadeChildren: parsed.data.cascade_children ?? parsed.data.cascadeChildren,
+        })
+        respond(res, 200, { ok: true, stopped_sessions: stopped, session: stopped[0] ?? null })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'transcript') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        const transcript = deps.harness.store.loadTranscript(existingSess.sessionId)
+        const checkpoints = deps.harness.store.listToolCheckpoints(existingSess.sessionId)
+        respond(res, 200, { session_id: existingSess.sessionId, transcript, checkpoints })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'diff') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!deps.diffService) {
+          respond(res, 503, { error: 'DiffService is not configured on this host' })
+          return true
+        }
+        const diff = deps.diffService.getSessionDiff(existingSess.sessionId)
+        const notes = deps.diffService.listDiffNotes(existingSess.sessionId)
+        respond(res, 200, { ...diff, notes })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'diff-notes') {
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!deps.diffService) {
+          respond(res, 503, { error: 'DiffService is not configured on this host' })
+          return true
+        }
+        if (req.method === 'GET') {
+          const rawStatus = url.searchParams.get('status')
+          const status = rawStatus === 'pending' || rawStatus === 'sent' || rawStatus === 'resolved'
+            ? rawStatus
+            : undefined
+          const notes = deps.diffService.listDiffNotes(existingSess.sessionId, status ? { status } : undefined)
+          respond(res, 200, { notes })
+          return true
+        }
+        if (req.method === 'POST') {
+          const parsed = harnessDiffNoteCreateRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid diff-note payload')
+          const d = parsed.data
+          const filePath = d.file_path ?? d.filePath
+          const startLine = d.start_line ?? d.startLine ?? 1
+          const endLine = d.end_line ?? d.endLine ?? startLine
+          if (!filePath) throw new ApiError(400, 'file_path is required')
+          const note = deps.diffService.addDiffNote({
+            sessionId: existingSess.sessionId,
+            filePath,
+            startLine,
+            endLine,
+            body: d.body,
+            diffIdentity: d.diff_identity ?? d.diffIdentity,
+          })
+          respond(res, 200, { note })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+
+      if (path.length === 7 && path[3] === 'sessions' && path[4] && path[5] === 'diff-notes' && path[6] === 'send') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!deps.diffService) {
+          respond(res, 503, { error: 'DiffService is not configured on this host' })
+          return true
+        }
+        const parsed = harnessDiffNoteSendRequest.safeParse(await readJsonOptional(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid send diff-notes payload')
+        const noteIds = parsed.data.note_ids ?? parsed.data.noteIds
+        const sent = await deps.diffService.sendDiffNotesToAgent(
+          existingSess.sessionId,
+          async (sid, prompt) => {
+            await deps.harness!.steerSession(sid, prompt, 'steer')
+          },
+          noteIds ? { noteIds } : undefined,
+        )
+        respond(res, 200, {
+          sent_count: sent.sentCount,
+          note_ids: sent.noteIds,
+          prompt: sent.prompt,
+        })
+        return true
+      }
+
       respond(res, 404, { error: 'Not found' })
       return true
     }
@@ -871,7 +1585,69 @@ export async function handleSuperAgentRoute(
         const status = ['pending', 'accepted', 'note_only', 'dismissed', 'all'].includes(rawStatus)
           ? rawStatus as ReviewLearningRecord['status'] | 'all'
           : 'pending'
-        respond(res, 200, { items: deps.store.superAgent.listLearnings(owner, status) })
+        const items = deps.store.superAgent.listLearnings(owner, status)
+        const signals = deps.policyGate
+          ? deps.policyGate.listLearningSignals(owner, { limit: 100 })
+          : deps.memoryRouter?.claims.queryLearningSignals({ owner, limit: 100 }) ?? []
+        const proposalStatus = rawStatus === 'open' || rawStatus === 'accepted' || rawStatus === 'dismissed'
+          ? rawStatus
+          : rawStatus === 'pending'
+            ? 'open'
+            : undefined
+        const proposals = deps.policyGate
+          ? deps.policyGate.listLearningProposals(owner, proposalStatus ? { status: proposalStatus } : undefined)
+          : []
+        respond(res, 200, { items, signals, proposals })
+        return true
+      }
+      if (path.length === 3 && req.method === 'POST') {
+        const parsed = learningSignalPostRequest.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid learning signal payload')
+        const d = parsed.data
+        const proposalId = d.proposal_id ?? d.proposalId
+        if (proposalId && d.action) {
+          if (!deps.policyGate) {
+            respond(res, 503, { error: 'UnifiedPolicyGate is not configured on this host' })
+            return true
+          }
+          const updated = d.action === 'confirm'
+            ? deps.policyGate.confirmLearningProposal(owner, proposalId, nowMs)
+            : deps.policyGate.dismissLearningProposal(owner, proposalId, nowMs)
+          if (!updated) { respond(res, 404, { error: 'Learning proposal not found' }); return true }
+          respond(res, 200, { proposal: updated })
+          return true
+        }
+        if (!d.kind) {
+          throw new ApiError(400, 'kind or (proposalId + action) is required')
+        }
+        const scopeKey = d.scope_key ?? d.scopeKey ?? 'owner'
+        if (deps.policyGate) {
+          const result = deps.policyGate.recordLearningSignal({
+            owner,
+            kind: d.kind,
+            scopeKey,
+            brain: d.brain,
+            sensitivity: d.sensitivity,
+            payload: d.payload,
+            nowMs,
+          })
+          respond(res, 200, result)
+          return true
+        }
+        if (deps.memoryRouter) {
+          const signal = deps.memoryRouter.claims.recordLearningSignal({
+            owner,
+            kind: d.kind,
+            scopeKey,
+            brain: d.brain,
+            sensitivity: d.sensitivity,
+            payload: d.payload,
+            createdAt: now.toISOString(),
+          })
+          respond(res, 200, { signal, createdProposals: [] })
+          return true
+        }
+        respond(res, 503, { error: 'PolicyGate / MemoryRouter is not configured on this host' })
         return true
       }
       if (path.length === 5 && path[4] === 'decide' && path[3]) {
@@ -894,10 +1670,39 @@ export async function handleSuperAgentRoute(
         const slot = rawSlot && ['morning', 'noon', 'evening'].includes(rawSlot) ? rawSlot as DigestSlot : undefined
         const timeZone = url.searchParams.get('tz') || deps.timeZone
         const { funnel } = readFunnel()
-        respond(res, 200, buildGradedDigest(deps.store, owner, now, funnel, { slot, timeZone }))
+        const graded = buildGradedDigest(deps.store, owner, now, funnel, { slot, timeZone })
+        if (deps.briefingService) {
+          const emitted = deps.briefingService.emit({
+            store: deps.store,
+            owner,
+            now,
+            funnel,
+            ...(slot ? { slot } : {}),
+            trigger: 'manual',
+            timeZone: timeZone ?? 'Asia/Shanghai',
+            attentionEngine: deps.attentionEngine,
+          })
+          respond(res, 200, { ...graded, unified_briefing: emitted.briefing })
+          return true
+        }
+        respond(res, 200, graded)
         return true
       }
       respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'packs') {
+      if (path.length !== 3) { respond(res, 404, { error: 'Not found' }); return true }
+      if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+      const items = (deps.packRegistry?.list() ?? []).map((pack) => ({
+        id: pack.id,
+        displayName: pack.displayName,
+        channels: pack.channels,
+        categories: pack.categories,
+        uiLabels: pack.uiLabels,
+      }))
+      respond(res, 200, { items })
       return true
     }
 
@@ -910,44 +1715,265 @@ export async function handleSuperAgentRoute(
         }
         const parsed = chiefAskSchema.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid Chief ask payload')
-        const prov = resolveRequestProvenance(req, parsed.data.provenance)
+        const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
         const requestId = parsed.data.requestId ?? parsed.data.request_id ?? headerValue(req.headers['idempotency-key'])
         const sessionId = parsed.data.sessionId ?? parsed.data.session_id
-        const answer = await deps.chief.ask(
-          {
-            question: parsed.data.question,
-            history: parsed.data.history,
-            sensitivity: prov.untrusted ? 'normal' : parsed.data.sensitivity,
-            ...(requestId ? { requestId } : {}),
-            ...(sessionId ? { sessionId } : {}),
-            limits: {
-              ...(parsed.data.maxTurns !== undefined ? { maxTurns: parsed.data.maxTurns } : {}),
-              ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
-              ...(parsed.data.maxTotalTokens !== undefined ? { maxTotalTokens: parsed.data.maxTotalTokens } : {}),
-            },
+        const acceptHeader = headerValue(req.headers.accept) ?? ''
+        const wantsStream = url.searchParams.get('stream') === '1'
+          || parsed.data.stream === true
+          || acceptHeader.includes('text/event-stream')
+        const effectiveSens = prov.untrusted
+          ? 'normal'
+          : (parsed.data.sensitivity ?? (prov.maxSensitivity === 'l4' ? undefined : prov.maxSensitivity))
+        const askInput = {
+          question: parsed.data.question,
+          history: parsed.data.history,
+          sensitivity: effectiveSens,
+          ...(requestId ? { requestId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          limits: {
+            ...(parsed.data.maxTurns !== undefined ? { maxTurns: parsed.data.maxTurns } : {}),
+            ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
+            ...(parsed.data.maxTotalTokens !== undefined ? { maxTotalTokens: parsed.data.maxTotalTokens } : {}),
           },
-          {
-            owner,
-            store: deps.store,
-            clock: deps.clock,
-            origin: prov.origin,
-            ...(prov.untrusted ? { maxSensitivity: 'normal' as const } : {}),
-            ledger: deps.ledger,
-            caps: deps.caps,
-            outboundGate: deps.outboundGate,
-            dualBrain: deps.dualBrain,
-            dreamEngine: deps.dreamEngine,
-            harness: deps.harness,
-            harnessTools: deps.harnessTools,
-            defaultProject: deps.defaultProject,
-            grantVersion: deps.grantVersion,
-            streamSensitivity: deps.streamSensitivity,
-          },
-        )
+        }
+        const askCtx = {
+          owner,
+          store: deps.store,
+          clock: deps.clock,
+          origin: prov.origin,
+          ...(prov.untrusted ? { maxSensitivity: 'normal' as const } : {}),
+          ledger: deps.ledger,
+          caps: deps.caps,
+          outboundGate: deps.outboundGate,
+          dualBrain: deps.memoryRouter?.dualBrain ?? deps.dualBrain,
+          memoryRouter: deps.memoryRouter,
+          dreamEngine: deps.dreamEngine,
+          harness: deps.harness,
+          harnessTools: deps.harnessTools,
+          agentSpecSync: deps.specSync,
+          skillLoader: deps.skillLoader,
+          mcpClientHub: deps.mcpClientHub,
+          defaultProject: deps.defaultProject,
+          grantVersion: deps.grantVersion,
+          streamSensitivity: deps.streamSensitivity,
+        }
+        if (wantsStream && typeof deps.chief.askStream === 'function') {
+          let closed = false
+          req.on('close', () => { closed = true })
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          })
+          res.write(': connected\n\n')
+          try {
+            for await (const chunk of deps.chief.askStream(askInput, askCtx)) {
+              if (closed || res.writableEnded) break
+              res.write(`event: ${chunk.type}\ndata: ${JSON.stringify(chunk)}\n\n`)
+            }
+          } catch (err) {
+            if (!res.writableEnded) {
+              const message = err instanceof Error ? err.message : String(err)
+              res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: message })}\n\n`)
+            }
+          } finally {
+            if (!res.writableEnded) res.end()
+          }
+          return true
+        }
+        const answer = await deps.chief.ask(askInput, askCtx)
         respond(res, 200, answer)
         return true
       }
       respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'runtimes') {
+      if (path.length === 4 && path[3] === 'probe') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const adapters = deps.runtimeRegistry?.list() ?? []
+        const probed = deps.runtimeRegistry ? await deps.runtimeRegistry.probeAll({ skipCanary: true }) : {}
+        const runtimes: Record<string, unknown> = {}
+        for (const adapter of adapters) {
+          runtimes[adapter.id] = {
+            ...probed[adapter.id],
+            capabilities: getRuntimeCapabilities(adapter),
+          }
+        }
+        const extra = deps.runProbe ? await deps.runProbe() : undefined
+        respond(res, 200, {
+          runtimes,
+          providers: COMPUTER_PROVIDERS,
+          ...(extra ? { sandbox: extra } : {}),
+        })
+        return true
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'routines') {
+      if (!deps.routineScheduler) {
+        respond(res, 503, { error: 'RoutineScheduler is not configured on this host' })
+        return true
+      }
+      if (path.length === 3) {
+        if (req.method === 'GET') {
+          respond(res, 200, { items: deps.routineScheduler.listRoutines(owner) })
+          return true
+        }
+        if (req.method === 'POST') {
+          const parsed = routineCreateRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid routine payload')
+          const d = parsed.data
+          const match: RoutineMatchConfig | undefined = d.match
+            ? (d.match as RoutineMatchConfig)
+            : (d.timezone || d.prompt || d.scope_key || d.scopeKey || d.target || d.action)
+              ? {
+                  ...(d.timezone ? { timeZone: d.timezone } : {}),
+                  ...(d.prompt ? { prompt: d.prompt } : {}),
+                  ...(d.action ? { action: d.action } : {}),
+                  ...(d.scope_key ?? d.scopeKey ? { stream: d.scope_key ?? d.scopeKey } : {}),
+                  ...(d.target ? { target: d.target } : {}),
+                }
+              : undefined
+          const routine = deps.routineScheduler.createRoutine({
+            routineId: d.routine_id ?? d.routineId,
+            owner,
+            agentSpecId: d.agent_spec_id ?? d.agentSpecId ?? null,
+            kind: d.kind,
+            title: d.title,
+            scheduleExpr: d.schedule_expr ?? d.scheduleExpr ?? d.cron ?? null,
+            match: match ?? null,
+            state: d.state ?? (d.enabled === false ? 'paused' : 'active'),
+            nowMs,
+          })
+          respond(res, 200, { routine })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+      if (path.length === 4 && path[3]) {
+        const routineId = path[3]
+        const existing = deps.routineScheduler.getRoutine(routineId)
+        if (!existing || existing.owner !== owner) {
+          respond(res, 404, { error: 'Routine not found' })
+          return true
+        }
+        if (req.method === 'GET') {
+          respond(res, 200, { routine: existing })
+          return true
+        }
+        if (req.method === 'PATCH') {
+          const parsed = routinePatchRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid routine patch payload')
+          const d = parsed.data
+          if (d.action === 'run_now') {
+            if (deps.onTriggerRoutine) {
+              try {
+                const result = await deps.onTriggerRoutine(existing, { nowMs })
+                const updated = deps.routineScheduler.recordSuccess(routineId, nowMs)
+                respond(res, 200, {
+                  routine: updated,
+                  triggered_at: nowMs,
+                  ...(result !== undefined ? { result } : {}),
+                })
+              } catch (err) {
+                const updated = deps.routineScheduler.recordFailure(routineId, nowMs)
+                const message = err instanceof Error ? err.message : String(err)
+                respond(res, 500, { error: message, routine: updated })
+              }
+              return true
+            }
+            const updated = deps.routineScheduler.recordSuccess(routineId, nowMs)
+            respond(res, 200, { routine: updated, triggered_at: nowMs })
+            return true
+          }
+          const nextState = d.action === 'pause'
+            ? 'paused'
+            : d.action === 'resume'
+              ? 'active'
+              : d.action === 'park'
+                ? 'parked'
+                : d.state ?? (d.enabled === undefined ? undefined : (d.enabled ? 'active' : 'paused'))
+          const mergedMatch: RoutineMatchConfig | null | undefined =
+            d.match !== undefined
+              ? (d.match as RoutineMatchConfig | null)
+              : (d.timezone !== undefined || d.prompt !== undefined)
+                ? {
+                    ...(existing.match ?? {}),
+                    ...(d.timezone !== undefined ? { timeZone: d.timezone } : {}),
+                    ...(d.prompt !== undefined ? { prompt: d.prompt } : {}),
+                  }
+                : undefined
+          const updated = deps.routineScheduler.updateRoutine(routineId, {
+            ...(d.title !== undefined ? { title: d.title } : {}),
+            ...((d.agent_spec_id ?? d.agentSpecId) !== undefined
+              ? { agentSpecId: d.agent_spec_id ?? d.agentSpecId }
+              : {}),
+            ...((d.schedule_expr ?? d.scheduleExpr ?? d.cron) !== undefined
+              ? { scheduleExpr: d.schedule_expr ?? d.scheduleExpr ?? d.cron }
+              : {}),
+            ...(mergedMatch !== undefined ? { match: mergedMatch } : {}),
+            ...(nextState !== undefined ? { state: nextState } : {}),
+            nowMs,
+          })
+          respond(res, 200, { routine: updated })
+          return true
+        }
+        if (req.method === 'DELETE') {
+          const deleted = deps.routineScheduler.deleteRoutine(owner, routineId)
+          if (!deleted) { respond(res, 404, { error: 'Routine not found' }); return true }
+          respond(res, 200, { deleted: true, routine_id: routineId })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'presence') {
+      if (path.length !== 3) { respond(res, 404, { error: 'Not found' }); return true }
+      if (req.method === 'GET') {
+        const snapshot = deps.attentionEngine?.getLatestPresenceSnapshot(owner) ?? getPresenceSnapshot(owner) ?? null
+        const deliveryTarget = deps.attentionEngine?.selectDeliveryTarget(owner, undefined, nowMs) ?? 'remote'
+        respond(res, 200, { snapshot, delivery_target: deliveryTarget })
+        return true
+      }
+      if (req.method === 'POST') {
+        const parsed = presenceUpdateRequest.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid presence payload')
+        const d = parsed.data
+        const source = d.source === 'osascript' || d.source === 'manual' ? d.source : 'state_probe'
+        const snapshot = updatePresenceSnapshot(
+          owner,
+          {
+            frontApp: d.frontApp ?? d.front_app,
+            idleSeconds: d.idleSeconds ?? d.idle_seconds,
+            locked: d.locked,
+            inMeeting: d.inMeeting ?? d.in_meeting,
+            micActive: d.micActive ?? d.mic_active,
+            canNotify: d.canNotify ?? d.can_notify,
+            canNotifyAt: d.canNotifyAt ?? d.can_notify_at,
+            updatedAt: d.ts ?? nowMs,
+            source,
+          },
+          {
+            nowMs: d.ts ?? nowMs,
+            attentionEngine: deps.attentionEngine,
+            tracker: deps.frontAppTracker,
+          },
+        )
+        const deliveryTarget = deps.attentionEngine?.selectDeliveryTarget(owner, snapshot, d.ts ?? nowMs) ?? 'remote'
+        respond(res, 200, { snapshot, delivery_target: deliveryTarget })
+        return true
+      }
+      respond(res, 405, { error: 'Method not allowed' })
       return true
     }
 

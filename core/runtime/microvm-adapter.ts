@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -7,6 +7,7 @@ import {
   AsyncEventQueue,
   terminateProcessGroup,
   type RuntimeAdapter,
+  type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeProbeInput,
   type RuntimeProbeResult,
@@ -26,6 +27,7 @@ import {
   defaultBinaryResolver,
   defaultSandboxCommandRunner,
   sanitizeChildEnv,
+  validateNegativeCanaryResult,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
 } from './sandbox.ts'
@@ -43,6 +45,9 @@ export interface MicroVmRuntimeAdapterOptions {
   defaultImage?: string
   defaultCommand?: string
   defaultArgs?: readonly string[]
+  defaultCpus?: number
+  defaultMemoryMb?: number
+  defaultUdsProxySocketPath?: string
   egressPolicy?: NftEgressPolicyOptions
   readOnlyWorkspace?: boolean
   spawnFn?: MicroVmSpawnFn
@@ -148,6 +153,7 @@ interface MicroVmSessionState {
   tempDir: string
   nftRuleset: NftRulesetSpec
   mounts: string[]
+  timeoutTimer?: NodeJS.Timeout
   aborted: boolean
   disposed: boolean
   exitedEmitted: boolean
@@ -159,6 +165,9 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
   private readonly defaultImage: string
   private readonly defaultCommand: string
   private readonly defaultArgs: readonly string[]
+  private readonly defaultCpus: number
+  private readonly defaultMemoryMb: number
+  private readonly defaultUdsProxySocketPath: string | undefined
   private readonly egressPolicy: NftEgressPolicyOptions
   private readonly readOnlyWorkspace: boolean
   private readonly spawnFn: MicroVmSpawnFn
@@ -172,11 +181,27 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
     this.defaultImage = opts.defaultImage ?? 'ghcr.io/apple/container-agent:latest'
     this.defaultCommand = opts.defaultCommand ?? '/bin/sh'
     this.defaultArgs = opts.defaultArgs ?? []
+    this.defaultCpus = opts.defaultCpus ?? 2
+    this.defaultMemoryMb = opts.defaultMemoryMb ?? 2048
+    this.defaultUdsProxySocketPath = opts.defaultUdsProxySocketPath
     this.egressPolicy = opts.egressPolicy ?? {}
     this.readOnlyWorkspace = opts.readOnlyWorkspace ?? false
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
     this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
     this.probeRunner = opts.probeRunner ?? defaultSandboxCommandRunner
+  }
+
+  capabilities(): RuntimeCapabilities {
+    return {
+      supportsHotModelSwitch: false,
+      supportsNativeFork: false,
+      supportedWorkspacePermissions: ['read_only', 'accept_edits', 'auto_review', 'ask'],
+      defaultSandboxTier: 'microvm',
+      supportedSandboxTiers: ['microvm'],
+      supportsStreaming: true,
+      supportsSteer: true,
+      supportsPendingOnIdleModelSwitch: false,
+    }
   }
 
   async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
@@ -232,10 +257,20 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
       runtimeId: this.id,
     })
 
-    const tempRoot = mkdtempSync(join(tmpdir(), 'aiu-microvm-canary-'))
+    const tempRoot = canonicalOrResolve(mkdtempSync(join(tmpdir(), 'aiu-microvm-canary-')))
     const canaryPath = join(tempRoot, 'canary.txt')
+    let posDir: string | null = null
+    try {
+      posDir = canonicalOrResolve(mkdtempSync(join(cwd, '.aiu-microvm-pos-')))
+    } catch {
+      posDir = canonicalOrResolve(mkdtempSync(join(tmpdir(), 'aiu-microvm-allow-')))
+    }
+    const allowedPath = join(posDir, 'allowed.txt')
+    const allowedSecret = `AIU_MICROVM_ALLOWED_${Date.now()}`
     try {
       writeFileSync(canaryPath, 'AIU_MICROVM_CANARY', { encoding: 'utf8', mode: 0o600 })
+      writeFileSync(allowedPath, allowedSecret, { encoding: 'utf8', mode: 0o600 })
+
       const canaryRes = await this.probeRunner(
         containerBin,
         ['run', '--rm', '--network', 'none', this.defaultImage, '/bin/cat', canaryPath],
@@ -245,26 +280,66 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
           timeoutMs: 8_000,
         },
       )
-      if (canaryRes.exitCode === 0 || canaryRes.stdout.includes('AIU_MICROVM_CANARY')) {
+      const negCheck = validateNegativeCanaryResult(
+        canaryRes,
+        'AIU_MICROVM_CANARY',
+        'MicroVM negative control',
+        /(?:No such file or directory|canary blocked)/i,
+      )
+      if (!negCheck.ok) {
         return {
           available: false,
           ...(version ? { version } : {}),
           missingDependencies: [],
           canaryPassed: false,
-          canaryDetail: 'MicroVM canary failed: unmounted host canary file was readable',
+          canaryDetail: negCheck.detail,
           supportedTiers: [],
         }
       }
+
+      const posRes = await this.probeRunner(
+        containerBin,
+        [
+          'run',
+          '--rm',
+          '--network',
+          'none',
+          '--volume',
+          `${posDir}:${posDir}:ro`,
+          this.defaultImage,
+          '/bin/cat',
+          allowedPath,
+        ],
+        {
+          cwd,
+          env: cleanEnv,
+          timeoutMs: 8_000,
+        },
+      )
+      if (posRes.exitCode !== 0 || !posRes.stdout.includes(allowedSecret)) {
+        return {
+          available: false,
+          ...(version ? { version } : {}),
+          missingDependencies: [],
+          canaryPassed: false,
+          canaryDetail: `MicroVM positive control failed: exitCode=${String(posRes.exitCode)} stderr=${posRes.stderr.trim().slice(0, 160)}`,
+          supportedTiers: [],
+        }
+      }
+
       return {
         available: true,
         ...(version ? { version } : {}),
         missingDependencies: [],
         canaryPassed: true,
-        canaryDetail: 'Deterministic microVM isolation canary passed without LLM',
+        canaryDetail: 'Deterministic microVM dual-control isolation canary passed without LLM',
         supportedTiers: ['microvm'],
       }
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
+      if (posDir) {
+        rmSync(posDir, { recursive: true, force: true })
+      }
     }
   }
 
@@ -364,12 +439,17 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
     }
 
     const tempDir = mkdtempSync(join(tmpdir(), 'aiu-microvm-'))
+    const sessionHomeDir = input.isolatedHomeDir ? resolve(input.isolatedHomeDir) : join(tempDir, 'home')
+    const sessionTmpDir = input.sessionTmpDir ? resolve(input.sessionTmpDir) : join(tempDir, 'tmp')
+    mkdirSync(sessionHomeDir, { recursive: true, mode: 0o700 })
+    mkdirSync(sessionTmpDir, { recursive: true, mode: 0o700 })
     const nftPolicyPath = join(tempDir, 'egress.nft')
     writeFileSync(nftPolicyPath, nftRuleset.rulesetText, { encoding: 'utf8', mode: 0o600 })
 
     const safeSessionSlug = input.sessionId.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 48)
     const containerName = `aiu-vm-${safeSessionSlug}`
-    const workspaceMountMode = this.readOnlyWorkspace ? 'ro' : 'rw'
+    const workspaceMountMode =
+      this.readOnlyWorkspace || input.workspacePermission === 'read_only' ? 'ro' : 'rw'
     const volumeArgs: string[] = [
       '--volume',
       `${cwd}:${cwd}:${workspaceMountMode}`,
@@ -388,9 +468,39 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
       mounts.push(resolvedExtra)
     }
 
+    const udsProxySocket = input.udsProxySocketPath ?? this.defaultUdsProxySocketPath
+    const udsEnvArgs: string[] = []
+    if (udsProxySocket) {
+      const resolvedUds = resolve(udsProxySocket)
+      if (containsPrivateBrain(resolvedUds)) {
+        rmSync(tempDir, { recursive: true, force: true })
+        throw new RuntimeSandboxError('policy_violation', {
+          runtimeId: this.id,
+          tier: 'microvm',
+          detail: `Refusing private-brain UDS proxy socket: ${resolvedUds}`,
+        })
+      }
+      for (const blocked of blocklist.blockedDirs) {
+        if (isInsideDir(resolvedUds, blocked)) {
+          rmSync(tempDir, { recursive: true, force: true })
+          throw new RuntimeSandboxError('policy_violation', {
+            runtimeId: this.id,
+            tier: 'microvm',
+            detail: `UDS proxy socket '${resolvedUds}' overlaps blocked directory '${blocked}'`,
+          })
+        }
+      }
+      volumeArgs.push('--volume', `${resolvedUds}:/run/aiu/egress.sock`)
+      mounts.push(resolvedUds)
+      udsEnvArgs.push('--env', 'AIU_EGRESS_PROXY_SOCKET=/run/aiu/egress.sock')
+    }
+
     const spawnEnv = sanitizeChildEnv({
       baseEnv: input.baseEnv,
       envAllowlist: input.envAllowlist,
+      isolatedHomeDir: sessionHomeDir,
+      sessionTmpDir,
+      udsProxySocketPath: udsProxySocket,
       extraEnv: {
         AIU_SANDBOX_TIER: 'microvm',
         AIU_NFT_EGRESS_POLICY: '/etc/aiu/egress.nft',
@@ -403,17 +513,26 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
 
     const targetCmd = input.command ?? this.defaultCommand
     const targetArgs = [...this.defaultArgs, ...(input.commandArgs ?? []), ...(input.extraArgs ?? [])]
+    const cpus = input.cpus ?? this.defaultCpus
+    const memoryMb = input.memoryMb ?? this.defaultMemoryMb
 
     const containerArgs: string[] = [
       'run',
       '--rm',
       '-i',
+      '--network',
+      'none',
+      '--cpus',
+      String(cpus),
+      '--memory',
+      `${memoryMb}m`,
       '--name',
       containerName,
       '--workdir',
       cwd,
       '--env',
       'AIU_NFT_EGRESS_POLICY=/etc/aiu/egress.nft',
+      ...udsEnvArgs,
       ...volumeArgs,
       this.defaultImage,
       targetCmd,
@@ -513,6 +632,10 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
     })
 
     child.on('close', (code, signal) => {
+      if (state.timeoutTimer) {
+        clearTimeout(state.timeoutTimer)
+        state.timeoutTimer = undefined
+      }
       rmSync(state.tempDir, { recursive: true, force: true })
       if (!state.aborted && !state.disposed && code === 0) {
         state.queue.push({
@@ -561,6 +684,25 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
       pgid,
       nativeSessionId,
     })
+
+    if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+      const timeoutMs = input.timeoutMs
+      state.timeoutTimer = setTimeout(() => {
+        if (state.aborted || state.disposed) return
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          code: 'timeout',
+          message: `MicroVM session timed out after ${timeoutMs}ms`,
+          fatal: true,
+        })
+        void this.abort(handle, `timeout:${timeoutMs}ms`)
+      }, timeoutMs)
+      state.timeoutTimer.unref?.()
+    }
 
     if (input.prompt) {
       const stdin = child.stdin
@@ -612,6 +754,10 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.aborted || state.disposed) return
     state.aborted = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
 
     state.queue.push({
       type: 'aborted',
@@ -645,6 +791,10 @@ export class MicroVmRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state) return
     state.disposed = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
     this.sessions.delete(handle.sessionId)
     try {
       state.child.stdin?.end()

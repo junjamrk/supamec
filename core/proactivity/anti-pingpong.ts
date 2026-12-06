@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
 export const AI_AVATAR_MARKER = '〔AI分身〕'
+export const AI_AVATAR_MARKER_REGEX = /〔AI分身(?:\s*·\s*h\d+)?〕/gu
+const AI_AVATAR_MARKER_TEST_REGEX = /〔AI分身(?:\s*·\s*h\d+)?〕/u
 export const DEFAULT_MAX_CONSECUTIVE_BOT_TURNS = 2
 
 export interface ConversationTurnSample {
@@ -45,7 +47,7 @@ export interface AntiPingPongDecision {
 }
 
 export function normalizeEchoText(text: string): string {
-  return text.replaceAll(AI_AVATAR_MARKER, '').replace(/\s+/g, ' ').trim()
+  return text.replace(AI_AVATAR_MARKER_REGEX, '').replace(/\s+/g, ' ').trim()
 }
 
 export function normalizeEchoMultiline(text: string): string {
@@ -62,7 +64,7 @@ export function extractReplyPrefix4Lines(text: string): string {
 }
 
 export function hasAiAvatarMarker(text: string): boolean {
-  return text.includes(AI_AVATAR_MARKER)
+  return AI_AVATAR_MARKER_TEST_REGEX.test(text)
 }
 
 export function stripAiAvatarMarker(text: string): string {
@@ -112,7 +114,7 @@ export function isOutboundEchoInRegistry(
     const rawContentHash = hashEchoContent(params.text)
     const strippedContentHash = createHash('sha256').update(normalizeEchoText(params.text), 'utf8').digest('hex')
     const fourLineHash = hashReplyPrefix4Lines(params.text)
-    const strippedFourLineHash = hashReplyPrefix4Lines(params.text.replaceAll(AI_AVATAR_MARKER, ''))
+    const strippedFourLineHash = hashReplyPrefix4Lines(params.text.replace(AI_AVATAR_MARKER_REGEX, ''))
     const charPrefixHash = hashReplyPrefix(params.text)
     const byHash = db.prepare(`
       SELECT 1 FROM outbound_echo_registry

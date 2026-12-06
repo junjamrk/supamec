@@ -23,8 +23,8 @@ import {
   type DurableToolCheckpoint,
   type DurableTranscriptMessage,
 } from '../harness/schema.ts'
-import { extractMemoryTrustTags, TRUST_TAGS, type TrustTag } from '../knowledge/trust.ts'
-import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage } from '../model/aiu-gateway.ts'
+import { extractMemoryTrustTags, normalizeTrustTag, TRUST_TAGS, type TrustTag } from '../knowledge/trust.ts'
+import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../model/aiu-gateway.ts'
 import type { OwnerMemoryRecord } from '../storage/super-agent.ts'
 import { createChiefTools, toModelToolSpecs, type ChiefToolContext, type McpShapeTool, type SensitivityLevel } from './tools.ts'
 
@@ -80,15 +80,22 @@ export interface ChiefAskResult {
   interruptedTools?: string[]
 }
 
+export type ChiefStreamChunk = StreamChunk & {
+  result?: ChiefAskResult
+}
+
 export interface ChiefAskInput {
   question: string
   history?: readonly ChatTurnMessage[]
   sensitivity?: 'normal' | 'l4' | 'unknown'
+  model?: string
   limits?: ChiefLimits
   /** Admission-level idempotency key (`pi-durable` semantics): deduplicates retries & resumes crashed runs. */
   requestId?: string
   /** Optional durable transcript session ID for resuming an interrupted Chief turn. */
   sessionId?: string
+  /** Optional incremental streaming callback receiving `StreamChunk` events in real time. */
+  onChunk?: (chunk: ChiefStreamChunk) => void | Promise<void>
 }
 
 const DEFAULT_MAX_TURNS = 8
@@ -366,6 +373,9 @@ const LOCAL_ACTION_ONLY_TOOLS = new Set([
   'harness_spawn',
   'harness_board',
   'harness_control',
+  'define_agent',
+  'delete_agent_spec',
+  'handoff_to_agent',
 ])
 
 const UNEXEMPT_BUSINESS_COMPLETION_RE = /(?:已发送|已代发|消息已发|已回复|审批已通过|已审批|已拒绝|已合入|已合并|已解决|已关闭|构建成功|流水线通过|\b(?:merged|approved|rejected|resolved|closed|deployed|sent)\b)/iu
@@ -417,6 +427,9 @@ function rehydrateChiefStateFromPersistedTools(
     citedObligations: ChiefObligationSummary[]
     citedEntityKeys: Set<string>
     citedEventRefs: Set<string>
+    citedKnowledgeRevisions: Set<string>
+    citedClaimRevisions: Set<string>
+    citedKbPageShas: Set<string>
     toolCalls: ChiefToolTrace[]
     recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
   },
@@ -461,7 +474,7 @@ function rehydrateChiefStateFromPersistedTools(
 
     if (!parsed) continue
 
-    if (entry.toolName === 'query_knowledge_base') {
+    if (entry.toolName === 'query_knowledge_base' || entry.toolName === 'query_kb') {
       const hits = Array.isArray(parsed.hits) ? parsed.hits : []
       for (const rawHit of hits) {
         if (!rawHit || typeof rawHit !== 'object') continue
@@ -471,14 +484,37 @@ function rehydrateChiefStateFromPersistedTools(
         }
         const brain = typeof hit.brain === 'string' ? hit.brain : undefined
         const slug = typeof hit.slug === 'string' ? hit.slug : undefined
+        const pageSha = typeof hit.pageSha === 'string' ? hit.pageSha : undefined
         if (opts.includeGroundingAndDrafts && brain && slug) {
           opts.citations.add(`${brain}:${slug}`)
+          opts.citedKnowledgeRevisions.add(pageSha ? `${brain}:${slug}@${pageSha}` : `${brain}:${slug}`)
+          if (pageSha) opts.citedKbPageShas.add(`${brain}:${slug}:${pageSha}`)
         }
         if (brain === 'private' || hit.sensitivity === 'l4') {
           opts.recordTurnTaint('l4', ['kb:private', ...(brain && slug ? [`kb:${brain}:${slug}`] : [])])
         } else if (hit.sensitivity === 'unknown') {
           opts.recordTurnTaint('unknown')
         }
+      }
+      const claims = Array.isArray(parsed.claims) ? parsed.claims : []
+      for (const rawClaim of claims) {
+        if (!rawClaim || typeof rawClaim !== 'object') continue
+        const claim = rawClaim as Record<string, unknown>
+        const claimId = typeof claim.claimId === 'string' ? claim.claimId : undefined
+        if (opts.includeGroundingAndDrafts && claimId) {
+          opts.citations.add(`claim:${claimId}`)
+          opts.citedClaimRevisions.add(claimId)
+          opts.citedKnowledgeRevisions.add(`claim:${claimId}`)
+        }
+      }
+    } else if (entry.toolName === 'write_knowledge_page') {
+      const brain = typeof parsed.brain === 'string' ? parsed.brain : undefined
+      const slug = typeof parsed.slug === 'string' ? parsed.slug : undefined
+      const sha = typeof parsed.commitSha === 'string' ? parsed.commitSha : undefined
+      if (opts.includeGroundingAndDrafts && brain && slug) {
+        opts.citations.add(`${brain}:${slug}`)
+        opts.citedKnowledgeRevisions.add(sha ? `${brain}:${slug}@${sha}` : `${brain}:${slug}`)
+        if (sha) opts.citedKbPageShas.add(`${brain}:${slug}:${sha}`)
       }
     } else if (entry.toolName === 'manage_memory') {
       const items = Array.isArray(parsed.items) ? parsed.items : []
@@ -598,6 +634,8 @@ function validateChiefFinalAnswer(
   nowMs: number,
   draftKeys: readonly string[],
   toolCalls: readonly ChiefToolTrace[] = [],
+  knowledgeRevisions: ReadonlySet<string> = new Set(),
+  decisionRefs: ReadonlySet<string> = new Set(),
 ): { answer: string, validation: ChiefAnswerValidation } {
   const entities = new Map<string, EntityFreshnessEntry>()
   for (const key of entityKeys) {
@@ -611,14 +649,20 @@ function validateChiefFinalAnswer(
     }
   }
   const allowedEvents = new Set<string>(eventRefs)
+  const allowedKnowledgeRevisions = new Set<string>(knowledgeRevisions)
+  const allowedDecisionRefs = new Set<string>(decisionRefs)
   const context: VerdictContext = {
     now: new Date(nowMs),
     allowedEvents,
     entities,
+    allowedKnowledgeRevisions,
+    allowedDecisionRefs,
   }
   const evidence = {
     events: [...allowedEvents].filter((r): r is Ref => r.startsWith('ref:')),
     entities: [...entityKeys],
+    ...(allowedKnowledgeRevisions.size > 0 ? { knowledgeRevisions: [...allowedKnowledgeRevisions] } : {}),
+    ...(allowedDecisionRefs.size > 0 ? { decisionRefs: [...allowedDecisionRefs] } : {}),
   }
 
   const violations: VerdictViolation[] = []
@@ -701,6 +745,50 @@ export class ChiefAgent {
       }
     }
     return this.executeAsk(input, baseCtx, undefined)
+  }
+
+  async *askStream(
+    input: Omit<ChiefAskInput, 'onChunk'>,
+    baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
+  ): AsyncIterable<ChiefStreamChunk> {
+    const queue: ChiefStreamChunk[] = []
+    let notify: (() => void) | null = null
+    let finished = false
+    let failure: unknown
+
+    const push = (chunk: ChiefStreamChunk) => {
+      queue.push(chunk)
+      const wake = notify
+      notify = null
+      wake?.()
+    }
+
+    const donePromise = this.ask({ ...input, onChunk: push }, baseCtx)
+      .then(
+        () => {
+          finished = true
+          const wake = notify
+          notify = null
+          wake?.()
+        },
+        err => {
+          failure = err
+          finished = true
+          const wake = notify
+          notify = null
+          wake?.()
+        },
+      )
+
+    while (!finished || queue.length > 0) {
+      if (queue.length > 0) {
+        yield queue.shift()!
+        continue
+      }
+      await new Promise<void>(resolve => { notify = resolve })
+    }
+    await donePromise
+    if (failure !== undefined) throw failure
   }
 
   private async executeAsk(
@@ -810,12 +898,98 @@ export class ChiefAgent {
       }
 
       const citedTrustTags = new Set<TrustTag>(extractMemoryTrustTags(baseCtx.memoryCitations ?? []))
+      const citedKnowledgeRevisions = new Set<string>()
+      const citedClaimRevisions = new Set<string>()
+      const citedKbPageShas = new Set<string>()
+      const citedDecisionRefs = new Set<string>()
       const memoryLines = rankedMemory.selected.map(m => m.line)
-      if (baseCtx.dualBrain) {
-        const caller = baseCtx.origin === 'owner_local' ? 'owner' : 'external'
-        const kbMaxSens: SensitivityLevel = caller === 'external'
-          ? 'normal'
-          : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
+
+      const caller = baseCtx.origin === 'owner_local' ? 'owner' : 'external'
+      const kbMaxSens: SensitivityLevel = caller === 'external'
+        ? 'normal'
+        : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
+
+      if (baseCtx.memoryRouter) {
+        if (baseCtx.memoryRouter.assemblePromptContext) {
+          const assembled = await baseCtx.memoryRouter.assemblePromptContext({
+            query: question,
+            owner: baseCtx.owner,
+            caller,
+            maxSensitivity: kbMaxSens,
+            limit: 4,
+          })
+          const textBlock = (assembled.promptText ?? assembled.text ?? assembled.prompt ?? '').trim()
+          if (textBlock) memoryLines.push(textBlock)
+          const rawHits = assembled.citations
+            ?? assembled.retrieval?.sections
+            ?? assembled.retrieval?.hits
+            ?? []
+          for (const hit of rawHits) {
+            if (caller === 'external' && hit.brain === 'private') continue
+            const brain = hit.brain ?? 'work'
+            const slug = hit.slug ?? hit.title ?? 'unknown'
+            const trust = normalizeTrustTag(hit.trustTag, 'owner_verified')
+            citedTrustTags.add(trust)
+            citations.add(`${brain}:${slug}`)
+            const sha = hit.commitSha ?? hit.pageSha ?? hit.bodyHash
+            citedKnowledgeRevisions.add(sha ? `${brain}:${slug}@${sha}` : `${brain}:${slug}`)
+            if (sha) citedKbPageShas.add(`${brain}:${slug}:${sha}`)
+            if (brain === 'private' || hit.sensitivity === 'l4') {
+              recordTurnTaint('l4', ['kb:private', `kb:${brain}:${slug}`])
+            } else if (hit.sensitivity === 'unknown') {
+              recordTurnTaint('unknown')
+            }
+          }
+          const rawClaims = assembled.claims ?? assembled.retrieval?.claims ?? []
+          for (const entry of rawClaims) {
+            const c = 'claim' in entry ? entry.claim : entry
+            if (caller === 'external' && (c.brain === 'private' || c.sensitivity === 'l4')) continue
+            citedTrustTags.add(normalizeTrustTag(c.trustTag, 'owner_verified'))
+            citations.add(`claim:${c.claimId}`)
+            citedClaimRevisions.add(c.claimId)
+            citedKnowledgeRevisions.add(`claim:${c.claimId}${c.tRecordedAt ? `@${c.tRecordedAt}` : ''}`)
+            if (c.brain === 'private' || c.sensitivity === 'l4') recordTurnTaint('l4', ['claim:l4'])
+            else if (c.sensitivity === 'unknown') recordTurnTaint('unknown')
+          }
+        } else if (baseCtx.memoryRouter.retrieve) {
+          const retrieved = await baseCtx.memoryRouter.retrieve({
+            query: question,
+            owner: baseCtx.owner,
+            caller,
+            maxSensitivity: kbMaxSens,
+            limit: 4,
+          })
+          const rawHits = retrieved.hits ?? retrieved.sections ?? []
+          for (const hit of rawHits) {
+            if (caller === 'external' && hit.brain === 'private') continue
+            const brain = hit.brain ?? 'work'
+            const slug = hit.slug ?? hit.title ?? 'unknown'
+            const trust = normalizeTrustTag(hit.trustTag, 'owner_verified')
+            citedTrustTags.add(trust)
+            citations.add(`${brain}:${slug}`)
+            const sha = hit.commitSha ?? hit.pageSha ?? hit.bodyHash
+            citedKnowledgeRevisions.add(sha ? `${brain}:${slug}@${sha}` : `${brain}:${slug}`)
+            if (sha) citedKbPageShas.add(`${brain}:${slug}:${sha}`)
+            if (brain === 'private' || hit.sensitivity === 'l4') {
+              recordTurnTaint('l4', ['kb:private', `kb:${brain}:${slug}`])
+            } else if (hit.sensitivity === 'unknown') {
+              recordTurnTaint('unknown')
+            }
+            const bodyPreview = hit.excerpt ?? hit.content?.slice(0, 240) ?? hit.sectionContent?.slice(0, 240) ?? ''
+            memoryLines.push(`[kb:${brain}/${slug} | ${trust}] ${hit.title ?? slug}: ${bodyPreview}`)
+          }
+          for (const entry of retrieved.claims ?? []) {
+            const c = 'claim' in entry ? entry.claim : entry
+            if (caller === 'external' && (c.brain === 'private' || c.sensitivity === 'l4')) continue
+            citedTrustTags.add(normalizeTrustTag(c.trustTag, 'owner_verified'))
+            citations.add(`claim:${c.claimId}`)
+            citedClaimRevisions.add(c.claimId)
+            citedKnowledgeRevisions.add(`claim:${c.claimId}${c.tRecordedAt ? `@${c.tRecordedAt}` : ''}`)
+            if (c.brain === 'private' || c.sensitivity === 'l4') recordTurnTaint('l4', ['claim:l4'])
+            else if (c.sensitivity === 'unknown') recordTurnTaint('unknown')
+          }
+        }
+      } else if (baseCtx.dualBrain) {
         const brief = await baseCtx.dualBrain.brief(question, {
           owner: baseCtx.owner,
           caller,
@@ -823,9 +997,20 @@ export class ChiefAgent {
           limit: 4,
           maxChars: 900,
         })
+        const headShas = new Map<'work' | 'private', string>()
+        for (const b of brief.brainsQueried) {
+          try {
+            headShas.set(b, baseCtx.dualBrain.getHeadSha(b))
+          } catch {
+            // ignore if repo head unavailable
+          }
+        }
         for (const hit of brief.citations) {
           citedTrustTags.add(hit.trustTag)
           citations.add(`${hit.brain}:${hit.slug}`)
+          const sha = headShas.get(hit.brain)
+          citedKnowledgeRevisions.add(sha ? `${hit.brain}:${hit.slug}@${sha}` : `${hit.brain}:${hit.slug}`)
+          if (sha) citedKbPageShas.add(`${hit.brain}:${hit.slug}:${sha}`)
           if (hit.brain === 'private' || hit.sensitivity === 'l4') {
             recordTurnTaint('l4', ['kb:private', `kb:${hit.brain}:${hit.slug}`])
           } else if (hit.sensitivity === 'unknown') {
@@ -835,11 +1020,28 @@ export class ChiefAgent {
         }
       }
 
-      const instructions = buildChiefInstructions(
+      const extraMcpTools = baseCtx.mcpClientHub ? baseCtx.mcpClientHub.toChiefTools() : []
+      const turnTools = extraMcpTools.length > 0 ? [...this.tools, ...extraMcpTools] : this.tools
+      const turnToolSpecs = extraMcpTools.length > 0 ? toModelToolSpecs(turnTools) : this.toolSpecs
+
+      let skillIndexBlock = ''
+      if (baseCtx.skillLoader) {
+        if (baseCtx.skillLoader.formatSkillIndexPrompt) {
+          skillIndexBlock = baseCtx.skillLoader.formatSkillIndexPrompt().trim()
+        } else if (baseCtx.skillLoader.listSkills) {
+          const skills = await baseCtx.skillLoader.listSkills()
+          if (skills.length > 0) {
+            skillIndexBlock = `Available Skills (call read_skill when relevant):\n${skills.map(s => `- ${s.name}: ${s.description ?? ''}`).join('\n')}`
+          }
+        }
+      }
+
+      const baseInstructions = buildChiefInstructions(
         memoryLines,
         DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-        this.tools.map(t => t.name),
+        turnTools.map(t => t.name),
       )
+      const instructions = skillIndexBlock ? `${baseInstructions}\n\n${skillIndexBlock}` : baseInstructions
 
       const citedObligations: ChiefObligationSummary[] = []
       const citedEntityKeys = new Set<string>()
@@ -861,6 +1063,9 @@ export class ChiefAgent {
           citedObligations,
           citedEntityKeys,
           citedEventRefs,
+          citedKnowledgeRevisions,
+          citedClaimRevisions,
+          citedKbPageShas,
           toolCalls,
           recordTurnTaint,
         })
@@ -870,12 +1075,29 @@ export class ChiefAgent {
         ...baseCtx,
         onMemoryCitation: citation => {
           citedTrustTags.add(citation.trustTag)
+          if (citation.brain && citation.slug) {
+            citedKnowledgeRevisions.add(`${citation.brain}:${citation.slug}`)
+          }
           if (citation.brain === 'private' || citation.sensitivity === 'l4') {
             recordTurnTaint('l4', [citation.brain ? `kb:${citation.brain}` : 'memory:l4'])
           } else if (citation.sensitivity === 'unknown') {
             recordTurnTaint('unknown')
           }
           baseCtx.onMemoryCitation?.(citation)
+        },
+        onKnowledgeRef: ref => {
+          if (ref.knowledgeRevision) citedKnowledgeRevisions.add(ref.knowledgeRevision)
+          if (ref.claimRevision) citedClaimRevisions.add(ref.claimRevision)
+          if (ref.kbPageSha) citedKbPageShas.add(ref.kbPageSha)
+          baseCtx.onKnowledgeRef?.(ref)
+        },
+        getCitedKnowledgeRefs: () => {
+          const parent = baseCtx.getCitedKnowledgeRefs?.()
+          return {
+            knowledgeRevisions: [...new Set([...citedKnowledgeRevisions, ...(parent?.knowledgeRevisions ?? [])])].sort(),
+            claimRevisions: [...new Set([...citedClaimRevisions, ...(parent?.claimRevisions ?? [])])].sort(),
+            kbPageShas: [...new Set([...citedKbPageShas, ...(parent?.kbPageShas ?? [])])].sort(),
+          }
         },
         onTaintObserved: (level, tags) => {
           recordTurnTaint(level, tags)
@@ -898,6 +1120,7 @@ export class ChiefAgent {
           citations.add(ref)
           if (baseCtx.store.entity(ref)) citedEntityKeys.add(ref)
           else if (ref.startsWith('ref:')) citedEventRefs.add(ref)
+          else if (ref.startsWith('decision:')) citedDecisionRefs.add(ref)
         },
         onDraftCreated: key => { if (key && !draftKeys.includes(key)) draftKeys.push(key) },
       }
@@ -914,10 +1137,10 @@ export class ChiefAgent {
         timeoutMs,
       })
 
-      const loopTools: HarnessLoopTool[] = this.tools.map((tool, idx) => ({
+      const loopTools: HarnessLoopTool[] = turnTools.map((tool, idx) => ({
         name: tool.name,
         description: tool.description,
-        parameters: this.toolSpecs[idx]!.parameters,
+        parameters: turnToolSpecs[idx]!.parameters,
         replay: resolveToolReplayPolicy(tool),
         execute: async (params, toolCtx) => {
           const t0 = this.now()
@@ -975,12 +1198,32 @@ export class ChiefAgent {
         },
       }))
 
+      const effectiveModel = input.model?.trim() || this.model.model
+      const onChunk = input.onChunk
+      const modelPortForLoop: ChatModelPort = onChunk && typeof this.model.streamTurn === 'function'
+        ? {
+            model: effectiveModel,
+            turn: req => this.model.turn(req),
+            streamTurn: async function *streamWithReasoningForward(this: void, req) {
+              for await (const chunk of thisModel.streamTurn!(req)) {
+                if (chunk.type === 'reasoning_delta') {
+                  await onChunk(chunk)
+                }
+                yield chunk
+              }
+            },
+          }
+        : this.model
+      const thisModel = this.model
+
       const loop = new HarnessAgentLoop({
         sessionId,
-        model: this.model.model,
+        model: effectiveModel,
         systemPrompt: instructions,
-        sensitivity: baseCtx.maxSensitivity === 'normal' ? 'normal' : (input.sensitivity ?? 'unknown'),
-        modelPort: this.model,
+        sensitivity: baseCtx.maxSensitivity === 'normal'
+          ? 'normal'
+          : (turnSensitivity === 'l4' ? 'l4' : (input.sensitivity ?? 'unknown')),
+        modelPort: modelPortForLoop,
         tools: loopTools,
         initialMessages: input.history,
         durableStore,
@@ -989,24 +1232,55 @@ export class ChiefAgent {
         timeoutMs,
         nowMs: this.now,
         formatToolOutput: (raw, meta) => `${truncateOutput(raw, maxToolChars)}\n${formatTailMeter(makeMeter(meta.turn))}`,
-        onEvent: (ev) => {
+        onEvent: async (ev) => {
           if (ev.type === 'turn_start') {
             activeTurn = ev.turn
+          } else if (ev.type === 'text_delta') {
+            await onChunk?.({ type: 'text_delta', delta: ev.delta })
+          } else if (ev.type === 'reasoning_delta') {
+            await onChunk?.({ type: 'reasoning_delta', delta: ev.delta })
+          } else if (ev.type === 'tool_start') {
+            await onChunk?.({
+              type: 'tool_call',
+              call: {
+                callId: ev.toolCallId,
+                name: ev.toolName,
+                argumentsJson: JSON.stringify(ev.args ?? {}),
+              },
+            })
           } else if (ev.type === 'turn_end') {
             usage.inputTokens += ev.usage.input
             usage.cachedInputTokens += ev.usage.cachedInput
             usage.outputTokens += ev.usage.output
             usage.totalTokens += ev.usage.total
-          } else if (ev.type === 'tool_end' && !recordedCallIds.has(ev.toolCallId)) {
-            recordedCallIds.add(ev.toolCallId)
-            rehydratedCallIds.add(ev.toolCallId)
-            toolCalls.push({
-              turn: activeTurn,
+            await onChunk?.({
+              type: 'usage',
+              usage: {
+                inputTokens: ev.usage.input,
+                cachedInputTokens: ev.usage.cachedInput,
+                outputTokens: ev.usage.output,
+                totalTokens: ev.usage.total,
+              },
+            })
+          } else if (ev.type === 'tool_end') {
+            if (!recordedCallIds.has(ev.toolCallId)) {
+              recordedCallIds.add(ev.toolCallId)
+              rehydratedCallIds.add(ev.toolCallId)
+              toolCalls.push({
+                turn: activeTurn,
+                name: ev.toolName,
+                args: {},
+                ok: !ev.isError,
+                elapsedMs: ev.elapsedMs,
+                summary: ev.isError ? 'unknown tool' : 'ok',
+              })
+            }
+            await onChunk?.({
+              type: 'tool_result',
+              callId: ev.toolCallId,
               name: ev.toolName,
-              args: {},
-              ok: !ev.isError,
-              elapsedMs: ev.elapsedMs,
-              summary: ev.isError ? 'unknown tool' : 'ok',
+              output: typeof ev.result === 'string' ? ev.result : JSON.stringify(ev.result ?? {}),
+              isError: ev.isError,
             })
           }
         },
@@ -1028,6 +1302,9 @@ export class ChiefAgent {
             citedObligations,
             citedEntityKeys,
             citedEventRefs,
+            citedKnowledgeRevisions,
+            citedClaimRevisions,
+            citedKbPageShas,
             toolCalls,
             recordTurnTaint,
           },
@@ -1051,20 +1328,32 @@ export class ChiefAgent {
             nowMs: this.now(),
           })
         }
-        return {
+        const errorResult: ChiefAskResult = {
           answer: lastText || `模型调用失败：${msg}`,
           citations: [...citations],
           draftKeys,
           toolCalls,
           meter: makeMeter(Math.max(1, turns)),
           stoppedReason: 'model_error',
-          model: this.model.model,
+          model: effectiveModel,
           sessionId,
           ...(requestId ? { requestId } : {}),
           ...(loopRes.resumed ? { resumed: true } : {}),
           ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
           ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
         }
+        await onChunk?.({
+          type: 'done',
+          response: {
+            text: errorResult.answer,
+            toolCalls: [],
+            usage,
+            model: effectiveModel,
+            latencyMs: errorResult.meter.elapsedMs,
+          },
+          result: errorResult,
+        })
+        return errorResult
       }
 
       const stoppedReason: ChiefAskResult['stoppedReason'] =
@@ -1081,7 +1370,18 @@ export class ChiefAgent {
       )
 
       const validated = lastText
-        ? validateChiefFinalAnswer(rawAnswer, citedObligations, citedEntityKeys, citedEventRefs, baseCtx, this.now(), draftKeys, toolCalls)
+        ? validateChiefFinalAnswer(
+            rawAnswer,
+            citedObligations,
+            citedEntityKeys,
+            citedEventRefs,
+            baseCtx,
+            this.now(),
+            draftKeys,
+            toolCalls,
+            citedKnowledgeRevisions,
+            citedDecisionRefs,
+          )
         : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] } }
 
       const finalResult: ChiefAskResult = {
@@ -1091,7 +1391,7 @@ export class ChiefAgent {
         toolCalls,
         meter: makeMeter(turns),
         stoppedReason,
-        model: this.model.model,
+        model: effectiveModel,
         validation: validated.validation,
         sessionId,
         ...(requestId ? { requestId } : {}),
@@ -1112,6 +1412,18 @@ export class ChiefAgent {
           nowMs: this.now(),
         })
       }
+
+      await onChunk?.({
+        type: 'done',
+        response: {
+          text: finalResult.answer,
+          toolCalls: [],
+          usage,
+          model: finalResult.model,
+          latencyMs: finalResult.meter.elapsedMs,
+        },
+        result: finalResult,
+      })
 
       return finalResult
     } catch (error) {

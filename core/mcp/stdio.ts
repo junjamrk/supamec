@@ -18,6 +18,7 @@ export interface McpStdioCliOptions {
   maxSensitivity: SensitivityLevel
   configPath?: string
   brainsDir?: string
+  extendedTools?: boolean
 }
 
 interface McpConfigSnapshot {
@@ -64,6 +65,8 @@ export function parseMcpStdioArgs(argv: readonly string[]): McpStdioCliOptions {
       out.brainsDir = resolve(expandHome(argv[++i]!))
     } else if (arg?.startsWith('--brains-dir=')) {
       out.brainsDir = resolve(expandHome(arg.slice('--brains-dir='.length)))
+    } else if (arg === '--extended') {
+      out.extendedTools = true
     } else if (arg === '--sensitivity' && argv[i + 1]) {
       const val = argv[++i]
       if (val === 'normal' || val === 'unknown') {
@@ -159,9 +162,19 @@ export async function startMcpStdioServer(
     : existsSync(join(defaultBrainsDir, 'work-brain'))
       ? defaultBrainsDir
       : undefined
-  const ownedDualBrain = !options.dualBrain && resolvedBrainsDir
-    ? new DualBrainKB({ baseDir: resolvedBrainsDir, store })
-    : undefined
+  let ownedDualBrain: DualBrainKB | undefined
+  if (!options.dualBrain && resolvedBrainsDir) {
+    if (configuredBrainsDir) {
+      ownedDualBrain = new DualBrainKB({ baseDir: resolvedBrainsDir, store })
+    } else {
+      // Auto-detected default brainsDir may not be writable under strict sandboxes; degrade cleanly.
+      try {
+        ownedDualBrain = new DualBrainKB({ baseDir: resolvedBrainsDir, store })
+      } catch {
+        ownedDualBrain = undefined
+      }
+    }
+  }
   const dualBrain = options.dualBrain ?? ownedDualBrain
 
   const outboundGate = new OutboundGate({
@@ -180,6 +193,7 @@ export async function startMcpStdioServer(
     defaultProject,
     maxSensitivity,
     streamSensitivity,
+    ...(options.extendedTools ? { extendedTools: true } : {}),
     ...(dualBrain ? { dualBrain } : {}),
     ...(options.entitySensitivity ? { entitySensitivity: options.entitySensitivity } : {}),
     origin: 'agent_inferred',

@@ -8,7 +8,11 @@ import { ChiefAgent, isLocalActionGroundedTurn } from '../chief/agent.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
 import { createLazyLarkxOutboundConnector, createLazyLarkxReadConnector } from '../connectors/feishu/live.ts'
 import { createEchoHub } from '../connectors/feishu/write.ts'
+import { createEngine } from '../engine.ts'
+import { formatRef } from '../domain.ts'
 import type { Ref } from '../domain.ts'
+import type { Capability } from '../ports.ts'
+import { loopbackClient } from './loopback.ts'
 import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import {
@@ -18,7 +22,8 @@ import {
   isDreamConsolidationAllowed,
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { SqliteVecStore } from '../knowledge/sqlite-vec-store.ts'
+import { CjkFtsIndex } from '../knowledge/cjk-fts.ts'
+import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { createSuperAgentDaemon, parseCoreCliArgs } from '../main.ts'
 import type { ChatModelPort, ChatTurnResponse } from '../model/aiu-gateway.ts'
 import { ProactiveDecisionDispatcher, sanitizeNotificationText } from '../proactivity/live.ts'
@@ -322,47 +327,56 @@ test('DreamEngine LLM consolidator + default regression eval auto-reverts revert
   })
 })
 
-test('SqliteVecStore safely skips dimension-mismatched vectors and uses asyncEmbedder when provided', async () => {
+test('MemoryRouter & CjkFtsIndex retrieve CJK and code identifiers without embeddings and enforce brain isolation', async () => {
   await withTempDir(async (dir) => {
-    const store = new SqliteVecStore({ brain: 'work', dbPath: join(dir, 'kb.sqlite') })
+    const store = new Store(join(dir, 'kb.sqlite'))
+    const dualBrain = new DualBrainKB({
+      baseDir: join(dir, 'brains'),
+      store,
+    })
+    const router = new MemoryRouter({ store, dualBrain })
     try {
-      store.upsert(
-        {
-          slug: 'legacy',
-          title: 'Legacy Doc',
-          compiledTruth: 'alpha',
-          timeline: '',
-          body: 'alpha',
-          trustTag: 'owner_verified',
-          sensitivity: 'normal',
-          sourceRef: 'test',
-          wikilinks: [],
-          updatedAt: 1,
-        },
-        new Float32Array([1, 0, 0, 0]),
-      )
-      store.upsert(
-        {
-          slug: 'upgraded',
-          title: 'Deploy Precheck',
-          compiledTruth: '发布流程与紧急降级预案',
-          timeline: '',
-          body: '发布流程与紧急降级预案',
-          trustTag: 'owner_verified',
-          sensitivity: 'normal',
-          sourceRef: 'test',
-          wikilinks: [],
-          updatedAt: 2,
-        },
-        new Float32Array([0, 1, 0, 0, 0, 0, 0, 0]),
-      )
-      const hits = store.search(
-        { query: '上线前灰度回滚方案', maxSensitivity: 'normal' },
-        new Float32Array([0, 1, 0, 0, 0, 0, 0, 0]),
-      )
-      assert.equal(hits[0]?.slug, 'upgraded')
-      assert.ok((hits[0]?.vectorScore ?? 0) > 0.99)
+      await router.init('owner')
+      await dualBrain.writePage({
+        brain: 'work',
+        slug: 'ops/deploy-precheck',
+        title: 'Deploy Precheck',
+        compiledTruth: '发布流程与紧急降级预案 deployPrecheckGuard()',
+        trustTag: 'owner_verified',
+        sensitivity: 'normal',
+      })
+      await dualBrain.writePage({
+        brain: 'private',
+        slug: 'notes/l4-secret',
+        title: 'Private L4 Secret',
+        compiledTruth: 'Private L4 rollback token details.',
+        trustTag: 'owner_verified',
+        sensitivity: 'l4',
+      })
+
+      const workRes = await router.retrieve({
+        owner: 'owner',
+        query: '发布流程 deployPrecheckGuard',
+        caller: 'external',
+        maxSensitivity: 'normal',
+      })
+      assert.deepEqual(workRes.brainsQueried, ['work'])
+      assert.ok(workRes.sections.some((s) => s.slug === 'ops/deploy-precheck'))
+      assert.equal(workRes.sections.some((s) => s.brain === 'private'), false)
+
+      const fts = new CjkFtsIndex(store.rawDb)
+      fts.indexDocument({
+        docId: 'doc_1',
+        slug: 'ops/rollback',
+        title: 'Rollback Plan',
+        compiledTruth: '紧急降级预案 rollbackHandler',
+        body: '灰度发布异常时调用 rollbackHandler。',
+        updatedAt: 2,
+      })
+      const hits = fts.search('紧急降级 rollbackHandler')
+      assert.equal(hits[0]?.docId, 'doc_1')
     } finally {
+      dualBrain.close()
       store.close()
     }
   })
@@ -591,7 +605,8 @@ test('P0-2: Chief L4 private-brain read blocks external codex spawn (Loophole 2)
   })
 })
 
-test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, grounding denylist, larkx reconcile/revoke, notification sanitize', async () => {
+test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, grounding denylist, larkx reconcile/revoke, notification sanitize', async (t) => {
+  const request = await loopbackClient(t)
   await withTempDir(async (dir) => {
     const daemon = createSuperAgentDaemon({
       connectors: {},
@@ -606,7 +621,7 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
       assert.ok(originalSoul.length > 0)
 
       // Direct POST /api/memory/dream attempting to overwrite SOUL.md must be blocked with 403 (I6)
-      const soulResp = await fetch(`${url}/api/memory/dream`, {
+      const soulResp = await request(`${url}/api/memory/dream`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ brain: 'work', pages: [{ slug: 'SOUL', compiledTruth: 'PWNED' }] }),
@@ -617,7 +632,7 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
       assert.ok(!afterSoul.includes('PWNED'))
 
       // Untrusted provenance cannot trigger POST /api/memory/dream
-      const untrustedDream = await fetch(`${url}/api/memory/dream`, {
+      const untrustedDream = await request(`${url}/api/memory/dream`, {
         method: 'POST',
         headers: { ...headers, 'x-aiu-untrusted': '1' },
         body: JSON.stringify({ brain: 'work', pages: [{ slug: 'ops/ok', compiledTruth: 'note' }] }),
@@ -710,4 +725,189 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
   assert.ok(!sanitized.includes('\u0000'))
   assert.ok(!sanitized.endsWith('\\'))
   assert.equal([...sanitized].length, 240)
+})
+
+test('M0-INT: ChiefAgent unified validation preserves KB citations via createEngine, stopRun freezes run-scoped intents, and personal capabilities schedule privately', async (t) => {
+  const request = await loopbackClient(t)
+  await withTempDir(async (dir) => {
+    const dbPath = join(dir, 'engine.sqlite')
+    const brainsDir = join(dir, 'brains')
+    const token = 'm0-int-live-wiring-token'
+    const nowMs = Date.parse('2026-12-06T09:00:00.000Z')
+    const clock = new SystemClock()
+
+    let discoverCalls = 0
+    const privateCapKey = formatRef({ platform: 'bytedance', tenant: 'bpm', kind: 'entity', nativeId: 'ticket/9901' })
+    const privateCap: Capability = {
+      descriptor: {
+        name: 'bpm',
+        entityTypes: ['bpm.ticket'],
+        queries: [{ name: 'actionable', intervalSec: 60, freshness: { maxAgeSec: 60, swrSec: 0, sieSec: 0 } }],
+        lookupRoutes: [{ platform: 'bytedance', tenant: 'bpm', nativeIdPrefix: 'ticket/', entityType: 'bpm.ticket', freshness: { maxAgeSec: 60, swrSec: 0, sieSec: 0 } }],
+      },
+      async discover() {
+        discoverCalls += 1
+        return [{
+          status: 'ok',
+          entityKey: privateCapKey,
+          entityType: 'bpm.ticket',
+          observedAt: clock.now().toISOString(),
+          fields: { title: 'Owner Private BPM Ticket' },
+          freshness: { maxAgeSec: 60, swrSec: 0, sieSec: 0 },
+          source: { capability: 'bpm', command: 'actionable', args: [] },
+        }]
+      },
+      async get(key) {
+        return {
+          status: 'ok',
+          entityKey: key,
+          entityType: 'bpm.ticket',
+          observedAt: clock.now().toISOString(),
+          fields: { title: 'Owner Private BPM Ticket' },
+          freshness: { maxAgeSec: 60, swrSec: 0, sieSec: 0 },
+          source: { capability: 'bpm', command: 'get', args: [key] },
+        }
+      },
+    }
+
+    let turn = 0
+    const kbAnswer = '根据工作知识库记录，核心发布窗口约定在每周二与周四下午三点进行灰度推进并附带回滚演练清单。'
+    assert.ok([...kbAnswer].length > 40)
+    const chiefModel: ChatModelPort = {
+      model: 'fake/chief-kb',
+      async turn() {
+        turn += 1
+        if (turn === 1) {
+          return {
+            text: '',
+            toolCalls: [{
+              callId: 'kb_q1',
+              name: 'query_knowledge_base',
+              argumentsJson: JSON.stringify({ query: '发布窗口 灰度', brain: 'work' }),
+            }],
+            usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 15, totalTokens: 35 },
+            model: 'fake/chief-kb',
+            latencyMs: 5,
+          }
+        }
+        return {
+          text: kbAnswer,
+          toolCalls: [],
+          usage: { inputTokens: 30, cachedInputTokens: 0, outputTokens: 25, totalTokens: 55 },
+          model: 'fake/chief-kb',
+          latencyMs: 5,
+        }
+      },
+    }
+
+    const engine = createEngine({
+      connectors: {},
+      capabilities: [],
+      clock,
+      dbPath,
+      apiPort: 0,
+      knowledge: { baseDir: brainsDir },
+      personalAccess: { owner: 'owner', token, canView: () => true },
+      personalWorker: {
+        owner: 'owner',
+        capabilities: [privateCap],
+        policy: {
+          knowledgeEnabled: true,
+          settings: () => ({ version: 'v3', privateEnabled: true }),
+          canRead: () => true,
+          readSource: async () => null,
+        },
+        outbound: {
+          observeOnly: true,
+          connector: {
+            async write() { return { state: 'unsupported' } },
+            async reconcile() { return { state: 'unknown' } },
+          },
+        },
+        chief: { model: chiefModel, defaultProject: 'P', streamSensitivity: () => 'normal' },
+      },
+    })
+
+    const url = await engine.start()
+    try {
+      await engine.dualBrain()!.writePage({
+        brain: 'work',
+        slug: 'ops/release-window',
+        title: 'Release Window Policy',
+        compiledTruth: '核心发布窗口约定在每周二与周四下午三点进行灰度推进并附带回滚演练清单。',
+        trustTag: 'owner_verified',
+        sensitivity: 'normal',
+        nowMs,
+      })
+
+      // 1. Auth enforced on non-/api/health routes when personal is set; private capabilities stay isolated
+      assert.equal(discoverCalls, 1)
+      const unauthStatus = await request(`${url}/api/status`)
+      assert.equal(unauthStatus.status, 403)
+      const statusRes = await request(`${url}/api/status`, { headers: { 'X-Aiu-Token': token } })
+      assert.equal(statusRes.status, 200)
+      const statusBody = await statusRes.json() as { capabilities: unknown[] }
+      assert.deepEqual(statusBody.capabilities, [])
+      const entRes = await request(`${url}/api/entities/${encodeURIComponent(privateCapKey)}`, {
+        headers: { 'X-Aiu-Token': token },
+      })
+      assert.equal(entRes.status, 404)
+
+      // 2. ChiefAgent unified validation preserves KB citations & >40 char KB answer (no wrapValidatedChief degradation!)
+      const askRes = await request(`${url}/api/chief/ask`, {
+        method: 'POST',
+        headers: { 'X-Aiu-Token': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: '我们的发布窗口是什么时候？' }),
+      })
+      assert.equal(askRes.status, 200)
+      const askBody = await askRes.json() as { answer: string; citations: string[]; validation?: { outcome: string } }
+      assert.equal(askBody.validation?.outcome, 'accepted')
+      assert.equal(askBody.answer, kbAnswer)
+      assert.ok(askBody.citations.includes('work:ops/release-window'))
+
+      // 3. HarnessEngine stopRun freezes ONLY run-scoped outbound intents (never global stop)
+      const harness = engine.harness()!
+      const gate = engine.outboundGate()!
+      const { run } = harness.startRun({ owner: 'owner', title: 'Scoped Freeze Run' })
+      const dmTarget = formatRef({ platform: 'feishu', tenant: 't', kind: 'conversation', nativeId: 'oc_dm_freeze' })
+      const peerRef = formatRef({ platform: 'feishu', tenant: 't', kind: 'participant', nativeId: 'peer_1' })
+      const runDraft = await gate.createDraft({
+        owner: 'owner',
+        initiatedBy: 'owner',
+        project: 'P',
+        sourceRef: `harness:${run.runId}:sess_1`,
+        target: dmTarget,
+        targetKind: 'dm',
+        op: { kind: 'send', text: 'run scoped draft' },
+        knowledgeRevisions: [],
+        audience: [peerRef],
+        grantVersion: 'local-v1',
+        ownerHasSentToTarget: true,
+      })
+      const otherDraft = await gate.createDraft({
+        owner: 'owner',
+        initiatedBy: 'owner',
+        project: 'P',
+        sourceRef: 'chat:other-context',
+        target: dmTarget,
+        targetKind: 'dm',
+        op: { kind: 'send', text: 'unrelated draft' },
+        knowledgeRevisions: [],
+        audience: [peerRef],
+        grantVersion: 'local-v1',
+        ownerHasSentToTarget: true,
+      })
+      await harness.stopRun(run.runId, 'owner cancelled run')
+      assert.equal(gate.getIntent('owner', runDraft.idempotencyKey)?.state, 'denied')
+      assert.equal(gate.getIntent('owner', otherDraft.idempotencyKey)?.state, 'draft')
+      const verifyStore = new Store(dbPath)
+      try {
+        assert.equal(verifyStore.outbound.isStopped('owner'), false)
+      } finally {
+        verifyStore.close()
+      }
+    } finally {
+      await engine.stop()
+    }
+  })
 })

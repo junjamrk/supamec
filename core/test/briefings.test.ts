@@ -3,9 +3,26 @@ import assert from 'node:assert/strict'
 import { briefingSlots,briefingConfig } from '../notifications/briefing-time.ts'
 import type { SavedDecision } from '../watch/repository.ts'
 import { DatabaseSync } from 'node:sqlite'
-import { BriefingStore,briefingMigration,changeGroup } from '../notifications/briefings.ts'
+import {
+  BriefingStore,
+  briefingMigration,
+  buildUnifiedBriefing,
+  changeGroup,
+  detectBriefingScenarioTrigger,
+  formatBriefingSseFrame,
+  UnifiedBriefingService,
+  type UnifiedBriefingSseEvent,
+} from '../notifications/briefings.ts'
 import type { PersonalLedger } from '../personal-ledger.ts'
 import { VirtualClock } from '../clock.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { buildFunnelView } from '../derive/funnel.ts'
+import { formatRef, type Obligation } from '../domain.ts'
+import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { AttentionEngine } from '../proactivity/attention.ts'
+import { Store } from '../storage/store.ts'
 
 it('schedules private local slots once through DST overlap and skips nonexistent wall minutes',()=>{
   const zone='America/New_York', ms=Date.parse
@@ -76,4 +93,240 @@ it('checks watch generation at commit and deduplicates the same occurrence acros
     store.commit('self',400,300,400,[],[{decision:{...revised,id:3,reminderCycle:'new-snooze'},valid:()=>true}],'UTC')
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM briefing_runs').get()!.n,2)
   } finally { db.close() }
+})
+
+it('builds versioned UnifiedBriefing covering all Plane B/C/Harness/Gap sections, scenario triggers, and SSE emission', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'unified-briefing-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+
+  const db = (store as unknown as { db: DatabaseSync }).db
+  const owner = 'alice'
+  const dm = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'conversation', nativeId: 'dm_1' })
+  const msg = (id: string) => formatRef({ platform: 'feishu', tenant: 'demo', kind: 'message', nativeId: id })
+  const nowMs = Date.parse('2026-12-07T01:30:00.000Z') // 09:30 Asia/Shanghai
+  const now = new Date(nowMs)
+
+  // Seed kb_dream_runs
+  store.superAgent.insertDreamRun({
+    dreamId: 'dream_1',
+    owner,
+    triggerKind: 'nightly',
+    branchName: 'dream/nightly-1',
+    baseSha: 'abc1234',
+    headSha: 'def5678',
+    worktreePath: '/tmp/wt-dream-1',
+    status: 'committed',
+    pagesUpdated: 2,
+    diffSummary: 'Updated release playbook and team DRI notes',
+    filesChanged: ['release.md', 'team.md'],
+    createdAt: nowMs - 3_600_000,
+  })
+
+  // Seed review_learnings + UnifiedPolicyGate learning_proposals
+  store.superAgent.proposeLearning({
+    owner,
+    section: 'fact',
+    key: 'deploy_day',
+    proposedValue: '每周四上线',
+    reason: '群消息多次提及',
+    sourceRef: msg('m_learn'),
+    origin: 'im_inferred',
+    at: nowMs - 1_800_000,
+  })
+  const gate = new UnifiedPolicyGate(db, { nowMs: () => nowMs })
+  for (let i = 0; i < 10; i += 1) {
+    gate.recordLearningSignal({
+      owner,
+      kind: 'draft_approved_unmodified',
+      scopeKey: dm,
+      nowMs: nowMs - (10 - i) * 60_000,
+    })
+  }
+  const prop = gate.checkAndEmitPromotionProposal(owner, dm, nowMs)
+  assert.ok(prop)
+
+  // Seed harness_runs
+  store.harness.createRun({
+    runId: 'run_brief_1',
+    owner,
+    title: 'Investigate API Latency',
+    originStream: dm,
+  })
+
+  // Seed gap + dead letter + coalesced attention entry
+  store.gap('larkx', dm, { from: '2026-12-06T00:00:00.000Z', to: '2026-12-06T01:00:00.000Z', reason: 'timeout' }, now.toISOString())
+  store.superAgent.recordBatchFailure('scope_1', 'v1', [msg('e1')], 'parse_error', nowMs, 1)
+  const attention = new AttentionEngine(db, { timeZone: 'Asia/Shanghai', nowMs: () => nowMs })
+  attention.recordCoalescedDigest(owner, {
+    scopeKey: dm,
+    channel: 'digest',
+    score: 6,
+    title: '冷却期合并提醒：周报确认',
+    ref: msg('m_coal'),
+    reasons: ['冷却期内合并至摘要'],
+    nowMs,
+  })
+
+  const obPending: Obligation & { project: string } = {
+    id: 'ob_p1',
+    direction: 'owe_other',
+    category: 'request',
+    conclusion: '确认上线窗口',
+    systemOfRecord: 'chat',
+    entityKey: 'ent_p1',
+    pendingSince: '2026-12-07T00:30:00.000Z',
+    evidence: [{ kind: 'event', ref: msg('1') }],
+    streams: [dm],
+    priority: 'P1',
+    priorityReason: '临近上线',
+    state: 'pending_me',
+    history: [{ state: 'pending_me', occurredAt: '2026-12-07T00:30:00.000Z', reason: '收到请求', evidence: [{ kind: 'event', ref: msg('1') }] }],
+    project: 'Core',
+  }
+  const obWaiting: Obligation & { project: string } = {
+    id: 'ob_w1',
+    direction: 'owed_by_other',
+    category: 'waiting',
+    conclusion: '等小明补测试报告',
+    systemOfRecord: 'chat',
+    entityKey: 'ent_w1',
+    pendingSince: '2026-12-07T00:45:00.000Z',
+    evidence: [{ kind: 'event', ref: msg('2') }],
+    streams: [dm],
+    priority: 'P2',
+    priorityReason: '等待',
+    state: 'waiting_other',
+    history: [{ state: 'waiting_other', occurredAt: '2026-12-07T00:45:00.000Z', reason: '等待', evidence: [{ kind: 'event', ref: msg('2') }] }],
+    project: 'Core',
+  }
+  const obDone: Obligation & { project: string } = {
+    id: 'ob_d1',
+    direction: 'owe_other',
+    category: 'approval',
+    conclusion: '审批权限申请',
+    systemOfRecord: 'bpm',
+    entityKey: 'ent_d1',
+    pendingSince: '2026-12-06T08:00:00.000Z',
+    evidence: [{ kind: 'manual', ref: 'ok' }],
+    streams: [dm],
+    priority: 'P2',
+    priorityReason: '已完成',
+    state: 'done',
+    resolution: { kind: 'manual', ref: 'ok' },
+    history: [{ state: 'done', occurredAt: '2026-12-07T01:00:00.000Z', reason: '已审批', evidence: [{ kind: 'manual', ref: 'ok' }] }],
+    project: 'Core',
+  }
+  const candBrief = store.superAgent.upsertCandidate({
+    owner,
+    project: 'Core',
+    tier: 'L3',
+    sourceKind: 'broadcast',
+    stream: dm,
+    anchor: null,
+    entityKey: null,
+    sender: null,
+    template: null,
+    title: '@所有人 填写年度反馈',
+    quote: '',
+    reason: '群广播待核',
+    confidence: 'medium',
+    urgency: 'soon',
+    dueAt: null,
+    evidence: [],
+    occurredAt: '2026-12-07T01:00:00.000Z',
+    updatedAt: nowMs,
+  })
+  const funnel = buildFunnelView([obPending, obWaiting, obDone], [candBrief], nowMs, 2)
+
+  // Scenario trigger detection
+  assert.equal(
+    detectBriefingScenarioTrigger({ nowMs, timeZone: 'Asia/Shanghai', lastOpenAtMs: nowMs - 86_400_000 }),
+    'morning_first_open',
+  )
+  assert.equal(
+    detectBriefingScenarioTrigger({
+      nowMs: Date.parse('2026-12-07T06:00:00.000Z'), // 14:00 +08:00
+      timeZone: 'Asia/Shanghai',
+      lastOpenAtMs: nowMs,
+      lastActivityAtMs: Date.parse('2026-12-07T05:25:00.000Z'), // 35m idle
+    }),
+    'return_after_30m',
+  )
+  assert.equal(
+    detectBriefingScenarioTrigger({
+      nowMs,
+      timeZone: 'Asia/Shanghai',
+      recentMeetingEndedAtMs: nowMs - 5 * 60_000,
+    }),
+    'post_meeting',
+  )
+
+  const sseEvents: UnifiedBriefingSseEvent[] = []
+  const notifiedIds: string[] = []
+  const service = new UnifiedBriefingService({
+    onNotify: (b) => notifiedIds.push(b.briefingId),
+  })
+  const unsub = service.subscribe((ev) => sseEvents.push(ev))
+
+  const firstEmit = service.emit({
+    store,
+    owner,
+    now,
+    funnel,
+    trigger: 'morning_first_open',
+    timeZone: 'Asia/Shanghai',
+    attentionEngine: attention,
+  })
+  assert.equal(firstEmit.emitted, true)
+  assert.equal(firstEmit.briefing.version, '3.0')
+  assert.equal(firstEmit.briefing.sequence, 1)
+  assert.equal(firstEmit.briefing.trigger, 'morning_first_open')
+  assert.equal(firstEmit.briefing.counts.pending_me, 1)
+  assert.equal(firstEmit.briefing.counts.waiting_other, 1)
+  assert.equal(firstEmit.briefing.counts.completed, 1)
+  assert.equal(firstEmit.briefing.counts.funnel_brief, 1)
+  assert.equal(firstEmit.briefing.counts.coalesced_attention, 1)
+  assert.equal(firstEmit.briefing.counts.kb_dream_runs, 1)
+  assert.equal(firstEmit.briefing.sections.kb_dream_runs[0]?.diffRef, '/api/kb/dream/dream_1/diff')
+  assert.equal(firstEmit.briefing.sections.kb_dream_runs[0]?.revertRef, '/api/kb/dream/dream_1/revert')
+  assert.equal(firstEmit.briefing.counts.learning_proposals, 2) // 1 learning_proposal + 1 review_learning
+  assert.equal(firstEmit.briefing.counts.harness_runs, 1)
+  assert.equal(firstEmit.briefing.counts.open_gaps, 1)
+  assert.equal(firstEmit.briefing.counts.dead_letter_batches, 1)
+  assert.equal(firstEmit.briefing.counts.sensitivity_blocked, 2)
+  assert.equal(sseEvents.length, 1)
+  assert.equal(notifiedIds.length, 1)
+
+  const frame = formatBriefingSseFrame(sseEvents[0]!)
+  assert.match(frame, /^id: ubr_/m)
+  assert.match(frame, /^event: briefing\.updated/m)
+  assert.match(frame, /"version":"3\.0"/)
+
+  // Identical state does not re-emit unless content changes or forceEmit
+  const dupEmit = service.emit({
+    store,
+    owner,
+    now,
+    funnel,
+    trigger: 'morning_first_open',
+    timeZone: 'Asia/Shanghai',
+    attentionEngine: attention,
+  })
+  assert.equal(dupEmit.emitted, false)
+  assert.equal(sseEvents.length, 1)
+
+  // Post-meeting scenario trigger produces a new emission
+  const postMeeting = buildUnifiedBriefing({
+    store,
+    owner,
+    now,
+    funnel,
+    trigger: 'post_meeting',
+    timeZone: 'Asia/Shanghai',
+    attentionEngine: attention,
+  })
+  assert.equal(postMeeting.trigger, 'post_meeting')
+  unsub()
 })

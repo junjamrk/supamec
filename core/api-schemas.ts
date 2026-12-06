@@ -203,10 +203,41 @@ export const harnessUpsertSpecRequest = z.object({
   system_prompt: z.string().max(16_000).optional(),
   systemPrompt: z.string().max(16_000).optional(),
   tools: z.array(z.string().trim().min(1)).optional(),
+  tools_deny: z.array(z.string().trim().min(1)).optional(),
+  toolsDeny: z.array(z.string().trim().min(1)).optional(),
+  mcp_servers: z.array(z.unknown()).optional(),
+  mcpServers: z.array(z.unknown()).optional(),
+  skills: z.array(z.string().trim().min(1)).optional(),
+  triggers: z.array(z.unknown()).optional(),
+  daily_checkins: z.boolean().optional(),
+  dailyCheckins: z.boolean().optional(),
 }).strict().refine(
   v => Boolean(v.runtime_id ?? v.runtimeId),
   { message: 'runtime_id or runtimeId is required' },
 )
+
+export const harnessPatchSpecRequest = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  role: z.string().trim().min(1).max(120).optional(),
+  runtime_id: z.string().trim().min(1).optional(),
+  runtimeId: z.string().trim().min(1).optional(),
+  model: z.string().trim().max(160).optional(),
+  sandbox_tier: apiSandboxTierSchema.optional(),
+  sandboxTier: apiSandboxTierSchema.optional(),
+  max_sensitivity: apiSensitivitySchema.optional(),
+  maxSensitivity: apiSensitivitySchema.optional(),
+  system_prompt: z.string().max(16_000).optional(),
+  systemPrompt: z.string().max(16_000).optional(),
+  tools: z.array(z.string().trim().min(1)).optional(),
+  tools_deny: z.array(z.string().trim().min(1)).optional(),
+  toolsDeny: z.array(z.string().trim().min(1)).optional(),
+  mcp_servers: z.array(z.unknown()).optional(),
+  mcpServers: z.array(z.unknown()).optional(),
+  skills: z.array(z.string().trim().min(1)).optional(),
+  triggers: z.array(z.unknown()).optional(),
+  daily_checkins: z.boolean().optional(),
+  dailyCheckins: z.boolean().optional(),
+}).strict()
 
 export const harnessAddAgentRequest = z.object({
   spec_id: z.string().trim().min(1).optional(),
@@ -342,4 +373,152 @@ export const harnessStopRunResponse = z.object({
   run: z.unknown(),
   stopped_sessions: z.array(z.unknown()).optional(),
   outbox_frozen: z.literal(true),
+}).strict()
+
+export const harnessBoardPostRequest = z.object({
+  from_session_id: z.string().trim().min(1).optional(),
+  fromSessionId: z.string().trim().min(1).optional(),
+  to_session_id: z.string().trim().min(1).nullable().optional(),
+  toSessionId: z.string().trim().min(1).nullable().optional(),
+  topic: z.enum(['status', 'result', 'handoff', 'question', 'decision', 'alert']).default('status'),
+  body: z.string().trim().min(1).max(16_000),
+  trust_tag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
+  trustTag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
+}).strict()
+
+export const harnessKillSessionRequest = z.object({
+  reason: z.string().trim().max(500).optional(),
+  cascade_children: z.boolean().optional(),
+  cascadeChildren: z.boolean().optional(),
+}).strict()
+
+export const harnessDiffNoteCreateRequest = z.object({
+  file_path: z.string().trim().min(1).max(500).optional(),
+  filePath: z.string().trim().min(1).max(500).optional(),
+  start_line: z.number().int().min(1).optional(),
+  startLine: z.number().int().min(1).optional(),
+  end_line: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
+  body: z.string().trim().min(1).max(4000),
+  diff_identity: z.string().trim().min(1).max(200).optional(),
+  diffIdentity: z.string().trim().min(1).max(200).optional(),
+}).strict()
+
+export const harnessDiffNoteSendRequest = z.object({
+  note_ids: z.array(z.string().trim().min(1)).max(100).optional(),
+  noteIds: z.array(z.string().trim().min(1)).max(100).optional(),
+}).strict()
+
+export const learningSignalPostRequest = z.object({
+  proposal_id: z.string().trim().min(1).optional(),
+  proposalId: z.string().trim().min(1).optional(),
+  action: z.enum(['confirm', 'dismiss']).optional(),
+  kind: z.enum([
+    'draft_approved_unmodified',
+    'draft_edited',
+    'draft_rejected_explicit',
+    'draft_expired_unattended',
+    'funnel_feedback',
+    'claim_corrected',
+    'dream_reverted',
+    'harness_trajectory',
+    'verdict_violation',
+    'disclosure_corrected',
+  ]).optional(),
+  scope_key: z.string().trim().max(240).optional(),
+  scopeKey: z.string().trim().max(240).optional(),
+  brain: z.enum(['private', 'work']).optional(),
+  sensitivity: apiSensitivitySchema.optional(),
+  payload: z.record(z.unknown()).optional(),
+}).strict()
+
+export const memoryPagePutRequest = z.object({
+  title: z.string().trim().max(240).optional(),
+  compiled_truth: z.string().max(64_000).optional(),
+  compiledTruth: z.string().max(64_000).optional(),
+  timeline_entry: z.string().max(8000).optional(),
+  timelineEntry: z.string().max(8000).optional(),
+  append_timeline: z.boolean().optional(),
+  appendTimeline: z.boolean().optional(),
+  wikilinks: z.array(z.string().trim().min(1)).optional(),
+  sensitivity: apiSensitivitySchema.optional(),
+  trust_tag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
+  trustTag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
+  source_ref: z.string().trim().max(256).optional(),
+  sourceRef: z.string().trim().max(256).optional(),
+  commit_message: z.string().trim().max(300).optional(),
+  commitMessage: z.string().trim().max(300).optional(),
+}).strict()
+
+export const memoryClaimPostRequest = z.object({
+  action: z.enum(['reconcile', 'retract']).default('reconcile'),
+  claim_id: z.string().trim().min(1).optional(),
+  claimId: z.string().trim().min(1).optional(),
+  brain: z.enum(['private', 'work']).default('work'),
+  subject_id: z.string().trim().min(1).max(240).optional(),
+  subjectId: z.string().trim().min(1).max(240).optional(),
+  predicate: z.string().trim().min(1).max(160).optional(),
+  qualifier: z.string().trim().max(160).optional(),
+  value: z.unknown().optional(),
+  effect: z.enum(['repeats', 'changes', 'ends', 'unrelated']).optional(),
+  trust_tag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
+  trustTag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
+  sensitivity: apiSensitivitySchema.optional(),
+  source_ref: z.string().trim().max(256).optional(),
+  sourceRef: z.string().trim().max(256).optional(),
+  reason: z.string().trim().max(500).optional(),
+}).strict()
+
+export const routineCreateRequest = z.object({
+  routine_id: z.string().trim().min(1).optional(),
+  routineId: z.string().trim().min(1).optional(),
+  agent_spec_id: z.string().trim().min(1).nullable().optional(),
+  agentSpecId: z.string().trim().min(1).nullable().optional(),
+  kind: z.enum(['cron', 'event', 'watch_diff', 'sla_due', 'daily_checkin']).default('cron'),
+  title: z.string().trim().min(1).max(240),
+  schedule_expr: z.string().trim().max(120).nullable().optional(),
+  scheduleExpr: z.string().trim().max(120).nullable().optional(),
+  cron: z.string().trim().max(120).optional(),
+  timezone: z.string().trim().max(80).optional(),
+  prompt: z.string().max(8000).optional(),
+  action: z.string().trim().max(120).optional(),
+  scope_key: z.string().trim().max(240).optional(),
+  scopeKey: z.string().trim().max(240).optional(),
+  target: z.string().trim().max(240).optional(),
+  match: z.record(z.unknown()).nullable().optional(),
+  state: z.enum(['active', 'paused', 'parked']).optional(),
+  enabled: z.boolean().optional(),
+}).strict()
+
+export const routinePatchRequest = z.object({
+  title: z.string().trim().min(1).max(240).optional(),
+  agent_spec_id: z.string().trim().min(1).nullable().optional(),
+  agentSpecId: z.string().trim().min(1).nullable().optional(),
+  schedule_expr: z.string().trim().max(120).nullable().optional(),
+  scheduleExpr: z.string().trim().max(120).nullable().optional(),
+  cron: z.string().trim().max(120).optional(),
+  timezone: z.string().trim().max(80).optional(),
+  prompt: z.string().max(8000).optional(),
+  match: z.record(z.unknown()).nullable().optional(),
+  state: z.enum(['active', 'paused', 'parked']).optional(),
+  action: z.enum(['pause', 'resume', 'park', 'run_now']).optional(),
+  enabled: z.boolean().optional(),
+}).strict()
+
+export const presenceUpdateRequest = z.object({
+  front_app: z.string().trim().max(200).optional(),
+  frontApp: z.string().trim().max(200).optional(),
+  idle_seconds: z.number().min(0).optional(),
+  idleSeconds: z.number().min(0).optional(),
+  locked: z.boolean().optional(),
+  in_meeting: z.boolean().optional(),
+  inMeeting: z.boolean().optional(),
+  mic_active: z.boolean().optional(),
+  micActive: z.boolean().optional(),
+  can_notify: z.boolean().optional(),
+  canNotify: z.boolean().optional(),
+  can_notify_at: z.number().int().optional(),
+  canNotifyAt: z.number().int().optional(),
+  source: z.string().trim().max(80).optional(),
+  ts: z.number().int().optional(),
 }).strict()

@@ -68,7 +68,8 @@ it('serves account messages only to the private client and opens them in the ori
   const page=z.object({session:z.string()}).parse(await (await fetch(url+'/api/account/chats',{headers})).json())
   const history=url+'/api/account/chats/oc_team/messages?session='+page.session
   assert.equal((await fetch(history,{headers})).status,200)
-  assert.deepEqual(await (await fetch(url+'/api/conversations')).json(),{items:[]})
+  assert.equal((await fetch(url+'/api/conversations')).status,403)
+  assert.deepEqual(await (await fetch(url+'/api/conversations',{headers})).json(),{items:[]})
   const gallery=process.env.PACHAT_ACCOUNT_GALLERY
   if (gallery) {
     const root=process.env.PACHAT_ACCOUNT_PICTURES ?? tmpdir()

@@ -1,11 +1,20 @@
 import { spawn } from 'node:child_process'
+import { sanitizeChildEnv } from '../runtime/sandbox.ts'
 import { assertReadOnly,type Result,type Runner } from './commands.ts'
 import { withReadSlot } from './read-slot.ts'
+
+export function buildExecChildEnv(baseEnv:NodeJS.ProcessEnv=process.env):Record<string,string> {
+  return sanitizeChildEnv({
+    baseEnv,
+    envAllowlist:{BYTEDCLI_NO_AUTO_UPGRADE:'1'},
+    runtimeId:'adapters-exec',
+  })
+}
 
 /** Keep the recorder's process-group cleanup for companion CLIs that inherit the output pipes. */
 async function execute(command:string,args:readonly string[],timeoutMs:number,limit:number):Promise<Result> {
   const child=spawn(command,args,{shell:false,detached:true,stdio:['ignore','pipe','pipe'],
-    env:{...process.env,BYTEDCLI_NO_AUTO_UPGRADE:'1'}})
+    env:buildExecChildEnv(process.env)})
   const stop=()=>{
     if(!child.pid)return
     try {process.kill(-child.pid,'SIGKILL')}catch(e){if((e as NodeJS.ErrnoException).code!=='ESRCH')child.kill('SIGKILL')}

@@ -1,8 +1,9 @@
-import { opSchema, participantRefSchema, streamSchema } from '../domain.ts'
-import type { Op, Ref, SendMode } from '../domain.ts'
+import { actionIntentSchema, opSchema, participantRefSchema, streamSchema } from '../domain.ts'
+import type { ActionIntent, ExtensibleSendChannel, Op, Ref, SendChannel, SendMode } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { Clock, UserSessionConnector, WriteResult } from '../ports.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
+import { levelToInitiative, UnifiedPolicyGate, type ScopeKey } from '../policy/gate.ts'
 import {
   evaluateAntiPingPong,
   type AntiPingPongDecision,
@@ -36,6 +37,7 @@ import {
   applyAiCloneSuffix,
   applyAiCloneSuffixToOp,
   assertSendModeAllowed,
+  AUTO_60S_WINDOW_MS,
   GLOBAL_DEFAULT_INITIATIVE,
   GLOBAL_DEFAULT_SEND_MODE,
   LARKX_AUTO_BAN_RISK_WARNING,
@@ -65,6 +67,16 @@ export type SnapshotProvider = (
 
 export type ContextRevProvider = (owner: string, scopeKey: string) => number
 
+export interface KnowledgeRevisionSnapshot {
+  claimRevisions?: Readonly<Record<string, string>> | readonly string[]
+  kbPageShas?: Readonly<Record<string, string>> | readonly string[]
+  dreamReverted?: boolean
+}
+
+export type KnowledgeRevisionProvider = (
+  intent: OutboundIntentRecord,
+) => KnowledgeRevisionSnapshot | null | Promise<KnowledgeRevisionSnapshot | null>
+
 export interface OutboundGateDeps {
   store: OutboundStore
   connector: OutboundConnector
@@ -73,9 +85,11 @@ export interface OutboundGateDeps {
   drafts?: DraftRepository
   snapshotProvider?: SnapshotProvider
   contextRevProvider?: ContextRevProvider
+  knowledgeRevisionProvider?: KnowledgeRevisionProvider
   approvalTtlMs?: number
   sendModes?: SendModeStore
   echoRegistry?: OutboundEchoRegistry
+  policyGate?: UnifiedPolicyGate
   autoSendConnector?: OutboundConnector
   sleep?: (ms: number) => Promise<void>
 }
@@ -117,12 +131,25 @@ export interface CreateDraftInput {
   recentTurns?: readonly ConversationTurnSample[]
   consecutiveBotTurns?: number
   maxConsecutiveBotTurns?: number
+  runId?: string
+  kbPageShas?: Readonly<Record<string, string>> | readonly string[]
+  claimRevisions?: Readonly<Record<string, string>> | readonly string[]
+  actionIntent?: ActionIntent
+  sendChannel?: ExtensibleSendChannel
+  scopeChain?: readonly ScopeKey[]
 }
 
 export interface ExecuteAutoSendResult {
   executed: boolean
   intent: OutboundIntentRecord
   transportPlan: SendTransportPlan
+}
+
+export interface ExecuteAuto60sResult {
+  executed: boolean
+  reason?: string
+  remainingMs?: number
+  intent: OutboundIntentRecord
 }
 
 export interface ApprovalInput {
@@ -132,6 +159,8 @@ export interface ApprovalInput {
   grantVersion: string
   expectedContextRev?: number
   acknowledgedRedLines?: boolean
+  edited?: boolean
+  disclosureCorrected?: boolean
 }
 
 export type ResolveUnknownResult =
@@ -166,6 +195,17 @@ function draftBodyForOp(op: Op): string {
   return JSON.stringify(op)
 }
 
+function toRevisionMap(
+  value: Readonly<Record<string, string>> | readonly string[] | undefined,
+): Readonly<Record<string, string>> {
+  if (!value || Array.isArray(value)) return {}
+  return value as Readonly<Record<string, string>>
+}
+
+function isFeishuEchoChannel(channel: string): channel is SendChannel {
+  return channel === 'lark_cli_auto' || channel === 'larkx_manual' || channel === 'larkx_auto_risk'
+}
+
 export class OutboundGate {
   private readonly store: OutboundStore
   private readonly connector: OutboundConnector
@@ -175,8 +215,10 @@ export class OutboundGate {
   private readonly drafts?: DraftRepository
   private readonly snapshotProvider?: SnapshotProvider
   private readonly contextRevProvider?: ContextRevProvider
+  private readonly knowledgeRevisionProvider?: KnowledgeRevisionProvider
   private readonly sendModes?: SendModeStore
   private readonly echoRegistry?: OutboundEchoRegistry
+  private readonly policyGate?: UnifiedPolicyGate
   private readonly approvalTtlMs: number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
@@ -194,10 +236,16 @@ export class OutboundGate {
     this.drafts = deps.drafts
     this.snapshotProvider = deps.snapshotProvider
     this.contextRevProvider = deps.contextRevProvider
+    this.knowledgeRevisionProvider = deps.knowledgeRevisionProvider
     this.sendModes = deps.sendModes ?? (deps.store.hasV2Schema() ? new SendModeStore(deps.store.rawDb) : undefined)
     this.echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
+    this.policyGate = deps.policyGate ?? (deps.store.hasV3Schema() ? new UnifiedPolicyGate(deps.store.rawDb, { nowMs: () => this.nowMs() }) : undefined)
     this.approvalTtlMs = ttl
     this.sleep = deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve()))
+  }
+
+  getPolicyGate(): UnifiedPolicyGate | undefined {
+    return this.policyGate
   }
 
   private nowMs(): number {
@@ -217,20 +265,21 @@ export class OutboundGate {
     owner: string,
     key: string,
     result: WriteResult,
-    echoMeta?: { sendChannel: 'lark_cli_auto' | 'larkx_manual' | 'larkx_auto_risk', textOverride?: string },
+    echoMeta?: { sendChannel: ExtensibleSendChannel, textOverride?: string },
   ): OutboundIntentRecord {
     const at = this.nowMs()
     const saved = this.store.markOutcome(owner, key, result, at)
     if (saved.state === 'confirmed' && saved.receipt !== undefined && this.echoRegistry) {
+      const channel = echoMeta?.sendChannel ?? saved.sendChannel ?? 'larkx_manual'
       const bodyText = echoMeta?.textOverride ?? saved.effectiveText ?? extractOpText(saved.op)
-      if (bodyText.trim().length > 0) {
+      if (isFeishuEchoChannel(channel) && bodyText.trim().length > 0) {
         this.echoRegistry.record({
           owner: saved.owner,
           messageId: saved.receipt,
           stream: saved.target,
           text: bodyText,
           sourceIntentId: saved.idempotencyKey,
-          sendChannel: echoMeta?.sendChannel ?? saved.sendChannel ?? 'larkx_manual',
+          sendChannel: channel,
           createdAt: at,
         })
       }
@@ -259,7 +308,7 @@ export class OutboundGate {
     options?: {
       connector?: OutboundConnector
       opOverride?: Op
-      sendChannel?: 'lark_cli_auto' | 'larkx_manual' | 'larkx_auto_risk'
+      sendChannel?: ExtensibleSendChannel
     },
   ): Promise<OutboundIntentRecord> {
     const conn = options?.connector ?? this.connector
@@ -327,6 +376,69 @@ export class OutboundGate {
     return evaluateAntiPingPong(antiInput, db)
   }
 
+  private buildScopeChain(params: {
+    target: Ref
+    contactRef?: string
+    category?: string
+    sendChannel?: ExtensibleSendChannel
+    scopeChain?: readonly ScopeKey[]
+  }): ScopeKey[] {
+    if (params.scopeChain && params.scopeChain.length > 0) {
+      return [...params.scopeChain]
+    }
+    const chain: ScopeKey[] = []
+    if (params.contactRef) chain.push(`contact:${params.contactRef}`)
+    if (params.category) chain.push(`category:${params.category}`)
+    if (params.sendChannel) chain.push(`channel:${params.sendChannel}`)
+    chain.push(params.contactRef ?? params.target)
+    return chain
+  }
+
+  private async isKnowledgeStale(intent: OutboundIntentRecord): Promise<boolean> {
+    if (!this.knowledgeRevisionProvider) return false
+    const hasClaims = Array.isArray(intent.claimRevisions)
+      ? intent.claimRevisions.length > 0
+      : Boolean(intent.claimRevisions && Object.keys(intent.claimRevisions).length > 0)
+    const hasPages = Array.isArray(intent.kbPageShas)
+      ? intent.kbPageShas.length > 0
+      : Boolean(intent.kbPageShas && Object.keys(intent.kbPageShas).length > 0)
+    const hasBindings = hasClaims || hasPages
+    const live = await this.knowledgeRevisionProvider(intent)
+    if (!live) return hasBindings
+    if (live.dreamReverted) return true
+    if (intent.claimRevisions) {
+      if (Array.isArray(intent.claimRevisions)) {
+        const liveArr = Array.isArray(live.claimRevisions)
+          ? new Set(live.claimRevisions)
+          : new Set(Object.entries(live.claimRevisions ?? {}).map(([k, v]) => `${k}@${v}`))
+        for (const rev of intent.claimRevisions) {
+          if (!liveArr.has(rev)) return true
+        }
+      } else {
+        const liveMap = toRevisionMap(live.claimRevisions)
+        for (const [claimId, expectedRev] of Object.entries(intent.claimRevisions)) {
+          if (liveMap[claimId] !== expectedRev) return true
+        }
+      }
+    }
+    if (intent.kbPageShas) {
+      if (Array.isArray(intent.kbPageShas)) {
+        const liveArr = Array.isArray(live.kbPageShas)
+          ? new Set(live.kbPageShas)
+          : new Set(Object.entries(toRevisionMap(live.kbPageShas)).map(([k, v]) => `${k}:${v}`))
+        for (const sha of intent.kbPageShas) {
+          if (!liveArr.has(sha)) return true
+        }
+      } else {
+        const liveMap = toRevisionMap(live.kbPageShas)
+        for (const [slug, expectedSha] of Object.entries(intent.kbPageShas)) {
+          if (liveMap[slug] !== expectedSha) return true
+        }
+      }
+    }
+    return false
+  }
+
   private resolveDraftTransportPlan(params: {
     owner: string
     target: Ref
@@ -340,6 +452,8 @@ export class OutboundGate {
     requestedSendMode?: SendMode
     memoryTrustTags?: readonly string[]
     requestedJitterMs?: number
+    sendChannel?: ExtensibleSendChannel
+    scopeChain?: readonly ScopeKey[]
     inboundMessageId?: string
     inboundReplyTo?: string
     inboundAuthorKind?: 'human' | 'bot' | 'agent'
@@ -350,23 +464,55 @@ export class OutboundGate {
     maxConsecutiveBotTurns?: number
     at: number
   }): SendTransportPlan {
-    if (params.requestedSendMode !== undefined) {
-      assertSendModeAllowed(params.requestedSendMode)
-    }
     const contactRef = params.contactRef ?? params.target
     const category = params.category ?? 'general'
-    const policy = this.sendModes
-      ? this.sendModes.getPolicy(params.owner, contactRef, category, params.at)
+    const scopeChain = this.buildScopeChain({
+      target: params.target,
+      contactRef,
+      category,
+      sendChannel: params.sendChannel,
+      scopeChain: params.scopeChain,
+    })
+    const dials = this.policyGate?.resolveDials(params.owner, scopeChain)
+    const allowAuto60s = dials?.allowAuto60s.value ?? false
+
+    if (params.requestedSendMode !== undefined) {
+      assertSendModeAllowed(params.requestedSendMode, { allowAuto60s })
+    }
+    const basePolicy = this.sendModes
+      ? this.sendModes.getPolicy(params.owner, contactRef, category, params.at, { allowAuto60s })
       : {
         initiative: GLOBAL_DEFAULT_INITIATIVE,
         sendMode: GLOBAL_DEFAULT_SEND_MODE,
         autoSilentEligible: false,
+        updatedAt: 0,
       }
+    const baseUpdatedAt = 'updatedAt' in basePolicy ? basePolicy.updatedAt : 0
+    const dialOverridesInitiative =
+      dials !== undefined
+      && dials.initiative.source !== 'factory'
+      && (baseUpdatedAt === 0 || (dials.initiative.updatedAt ?? 0) >= baseUpdatedAt || dials.initiative.source !== 'owner')
+    const dialOverridesSendMode =
+      dials !== undefined
+      && dials.sendMode.source !== 'factory'
+      && (baseUpdatedAt === 0 || (dials.sendMode.updatedAt ?? 0) >= baseUpdatedAt || dials.sendMode.source !== 'owner')
+    const dialAutoSilentEligible =
+      dialOverridesSendMode
+      && dials!.sendMode.value === 'auto-silent'
+      && Boolean(this.policyGate?.hasAcceptedPromotion(params.owner, dials!.sendMode.source))
+    const policy = {
+      initiative: dialOverridesInitiative ? levelToInitiative(dials!.initiative.value) : basePolicy.initiative,
+      sendMode: dialOverridesSendMode ? dials!.sendMode.value : basePolicy.sendMode,
+      autoSilentEligible: basePolicy.autoSilentEligible || dialAutoSilentEligible,
+    }
+
     const breakerDecision = this.breaker.canAutoSend(params.owner, params.target)
     const allowLarkxAutoSend = this.store.getAllowLarkxAutoSend(params.owner)
     const text = extractOpText(params.op)
     const plan = resolveSendPolicy({
       policy,
+      allowAuto60s,
+      ...(params.sendChannel !== undefined ? { channel: params.sendChannel } : {}),
       ...(params.requestedSendMode !== undefined ? { requestedSendMode: params.requestedSendMode } : {}),
       ...(params.isChildSession !== undefined ? { isChildSession: params.isChildSession } : {}),
       redLines: params.redLines,
@@ -379,7 +525,7 @@ export class OutboundGate {
       ...(params.op.kind === 'reply' && params.op.target !== undefined ? { replyMessageId: params.op.target } : {}),
       text,
     })
-    if (plan.effectiveSendMode === 'auto-silent') {
+    if ((plan.effectiveSendMode === 'auto-silent' || plan.effectiveSendMode === 'auto-60s') && plan.command !== 'pack') {
       const antiPingPong = this.evaluateAutoSendAntiPingPong(params)
       if (!antiPingPong.allowAutoReply) {
         return {
@@ -390,7 +536,7 @@ export class OutboundGate {
           appendAiCloneSuffix: false,
           suffix: '',
           jitterMs: 0,
-          downgradedFrom: 'auto-silent',
+          downgradedFrom: plan.effectiveSendMode,
           downgradedReason: `anti_pingpong_${antiPingPong.reason}`,
         }
       }
@@ -429,6 +575,7 @@ export class OutboundGate {
       ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
       ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
     })
+    const requestedChannel = input.sendChannel ?? input.actionIntent?.channel
     return this.resolveDraftTransportPlan({
       owner: input.owner,
       target: parsedTarget,
@@ -442,6 +589,8 @@ export class OutboundGate {
       ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
       ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
+      ...(requestedChannel !== undefined ? { sendChannel: requestedChannel } : {}),
+      ...(input.scopeChain !== undefined ? { scopeChain: input.scopeChain } : {}),
       ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
       ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
       ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
@@ -458,8 +607,17 @@ export class OutboundGate {
     input: CreateDraftInput,
     options: { allowNonOwnerWhenDowngraded?: boolean } = {},
   ): { saved: OutboundIntentRecord, transportPlan: SendTransportPlan } {
+    const requestedChannel = input.sendChannel ?? input.actionIntent?.channel
+    const scopeChain = this.buildScopeChain({
+      target: input.target,
+      contactRef: input.contactRef ?? input.target,
+      category: input.category ?? 'general',
+      sendChannel: requestedChannel,
+      scopeChain: input.scopeChain,
+    })
+    const allowAuto60s = this.policyGate?.resolveDials(input.owner, scopeChain).allowAuto60s.value ?? false
     if (input.requestedSendMode !== undefined) {
-      assertSendModeAllowed(input.requestedSendMode)
+      assertSendModeAllowed(input.requestedSendMode, { allowAuto60s })
     }
     const parsedTarget = streamSchema.safeParse(input.target)
     if (!parsedTarget.success) {
@@ -469,6 +627,7 @@ export class OutboundGate {
     if (!parsedOp.success) {
       throw new OutboundError(400, 'invalid_state', 'Unsupported outbound operation')
     }
+    const parsedActionIntent = input.actionIntent !== undefined ? actionIntentSchema.parse(input.actionIntent) : undefined
     const audience = validateParticipants(input.audience, 'audience')!
     const sourceMembers = validateParticipants(input.sourceMembers, 'sourceMembers')
     const externalMembers = validateParticipants(input.externalMembers, 'externalMembers')
@@ -501,6 +660,13 @@ export class OutboundGate {
       ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
       ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
     })
+    if (parsedActionIntent) {
+      for (const code of parsedActionIntent.redLines) {
+        if (!redLines.some(r => r.code === code)) {
+          redLines.push({ code, reason: `ActionIntent declared red line ${code}`, refs: [parsedActionIntent.target] })
+        }
+      }
+    }
     const at = this.nowMs()
     const transportPlan = this.resolveDraftTransportPlan({
       owner: input.owner,
@@ -515,6 +681,8 @@ export class OutboundGate {
       ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
       ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
+      ...(requestedChannel !== undefined ? { sendChannel: requestedChannel } : {}),
+      ...(input.scopeChain !== undefined ? { scopeChain: input.scopeChain } : {}),
       ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
       ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
       ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
@@ -529,6 +697,7 @@ export class OutboundGate {
     if (
       input.initiatedBy !== 'owner'
       && transportPlan.effectiveSendMode !== 'auto-silent'
+      && transportPlan.effectiveSendMode !== 'auto-60s'
       && !options.allowNonOwnerWhenDowngraded
     ) {
       throw new OutboundError(403, 'p1_manual_only', 'P1 allows owner-initiated drafts only')
@@ -552,6 +721,15 @@ export class OutboundGate {
     const rawText = extractOpText(parsedOp.data)
     const effectiveText =
       rawText.length > 0 && transportPlan.appendAiCloneSuffix ? applyAiCloneSuffix(rawText) : undefined
+    const v3 = this.store.hasV3Schema()
+    const resolvedChannel = requestedChannel ?? transportPlan.channel
+    const includeModeAndChannel =
+      input.contactRef !== undefined
+      || input.category !== undefined
+      || input.requestedSendMode !== undefined
+      || requestedChannel !== undefined
+      || transportPlan.effectiveSendMode === 'auto-60s'
+      || transportPlan.effectiveSendMode === 'auto-silent'
 
     const saved = this.store.saveDraftIntent(
       {
@@ -576,14 +754,19 @@ export class OutboundGate {
         ...(contextRev !== undefined ? { contextRev } : {}),
         ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
         ...(input.category !== undefined ? { category: input.category } : {}),
-        ...(input.contactRef !== undefined || input.category !== undefined || input.requestedSendMode !== undefined
-          ? { sendMode: transportPlan.effectiveSendMode, sendChannel: transportPlan.channel }
+        ...(includeModeAndChannel
+          ? { sendMode: transportPlan.effectiveSendMode, sendChannel: resolvedChannel }
           : {}),
         ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
         ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
         ...(effectiveText !== undefined ? { effectiveText } : {}),
         ...(transportPlan.jitterMs > 0 ? { jitterMs: transportPlan.jitterMs } : {}),
         ...(transportPlan.banRiskWarning !== undefined ? { banRiskWarning: transportPlan.banRiskWarning } : {}),
+        ...(v3 && rawText.length > 0 ? { originalBody: rawText } : {}),
+        ...(input.runId !== undefined ? { runId: input.runId } : {}),
+        ...(input.kbPageShas !== undefined ? { kbPageShas: input.kbPageShas } : {}),
+        ...(input.claimRevisions !== undefined ? { claimRevisions: input.claimRevisions } : {}),
+        ...(parsedActionIntent !== undefined ? { actionIntent: parsedActionIntent } : {}),
       },
       at,
     )
@@ -794,6 +977,9 @@ export class OutboundGate {
     } else if (!stale && approval.expectedContextRev !== undefined && existing.contextRev !== undefined && approval.expectedContextRev !== existing.contextRev) {
       stale = true
     }
+    if (!stale && await this.isKnowledgeStale(existing)) {
+      stale = true
+    }
     if (!stale && this.snapshotProvider) {
       const live = await this.snapshotProvider(existing)
       if (live === null || !bindingsMatch(live, expected)) {
@@ -813,13 +999,218 @@ export class OutboundGate {
       throw new OutboundError(409, 'conflict', 'Confirm triggered red lines before sending')
     }
 
+    const currentText = extractOpText(existing.op)
+    let opOverride: Op | undefined
+    if (this.policyGate && currentText.length > 0) {
+      const scopeChain = this.buildScopeChain({
+        target: existing.target,
+        contactRef: existing.contactRef,
+        category: existing.category,
+        sendChannel: existing.sendChannel,
+      })
+      const disclosure = this.policyGate.checkDisclosureRules(owner, currentText, scopeChain)
+      if (disclosure.blocked) {
+        const labels = disclosure.hits.filter(h => h.action === 'hard_block').map(h => h.label).join(', ')
+        throw new OutboundError(403, 'conflict', `Blocked by disclosure_rules (${labels})`)
+      }
+      if (disclosure.redacted && (existing.op.kind === 'send' || existing.op.kind === 'reply' || existing.op.kind === 'edit')) {
+        opOverride = { ...existing.op, text: disclosure.redactedText }
+      }
+    }
+
     const approvedAt = this.nowMs()
     this.store.markApproved(owner, key, expected, approvedAt, approval.acknowledgedRedLines)
     this.breaker.recordHumanIntervention(owner, approvedAt, existing.target)
 
     // WAL pre-write: commit `submitted` before invoking the external connector.
     const submitted = this.store.markSubmitted(owner, key, this.nowMs())
-    return this.dispatchSubmitted(submitted, { sendChannel: 'larkx_manual' })
+    const actualChannel = existing.sendChannel ?? 'larkx_manual'
+    const outcome = await this.dispatchSubmitted(submitted, {
+      sendChannel: actualChannel,
+      ...(opOverride !== undefined ? { opOverride } : {}),
+    })
+
+    // Record learning signals & promotion progress
+    const wasEdited =
+      (existing.originalBody !== undefined && currentText !== existing.originalBody)
+      || approval.edited === true
+    const scopeKey = existing.contextScopeKey ?? existing.contactRef ?? existing.target
+    if (this.sendModes) {
+      this.sendModes.recordPromotionEvent({
+        owner,
+        contactRef: existing.contactRef ?? existing.target,
+        category: existing.category ?? 'general',
+        modified: wasEdited,
+        at: approvedAt,
+      })
+    }
+    if (this.policyGate) {
+      if (wasEdited) {
+        this.policyGate.recordLearningSignal({
+          owner,
+          kind: 'draft_edited',
+          scopeKey,
+          payload: {
+            idempotencyKey: existing.idempotencyKey,
+            originalBody: existing.originalBody ?? null,
+            editedBody: currentText,
+          },
+          nowMs: approvedAt,
+        })
+        if (
+          approval.disclosureCorrected === true
+          || existing.redLines.some(r => r.code === 'sensitive_disclosure')
+        ) {
+          this.policyGate.recordLearningSignal({
+            owner,
+            kind: 'disclosure_corrected',
+            scopeKey,
+            payload: { idempotencyKey: existing.idempotencyKey },
+            nowMs: approvedAt,
+          })
+        }
+      } else {
+        this.policyGate.recordLearningSignal({
+          owner,
+          kind: 'draft_approved_unmodified',
+          scopeKey,
+          payload: { idempotencyKey: existing.idempotencyKey },
+          nowMs: approvedAt,
+        })
+        this.policyGate.checkAndEmitPromotionProposal(owner, scopeKey, approvedAt)
+      }
+    }
+
+    return outcome
+  }
+
+  markVisible(owner: string, key: string): OutboundIntentRecord {
+    return this.store.markVisible(owner, key, this.nowMs())
+  }
+
+  editDraft(owner: string, key: string, newOp: Op): OutboundIntentRecord {
+    return this.store.editDraftBody(owner, key, newOp, this.nowMs())
+  }
+
+  rejectDraft(owner: string, key: string, reason = 'rejected_explicit'): OutboundIntentRecord {
+    const at = this.nowMs()
+    const denied = this.store.markRejectedExplicit(owner, key, at, reason)
+    if (this.policyGate) {
+      const scopeKey = denied.contextScopeKey ?? denied.contactRef ?? denied.target
+      this.policyGate.recordExplicitRejection(owner, scopeKey, at, {
+        idempotencyKey: denied.idempotencyKey,
+        reason,
+        redlineIncident: denied.redLines.length > 0,
+      })
+    }
+    return denied
+  }
+
+  expireUnattended(owner: string, ttlMs?: number): OutboundIntentRecord[] {
+    const now = this.nowMs()
+    if (this.policyGate) {
+      return this.policyGate.expireUnattendedIntents(owner, now, ttlMs)
+    }
+    const cutoff = now - (ttlMs ?? 30 * 60 * 1000)
+    const candidates = this.store.listUnattendedExpiredCandidates(owner, cutoff)
+    return candidates.map(c => this.store.markExpired(owner, c.idempotencyKey, now))
+  }
+
+  freezeRun(owner: string, runId: string, reason = 'run_stopped'): number {
+    return this.store.freezeRunIntents(owner, runId, reason, this.nowMs())
+  }
+
+  async tryExecuteAuto60s(
+    owner: string,
+    key: string,
+    opts: { windowMs?: number; maxWaitWithoutVisibleMs?: number } = {},
+  ): Promise<ExecuteAuto60sResult> {
+    if (this.store.isStopped(owner)) {
+      throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+    }
+    const intent = this.store.getIntent(owner, key)
+    if (!intent) {
+      throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+    }
+    if (intent.state !== 'draft' || intent.sendMode !== 'auto-60s') {
+      return { executed: false, reason: 'not_auto_60s_draft', intent }
+    }
+
+    const now = this.nowMs()
+    const windowMs = opts.windowMs ?? AUTO_60S_WINDOW_MS
+    const maxWaitWithoutVisibleMs = opts.maxWaitWithoutVisibleMs ?? AUTO_60S_WINDOW_MS
+    const scopeChain = this.buildScopeChain({
+      target: intent.target,
+      contactRef: intent.contactRef,
+      category: intent.category,
+      sendChannel: intent.sendChannel,
+    })
+    const allowAuto60s = this.policyGate?.resolveDials(owner, scopeChain).allowAuto60s.value ?? false
+    if (!allowAuto60s) {
+      const downgraded = this.store.downgradeSendModeToDefault(owner, key, 'auto_60s_disabled', now)
+      return { executed: false, reason: 'auto_60s_disabled', intent: downgraded }
+    }
+    if (intent.redLines.length > 0) {
+      const downgraded = this.store.downgradeSendModeToDefault(owner, key, 'red_line_requires_owner_confirmation', now)
+      return { executed: false, reason: 'red_line_requires_owner_confirmation', intent: downgraded }
+    }
+    if (this.isLinkedDraftStale(intent, intent.draftRevision, now) || await this.isKnowledgeStale(intent)) {
+      const downgraded = this.store.downgradeSendModeToDefault(owner, key, 'stale_knowledge', now)
+      return { executed: false, reason: 'stale_knowledge', intent: downgraded }
+    }
+
+    // visible_at starts ONLY when undo UI reports visibility; if missed (sleep/lock), fall back to 'default'
+    if (intent.visibleAt == null) {
+      if (now - intent.createdAt >= maxWaitWithoutVisibleMs) {
+        const downgraded = this.store.downgradeSendModeToDefault(owner, key, 'visibility_window_missed_fallback_default', now)
+        return { executed: false, reason: 'visibility_window_missed_fallback_default', intent: downgraded }
+      }
+      return { executed: false, reason: 'awaiting_visible_at', intent }
+    }
+
+    const elapsedVisible = now - intent.visibleAt
+    if (elapsedVisible < windowMs) {
+      return { executed: false, reason: 'undo_window_active', remainingMs: windowMs - elapsedVisible, intent }
+    }
+
+    const breakerDecision = this.breaker.canAutoSend(owner, intent.target)
+    if (!breakerDecision.allowed) {
+      const downgraded = this.store.downgradeSendModeToDefault(owner, key, breakerDecision.reason, now)
+      return { executed: false, reason: breakerDecision.reason, intent: downgraded }
+    }
+
+    const rawText = extractOpText(intent.op)
+    let baseOp = intent.op
+    if (this.policyGate && rawText.length > 0) {
+      const disclosure = this.policyGate.checkDisclosureRules(owner, rawText, scopeChain)
+      if (disclosure.blocked) {
+        const downgraded = this.store.downgradeSendModeToDefault(owner, key, 'disclosure_rule_blocked', now)
+        return { executed: false, reason: 'disclosure_rule_blocked', intent: downgraded }
+      }
+      if (disclosure.redacted && (baseOp.kind === 'send' || baseOp.kind === 'reply' || baseOp.kind === 'edit')) {
+        baseOp = { ...baseOp, text: disclosure.redactedText }
+      }
+    }
+
+    const expected: ApprovalBinding = {
+      draftRevision: intent.draftRevision,
+      knowledgeRevisions: intent.knowledgeRevisions,
+      audience: intent.audience,
+      grantVersion: intent.grantVersion,
+    }
+    this.store.markApproved(owner, key, expected, now, false)
+    this.breaker.recordAutoSend(owner, now, intent.target)
+    const submitted = this.store.markSubmitted(owner, key, this.nowMs())
+    const suffixedOp = applyAiCloneSuffixToOp(baseOp)
+    const outcome = await this.dispatchSubmitted(submitted, {
+      connector: this.autoSendConnector,
+      opOverride: suffixedOp,
+      sendChannel: intent.sendChannel ?? 'lark_cli_auto',
+    })
+    if (outcome.state !== 'confirmed') {
+      this.breaker.recordFailure(owner, this.nowMs(), intent.target)
+    }
+    return { executed: true, intent: outcome }
   }
 
   /**

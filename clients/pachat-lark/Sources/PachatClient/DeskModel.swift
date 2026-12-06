@@ -16,9 +16,9 @@ public enum DeskWorker: String, CaseIterable, Identifiable, Sendable {
   }
   public var role: String {
     switch self {
-    case .codex: return "代码与 MR 评审（阶段 1 模拟）"
-    case .claude: return "会话核对与起草（阶段 1 模拟）"
-    case .manus: return "跨系统前置整理（阶段 1 模拟）"
+    case .codex: return "代码与 MR 评审"
+    case .claude: return "会话核对与起草"
+    case .manus: return "跨系统前置整理"
     }
   }
   public var assetName: String { rawValue }
@@ -95,14 +95,66 @@ public struct DeskWalReceipt: Identifiable, Equatable {
   public let targetLabel: String
   public let text: String
   public let recordedAt: Date
+  public var sendMode: String?
+  public var intentId: String?
+
+  public init(
+    id: String,
+    idempotencyKey: String,
+    episodeId: String,
+    targetLabel: String,
+    text: String,
+    recordedAt: Date,
+    sendMode: String? = nil,
+    intentId: String? = nil
+  ) {
+    self.id = id
+    self.idempotencyKey = idempotencyKey
+    self.episodeId = episodeId
+    self.targetLabel = targetLabel
+    self.text = text
+    self.recordedAt = recordedAt
+    self.sendMode = sendMode
+    self.intentId = intentId
+  }
+
+  public var provenanceBadge: String? {
+    guard let mode = sendMode?.trimmingCharacters(in: .whitespacesAndNewlines), !mode.isEmpty else {
+      return nil
+    }
+    switch mode {
+    case "auto_h1", "h1", "ai_clone": return "〔AI分身 · h1〕"
+    case "auto_60s", "auto-60s": return "〔AI分身 · auto-60s〕"
+    case "auto_silent", "auto-silent": return "〔AI分身 · 静默〕"
+    case "manual": return "〔手动签发 · manual〕"
+    default: return "〔\(mode)〕"
+    }
+  }
 }
 
 public struct DeskChiefMessage: Identifiable, Equatable {
   public let id: String
   public let own: Bool
   public let at: Date
-  public let text: String
-  public let ref: String?
+  public var text: String
+  public var ref: String?
+  public let isOfflineError: Bool
+
+  public init(
+    id: String,
+    own: Bool,
+    at: Date,
+    text: String,
+    ref: String?,
+    isOfflineError: Bool = false
+  ) {
+    self.id = id
+    self.own = own
+    self.at = at
+    self.text = text
+    self.ref = ref
+    self.isOfflineError = isOfflineError
+  }
 }
 
 struct DeskSimulatedMessage: Identifiable, Equatable {
@@ -213,6 +265,7 @@ struct DeskEpisode: Identifiable, Equatable {
   var unverifiedReplyRef: String? = nil
   var ownerHasSentToTarget: Bool? = nil
   var ownerHasPostedInTarget: Bool? = nil
+  var sendMode: String? = nil
 
   var isAnsweredUnverified: Bool {
     replyStatus == "answered_unverified" || primary.state == "answered_unverified"
@@ -266,6 +319,23 @@ struct DeskPendingUndo: Equatable {
   let startedAt: Date
   let duration: TimeInterval
   let isWal: Bool
+  let idempotencyKey: String?
+
+  init(
+    id: UUID,
+    text: String,
+    startedAt: Date,
+    duration: TimeInterval,
+    isWal: Bool,
+    idempotencyKey: String? = nil
+  ) {
+    self.id = id
+    self.text = text
+    self.startedAt = startedAt
+    self.duration = duration
+    self.isWal = isWal
+    self.idempotencyKey = idempotencyKey
+  }
 }
 
 public struct DeskRedLineHit: Decodable, Equatable, Sendable {
@@ -309,6 +379,33 @@ public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
   public let targetLabel: String
   public let text: String
   public let redLines: [DeskRedLineHit]
+  public let sendMode: String?
+
+  public init(
+    episodeId: String,
+    idempotencyKey: String,
+    draftRevision: Int,
+    knowledgeRevisions: [String],
+    audience: [String],
+    grantVersion: String,
+    expectedContextRev: Int,
+    targetLabel: String,
+    text: String,
+    redLines: [DeskRedLineHit],
+    sendMode: String? = nil
+  ) {
+    self.episodeId = episodeId
+    self.idempotencyKey = idempotencyKey
+    self.draftRevision = draftRevision
+    self.knowledgeRevisions = knowledgeRevisions
+    self.audience = audience
+    self.grantVersion = grantVersion
+    self.expectedContextRev = expectedContextRev
+    self.targetLabel = targetLabel
+    self.text = text
+    self.redLines = redLines
+    self.sendMode = sendMode
+  }
 }
 
 struct DeskOutboundMetadata {
@@ -332,10 +429,17 @@ private struct DeskDraftResponse: Decodable {
     let draftRevision: Int?
     let state: String?
     let redLines: [DeskRedLineHit]?
+    let sendMode: String?
+  }
+  struct TransportPlan: Decodable {
+    let effectiveSendMode: String?
+    let undoWindowSec: Int?
   }
   let intent: Intent?
   let idempotencyKey: String?
   let redLines: [DeskRedLineHit]?
+  let sendMode: String?
+  let transportPlan: TransportPlan?
 }
 
 private struct DeskApproveResponse: Decodable {
@@ -352,7 +456,7 @@ private struct DeskApproveResponse: Decodable {
 struct DeskOverlay {
   var frozen = false
   var jobs: [String: DeskWorkerJob] = [:]
-  var agentLogs: [DeskWorker: [DeskAgentLog]] = DeskOverlay.seedLogs()
+  var agentLogs: [DeskWorker: [DeskAgentLog]] = SuperAgentStore.isDemoLaunch() ? DeskOverlay.seedLogs() : [:]
   var watchLinks: [DeskEdge] = []
   var dismissedEdges: Set<String> = []
   var confirmedEdges: [String: String] = [:]
@@ -369,9 +473,9 @@ struct DeskOverlay {
 
   static func seedLogs(now: Date = Date()) -> [DeskWorker: [DeskAgentLog]] {
     [
-      .codex: [DeskAgentLog(id: "seed-codex", at: now.addingTimeInterval(-2700), episodeId: "", episodeTitle: "代码与 MR 评审", status: .idle, title: "本机只读评审通道待命（阶段 1 模拟）", detail: "在幕僚台或画布委派 MR 事态后，将基于真实 Core 观测生成评审备料并回填草稿。", boundRev: 1)],
-      .claude: [DeskAgentLog(id: "seed-claude", at: now.addingTimeInterval(-1800), episodeId: "", episodeTitle: "会话核对与文档", status: .idle, title: "本机核对与起草通道待命（阶段 1 模拟）", detail: "支持把同一协作对象的多条聊天请求归并核对并生成带引用的回复草稿。", boundRev: 1)],
-      .manus: [DeskAgentLog(id: "seed-manus", at: now.addingTimeInterval(-1200), episodeId: "", episodeTitle: "跨系统前置整理", status: .idle, title: "本机前置清单通道待命（阶段 1 模拟）", detail: "为飞书审批单整理只读前置检查（不代点审批）。", boundRev: 1)],
+      .codex: [DeskAgentLog(id: "seed-codex", at: now.addingTimeInterval(-2700), episodeId: "", episodeTitle: "代码与 MR 评审", status: .idle, title: "本机只读评审通道待命", detail: "在幕僚台或画布委派 MR 事态后，将基于真实 Core 观测生成评审备料并回填草稿。", boundRev: 1)],
+      .claude: [DeskAgentLog(id: "seed-claude", at: now.addingTimeInterval(-1800), episodeId: "", episodeTitle: "会话核对与文档", status: .idle, title: "本机核对与起草通道待命", detail: "支持把同一协作对象的多条聊天请求归并核对并生成带引用的回复草稿。", boundRev: 1)],
+      .manus: [DeskAgentLog(id: "seed-manus", at: now.addingTimeInterval(-1200), episodeId: "", episodeTitle: "跨系统前置整理", status: .idle, title: "本机前置清单通道待命", detail: "为审批单整理只读前置检查（不代点审批）。", boundRev: 1)],
     ]
   }
 }
@@ -425,7 +529,7 @@ enum DeskProjection {
       }
     }
     if item.systemOfRecord == "codebase-mr" { return bucket == .waitingOther ? "评审同事" : "研发协作" }
-    if item.systemOfRecord == "lark-approval" { return "飞书审批" }
+    if item.systemOfRecord == "lark-approval" || item.systemOfRecord.hasSuffix("-approval") { return "外部审批" }
     return "协作对象"
   }
 
@@ -589,7 +693,7 @@ enum DeskProjection {
       else { ownerLabel = "当前责任人：我" }
 
       let tag: String
-      if wal != nil { tag = "已批准 · 演示 WAL 未真发" }
+      if wal != nil { tag = wal?.provenanceBadge ?? "已登记 WAL" }
       else if stale != nil { tag = "收到新消息 · 待重跑" }
       else if grp.bucket == .snoozed {
         if primary.until?.condition == "system_complete" { tag = "推迟至办结" }
@@ -601,15 +705,15 @@ enum DeskProjection {
 
       var badges: [String] = []
       if sor == "codebase-mr" { badges.append("合并请求") }
-      else if sor == "lark-approval" { badges.append(status == .done ? "审批已转交" : "飞书审批 · 不代点") }
+      else if sor == "lark-approval" || sor.hasSuffix("-approval") { badges.append(status == .done ? "审批已转交" : "外部审批 · 不代点") }
       else { badges.append("会话请求 \(mergedCount)") }
       if let kw { badges.append("约定 \(kw.hoursLabel)h (v\(kw.revision))") }
       if !primary.offeredReplies.isEmpty { badges.append("含本人追问") }
 
-      let suggested: DeskWorker? = status != .pending ? nil : sor == "codebase-mr" ? .codex : sor == "lark-approval" ? .manus : .claude
+      let suggested: DeskWorker? = status != .pending ? nil : sor == "codebase-mr" ? .codex : (sor == "lark-approval" || sor.hasSuffix("-approval")) ? .manus : .claude
       let codeHead = primary.conclusion.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? primary.conclusion
-      let extLink: (String, String)? = status != .pending ? nil : sor == "lark-approval"
-        ? ("前往飞书审批亲办 \(codeHead) ↗", "遵守 P1 红线：应用内不代点审批。你在飞书处理完后，Core 将通过 SoR 实查自动完结。")
+      let extLink: (String, String)? = status != .pending ? nil : (sor == "lark-approval" || sor.hasSuffix("-approval"))
+        ? ("前往审批系统亲办 \(codeHead) ↗", "遵守 P1 红线：应用内不代点审批。你在审批系统处理完后，Core 将通过 SoR 实查自动完结。")
         : sor == "codebase-mr"
           ? ("前往 Codebase 查看 \(codeHead) ↗", "目标实体：\(primary.entityKey ?? primary.conclusion)")
           : nil
@@ -664,7 +768,7 @@ enum DeskProjection {
         timeline.append(DeskTimelineRow(id: job.id, at: job.finishedAt ?? job.startedAt, actor: job.worker.name, kind: job.status == .stale ? "已过期" : "备料", text: job.summary, item: nil, entry: nil, observationRef: nil, messageRef: nil))
       }
       if let wal {
-        timeline.append(DeskTimelineRow(id: wal.id, at: wal.recordedAt, actor: "我", kind: "WAL", text: "批准外发草稿（幂等键 \(wal.idempotencyKey.prefix(8))，演示未真发飞书）", item: nil, entry: nil, observationRef: nil, messageRef: nil))
+        timeline.append(DeskTimelineRow(id: wal.id, at: wal.recordedAt, actor: "我", kind: "WAL", text: "\(wal.provenanceBadge ?? "〔manual〕") 批准外发草稿（幂等键 \(wal.idempotencyKey.prefix(8))）", item: nil, entry: nil, observationRef: nil, messageRef: nil))
       }
       timeline.sort { $0.at < $1.at }
 
@@ -692,8 +796,8 @@ enum DeskProjection {
               .init(id: "s3", text: " 我先安排 Codex 只读预审 diff 与边界用例，稍后同步评审结论。", citation: nil),
             ]
           }
-        } else if sor == "lark-approval" {
-          let aprCite = DeskCitation(id: "obs-apr", kind: "飞书审批实查", label: "lark-approval · #\(obsDisplayNumber(firstObs) ?? "live")", detail: "\(primary.conclusion)（不代点审批，需本人在飞书亲办）", knowledge: nil, obligationItem: primary, historyEntry: firstFound?.entry, observationRef: firstObs, messageRef: nil)
+        } else if sor == "lark-approval" || sor.hasSuffix("-approval") {
+          let aprCite = DeskCitation(id: "obs-apr", kind: "审批实查", label: "\(sor) · #\(obsDisplayNumber(firstObs) ?? "live")", detail: "\(primary.conclusion)（不代点审批，需本人亲办）", knowledge: nil, obligationItem: primary, historyEntry: firstFound?.entry, observationRef: firstObs, messageRef: nil)
           var segs: [DeskDraftSegment] = [
             .init(id: "a1", text: "单据 ", citation: nil),
             .init(id: "a2", text: codeHead, citation: aprCite),
@@ -705,7 +809,7 @@ enum DeskProjection {
             segs.append(.init(id: "a5", text: "\(kw.hoursLabel) 小时审批约定", citation: kwCite))
             segs.append(.init(id: "a6", text: "，", citation: nil))
           }
-          segs.append(.init(id: "a7", text: "确认前置变更后我去飞书审批里处理。", citation: nil))
+          segs.append(.init(id: "a7", text: "确认前置变更后我去审批系统里处理。", citation: nil))
           draft = segs
         } else {
           let topics = grp.items.map { "「\($0.conclusion)」" }.joined(separator: "与")
@@ -843,7 +947,7 @@ enum DeskProjection {
       return .init(
         signal: aprPending != nil ? "关键前置 · 解锁审批" : "仅差本人评审",
         tone: .purple,
-        why: mode == .quick ? "需代码预审 · 建议先派 Codex" : (aprPending != nil ? "审完可顺带解锁同窗口飞书审批" : "等待本人有效审批结论"),
+        why: mode == .quick ? "需代码预审 · 建议先派 Codex" : (aprPending != nil ? "审完可顺带解锁同窗口前置审批" : "等待本人有效审批结论"),
         quickLabel: "派 Codex 预审",
         quickAction: .dispatch(.codex)
       )
@@ -861,7 +965,7 @@ enum DeskProjection {
       if let mrPending {
         return .init(signal: "受 MR 牵制", tone: .neutral, why: "可先挂条件 Watch，等 MR 完结再唤醒", quickLabel: "等 MR 完结后提醒", quickAction: .watchPrerequisite(mrPending.id))
       }
-      return .init(signal: "需亲办审批", tone: .neutral, why: "不代点审批，需前往飞书亲办", quickLabel: "派 Manus 预检", quickAction: .dispatch(.manus))
+      return .init(signal: "需亲办审批", tone: .neutral, why: "不代点审批，需前往审批系统亲办", quickLabel: "派 Manus 预检", quickAction: .dispatch(.manus))
     }
     return .init(signal: "已逾 \(ep.ageHours)h", tone: .neutral, why: mode == .quick ? "单条会话请求 · 可直接预核回复" : "来自 \(ep.person) 的未结请求", quickLabel: "派 Claude 预核", quickAction: .dispatch(.claude))
   }
@@ -930,7 +1034,7 @@ enum DeskProjection {
     return (platform, String(parts[1]), String(parts[2]), String(parts[3]))
   }
 
-  static func toParticipantRef(_ raw: String, platform: String = "feishu", tenant: String = "local") -> String? {
+  static func toParticipantRef(_ raw: String, platform: String = "channel", tenant: String = "local") -> String? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
     if isValidRef(trimmed, kind: "participant") { return trimmed }
@@ -949,9 +1053,9 @@ enum DeskProjection {
     }()
     let sourceNameConvRef = ep.primary.sourceNames?.keys.sorted().first(where: { isValidRef($0, kind: "conversation") })
     let entityConvRef = ep.primary.entityKey.flatMap { isValidRef($0, kind: "conversation") ? $0 : nil }
-    let targetRef = entityConvRef ?? convLeafRef ?? sourceNameConvRef ?? "ref:feishu/local/conversation/\(sanitizedId.isEmpty ? "unknown" : sanitizedId)"
+    let targetRef = entityConvRef ?? convLeafRef ?? sourceNameConvRef ?? "ref:channel/local/conversation/\(sanitizedId.isEmpty ? "unknown" : sanitizedId)"
     let targetParts = refComponents(targetRef)
-    let platform = targetParts?.platform ?? "feishu"
+    let platform = targetParts?.platform ?? "channel"
     let tenant = targetParts?.tenant ?? "local"
 
     let participantKeysFromSourceNames = (ep.primary.sourceNames?.keys.sorted() ?? []).filter {
@@ -1117,6 +1221,29 @@ public final class DeskStore: ObservableObject {
   @Published public private(set) var coreApiReady = false
   @Published public private(set) var pendingRedLineApproval: DeskPendingRedLineApproval?
   @Published public var superAgentToast: String?
+  @Published public var ownerSensitivityL4: Bool = {
+    if UserDefaults.standard.object(forKey: "superagent.ownerSensitivityL4") == nil { return true }
+    return UserDefaults.standard.bool(forKey: "superagent.ownerSensitivityL4")
+  }() {
+    didSet {
+      UserDefaults.standard.set(ownerSensitivityL4, forKey: "superagent.ownerSensitivityL4")
+      if let sa = inbox?.loadedSuperAgent, sa.ownerSensitivityL4 != ownerSensitivityL4 {
+        sa.ownerSensitivityL4 = ownerSensitivityL4
+      }
+    }
+  }
+  @Published public var chiefSessionId: String = UUID().uuidString.lowercased()
+  @Published public private(set) var chiefOfflineError: String?
+  private var reportedVisibleIntentKeys: Set<String> = []
+
+  public var resolvedChiefSensitivity: String {
+    let l4 = inbox?.loadedSuperAgent?.ownerSensitivityL4 ?? ownerSensitivityL4
+    return l4 ? "l4" : "normal"
+  }
+
+  public var isDemoMode: Bool {
+    inbox?.loadedSuperAgent?.demoMode ?? SuperAgentStore.isDemoLaunch()
+  }
   public var activeDreamBrief: DreamBriefSummary? {
     if let latestDreamBrief { return latestDreamBrief }
     guard let item = deskBriefItems.first(where: { $0.kind == "dream" }) else { return nil }
@@ -1158,7 +1285,7 @@ public final class DeskStore: ObservableObject {
       default: break
       }
     }
-    return ("待命（阶段 1 模拟）", false)
+    return ("待命", false)
   }
 
   init(client: CoreReadClient, inbox: CoreInbox? = nil) {
@@ -1357,7 +1484,12 @@ public final class DeskStore: ObservableObject {
     let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanId.isEmpty else { return nil }
     do {
-      let res: DeskDreamDiffResponse = try await api.request(["api", "memory", "dream", cleanId, "diff"])
+      let res: DeskDreamDiffResponse
+      do {
+        res = try await api.request(["api", "kb", "dream", cleanId, "diff"])
+      } catch CoreReadError.missing {
+        res = try await api.request(["api", "memory", "dream", cleanId, "diff"])
+      }
       let diff = res.resolvedDiff
       dreamDiffs[cleanId] = diff
       syncCoreToSuperAgent()
@@ -1373,10 +1505,18 @@ public final class DeskStore: ObservableObject {
     let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanId.isEmpty else { return false }
     do {
-      let res: DeskDreamRevertResponse = try await api.request(
-        ["api", "memory", "dream", cleanId, "revert"],
-        body: Data("{}".utf8)
-      )
+      let res: DeskDreamRevertResponse
+      do {
+        res = try await api.request(
+          ["api", "kb", "dream", cleanId, "revert"],
+          body: Data("{}".utf8)
+        )
+      } catch CoreReadError.missing {
+        res = try await api.request(
+          ["api", "memory", "dream", cleanId, "revert"],
+          body: Data("{}".utf8)
+        )
+      }
       if let updated = res.resolvedDreamRun {
         if let idx = dreamRuns.firstIndex(where: { $0.dreamId == updated.dreamId }) {
           dreamRuns[idx] = updated
@@ -1527,10 +1667,47 @@ public final class DeskStore: ObservableObject {
     var logs = overlay.agentLogs[worker] ?? []
     logs.insert(DeskAgentLog(
       id: jobId, at: Date(), episodeId: episodeId, episodeTitle: episodeTitle, status: .running,
-      title: "处理中：\(episodeTitle)", detail: "绑定上下文 rev.\(rev) · 只读备料（阶段 1 模拟），不执行外发。", boundRev: rev
+      title: "处理中：\(episodeTitle)", detail: "绑定上下文 rev.\(rev) · 只读备料，不执行外发。", boundRev: rev
     ), at: 0)
     overlay.agentLogs[worker] = logs
     reproject()
+
+    guard isDemoMode else {
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        if let sa = self.inbox?.loadedSuperAgent, sa.isCoreAPIConfigured {
+          let run = await sa.createHarnessRun(
+            title: episodeTitle,
+            goal: "只读核查并起草：\(episodeTitle)",
+            originRef: episodeId
+          )
+          if let run,
+             let matchedSpec = sa.specs.first(where: { ($0.defaultRuntimeId ?? "").contains(worker.rawValue) }) ?? sa.specs.first {
+            let rtId = matchedSpec.defaultRuntimeId ?? "local:\(worker.rawValue)"
+            _ = await sa.addAgentToBoard(
+              runId: run.runId,
+              specId: matchedSpec.id,
+              runtimeId: rtId,
+              prompt: "围绕事态「\(episodeTitle)」进行只读备料（rev.\(rev)）并产出核对建议。"
+            )
+          }
+          if var current = self.overlay.jobs[episodeId], current.id == jobId {
+            current.status = run != nil ? .done : .stale
+            current.summary = run != nil ? "已派发至 Core Harness Run \(run!.runId)" : "Core Harness 不可用，请检查连接后重试"
+            current.finishedAt = Date()
+            self.overlay.jobs[episodeId] = current
+            self.reproject()
+          }
+        } else if var current = self.overlay.jobs[episodeId], current.id == jobId {
+          current.status = .stale
+          current.summary = "本机 Core 未连接，无法派发真实 Agent 任务"
+          current.finishedAt = Date()
+          self.overlay.jobs[episodeId] = current
+          self.reproject()
+        }
+      }
+      return
+    }
 
     Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 1_050_000_000)
@@ -1542,16 +1719,16 @@ public final class DeskStore: ObservableObject {
       let (summary, bullets): (String, [String])
       switch worker {
       case .codex:
-        summary = "已预审 \(short)（模拟只读）：核心逻辑通过，建议补 1 条边界断言"
+        summary = "已预审 \(short)（--demo）：核心逻辑通过，建议补 1 条边界断言"
         bullets = [
           "绑定真实 Core 义务：\(ep?.primary.id.prefix(12) ?? "")（rev.\(rev)）",
-          "核验来源：\(ep?.systemOfRecord ?? "codebase-mr") · 阶段 1 模拟 Worker",
+          "核验来源：\(ep?.systemOfRecord ?? "codebase-mr") · Demo Worker",
           "建议：在 timeout 分支补一条最大重试上限断言后再点 Approve",
         ]
       case .claude:
         summary = rev > 1 ? "已按最新消息（rev.\(rev)）重新预核完成：核心指标口径一致" : "已归并预核 \(ep?.mergedCount ?? 1) 条会话请求：整理好合并追问草稿"
         bullets = rev > 1
-          ? ["纳入最新模拟变更 rev.\(rev)", "对比口径无异常，草稿已自动解锁可签发"]
+          ? ["纳入最新变更 rev.\(rev)", "对比口径无异常，草稿已自动解锁可签发"]
           : ["归并真实义务 \(ep?.mergedCount ?? 1) 条，避免重复刷屏", ep?.knowledge.map { "已对齐签名约定「\($0.id)」\($0.hoursLabel) 小时 (v\($0.revision))" } ?? "未绑定额外文档时限"]
       case .manus:
         summary = "已整理 \(short) 前置检查清单（不代点审批）"
@@ -1700,7 +1877,9 @@ public final class DeskStore: ObservableObject {
         episodeId: pending.episodeId,
         targetLabel: pending.targetLabel,
         text: pending.text,
-        recordedAt: Date()
+        recordedAt: Date(),
+        sendMode: pending.sendMode,
+        intentId: pending.idempotencyKey
       )
       overlay.walReceipts.insert(receipt, at: 0)
       shieldOpen = true
@@ -1787,6 +1966,7 @@ public final class DeskStore: ObservableObject {
       }
 
       let draftRevision = draft.intent?.draftRevision ?? 1
+      let resolvedSendMode = draft.transportPlan?.effectiveSendMode ?? draft.intent?.sendMode ?? draft.sendMode ?? "default"
       let redLines = draft.redLines ?? draft.intent?.redLines ?? []
       if !redLines.isEmpty {
         pendingRedLineApproval = DeskPendingRedLineApproval(
@@ -1799,10 +1979,23 @@ public final class DeskStore: ObservableObject {
           expectedContextRev: boundRev,
           targetLabel: ep.targetLabel,
           text: text,
-          redLines: redLines
+          redLines: redLines,
+          sendMode: resolvedSendMode
         )
         errorMessage = nil
         superAgentToast = "触发外发红线（\(redLines.map(\.code).joined(separator: "、"))），需本人二次确认后才能签发"
+        reproject()
+        return
+      }
+
+      if resolvedSendMode == "auto-60s" || resolvedSendMode == "auto_60s" || resolvedSendMode == "auto" {
+        let windowSec = TimeInterval(draft.transportPlan?.undoWindowSec ?? 60)
+        presentOutboundUndoToast(
+          idempotencyKey: recordedKey,
+          text: "Auto-60s 外发倒计时（\(ep.person)）",
+          duration: windowSec
+        )
+        superAgentToast = "已进入 Auto-60s 撤回缓冲窗口，可见后开始计时"
         reproject()
         return
       }
@@ -1831,7 +2024,9 @@ public final class DeskStore: ObservableObject {
         episodeId: epId,
         targetLabel: ep.targetLabel,
         text: text,
-        recordedAt: Date()
+        recordedAt: Date(),
+        sendMode: resolvedSendMode,
+        intentId: recordedKey
       )
       overlay.walReceipts.insert(receipt, at: 0)
       shieldOpen = true
@@ -1913,6 +2108,90 @@ public final class DeskStore: ObservableObject {
     }
   }
 
+  public func reportOutboundVisible(idempotencyKey: String) async {
+    let cleanKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanKey.isEmpty, reportedVisibleIntentKeys.insert(cleanKey).inserted else { return }
+    do {
+      _ = try await api.requestData(
+        ["api", "outbound", cleanKey, "visible"],
+        method: "POST",
+        body: Data("{}".utf8)
+      )
+    } catch {
+      reportedVisibleIntentKeys.remove(cleanKey)
+    }
+  }
+
+  func reportOutboundVisibleIfNeeded(_ undo: DeskPendingUndo) {
+    guard let key = undo.idempotencyKey, !key.isEmpty else { return }
+    Task { @MainActor [weak self] in
+      await self?.reportOutboundVisible(idempotencyKey: key)
+    }
+  }
+
+  @discardableResult
+  public func sendFunnelFeedback(candidateId: String, action: String) async -> Bool {
+    let cleanId = candidateId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanId.isEmpty, !cleanAction.isEmpty else { return false }
+    guard let body = try? JSONSerialization.data(withJSONObject: ["action": cleanAction]) else { return false }
+    do {
+      _ = try await api.requestData(["api", "funnel", cleanId, "feedback"], method: "POST", body: body)
+      superAgentToast = "已记录漏斗反馈（\(cleanAction)）"
+      await refreshSuperAgent()
+      return true
+    } catch {
+      errorMessage = "漏斗反馈失败：\(error.localizedDescription)"
+      superAgentToast = errorMessage
+      return false
+    }
+  }
+
+  func rewriteDraftViaChief(episode: DeskEpisode, instruction: String) async {
+    let cleanInstr = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanInstr.isEmpty else { return }
+    guard await ensureCoreApiReady() else {
+      errorMessage = "Core API 离线：无法调用幕僚改稿，请检查本机 Core 服务。"
+      superAgentToast = errorMessage
+      return
+    }
+    let prompt = """
+    请按以下要求改写我发给「\(episode.person)」的回复草稿，仅输出改写后的纯文本正文（不要解释）：
+    要求：\(cleanInstr)
+    原文：
+    \(episode.plainDraftText)
+    """
+    let payload: [String: Any] = [
+      "question": prompt,
+      "sensitivity": resolvedChiefSensitivity,
+      "requestId": UUID().uuidString.lowercased(),
+      "sessionId": chiefSessionId,
+      "maxTurns": 4,
+      "timeoutMs": 30_000,
+    ]
+    guard let reqBody = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    do {
+      let res: SuperAgentChiefAnswer = try await api.request(["api", "chief", "ask"], body: reqBody, timeout: 45)
+      let rewritten = res.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !rewritten.isEmpty else {
+        superAgentToast = "幕僚未返回改写正文"
+        return
+      }
+      setCustomDraft(rewritten, for: episode.id, feedback: "已按「\(cleanInstr)」由 Core 幕僚改稿（已上报偏好学习信号）")
+      let signalBody = try? JSONSerialization.data(withJSONObject: [
+        "kind": "draft_rewrite",
+        "episodeId": episode.id,
+        "instruction": cleanInstr,
+      ])
+      if let signalBody {
+        _ = try? await api.requestData(["api", "learnings"], method: "POST", body: signalBody)
+      }
+    } catch {
+      errorMessage = "幕僚改稿失败（Core 不可达或出错）：\(error.localizedDescription)"
+      superAgentToast = errorMessage
+    }
+  }
+
   func sendChiefMessage(_ raw: String) async {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
@@ -1920,20 +2199,47 @@ public final class DeskStore: ObservableObject {
       ["role": $0.own ? "user" : "assistant", "content": String($0.text.prefix(1500))]
     }
     overlay.chiefMessages.append(DeskChiefMessage(id: "cu_\(UUID().uuidString.prefix(8))", own: true, at: Date(), text: text, ref: nil))
+    chiefOfflineError = nil
     objectWillChange.send()
 
-    // Prefer real Super Agent Core v2 Chief loop (`POST /api/chief/ask`) when Core API is ready.
-    if await ensureCoreApiReady(),
-       let reqBody = try? JSONSerialization.data(withJSONObject: [
-         "question": text,
-         "sensitivity": "normal",
-         "history": historyPayload,
-         "maxTurns": 8,
-         "timeoutMs": 45_000,
-       ] as [String: Any]) {
-      chiefThinking = true
-      defer { chiefThinking = false }
-      if let res: SuperAgentChiefAnswer = try? await api.request(["api", "chief", "ask"], body: reqBody, timeout: 60) {
+    guard await ensureCoreApiReady(),
+          let reqBody = try? JSONSerialization.data(withJSONObject: [
+            "question": text,
+            "sensitivity": resolvedChiefSensitivity,
+            "requestId": UUID().uuidString.lowercased(),
+            "sessionId": chiefSessionId,
+            "history": historyPayload,
+            "maxTurns": 8,
+            "timeoutMs": 45_000,
+          ] as [String: Any]) else {
+      let offlineMsg = "Core API 离线，无法执行幕僚对话。请检查本机 Core 服务连接后重试。"
+      chiefOfflineError = offlineMsg
+      overlay.chiefMessages.append(DeskChiefMessage(
+        id: "ca_offline_\(UUID().uuidString.prefix(6))",
+        own: false,
+        at: Date(),
+        text: offlineMsg,
+        ref: "offline",
+        isOfflineError: true
+      ))
+      objectWillChange.send()
+      return
+    }
+
+    chiefThinking = true
+    defer { chiefThinking = false }
+
+    do {
+      let resp = try await api.requestStreamOrJSON(
+        ["api", "chief", "ask"],
+        query: [URLQueryItem(name: "stream", value: "1")],
+        method: "POST",
+        body: reqBody,
+        timeout: 60
+      )
+      switch resp {
+      case .json(let data):
+        let res = try JSONDecoder().decode(SuperAgentChiefAnswer.self, from: data)
         var footers: [String] = []
         if let tools = res.toolCalls, !tools.isEmpty {
           footers.append("工具：" + tools.map(\.name).joined(separator: " → "))
@@ -1950,45 +2256,69 @@ public final class DeskStore: ObservableObject {
         overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: body, ref: ref))
         await refreshSuperAgent()
         objectWillChange.send()
-        return
-      }
-    }
 
-    for h in [24, 48, 72, 96] where text.contains("\(h) 小时") || text.contains("\(h)小时") {
-      let target = knowledge.values.first(where: { text.contains("审批") ? $0.id.contains("审批") : $0.id.contains("聊天") }) ?? knowledge.values.first
-      if let target, target.canEdit {
-        do {
-          let receipt = try await api.correct(target.version, value: String(h * 3_600_000), requestId: UUID())
-          overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: "已写入真实 Core 知识修订：「\(target.id)」更新为 \(h) 小时（第 \(receipt.version.revision) 版），幕僚台草稿引用已同步刷新。", ref: "\(target.id)@\(receipt.version.revision)"))
-          await refresh()
-          return
-        } catch {
-          overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: "修订失败：\(error.localizedDescription)", ref: nil))
-          objectWillChange.send()
-          return
+      case .sse(let stream):
+        let msgId = "ca_\(UUID().uuidString.prefix(8))"
+        overlay.chiefMessages.append(DeskChiefMessage(id: msgId, own: false, at: Date(), text: "", ref: "api/chief/ask"))
+        var accumulated = ""
+        var toolNames: [String] = []
+        var finalRef: String? = "api/chief/ask"
+        for try await ev in stream {
+          guard let rawData = ev.data.data(using: .utf8),
+                let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+            continue
+          }
+          let chunkType = (obj["type"] as? String) ?? ev.event ?? ""
+          switch chunkType {
+          case "text_delta":
+            let delta = (obj["text"] as? String) ?? (obj["delta"] as? String) ?? ""
+            accumulated += delta
+            if let idx = overlay.chiefMessages.firstIndex(where: { $0.id == msgId }) {
+              overlay.chiefMessages[idx].text = accumulated
+              objectWillChange.send()
+            }
+          case "tool_call":
+            if let name = obj["name"] as? String, !name.isEmpty {
+              toolNames.append(name)
+            }
+          case "done":
+            if let resultObj = obj["result"] as? [String: Any],
+               let answer = resultObj["answer"] as? String, !answer.isEmpty {
+              accumulated = answer
+            } else if let answer = obj["answer"] as? String, !answer.isEmpty {
+              accumulated = answer
+            }
+            if let model = obj["model"] as? String, !model.isEmpty {
+              finalRef = model
+            }
+          case "error":
+            let errText = (obj["message"] as? String) ?? (obj["error"] as? String) ?? "Chief SSE 流出错"
+            throw NSError(domain: "ChiefSSE", code: 1, userInfo: [NSLocalizedDescriptionKey: errText])
+          default:
+            break
+          }
         }
-      }
-    }
-
-    let lower = text.lowercased()
-    if lower.contains("codex") || lower.contains("claude") || lower.contains("manus") || text.contains("预审") || text.contains("预核") {
-      let w: DeskWorker = (lower.contains("claude") || text.contains("指标")) ? .claude : (lower.contains("manus") || text.contains("审批")) ? .manus : .codex
-      if let target = episodes.first(where: { $0.status == .pending && $0.suggestedWorker == w }) ?? episodes.first(where: { $0.status == .pending }) {
-        dispatch(worker: w, episodeId: target.id, episodeTitle: target.title)
-        overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: "已向 \(w.name) 派发「\(target.title)」只读备料任务（阶段 1 模拟），完成后自动回填草稿。", ref: String(target.primary.id.prefix(12))))
+        if let idx = overlay.chiefMessages.firstIndex(where: { $0.id == msgId }) {
+          let footer = toolNames.isEmpty ? "" : "\n\n[工具：\(toolNames.joined(separator: " → "))]"
+          overlay.chiefMessages[idx].text = (accumulated.isEmpty ? "（幕僚未返回文本）" : accumulated) + footer
+          overlay.chiefMessages[idx].ref = finalRef
+        }
+        await refreshSuperAgent()
         objectWillChange.send()
-        return
       }
+    } catch {
+      let offlineMsg = "Core API 请求失败，幕僚当前离线：\(error.localizedDescription)"
+      chiefOfflineError = offlineMsg
+      overlay.chiefMessages.append(DeskChiefMessage(
+        id: "ca_offline_\(UUID().uuidString.prefix(6))",
+        own: false,
+        at: Date(),
+        text: offlineMsg,
+        ref: "offline",
+        isOfflineError: true
+      ))
+      objectWillChange.send()
     }
-
-    let notices = inbox?.notices ?? []
-    let hit = notices.first(where: { text.contains("801") ? $0.reason.contains("APR_801") : text.contains("灰度") ? $0.reason.contains("灰度") : true })
-    if let hit {
-      overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: "依据真实 Core 决定 #\(hit.decisionId)：\(hit.reason)（引用知识 \(hit.knowledgeRefs.joined(separator: "、"))）。当前待拍板 \(pendingCount) 项。", ref: "decision/\(hit.decisionId)"))
-    } else {
-      overlay.chiefMessages.append(DeskChiefMessage(id: "ca_\(UUID().uuidString.prefix(8))", own: false, at: Date(), text: "当前 Core 实查共 \(pendingCount) 项待我拍板、\(doneEpisodes.count) 项今日已自动完结。", ref: "api/ledger"))
-    }
-    objectWillChange.send()
   }
 
   public func resetOverlays() {
@@ -2018,11 +2348,40 @@ public final class DeskStore: ObservableObject {
     if runCancel, let cancelFn { Task { @MainActor in await cancelFn() } }
   }
 
-  private func startUndo(text: String, isWal: Bool, duration: TimeInterval = 5, commit: @escaping @MainActor () async -> Void, cancel: @escaping @MainActor () async -> Void) {
+  public func presentOutboundUndoToast(
+    idempotencyKey: String,
+    text: String,
+    duration: TimeInterval = 60,
+    onCancel: (@MainActor () async -> Void)? = nil
+  ) {
+    startUndo(
+      text: text,
+      isWal: true,
+      duration: duration,
+      idempotencyKey: idempotencyKey,
+      commit: {},
+      cancel: {
+        if let onCancel {
+          await onCancel()
+        } else {
+          _ = try? await self.api.requestData(["api", "intents", idempotencyKey, "cancel"], method: "POST", body: Data("{}".utf8))
+        }
+      }
+    )
+  }
+
+  private func startUndo(
+    text: String,
+    isWal: Bool,
+    duration: TimeInterval = 5,
+    idempotencyKey: String? = nil,
+    commit: @escaping @MainActor () async -> Void,
+    cancel: @escaping @MainActor () async -> Void
+  ) {
     cancelUndo(runCancel: false)
     let id = UUID()
     let start = Date()
-    pendingUndo = DeskPendingUndo(id: id, text: text, startedAt: start, duration: duration, isWal: isWal)
+    pendingUndo = DeskPendingUndo(id: id, text: text, startedAt: start, duration: duration, isWal: isWal, idempotencyKey: idempotencyKey)
     undoProgress = 1.0
     undoCommit = commit
     undoCancel = cancel

@@ -37,7 +37,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   let root = try makeTempSuperDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   let fm = FileManager.default
 
   #expect(fm.fileExists(atPath: root.appendingPathComponent("Identity.md").path))
@@ -69,7 +69,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   #expect(outCG.width == 160)
   #expect(outCG.height == 160)
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   var next = store.profile
   next.name = "林川"
   next.title = "林川的 Super Agent"
@@ -86,7 +86,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   #expect(idMD.contains("星枢"))
   #expect(idMD.contains("avatar-owner.jpg"))
 
-  let reloaded = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let reloaded = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   #expect(reloaded.profile.name == "林川")
   #expect(reloaded.profile.assistantName == "星枢")
   #expect(reloaded.profile.avatarKind == .file)
@@ -103,7 +103,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   let root = try makeTempSuperDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   let blocked = store.setConnectorLevel("conn_approval", level: .interact)
   #expect(!blocked)
   #expect(store.connectors.first(where: { $0.id == "conn_approval" })?.level == .read)
@@ -113,7 +113,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   #expect(store.setConnectorLevel("conn_calendar", level: .interact))
   #expect(store.connectors.first(where: { $0.id == "conn_calendar" })?.level == .interact)
 
-  let reloaded = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let reloaded = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   #expect(reloaded.connectors.first(where: { $0.id == "conn_calendar" })?.level == .interact)
 }
 
@@ -122,7 +122,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   let root = try makeTempSuperDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   let injected = [KnowledgeSnapshotRef(id: "聊天提醒时限", rev: 1, hours: 48)]
 
   // Unattached session MUST strip knowledgeSnapshot
@@ -190,7 +190,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   let root = try makeTempSuperDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   let baseCount = store.memorySentences.count
 
   store.submitMemoryInput("记住 每周三下午时段不排评审")
@@ -222,7 +222,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacySecretsURL.path)
 
   let vaultStorage = InMemoryVaultStorage()
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage, demoMode: true)
   #expect(!fm.fileExists(atPath: legacySecretsURL.path))
   #expect(try vaultStorage.getSecret(forKey: "vk_legacy") == "legacy_secret_4321")
 
@@ -267,7 +267,7 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   #expect(SuperAgentStore.parseDraggedEpisodeId("pachat-episode:   ") == nil)
   #expect(SuperAgentStore.parseDraggedEpisodeId("other-payload") == nil)
 
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   // Offline or login_required runtime must be rejected cleanly
   store.requestDispatch(runtimeId: "bj02:opencode", episodeId: "ep_1")
   #expect(store.pendingDispatch == nil)
@@ -366,7 +366,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   defer { try? FileManager.default.removeItem(at: root) }
 
   let vaultStorage = InMemoryVaultStorage()
-  let store1 = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage)
+  let store1 = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage, demoMode: true)
   let rawSecret = "secret_token_never_on_disk_7777"
   store1.addVaultSecret(name: "Synthetic Vault Key", kind: .token, scope: "loopback", rawSecret: rawSecret)
 
@@ -394,7 +394,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   store1.appendAudit("Synthetic persistence checkpoint")
 
   // Re-instantiate SuperAgentStore against the exact same supportDir
-  let store2 = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage)
+  let store2 = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: vaultStorage, demoMode: true)
 
   let host99 = try #require(store2.hosts.first(where: { $0.id == "sh99" }))
   #expect(host99.sshTarget == "owner@devbox-sh-99")
@@ -431,7 +431,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   let root = try makeTempSuperDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
-  let store1 = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store1 = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
 
   // Validation rejects empty id, empty name, empty role, and duplicate id
   #expect(!store1.createSpec(SuperAgentSpec(id: "   ", name: "valid", role: "reviewer")))
@@ -467,7 +467,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   #expect(agentMD.contains("aiden/model-v2"))
   #expect(agentMD.contains("Updated system prompt for synth-reviewer."))
 
-  let store2 = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let store2 = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   let reloaded = try #require(store2.specs.first(where: { $0.id == "spec_custom_synth" }))
   #expect(reloaded.role == "security-reviewer")
   #expect(reloaded.model == "aiden/model-v2")
@@ -653,7 +653,8 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
     vaultStorage: InMemoryVaultStorage(),
     coreBaseURL: URL(string: "http://127.0.0.1:\(port)")!,
     bearerToken: "synthetic-bearer-token",
-    urlSessionConfiguration: cfg
+    urlSessionConfiguration: cfg,
+    demoMode: true
   )
 
   // Non-loopback URLs are rejected fail-closed
@@ -666,7 +667,13 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   #expect(store.harnessBoardMessages.count == 1)
   #expect(store.harnessTasks.count == 1)
 
-  let addedOk = await store.addAgentToBoard(runId: "run_synth_1", specId: "spec_mr_rev", runtimeId: "local:codex", model: "aiden/reviewer")
+  let addedOk = await store.addAgentToBoard(
+    runId: "run_synth_1",
+    specId: "spec_mr_rev",
+    runtimeId: "local:codex",
+    model: "aiden/reviewer",
+    prompt: "Verify retry bounds"
+  )
   #expect(addedOk)
   let addedSession = try #require(store.harnessSessions.first(where: { $0.sessionId == "hs_synth_2" }))
   #expect(addedSession.agentSpecId == "spec_mr_rev")
@@ -694,7 +701,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   let pauseOk = await store.setPauseMemory(true, reason: "focus_window")
   #expect(pauseOk)
   #expect(store.profile.pauseMemory == true)
-  let reloadedPaused = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  let reloadedPaused = SuperAgentStore(rootDirectory: root, autoProbe: false, demoMode: true)
   #expect(reloadedPaused.profile.pauseMemory == true)
 
   let dreamOk = await store.organizeMemoryNow()
@@ -718,7 +725,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   let specBody = try #require(calls[specIdx].bodyJSON)
   #expect((specBody["spec_id"] as? String) == "spec_mr_rev")
   #expect((specBody["sandbox_tier"] as? String) == "seatbelt_ro")
-  #expect((specBody["max_sensitivity"] as? String) == "normal")
+  #expect((specBody["max_sensitivity"] as? String) == "l4")
 
   let addCall = calls[addIdx]
   #expect((addCall.bodyJSON?["source"] as? String) == "owner_ui")
@@ -769,7 +776,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
 
   let port = 29412
   MockSuperAgentCoreProtocol.install(port: port) { method, path, body in
-    if method == "POST" && path == "/api/harness/specs" {
+    if (method == "POST" && path == "/api/harness/specs") || (method == "PATCH" && path == "/api/harness/specs/spec_sync_1") {
       return (200, [
         "spec": [
           "specId": body?["spec_id"] as? String ?? "",
@@ -778,11 +785,14 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
           "runtimeId": body?["runtime_id"] as? String ?? "",
           "model": body?["model"] as? String ?? "",
           "sandboxTier": body?["sandbox_tier"] as? String ?? "seatbelt_ro",
-          "maxSensitivity": body?["max_sensitivity"] as? String ?? "normal",
+          "maxSensitivity": body?["max_sensitivity"] as? String ?? "l4",
           "systemPrompt": body?["system_prompt"] as? String ?? "",
           "tools": body?["tools"] as? [String] ?? [],
         ],
       ])
+    }
+    if method == "GET" && path == "/api/harness/specs" {
+      return (200, ["specs": []])
     }
     return (404, ["error": "unexpected \(method) \(path)"])
   }
@@ -822,18 +832,21 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
 
   // Allow fire-and-forget sync Tasks to complete
   for _ in 0..<25 {
-    if MockSuperAgentCoreProtocol.calls(port: port).count >= 2 { break }
+    let syncHits = MockSuperAgentCoreProtocol.calls(port: port).filter {
+      ($0.method == "POST" && $0.path == "/api/harness/specs")
+        || ($0.method == "PATCH" && $0.path == "/api/harness/specs/spec_sync_1")
+    }
+    if syncHits.count >= 2 { break }
     try await Task.sleep(nanoseconds: 20_000_000)
   }
 
   let calls = MockSuperAgentCoreProtocol.calls(port: port)
-  #expect(calls.count >= 2)
-  let specCalls = calls.filter { $0.method == "POST" && $0.path == "/api/harness/specs" }
-  #expect(specCalls.count >= 2)
-  #expect((specCalls[0].bodyJSON?["spec_id"] as? String) == "spec_sync_1")
-  #expect((specCalls[0].bodyJSON?["runtime_id"] as? String) == "local:codex")
-  #expect((specCalls[0].bodyJSON?["sandbox_tier"] as? String) == "seatbelt_ro")
-  let latest = try #require(specCalls.last?.bodyJSON)
+  let postCall = try #require(calls.first { $0.method == "POST" && $0.path == "/api/harness/specs" })
+  let patchCall = try #require(calls.first { $0.method == "PATCH" && $0.path == "/api/harness/specs/spec_sync_1" })
+  #expect((postCall.bodyJSON?["spec_id"] as? String) == "spec_sync_1")
+  #expect((postCall.bodyJSON?["runtime_id"] as? String) == "local:codex")
+  #expect((postCall.bodyJSON?["sandbox_tier"] as? String) == "seatbelt_ro")
+  let latest = try #require(patchCall.bodyJSON)
   #expect((latest["model"] as? String) == "aiden/model-v2")
   #expect((latest["sandbox_tier"] as? String) == "seatbelt_rw")
   #expect((latest["system_prompt"] as? String) == "Check invariants and write patch.")

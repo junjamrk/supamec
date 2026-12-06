@@ -425,7 +425,7 @@ private struct MePagesGalleryView: View {
                 .padding(.horizontal, 11).frame(height: 34)
                 .background(.white, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.line, lineWidth: 1))
-              TextField("描述希望自动追踪什么（如「汇总每周灰度 MR、未结飞书与风险」）", text: $newPagePrompt)
+              TextField("描述希望自动追踪什么（如「汇总每周灰度 MR、未结会话与风险」）", text: $newPagePrompt)
                 .textFieldStyle(.plain).font(Theme.font(13))
                 .padding(.horizontal, 11).frame(height: 34)
                 .background(.white, in: RoundedRectangle(cornerRadius: 10))
@@ -1250,6 +1250,13 @@ private struct MeSkillsView: View {
           if filter == .all || filter == .agents {
             HStack {
               Text(verbatim: "Agent 蓝图（\(store.specs.count)）").font(Theme.font(12.5, .bold)).foregroundStyle(Theme.muted)
+              Button("同步 Core 蓝图") {
+                Task { await store.fetchSpecsFromCore() }
+              }
+              .font(Theme.font(11, .medium))
+              .foregroundStyle(Theme.agent)
+              .padding(.horizontal, 8).frame(height: 22)
+              .background(Theme.purple, in: Capsule())
               Spacer()
               if !store.harnessRuns.isEmpty {
                 Picker("目标面板", selection: $selectedBoardRunId) {
@@ -1283,6 +1290,11 @@ private struct MeSkillsView: View {
       }
       if specRuntimeId.isEmpty, let rt = store.runtimes.first(where: { !$0.hidden }) {
         specRuntimeId = rt.id
+      }
+    }
+    .task {
+      if store.isCoreAPIConfigured {
+        await store.fetchSpecsFromCore()
       }
     }
   }
@@ -1379,11 +1391,17 @@ private struct MeSkillsView: View {
         }
         Spacer()
         if !targetRunId.isEmpty {
-          Button("+ Add Agent") {
+          Button("+ Add Agent (Standby)") {
             let rid = sp.defaultRuntimeId ?? store.runtimes.first(where: { !$0.hidden })?.id ?? "local:claude"
             let model = sp.model.isEmpty ? nil : sp.model
             Task {
-              await store.addAgentToBoard(runId: targetRunId, specId: sp.id, runtimeId: rid, model: model)
+              await store.addAgentToBoard(
+                runId: targetRunId,
+                specId: sp.id,
+                runtimeId: rid,
+                model: model,
+                standby: true
+              )
             }
           }
           .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
@@ -1456,6 +1474,11 @@ private struct MeSkillsView: View {
           }
         }
         .frame(maxWidth: 140)
+        Badge(
+          text: SuperAgentSpec.sandboxTier(for: specRuntimeId, sandbox: specSandbox),
+          foreground: Theme.agent,
+          background: Theme.purple
+        )
       }
       TextEditor(text: $specSystemPrompt)
         .font(.system(size: 12, design: .monospaced))
@@ -1544,12 +1567,23 @@ private struct MeConnectorsView: View {
         VStack(alignment: .leading, spacing: 12) {
           HStack(spacing: 8) {
             Image(systemName: "shield.lefthalf.filled").foregroundStyle(Theme.green)
-            Text("即使设为「可交互」，所有飞书外发草稿仍须经过 5 秒本地撤回缓冲与 WAL 幂等门禁；飞书审批永远禁止代点同意。")
+            Text("即使设为「可交互」，所有外发通道草稿仍须经过 5 秒本地撤回缓冲与 WAL 幂等门禁；审批红线永远禁止代点同意。")
               .font(Theme.font(12)).foregroundStyle(Theme.green)
           }
           .padding(12)
           .frame(maxWidth: .infinity, alignment: .leading)
           .background(Color(rgb: 0xe8f3ec), in: RoundedRectangle(cornerRadius: 12))
+
+          OrcaPolicyDialsCard(store: store)
+
+          if store.connectors.isEmpty {
+            Text(store.coreStatusOfflineReason ?? "当前暂无在线通道连接器（请确认本机 Core 服务已启动并连接）。")
+              .font(Theme.font(12))
+              .foregroundStyle(Theme.muted)
+              .padding(14)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(Color(rgb: 0xf8f8fa), in: RoundedRectangle(cornerRadius: 12))
+          }
 
           ForEach(store.connectors) { conn in
             ConnectorCardRow(conn: conn, liveOffline: liveOffline, reduceMotion: reduceMotion) { level in
@@ -1561,6 +1595,166 @@ private struct MeConnectorsView: View {
         .padding(26)
         .frame(maxWidth: .infinity, alignment: .center)
       }
+      .task {
+        if store.isCoreAPIConfigured {
+          await store.refreshCoreStatus()
+          await store.fetchPacksFromCore()
+          await store.fetchPolicyDials(scopeKey: store.policyDialScopeKey)
+        }
+      }
+    }
+  }
+}
+
+private struct OrcaPolicyDialsCard: View {
+  @ObservedObject var store: SuperAgentStore
+  @State private var scopeInput: String = "owner"
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("Orca 策略继承滑块 (/api/policy/dials)")
+          .font(Theme.font(13, .bold))
+        Spacer()
+        TextField("scopeKey (例如 owner 或 channel:room)", text: $scopeInput)
+          .textFieldStyle(.roundedBorder)
+          .font(.system(size: 11, design: .monospaced))
+          .frame(width: 210)
+        Button("读取继承链") {
+          let sk = scopeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+          Task { await store.fetchPolicyDials(scopeKey: sk.isEmpty ? "owner" : sk) }
+        }
+        .font(Theme.font(11, .semibold))
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+      }
+
+      if let dials = store.policyDials {
+        dialStringRow(
+          title: "外发模式 (sendMode)",
+          field: "sendMode",
+          chosen: dials.sendMode,
+          options: ["strict", "default", "auto-60s", "auto-silent"]
+        )
+        dialInitiativeRow(
+          title: "主动性 (initiative)",
+          field: "initiative",
+          chosen: dials.initiative
+        )
+        dialBoolRow(
+          title: "允许 60s 自动缓冲 (allowAuto60s)",
+          field: "allowAuto60s",
+          chosen: dials.allowAuto60s
+        )
+      } else {
+        Text("连接 Core 后可查看并覆盖 owner → channel → room 策略继承值。")
+          .font(Theme.font(11.5))
+          .foregroundStyle(Theme.muted)
+      }
+    }
+    .padding(14)
+    .background(.white, in: RoundedRectangle(cornerRadius: 14))
+    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line, lineWidth: 1))
+    .onAppear {
+      scopeInput = store.policyDialScopeKey
+    }
+  }
+
+  private func dialStringRow(title: String, field: String, chosen: PolicyDialChosenString, options: [String]) -> some View {
+    let targetScope = scopeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "owner" : scopeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    return HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: title).font(Theme.font(12, .semibold))
+        Text(verbatim: "有效值: \(chosen.value) (来自 \(chosen.source) · rev \(chosen.revision))")
+          .font(.system(size: 10.5, design: .monospaced))
+          .foregroundStyle(Theme.muted)
+      }
+      Spacer()
+      Menu {
+        ForEach(options, id: \.self) { opt in
+          Button(opt) {
+            Task { _ = await store.setPolicyDial(scopeKey: targetScope, field: field, value: opt) }
+          }
+        }
+      } label: {
+        Text("覆盖 ▾")
+          .font(Theme.font(11, .semibold))
+          .padding(.horizontal, 9).frame(height: 24)
+          .background(Theme.purple, in: Capsule())
+          .foregroundStyle(Theme.agent)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+
+      Button("恢复继承") {
+        Task { _ = await store.resetPolicyDial(scopeKey: targetScope, field: field) }
+      }
+      .font(Theme.font(11, .medium))
+      .padding(.horizontal, 9).frame(height: 24)
+      .background(Color(rgb: 0xf2f2f5), in: Capsule())
+    }
+  }
+
+  private func dialInitiativeRow(title: String, field: String, chosen: PolicyDialChosenInt) -> some View {
+    let targetScope = scopeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "owner" : scopeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    let options: [(Int, String)] = [(0, "静默 (0)"), (1, "直达确认 (1)"), (2, "主动拟稿 (2)")]
+    return HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: title).font(Theme.font(12, .semibold))
+        Text(verbatim: "有效值: \(chosen.displayLabel) (来自 \(chosen.source) · rev \(chosen.revision))")
+          .font(.system(size: 10.5, design: .monospaced))
+          .foregroundStyle(Theme.muted)
+      }
+      Spacer()
+      Menu {
+        ForEach(options, id: \.0) { val, label in
+          Button(label) {
+            Task { _ = await store.setPolicyDial(scopeKey: targetScope, field: field, value: val) }
+          }
+        }
+      } label: {
+        Text("覆盖 ▾")
+          .font(Theme.font(11, .semibold))
+          .padding(.horizontal, 9).frame(height: 24)
+          .background(Theme.purple, in: Capsule())
+          .foregroundStyle(Theme.agent)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+
+      Button("恢复继承") {
+        Task { _ = await store.resetPolicyDial(scopeKey: targetScope, field: field) }
+      }
+      .font(Theme.font(11, .medium))
+      .padding(.horizontal, 9).frame(height: 24)
+      .background(Color(rgb: 0xf2f2f5), in: Capsule())
+    }
+  }
+
+  private func dialBoolRow(title: String, field: String, chosen: PolicyDialChosenBool) -> some View {
+    let targetScope = scopeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "owner" : scopeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    return HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: title).font(Theme.font(12, .semibold))
+        Text(verbatim: "有效值: \(chosen.value ? "true" : "false") (来自 \(chosen.source) · rev \(chosen.revision))")
+          .font(.system(size: 10.5, design: .monospaced))
+          .foregroundStyle(Theme.muted)
+      }
+      Spacer()
+      Button("覆盖 (\(chosen.value ? "false" : "true"))") {
+        Task { _ = await store.setPolicyDial(scopeKey: targetScope, field: field, value: !chosen.value) }
+      }
+      .font(Theme.font(11, .semibold))
+      .padding(.horizontal, 9).frame(height: 24)
+      .background(Theme.purple, in: Capsule())
+      .foregroundStyle(Theme.agent)
+
+      Button("恢复继承") {
+        Task { _ = await store.resetPolicyDial(scopeKey: targetScope, field: field) }
+      }
+      .font(Theme.font(11, .medium))
+      .padding(.horizontal, 9).frame(height: 24)
+      .background(Color(rgb: 0xf2f2f5), in: Capsule())
     }
   }
 }
@@ -1584,7 +1778,7 @@ private struct ConnectorCardRow: View {
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 7) {
           Text(verbatim: conn.name).font(Theme.font(14, .bold))
-          if conn.id == "conn_lark" && conn.level != .off {
+          if (conn.id == "conn_lark" || conn.category == "Channel Pack" || conn.id.contains("feishu") || conn.id.contains("lark")) && conn.level != .off {
             HStack(spacing: 4) {
               Circle().fill(liveOffline ? Color(rgb: 0xd4892a) : Theme.green).frame(width: 6, height: 6)
               Text(liveOffline ? "SSE 重连中" : "实时 SSE").font(Theme.font(10.5, .semibold))

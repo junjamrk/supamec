@@ -1,6 +1,7 @@
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import type { AsyncLocalEmbedder } from './apple-nl-embedder.ts'
 import {
@@ -19,8 +20,6 @@ import {
 
 const execFileAsync = promisify(execFile)
 
-export const DEFAULT_BUN_PATH = '/Users/bytedance/.bun/bin/bun'
-
 export type GBrainBackend = 'gbrain_bun' | 'sqlite_vec'
 
 export interface GBrainAdapterStats {
@@ -36,7 +35,7 @@ export interface GBrainAdapterStats {
 
 /**
  * Canonical retrieval adapter contract shared by `garrytan/gbrain` (via Bun CLI when installed)
- * and the native TypeScript `SQLite FTS5 + sqlite-vec` cosine vector store.
+ * and the native TypeScript embedding-free SQLite FTS5 + `[[wikilink]]` store.
  *
  * Loophole 6 invariant:
  * Each instance binds to ONE brain (`private` OR `work`) with its own dedicated SQLite DB
@@ -70,17 +69,50 @@ export interface GBrainAdapterOptions {
   embedderMode?: string
 }
 
-async function safeAsyncEmbed(
-  asyncEmbedder: AsyncLocalEmbedder | undefined,
-  text: string,
-): Promise<Float32Array | undefined> {
-  if (!asyncEmbedder) return undefined
-  try {
-    const vec = await asyncEmbedder(text)
-    return vec.length > 0 ? vec : undefined
-  } catch {
-    return undefined
+const SENSITIVE_ENV_PREFIXES = ['AIU_CORE_TOKEN', 'OPENAI_', 'ANTHROPIC_', 'FEISHU_', 'LARK_', 'GITHUB_TOKEN', 'AWS_']
+
+function sanitizedOfflineChildEnv(extra: Record<string, string> = {}): Record<string, string> {
+  const clean: Record<string, string> = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== 'string') continue
+    if (SENSITIVE_ENV_PREFIXES.some(prefix => k === prefix || k.startsWith(prefix))) continue
+    clean[k] = v
   }
+  return {
+    ...clean,
+    ...extra,
+    AIU_NETWORK_DISABLED: '1',
+    NO_PROXY: '*',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
+}
+
+export function resolveBunExecutable(explicitPath?: string): string | null {
+  const candidates = [
+    explicitPath?.trim(),
+    process.env.BUN_PATH?.trim(),
+  ].filter((v): v is string => Boolean(v))
+
+  for (const cand of candidates) {
+    if (existsSync(cand)) return cand
+  }
+
+  const which = spawnSync('which', ['bun'], {
+    encoding: 'utf8',
+    timeout: 2_000,
+    env: sanitizedOfflineChildEnv(),
+  })
+  const found = which.status === 0 ? which.stdout.trim() : ''
+  if (found && existsSync(found)) return found
+
+  const home = process.env.HOME?.trim()
+  if (home) {
+    const homeBun = join(home, '.bun', 'bin', 'bun')
+    if (existsSync(homeBun)) return homeBun
+  }
+  return null
 }
 
 export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
@@ -89,7 +121,6 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
   readonly dbPath: string
   readonly repoDir: string
   private readonly store: SqliteVecStore
-  private readonly asyncEmbedder?: AsyncLocalEmbedder
   private readonly embedderMode: string
 
   constructor(options: {
@@ -103,13 +134,15 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
     this.brain = options.brain
     this.dbPath = options.dbPath
     this.repoDir = options.repoDir
-    this.asyncEmbedder = options.asyncEmbedder
-    this.embedderMode = options.embedderMode ?? (options.asyncEmbedder ? 'async_local' : (options.embedder ? 'custom' : 'hash_128'))
+    this.embedderMode = options.embedderMode ?? 'fts5_pageindex'
     this.store = new SqliteVecStore({
       brain: options.brain,
       dbPath: options.dbPath,
-      embedder: options.embedder,
     })
+  }
+
+  getDatabase(): DatabaseSync {
+    return this.store.getDatabase()
   }
 
   async init(): Promise<void> {
@@ -117,9 +150,7 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
   }
 
   async upsertDocument(doc: KBIndexDocument): Promise<void> {
-    const combinedText = `${doc.title}\n${doc.compiledTruth}\n${doc.body}`
-    const precomputed = await safeAsyncEmbed(this.asyncEmbedder, combinedText)
-    this.store.upsert(doc, precomputed)
+    this.store.upsert(doc)
   }
 
   async deleteDocument(slug: string): Promise<boolean> {
@@ -135,21 +166,11 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
   }
 
   async query(query: KBSearchQuery): Promise<KBSearchHit[]> {
-    const precomputed = await safeAsyncEmbed(this.asyncEmbedder, query.query)
-    return this.store.search(query, precomputed)
+    return this.store.search(query)
   }
 
   async reindexAll(docs: readonly KBIndexDocument[]): Promise<{ indexed: number }> {
-    if (!this.asyncEmbedder) {
-      return this.store.replaceAll(docs)
-    }
-    const vectors = new Map<string, Float32Array>()
-    for (const doc of docs) {
-      const combinedText = `${doc.title}\n${doc.compiledTruth}\n${doc.body}`
-      const vec = await safeAsyncEmbed(this.asyncEmbedder, combinedText)
-      if (vec) vectors.set(doc.slug.trim(), vec)
-    }
-    return this.store.replaceAll(docs, vectors)
+    return this.store.replaceAll(docs)
   }
 
   async stats(): Promise<GBrainAdapterStats> {
@@ -160,7 +181,7 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
       dbPath: this.dbPath,
       repoDir: this.repoDir,
       docCount: s.docCount,
-      vectorCount: s.vectorCount,
+      vectorCount: 0,
       linkCount: s.linkCount,
       embedderMode: this.embedderMode,
     }
@@ -176,17 +197,16 @@ export function probeBunGBrainAvailability(options: {
   gbrainEntrypoint?: string
 } = {}): {
   bunInstalled: boolean
-  bunPath: string
+  bunPath: string | null
   gbrainInstalled: boolean
   gbrainEntrypoint: string | null
   reason: string
 } {
-  const bunPath = options.bunPath ?? DEFAULT_BUN_PATH
-  const bunInstalled = existsSync(bunPath)
-  if (!bunInstalled) {
+  const bunPath = resolveBunExecutable(options.bunPath)
+  if (!bunPath) {
     return {
       bunInstalled: false,
-      bunPath,
+      bunPath: null,
       gbrainInstalled: false,
       gbrainEntrypoint: null,
       reason: 'bun_not_found',
@@ -198,7 +218,7 @@ export function probeBunGBrainAvailability(options: {
     const probe = spawnSync(bunPath, [entrypoint, '--help'], {
       encoding: 'utf8',
       timeout: 3_000,
-      env: { ...process.env, AIU_NETWORK_DISABLED: '1', NO_PROXY: '*' },
+      env: sanitizedOfflineChildEnv(),
     })
     if (probe.status === 0) {
       return {
@@ -211,14 +231,17 @@ export function probeBunGBrainAvailability(options: {
     }
   }
 
-  // Check if a `gbrain` CLI binary is available locally (never triggering network downloads)
-  const which = spawnSync('which', ['gbrain'], { encoding: 'utf8', timeout: 2_000 })
+  const which = spawnSync('which', ['gbrain'], {
+    encoding: 'utf8',
+    timeout: 2_000,
+    env: sanitizedOfflineChildEnv(),
+  })
   const cliPath = which.status === 0 ? which.stdout.trim() : ''
   if (cliPath && existsSync(cliPath)) {
     const help = spawnSync(bunPath, [cliPath, '--help'], {
       encoding: 'utf8',
       timeout: 3_000,
-      env: { ...process.env, AIU_NETWORK_DISABLED: '1', NO_PROXY: '*' },
+      env: sanitizedOfflineChildEnv(),
     })
     const combined = `${help.stdout ?? ''}\n${help.stderr ?? ''}`
     if (help.status === 0 && /query|sync|brain|pages/iu.test(combined)) {
@@ -243,7 +266,7 @@ export function probeBunGBrainAvailability(options: {
 
 /**
  * Adapter wrapper targeting `garrytan/gbrain` CLI via Bun when installed,
- * maintaining an isolated local SQLite fallback cache for exact offline reads/sync.
+ * maintaining an isolated local SQLite FTS5 fallback cache for exact offline reads/sync.
  */
 export class BunGBrainCliAdapter implements GBrainIndexAdapter {
   readonly backend: GBrainBackend = 'gbrain_bun'
@@ -270,19 +293,19 @@ export class BunGBrainCliAdapter implements GBrainIndexAdapter {
     this.mirror = new SqliteVecStore({
       brain: options.brain,
       dbPath: options.dbPath,
-      embedder: options.embedder,
     })
   }
 
+  getDatabase(): DatabaseSync {
+    return this.mirror.getDatabase()
+  }
+
   private cliEnv(): Record<string, string> {
-    return {
-      ...Object.fromEntries(Object.entries(process.env).filter((kv): kv is [string, string] => typeof kv[1] === 'string')),
+    return sanitizedOfflineChildEnv({
       GBRAIN_BRAIN: this.brain,
       GBRAIN_REPO_DIR: this.repoDir,
       GBRAIN_DB_PATH: join(this.repoDir, '.gbrain-pglite'),
-      AIU_NETWORK_DISABLED: '1',
-      NO_PROXY: '*',
-    }
+    })
   }
 
   async init(): Promise<void> {
@@ -350,7 +373,7 @@ export class BunGBrainCliAdapter implements GBrainIndexAdapter {
             excerpt: String(r.excerpt ?? existing?.excerpt ?? ''),
             score: Number(r.score ?? 1),
             lexicalScore: Number(r.lexicalScore ?? 1),
-            vectorScore: Number(r.vectorScore ?? 0),
+            vectorScore: 0,
             graphBoost: Number(r.graphBoost ?? 0),
             trustTag: trust,
             sensitivity: sens,
@@ -363,7 +386,7 @@ export class BunGBrainCliAdapter implements GBrainIndexAdapter {
         return hits.slice(0, query.limit ?? 10)
       }
     } catch {
-      // Fallback cleanly to isolated SqliteVecStore mirror
+      // Fallback cleanly to isolated FTS5 mirror
     }
     return this.mirror.search(query)
   }
@@ -380,8 +403,9 @@ export class BunGBrainCliAdapter implements GBrainIndexAdapter {
       dbPath: this.dbPath,
       repoDir: this.repoDir,
       docCount: s.docCount,
-      vectorCount: s.vectorCount,
+      vectorCount: 0,
       linkCount: s.linkCount,
+      embedderMode: 'fts5_pageindex',
     }
   }
 
@@ -396,14 +420,13 @@ export function createGBrainAdapter(options: GBrainAdapterOptions): GBrainIndexA
       bunPath: options.bunPath,
       gbrainEntrypoint: options.gbrainEntrypoint,
     })
-    if (probe.bunInstalled && probe.gbrainInstalled && probe.gbrainEntrypoint) {
+    if (probe.bunInstalled && probe.bunPath && probe.gbrainInstalled && probe.gbrainEntrypoint) {
       return new BunGBrainCliAdapter({
         brain: options.brain,
         dbPath: options.dbPath,
         repoDir: options.repoDir,
         bunPath: probe.bunPath,
         entrypoint: probe.gbrainEntrypoint,
-        embedder: options.embedder,
       })
     }
   }
@@ -411,8 +434,6 @@ export function createGBrainAdapter(options: GBrainAdapterOptions): GBrainIndexA
     brain: options.brain,
     dbPath: options.dbPath,
     repoDir: options.repoDir,
-    embedder: options.embedder,
-    asyncEmbedder: options.asyncEmbedder,
     embedderMode: options.embedderMode,
   })
 }

@@ -1,7 +1,15 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { initiativeSchema, opSchema, participantRefSchema, sendModeSchema, streamSchema } from '../domain.ts'
+import {
+  actionIntentSchema,
+  initiativeSchema,
+  opSchema,
+  participantRefSchema,
+  sendChannelSchema,
+  sendModeSchema,
+  streamSchema,
+} from '../domain.ts'
 import type { OutboundGate } from './gate.ts'
 import { OutboundError } from './intents.ts'
 import { LARKX_AUTO_BAN_RISK_WARNING } from './send-mode.ts'
@@ -57,6 +65,12 @@ const createDraftRequestSchema = z.object({
   memoryTrustTags: z.array(z.string().min(1)).optional(),
   hasMentionAll: z.boolean().optional(),
   requestedJitterMs: z.number().int().min(0).safe().optional(),
+  runId: z.string().min(1).optional(),
+  kbPageShas: z.record(z.string(), z.string()).optional(),
+  claimRevisions: z.record(z.string(), z.string()).optional(),
+  actionIntent: actionIntentSchema.optional(),
+  sendChannel: sendChannelSchema.optional(),
+  scopeChain: z.array(z.string().min(1)).optional(),
 }).strict()
 
 const sendModeConfigSchema = z.object({
@@ -77,6 +91,19 @@ const approveRequestSchema = z.object({
   grantVersion: z.string().min(1),
   expectedContextRev: z.number().int().min(0).safe().optional(),
   acknowledgedRedLines: z.boolean().optional(),
+  edited: z.boolean().optional(),
+  disclosureCorrected: z.boolean().optional(),
+}).strict()
+
+const setDialRequestSchema = z.object({
+  scopeKey: z.string().min(1).default('owner'),
+  field: z.string().min(1),
+  value: z.unknown(),
+}).strict()
+
+const deleteDialRequestSchema = z.object({
+  scopeKey: z.string().min(1).default('owner'),
+  field: z.string().min(1),
 }).strict()
 
 const resolveRequestSchema = z.object({
@@ -129,7 +156,11 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-async function parseBody<T>(req: IncomingMessage, schema: z.ZodType<T>, message: string): Promise<T> {
+async function parseBody<T>(
+  req: IncomingMessage,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  message: string,
+): Promise<T> {
   const parsed = schema.safeParse(await readJsonBody(req))
   if (!parsed.success) {
     throw new HttpRequestError(400, message)
@@ -153,6 +184,7 @@ export async function handleOutboundRoute(
       && resource !== 'stop'
       && resource !== 'send-modes'
       && resource !== 'outbound'
+      && !(resource === 'policy' && path[3] === 'dials')
     )
   ) {
     return false
@@ -167,7 +199,7 @@ export async function handleOutboundRoute(
     respond(res, 403, { error: 'Forbidden' })
     return true
   }
-  if (req.method === 'POST' && req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`) {
+  if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') && req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`) {
     respond(res, 403, { error: 'Forbidden' })
     return true
   }
@@ -212,6 +244,12 @@ export async function handleOutboundRoute(
         ...(body.memoryTrustTags !== undefined ? { memoryTrustTags: body.memoryTrustTags } : {}),
         ...(body.hasMentionAll !== undefined ? { hasMentionAll: body.hasMentionAll } : {}),
         ...(body.requestedJitterMs !== undefined ? { requestedJitterMs: body.requestedJitterMs } : {}),
+        ...(body.runId !== undefined ? { runId: body.runId } : {}),
+        ...(body.kbPageShas !== undefined ? { kbPageShas: body.kbPageShas } : {}),
+        ...(body.claimRevisions !== undefined ? { claimRevisions: body.claimRevisions } : {}),
+        ...(body.actionIntent !== undefined ? { actionIntent: body.actionIntent } : {}),
+        ...(body.sendChannel !== undefined ? { sendChannel: body.sendChannel } : {}),
+        ...(body.scopeChain !== undefined ? { scopeChain: body.scopeChain } : {}),
       }
       const intent = gate.createDraft(draftInput)
       const transportPlan = gate.evaluateDraftPlan(draftInput)
@@ -293,7 +331,70 @@ export async function handleOutboundRoute(
         respond(res, 200, { breaker })
         return true
       }
+      if (path.length === 5 && path[4] === 'visible') {
+        if (req.method !== 'POST') {
+          respond(res, 405, { error: 'Method not allowed' })
+          return true
+        }
+        const intentId = path[3]
+        if (!intentId || intentId.length > 256) {
+          respond(res, 404, { error: 'Not found' })
+          return true
+        }
+        const intent = gate.markVisible(access.owner, intentId)
+        respond(res, 200, { intent, visibleAt: intent.visibleAt ?? null })
+        return true
+      }
       respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'policy') {
+      if (path.length !== 4 || path[3] !== 'dials') {
+        respond(res, 404, { error: 'Not found' })
+        return true
+      }
+      const policyGate = gate.getPolicyGate()
+      if (!policyGate) {
+        respond(res, 409, { error: 'UnifiedPolicyGate requires migration 035-policy-and-channels', code: 'invalid_state' })
+        return true
+      }
+      if (req.method === 'GET') {
+        const searchParams = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+        const scopeKey = searchParams.get('scopeKey') ?? undefined
+        const rawChain = searchParams.get('scopeChain')
+        const scopeChain = rawChain
+          ? rawChain.split(',').map(s => s.trim()).filter(Boolean)
+          : scopeKey
+            ? [scopeKey]
+            : ['owner']
+        respond(res, 200, {
+          resolved: policyGate.resolveDials(access.owner, scopeChain),
+          dials: policyGate.listDials(access.owner, scopeKey),
+        })
+        return true
+      }
+      if (req.method === 'PUT' || req.method === 'POST') {
+        const body = await parseBody(req, setDialRequestSchema, 'Invalid policy dial request')
+        const dial = policyGate.setDial(access.owner, body.scopeKey, body.field, body.value)
+        respond(res, 200, { dial })
+        return true
+      }
+      if (req.method === 'DELETE') {
+        const searchParams = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+        const queryField = searchParams.get('field')
+        const queryScope = searchParams.get('scopeKey') ?? 'owner'
+        if (queryField) {
+          const deleted = policyGate.resetDial(access.owner, queryScope, queryField)
+          respond(res, 200, { deleted })
+          return true
+        }
+        const body = await parseBody(req, deleteDialRequestSchema, 'Invalid delete policy dial request')
+        const deleted = policyGate.resetDial(access.owner, body.scopeKey, body.field)
+        respond(res, 200, { deleted })
+        return true
+      }
+      respond(res, 405, { error: 'Method not allowed' })
       return true
     }
 
@@ -359,6 +460,8 @@ export async function handleOutboundRoute(
         grantVersion: body.grantVersion,
         ...(body.expectedContextRev !== undefined ? { expectedContextRev: body.expectedContextRev } : {}),
         ...(body.acknowledgedRedLines !== undefined ? { acknowledgedRedLines: body.acknowledgedRedLines } : {}),
+        ...(body.edited !== undefined ? { edited: body.edited } : {}),
+        ...(body.disclosureCorrected !== undefined ? { disclosureCorrected: body.disclosureCorrected } : {}),
       })
       respond(res, 200, {
         intent,

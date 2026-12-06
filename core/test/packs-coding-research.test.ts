@@ -1,0 +1,496 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { bytedancePack } from '../../packs/bytedance/index.ts'
+import {
+  CodebaseForgeProvider,
+  codingPack,
+  commitWorktree,
+  createCodingPack,
+  diffWorktree,
+  fileRead,
+  gcOrphanWorktrees,
+  GitHubForgeProvider,
+  gitDiff,
+  gitLog,
+  gitStatus,
+  prepareWorktree,
+  repoMap,
+  repoSearch,
+  verifyPushSnapshot,
+} from '../../packs/coding/index.ts'
+import { feishuPack } from '../../packs/feishu/index.ts'
+import {
+  createResearchPack,
+  researchPack,
+  ResearchPackService,
+} from '../../packs/research/index.ts'
+import { ScenarioPackRegistry } from '../../packs/types.ts'
+import { VirtualClock } from '../clock.ts'
+import { DualBrainKB } from '../knowledge/dual-brain.ts'
+import { OutboundGate } from '../outbound/gate.ts'
+import { bindingOf, ensurePolicyAndChannelsSchema, OutboundError } from '../outbound/intents.ts'
+import { Store } from '../storage/store.ts'
+
+function isolatedGit(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+}
+
+function initGitRepo(repoDir: string): string {
+  mkdirSync(repoDir, { recursive: true })
+  isolatedGit(repoDir, ['init', '-b', 'main'])
+  mkdirSync(join(repoDir, 'src'), { recursive: true })
+  writeFileSync(
+    join(repoDir, 'src', 'app.ts'),
+    [
+      "import { helper } from './helper.ts'",
+      'export function runApp(name: string): string {',
+      '  return helper(name)',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  writeFileSync(
+    join(repoDir, 'src', 'helper.ts'),
+    [
+      'export function helper(name: string): string {',
+      '  return `hello:${name}`',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  isolatedGit(repoDir, ['add', '-A'])
+  isolatedGit(repoDir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'])
+  return isolatedGit(repoDir, ['rev-parse', 'HEAD'])
+}
+
+describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs', () => {
+  it('registers all 4 ScenarioPacks (feishu, bytedance, coding, research), syncs channels into OutboundStore, and preserves zero live sends', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'packs-registry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+    ensurePolicyAndChannelsSchema(store.outbound.rawDb)
+
+    const registry = new ScenarioPackRegistry()
+    registry.register(feishuPack)
+    registry.register(bytedancePack)
+    registry.register(codingPack)
+    registry.register(researchPack)
+
+    assert.deepEqual(registry.list().map(p => p.id), ['bytedance', 'coding', 'feishu', 'research'])
+    assert.ok(registry.allRecognizers().length >= 5)
+    assert.ok(registry.allCategories().some(c => c.id === 'research'))
+    assert.ok(registry.allCategories().some(c => c.id === 'coding'))
+    assert.ok(registry.allCategories().some(c => c.id === 'mr'))
+
+    registry.syncChannelsToOutboundStore(store.outbound)
+    const channels = store.outbound.listChannels()
+    for (const expectedChannel of [
+      'lark_cli_auto',
+      'larkx_manual',
+      'larkx_auto_risk',
+      'github_pr',
+      'codebase_mr',
+      'research_digest',
+    ]) {
+      assert.ok(channels.some(c => c.channelId === expectedChannel), `Missing channel ${expectedChannel}`)
+    }
+
+    const manifests = registry.toPluginManifests()
+    assert.equal(manifests.length, 4)
+    assert.ok(manifests.every(m => m.kind === 'pack'))
+
+    // Read-only command helper from Feishu & ByteDance packs executes zero live network/IM calls
+    const larkTool = feishuPack.tools.find(tool => tool.name === 'feishu_describe_read_command')!
+    const larkDesc = await larkTool.execute({ operation: 'larkStatus' }, {} as never) as { ok: boolean; readOnly: boolean }
+    assert.equal(larkDesc.ok, true)
+    assert.equal(larkDesc.readOnly, true)
+
+    const bytedTool = bytedancePack.tools.find(tool => tool.name === 'bytedance_describe_read_command')!
+    const bytedDesc = await bytedTool.execute({ operation: 'bpmList', values: { page: '1' } }, {} as never) as {
+      ok: boolean
+      command: string
+      args: string[]
+    }
+    assert.equal(bytedDesc.ok, true)
+    assert.equal(bytedDesc.command, 'bytedcli')
+  })
+
+  it('packs/coding enforces fail-closed worktrees, code tools, GC, R3 hard redline, and pre-send HEAD snapshot verification', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'coding-pack-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const repoDir = join(dir, 'repo')
+    const baseSha = initGitRepo(repoDir)
+    const worktreesRoot = join(dir, 'worktrees')
+
+    // 1. Fail-closed: non-git directory & unborn HEAD must throw and NEVER create empty fallback dir
+    const nonGitDir = join(dir, 'not-a-repo')
+    mkdirSync(nonGitDir, { recursive: true })
+    const badWtTarget = join(worktreesRoot, 'bad-run', 's1')
+    assert.throws(
+      () => prepareWorktree({ repoDir: nonGitDir, runId: 'bad-run', sessionId: 's1', worktreePath: badWtTarget }),
+      /failed-closed/,
+    )
+    assert.equal(existsSync(badWtTarget), false)
+
+    const unbornRepo = join(dir, 'unborn-repo')
+    mkdirSync(unbornRepo, { recursive: true })
+    isolatedGit(unbornRepo, ['init', '-b', 'main'])
+    const unbornWtTarget = join(worktreesRoot, 'bad-run', 's2')
+    assert.throws(
+      () => prepareWorktree({ repoDir: unbornRepo, runId: 'bad-run', sessionId: 's2', worktreePath: unbornWtTarget }),
+      /failed-closed/,
+    )
+    assert.equal(existsSync(unbornWtTarget), false)
+
+    // 2. Prepare valid isolated worktrees for run1/s1 and run1/orphan
+    const wt1 = prepareWorktree({
+      repoDir,
+      worktreesRoot,
+      runId: 'run1',
+      sessionId: 's1',
+    })
+    assert.equal(wt1.usedGitWorktree, true)
+    assert.equal(wt1.baseSha, baseSha)
+    assert.ok(existsSync(join(wt1.worktreePath, '.git')))
+
+    const wtOrphan = prepareWorktree({
+      repoDir,
+      worktreesRoot,
+      runId: 'run1',
+      sessionId: 'orphan',
+    })
+    assert.ok(existsSync(wtOrphan.worktreePath))
+
+    // 3. Edit file inside wt1 and test code tools + diffWorktree + commitWorktree
+    writeFileSync(
+      join(wt1.worktreePath, 'src', 'helper.ts'),
+      [
+        'export function helper(name: string): string {',
+        '  return `hi:${name.trim()}`',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const searchRes = repoSearch(wt1.worktreePath, { query: 'name.trim()' })
+    assert.equal(searchRes.count, 1)
+    assert.equal(searchRes.matches[0]?.path, 'src/helper.ts')
+
+    const readRes = fileRead(wt1.worktreePath, { path: 'src/helper.ts', startLine: 1, endLine: 3 })
+    assert.equal(readRes.totalLines, 4)
+    assert.match(readRes.content, /2:   return `hi:\$\{name\.trim\(\)\}`/)
+    assert.throws(() => fileRead(wt1.worktreePath, { path: '../../etc/passwd' }), /Path traversal/)
+
+    const stRes = gitStatus(wt1.worktreePath)
+    assert.equal(stRes.clean, false)
+    assert.equal(stRes.entries[0]?.path, 'src/helper.ts')
+
+    const diffRes = gitDiff(wt1.worktreePath)
+    assert.match(diffRes.diff, /name\.trim\(\)/)
+
+    const mapRes = repoMap(wt1.worktreePath)
+    const appEntry = mapRes.files.find(f => f.path === 'src/app.ts')
+    assert.ok(appEntry?.symbols.includes('runApp'))
+    assert.ok(appEntry?.imports.includes('./helper.ts'))
+
+    const wtDiff = diffWorktree(wt1.worktreePath, { baseSha })
+    assert.equal(wtDiff.files.length, 1)
+    assert.equal(wtDiff.files[0]?.path, 'src/helper.ts')
+
+    const committed = commitWorktree({
+      worktreePath: wt1.worktreePath,
+      message: 'feat: trim name in helper',
+    })
+    assert.notEqual(committed.commitSha, baseSha)
+    assert.deepEqual(committed.changedFiles, ['src/helper.ts'])
+
+    const logRes = gitLog(wt1.worktreePath, { limit: 2 })
+    assert.equal(logRes.commits[0]?.subject, 'feat: trim name in helper')
+
+    // Coding pack McpShapeTools work cleanly
+    const customCodingPack = createCodingPack(wt1.worktreePath)
+    const repoMapTool = customCodingPack.tools.find(tool => tool.name === 'repo_map')!
+    const toolMapOut = await repoMapTool.execute({}, {} as never) as { files: unknown[] }
+    assert.ok(toolMapOut.files.length >= 2)
+
+    // 4. GC orphan worktrees + stale branches while keeping wt1 intact
+    const gcRes = gcOrphanWorktrees({
+      repoDir,
+      worktreesRoot,
+      activeWorktreePaths: [wt1.worktreePath],
+      branchPrefix: 'coding/',
+    })
+    assert.equal(gcRes.pruned, true)
+    assert.ok(gcRes.removedWorktrees.some(p => p.endsWith('/orphan')))
+    assert.ok(gcRes.removedBranches.includes(wtOrphan.branchName))
+    assert.equal(existsSync(wtOrphan.worktreePath), false)
+    assert.equal(existsSync(wt1.worktreePath), true)
+
+    // 5. GitHubForgeProvider & CodebaseForgeProvider: R3 gate + HEAD drift rejection
+    const store = new Store(join(dir, 'forge.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-06T12:00:00.000Z')
+    const gate = new OutboundGate({
+      store: store.outbound,
+      breaker: store.breaker,
+      clock,
+      connector: {
+        async write() { return { state: 'unsupported' } },
+        async reconcile() { return { state: 'unknown' } },
+      },
+    })
+
+    let forgeWriteCalls = 0
+    const ghProvider = new GitHubForgeProvider({
+      async getPullRequest(repo, number) {
+        return {
+          id: 'pr_42',
+          number,
+          repo,
+          title: 'Fix helper',
+          state: 'open',
+          headBranch: wt1.branchName,
+          baseBranch: 'main',
+          headSha: committed.commitSha,
+        }
+      },
+      async getPullRequestDiff() { return wtDiff.unifiedDiff },
+      async getCiLogs(_repo, runId) { return { runId, status: 'completed', conclusion: 'success', logs: 'all tests passed' } },
+      async executeWrite(intent) {
+        forgeWriteCalls += 1
+        return { receipt: `receipt:${intent.kind}:${forgeWriteCalls}` }
+      },
+    })
+
+    const prInfo = await ghProvider.getPullRequest('org/repo', 42)
+    assert.equal(prInfo.number, 42)
+    const ciLogs = await ghProvider.getCiLogs('org/repo', 'ci_1')
+    assert.equal(ciLogs.logs, 'all tests passed')
+
+    const testRun = ghProvider.runSandboxTests({
+      cwd: wt1.worktreePath,
+      command: process.execPath,
+      args: ['-e', 'console.log("sandbox-ok")'],
+    })
+    assert.equal(testRun.passed, true)
+    assert.match(testRun.stdout, /sandbox-ok/)
+
+    const prDraft = ghProvider.createPullRequestIntent({
+      owner: 'owner',
+      repo: 'org/repo',
+      title: 'feat: trim name',
+      body: 'Safe trim',
+      headBranch: wt1.branchName,
+      baseBranch: 'main',
+      worktreePath: wt1.worktreePath,
+      expectedHeadSha: committed.commitSha,
+      gate,
+    })
+    assert.equal(prDraft.requiresApproval, true)
+    assert.equal(prDraft.redLine, 'git_push_or_mr')
+    assert.deepEqual(prDraft.actionIntent.redLines, ['git_push_or_mr'])
+    assert.equal(prDraft.outboundIntent?.state, 'draft')
+    assert.ok(prDraft.outboundIntent?.redLines.some(r => r.code === 'git_push_or_mr'))
+    assert.equal(forgeWriteCalls, 0)
+
+    // Unapproved write must fail-closed
+    await assert.rejects(
+      () => ghProvider.executeApprovedWrite({ draft: prDraft, approved: false }),
+      err => err instanceof OutboundError && err.code === 'p1_manual_only',
+    )
+
+    // Approve draft in OutboundStore (must acknowledge R3 redline)
+    const approvedIntent = store.outbound.markApproved(
+      'owner',
+      prDraft.outboundIntent!.idempotencyKey,
+      bindingOf(prDraft.outboundIntent!),
+      clock.now().getTime(),
+      true,
+    )
+    prDraft.outboundIntent = approvedIntent
+
+    // Approved write with matching HEAD succeeds
+    const execOk = await ghProvider.executeApprovedWrite({ draft: prDraft, approved: true })
+    assert.equal(execOk.ok, true)
+    assert.equal(execOk.verification.currentHeadSha, committed.commitSha)
+    assert.equal(forgeWriteCalls, 1)
+
+    // Mutate worktree with a new commit -> HEAD drifts -> pre-send verification MUST reject!
+    writeFileSync(join(wt1.worktreePath, 'src', 'extra.ts'), 'export const x = 1\n', 'utf8')
+    const drifted = commitWorktree({ worktreePath: wt1.worktreePath, message: 'drift commit' })
+    const verifyDrifted = verifyPushSnapshot({
+      worktreePath: wt1.worktreePath,
+      expectedHeadSha: committed.commitSha,
+      expectedBranch: wt1.branchName,
+    })
+    assert.equal(verifyDrifted.ok, false)
+    assert.equal(verifyDrifted.reason, 'head_sha_drifted')
+    assert.equal(verifyDrifted.currentHeadSha, drifted.commitSha)
+
+    await assert.rejects(
+      () => ghProvider.executeApprovedWrite({ draft: prDraft, approved: true }),
+      err => err instanceof OutboundError && err.code === 'stale_approval',
+    )
+    assert.equal(forgeWriteCalls, 1) // Never invoked after drift!
+
+    // CodebaseForgeProvider also enforces R3
+    const cbProvider = new CodebaseForgeProvider({
+      async getPullRequest(repo, number) {
+        return { id: 'mr_7', number, repo, title: 'MR', state: 'open', headBranch: wt1.branchName, baseBranch: 'main' }
+      },
+      async getPullRequestDiff() { return '' },
+      async getCiLogs(_repo, runId) { return { runId, status: 'ok', logs: '' } },
+    })
+    const mrDraft = cbProvider.createMergeIntent({
+      owner: 'owner',
+      repo: 'byted/aiu',
+      number: 7,
+      worktreePath: wt1.worktreePath,
+      expectedHeadSha: drifted.commitSha,
+      expectedBranch: wt1.branchName,
+    })
+    assert.equal(mrDraft.actionIntent.channel, 'codebase_mr')
+    assert.deepEqual(mrDraft.actionIntent.redLines, ['git_push_or_mr'])
+  })
+
+  it('packs/research runs full offline ingest -> watch poll -> PageIndex citation digest workflow into work-brain only', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'research-pack-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+    ensurePolicyAndChannelsSchema(store.outbound.rawDb)
+    const clock = new VirtualClock('2026-12-06T14:00:00.000Z')
+    const nowMs = clock.now().getTime()
+
+    const dualBrain = new DualBrainKB({
+      baseDir: join(dir, 'brains'),
+      store,
+      nowMs: () => nowMs,
+    })
+    t.after(() => dualBrain.close())
+
+    const fixturesDir = join(dir, 'fixtures')
+    mkdirSync(fixturesDir, { recursive: true })
+    const localPaperPath = join(fixturesDir, 'harness-v3.md')
+    writeFileSync(
+      localPaperPath,
+      [
+        '# Harness V3 Design',
+        '',
+        '## Isolation Guarantees',
+        'External CLIs only mount work-brain and never touch confidential personal notes.',
+        '',
+        '## Outbound Safety',
+        'R3 redline gates git push and PR creation with HEAD snapshot verification.',
+      ].join('\n'),
+      'utf8',
+    )
+
+    let remoteBody = [
+      '# MCP Streamable HTTP Spec',
+      '',
+      '## Transport',
+      'Loopback Streamable HTTP requires per-session bearer authentication.',
+    ].join('\n')
+
+    const service = new ResearchPackService({
+      dualBrain,
+      allowedRoots: [fixturesDir],
+      nowMs: () => clock.now().getTime(),
+      fetcher: async (sourceRef) => {
+        if (sourceRef === 'https://offline.fixture/mcp-spec') {
+          return { title: 'MCP Streamable HTTP Spec', content: remoteBody }
+        }
+        throw new Error(`Unexpected source: ${sourceRef}`)
+      },
+    })
+
+    // 1. Direct local content ingest
+    const localIngest = await service.ingestDocument({
+      slug: 'harness-v3',
+      sourceRef: localPaperPath,
+      content: [
+        '## Isolation Guarantees',
+        'External CLIs only mount work-brain and never touch confidential personal notes.',
+        '',
+        '## Outbound Safety',
+        'R3 redline gates git push and PR creation with HEAD snapshot verification.',
+      ].join('\n'),
+      title: 'Harness V3 Design',
+      tags: ['architecture', 'security'],
+    })
+    assert.equal(localIngest.page.brain, 'work')
+    assert.equal(localIngest.page.sensitivity, 'normal')
+    assert.equal(localIngest.page.trustTag, 'repo_declared')
+
+    // 2. Watchable remote fixture source + polling
+    const watched = service.watchSource({
+      sourceRef: 'https://offline.fixture/mcp-spec',
+      slug: 'mcp-spec',
+      tags: ['mcp'],
+    })
+    assert.equal(watched.trustTag, 'third_party_untrusted')
+
+    const poll1 = await service.pollWatchedSources(nowMs + 1000)
+    assert.equal(poll1.checked, 1)
+    assert.equal(poll1.updated.length, 1)
+    assert.equal(poll1.unchanged.length, 0)
+
+    // Unchanged poll skips write
+    const poll2 = await service.pollWatchedSources(nowMs + 2000)
+    assert.equal(poll2.updated.length, 0)
+    assert.equal(poll2.unchanged.length, 1)
+
+    // Updated fixture triggers re-ingest
+    remoteBody += '\n\n## Replay Protection\nHMAC-SHA256 webhooks deduplicate body hashes.\n'
+    const poll3 = await service.pollWatchedSources(nowMs + 3000)
+    assert.equal(poll3.updated.length, 1)
+
+    // 3. Generate citations-backed research digest and persist to work-brain
+    const digest = await service.generateDigest({
+      topic: 'MCP & Harness Security',
+      query: 'work-brain Streamable HTTP bearer HMAC',
+      writePage: true,
+      slug: 'mcp-security-digest',
+      nowMs: nowMs + 4000,
+    })
+    assert.ok(digest.citationCount >= 1)
+    assert.ok(digest.citations.every(c => c.brain === 'work'))
+    assert.match(digest.markdown, /## Citations/)
+    assert.ok(digest.persistedPage)
+    assert.equal(digest.persistedPage?.brain, 'work')
+    assert.equal(digest.persistedPage?.slug, 'digests/mcp-security-digest')
+
+    // Verify private-brain remained completely untouched
+    const privateSlugs = dualBrain.readPage('private', 'research/harness-v3', 'owner')
+    assert.equal(privateSlugs, null)
+
+    // Verify ResearchPack tools work end-to-end
+    const pack = createResearchPack(service)
+    assert.equal(pack.id, 'research')
+    const watchTool = pack.tools.find(tool => tool.name === 'research_watch')!
+    const listed = await watchTool.execute(
+      { action: 'list' },
+      { owner: 'owner', store, clock, origin: 'owner_local' } as never,
+    ) as { ok: boolean; count: number }
+    assert.equal(listed.ok, true)
+    assert.equal(listed.count, 1)
+  })
+})

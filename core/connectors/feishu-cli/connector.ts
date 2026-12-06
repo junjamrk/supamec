@@ -82,11 +82,16 @@ export interface FeishuCliTransport {
   exactHistory(chatId: string, fromMs: number, toMs: number, page?: string): Promise<{ items: OfficialMessage[], next?: string, gaps?: Gap[] }>
 }
 
+const DEFAULT_POLL_INTERVAL_MS = 60_000
+const DEFAULT_INITIAL_HISTORY_MS = 14 * 24 * 60 * 60 * 1000
+
 export interface FeishuCliSourceConfig {
   tenant: string
   profile: string
   appId: string
   openId: string
+  pollIntervalMs?: number
+  initialHistoryMs?: number
   confirmedAliases?: ReadonlyMap<string, string>
   writer?: Pick<UserSessionConnector, 'write' | 'reconcile'>
 }
@@ -204,6 +209,9 @@ export function createFeishuCliTransport(profile: string, runner?: Runner): Feis
 
 export class FeishuCliSource implements UserSessionConnector {
   readonly archiveAccess = 'private' as const
+  readonly deliveryMode = 'poll' as const
+  readonly pollIntervalMs: number
+  readonly initialHistoryMs: number
   private config: z.infer<typeof sourceConfigSchema>
   private transport: FeishuCliTransport
   private writer?: Pick<UserSessionConnector, 'write' | 'reconcile'>
@@ -220,6 +228,12 @@ export class FeishuCliSource implements UserSessionConnector {
       appId: config.appId,
       openId: config.openId,
     })
+    this.pollIntervalMs = config.pollIntervalMs !== undefined && Number.isFinite(config.pollIntervalMs) && config.pollIntervalMs > 0
+      ? Math.floor(config.pollIntervalMs)
+      : DEFAULT_POLL_INTERVAL_MS
+    this.initialHistoryMs = config.initialHistoryMs !== undefined && Number.isFinite(config.initialHistoryMs) && config.initialHistoryMs > 0
+      ? Math.floor(config.initialHistoryMs)
+      : DEFAULT_INITIAL_HISTORY_MS
     this.transport = transport
     this.writer = config.writer
     if (config.confirmedAliases) {
@@ -456,6 +470,9 @@ function createLazyFeishuCliConnector(
 
   return {
     archiveAccess: 'private',
+    deliveryMode: 'poll',
+    pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
+    initialHistoryMs: DEFAULT_INITIAL_HISTORY_MS,
     async me() {
       const src = await ensureSource()
       return src.me()

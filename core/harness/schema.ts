@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { sendModes, type SendMode } from '../domain.ts'
 import type { RuntimeSensitivity, SandboxTier } from '../runtime/adapter.ts'
@@ -54,12 +55,29 @@ export const SPAWN_SOURCES = ['agent', 'owner_ui', 'system'] as const
 export type SpawnSource = (typeof SPAWN_SOURCES)[number]
 export const spawnSourceSchema = z.enum(SPAWN_SOURCES)
 
+export const ABORT_INTENTS = ['interrupt', 'kill', 'stop_run'] as const
+export type AbortIntent = (typeof ABORT_INTENTS)[number]
+export const abortIntentSchema = z.enum(ABORT_INTENTS)
+
+export const FORK_MODES = ['native', 'transcript_clone', 'summary_snapshot'] as const
+export type ForkMode = (typeof FORK_MODES)[number]
+export const forkModeSchema = z.enum(FORK_MODES)
+
+export const SESSION_KINDS = ['coordinator', 'worker', 'helper'] as const
+export type SessionKind = (typeof SESSION_KINDS)[number]
+export const sessionKindSchema = z.enum(SESSION_KINDS)
+
+export const DIFF_NOTE_STATUSES = ['pending', 'sent', 'resolved'] as const
+export type DiffNoteStatus = (typeof DIFF_NOTE_STATUSES)[number]
+export const diffNoteStatusSchema = z.enum(DIFF_NOTE_STATUSES)
+
 export const EXTERNAL_CLI_RUNTIMES: ReadonlySet<string> = new Set([
   'codex',
   'claude',
   'opencode',
   'acp',
   'pty',
+  'microvm',
 ])
 
 export const INTERNAL_RUNTIMES: ReadonlySet<string> = new Set([
@@ -270,6 +288,7 @@ export const harnessSessionSchema = z.object({
   parentSessionId: z.string().nullable(),
   depth: z.number().int().min(0),
   agentSpecId: z.string().nullable(),
+  kind: sessionKindSchema.optional(),
   runtimeId: z.string().min(1),
   model: z.string(),
   providerCeiling: providerCeilingSchema,
@@ -292,6 +311,14 @@ export const harnessSessionSchema = z.object({
   stopRequestedAt: z.number().int().nullable(),
   exitCode: z.number().int().nullable(),
   summary: z.string().nullable(),
+  abortIntent: abortIntentSchema.nullable().optional(),
+  hasLiveExec: z.boolean().optional(),
+  desiredModel: z.string().nullable().optional(),
+  appliedModel: z.string().nullable().optional(),
+  desiredPermission: z.string().nullable().optional(),
+  appliedPermission: z.string().nullable().optional(),
+  appliedEvidence: z.string().nullable().optional(),
+  forkMode: forkModeSchema.nullable().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 })
@@ -340,6 +367,36 @@ export const sharedTaskSchema = z.object({
 })
 export type SharedTask = z.infer<typeof sharedTaskSchema>
 
+export const boardMessageAckSchema = z.object({
+  msgId: z.string().min(1),
+  sessionId: z.string().min(1),
+  ackedAt: z.number().int(),
+})
+export type BoardMessageAck = z.infer<typeof boardMessageAckSchema>
+
+export const diffNoteSchema = z.object({
+  noteId: z.string().min(1),
+  runId: z.string().min(1),
+  sessionId: z.string().min(1),
+  worktreeId: z.string().min(1),
+  filePath: z.string().min(1),
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+  body: z.string(),
+  diffIdentity: z.string().min(1),
+  status: diffNoteStatusSchema,
+  createdAt: z.number().int(),
+  sentAt: z.number().int().nullable(),
+})
+export type DiffNote = z.infer<typeof diffNoteSchema>
+
+export const agentSpecBudgetSchema = z.object({
+  maxTokens: z.number().int().min(0).optional(),
+  maxTurns: z.number().int().min(1).optional(),
+  timeoutMs: z.number().int().min(1).optional(),
+}).passthrough()
+export type AgentSpecBudget = z.infer<typeof agentSpecBudgetSchema>
+
 export const agentSpecSchema = z.object({
   specId: z.string().min(1),
   owner: z.string().min(1),
@@ -351,6 +408,24 @@ export const agentSpecSchema = z.object({
   maxSensitivity: providerCeilingSchema,
   systemPrompt: z.string(),
   tools: z.array(z.string()),
+  avatar: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  command: z.string().nullable().optional(),
+  args: z.array(z.string()).optional(),
+  workspaceMode: workspaceModeSchema.optional(),
+  defaultCwd: z.string().nullable().optional(),
+  workspacePermission: z.string().optional(),
+  memoryScope: z.string().optional(),
+  sendMode: z.enum(sendModes).optional(),
+  budget: agentSpecBudgetSchema.nullable().optional(),
+  toolsDeny: z.array(z.string()).optional(),
+  mcpServers: z.array(z.unknown()).optional(),
+  skills: z.array(z.string()).optional(),
+  triggers: z.array(z.unknown()).optional(),
+  dailyCheckins: z.boolean().optional(),
+  contentSha256: z.string().nullable().optional(),
+  sourcePath: z.string().nullable().optional(),
+  deletedAt: z.number().int().nullable().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 })
@@ -589,6 +664,141 @@ export const durableRequestBootEpochMigration: Migration = {
   sql: 'ALTER TABLE durable_requests ADD COLUMN boot_epoch TEXT;',
 }
 
+const AGENT_SPEC_V3_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['avatar', 'TEXT'],
+  ['description', 'TEXT'],
+  ['command', 'TEXT'],
+  ['args_json', 'TEXT'],
+  ['workspace_mode', "TEXT NOT NULL DEFAULT 'inherit'"],
+  ['default_cwd', 'TEXT'],
+  ['workspace_permission', "TEXT NOT NULL DEFAULT 'ask'"],
+  ['memory_scope', "TEXT NOT NULL DEFAULT 'isolated'"],
+  ['send_mode', "TEXT NOT NULL DEFAULT 'default'"],
+  ['budget_json', 'TEXT'],
+  ['tools_deny_json', 'TEXT'],
+  ['mcp_servers_json', 'TEXT'],
+  ['skills_json', 'TEXT'],
+  ['triggers_json', 'TEXT'],
+  ['daily_checkins', 'INTEGER NOT NULL DEFAULT 0'],
+  ['content_sha256', 'TEXT'],
+  ['source_path', 'TEXT'],
+  ['deleted_at', 'INTEGER'],
+]
+
+const SESSIONS_V3_TABLE_SQL = `
+  CREATE TABLE sessions_v3 (
+    session_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    parent_session_id TEXT REFERENCES sessions(session_id),
+    depth INTEGER NOT NULL DEFAULT 0 CHECK (depth >= 0),
+    agent_spec_id TEXT REFERENCES agent_specs(spec_id) ON DELETE SET NULL,
+    kind TEXT NOT NULL DEFAULT 'worker' CHECK (kind IN ('coordinator','worker','helper')),
+    runtime_id TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    provider_ceiling TEXT NOT NULL DEFAULT 'normal' CHECK (provider_ceiling IN ('normal','l4','unknown')),
+    role TEXT NOT NULL,
+    workspace_mode TEXT NOT NULL DEFAULT 'inherit' CHECK (workspace_mode IN ('inherit','worktree','remote')),
+    cwd TEXT NOT NULL,
+    worktree_path TEXT,
+    sandbox_tier TEXT NOT NULL CHECK (sandbox_tier IN ('seatbelt_ro','seatbelt_rw','srt','microvm','ssh_remote')),
+    native_session_id TEXT,
+    boot_epoch TEXT NOT NULL,
+    pid INTEGER,
+    pgid INTEGER,
+    taint_tags_json TEXT NOT NULL DEFAULT '[]',
+    max_sensitivity TEXT NOT NULL DEFAULT 'normal' CHECK (max_sensitivity IN ('normal','l4','unknown')),
+    send_mode TEXT NOT NULL DEFAULT 'default' CHECK (send_mode IN ('strict','default','auto-60s','auto-silent')),
+    budget_tokens INTEGER NOT NULL DEFAULT 0 CHECK (budget_tokens >= 0),
+    used_tokens INTEGER NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
+    state TEXT NOT NULL CHECK (state IN ('running','waiting','blocked','stopped')),
+    blocked_reason TEXT,
+    stop_requested_at INTEGER,
+    exit_code INTEGER,
+    summary TEXT,
+    abort_intent TEXT CHECK (abort_intent IN ('interrupt','kill','stop_run')),
+    has_live_exec INTEGER NOT NULL DEFAULT 0 CHECK (has_live_exec IN (0,1)),
+    desired_model TEXT,
+    applied_model TEXT,
+    desired_permission TEXT,
+    applied_permission TEXT,
+    applied_evidence TEXT,
+    fork_mode TEXT CHECK (fork_mode IN ('native','transcript_clone','summary_snapshot')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`
+
+const HARNESS_V3_AUX_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS board_message_acks (
+    msg_id TEXT NOT NULL REFERENCES board_messages(msg_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    acked_at INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, session_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS diff_notes (
+    note_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    worktree_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    diff_identity TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','resolved')),
+    created_at INTEGER NOT NULL,
+    sent_at INTEGER
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS idx_diff_notes_session ON diff_notes(session_id, status);
+`
+
+export const HARNESS_V3_FIXES_SQL = `
+  ${AGENT_SPEC_V3_COLUMNS.map(([col, def]) => `ALTER TABLE agent_specs ADD COLUMN ${col} ${def};`).join('\n  ')}
+
+  ${SESSIONS_V3_TABLE_SQL}
+  INSERT INTO sessions_v3 (
+    session_id, run_id, parent_session_id, depth, agent_spec_id, kind,
+    runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
+    sandbox_tier, native_session_id, boot_epoch, pid, pgid,
+    taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+    state, blocked_reason, stop_requested_at, exit_code, summary,
+    abort_intent, has_live_exec, desired_model, applied_model,
+    desired_permission, applied_permission, applied_evidence, fork_mode,
+    created_at, updated_at
+  )
+  SELECT
+    session_id, run_id, parent_session_id, depth, agent_spec_id,
+    CASE
+      WHEN role = 'helper' THEN 'helper'
+      WHEN role = 'chief_coordinator' THEN 'coordinator'
+      ELSE 'worker'
+    END,
+    runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
+    sandbox_tier, native_session_id, boot_epoch, pid, pgid,
+    taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+    state, blocked_reason, stop_requested_at, exit_code, summary,
+    NULL, 0, NULLIF(model, ''), NULL,
+    NULL, NULL, NULL, NULL,
+    created_at, updated_at
+  FROM sessions;
+  DROP TABLE sessions;
+  ALTER TABLE sessions_v3 RENAME TO sessions;
+  CREATE INDEX IF NOT EXISTS harness_sessions_run_state ON sessions(run_id, state, depth);
+  CREATE INDEX IF NOT EXISTS harness_sessions_parent ON sessions(parent_session_id);
+  CREATE INDEX IF NOT EXISTS harness_sessions_state_global ON sessions(state);
+  CREATE INDEX IF NOT EXISTS harness_sessions_live_exec ON sessions(state, has_live_exec);
+
+  ${HARNESS_V3_AUX_TABLES_SQL}
+`
+
+export const harnessV3FixesMigration: Migration = {
+  id: '033-harness-v3-fixes',
+  dependsOn: ['032-durable-request-boot-epoch'],
+  disableForeignKeys: true,
+  sql: HARNESS_V3_FIXES_SQL,
+}
+
 function ensureDurableRequestBootEpochColumn(db: { exec(sql: string): unknown }): void {
   try {
     db.exec('ALTER TABLE durable_requests ADD COLUMN boot_epoch TEXT;')
@@ -600,13 +810,120 @@ function ensureDurableRequestBootEpochColumn(db: { exec(sql: string): unknown })
   }
 }
 
+export function ensureHarnessV3Schema(db: DatabaseSync | { exec(sql: string): unknown }): void {
+  if (!('prepare' in db && typeof db.prepare === 'function')) {
+    for (const [col, def] of AGENT_SPEC_V3_COLUMNS) {
+      try {
+        db.exec(`ALTER TABLE agent_specs ADD COLUMN ${col} ${def};`)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        if (!/duplicate column name/iu.test(msg)) throw error
+      }
+    }
+    db.exec(HARNESS_V3_AUX_TABLES_SQL)
+    return
+  }
+
+  const sqliteDb = db as DatabaseSync
+  const existingSpecCols = new Set(
+    sqliteDb.prepare('PRAGMA table_info(agent_specs)').all().map((r) => String(r.name)),
+  )
+  for (const [col, def] of AGENT_SPEC_V3_COLUMNS) {
+    if (!existingSpecCols.has(col)) {
+      sqliteDb.exec(`ALTER TABLE agent_specs ADD COLUMN ${col} ${def};`)
+    }
+  }
+
+  const sessionCols = new Set(
+    sqliteDb.prepare('PRAGMA table_info(sessions)').all().map((r) => String(r.name)),
+  )
+  const sessionsTableRow = sqliteDb
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'")
+    .get() as { sql?: string } | undefined
+  const sessionsSql = String(sessionsTableRow?.sql ?? '')
+  const needsSessionRebuild =
+    !sessionCols.has('abort_intent') ||
+    !sessionCols.has('has_live_exec') ||
+    !sessionCols.has('kind') ||
+    !/ON\s+DELETE\s+SET\s+NULL/iu.test(sessionsSql)
+
+  if (needsSessionRebuild) {
+    const colExpr = (col: string, fallback: string) => (sessionCols.has(col) ? col : fallback)
+    const rebuildSql = `
+      ${SESSIONS_V3_TABLE_SQL}
+      INSERT INTO sessions_v3 (
+        session_id, run_id, parent_session_id, depth, agent_spec_id, kind,
+        runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
+        sandbox_tier, native_session_id, boot_epoch, pid, pgid,
+        taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+        state, blocked_reason, stop_requested_at, exit_code, summary,
+        abort_intent, has_live_exec, desired_model, applied_model,
+        desired_permission, applied_permission, applied_evidence, fork_mode,
+        created_at, updated_at
+      )
+      SELECT
+        session_id, run_id, parent_session_id, depth, agent_spec_id,
+        ${colExpr('kind', "CASE WHEN role = 'helper' THEN 'helper' WHEN role = 'chief_coordinator' THEN 'coordinator' ELSE 'worker' END")},
+        runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
+        sandbox_tier, native_session_id, boot_epoch, pid, pgid,
+        taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+        state, blocked_reason, stop_requested_at, exit_code, summary,
+        ${colExpr('abort_intent', 'NULL')},
+        ${colExpr('has_live_exec', '0')},
+        ${colExpr('desired_model', "NULLIF(model, '')")},
+        ${colExpr('applied_model', 'NULL')},
+        ${colExpr('desired_permission', 'NULL')},
+        ${colExpr('applied_permission', 'NULL')},
+        ${colExpr('applied_evidence', 'NULL')},
+        ${colExpr('fork_mode', 'NULL')},
+        created_at, updated_at
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_v3 RENAME TO sessions;
+      CREATE INDEX IF NOT EXISTS harness_sessions_run_state ON sessions(run_id, state, depth);
+      CREATE INDEX IF NOT EXISTS harness_sessions_parent ON sessions(parent_session_id);
+      CREATE INDEX IF NOT EXISTS harness_sessions_state_global ON sessions(state);
+      CREATE INDEX IF NOT EXISTS harness_sessions_live_exec ON sessions(state, has_live_exec);
+    `
+
+    const fkWasOn = Number(sqliteDb.prepare('PRAGMA foreign_keys').get()?.foreign_keys) === 1
+    const inTx = sqliteDb.isTransaction
+    if (!inTx && fkWasOn) {
+      sqliteDb.exec('PRAGMA foreign_keys=OFF')
+    }
+    try {
+      if (!inTx) sqliteDb.exec('BEGIN IMMEDIATE')
+      try {
+        sqliteDb.exec(rebuildSql)
+        const violations = sqliteDb.prepare('PRAGMA foreign_key_check').all()
+        if (violations.length > 0) {
+          throw new Error(`Foreign key check failed during ensureHarnessV3Schema: ${JSON.stringify(violations[0])}`)
+        }
+        if (!inTx) sqliteDb.exec('COMMIT')
+      } catch (err) {
+        if (!inTx) sqliteDb.exec('ROLLBACK')
+        throw err
+      }
+    } finally {
+      if (!inTx && fkWasOn) {
+        sqliteDb.exec('PRAGMA foreign_keys=ON')
+      }
+    }
+  } else {
+    sqliteDb.exec('CREATE INDEX IF NOT EXISTS harness_sessions_live_exec ON sessions(state, has_live_exec);')
+  }
+
+  sqliteDb.exec(HARNESS_V3_AUX_TABLES_SQL)
+}
+
 export function ensureDurableAgentLoopSchema(db: { exec(sql: string): unknown }): void {
   db.exec(DURABLE_AGENT_LOOP_SQL)
   ensureDurableRequestBootEpochColumn(db)
 }
 
-export function ensureDynamicHarnessSchema(db: { exec(sql: string): unknown }): void {
+export function ensureDynamicHarnessSchema(db: DatabaseSync | { exec(sql: string): unknown }): void {
   db.exec(DYNAMIC_HARNESS_SQL)
   db.exec(DURABLE_AGENT_LOOP_SQL)
   ensureDurableRequestBootEpochColumn(db)
+  ensureHarnessV3Schema(db)
 }

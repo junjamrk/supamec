@@ -1,21 +1,36 @@
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join, relative } from 'node:path'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import {
   CallToolRequestSchema,
   ErrorCode,
+  ListResourcesRequestSchema,
   ListToolsRequestSchema,
   McpError,
+  ReadResourceRequestSchema,
+  type Resource,
 } from '@modelcontextprotocol/sdk/types.js'
+import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { Capabilities } from '../capabilities.ts'
 import {
   createChiefTools,
+  createExtendedChiefTools,
   type ChiefToolContext,
   type McpShapeTool,
+  type MemoryRouterPort,
   type SensitivityLevel,
+  type SkillLoaderPort,
 } from '../chief/tools.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { Ref } from '../domain.ts'
+import type { HarnessEngine } from '../harness/engine.ts'
+import { isSensitivityPermitted, sensitivityFromTaintTags } from '../harness/schema.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../knowledge/trust.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -99,6 +114,11 @@ export interface CoreMcpServerOptions {
   /** Provenance origin stamped onto tool calls. Defaults to `'agent_inferred'`. */
   origin?: MemoryOrigin
   dualBrain?: DualBrainKB
+  memoryRouter?: MemoryRouterPort
+  harness?: HarnessEngine
+  skillLoader?: SkillLoaderPort
+  /** When true (or when `harness` is provided and `tools` is omitted), expose extended controlled tools. */
+  extendedTools?: boolean
   memoryCitations?: readonly MemoryCitationLike[]
   onMemoryCitation?: (citation: MemoryCitation) => void
   getCitedMemoryTrustTags?: () => readonly TrustTag[]
@@ -131,8 +151,140 @@ function toMcpToolSchema(tool: McpShapeTool): {
   }
 }
 
+export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
+  const base = createChiefTools()
+  const extended = createExtendedChiefTools()
+  const byName = new Map(extended.map(t => [t.name, t]))
+
+  const harnessStatusSchema = z.object({
+    runId: z.string().trim().min(1).optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+  }).strict()
+
+  const harnessStatus: McpShapeTool<z.infer<typeof harnessStatusSchema>> = {
+    name: 'harness_status',
+    description: 'Inspect Harness runs, session states, and shared task DAG progress (read-only).',
+    inputSchema: harnessStatusSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      const harnessStore = ctx.harness?.store ?? ctx.store.harness
+      if (input.runId) {
+        const run = harnessStore.getRun(input.runId)
+        if (!run || run.owner !== ctx.owner) {
+          return { ok: false, found: false, error: `Run not found: ${input.runId}` }
+        }
+        const sessions = harnessStore.listSessions({ runId: run.runId }).map(s => ({
+          sessionId: s.sessionId,
+          role: s.role,
+          runtimeId: s.runtimeId,
+          model: s.model,
+          state: s.state,
+          blockedReason: s.blockedReason,
+          summary: s.summary,
+          usedTokens: s.usedTokens,
+        }))
+        const tasks = harnessStore.listTasks(run.runId)
+        return { ok: true, found: true, run, sessions, tasks }
+      }
+      const runs = harnessStore.listRuns({ owner: ctx.owner, limit: input.limit ?? 20 })
+      return {
+        ok: true,
+        count: runs.length,
+        runs: runs.map(r => ({
+          runId: r.runId,
+          title: r.title,
+          state: r.state,
+          outboxFrozen: r.outboxFrozen,
+          sessions: harnessStore.listSessions({ runId: r.runId }).length,
+          tasks: harnessStore.listTasks(r.runId).length,
+        })),
+      }
+    },
+  }
+
+  const capsListSchema = z.object({}).strict()
+  const capsList: McpShapeTool<z.infer<typeof capsListSchema>> = {
+    name: 'caps_list',
+    description: 'List shared non-private SoR capabilities and last run statuses on this host (read-only).',
+    inputSchema: capsListSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(_input, ctx) {
+      if (!ctx.caps) {
+        return { ok: true, configured: false, capabilities: [] }
+      }
+      const statuses = ctx.caps.status()
+      return { ok: true, configured: true, count: statuses.length, capabilities: statuses }
+    },
+  }
+
+  const ledgerSummarySchema = z.object({
+    project: z.string().trim().min(1).optional(),
+  }).strict()
+  const ledgerSummary: McpShapeTool<z.infer<typeof ledgerSummarySchema>> = {
+    name: 'ledger_summary',
+    description: 'Return sensitivity-filtered semantic obligation counts across interrupt/pending_me/waiting_other/brief (read-only).',
+    inputSchema: ledgerSummarySchema,
+    readOnly: true,
+    replay: 'safe',
+    async execute(input, ctx) {
+      const listObs = base.find(t => t.name === 'list_obligations')!
+      const res = await listObs.execute(
+        { disposition: 'all', ...(input.project ? { project: input.project } : {}), limit: 10 },
+        ctx,
+      ) as { asOf: string; counts: Record<string, number> }
+      return {
+        ok: true,
+        asOf: res.asOf,
+        counts: res.counts,
+      }
+    },
+  }
+
+  const selected: McpShapeTool[] = [...base]
+  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board']) {
+    const tool = byName.get(name)
+    if (tool) selected.push(tool)
+  }
+  selected.push(
+    harnessStatus as McpShapeTool,
+    capsList as McpShapeTool,
+    ledgerSummary as McpShapeTool,
+  )
+  return selected
+}
+
+function collectMarkdownSlugs(dir: string): string[] {
+  if (!existsSync(dir)) return []
+  const slugs: string[] = []
+  const walk = (current: string) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'index') continue
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        const rel = relative(dir, full).replace(/\\/g, '/')
+        if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md') continue
+        slugs.push(rel.replace(/\.md$/iu, ''))
+      }
+    }
+  }
+  walk(dir)
+  return slugs.sort()
+}
+
+function isResourceSensitivityAllowed(
+  itemSensitivity: SensitivityLevel,
+  maxSensitivity: SensitivityLevel = 'normal',
+): boolean {
+  return isSensitivityPermitted(itemSensitivity, maxSensitivity)
+}
+
 export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServerHandle {
-  const tools = options.tools ?? createChiefTools()
+  const useExtended = options.extendedTools ?? Boolean(options.harness)
+  const tools = options.tools ?? (useExtended ? createCoreExtendedMcpTools() : createChiefTools())
   const toolMap = new Map<string, McpShapeTool>(tools.map(t => [t.name, t]))
   const sessionCitedTrustTags = new Set<TrustTag>()
 
@@ -151,6 +303,9 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     ...(options.entitySensitivity ? { entitySensitivity: options.entitySensitivity } : {}),
     ...(options.excludedStreams ? { excludedStreams: options.excludedStreams } : {}),
     ...(options.dualBrain ? { dualBrain: options.dualBrain } : {}),
+    ...(options.memoryRouter ? { memoryRouter: options.memoryRouter } : {}),
+    ...(options.harness ? { harness: options.harness } : {}),
+    ...(options.skillLoader ? { skillLoader: options.skillLoader } : {}),
     ...(options.memoryCitations ? { memoryCitations: options.memoryCitations } : {}),
     onMemoryCitation: (citation) => {
       sessionCitedTrustTags.add(citation.trustTag)
@@ -175,6 +330,9 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     {
       capabilities: {
         tools: {
+          listChanged: false,
+        },
+        resources: {
           listChanged: false,
         },
       },
@@ -239,11 +397,545 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     }
   })
 
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    const resources: Resource[] = []
+    const maxSens = context.maxSensitivity ?? 'normal'
+    const isOwnerL4 = context.origin === 'owner_local' && maxSens === 'l4'
+
+    if (context.dualBrain) {
+      for (const slug of collectMarkdownSlugs(context.dualBrain.workBrainDir)) {
+        resources.push({
+          uri: `kb://work/${slug}`,
+          name: `work:${slug}`,
+          description: `Work Brain knowledge page (${slug})`,
+          mimeType: 'text/markdown',
+        })
+      }
+      if (isOwnerL4) {
+        for (const slug of collectMarkdownSlugs(context.dualBrain.privateBrainDir)) {
+          resources.push({
+            uri: `kb://private/${slug}`,
+            name: `private:${slug}`,
+            description: `Private Brain knowledge page (${slug})`,
+            mimeType: 'text/markdown',
+          })
+        }
+      }
+    }
+
+    const harnessStore = context.harness?.store ?? context.store.harness
+    try {
+      const runs = harnessStore.listRuns({ owner: context.owner, limit: 25 })
+      for (const run of runs) {
+        resources.push({
+          uri: `harness://runs/${run.runId}`,
+          name: `run:${run.runId}`,
+          description: `${run.title} (${run.state})`,
+          mimeType: 'application/json',
+        })
+      }
+    } catch {
+      // Harness tables may not be initialized in minimal test stores.
+    }
+
+    return { resources }
+  })
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri
+    const maxSens = context.maxSensitivity ?? 'normal'
+
+    if (uri.startsWith('kb://')) {
+      if (!context.dualBrain) {
+        throw new McpError(ErrorCode.InvalidRequest, 'DualBrainKB is not configured on this MCP server')
+      }
+      const match = /^kb:\/\/(work|private)\/(.+)$/u.exec(uri)
+      if (!match) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid kb:// resource URI: ${uri}`)
+      }
+      const brain = match[1] as 'work' | 'private'
+      const slug = match[2]!
+      const caller = context.origin === 'owner_local' ? 'owner' : 'external'
+      if (brain === 'private' && (caller !== 'owner' || maxSens !== 'l4')) {
+        throw new McpError(ErrorCode.InvalidRequest, 'Access to kb://private/... is blocked by sensitivity ceiling')
+      }
+      const page = context.dualBrain.readPage(brain, slug, caller)
+      if (!page) {
+        throw new McpError(ErrorCode.InvalidRequest, `KB page not found: ${uri}`)
+      }
+      if (!isResourceSensitivityAllowed(page.sensitivity, maxSens)) {
+        throw new McpError(ErrorCode.InvalidRequest, `KB page ${uri} exceeds maxSensitivity=${maxSens}`)
+      }
+      context.onMemoryCitation?.({
+        brain,
+        slug: page.slug,
+        sourceRef: page.sourceRef,
+        sensitivity: page.sensitivity,
+        trustTag: page.trustTag,
+      })
+      context.onCitation?.(`${brain}:${page.slug}`)
+      const markdown = [
+        `# ${page.title}`,
+        '',
+        `> brain: ${page.brain} | trust_tag: ${page.trustTag} | sensitivity: ${page.sensitivity}`,
+        '',
+        page.compiledTruth,
+        ...(page.timeline ? ['', '<!-- timeline -->', page.timeline] : []),
+      ].join('\n')
+      return {
+        contents: [{
+          uri,
+          mimeType: 'text/markdown',
+          text: markdown,
+        }],
+      }
+    }
+
+    if (uri.startsWith('harness://runs/')) {
+      const runId = uri.slice('harness://runs/'.length).trim()
+      if (!runId) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid harness:// resource URI: ${uri}`)
+      }
+      const harnessStore = context.harness?.store ?? context.store.harness
+      const run = harnessStore.getRun(runId)
+      if (!run || run.owner !== context.owner) {
+        throw new McpError(ErrorCode.InvalidRequest, `Harness run not found: ${runId}`)
+      }
+      const sessions = harnessStore.listSessions({ runId: run.runId })
+      const tasks = harnessStore.listTasks(run.runId)
+      const boardMessages = harnessStore.readBoardMessages(run.runId, { limit: 50 }).filter(m => {
+        const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
+        return isResourceSensitivityAllowed(msgSens, maxSens)
+      })
+      return {
+        contents: [{
+          uri,
+          mimeType: 'application/json',
+          text: JSON.stringify({ run, sessions, tasks, boardMessages }, null, 2),
+        }],
+      }
+    }
+
+    throw new McpError(ErrorCode.InvalidParams, `Unsupported resource URI: ${uri}`)
+  })
+
   return {
     server,
     tools,
     context,
     connect: transport => server.connect(transport),
     close: () => server.close(),
+  }
+}
+
+export interface CoreMcpHttpHandlerOptions extends CoreMcpServerOptions {
+  /** Session-scoped bearer token. Auto-generated with CSPRNG if omitted. */
+  token?: string
+  /** Allow non-loopback remoteAddress (default false: loopback only). */
+  allowNonLoopback?: boolean
+  /** Return JSON response instead of SSE when possible (default true for low-overhead loopback RPC). */
+  enableJsonResponse?: boolean
+  /** Disable stateful sessions if explicitly set to `undefined`; defaults to `() => randomUUID()`. */
+  sessionIdGenerator?: (() => string) | undefined
+}
+
+export interface CoreMcpHttpHandler {
+  readonly token: string
+  handler(req: IncomingMessage, res: ServerResponse, parsedBody?: unknown): Promise<void>
+  handleWebRequest(req: Request): Promise<Response>
+  activeSessionCount(): number
+  close(): Promise<void>
+}
+
+function safeTokenMatch(actual: string | null | undefined, expected: string): boolean {
+  if (!actual) return false
+  const a = Buffer.from(actual, 'utf8')
+  const b = Buffer.from(expected, 'utf8')
+  if (a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
+function extractBearerOrHeaderToken(
+  authHeader: string | string[] | undefined,
+  mcpTokenHeader: string | string[] | undefined,
+): string | null {
+  const rawAuth = Array.isArray(authHeader) ? authHeader[0] : authHeader
+  if (typeof rawAuth === 'string') {
+    const m = /^Bearer\s+(.+)$/iu.exec(rawAuth.trim())
+    if (m?.[1]) return m[1].trim()
+  }
+  const rawMcp = Array.isArray(mcpTokenHeader) ? mcpTokenHeader[0] : mcpTokenHeader
+  if (typeof rawMcp === 'string' && rawMcp.trim()) {
+    return rawMcp.trim()
+  }
+  return null
+}
+
+function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return true
+  return (
+    remoteAddress === '127.0.0.1'
+    || remoteAddress === '::1'
+    || remoteAddress === '::ffff:127.0.0.1'
+  )
+}
+
+/**
+ * Creates a Streamable HTTP loopback handler factory for Core MCP Server (`createCoreMcpServer`),
+ * supporting both Node.js `http.Server` (`handler(req, res)`) and Web Standard `Request`/`Response` (`handleWebRequest(req)`).
+ */
+export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): CoreMcpHttpHandler {
+  const token = options.token?.trim() || randomBytes(24).toString('hex')
+  const allowNonLoopback = options.allowNonLoopback === true
+  const enableJsonResponse = options.enableJsonResponse ?? true
+  const hasExplicitGen = Object.hasOwn(options, 'sessionIdGenerator')
+  const sessionIdGenerator = hasExplicitGen ? options.sessionIdGenerator : (() => randomUUID())
+
+  interface NodeSession {
+    transport: StreamableHTTPServerTransport
+    mcp: CoreMcpServerHandle
+  }
+  interface WebSession {
+    transport: WebStandardStreamableHTTPServerTransport
+    mcp: CoreMcpServerHandle
+  }
+
+  const nodeSessions = new Map<string, NodeSession>()
+  const webSessions = new Map<string, WebSession>()
+  let closed = false
+
+  const cleanupNodeSession = async (sessionId: string) => {
+    const entry = nodeSessions.get(sessionId)
+    if (!entry) return
+    nodeSessions.delete(sessionId)
+    try {
+      await entry.mcp.close()
+    } catch {
+      // ignore
+    }
+  }
+
+  const cleanupWebSession = async (sessionId: string) => {
+    const entry = webSessions.get(sessionId)
+    if (!entry) return
+    webSessions.delete(sessionId)
+    try {
+      await entry.mcp.close()
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    token,
+    activeSessionCount() {
+      return nodeSessions.size + webSessions.size
+    },
+    async handler(req, res, parsedBody) {
+      if (closed) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'MCP HTTP server closed' }))
+        return
+      }
+      if (!allowNonLoopback && !isLoopbackAddress(req.socket?.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Loopback address required' }))
+        return
+      }
+      const presented = extractBearerOrHeaderToken(req.headers.authorization, req.headers['x-aiu-mcp-token'])
+      if (!safeTokenMatch(presented, token)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Unauthorized MCP session token' }))
+        return
+      }
+
+      const rawSessionId = req.headers['mcp-session-id']
+      const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId
+
+      if (sessionId && nodeSessions.has(sessionId)) {
+        const existing = nodeSessions.get(sessionId)!
+        await existing.transport.handleRequest(req, res, parsedBody)
+        return
+      }
+
+      if (!sessionIdGenerator) {
+        const mcp = createCoreMcpServer(options)
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse,
+        })
+        await mcp.connect(transport)
+        try {
+          await transport.handleRequest(req, res, parsedBody)
+        } finally {
+          await mcp.close()
+        }
+        return
+      }
+
+      const mcp = createCoreMcpServer(options)
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator,
+        enableJsonResponse,
+        onsessioninitialized: (sid) => {
+          nodeSessions.set(sid, { transport, mcp })
+        },
+        onsessionclosed: (sid) => {
+          void cleanupNodeSession(sid)
+        },
+      })
+      transport.onclose = () => {
+        if (transport.sessionId) {
+          void cleanupNodeSession(transport.sessionId)
+        }
+      }
+      await mcp.connect(transport)
+      await transport.handleRequest(req, res, parsedBody)
+    },
+
+    async handleWebRequest(req: Request): Promise<Response> {
+      if (closed) {
+        return new Response(JSON.stringify({ error: 'MCP HTTP server closed' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      const presented = extractBearerOrHeaderToken(
+        req.headers.get('authorization') ?? undefined,
+        req.headers.get('x-aiu-mcp-token') ?? undefined,
+      )
+      if (!safeTokenMatch(presented, token)) {
+        return new Response(JSON.stringify({ error: 'Unauthorized MCP session token' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      const sessionId = req.headers.get('mcp-session-id') ?? undefined
+      if (sessionId && webSessions.has(sessionId)) {
+        return webSessions.get(sessionId)!.transport.handleRequest(req)
+      }
+
+      if (!sessionIdGenerator) {
+        const mcp = createCoreMcpServer(options)
+        const transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse,
+        })
+        await mcp.connect(transport)
+        try {
+          return await transport.handleRequest(req)
+        } finally {
+          await mcp.close()
+        }
+      }
+
+      const mcp = createCoreMcpServer(options)
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator,
+        enableJsonResponse,
+        onsessioninitialized: (sid) => {
+          webSessions.set(sid, { transport, mcp })
+        },
+        onsessionclosed: (sid) => {
+          void cleanupWebSession(sid)
+        },
+      })
+      transport.onclose = () => {
+        if (transport.sessionId) {
+          void cleanupWebSession(transport.sessionId)
+        }
+      }
+      await mcp.connect(transport)
+      return transport.handleRequest(req)
+    },
+
+    async close() {
+      if (closed) return
+      closed = true
+      await Promise.all([
+        ...[...nodeSessions.keys()].map(id => cleanupNodeSession(id)),
+        ...[...webSessions.keys()].map(id => cleanupWebSession(id)),
+      ])
+    },
+  }
+}
+
+export type ExternalCliTarget = 'codex' | 'claude' | 'acp'
+
+export interface ExternalCliMcpMountOptions {
+  targetCli: ExternalCliTarget
+  transport?: 'streamable-http' | 'stdio'
+  serverName?: string
+  url?: string
+  token?: string
+  dbPath?: string
+  owner?: string
+  brainsDir?: string
+  configPath?: string
+  maxSensitivity?: 'normal' | 'unknown'
+  extendedTools?: boolean
+  stdioEntrypoint?: string
+  baseEnv?: NodeJS.ProcessEnv
+}
+
+export interface ExternalCliMcpMountConfig {
+  cli: ExternalCliTarget
+  transport: 'streamable-http' | 'stdio'
+  serverName: string
+  token: string
+  maxSensitivity: 'normal' | 'unknown'
+  cliArgs: string[]
+  mcpConfigJson?: string
+  acpMcpServers?: Array<Record<string, unknown>>
+  env: Record<string, string>
+}
+
+/**
+ * Generates auto-mount MCP configuration for external CLI adapters (`codex`, `claude`, `acp`)
+ * with a session-scoped token and sanitized environment (never passing `l4` sensitivity or host secrets).
+ */
+export function createExternalCliMcpMountConfig(
+  options: ExternalCliMcpMountOptions,
+): ExternalCliMcpMountConfig {
+  const serverName = options.serverName?.trim() || MCP_SERVER_NAME
+  const token = options.token?.trim() || randomBytes(24).toString('hex')
+  const maxSensitivity: 'normal' | 'unknown' = options.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
+  const transport = options.transport ?? (options.url ? 'streamable-http' : 'stdio')
+
+  if (transport === 'streamable-http' && !options.url) {
+    throw new Error('createExternalCliMcpMountConfig requires url when transport is streamable-http')
+  }
+
+  const sanitizedEnv = createSanitizedMcpEnv({ baseEnv: options.baseEnv })
+  const tokenEnvVar = 'AIU_MCP_SESSION_TOKEN'
+
+  if (transport === 'streamable-http') {
+    const url = options.url!
+    if (options.targetCli === 'codex') {
+      return {
+        cli: 'codex',
+        transport,
+        serverName,
+        token,
+        maxSensitivity,
+        cliArgs: [
+          '-c',
+          `mcp_servers.${serverName}.url=${JSON.stringify(url)}`,
+          '-c',
+          `mcp_servers.${serverName}.bearer_token_env_var=${JSON.stringify(tokenEnvVar)}`,
+        ],
+        env: { ...sanitizedEnv, [tokenEnvVar]: token },
+      }
+    }
+    if (options.targetCli === 'claude') {
+      const mcpConfigJson = JSON.stringify({
+        mcpServers: {
+          [serverName]: {
+            type: 'http',
+            url,
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          },
+        },
+      })
+      return {
+        cli: 'claude',
+        transport,
+        serverName,
+        token,
+        maxSensitivity,
+        cliArgs: ['--mcp-config', mcpConfigJson],
+        mcpConfigJson,
+        env: sanitizedEnv,
+      }
+    }
+    return {
+      cli: 'acp',
+      transport,
+      serverName,
+      token,
+      maxSensitivity,
+      cliArgs: [],
+      acpMcpServers: [
+        {
+          name: serverName,
+          type: 'http',
+          url,
+          headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
+        },
+      ],
+      env: sanitizedEnv,
+    }
+  }
+
+  const stdioEntrypoint = options.stdioEntrypoint ?? join(process.cwd(), 'core', 'mcp', 'stdio.ts')
+  const stdioArgs: string[] = [
+    stdioEntrypoint,
+    '--sensitivity',
+    maxSensitivity,
+    ...(options.dbPath ? ['--db', options.dbPath] : []),
+    ...(options.owner ? ['--owner', options.owner] : []),
+    ...(options.brainsDir ? ['--brains-dir', options.brainsDir] : []),
+    ...(options.configPath ? ['--config', options.configPath] : []),
+    ...(options.extendedTools ? ['--extended'] : []),
+  ]
+
+  if (options.targetCli === 'codex') {
+    return {
+      cli: 'codex',
+      transport: 'stdio',
+      serverName,
+      token,
+      maxSensitivity,
+      cliArgs: [
+        '-c',
+        `mcp_servers.${serverName}.command=${JSON.stringify(process.execPath)}`,
+        '-c',
+        `mcp_servers.${serverName}.args=${JSON.stringify(stdioArgs)}`,
+      ],
+      env: sanitizedEnv,
+    }
+  }
+
+  if (options.targetCli === 'claude') {
+    const mcpConfigJson = JSON.stringify({
+      mcpServers: {
+        [serverName]: {
+          command: process.execPath,
+          args: stdioArgs,
+          env: sanitizedEnv,
+        },
+      },
+    })
+    return {
+      cli: 'claude',
+      transport: 'stdio',
+      serverName,
+      token,
+      maxSensitivity,
+      cliArgs: ['--mcp-config', mcpConfigJson],
+      mcpConfigJson,
+      env: sanitizedEnv,
+    }
+  }
+
+  return {
+    cli: 'acp',
+    transport: 'stdio',
+    serverName,
+    token,
+    maxSensitivity,
+    cliArgs: [],
+    acpMcpServers: [
+      {
+        name: serverName,
+        command: process.execPath,
+        args: stdioArgs,
+        env: Object.entries(sanitizedEnv).map(([name, value]) => ({ name, value })),
+      },
+    ],
+    env: sanitizedEnv,
   }
 }

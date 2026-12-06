@@ -25,6 +25,8 @@ export type WriteResult = z.infer<typeof writeResultSchema>
 export class WatchCursorExpired extends Error {}
 export interface UserSessionConnector {
   readonly archiveAccess?: 'private'
+  readonly deliveryMode?: 'push' | 'poll'
+  readonly pollIntervalMs?: number
   readonly initialHistoryMs?: number
   readonly watchResume?: 'history'
   me(): Promise<{ owner: Ref, grantVersion: string }>
@@ -66,7 +68,7 @@ export interface Capability {
   legacyConclusionEn?(value:string):string | undefined
   responsibility?(item: Observation): ResponsibilityFact | null
   descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
-    evidence?: EvidenceContract[] }
+    evidence?: EvidenceContract[], aclScope?: 'shared' | 'owner', schedulable?: boolean }
   authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
   /** One live object read, bracketed by source-side principal and grant checks. */
   getAuthorized?(subject: EvidenceSubject): Promise<{observation:Observation,grant:BusinessGrant}>
@@ -88,4 +90,59 @@ export interface ModelRequest<T> {
 export interface ModelPort {
   readonly model:string
   generate<T>(request:ModelRequest<T>):Promise<T>
+}
+
+export interface ToolDefinitionSpec {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+}
+
+export interface ToolCallItem {
+  callId: string
+  name: string
+  argumentsJson: string
+}
+
+export type ChatTurnMessage =
+  | { role: 'user', content: string }
+  | { role: 'assistant', content: string, toolCalls?: ToolCallItem[] }
+  | { role: 'tool', callId: string, name: string, output: string }
+
+export interface ChatTurnRequest {
+  instructions: string
+  messages: readonly ChatTurnMessage[]
+  tools: readonly ToolDefinitionSpec[]
+  sensitivity: 'normal' | 'l4' | 'unknown'
+  timeoutMs?: number
+  model?: string
+}
+
+export interface ChatTurnUsage {
+  inputTokens: number
+  cachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+}
+
+export interface ChatTurnResponse {
+  text: string
+  toolCalls: ToolCallItem[]
+  usage: ChatTurnUsage
+  model: string
+  latencyMs: number
+}
+
+export type StreamChunk =
+  | { type: 'text_delta', delta: string }
+  | { type: 'reasoning_delta', delta: string }
+  | { type: 'tool_call', call: ToolCallItem }
+  | { type: 'tool_result', callId: string, name: string, output: string, isError?: boolean }
+  | { type: 'usage', usage: ChatTurnUsage }
+  | { type: 'done', response?: ChatTurnResponse }
+
+export interface ChatModelPort {
+  readonly model: string
+  turn(request: ChatTurnRequest): Promise<ChatTurnResponse>
+  streamTurn?(request: ChatTurnRequest): AsyncIterable<StreamChunk>
 }

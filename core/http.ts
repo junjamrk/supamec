@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { ChatWorker } from './derive/chat-worker.ts'
 import { PersonalLedger } from './personal-ledger.ts'
@@ -16,7 +17,26 @@ import type { Clock } from './clock.ts'
 import { MessageContextAPI } from './message-context-api.ts'
 import type { CardSource } from './watch/card-source.ts'
 import { InboxEvents } from './notifications/events.ts'
+import { verifySessionToken } from './security/session-token.ts'
 import { handleSuperAgentRoute, type SuperAgentApiDeps } from './super-agent-api.ts'
+
+function extractHttpToken(req: IncomingMessage): string | undefined {
+  const direct = req.headers['x-aiu-token']
+  if (typeof direct === 'string' && direct.trim()) return direct.trim()
+  if (Array.isArray(direct) && direct[0]?.trim()) return direct[0].trim()
+  const auth = req.headers.authorization
+  const authStr = typeof auth === 'string' ? auth.trim() : undefined
+  if (authStr && /^bearer\s+/i.test(authStr)) {
+    return authStr.replace(/^bearer\s+/i, '').trim()
+  }
+  return undefined
+}
+
+function timingSafeTokenEqual(received: string | undefined, expected: string | undefined): boolean {
+  if (!received || !expected) return false
+  const digest = (s: string) => createHash('sha256').update(s, 'utf8').digest()
+  return timingSafeEqual(digest(received), digest(expected))
+}
 
 class BadRequest extends Error {}
 function decode(part: string) {
@@ -52,10 +72,37 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const path = url.pathname.split('/').map(decode)
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
+    const expectedOwnerToken = superDeps.authToken ?? personal?.token
+    const requestToken = extractHttpToken(req)
+    const ownerTokenMatched = timingSafeTokenEqual(requestToken, expectedOwnerToken)
+    if (ownerTokenMatched && expectedOwnerToken && req.headers['x-aiu-token'] === undefined) {
+      req.headers['x-aiu-token'] = expectedOwnerToken
+    }
+    const isHealth = req.method === 'GET' && url.pathname === '/api/health'
+    const isWebhook = req.method === 'POST' && path[2] === 'webhooks' && path.length === 4
+    const authRequired = Boolean(personal || superDeps.authToken || superDeps.sessionTokenSecret)
     if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger,readBriefings)) return
     if (await handleSuperAgentRoute(req, res, path, url, personal, superDeps)) return
-    if (store.privateArchive() && !(req.method === 'GET' && url.pathname === '/api/health')) {
+    if (store.privateArchive() && !isHealth && !isWebhook) {
       return json(res, schema.error, { error: 'Not found' }, 404)
+    }
+    if (authRequired && !isHealth && !isWebhook) {
+      const expectedOwner = personal?.owner ?? superDeps.owner
+      const sessionClaims = !ownerTokenMatched && superDeps.sessionTokenSecret && requestToken
+        ? verifySessionToken(requestToken, superDeps.sessionTokenSecret)
+        : null
+      const sessionOk = Boolean(
+        sessionClaims?.ok
+        && (!expectedOwner || sessionClaims.claims.owner === expectedOwner),
+      )
+      const port = req.socket.localPort
+      const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
+      if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || (!ownerTokenMatched && !sessionOk)) {
+        return json(res, schema.error, { error: 'Forbidden' }, 403)
+      }
+      if (req.method === 'POST' && req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`) {
+        return json(res, schema.error, { error: 'Forbidden' }, 403)
+      }
     }
     if (req.method !== 'GET') return json(res, schema.error, { error: 'Method not allowed' }, 405)
     if (path.length === 3) {
@@ -141,6 +188,13 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       }
       if (event.type==='change.ingested' && event.data.kind==='message.created' && !store.archive.event(event.data.id)) return
       const message = frame(event)
+      for (const res of clients) {
+        if (!res.write(message)) res.destroy()
+      }
+    },
+    publishCustom(type: string, data: unknown) {
+      if (!clients.size) return
+      const message = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`
       for (const res of clients) {
         if (!res.write(message)) res.destroy()
       }

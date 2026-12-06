@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 
-export type Migration = { id: string, dependsOn?: readonly string[], sql: string }
+export type Migration = { id: string, dependsOn?: readonly string[], sql: string, disableForeignKeys?: boolean }
 const baseId = '001-core'
 
 function atomic<T>(db: DatabaseSync, body: () => T): T {
@@ -95,9 +95,32 @@ export function runMigrations(db: DatabaseSync, baseSql: string, additions: read
     ordered.push(spec)
   }
   for (const id of [...registry.keys()].sort()) visit(id)
-  for (const spec of ordered) atomic(db, () => {
-    if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) return
-    db.exec(spec.sql)
-    db.prepare("INSERT INTO main.schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(spec.id)
-  })
+  for (const spec of ordered) {
+    if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) continue
+    if (spec.disableForeignKeys) {
+      db.exec('PRAGMA foreign_keys=OFF')
+      try {
+        atomic(db, () => {
+          if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) return
+          db.exec(spec.sql)
+          const violations = db.prepare('PRAGMA foreign_key_check').all()
+          if (violations.length > 0) {
+            throw Error(`Foreign key check failed in migration ${spec.id}: ${JSON.stringify(violations[0])}`)
+          }
+          db.prepare("INSERT INTO main.schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(spec.id)
+        })
+      } finally {
+        db.exec('PRAGMA foreign_keys=ON')
+        if (db.prepare('PRAGMA foreign_keys').get()?.foreign_keys !== 1) {
+          throw Error(`Failed to re-enable SQLite foreign_keys enforcement after migration ${spec.id}`)
+        }
+      }
+    } else {
+      atomic(db, () => {
+        if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) return
+        db.exec(spec.sql)
+        db.prepare("INSERT INTO main.schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(spec.id)
+      })
+    }
+  }
 }

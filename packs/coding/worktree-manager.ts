@@ -1,0 +1,463 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+
+export interface WorktreeFileStat {
+  path: string
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked'
+  additions: number
+  deletions: number
+  oldPath?: string
+}
+
+export interface PrepareWorktreeInput {
+  repoDir: string
+  runId: string
+  sessionId: string
+  worktreePath?: string
+  worktreesRoot?: string
+  branchName?: string
+  baseRef?: string
+}
+
+export interface PreparedWorktree {
+  worktreePath: string
+  repoDir: string
+  branchName: string
+  baseSha: string
+  usedGitWorktree: true
+}
+
+export interface WorktreeDiffResult {
+  worktreePath: string
+  branch: string
+  baseSha: string
+  headSha: string
+  diffIdentity: string
+  files: WorktreeFileStat[]
+  unifiedDiff: string
+}
+
+export interface CommitWorktreeInput {
+  worktreePath: string
+  message: string
+  paths?: readonly string[]
+  authorName?: string
+  authorEmail?: string
+  allowEmpty?: boolean
+}
+
+export interface CommitWorktreeResult {
+  commitSha: string
+  branch: string
+  message: string
+  changedFiles: string[]
+}
+
+export interface GcOrphanWorktreesInput {
+  repoDir: string
+  worktreesRoot?: string
+  activeWorktreePaths?: readonly string[]
+  branchPrefix?: string
+  deleteOrphanBranches?: boolean
+}
+
+export interface GcOrphanWorktreesResult {
+  removedWorktrees: string[]
+  removedBranches: string[]
+  pruned: boolean
+}
+
+export function isolatedGitEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    ...extra,
+  }
+}
+
+export function runIsolatedGit(
+  cwd: string,
+  args: readonly string[],
+  opts: { allowExit1?: boolean; extraEnv?: Record<string, string> } = {},
+): string {
+  try {
+    return execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      env: isolatedGitEnv(opts.extraEnv),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } catch (err) {
+    if (opts.allowExit1 && err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 1) {
+      const stdout = (err as { stdout?: unknown }).stdout
+      return typeof stdout === 'string' ? stdout : Buffer.isBuffer(stdout) ? stdout.toString('utf8') : ''
+    }
+    throw err
+  }
+}
+
+function tryGitTrimmed(cwd: string, args: readonly string[]): string | null {
+  try {
+    return runIsolatedGit(cwd, args).trim()
+  } catch {
+    return null
+  }
+}
+
+function sanitizeBranchSegment(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._/-]/g, '-').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '') || 'work'
+}
+
+/**
+ * Fail-closed git worktree preparation:
+ * - Requires a valid git repository with a resolvable baseRef (`HEAD` by default).
+ * - NEVER creates an empty fallback directory if `git worktree add` fails.
+ */
+export function prepareWorktree(input: PrepareWorktreeInput): PreparedWorktree {
+  const repoDir = resolve(input.repoDir)
+  if (!existsSync(repoDir)) {
+    throw new Error(`prepareWorktree failed-closed: repoDir does not exist: ${repoDir}`)
+  }
+
+  const inside = tryGitTrimmed(repoDir, ['rev-parse', '--is-inside-work-tree'])
+  if (inside !== 'true') {
+    throw new Error(`prepareWorktree failed-closed: '${repoDir}' is not a git worktree`)
+  }
+
+  const baseRef = input.baseRef?.trim() || 'HEAD'
+  let baseSha: string
+  try {
+    baseSha = runIsolatedGit(repoDir, ['rev-parse', '--verify', `${baseRef}^{commit}`]).trim()
+  } catch (err) {
+    throw new Error(
+      `prepareWorktree failed-closed: baseRef '${baseRef}' cannot be resolved in '${repoDir}': ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+
+  const worktreesRoot = resolve(input.worktreesRoot ?? join(dirname(repoDir), '.aiu-worktrees'))
+  const worktreePath = resolve(input.worktreePath ?? join(worktreesRoot, input.runId, input.sessionId))
+  if (existsSync(worktreePath)) {
+    throw new Error(`prepareWorktree failed-closed: target worktreePath already exists: ${worktreePath}`)
+  }
+
+  mkdirSync(dirname(worktreePath), { recursive: true })
+  const branchName = input.branchName?.trim()
+    ? sanitizeBranchSegment(input.branchName)
+    : `coding/${sanitizeBranchSegment(input.runId)}/${sanitizeBranchSegment(input.sessionId)}`
+
+  try {
+    runIsolatedGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
+  } catch (err) {
+    if (existsSync(worktreePath)) {
+      rmSync(worktreePath, { recursive: true, force: true })
+    }
+    throw new Error(
+      `prepareWorktree failed-closed: git worktree add failed for '${worktreePath}' (branch '${branchName}'): ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+
+  if (!existsSync(join(worktreePath, '.git'))) {
+    rmSync(worktreePath, { recursive: true, force: true })
+    throw new Error(`prepareWorktree failed-closed: git worktree did not initialize .git at ${worktreePath}`)
+  }
+
+  return {
+    worktreePath,
+    repoDir,
+    branchName,
+    baseSha,
+    usedGitWorktree: true,
+  }
+}
+
+function mapGitStatusCode(code: string): WorktreeFileStat['status'] {
+  const lead = code.charAt(0).toUpperCase()
+  if (lead === 'A') return 'added'
+  if (lead === 'D') return 'deleted'
+  if (lead === 'R') return 'renamed'
+  return 'modified'
+}
+
+export function diffWorktree(
+  worktreePathInput: string,
+  opts: { baseRef?: string; baseSha?: string } = {},
+): WorktreeDiffResult {
+  const worktreePath = resolve(worktreePathInput)
+  if (!existsSync(worktreePath)) {
+    throw new Error(`Worktree path does not exist: ${worktreePath}`)
+  }
+
+  const headSha = runIsolatedGit(worktreePath, ['rev-parse', 'HEAD']).trim()
+  const branch = runIsolatedGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()
+
+  let baseSha = opts.baseSha?.trim() || ''
+  if (!baseSha && opts.baseRef) {
+    baseSha =
+      tryGitTrimmed(worktreePath, ['merge-base', opts.baseRef, 'HEAD'])
+      ?? runIsolatedGit(worktreePath, ['rev-parse', opts.baseRef]).trim()
+  }
+  if (!baseSha) {
+    for (const candidate of ['main', 'master']) {
+      const candidateSha = tryGitTrimmed(worktreePath, ['rev-parse', '--verify', candidate])
+      if (!candidateSha) continue
+      const mergeBase = tryGitTrimmed(worktreePath, ['merge-base', candidateSha, 'HEAD'])
+      if (mergeBase && mergeBase !== headSha) {
+        baseSha = mergeBase
+        break
+      }
+    }
+  }
+  if (!baseSha) baseSha = headSha
+
+  const diffParts: string[] = []
+  const trackedDiff = runIsolatedGit(worktreePath, ['diff', '--no-ext-diff', baseSha])
+  if (trackedDiff.length > 0) diffParts.push(trackedDiff.trimEnd())
+
+  const filesMap = new Map<string, WorktreeFileStat>()
+  const nameStatusRaw = runIsolatedGit(worktreePath, ['diff', '--name-status', baseSha])
+  for (const line of nameStatusRaw.split(/\r?\n/u)) {
+    if (!line.trim()) continue
+    const parts = line.split('\t')
+    const status = mapGitStatusCode(parts[0] ?? 'M')
+    if (status === 'renamed' && parts.length >= 3) {
+      filesMap.set(parts[2]!, { path: parts[2]!, oldPath: parts[1]!, status, additions: 0, deletions: 0 })
+    } else if (parts[1]) {
+      filesMap.set(parts[1], { path: parts[1], status, additions: 0, deletions: 0 })
+    }
+  }
+
+  const numstatRaw = runIsolatedGit(worktreePath, ['diff', '--numstat', baseSha])
+  for (const line of numstatRaw.split(/\r?\n/u)) {
+    if (!line.trim()) continue
+    const parts = line.split('\t')
+    if (parts.length < 3) continue
+    const adds = parts[0] === '-' ? 0 : Number(parts[0]) || 0
+    const dels = parts[1] === '-' ? 0 : Number(parts[1]) || 0
+    const pathPart = parts[2]!
+    const existing = filesMap.get(pathPart)
+    if (existing) {
+      existing.additions = adds
+      existing.deletions = dels
+    } else {
+      filesMap.set(pathPart, { path: pathPart, status: 'modified', additions: adds, deletions: dels })
+    }
+  }
+
+  const porcelain = runIsolatedGit(worktreePath, ['status', '--porcelain=v1', '-uall'])
+  for (const line of porcelain.split(/\r?\n/u)) {
+    if (!line.startsWith('?? ')) continue
+    const relPath = line.slice(3).trim()
+    if (!relPath) continue
+    const fullPath = resolve(worktreePath, relPath)
+    if (!existsSync(fullPath) || !statSync(fullPath).isFile()) continue
+    const untrackedDiff = runIsolatedGit(
+      worktreePath,
+      ['diff', '--no-index', '--no-ext-diff', '--', '/dev/null', relPath],
+      { allowExit1: true },
+    )
+    if (untrackedDiff.length > 0) diffParts.push(untrackedDiff.trimEnd())
+    let addedLines = 0
+    for (const dl of untrackedDiff.split(/\r?\n/u)) {
+      if (dl.startsWith('+') && !dl.startsWith('+++')) addedLines += 1
+    }
+    filesMap.set(relPath, {
+      path: relPath,
+      status: 'untracked',
+      additions: addedLines,
+      deletions: 0,
+    })
+  }
+
+  const unifiedDiff = diffParts.join('\n')
+  const files = [...filesMap.values()].sort((a, b) => a.path.localeCompare(b.path))
+  const diffIdentity = createHash('sha256')
+    .update(`${baseSha}\n${headSha}\n${branch}\n${unifiedDiff}`, 'utf8')
+    .digest('hex')
+
+  return {
+    worktreePath,
+    branch,
+    baseSha,
+    headSha,
+    diffIdentity,
+    files,
+    unifiedDiff,
+  }
+}
+
+export function commitWorktree(input: CommitWorktreeInput): CommitWorktreeResult {
+  const worktreePath = resolve(input.worktreePath)
+  const message = input.message.trim()
+  if (!message) {
+    throw new Error('commitWorktree requires a non-empty commit message')
+  }
+  if (!existsSync(worktreePath)) {
+    throw new Error(`Worktree path does not exist: ${worktreePath}`)
+  }
+
+  if (input.paths && input.paths.length > 0) {
+    runIsolatedGit(worktreePath, ['add', '--', ...input.paths])
+  } else {
+    runIsolatedGit(worktreePath, ['add', '-A'])
+  }
+
+  const stagedRaw = runIsolatedGit(worktreePath, ['diff', '--cached', '--name-only']).trim()
+  const changedFiles = stagedRaw ? stagedRaw.split(/\r?\n/u).filter(Boolean) : []
+  if (changedFiles.length === 0 && !input.allowEmpty) {
+    throw new Error(`commitWorktree aborted: no staged changes in ${worktreePath}`)
+  }
+
+  const authorName = input.authorName?.trim() || 'aiu-spy-coding'
+  const authorEmail = input.authorEmail?.trim() || 'coding@aiu-spy.local'
+
+  const commitArgs = [
+    '-c',
+    `user.name=${authorName}`,
+    '-c',
+    `user.email=${authorEmail}`,
+    'commit',
+    '-m',
+    message,
+    ...(input.allowEmpty ? ['--allow-empty'] : []),
+  ]
+  runIsolatedGit(worktreePath, commitArgs)
+
+  const commitSha = runIsolatedGit(worktreePath, ['rev-parse', 'HEAD']).trim()
+  const branch = runIsolatedGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()
+  return {
+    commitSha,
+    branch,
+    message,
+    changedFiles,
+  }
+}
+
+interface ParsedWorktreeListEntry {
+  path: string
+  branch?: string
+}
+
+function listGitWorktrees(repoDir: string): ParsedWorktreeListEntry[] {
+  const raw = runIsolatedGit(repoDir, ['worktree', 'list', '--porcelain'])
+  const entries: ParsedWorktreeListEntry[] = []
+  let current: ParsedWorktreeListEntry | null = null
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.trim()) {
+      if (current) entries.push(current)
+      current = null
+      continue
+    }
+    if (line.startsWith('worktree ')) {
+      current = { path: resolve(line.slice('worktree '.length).trim()) }
+    } else if (current && line.startsWith('branch refs/heads/')) {
+      current.branch = line.slice('branch refs/heads/'.length).trim()
+    }
+  }
+  if (current) entries.push(current)
+  return entries
+}
+
+function canonicalPath(inputPath: string): string {
+  const abs = resolve(inputPath)
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs)
+    } catch {
+      return abs
+    }
+  }
+  const parent = dirname(abs)
+  if (parent !== abs && existsSync(parent)) {
+    try {
+      return join(realpathSync(parent), abs.slice(parent.length + 1))
+    } catch {
+      return abs
+    }
+  }
+  return abs
+}
+
+export function gcOrphanWorktrees(input: GcOrphanWorktreesInput): GcOrphanWorktreesResult {
+  const repoDir = canonicalPath(input.repoDir)
+  const mainRoot = canonicalPath(runIsolatedGit(repoDir, ['rev-parse', '--show-toplevel']).trim())
+  const activeSet = new Set<string>([
+    mainRoot,
+    repoDir,
+    ...(input.activeWorktreePaths ?? []).map(p => canonicalPath(p)),
+  ])
+  const worktreesRoot = input.worktreesRoot ? canonicalPath(input.worktreesRoot) : null
+  const removedWorktrees: string[] = []
+  const removedBranches: string[] = []
+  const checkedOutBranches = new Set<string>()
+
+  const registered = listGitWorktrees(repoDir)
+  for (const entry of registered) {
+    const entryPath = canonicalPath(entry.path)
+    const isUnderRoot = worktreesRoot ? entryPath.startsWith(`${worktreesRoot}/`) : true
+    const isProtectedMain = entryPath === mainRoot || entryPath === repoDir
+    if (isProtectedMain || activeSet.has(entryPath) || !isUnderRoot) {
+      if (entry.branch) checkedOutBranches.add(entry.branch)
+      continue
+    }
+    try {
+      runIsolatedGit(repoDir, ['worktree', 'remove', '--force', entryPath])
+    } catch {
+      if (existsSync(entryPath)) {
+        rmSync(entryPath, { recursive: true, force: true })
+      }
+    }
+    removedWorktrees.push(entryPath)
+  }
+
+  // Also remove stale non-registered subdirectories inside worktreesRoot if specified
+  if (worktreesRoot && existsSync(worktreesRoot)) {
+    const walkDirs = (dir: string, depth: number) => {
+      if (depth > 2) return
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const full = canonicalPath(join(dir, entry.name))
+        if (activeSet.has(full)) continue
+        if ([...activeSet].some(a => a.startsWith(`${full}/`))) {
+          walkDirs(full, depth + 1)
+          continue
+        }
+        if (depth >= 1 || existsSync(join(full, '.git'))) {
+          rmSync(full, { recursive: true, force: true })
+          if (!removedWorktrees.includes(full)) removedWorktrees.push(full)
+        }
+      }
+    }
+    walkDirs(worktreesRoot, 0)
+  }
+
+  runIsolatedGit(repoDir, ['worktree', 'prune'])
+
+  if (input.deleteOrphanBranches !== false) {
+    const prefix = input.branchPrefix ?? 'coding/'
+    const currentRegistered = listGitWorktrees(repoDir)
+    for (const entry of currentRegistered) {
+      if (entry.branch) checkedOutBranches.add(entry.branch)
+    }
+    const rawBranches = runIsolatedGit(repoDir, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])
+    for (const branch of rawBranches.split(/\r?\n/u).map(b => b.trim()).filter(Boolean)) {
+      if (!branch.startsWith(prefix)) continue
+      if (checkedOutBranches.has(branch)) continue
+      try {
+        runIsolatedGit(repoDir, ['branch', '-D', branch])
+        removedBranches.push(branch)
+      } catch {
+        // ignore protected/current branch
+      }
+    }
+  }
+
+  return {
+    removedWorktrees,
+    removedBranches,
+    pruned: true,
+  }
+}

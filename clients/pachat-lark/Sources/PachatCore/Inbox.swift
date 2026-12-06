@@ -12,7 +12,11 @@ final class Inbox: ObservableObject {
   let localDisplayName: String
   let demo: DemoData
   // The Core launcher injects the private reader for this local owner workspace.
-  @Published var personalInbox: CoreInbox?
+  @Published var personalInbox: CoreInbox? {
+    didSet {
+      listener.coreClient = personalInbox?.api
+    }
+  }
   @Published var accountFeed: AccountChatFeed?
   @Published private(set) var ledgerOpen = false
   @Published private(set) var remindersOpen = false
@@ -268,10 +272,10 @@ final class Inbox: ObservableObject {
   var sourceLabel: String {
     guard live else { return "本机工作区" }
     switch connection {
-    case "listening": return "飞书 · 接收中"
-    case "busy": return "飞书 · 监听占用"
-    case "expired": return "飞书 · 需登录"
-    default: return "飞书 · 连接中"
+    case "listening": return "通道 · 接收中"
+    case "busy": return "通道 · 监听占用"
+    case "expired": return "通道 · 需登录"
+    default: return "通道 · 连接中"
     }
   }
   func restore() async {
@@ -344,7 +348,7 @@ final class Inbox: ObservableObject {
     login = nil
     loginFailedToLoad = false
     code = nil
-    loginNote = "正在检查飞书账号…"
+    loginNote = "正在检查通道账号…"
     sheet = true
   }
   func pollLogin() async {
@@ -361,7 +365,7 @@ final class Inbox: ObservableObject {
         }
         if state.loginPending {
           waitingForLogin = true
-          loginNote = "用本人的飞书手机 App 扫码并确认。"
+          loginNote = "用对应通道手机 App 扫码并确认。"
           if let data = try? await api.qr(), !Task.isCancelled, sheet, ticket == loginID {
             code = NSImage(data: data)
           }
@@ -372,7 +376,7 @@ final class Inbox: ObservableObject {
             state.loginFailed
             ? "扫码未完成，可以重新获取二维码。"
             : state.signedIn && state.feed != "expired"
-              ? "账号已登录，可打开飞书消息流。" : "连接后可以搜索飞书群、查看历史并接收新消息。"
+              ? "账号已登录，可打开通道消息流。" : "连接后可以搜索群组、查看历史并接收新消息。"
         }
       } catch {
         if !Task.isCancelled { connectionError(error) }

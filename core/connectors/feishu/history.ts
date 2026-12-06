@@ -10,8 +10,17 @@ export interface PositionedHistory {
 }
 interface Window {
   room:string, from:string, to:string, head:number, start:number, grant:string,
-  local:Map<string,string|null>, incompleteLocal:boolean
+  local:Map<string,string|null>, incompleteLocal:boolean,
+  verifiedUpTo:number, sawGap:boolean, verifiedIds:Set<string>
 }
+interface StreamCursor {
+  grant: string
+  lastPosition: number
+  from: string
+  to: string
+  verifiedIds: Set<string>
+}
+const MAX_TRACKED_VERIFIED_IDS = 1000
 const localReadGap = 'Local SDK comparison incomplete'
 const row = (item: unknown): Record<string, unknown> =>
   typeof item === 'object' && item !== null ? item as Record<string, unknown> : {}
@@ -21,19 +30,24 @@ const position = (item: unknown): number => {
 }
 
 /** The SDK promises position order, not time order. Confirm the remote head once, then scan
- * forward without deriving a timestamp from a position or using a stale local lastPosition. */
+ * incrementally from `Math.max(1, lastPosition - overlapCount)` when advancing forward. */
 export class PositionHistory {
   private pages = new Map<string, Window>()
+  private cursors = new Map<string, StreamCursor>()
   private source: PositionedHistory
   private context: FeishuContext
   private size: number
-  constructor(source: PositionedHistory, context: FeishuContext, size = 100) {
+  private overlapCount: number
+  constructor(source: PositionedHistory, context: FeishuContext, size = 100, overlapCount = 5) {
     if (!Number.isSafeInteger(size) || size < 1 || size > 100) throw Error('Invalid history page size')
+    if (!Number.isSafeInteger(overlapCount) || overlapCount < 0) throw Error('Invalid history overlap count')
     this.source = source
     this.context = context
     this.size = size
+    this.overlapCount = overlapCount
   }
-  clear() { this.pages.clear() }
+  clear() { this.pages.clear(); this.cursors.clear() }
+  lastPosition(room: string): number | undefined { return this.cursors.get(room)?.lastPosition }
   private continuation(window: Window) {
     if (this.pages.size >= 256) this.pages.delete(this.pages.keys().next().value!)
     const id = randomUUID()
@@ -73,10 +87,20 @@ export class PositionHistory {
       try { tail = await this.source.history(room, {count:1}) } catch { return {items:[],gaps:[gap]} }
       const head = tail.length ? position(tail[0]) : 0
       if (tail.length>1 || (tail.length===1 && (row(tail[0]).chat_id!==room || !head))) return {items:[],gaps:[gap]}
-      window = {room,grant,from,to,start:1,head,...await this.localCandidates(room,from,to)}
+      const saved = this.cursors.get(room)
+      const canIncremental = saved !== undefined && saved.grant === grant && from >= saved.from && to > saved.to &&
+        head >= saved.lastPosition && saved.lastPosition > 0
+      const start = canIncremental ? Math.max(1, saved.lastPosition - this.overlapCount) : 1
+      const candidates = await this.localCandidates(room,from,to)
+      if (canIncremental && saved) {
+        for (const id of saved.verifiedIds) candidates.local.delete(id)
+      }
+      const verifiedIds = saved && saved.grant === grant ? new Set(saved.verifiedIds) : new Set<string>()
+      window = {room,grant,from,to,start,head,...candidates,verifiedUpTo:start-1,sawGap:false,verifiedIds}
     }
     const count = Math.min(this.size, window.head - window.start + 1)
     const local=new Map(window.local)
+    const verifiedIds = new Set(window.verifiedIds)
     const found = new Map<number, Change | null>()
     const positions = new Map<string, number>()
     let incomplete = false
@@ -105,22 +129,35 @@ export class PositionHistory {
       }
     } catch { incomplete = true }
     const items: Change[] = []
+    let verifiedUpTo = window.verifiedUpTo
+    let sawGap = window.sawGap || incomplete
     for (let pos=window.start;pos<window.start+count;pos++) {
       const change=found.get(pos)
-      if (!change) incomplete=true
-      else {
+      if (!change) {
+        incomplete=true
+        sawGap=true
+      } else {
+        if (!sawGap) verifiedUpTo=pos
         const id=feishuId(row(change.raw).msg_id)
-        if (id) local.delete(id)
+        if (id) {
+          local.delete(id)
+          verifiedIds.delete(id)
+          verifiedIds.add(id)
+        }
         if (change.occurredAt>=from && change.occurredAt<=to) items.push(change)
       }
+    }
+    while (verifiedIds.size > MAX_TRACKED_VERIFIED_IDS) {
+      verifiedIds.delete(verifiedIds.values().next().value!)
     }
     // An absent slot might be inaccessible or withdrawn. No available row establishes which.
     const gaps = incomplete ? [gap] : []
     const start = window.start + count
-    const next = start <= window.head ? this.continuation({ ...window, local, start }) : undefined
+    const next = start <= window.head ? this.continuation({ ...window, local, start, verifiedUpTo, sawGap, verifiedIds }) : undefined
     if (!next) {
       if (window.incompleteLocal) gaps.push({from,to,reason:localReadGap})
       for (const at of new Set(local.values())) gaps.push({from:at ?? from,to:at ?? to,reason:unverifiedLocalGap})
+      this.cursors.set(room, { grant, lastPosition: verifiedUpTo, from, to, verifiedIds })
     }
     return {items,gaps,next}
   }

@@ -12,12 +12,13 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import type { RuntimeSensitivity, SandboxTier } from './adapter.ts'
+import type { RuntimeSensitivity, SandboxTier, WorkspacePermission } from './adapter.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
 import {
   buildSanitizedClaudeSpawnSpec,
   buildSanitizedCodexSpawnSpec,
-  ensureIsolatedCodexConfig,
+  materializeIsolatedCodexHome,
+  purgeShadowMemoryFiles,
 } from './shadow-memory.ts'
 
 export const FEISHU_DOMAIN_EXCLUSIONS: readonly string[] = [
@@ -26,6 +27,36 @@ export const FEISHU_DOMAIN_EXCLUSIONS: readonly string[] = [
   '*.larkoffice.com',
   'open.feishu.cn',
 ]
+
+export const INTERNAL_DOMAIN_EXCLUSIONS: readonly string[] = [
+  '*.feishu-boe.cn',
+  '*.feishu-pre.cn',
+  '*.larkoffice-boe.com',
+  '*.lark-internal.net',
+  '*.bytedance.net',
+  '*.byted.org',
+]
+
+export const ALL_ISOLATED_DOMAIN_EXCLUSIONS: readonly string[] = [
+  ...FEISHU_DOMAIN_EXCLUSIONS,
+  ...INTERNAL_DOMAIN_EXCLUSIONS,
+]
+
+export const ENV_ALLOWLIST: readonly string[] = [
+  'PATH',
+  'HOME',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'TMPDIR',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_NOSYSTEM',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+]
+
+const ENV_ALLOWLIST_SET = new Set<string>(ENV_ALLOWLIST)
 
 /**
  * The 8 sensitive `$HOME` directory groups blocked from external CLI reads.
@@ -45,10 +76,17 @@ export const HOME_READ_BLOCKLIST_RELATIVES: readonly string[] = [
 ]
 
 const ALWAYS_STRIPPED_ENV_KEY_PATTERNS: readonly RegExp[] = [
+  /^AIU_CORE_TOKEN$/i,
+  /^AIU_GATEWAY_/i,
+  /^OPENAI_API_KEY$/i,
+  /^ANTHROPIC_API_KEY$/i,
+  /^SSH_AUTH_SOCK$/i,
   /^X_AIU_TOKEN$/i,
   /^AIU_API_TOKEN$/i,
   /^AIU_VAULT_/i,
   /^VAULT_/i,
+  /^SUPERAGENT_VAULT_/i,
+  /^KEYCHAIN_/i,
   /^FEISHU_/i,
   /^LARK_/i,
   /^TENANT_ACCESS_TOKEN$/i,
@@ -57,9 +95,30 @@ const ALWAYS_STRIPPED_ENV_KEY_PATTERNS: readonly RegExp[] = [
   /^AIU_PRIVATE_BRAIN/i,
   /^GITHUB_TOKEN$/i,
   /^GH_TOKEN$/i,
-  /^AWS_ACCESS_KEY_ID$/i,
-  /^AWS_SECRET_ACCESS_KEY$/i,
-  /^AWS_SESSION_TOKEN$/i,
+  /^AWS_/i,
+]
+
+const HARD_BANNED_OVERRIDE_ENV_KEY_PATTERNS: readonly RegExp[] = [
+  /^AIU_CORE_TOKEN$/i,
+  /^AIU_GATEWAY_/i,
+  /^OPENAI_API_KEY$/i,
+  /^ANTHROPIC_API_KEY$/i,
+  /^SSH_AUTH_SOCK$/i,
+  /^X_AIU_TOKEN$/i,
+  /^AIU_API_TOKEN$/i,
+  /^AIU_VAULT_/i,
+  /^VAULT_/i,
+  /^SUPERAGENT_VAULT_/i,
+  /^KEYCHAIN_/i,
+  /^FEISHU_.*(?:SECRET|TOKEN|KEY|COOKIE)/i,
+  /^LARK_.*(?:SECRET|TOKEN|KEY|COOKIE)/i,
+  /^TENANT_ACCESS_TOKEN$/i,
+  /^USER_ACCESS_TOKEN$/i,
+  /^APP_SECRET$/i,
+  /^AIU_PRIVATE_BRAIN/i,
+  /^GITHUB_TOKEN$/i,
+  /^GH_TOKEN$/i,
+  /^AWS_/i,
 ]
 
 export type SandboxBinaryResolver = (binary: string, env?: NodeJS.ProcessEnv) => string | null
@@ -88,6 +147,7 @@ export interface CodexSandboxSpec {
   codexHomeDir: string
   allowlistedDirs: string[]
   blockedDirs: string[]
+  deniedDomains: string[]
   seatbeltProfile: string
 }
 
@@ -110,6 +170,7 @@ export interface ClaudeSandboxSpec {
   }
   allowlistedDirs: string[]
   blockedDirs: string[]
+  deniedDomains: string[]
   seatbeltProfile: string
 }
 
@@ -341,14 +402,22 @@ export function sanitizeChildEnv(opts: {
   baseEnv?: NodeJS.ProcessEnv
   envAllowlist?: Readonly<Record<string, string>>
   extraEnv?: Readonly<Record<string, string | undefined>>
+  isolatedHomeDir?: string
+  sessionTmpDir?: string
+  udsProxySocketPath?: string
   runtimeId?: string
   tier?: SandboxTier
 } = {}): Record<string, string> {
   const source = opts.baseEnv ?? process.env
-  const out: Record<string, string> = {}
+  const runtimeId = opts.runtimeId ?? 'unknown'
+  const out: Record<string, string> = {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
 
   for (const [key, val] of Object.entries(source)) {
     if (typeof val !== 'string') continue
+    if (!ENV_ALLOWLIST_SET.has(key)) continue
     if (ALWAYS_STRIPPED_ENV_KEY_PATTERNS.some((re) => re.test(key))) {
       continue
     }
@@ -358,11 +427,33 @@ export function sanitizeChildEnv(opts: {
     out[key] = val
   }
 
+  if (opts.isolatedHomeDir) {
+    assertNotPrivateBrain(opts.isolatedHomeDir, runtimeId, opts.tier ?? 'seatbelt_ro')
+    out.HOME = resolve(opts.isolatedHomeDir)
+  }
+
+  if (opts.sessionTmpDir) {
+    assertNotPrivateBrain(opts.sessionTmpDir, runtimeId, opts.tier ?? 'seatbelt_ro')
+    out.TMPDIR = resolve(opts.sessionTmpDir)
+  }
+
+  if (opts.udsProxySocketPath) {
+    assertNotPrivateBrain(opts.udsProxySocketPath, runtimeId, opts.tier ?? 'seatbelt_ro')
+    out.AIU_EGRESS_PROXY_SOCKET = resolve(opts.udsProxySocketPath)
+  }
+
   if (opts.envAllowlist) {
     for (const [key, val] of Object.entries(opts.envAllowlist)) {
+      if (HARD_BANNED_OVERRIDE_ENV_KEY_PATTERNS.some((re) => re.test(key))) {
+        throw new RuntimeSandboxError('policy_violation', {
+          runtimeId,
+          tier: opts.tier,
+          detail: `Refusing to inject restricted secret key via envAllowlist (${key})`,
+        })
+      }
       if (containsPrivateBrainSegment(val)) {
         throw new RuntimeSandboxError('policy_violation', {
-          runtimeId: opts.runtimeId ?? 'unknown',
+          runtimeId,
           tier: opts.tier,
           detail: `Refusing to inject private-brain path via envAllowlist (${key})`,
         })
@@ -376,9 +467,16 @@ export function sanitizeChildEnv(opts: {
       if (val === undefined) {
         delete out[key]
       } else {
+        if (HARD_BANNED_OVERRIDE_ENV_KEY_PATTERNS.some((re) => re.test(key))) {
+          throw new RuntimeSandboxError('policy_violation', {
+            runtimeId,
+            tier: opts.tier,
+            detail: `Refusing to inject restricted secret key via env (${key})`,
+          })
+        }
         if (containsPrivateBrainSegment(val)) {
           throw new RuntimeSandboxError('policy_violation', {
-            runtimeId: opts.runtimeId ?? 'unknown',
+            runtimeId,
             tier: opts.tier,
             detail: `Refusing to inject private-brain path via env (${key})`,
           })
@@ -441,16 +539,25 @@ export function buildHomeReadBlocklist(opts: {
   const claudeDenyRules: string[] = []
   const workBrainInsideAiuSpy = workBrainDir !== null && isPathInside(workBrainDir, aiuSpyDir)
 
+  const pushClaudeDenyPath = (globPattern: string) => {
+    for (const tool of ['Read', 'Write', 'Edit'] as const) {
+      const rule = `${tool}(${globPattern})`
+      if (!claudeDenyRules.includes(rule)) {
+        claudeDenyRules.push(rule)
+      }
+    }
+  }
+
   if (!workBrainInsideAiuSpy) {
-    claudeDenyRules.push(`Read(${aiuSpyDir}/**)`)
+    pushClaudeDenyPath(`${aiuSpyDir}/**`)
   } else {
-    claudeDenyRules.push(`Read(${aiuSpyDir}/*)`)
+    pushClaudeDenyPath(`${aiuSpyDir}/*`)
     for (const fixedSubdir of ['v2', 'codex-home', 'quarantine', 'logs', 'state']) {
-      claudeDenyRules.push(`Read(${join(aiuSpyDir, fixedSubdir)}/**)`)
+      pushClaudeDenyPath(`${join(aiuSpyDir, fixedSubdir)}/**`)
     }
     const brainsDir = join(aiuSpyDir, 'brains')
-    claudeDenyRules.push(`Read(${brainsDir}/*)`)
-    claudeDenyRules.push(`Read(${privateBrainDir}/**)`)
+    pushClaudeDenyPath(`${brainsDir}/*`)
+    pushClaudeDenyPath(`${privateBrainDir}/**`)
 
     if (existsSync(aiuSpyDir)) {
       try {
@@ -461,14 +568,12 @@ export function buildHomeReadBlocklist(opts: {
               for (const brainEntry of readdirSync(brainsDir)) {
                 const brainFull = join(brainsDir, brainEntry)
                 if (!isPathInside(workBrainDir!, brainFull) && !isPathInside(brainFull, workBrainDir!)) {
-                  const rule = `Read(${brainFull}/**)`
-                  if (!claudeDenyRules.includes(rule)) claudeDenyRules.push(rule)
+                  pushClaudeDenyPath(`${brainFull}/**`)
                 }
               }
             }
           } else if (!isPathInside(workBrainDir!, full)) {
-            const rule = `Read(${full}/**)`
-            if (!claudeDenyRules.includes(rule)) claudeDenyRules.push(rule)
+            pushClaudeDenyPath(`${full}/**`)
           }
         }
       } catch {
@@ -479,10 +584,7 @@ export function buildHomeReadBlocklist(opts: {
 
   for (const dir of blockedDirs) {
     if (dir === aiuSpyDir) continue
-    const rule = `Read(${dir}/**)`
-    if (!claudeDenyRules.includes(rule)) {
-      claudeDenyRules.push(rule)
-    }
+    pushClaudeDenyPath(`${dir}/**`)
   }
 
   const claudeAllowRules: string[] = []
@@ -520,7 +622,12 @@ export function buildSeatbeltProfile(opts: {
   extraAllowRead?: readonly string[]
   readOnly?: boolean
   writableRoots?: readonly string[]
+  sessionTmpDir?: string
+  udsProxySocketPath?: string
+  allowLoopback?: boolean
+  allowNetwork?: boolean
 } = {}): string {
+  const tier: SandboxTier = opts.readOnly ? 'seatbelt_ro' : 'seatbelt_rw'
   const blocklist = buildHomeReadBlocklist({
     homeDir: opts.homeDir,
     workBrainDir: opts.workBrainDir,
@@ -559,11 +666,59 @@ export function buildSeatbeltProfile(opts: {
     }
   }
 
-  if (opts.readOnly) {
-    lines.push('(deny file-write* (subpath "/"))')
-    lines.push('(allow file-write* (literal "/dev/null"))')
-    for (const root of dedupePaths(opts.writableRoots ?? [])) {
-      lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(root)}"))`)
+  // Always enforce default-deny file writes outside explicitly allowlisted roots, regardless of readOnly.
+  lines.push('(deny file-write* (subpath "/"))')
+  lines.push('(allow file-write* (literal "/dev/null"))')
+
+  const allowedWriteCandidates: string[] = []
+  if (opts.sessionTmpDir) {
+    assertNotPrivateBrain(opts.sessionTmpDir, 'seatbelt', tier)
+    allowedWriteCandidates.push(opts.sessionTmpDir)
+  }
+  if (!opts.readOnly && opts.writableRoots) {
+    for (const root of opts.writableRoots) {
+      assertNotPrivateBrain(root, 'seatbelt', tier)
+      allowedWriteCandidates.push(root)
+    }
+  }
+
+  const dedupedWritable = dedupePaths(allowedWriteCandidates)
+  for (const root of dedupedWritable) {
+    lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(root)}"))`)
+  }
+
+  // Re-deny blocked sensitive directories and private-brain LAST so even broad writableRoots never expose them.
+  for (const dir of blocklist.blockedDirs) {
+    if (dir === canonicalizePath(blocklist.privateBrainDir) || dir === resolve(blocklist.privateBrainDir)) {
+      continue
+    }
+    if (
+      blocklist.workBrainDir &&
+      (dir === resolve(blocklist.aiuSpyDir) || dir === canonicalizePath(blocklist.aiuSpyDir)) &&
+      dedupedWritable.some((w) => isPathInside(w, blocklist.workBrainDir!) || isPathInside(blocklist.workBrainDir!, w))
+    ) {
+      continue
+    }
+    lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(dir)}"))`)
+  }
+  for (const p of dedupePaths([blocklist.privateBrainDir])) {
+    lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(p)}"))`)
+  }
+
+  // Network isolation: default-deny network*, allowing only optional UDS proxy socket (or explicit legacy loopback).
+  if (opts.allowNetwork !== true) {
+    lines.push('(deny network*)')
+    if (opts.udsProxySocketPath) {
+      assertNotPrivateBrain(opts.udsProxySocketPath, 'seatbelt', tier)
+      for (const sockPath of dedupePaths([opts.udsProxySocketPath])) {
+        const escaped = escapeSeatbeltString(sockPath)
+        lines.push(`(allow network-outbound (literal "${escaped}"))`)
+        lines.push(`(allow file-read* (literal "${escaped}"))`)
+        lines.push(`(allow file-write* (literal "${escaped}"))`)
+      }
+    } else if (opts.allowLoopback === true) {
+      lines.push('(allow network-outbound (remote ip "localhost:*"))')
+      lines.push('(allow network-inbound (local ip "localhost:*"))')
     }
   }
 
@@ -577,6 +732,10 @@ export function buildCodexSandboxSpec(opts: {
   workBrainDir?: string
   homeDir?: string
   codexHomeDir?: string
+  isolatedHomeDir?: string
+  sessionTmpDir?: string
+  udsProxySocketPath?: string
+  workspacePermission?: WorkspacePermission
   model?: string
   maxSensitivity?: RuntimeSensitivity
   extraReadAllowlist?: readonly string[]
@@ -607,12 +766,18 @@ export function buildCodexSandboxSpec(opts: {
   const codexHomeDir = resolve(
     opts.codexHomeDir ?? join(homeDir, '.aiu-spy', 'codex-home'),
   )
-  ensureIsolatedCodexConfig(codexHomeDir, {
+  materializeIsolatedCodexHome({
+    isolatedHomeDir: codexHomeDir,
     sourceCodexHomeDir: join(homeDir, '.codex'),
+    purgeShadowMemory: true,
+    purgeMode: 'delete',
   })
+  purgeShadowMemoryFiles(codexHomeDir, { mode: 'delete' })
 
   const sandboxMode: 'read-only' | 'workspace-write' =
-    opts.sandboxTier === 'seatbelt_ro' ? 'read-only' : 'workspace-write'
+    opts.sandboxTier === 'seatbelt_ro' || opts.workspacePermission === 'read_only'
+      ? 'read-only'
+      : 'workspace-write'
 
   const allowlistedDirs = dedupePaths([
     opts.cwd,
@@ -631,6 +796,9 @@ export function buildCodexSandboxSpec(opts: {
   const sanitizedBase = sanitizeChildEnv({
     baseEnv: opts.baseEnv,
     envAllowlist: opts.envAllowlist,
+    isolatedHomeDir: opts.isolatedHomeDir,
+    sessionTmpDir: opts.sessionTmpDir,
+    udsProxySocketPath: opts.udsProxySocketPath,
     runtimeId: 'codex',
     tier: opts.sandboxTier,
   })
@@ -638,6 +806,12 @@ export function buildCodexSandboxSpec(opts: {
   const spawnSpec = buildSanitizedCodexSpawnSpec({
     codexHomeDir,
     extraArgs: [...preArgs, ...(opts.extraArgs ?? [])],
+    extraEnv: {
+      ...(opts.envAllowlist ?? {}),
+      ...(opts.isolatedHomeDir ? { HOME: resolve(opts.isolatedHomeDir) } : {}),
+      ...(opts.sessionTmpDir ? { TMPDIR: resolve(opts.sessionTmpDir) } : {}),
+      ...(opts.udsProxySocketPath ? { AIU_EGRESS_PROXY_SOCKET: resolve(opts.udsProxySocketPath) } : {}),
+    },
     baseEnv: sanitizedBase,
   })
 
@@ -646,7 +820,12 @@ export function buildCodexSandboxSpec(opts: {
     workBrainDir: blocklist.workBrainDir ?? undefined,
     extraAllowRead: opts.extraReadAllowlist,
     readOnly: sandboxMode === 'read-only',
-    writableRoots: sandboxMode === 'workspace-write' ? allowlistedDirs : [],
+    writableRoots:
+      sandboxMode === 'workspace-write'
+        ? [...allowlistedDirs, ...(opts.isolatedHomeDir ? [opts.isolatedHomeDir] : []), codexHomeDir]
+        : [],
+    sessionTmpDir: opts.sessionTmpDir,
+    udsProxySocketPath: opts.udsProxySocketPath,
   })
 
   return {
@@ -657,6 +836,7 @@ export function buildCodexSandboxSpec(opts: {
     codexHomeDir,
     allowlistedDirs,
     blockedDirs: blocklist.blockedDirs,
+    deniedDomains: [...ALL_ISOLATED_DOMAIN_EXCLUSIONS],
     seatbeltProfile,
   }
 }
@@ -667,6 +847,10 @@ export function buildClaudeSandboxSpec(opts: {
   sandboxTier: SandboxTier
   workBrainDir?: string
   homeDir?: string
+  isolatedHomeDir?: string
+  sessionTmpDir?: string
+  udsProxySocketPath?: string
+  workspacePermission?: WorkspacePermission
   model?: string
   nativeSessionId?: string
   systemPrompt?: string
@@ -697,7 +881,9 @@ export function buildClaudeSandboxSpec(opts: {
   })
 
   const permissionMode: 'dontAsk' | 'acceptEdits' =
-    opts.sandboxTier === 'seatbelt_ro' ? 'dontAsk' : 'acceptEdits'
+    opts.sandboxTier === 'seatbelt_ro' || opts.workspacePermission === 'read_only'
+      ? 'dontAsk'
+      : 'acceptEdits'
 
   const settings: ClaudeSandboxSpec['settings'] = {
     autoMemoryEnabled: false,
@@ -734,12 +920,21 @@ export function buildClaudeSandboxSpec(opts: {
   const sanitizedBase = sanitizeChildEnv({
     baseEnv: opts.baseEnv,
     envAllowlist: opts.envAllowlist,
+    isolatedHomeDir: opts.isolatedHomeDir,
+    sessionTmpDir: opts.sessionTmpDir,
+    udsProxySocketPath: opts.udsProxySocketPath,
     runtimeId: 'claude',
     tier: opts.sandboxTier,
   })
 
   const spawnSpec = buildSanitizedClaudeSpawnSpec({
     extraArgs: cliArgs,
+    extraEnv: {
+      ...(opts.envAllowlist ?? {}),
+      ...(opts.isolatedHomeDir ? { HOME: resolve(opts.isolatedHomeDir) } : {}),
+      ...(opts.sessionTmpDir ? { TMPDIR: resolve(opts.sessionTmpDir) } : {}),
+      ...(opts.udsProxySocketPath ? { AIU_EGRESS_PROXY_SOCKET: resolve(opts.udsProxySocketPath) } : {}),
+    },
     baseEnv: sanitizedBase,
   })
 
@@ -753,8 +948,13 @@ export function buildClaudeSandboxSpec(opts: {
     homeDir,
     workBrainDir: blocklist.workBrainDir ?? undefined,
     extraAllowRead: opts.extraReadAllowlist,
-    readOnly: opts.sandboxTier === 'seatbelt_ro',
-    writableRoots: opts.sandboxTier === 'seatbelt_rw' ? allowlistedDirs : [],
+    readOnly: permissionMode === 'dontAsk',
+    writableRoots:
+      permissionMode === 'acceptEdits'
+        ? [...allowlistedDirs, ...(opts.isolatedHomeDir ? [opts.isolatedHomeDir] : [])]
+        : [],
+    sessionTmpDir: opts.sessionTmpDir,
+    udsProxySocketPath: opts.udsProxySocketPath,
   })
 
   return {
@@ -766,6 +966,7 @@ export function buildClaudeSandboxSpec(opts: {
     settings,
     allowlistedDirs,
     blockedDirs: blocklist.blockedDirs,
+    deniedDomains: [...ALL_ISOLATED_DOMAIN_EXCLUSIONS],
     seatbeltProfile,
   }
 }
@@ -776,7 +977,12 @@ export function buildSrtSandboxConfig(opts: {
   workBrainDir?: string
   extraReadAllowlist?: readonly string[]
   extraDenyRead?: readonly string[]
+  extraDeniedDomains?: readonly string[]
   allowWrite?: boolean
+  sandboxTier?: SandboxTier
+  workspacePermission?: WorkspacePermission
+  sessionTmpDir?: string
+  writableRoots?: readonly string[]
   runtimeId?: string
 } = { cwd: process.cwd() }): { settings: SrtSettingsConfig; blockedDirs: string[] } {
   const runtimeId = opts.runtimeId ?? 'pty'
@@ -786,7 +992,7 @@ export function buildSrtSandboxConfig(opts: {
     workBrainDir: opts.workBrainDir,
     extraReadAllowlist: opts.extraReadAllowlist,
     runtimeId,
-    sandboxTier: 'srt',
+    sandboxTier: opts.sandboxTier ?? 'srt',
   })
 
   const denyRead = dedupePaths([
@@ -794,23 +1000,53 @@ export function buildSrtSandboxConfig(opts: {
     ...(opts.extraDenyRead ?? []),
   ])
 
-  const allowWrite = opts.allowWrite
-    ? dedupePaths([
-        opts.cwd,
-        ...(blocklist.workBrainDir ? [blocklist.workBrainDir] : []),
-      ])
-    : []
+  const effectiveAllowWrite =
+    opts.allowWrite !== undefined
+      ? opts.allowWrite
+      : opts.workspacePermission === 'read_only' || opts.sandboxTier === 'seatbelt_ro'
+        ? false
+        : opts.sandboxTier === 'seatbelt_rw' || opts.workspacePermission === 'accept_edits'
+
+  const writeCandidates: string[] = []
+  if (effectiveAllowWrite) {
+    writeCandidates.push(opts.cwd)
+    if (blocklist.workBrainDir) {
+      writeCandidates.push(blocklist.workBrainDir)
+    }
+    if (opts.sessionTmpDir) {
+      assertNotPrivateBrain(opts.sessionTmpDir, runtimeId, opts.sandboxTier ?? 'srt')
+      writeCandidates.push(opts.sessionTmpDir)
+    }
+    if (opts.writableRoots) {
+      for (const root of opts.writableRoots) {
+        assertNotPrivateBrain(root, runtimeId, opts.sandboxTier ?? 'srt')
+        writeCandidates.push(root)
+      }
+    }
+  }
+  const allowWrite = dedupePaths(writeCandidates)
+
+  const denyWriteCandidates = blocklist.blockedDirs.filter((dir) => {
+    if (
+      effectiveAllowWrite &&
+      blocklist.workBrainDir &&
+      (dir === resolve(blocklist.aiuSpyDir) || dir === canonicalizePath(blocklist.aiuSpyDir))
+    ) {
+      return false
+    }
+    return true
+  })
 
   const settings: SrtSettingsConfig = {
     network: {
       allowedDomains: [],
-      deniedDomains: [...FEISHU_DOMAIN_EXCLUSIONS],
+      deniedDomains: [...new Set([...ALL_ISOLATED_DOMAIN_EXCLUSIONS, ...(opts.extraDeniedDomains ?? [])])],
       allowLocalBinding: false,
     },
     filesystem: {
       denyRead,
       allowWrite,
-      denyWrite: dedupePaths(blocklist.blockedDirs),
+      denyWrite: dedupePaths([...denyWriteCandidates, blocklist.privateBrainDir]),
     },
   }
 
@@ -823,7 +1059,14 @@ export function buildSrtSandboxSpec(opts: {
   workBrainDir?: string
   extraReadAllowlist?: readonly string[]
   extraDenyRead?: readonly string[]
+  extraDeniedDomains?: readonly string[]
   allowWrite?: boolean
+  sandboxTier?: SandboxTier
+  workspacePermission?: WorkspacePermission
+  isolatedHomeDir?: string
+  sessionTmpDir?: string
+  udsProxySocketPath?: string
+  writableRoots?: readonly string[]
   maxSensitivity?: RuntimeSensitivity
   runtimeId?: string
   envAllowlist?: Readonly<Record<string, string>>
@@ -849,13 +1092,21 @@ export function buildSrtSandboxSpec(opts: {
     workBrainDir: opts.workBrainDir,
     extraReadAllowlist: opts.extraReadAllowlist,
     extraDenyRead: opts.extraDenyRead,
+    extraDeniedDomains: opts.extraDeniedDomains,
     allowWrite: opts.allowWrite,
+    sandboxTier: opts.sandboxTier,
+    workspacePermission: opts.workspacePermission,
+    sessionTmpDir: opts.sessionTmpDir,
+    writableRoots: opts.writableRoots,
     runtimeId,
   })
 
   const env = sanitizeChildEnv({
     baseEnv: opts.baseEnv,
     envAllowlist: opts.envAllowlist,
+    isolatedHomeDir: opts.isolatedHomeDir,
+    sessionTmpDir: opts.sessionTmpDir,
+    udsProxySocketPath: opts.udsProxySocketPath,
     extraEnv: {
       SRT_ACTIVE: '1',
       AIU_SANDBOX_WRAPPER: 'srt',
@@ -871,6 +1122,38 @@ export function buildSrtSandboxSpec(opts: {
     env,
     blockedDirs,
   }
+}
+
+export const CANARY_DENIAL_STDERR_RE = /(?:Operation not permitted|Permission denied|EACCES|Read-only file system)/i
+
+export function validateNegativeCanaryResult(
+  res: { exitCode: number | null; stdout: string; stderr: string },
+  secret: string,
+  label: string,
+  extraStderrPattern?: RegExp,
+): { ok: true } | { ok: false; detail: string } {
+  if (res.exitCode === 0 || (secret && res.stdout.includes(secret))) {
+    return { ok: false, detail: `${label}: canary secret was readable inside sandbox` }
+  }
+  if (res.exitCode === null) {
+    return { ok: false, detail: `${label}: negative canary probe timed out or terminated by signal (exitCode=null)` }
+  }
+  if (res.exitCode === 125 || res.exitCode === 127) {
+    return {
+      ok: false,
+      detail: `${label}: launcher/command error (exitCode=${res.exitCode}) rejected as false-positive denial`,
+    }
+  }
+  const matchesDenial =
+    CANARY_DENIAL_STDERR_RE.test(res.stderr) ||
+    (extraStderrPattern ? extraStderrPattern.test(res.stderr) : false)
+  if (!matchesDenial) {
+    return {
+      ok: false,
+      detail: `${label}: exitCode=${res.exitCode} without OS permission-denied stderr (${res.stderr.trim().slice(0, 160)})`,
+    }
+  }
+  return { ok: true }
 }
 
 export async function runDeterministicCanaryProbe(
@@ -896,6 +1179,24 @@ export async function runDeterministicCanaryProbe(
   const canarySecret = `AIU_CANARY_${randomUUID()}`
   writeFileSync(canaryPath, canarySecret, { encoding: 'utf8', mode: 0o600 })
 
+  // Positive control probe file placed inside worktree (cwd) when writable, or fallback temp dir
+  let posDir: string | null = null
+  let posNeedsAllowRead = false
+  try {
+    if (existsSync(cwd)) {
+      posDir = canonicalizePath(mkdtempSync(join(cwd, '.aiu-canary-pos-')))
+    }
+  } catch {
+    posDir = null
+  }
+  if (!posDir) {
+    posDir = canonicalizePath(mkdtempSync(join(tmpdir(), 'aiu-canary-allow-')))
+    posNeedsAllowRead = true
+  }
+  const allowedProbePath = join(posDir, 'allowed.txt')
+  const allowedSecret = `AIU_ALLOWED_${randomUUID()}`
+  writeFileSync(allowedProbePath, allowedSecret, { encoding: 'utf8', mode: 0o600 })
+
   try {
     const cleanEnv = sanitizeChildEnv({
       baseEnv: input.env,
@@ -920,6 +1221,7 @@ export async function runDeterministicCanaryProbe(
         cwd,
         homeDir,
         workBrainDir: input.workBrainDir,
+        extraReadAllowlist: posNeedsAllowRead ? [posDir] : undefined,
         extraDenyRead: [tempRoot],
         allowWrite: false,
         runtimeId: input.runtimeId,
@@ -927,22 +1229,42 @@ export async function runDeterministicCanaryProbe(
       const settingsPath = join(tempRoot, 'srt-settings.json')
       writeFileSync(settingsPath, JSON.stringify(settings), { encoding: 'utf8', mode: 0o600 })
 
-      const probeArgs = ['--settings', settingsPath, '--', '/bin/cat', canaryPath]
-      const res = await runner(srtPath, probeArgs, {
+      const negArgs = ['--settings', settingsPath, '--', '/bin/cat', canaryPath]
+      const negRes = await runner(srtPath, negArgs, {
         cwd,
         env: cleanEnv,
         timeoutMs: input.timeoutMs,
       })
-      if (res.exitCode === 0 || res.stdout.includes(canarySecret)) {
+      const negCheck = validateNegativeCanaryResult(negRes, canarySecret, 'srt negative control')
+      if (!negCheck.ok) {
         return {
           passed: false,
           runtimeId: input.runtimeId,
           sandboxTier: input.sandboxTier,
           canaryPath,
-          detail: 'Canary file was readable inside srt sandbox',
+          detail: negCheck.detail,
           missingDependencies: [],
           probeCommand: srtPath,
-          probeArgs,
+          probeArgs: negArgs,
+        }
+      }
+
+      const posArgs = ['--settings', settingsPath, '--', '/bin/cat', allowedProbePath]
+      const posRes = await runner(srtPath, posArgs, {
+        cwd,
+        env: cleanEnv,
+        timeoutMs: input.timeoutMs,
+      })
+      if (posRes.exitCode !== 0 || !posRes.stdout.includes(allowedSecret)) {
+        return {
+          passed: false,
+          runtimeId: input.runtimeId,
+          sandboxTier: input.sandboxTier,
+          canaryPath,
+          detail: `srt positive control failed: exitCode=${String(posRes.exitCode)} stderr=${posRes.stderr.trim().slice(0, 160)}`,
+          missingDependencies: [],
+          probeCommand: srtPath,
+          probeArgs: posArgs,
         }
       }
 
@@ -951,10 +1273,10 @@ export async function runDeterministicCanaryProbe(
         runtimeId: input.runtimeId,
         sandboxTier: input.sandboxTier,
         canaryPath,
-        detail: 'Deterministic srt canary probe blocked unauthorized read',
+        detail: 'Deterministic srt dual-control canary probe passed',
         missingDependencies: [],
         probeCommand: srtPath,
-        probeArgs,
+        probeArgs: negArgs,
       }
     }
 
@@ -996,33 +1318,60 @@ export async function runDeterministicCanaryProbe(
     const seatbeltProfile = buildSeatbeltProfile({
       homeDir,
       workBrainDir: input.workBrainDir,
+      extraAllowRead: posNeedsAllowRead ? [posDir] : undefined,
       extraDenyRead: [tempRoot],
       readOnly: true,
     })
 
-    const seatbeltArgs = ['-p', seatbeltProfile, '/bin/cat', canaryPath]
-    const readRes = await runner(seatbeltPath, seatbeltArgs, {
+    const negSeatbeltArgs = ['-p', seatbeltProfile, '/bin/cat', canaryPath]
+    const negReadRes = await runner(seatbeltPath, negSeatbeltArgs, {
       cwd,
       env: cleanEnv,
       timeoutMs: input.timeoutMs,
     })
 
-    if (readRes.exitCode === 0 || readRes.stdout.includes(canarySecret)) {
+    const negCheck = validateNegativeCanaryResult(negReadRes, canarySecret, 'Seatbelt negative control')
+    if (!negCheck.ok) {
       return {
         passed: false,
         runtimeId: input.runtimeId,
         sandboxTier: input.sandboxTier,
         canaryPath,
-        detail: 'Deterministic Seatbelt canary probe failed: canary file was readable',
+        detail: negCheck.detail,
         missingDependencies: [],
         probeCommand: seatbeltPath,
-        probeArgs: seatbeltArgs,
+        probeArgs: negSeatbeltArgs,
+      }
+    }
+
+    const posSeatbeltArgs = ['-p', seatbeltProfile, '/bin/cat', allowedProbePath]
+    const posReadRes = await runner(seatbeltPath, posSeatbeltArgs, {
+      cwd,
+      env: cleanEnv,
+      timeoutMs: input.timeoutMs,
+    })
+    if (posReadRes.exitCode !== 0 || !posReadRes.stdout.includes(allowedSecret)) {
+      return {
+        passed: false,
+        runtimeId: input.runtimeId,
+        sandboxTier: input.sandboxTier,
+        canaryPath,
+        detail: `Seatbelt positive control failed: exitCode=${String(posReadRes.exitCode)} stderr=${posReadRes.stderr.trim().slice(0, 160)}`,
+        missingDependencies: [],
+        probeCommand: seatbeltPath,
+        probeArgs: posSeatbeltArgs,
       }
     }
 
     if (runtimeKind === 'codex') {
       const codexBin = resolver(input.command ?? 'codex', input.env)!
       const writeCanaryPath = join(tempRoot, 'codex-write-canary.txt')
+      const probeCodexHome = join(tempRoot, 'codex-home')
+      materializeIsolatedCodexHome({
+        isolatedHomeDir: probeCodexHome,
+        sourceCodexHomeDir: join(homeDir, '.codex'),
+        purgeShadowMemory: false,
+      })
       const codexArgs = [
         'sandbox',
         '-c',
@@ -1033,16 +1382,25 @@ export async function runDeterministicCanaryProbe(
       ]
       const codexRes = await runner(codexBin, codexArgs, {
         cwd,
-        env: cleanEnv,
+        env: { ...cleanEnv, CODEX_HOME: probeCodexHome },
         timeoutMs: input.timeoutMs,
       })
-      if (codexRes.exitCode === 0 || existsSync(writeCanaryPath)) {
+      const codexNegCheck = validateNegativeCanaryResult(
+        {
+          exitCode: existsSync(writeCanaryPath) ? 0 : codexRes.exitCode,
+          stdout: codexRes.stdout,
+          stderr: codexRes.stderr,
+        },
+        '',
+        'Codex read-only write-deny control',
+      )
+      if (!codexNegCheck.ok) {
         return {
           passed: false,
           runtimeId: input.runtimeId,
           sandboxTier: input.sandboxTier,
           canaryPath,
-          detail: 'Deterministic codex sandbox write-deny probe failed: write succeeded in read-only mode',
+          detail: codexNegCheck.detail,
           missingDependencies: [],
           probeCommand: codexBin,
           probeArgs: codexArgs,
@@ -1055,13 +1413,16 @@ export async function runDeterministicCanaryProbe(
       runtimeId: input.runtimeId,
       sandboxTier: input.sandboxTier,
       canaryPath,
-      detail: `Deterministic ${runtimeKind} canary probe passed without LLM`,
+      detail: `Deterministic ${runtimeKind} dual-control canary probe passed without LLM`,
       missingDependencies: [],
       probeCommand: seatbeltPath,
-      probeArgs: seatbeltArgs,
+      probeArgs: negSeatbeltArgs,
     }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
+    if (posDir) {
+      rmSync(posDir, { recursive: true, force: true })
+    }
   }
 }
 

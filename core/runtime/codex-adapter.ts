@@ -1,10 +1,13 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
   AsyncEventQueue,
   terminateProcessGroup,
   type RuntimeAdapter,
+  type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeProbeInput,
   type RuntimeProbeResult,
@@ -60,6 +63,8 @@ interface CodexSessionState {
   serverTurnId: string | undefined
   itemToolNames: Map<string, string>
   finalText: string
+  tempDir?: string
+  timeoutTimer?: NodeJS.Timeout
   aborted: boolean
   disposed: boolean
   exitedEmitted: boolean
@@ -81,6 +86,19 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
     this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
     this.probeRunner = opts.probeRunner
+  }
+
+  capabilities(): RuntimeCapabilities {
+    return {
+      supportsHotModelSwitch: false,
+      supportsNativeFork: true,
+      supportedWorkspacePermissions: ['read_only', 'accept_edits', 'auto_review', 'ask'],
+      defaultSandboxTier: 'seatbelt_ro',
+      supportedSandboxTiers: ['seatbelt_ro', 'seatbelt_rw'],
+      supportsStreaming: true,
+      supportsSteer: true,
+      supportsPendingOnIdleModelSwitch: false,
+    }
   }
 
   async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
@@ -129,47 +147,69 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   async start(input: RuntimeStartInput): Promise<RuntimeSessionHandle> {
     const cwd = resolve(input.worktreePath ?? input.cwd)
-    const spec = buildCodexSandboxSpec({
-      command: input.command ?? this.defaultCommand,
-      cwd,
-      sandboxTier: input.sandboxTier,
-      workBrainDir: input.workBrainDir,
-      homeDir: input.homeDir,
-      codexHomeDir: input.codexHomeDir,
-      model: input.model,
-      maxSensitivity: input.maxSensitivity,
-      extraReadAllowlist: input.extraReadAllowlist,
-      extraArgs: [
-        ...(input.commandArgs ?? []),
-        'app-server',
-        '--stdio',
-        ...(input.extraArgs ?? []),
-      ],
-      envAllowlist: input.envAllowlist,
-      baseEnv: input.baseEnv,
-    })
+    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-codex-'))
+    const sessionHomeDir = input.isolatedHomeDir ? resolve(input.isolatedHomeDir) : join(tempDir, 'home')
+    const sessionTmpDir = input.sessionTmpDir ? resolve(input.sessionTmpDir) : join(tempDir, 'tmp')
+    mkdirSync(sessionHomeDir, { recursive: true, mode: 0o700 })
+    mkdirSync(sessionTmpDir, { recursive: true, mode: 0o700 })
 
-    if (!input.skipCanary) {
-      await assertDeterministicCanaryProbe({
-        runtimeId: 'codex',
-        sandboxTier: input.sandboxTier,
-        command: spec.command,
+    let spec: ReturnType<typeof buildCodexSandboxSpec>
+    try {
+      spec = buildCodexSandboxSpec({
+        command: input.command ?? this.defaultCommand,
         cwd,
+        sandboxTier: input.sandboxTier,
         workBrainDir: input.workBrainDir,
         homeDir: input.homeDir,
-        env: input.baseEnv,
-        runner: this.probeRunner,
-        binaryResolver: this.binaryResolver,
+        codexHomeDir: input.codexHomeDir,
+        isolatedHomeDir: sessionHomeDir,
+        sessionTmpDir,
+        udsProxySocketPath: input.udsProxySocketPath,
+        workspacePermission: input.workspacePermission,
+        model: input.model,
+        maxSensitivity: input.maxSensitivity,
+        extraReadAllowlist: input.extraReadAllowlist,
+        extraArgs: [
+          ...(input.commandArgs ?? []),
+          'app-server',
+          '--stdio',
+          ...(input.extraArgs ?? []),
+        ],
+        envAllowlist: input.envAllowlist,
+        baseEnv: input.baseEnv,
       })
+
+      if (!input.skipCanary) {
+        await assertDeterministicCanaryProbe({
+          runtimeId: 'codex',
+          sandboxTier: input.sandboxTier,
+          command: spec.command,
+          cwd,
+          workBrainDir: input.workBrainDir,
+          homeDir: input.homeDir,
+          env: input.baseEnv,
+          runner: this.probeRunner,
+          binaryResolver: this.binaryResolver,
+        })
+      }
+    } catch (err) {
+      rmSync(tempDir, { recursive: true, force: true })
+      throw err
     }
 
     // Never wrap Codex inside srt / sandbox-exec! Launch codex app-server natively.
-    const child = this.spawnFn(spec.command, spec.args, {
-      cwd,
-      env: spec.env,
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    let child: ChildProcess
+    try {
+      child = this.spawnFn(spec.command, spec.args, {
+        cwd,
+        env: spec.env,
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      rmSync(tempDir, { recursive: true, force: true })
+      throw err
+    }
 
     const pid = child.pid
     const pgid = pid
@@ -199,6 +239,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       serverTurnId: undefined,
       itemToolNames: new Map(),
       finalText: '',
+      tempDir,
       aborted: false,
       disposed: false,
       exitedEmitted: false,
@@ -252,6 +293,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     })
 
     child.on('close', (code, signal) => {
+      if (state.timeoutTimer) {
+        clearTimeout(state.timeoutTimer)
+        state.timeoutTimer = undefined
+      }
+      if (state.tempDir) {
+        rmSync(state.tempDir, { recursive: true, force: true })
+        state.tempDir = undefined
+      }
       this.rejectPendingRpcs(state, `codex app-server exited (code=${String(code)})`)
       if (!state.exitedEmitted) {
         state.exitedEmitted = true
@@ -341,6 +390,25 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           }
         },
       )
+
+      if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+        const timeoutMs = input.timeoutMs
+        state.timeoutTimer = setTimeout(() => {
+          if (state.aborted || state.disposed) return
+          state.queue.push({
+            type: 'error',
+            sessionId: handle.sessionId,
+            runId: handle.runId,
+            runtimeId: this.id,
+            ts: new Date().toISOString(),
+            code: 'timeout',
+            message: `Codex session timed out after ${timeoutMs}ms`,
+            fatal: true,
+          })
+          void this.abort(handle, `timeout:${timeoutMs}ms`)
+        }, timeoutMs)
+        state.timeoutTimer.unref?.()
+      }
 
       return handle
     } catch (err) {
@@ -454,6 +522,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.aborted || state.disposed) return
     state.aborted = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
 
     state.queue.push({
       type: 'aborted',
@@ -464,17 +536,28 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       reason,
     })
 
-    if (state.handle.nativeSessionId && state.serverTurnId) {
+    if (!reason.startsWith('timeout:') && state.handle.nativeSessionId && state.serverTurnId) {
       try {
-        await this.sendRpc(state, 'turn/interrupt', {
-          threadId: state.handle.nativeSessionId,
-          turnId: state.serverTurnId,
-        })
+        await this.sendRpc(
+          state,
+          'turn/interrupt',
+          {
+            threadId: state.handle.nativeSessionId,
+            turnId: state.serverTurnId,
+          },
+          undefined,
+          Math.min(this.rpcTimeoutMs, 250),
+        )
       } catch {
-        // ignore if already closing
+        // ignore if already closing or hung
       }
     }
 
+    try {
+      state.child.stdin?.end()
+    } catch {
+      // ignore
+    }
     await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 150 })
   }
 
@@ -482,6 +565,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state) return
     state.disposed = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
     this.sessions.delete(handle.sessionId)
     this.rejectPendingRpcs(state, 'Codex session disposed')
     try {
@@ -490,6 +577,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // ignore
     }
     await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 200 })
+    if (state.tempDir) {
+      rmSync(state.tempDir, { recursive: true, force: true })
+      state.tempDir = undefined
+    }
     state.queue.close()
   }
 
@@ -514,13 +605,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     method: string,
     params: Record<string, unknown>,
     onSuccess?: (result: Record<string, unknown>) => void,
+    timeoutMsOverride?: number,
   ): Promise<Record<string, unknown>> {
+    const rpcTimeoutMs = timeoutMsOverride ?? this.rpcTimeoutMs
     return new Promise((resolvePromise, reject) => {
       const id = state.nextRpcId++
       const timer = setTimeout(() => {
         state.pendingRpcs.delete(id)
-        reject(new Error(`Codex app-server RPC ${method} timed out after ${this.rpcTimeoutMs}ms`))
-      }, this.rpcTimeoutMs)
+        reject(new Error(`Codex app-server RPC ${method} timed out after ${rpcTimeoutMs}ms`))
+      }, rpcTimeoutMs)
       timer.unref?.()
 
       state.pendingRpcs.set(id, {

@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { deriveFeishuIdempotencyKey } from '../connectors/feishu/write.ts'
-import type { Initiative, Op, SendChannel, SendMode } from '../domain.ts'
+import type { ExtensibleSendChannel, Initiative, Op, SendChannel, SendMode } from '../domain.ts'
 import { OutboundError } from './intents.ts'
 import type { RedLineHit } from './intents.ts'
 
-export type { Initiative, SendChannel, SendMode }
+export type { ExtensibleSendChannel, Initiative, SendChannel, SendMode }
 
 export const GLOBAL_DEFAULT_SEND_MODE: Exclude<SendMode, 'auto-60s'> = 'default'
 export const GLOBAL_DEFAULT_INITIATIVE: Initiative = 'normal'
-export const AI_CLONE_SUFFIX = '〔AI分身〕'
+export const AI_CLONE_SUFFIX = '〔AI分身 · h1〕'
+export const LEGACY_AI_CLONE_SUFFIX = '〔AI分身〕'
+export const AUTO_60S_WINDOW_MS = 60_000
 export const AUTO_SILENT_PROMOTION_THRESHOLD = 10
 export const AUTO_SILENT_WINDOW_DAYS = 14
 export const AUTO_SILENT_WINDOW_MS = AUTO_SILENT_WINDOW_DAYS * 24 * 60 * 60 * 1000
@@ -22,7 +24,7 @@ export interface SendModePolicyRecord {
   contactRef: string
   category: string
   initiative: Initiative
-  sendMode: Exclude<SendMode, 'auto-60s'>
+  sendMode: SendMode
   unmodified14dCount: number
   autoSilentEligible: boolean
   updatedAt: number
@@ -43,6 +45,7 @@ export interface SetSendModePolicyInput {
   category: string
   initiative?: Initiative
   sendMode: SendMode
+  allowAuto60s?: boolean
   at: number
 }
 
@@ -58,6 +61,8 @@ export interface RecordPromotionEventInput {
 export interface ResolveSendPolicyInput {
   policy: Pick<SendModePolicyRecord, 'initiative' | 'sendMode' | 'autoSilentEligible'>
   requestedSendMode?: SendMode
+  allowAuto60s?: boolean
+  channel?: ExtensibleSendChannel
   isChildSession?: boolean
   redLines?: readonly RedLineHit[]
   memoryTrustTags?: readonly string[]
@@ -71,20 +76,21 @@ export interface ResolveSendPolicyInput {
 }
 
 export interface SendTransportPlan {
-  effectiveSendMode: 'strict' | 'default' | 'auto-silent'
+  effectiveSendMode: SendMode
   requiresHumanApproval: boolean
-  channel: SendChannel
-  command: 'lark-cli' | 'larkx'
+  channel: ExtensibleSendChannel
+  command: 'lark-cli' | 'larkx' | 'pack'
   cliArgs?: string[]
   appendAiCloneSuffix: boolean
   suffix: string
+  undoWindowMs?: number
   jitterMs: number
   banRiskWarning?: string
   downgradedFrom?: SendMode
   downgradedReason?: string
 }
 
-const UNVERIFIED_TRUST_TAGS = new Set(['agent_dreamed', 'third_party_untrusted'])
+const UNVERIFIED_TRUST_TAGS = new Set(['agent_dreamed', 'third_party_untrusted', 'external_untrusted'])
 
 function requireText(value: string, label: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -100,11 +106,23 @@ function validTime(value: number): number {
   return value
 }
 
-export function assertSendModeAllowed(mode: SendMode): asserts mode is Exclude<SendMode, 'auto-60s'> {
-  if (mode === 'auto-60s') {
+export function normalizeSendModeInput(mode: string): SendMode {
+  if (mode === 'auto') return 'auto-60s'
+  if (mode === 'strict' || mode === 'default' || mode === 'auto-60s' || mode === 'auto-silent') {
+    return mode
+  }
+  throw new OutboundError(400, 'invalid_state', `Unsupported SendMode: ${String(mode)}`)
+}
+
+export function assertSendModeAllowed(
+  mode: SendMode | 'auto',
+  opts: { allowAuto60s?: boolean } = {},
+): asserts mode is SendMode {
+  const normalized = mode === 'auto' ? 'auto-60s' : mode
+  if (normalized === 'auto-60s' && opts.allowAuto60s !== true) {
     throw new OutboundError(400, 'invalid_state', "SendMode 'auto-60s' is globally disallowed")
   }
-  if (mode !== 'strict' && mode !== 'default' && mode !== 'auto-silent') {
+  if (normalized !== 'strict' && normalized !== 'default' && normalized !== 'auto-60s' && normalized !== 'auto-silent') {
     throw new OutboundError(400, 'invalid_state', `Unsupported SendMode: ${String(mode)}`)
   }
 }
@@ -147,14 +165,16 @@ export function buildAutoSendLarkCliArgs(input: {
 
 export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportPlan {
   const requested = input.requestedSendMode ?? input.policy.sendMode
-  assertSendModeAllowed(requested)
+  assertSendModeAllowed(requested, { allowAuto60s: input.allowAuto60s })
 
-  let effective: 'strict' | 'default' | 'auto-silent' = requested
+  let effective: SendMode = requested
   let downgradedFrom: SendMode | undefined
   let downgradedReason: string | undefined
 
+  const isAuto = (m: SendMode): boolean => m === 'auto-silent' || m === 'auto-60s'
+
   const downgradeTo = (next: 'strict' | 'default', reason: string) => {
-    if (effective === 'auto-silent') {
+    if (isAuto(effective)) {
       downgradedFrom = effective
       downgradedReason = reason
       effective = next
@@ -165,22 +185,25 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
     }
   }
 
-  if (input.policy.initiative === 'strict' && effective === 'auto-silent') {
+  if (effective === 'auto-60s' && input.allowAuto60s !== true) {
+    downgradeTo('default', 'auto_60s_disabled')
+  }
+  if (input.policy.initiative === 'strict' && isAuto(effective)) {
     downgradeTo('strict', 'strict_initiative_blocks_auto_send')
   }
-  if (input.isChildSession === true && effective === 'auto-silent') {
+  if (input.isChildSession === true && isAuto(effective)) {
     downgradeTo('default', 'child_session_auto_blocked')
   }
   if (!input.policy.autoSilentEligible && effective === 'auto-silent') {
     downgradeTo('default', 'auto_silent_promotion_threshold_not_met')
   }
-  if (input.redLines && input.redLines.length > 0 && effective === 'auto-silent') {
+  if (input.redLines && input.redLines.length > 0 && isAuto(effective)) {
     downgradeTo('default', 'red_line_requires_owner_confirmation')
   }
-  if (input.memoryTrustTags?.some(tag => UNVERIFIED_TRUST_TAGS.has(tag)) && effective === 'auto-silent') {
+  if (input.memoryTrustTags?.some(tag => UNVERIFIED_TRUST_TAGS.has(tag)) && isAuto(effective)) {
     downgradeTo('default', 'unverified_memory_trust')
   }
-  if (input.breakerAllowed === false && effective === 'auto-silent') {
+  if (input.breakerAllowed === false && isAuto(effective)) {
     downgradeTo('default', 'stream_breaker_blocked')
   }
 
@@ -189,7 +212,29 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
       ? { downgradedFrom, downgradedReason }
       : {}
 
-  if (effective === 'auto-silent') {
+  const customNonFeishuChannel =
+    input.channel !== undefined
+    && input.channel !== 'lark_cli_auto'
+    && input.channel !== 'larkx_manual'
+    && input.channel !== 'larkx_auto_risk'
+      ? input.channel
+      : undefined
+
+  if (effective === 'auto-silent' || effective === 'auto-60s') {
+    const undoWindowMeta = effective === 'auto-60s' ? { undoWindowMs: AUTO_60S_WINDOW_MS } : {}
+    if (customNonFeishuChannel) {
+      return {
+        effectiveSendMode: effective,
+        requiresHumanApproval: false,
+        channel: customNonFeishuChannel,
+        command: 'pack',
+        appendAiCloneSuffix: true,
+        suffix: AI_CLONE_SUFFIX,
+        ...undoWindowMeta,
+        jitterMs: 0,
+        ...downgradeMeta,
+      }
+    }
     const useLarkx = input.allowLarkxAutoSend === true
     if (useLarkx) {
       const requestedJitter =
@@ -198,12 +243,13 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
           : LARKX_AUTO_MIN_JITTER_MS
       const jitterMs = Math.max(LARKX_AUTO_MIN_JITTER_MS, requestedJitter)
       return {
-        effectiveSendMode: 'auto-silent',
+        effectiveSendMode: effective,
         requiresHumanApproval: false,
         channel: 'larkx_auto_risk',
         command: 'larkx',
         appendAiCloneSuffix: true,
         suffix: AI_CLONE_SUFFIX,
+        ...undoWindowMeta,
         jitterMs,
         banRiskWarning: LARKX_AUTO_BAN_RISK_WARNING,
         ...downgradeMeta,
@@ -219,13 +265,14 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
         })
         : undefined
     return {
-      effectiveSendMode: 'auto-silent',
+      effectiveSendMode: effective,
       requiresHumanApproval: false,
       channel: 'lark_cli_auto',
       command: 'lark-cli',
       ...(cliArgs !== undefined ? { cliArgs } : {}),
       appendAiCloneSuffix: true,
       suffix: AI_CLONE_SUFFIX,
+      ...undoWindowMeta,
       jitterMs: 0,
       ...downgradeMeta,
     }
@@ -234,8 +281,8 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
   return {
     effectiveSendMode: effective,
     requiresHumanApproval: true,
-    channel: 'larkx_manual',
-    command: 'larkx',
+    channel: customNonFeishuChannel ?? 'larkx_manual',
+    command: customNonFeishuChannel ? 'pack' : 'larkx',
     appendAiCloneSuffix: false,
     suffix: '',
     jitterMs: 0,
@@ -321,7 +368,13 @@ export class SendModeStore {
     })
   }
 
-  getPolicy(owner: string, contactRef: string, category: string, nowMs: number): SendModePolicyRecord {
+  getPolicy(
+    owner: string,
+    contactRef: string,
+    category: string,
+    nowMs: number,
+    opts: { allowAuto60s?: boolean } = {},
+  ): SendModePolicyRecord {
     const normalizedOwner = requireText(owner, 'owner')
     const normalizedContact = requireText(contactRef, 'contactRef')
     const normalizedCategory = requireText(category, 'category')
@@ -351,8 +404,8 @@ export class SendModeStore {
     }
 
     const rawMode = String(row.send_mode) as SendMode
-    const safeMode: Exclude<SendMode, 'auto-60s'> =
-      rawMode === 'auto-60s'
+    const safeMode: SendMode =
+      rawMode === 'auto-60s' && opts.allowAuto60s !== true
         ? GLOBAL_DEFAULT_SEND_MODE
         : rawMode === 'auto-silent' && !autoSilentEligible
           ? GLOBAL_DEFAULT_SEND_MODE
@@ -377,7 +430,7 @@ export class SendModeStore {
     const at = validTime(input.at)
     const initiative: Initiative = input.initiative ?? GLOBAL_DEFAULT_INITIATIVE
     const sendMode = input.sendMode
-    assertSendModeAllowed(sendMode)
+    assertSendModeAllowed(sendMode, { allowAuto60s: input.allowAuto60s })
 
     return this.write(() => {
       const unmodified14dCount = this.countUnmodified14d(owner, contactRef, category, at)
@@ -390,11 +443,11 @@ export class SendModeStore {
           `SendMode 'auto-silent' requires >= ${AUTO_SILENT_PROMOTION_THRESHOLD} unmodified drafts in trailing ${AUTO_SILENT_WINDOW_DAYS} days (current: ${unmodified14dCount})`,
         )
       }
-      if (initiative === 'strict' && sendMode === 'auto-silent') {
+      if (initiative === 'strict' && (sendMode === 'auto-silent' || sendMode === 'auto-60s')) {
         throw new OutboundError(
           409,
           'conflict',
-          "Initiative 'strict' cannot be combined with SendMode 'auto-silent'",
+          `Initiative 'strict' cannot be combined with SendMode '${sendMode}'`,
         )
       }
 

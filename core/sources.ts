@@ -3,15 +3,17 @@ import type { Clock, Gap, Link, UserSessionConnector } from './ports.ts'
 import { WatchCursorExpired, unverifiedLocalGap } from './ports.ts'
 import { connectorStatus } from './api-schemas.ts'
 import type { ApiEvent } from './api-schemas.ts'
-import { changeSchema } from './domain.ts'
+import { changeSchema, parseRef } from './domain.ts'
 import type { Change, Ref } from './domain.ts'
 import type { Store } from './storage/store.ts'
+import { reconcileBeforeIngest } from './connectors/feishu-cli/dedupe.ts'
 
 const overlapMs = 60_000
 const pollMs = 5_000
+const defaultPollModeIntervalMs = 60_000
 interface Session {
   abort: AbortController
-  reader: AsyncIterator<Change>
+  reader?: AsyncIterator<Change>
   catchingUp: boolean
   buffer?: Change[]
   done?: Promise<void>
@@ -35,6 +37,7 @@ export class SourceRunner {
   private error?: string
   private repairAfter = 0
   private repairIndex = 0
+  private consecutiveFailures = 0
   private lostSince?: string
   private lastStatus?: string
   private sessionOwner?: Ref
@@ -71,6 +74,21 @@ export class SourceRunner {
     return inserted
   }
   get isPrivate() { return this.connector.archiveAccess === 'private' }
+  private get isPollMode() { return this.connector.deliveryMode === 'poll' }
+  private basePollMs(): number {
+    if (!this.isPollMode) return pollMs
+    const configured = this.connector.pollIntervalMs
+    return configured !== undefined && Number.isFinite(configured) && configured > 0
+      ? Math.floor(configured)
+      : defaultPollModeIntervalMs
+  }
+  private nextTickDelayMs(): number {
+    const base = this.basePollMs()
+    if (!this.isPollMode || this.consecutiveFailures <= 0) return base
+    const exp = Math.min(this.consecutiveFailures, 5)
+    const maxBackoff = Math.max(base * 8, 5 * 60_000)
+    return Math.min(base * Math.pow(2, exp), maxBackoff)
+  }
   feedStatus() {
     const gaps=this.store.gaps(this.cursorSource)
     return {name:this.name, link:this.link, ready:!!this.session && !this.session.catchingUp && !this.error && this.link==='online',
@@ -116,17 +134,76 @@ export class SourceRunner {
     this.aliases.set(alias, canonical)
     return canonical
   }
+  private duplicateOfficialIdsForBatch(rows: readonly Change[], mapped: readonly Ref[]): Set<Ref> {
+    const duplicates = new Set<Ref>()
+    const groups = new Map<string, { officialStream: Ref, canonicalStream: Ref, items: Change[], maxMs: number }>()
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!
+      const canonicalStream = mapped[i]!
+      let officialStream: Ref | null = null
+      let itemForReconcile = row
+      if (row.stream !== canonicalStream) {
+        officialStream = row.stream
+      } else {
+        try {
+          const msgParts = parseRef(row.id)
+          const streamParts = parseRef(canonicalStream)
+          if (msgParts.nativeId.startsWith('om_') && /^[1-9]\d*$/u.test(streamParts.nativeId)) {
+            officialStream = `ref:${streamParts.platform}/${streamParts.tenant}/conversation/oc_resolved` as Ref
+            itemForReconcile = { ...row, stream: officialStream }
+          }
+        } catch {
+          officialStream = null
+        }
+      }
+      if (!officialStream) continue
+      const key = `${officialStream}\0${canonicalStream}`
+      const ms = Date.parse(row.occurredAt)
+      const group = groups.get(key)
+      if (group) {
+        group.items.push(itemForReconcile)
+        if (Number.isFinite(ms) && ms > group.maxMs) group.maxMs = ms
+      } else {
+        groups.set(key, {
+          officialStream,
+          canonicalStream,
+          items: [itemForReconcile],
+          maxMs: Number.isFinite(ms) ? ms : this.clock.now().getTime(),
+        })
+      }
+    }
+    for (const group of groups.values()) {
+      const existingNative = this.store.messages(
+        group.canonicalStream,
+        Math.max(50, group.items.length * 4),
+        { time: new Date(group.maxMs + 2_000).toISOString(), id: '\uffff' },
+      ).items.filter(m => !parseRef(m.id).nativeId.startsWith('om_'))
+      if (!existingNative.length) continue
+      const result = reconcileBeforeIngest(
+        existingNative,
+        group.items,
+        new Map([[group.officialStream, group.canonicalStream]]),
+      )
+      for (const match of result.skippedDuplicates) {
+        duplicates.add(match.officialId)
+      }
+    }
+    return duplicates
+  }
   private async live(row: Change) {
     const stream = await this.register(row.stream)
     await this.registerPerson(row.author)
     await this.verifySession()
     if (!this.session || this.session.abort.signal.aborted || this.stopped) return
+    const duplicates = this.duplicateOfficialIdsForBatch([row], [stream])
+    if (duplicates.has(row.id)) return
     const at = this.clock.now().toISOString()
     if (this.store.transaction(() => this.ingest(row, stream, true, at))) {
       this.publish({ type: 'change.ingested', data: { ...row, stream } })
     }
   }
   private async consume(session: Session) {
+    if (!session.reader) return
     try {
       while (!session.abort.signal.aborted) {
         const item = await session.reader.next()
@@ -150,6 +227,7 @@ export class SourceRunner {
     }
   }
   private recordInterruption() {
+    if (this.isPollMode) return
     if (this.connector.archiveAccess !== 'private' || !this.sessionOwner || !this.aliases.size) return
     const now = this.clock.now().toISOString()
     this.lostSince ??= now
@@ -164,7 +242,7 @@ export class SourceRunner {
     if (!session) return
     this.session = undefined
     session.abort.abort()
-    try { await session.reader.return?.() } finally { await session.done }
+    try { await session.reader?.return?.() } finally { await session.done }
   }
   private async backfill(canonical: Ref, until: string) {
     const saved = this.store.checkpoint(this.cursorSource, canonical)
@@ -193,12 +271,15 @@ export class SourceRunner {
         await this.registerPerson(row.author)
       }
       await this.verifySession()
+      const duplicateOfficialIds = this.duplicateOfficialIdsForBatch(rows, mapped)
       const at = this.clock.now().toISOString()
       const added = this.store.transaction(() => {
         const events: Change[] = []
         rows.forEach((row, i) => {
           const stream = mapped[i]!
-          if (this.ingest(row, stream, false, at)) events.push({ ...row, stream })
+          if (!duplicateOfficialIds.has(row.id) && this.ingest(row, stream, false, at)) {
+            events.push({ ...row, stream })
+          }
           cursor = row.cursor ?? cursor
         })
         const gaps = result.next ? result.gaps : [...reported.values()]
@@ -216,31 +297,7 @@ export class SourceRunner {
       page = result.next
     } while (page && !this.stopped)
   }
-  private async connect() {
-    if (this.lostSince) this.recordInterruption()
-    this.lostSince = undefined
-    const member=await this.connector.me()
-    this.sessionOwner=member.owner
-    this.grantVersion=member.grantVersion
-    this.cursorSource=this.store.accountCheckpoint(this.name,member.owner)
-    const until = this.clock.now().toISOString()
-    const abort = new AbortController()
-    const cursor = this.expiredCursor ? undefined : this.store.checkpoint(this.cursorSource)?.cursor ?? undefined
-    this.expiredCursor = false
-    let reader: AsyncIterator<Change>
-    try { reader = this.connector.watch(cursor, abort.signal)[Symbol.asyncIterator]() }
-    catch (error) {
-      if (!cursor || !(error instanceof WatchCursorExpired)) throw error
-      reader = this.connector.watch(undefined, abort.signal)[Symbol.asyncIterator]()
-    }
-    // A source without a resume token may commit verified pushes while backfill is running.
-    // Only completed history pages advance that stream's coverage checkpoint.
-    const session: Session = { abort, catchingUp:true, buffer:this.connector.watchResume==='history' ? undefined : [], reader }
-    this.session = session
-    session.done = this.consume(session)
-    this.aliases.clear()
-    this.people.clear()
-    await this.registerPerson(this.sessionOwner)
+  private async collectStreams(until: string): Promise<Set<Ref>> {
     const streams = new Set<Ref>()
     let page: string | undefined
     do {
@@ -252,6 +309,40 @@ export class SourceRunner {
       for (const alias of result.items) streams.add(await this.register(alias))
       page = result.next
     } while (page && !this.stopped)
+    return streams
+  }
+  private async connect() {
+    if (this.lostSince) this.recordInterruption()
+    this.lostSince = undefined
+    const member=await this.connector.me()
+    this.sessionOwner=member.owner
+    this.grantVersion=member.grantVersion
+    this.cursorSource=this.store.accountCheckpoint(this.name,member.owner)
+    const until = this.clock.now().toISOString()
+    const abort = new AbortController()
+    let session: Session
+    if (this.isPollMode) {
+      session = { abort, catchingUp: true }
+      this.session = session
+    } else {
+      const cursor = this.expiredCursor ? undefined : this.store.checkpoint(this.cursorSource)?.cursor ?? undefined
+      this.expiredCursor = false
+      let reader: AsyncIterator<Change>
+      try { reader = this.connector.watch(cursor, abort.signal)[Symbol.asyncIterator]() }
+      catch (error) {
+        if (!cursor || !(error instanceof WatchCursorExpired)) throw error
+        reader = this.connector.watch(undefined, abort.signal)[Symbol.asyncIterator]()
+      }
+      // A source without a resume token may commit verified pushes while backfill is running.
+      // Only completed history pages advance that stream's coverage checkpoint.
+      session = { abort, catchingUp:true, buffer:this.connector.watchResume==='history' ? undefined : [], reader }
+      this.session = session
+      session.done = this.consume(session)
+    }
+    this.aliases.clear()
+    this.people.clear()
+    await this.registerPerson(this.sessionOwner)
+    const streams = await this.collectStreams(until)
     const repairs: { stream: Ref, from: string, to: string }[] = []
     for (const stream of streams) {
       if (this.stopped) return
@@ -272,6 +363,25 @@ export class SourceRunner {
     session.catchingUp = false
     this.privateEvents?.ready(this.name,member.owner,member.grantVersion)
     this.repairAfter = this.clock.now().getTime() + 60_000
+    if (this.isPollMode) {
+      this.link = (await this.connector.status()).link
+    }
+  }
+  private async pollSync() {
+    if (!this.isPollMode || !this.session || this.session.catchingUp || this.stopped) return
+    const until = this.clock.now().toISOString()
+    const streams = await this.collectStreams(until)
+    const repairs: { stream: Ref, from: string, to: string }[] = []
+    for (const stream of streams) {
+      if (this.stopped) return
+      const olderGaps = await this.backfill(stream, until)
+      for (const gap of olderGaps) repairs.push({ stream, ...gap })
+    }
+    for (const gap of repairs) {
+      if (this.stopped) return
+      await this.scan(gap.stream, gap.from, gap.to)
+    }
+    this.link = (await this.connector.status()).link
   }
   private async repairKnownGap() {
     if (this.connector.watchResume !== 'history' || !this.session || this.session.catchingUp) return
@@ -305,10 +415,18 @@ export class SourceRunner {
       }
       if (this.session && !await this.sameSession()) await this.disconnect()
       if (!this.session && !this.stopped && (link === 'online' || link === 'degraded')) await this.connect()
-      else if (this.session && !retry) await this.repairKnownGap()
+      else if (this.session && !retry) {
+        if (this.isPollMode) await this.pollSync()
+        else await this.repairKnownGap()
+      }
+      if (this.isPollMode) {
+        if (this.link === 'online' && !this.error) this.consecutiveFailures = 0
+        else this.consecutiveFailures++
+      }
     } catch (error) {
       this.link = 'degraded'
       this.error = String(error)
+      this.consecutiveFailures++
       await this.disconnect()
     }
     this.announce()
@@ -320,7 +438,7 @@ export class SourceRunner {
   async start() {
     const tick = async () => {
       await this.refresh()
-      if (!this.stopped) this.cancelPoll = this.clock.schedule(pollMs, tick)
+      if (!this.stopped) this.cancelPoll = this.clock.schedule(this.nextTickDelayMs(), tick)
     }
     await tick()
   }

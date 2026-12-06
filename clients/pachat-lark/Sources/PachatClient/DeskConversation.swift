@@ -147,6 +147,9 @@ public struct PersonalDeskConversation: View {
             DeskUndoToast(undo: undo, progress: desk.undoProgress) {
               desk.cancelUndo(runCancel: true)
             }
+            .onAppear {
+              desk.reportOutboundVisibleIfNeeded(undo)
+            }
           }
         }.padding(18)
       }
@@ -212,14 +215,16 @@ public struct PersonalDeskConversation: View {
       .padding(3)
       .background(Color(rgb: 0xf0edea), in: Capsule())
 
-      Button {
-        desk.simulateIncomingChange()
-      } label: {
-        Text("模拟新消息打断")
-          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
-          .padding(.horizontal, 12).frame(height: 30)
-          .background(Theme.purple, in: Capsule())
-      }.help("模拟收到新消息，观察感知过时保护")
+      if desk.isDemoMode {
+        Button {
+          desk.simulateIncomingChange()
+        } label: {
+          Text("模拟新消息打断")
+            .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+            .padding(.horizontal, 12).frame(height: 30)
+            .background(Theme.purple, in: Capsule())
+        }.help("模拟收到新消息，观察感知过时保护")
+      }
 
       Button {
         Task { await desk.refresh() }
@@ -417,10 +422,26 @@ public struct PersonalDeskConversation: View {
                 .background(Theme.purple, in: RoundedRectangle(cornerRadius: 9))
             }
             ForEach(apiBriefs) { item in
-              VStack(alignment: .leading, spacing: 2) {
+              VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: item.title).font(Theme.font(12, .semibold)).lineLimit(1)
                 if !item.reason.isEmpty {
                   Text(verbatim: item.reason).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(2)
+                }
+                if item.kind == "candidate" {
+                  HStack(spacing: 6) {
+                    Button("升级待办") {
+                      Task { _ = await desk.sendFunnelFeedback(candidateId: item.id, action: "promote") }
+                    }
+                    .font(Theme.font(10.5, .semibold)).foregroundStyle(Theme.agent)
+                    Button("忽略") {
+                      Task { _ = await desk.sendFunnelFeedback(candidateId: item.id, action: "dismiss") }
+                    }
+                    .font(Theme.font(10.5, .medium)).foregroundStyle(Theme.muted)
+                    Button("静音来源") {
+                      Task { _ = await desk.sendFunnelFeedback(candidateId: item.id, action: "mute_stream") }
+                    }
+                    .font(Theme.font(10.5, .medium)).foregroundStyle(Theme.muted)
+                  }
                 }
               }
               .padding(.horizontal, 8).padding(.vertical, 5)
@@ -793,7 +814,7 @@ public struct PersonalDeskConversation: View {
       HStack {
         Text("① 执行与委派（谁来做 · 在哪做）").font(Theme.font(12, .bold))
         Spacer()
-        Text("阶段 1 模拟只读 Worker · 产出自动回填草稿").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+        Text("Core Harness 只读协作 · 产出自动回填草稿").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
       }
       DeskFlowLayout(spacing: 8, lineSpacing: 8) {
         ForEach(DeskWorker.allCases) { worker in
@@ -1034,26 +1055,23 @@ public struct PersonalDeskConversation: View {
         Text(verbatim: fb).font(Theme.font(12, .semibold)).foregroundStyle(Theme.green)
       }
 
-      // Inline rewrite strip
+      // Inline rewrite strip (backed by Core POST /api/chief/ask + /api/learnings)
       HStack(spacing: 7) {
-        TextField("吩咐改稿，如「语气更温和」", text: $inlinePrompt)
+        TextField("吩咐幕僚改稿，如「语气更温和」", text: $inlinePrompt)
           .textFieldStyle(.plain).font(Theme.font(12))
           .padding(.horizontal, 12).frame(height: 30)
           .overlay(Capsule().stroke(Theme.line, lineWidth: 1))
           .onSubmit {
             let cmd = inlinePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cmd.isEmpty else { return }
-            let short = ep.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? ep.title
-            desk.setCustomDraft("（按「\(cmd)」调整）\(ep.person)，关于「\(short)」我已核对最新状态，稍后同步明确结论。", for: ep.id, feedback: "已按「\(cmd)」原地改稿。")
             inlinePrompt = ""
+            Task { await desk.rewriteDraftViaChief(episode: ep, instruction: cmd) }
           }
         Button("语气更温和") {
-          let short = ep.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? ep.title
-          desk.setCustomDraft("\(ep.person)辛苦！关于「\(short)」我这边已核对最新进展，稍后同步你确认结论～", for: ep.id, feedback: "Personal Agent 已按「语气更温和」原地改稿。")
+          Task { await desk.rewriteDraftViaChief(episode: ep, instruction: "语气更温和，保持事实准确") }
         }.modifier(DeskPillStyle())
         Button("压成一句话") {
-          let short = ep.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? ep.title
-          desk.setCustomDraft("收到，\(short) 我已安排核查，稍后同步结论。", for: ep.id, feedback: "Personal Agent 已按「压成一句话」原地改稿。")
+          Task { await desk.rewriteDraftViaChief(episode: ep, instruction: "压缩成一句话结论") }
         }.modifier(DeskPillStyle())
         if editingCustom {
           Button("恢复引用版") {
@@ -1132,7 +1150,8 @@ public struct PersonalDeskConversation: View {
     } else if let blocker = ep.blockedBy {
       summary = "条件 Watch 生效中：等待「\(blocker.title)」完结后自动唤醒。"
     } else if let wal = ep.walReceipt {
-      summary = "已于 \(DeskProjection.shortTime(wal.recordedAt)) 登记本地演示 WAL（幂等键 \(wal.idempotencyKey.prefix(8))，未真发飞书）。"
+      let modeTag = wal.provenanceBadge ?? "〔manual〕"
+      summary = "\(modeTag) 已于 \(DeskProjection.shortTime(wal.recordedAt)) 登记 OutboundGate WAL（幂等键 \(wal.idempotencyKey.prefix(8))）。"
     } else if ep.coreBucket == .snoozed {
       summary = "已在 Core 真实推迟（\(ep.tag)）。"
     } else if ep.status == .done {
@@ -1143,6 +1162,13 @@ public struct PersonalDeskConversation: View {
     let canUndo = DeskProjection.parseISO(ep.primary.undoUntil).map { $0 > Date() } ?? false
 
     return HStack(spacing: 10) {
+      if let badge = ep.walReceipt?.provenanceBadge {
+        Text(verbatim: badge)
+          .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+          .foregroundStyle(Theme.agent)
+          .padding(.horizontal, 7).padding(.vertical, 3)
+          .background(Theme.purple, in: Capsule())
+      }
       Text(verbatim: summary).font(Theme.font(12)).foregroundStyle(Theme.muted)
         .fixedSize(horizontal: false, vertical: true)
       Spacer()
@@ -1160,7 +1186,7 @@ public struct PersonalDeskConversation: View {
         Button("解除前置 Watch") { desk.removeWatch(to: ep.id) }.modifier(DeskPillStyle())
       }
       if ep.walReceipt != nil {
-        Button("撤回演示 WAL") { desk.reopenWal(for: ep.id) }.modifier(DeskPillStyle())
+        Button("撤回本地草稿记录") { desk.reopenWal(for: ep.id) }.modifier(DeskPillStyle())
       }
     }
     .padding(14)

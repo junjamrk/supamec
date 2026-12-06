@@ -14,7 +14,7 @@ import { createEngine } from '../engine.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { AnchorIndex } from '../knowledge/anchors.ts'
-import { DreamEngine, formatDreamBriefSummary } from '../knowledge/dream.ts'
+import { DreamEngine, formatDreamBriefSummary, formatMorningNoteSummary } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { PeopleIndex } from '../knowledge/people-index.ts'
 import { SqliteVecStore } from '../knowledge/sqlite-vec-store.ts'
@@ -451,18 +451,29 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       'Original truth: run smoke tests before deploy.',
     )
 
-    // 3. Passing dream commits cleanly with AIU_NETWORK_DISABLED=1 and NO_PROXY=* inside isolated worktree
+    // 3. Passing dream commits cleanly with allowExternalTools=false and isolated git env (zero global process.env mutation)
     now += 10_000
-    let observedNetworkEnv: Record<string, string | undefined> = {}
+    const prevGlobalDisabled = process.env.AIU_NETWORK_DISABLED
+    const prevGlobalNoProxy = process.env.NO_PROXY
+    let observedIsolation: {
+      allowExternalTools?: boolean
+      networkAllowed?: boolean
+      gitConfigGlobal?: string
+      gitConfigNosystem?: string
+      procDisabled?: string | undefined
+      procNoProxy?: string | undefined
+    } = {}
     let observedWorktreePath = ''
     const committed = await dream.runDream({
       owner: OWNER,
       triggerKind: 'nightly',
-      consolidate: ({ worktreePath, env, writeWorktreePage }) => {
+      consolidate: ({ worktreePath, allowExternalTools, isolation, writeWorktreePage }) => {
         observedWorktreePath = worktreePath
-        observedNetworkEnv = {
-          envArgDisabled: env.AIU_NETWORK_DISABLED,
-          envArgNoProxy: env.NO_PROXY,
+        observedIsolation = {
+          allowExternalTools,
+          networkAllowed: isolation.networkAllowed,
+          gitConfigGlobal: isolation.gitEnv.GIT_CONFIG_GLOBAL,
+          gitConfigNosystem: isolation.gitEnv.GIT_CONFIG_NOSYSTEM,
           procDisabled: process.env.AIU_NETWORK_DISABLED,
           procNoProxy: process.env.NO_PROXY,
         }
@@ -484,11 +495,15 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     assert.equal(committed.run?.status, 'committed')
     assert.equal(committed.run?.pagesUpdated, 2)
     assert.equal(committed.briefLine, '昨晚自动更新了 2 页，查看 diff / 一键撤销 (git revert)')
+    assert.equal(committed.morningNote, '昨晚更新 2 页 · [看 diff] [逐项保留/一键撤销]')
     assert.equal(formatDreamBriefSummary(committed.run!), committed.briefLine)
-    assert.equal(observedNetworkEnv.envArgDisabled, '1')
-    assert.equal(observedNetworkEnv.envArgNoProxy, '*')
-    assert.equal(observedNetworkEnv.procDisabled, '1')
-    assert.equal(observedNetworkEnv.procNoProxy, '*')
+    assert.equal(formatMorningNoteSummary(committed.run!), committed.morningNote)
+    assert.equal(observedIsolation.allowExternalTools, false)
+    assert.equal(observedIsolation.networkAllowed, false)
+    assert.equal(observedIsolation.gitConfigGlobal, '/dev/null')
+    assert.equal(observedIsolation.gitConfigNosystem, '1')
+    assert.equal(observedIsolation.procDisabled, prevGlobalDisabled)
+    assert.equal(observedIsolation.procNoProxy, prevGlobalNoProxy)
     // Worktree cleaned up after commit
     assert.equal(existsSync(observedWorktreePath), false)
 

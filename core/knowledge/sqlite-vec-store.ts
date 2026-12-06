@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { CjkFtsIndex, segmentForCjkFts } from './cjk-fts.ts'
 import {
   canAccessBrainSensitivity,
   normalizeSensitivity,
@@ -57,107 +58,24 @@ export interface KBSearchHit {
 
 export type LocalEmbedder = (text: string) => Float32Array | number[]
 
-function tokenizeText(text: string): string[] {
-  const out: string[] = []
-  const lower = text.toLowerCase()
-  for (const m of lower.matchAll(/[a-z0-9_./:@#-]{2,}/gu)) {
-    out.push(m[0])
-    const subParts = m[0].split(/[./:@_-]+/u).filter(p => p.length >= 2)
-    for (const part of subParts) {
-      out.push(part)
-    }
-  }
-  for (const m of lower.matchAll(/\p{Script=Han}+/gu)) {
-    const run = m[0]
-    for (let i = 0; i < run.length; i += 1) {
-      out.push(run[i]!)
-      if (i + 1 < run.length) out.push(run.slice(i, i + 2))
-      if (i + 2 < run.length) out.push(run.slice(i, i + 3))
-    }
-  }
-  return out
+/**
+ * Compatibility no-op shim kept until M3-INT removes external callers.
+ * SuperAgent v3 memory retrieval is strictly embedding-free.
+ */
+export function computeLocalEmbedding(_text: string, dims = DEFAULT_EMBEDDING_DIMS): Float32Array {
+  return new Float32Array(dims)
 }
 
-export function computeLocalEmbedding(text: string, dims = DEFAULT_EMBEDDING_DIMS): Float32Array {
-  const vec = new Float32Array(dims)
-  const tokens = tokenizeText(text)
-  if (tokens.length === 0) return vec
-
-  for (const tok of tokens) {
-    const digest = createHash('sha256').update(tok, 'utf8').digest()
-    const bucketA = digest.readUInt16LE(0) % dims
-    const signA = (digest[2]! & 1) === 0 ? 1 : -1
-    const bucketB = digest.readUInt16LE(3) % dims
-    const signB = (digest[5]! & 1) === 0 ? 1 : -1
-    const weight = tok.length >= 3 ? 1.0 : 0.7
-    vec[bucketA] = (vec[bucketA] ?? 0) + signA * weight
-    vec[bucketB] = (vec[bucketB] ?? 0) + signB * weight * 0.5
-  }
-
-  let sumSq = 0
-  for (let i = 0; i < dims; i += 1) {
-    const v = vec[i] ?? 0
-    sumSq += v * v
-  }
-  if (sumSq > 0) {
-    const invNorm = 1 / Math.sqrt(sumSq)
-    for (let i = 0; i < dims; i += 1) {
-      vec[i] = (vec[i] ?? 0) * invNorm
-    }
-  }
-  return vec
-}
-
-function toFloat32Array(input: Float32Array | number[]): Float32Array {
-  if (input instanceof Float32Array) return input
-  return Float32Array.from(input)
-}
-
-function vectorNorm(vec: Float32Array): number {
-  let sumSq = 0
-  for (let i = 0; i < vec.length; i += 1) {
-    const v = vec[i] ?? 0
-    sumSq += v * v
-  }
-  return Math.sqrt(sumSq)
-}
-
-function encodeFloat32Blob(vec: Float32Array): Uint8Array {
-  return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength)
-}
-
-function decodeFloat32Blob(blob: Uint8Array, dims: number): Float32Array {
-  const copy = new Uint8Array(blob.byteLength)
-  copy.set(blob)
-  const view = new Float32Array(copy.buffer)
-  return view.length === dims ? view : view.subarray(0, dims)
-}
-
+/**
+ * Compatibility no-op shim kept until M3-INT removes external callers.
+ */
 export function cosineSimilarity(
-  a: Float32Array,
-  normA: number,
-  b: Float32Array,
-  normB: number,
+  _a: Float32Array,
+  _normA: number,
+  _b: Float32Array,
+  _normB: number,
 ): number {
-  if (normA <= 0 || normB <= 0) return 0
-  const len = Math.min(a.length, b.length)
-  let dot = 0
-  for (let i = 0; i < len; i += 1) {
-    dot += (a[i] ?? 0) * (b[i] ?? 0)
-  }
-  return dot / (normA * normB)
-}
-
-function buildFtsQuery(raw: string): string | null {
-  const terms = [...new Set(
-    raw
-      .toLowerCase()
-      .split(/[\s,;:!?()[\]{}"'`]+/u)
-      .map(s => s.trim())
-      .filter(s => s.length >= 2),
-  )]
-  if (terms.length === 0) return null
-  return terms.map(t => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+  return 0
 }
 
 function makeExcerpt(compiledTruth: string, body: string, query: string): string {
@@ -172,11 +90,23 @@ function makeExcerpt(compiledTruth: string, body: string, query: string): string
   return lines.slice(0, 3).join(' ').slice(0, 260)
 }
 
+function computeDocHash(doc: KBIndexDocument, trustTag: TrustTag, sensitivity: SensitivityLevel, wikilinks: readonly string[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify([doc.slug.trim(), doc.title, doc.compiledTruth, doc.timeline, doc.body, trustTag, sensitivity, wikilinks]))
+    .digest('hex')
+}
+
+/**
+ * Embedding-Free SQLite FTS5 + `[[wikilink]]` Knowledge Store.
+ *
+ * Preserves the `SqliteVecStore` class name & method signatures as a compatibility shim
+ * until `M3-INT` removes legacy callers, while operating 100% without vector embeddings.
+ */
 export class SqliteVecStore {
   readonly brain: BrainKind
   readonly dbPath: string
   private readonly db: DatabaseSync
-  private readonly embedder: LocalEmbedder
+  private readonly fts: CjkFtsIndex
 
   constructor(options: {
     brain: BrainKind
@@ -185,17 +115,21 @@ export class SqliteVecStore {
   }) {
     this.brain = options.brain
     this.dbPath = options.dbPath
-    this.embedder = options.embedder ?? computeLocalEmbedding
     if (this.dbPath !== ':memory:') {
       mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 })
     }
     this.db = new DatabaseSync(this.dbPath)
     try {
       this.initSchema()
+      this.fts = new CjkFtsIndex(this.db)
     } catch (error) {
       this.db.close()
       throw error
     }
+  }
+
+  getDatabase(): DatabaseSync {
+    return this.db
   }
 
   private initSchema(): void {
@@ -226,22 +160,6 @@ export class SqliteVecStore {
       CREATE INDEX IF NOT EXISTS kb_docs_slug ON kb_docs(slug);
       CREATE INDEX IF NOT EXISTS kb_docs_sens ON kb_docs(sensitivity, trust_tag);
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
-        doc_id UNINDEXED,
-        slug,
-        title,
-        compiled_truth,
-        body,
-        tokenize='unicode61'
-      );
-
-      CREATE TABLE IF NOT EXISTS kb_vectors (
-        doc_id TEXT PRIMARY KEY REFERENCES kb_docs(doc_id) ON DELETE CASCADE,
-        dim INTEGER NOT NULL,
-        norm REAL NOT NULL,
-        embedding_blob BLOB NOT NULL
-      );
-
       CREATE TABLE IF NOT EXISTS kb_links (
         from_slug TEXT NOT NULL,
         to_slug TEXT NOT NULL,
@@ -262,18 +180,18 @@ export class SqliteVecStore {
 
   private withTx<T>(work: () => T): T {
     const nested = this.db.isTransaction
-    this.db.exec(nested ? 'SAVEPOINT kb_vec_tx' : 'BEGIN IMMEDIATE')
+    this.db.exec(nested ? 'SAVEPOINT kb_fts_tx' : 'BEGIN IMMEDIATE')
     try {
       const res = work()
-      this.db.exec(nested ? 'RELEASE kb_vec_tx' : 'COMMIT')
+      this.db.exec(nested ? 'RELEASE kb_fts_tx' : 'COMMIT')
       return res
     } catch (error) {
-      this.db.exec(nested ? 'ROLLBACK TO kb_vec_tx; RELEASE kb_vec_tx' : 'ROLLBACK')
+      this.db.exec(nested ? 'ROLLBACK TO kb_fts_tx; RELEASE kb_fts_tx' : 'ROLLBACK')
       throw error
     }
   }
 
-  upsert(doc: KBIndexDocument, precomputedEmbedding?: Float32Array | number[]): void {
+  upsert(doc: KBIndexDocument, _precomputedEmbedding?: Float32Array | number[]): void {
     const slug = doc.slug.trim()
     if (!slug) throw new Error('KB document slug must be non-empty')
     const docId = `${this.brain}:${slug}`
@@ -284,12 +202,12 @@ export class SqliteVecStore {
     )
     const wikilinks = [...new Set(doc.wikilinks.map(w => w.trim()).filter(Boolean))]
     const frontmatter = doc.frontmatter ?? {}
-    const combinedText = `${doc.title}\n${doc.compiledTruth}\n${doc.body}`
-    const contentHash = createHash('sha256')
-      .update(JSON.stringify([slug, doc.title, doc.compiledTruth, doc.timeline, doc.body, trustTag, sensitivity, wikilinks]))
-      .digest('hex')
-    const embedding = toFloat32Array(precomputedEmbedding ?? this.embedder(combinedText))
-    const norm = vectorNorm(embedding)
+    const contentHash = computeDocHash(doc, trustTag, sensitivity, wikilinks)
+
+    const existing = this.db.prepare('SELECT content_hash FROM kb_docs WHERE doc_id = ?').get(docId) as { content_hash?: string } | undefined
+    if (existing?.content_hash === contentHash && this.fts.hasSameHash(docId, contentHash)) {
+      return
+    }
 
     this.withTx(() => {
       this.db.prepare(`
@@ -325,18 +243,14 @@ export class SqliteVecStore {
         doc.updatedAt,
       )
 
-      this.db.prepare('DELETE FROM kb_fts WHERE doc_id = ?').run(docId)
-      this.db.prepare('INSERT INTO kb_fts(doc_id, slug, title, compiled_truth, body) VALUES (?, ?, ?, ?, ?)')
-        .run(docId, slug, doc.title, doc.compiledTruth, doc.body)
-
-      this.db.prepare(`
-        INSERT INTO kb_vectors(doc_id, dim, norm, embedding_blob)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(doc_id) DO UPDATE SET
-          dim = excluded.dim,
-          norm = excluded.norm,
-          embedding_blob = excluded.embedding_blob
-      `).run(docId, embedding.length, norm, encodeFloat32Blob(embedding))
+      this.fts.indexDocument({
+        docId,
+        slug,
+        title: doc.title,
+        compiledTruth: doc.compiledTruth,
+        body: doc.body,
+        updatedAt: doc.updatedAt,
+      })
 
       this.db.prepare('DELETE FROM kb_links WHERE from_slug = ?').run(slug)
       const insertLink = this.db.prepare('INSERT OR IGNORE INTO kb_links(from_slug, to_slug) VALUES (?, ?)')
@@ -347,23 +261,36 @@ export class SqliteVecStore {
   }
 
   remove(slug: string): boolean {
-    const docId = `${this.brain}:${slug.trim()}`
+    const clean = slug.trim()
+    const docId = `${this.brain}:${clean}`
     return this.withTx(() => {
-      this.db.prepare('DELETE FROM kb_fts WHERE doc_id = ?').run(docId)
-      this.db.prepare('DELETE FROM kb_links WHERE from_slug = ?').run(slug.trim())
+      this.fts.removeDocument(docId)
+      this.db.prepare('DELETE FROM kb_links WHERE from_slug = ?').run(clean)
       const res = this.db.prepare('DELETE FROM kb_docs WHERE doc_id = ?').run(docId)
       return Number(res.changes) > 0
     })
   }
 
+  /**
+   * Incremental content_sha256 sync (replaces legacy full-wipe rebuild so unchanged pages are skipped on boot).
+   */
   replaceAll(
     docs: readonly KBIndexDocument[],
-    precomputedEmbeddings?: ReadonlyMap<string, Float32Array | number[]>,
+    _precomputedEmbeddings?: ReadonlyMap<string, Float32Array | number[]>,
   ): { indexed: number } {
     return this.withTx(() => {
-      this.db.exec('DELETE FROM kb_fts; DELETE FROM kb_vectors; DELETE FROM kb_links; DELETE FROM kb_docs;')
+      const seenDocIds = new Set<string>()
       for (const doc of docs) {
-        this.upsert(doc, precomputedEmbeddings?.get(doc.slug.trim()))
+        const slug = doc.slug.trim()
+        if (!slug) continue
+        seenDocIds.add(`${this.brain}:${slug}`)
+        this.upsert(doc)
+      }
+      const existingRows = this.db.prepare('SELECT doc_id, slug FROM kb_docs').all() as Array<{ doc_id: string, slug: string }>
+      for (const row of existingRows) {
+        if (!seenDocIds.has(row.doc_id)) {
+          this.remove(row.slug)
+        }
       }
       return { indexed: docs.length }
     })
@@ -388,7 +315,7 @@ export class SqliteVecStore {
     return out
   }
 
-  search(queryInput: KBSearchQuery, precomputedQueryEmbedding?: Float32Array | number[]): KBSearchHit[] {
+  search(queryInput: KBSearchQuery, _precomputedQueryEmbedding?: Float32Array | number[]): KBSearchHit[] {
     const query = queryInput.query.trim()
     const limit = Math.max(1, Math.min(50, Math.floor(queryInput.limit ?? 10)))
     const maxSensitivity = queryInput.maxSensitivity ?? 'normal'
@@ -411,29 +338,19 @@ export class SqliteVecStore {
     }
     if (rowById.size === 0) return []
 
-    const lexicalScores = new Map<string, number>()
-    const ftsExpr = buildFtsQuery(query)
-    if (ftsExpr) {
-      try {
-        const ftsRows = this.db.prepare(`
-          SELECT doc_id, bm25(kb_fts, 1.0, 4.0, 3.0, 1.0) AS rank_score
-          FROM kb_fts
-          WHERE kb_fts MATCH ?
-          ORDER BY rank_score ASC
-          LIMIT 50
-        `).all(ftsExpr)
-        ftsRows.forEach((r, idx) => {
-          const id = String(r.doc_id)
-          if (!rowById.has(id)) return
-          lexicalScores.set(id, 1 / (idx + 1))
-        })
-      } catch {
-        // Fallback below handles special syntax queries
+    const ftsScores = new Map<string, number>()
+    for (const hit of this.fts.search(query, { limit: 50, mode: 'OR' })) {
+      if (rowById.has(hit.docId)) {
+        ftsScores.set(hit.docId, hit.rankScore)
       }
     }
 
-    // Supplement with CJK bigram / exact substring & symbol matching
-    const queryTokens = [...new Set(tokenizeText(query))]
+    const lexicalScores = new Map<string, number>()
+    const queryTokens = [...new Set(
+      segmentForCjkFts(query, { forQuery: true })
+        .split(/\s+/u)
+        .filter(Boolean),
+    )]
     const lowerQuery = query.toLowerCase()
     for (const [docId, row] of rowById.entries()) {
       const slug = String(row.slug).toLowerCase()
@@ -456,44 +373,26 @@ export class SqliteVecStore {
         }
         bonus += matchedTokens / queryTokens.length
       }
-      if (bonus > 0) {
-        lexicalScores.set(docId, (lexicalScores.get(docId) ?? 0) + bonus)
+      const ftsRank = ftsScores.get(docId) ?? 0
+      const combinedLex = ftsRank + bonus
+      if (combinedLex > 0) {
+        lexicalScores.set(docId, combinedLex)
       }
     }
 
-    // Cosine vector similarity (strictly match vector dimensionality across embedder upgrades)
-    const qVec = toFloat32Array(precomputedQueryEmbedding ?? this.embedder(query))
-    const qNorm = vectorNorm(qVec)
-    const vectorScores = new Map<string, number>()
-    if (qNorm > 0) {
-      const vecRows = this.db.prepare('SELECT doc_id, dim, norm, embedding_blob FROM kb_vectors').all()
-      for (const vr of vecRows) {
-        const docId = String(vr.doc_id)
-        if (!rowById.has(docId)) continue
-        const dim = Number(vr.dim)
-        if (dim !== qVec.length) continue
-        const blob = vr.embedding_blob as Uint8Array
-        const vec = decodeFloat32Blob(blob, dim)
-        const sim = cosineSimilarity(qVec, qNorm, vec, Number(vr.norm))
-        if (sim > 0.05) {
-          vectorScores.set(docId, sim)
-        }
-      }
-    }
-
-    // RRF fusion across lexical and vector rankings
-    const lexicalRanked = [...lexicalScores.entries()].sort((a, b) => b[1] - a[1])
-    const vectorRanked = [...vectorScores.entries()].sort((a, b) => b[1] - a[1])
-    const rrfK = 30
+    // RRF (k = 60) across FTS5 BM25 and exact/CJK lexical rankings
+    const ftsRanked = [...ftsScores.entries()].sort((a, b) => b[1] - a[1])
+    const lexRanked = [...lexicalScores.entries()].sort((a, b) => b[1] - a[1])
+    const rrfK = 60
     const rrfScores = new Map<string, number>()
-    lexicalRanked.forEach(([docId], idx) => {
+    ftsRanked.forEach(([docId], idx) => {
       rrfScores.set(docId, (rrfScores.get(docId) ?? 0) + 1 / (rrfK + idx + 1))
     })
-    vectorRanked.forEach(([docId], idx) => {
-      rrfScores.set(docId, (rrfScores.get(docId) ?? 0) + 0.85 / (rrfK + idx + 1))
+    lexRanked.forEach(([docId], idx) => {
+      rrfScores.set(docId, (rrfScores.get(docId) ?? 0) + 1 / (rrfK + idx + 1))
     })
 
-    // 1-hop [[wikilink]] graph expansion from top seeds
+    // 1-hop [[wikilink]] graph expansion from top-3 seeds
     const graphBoosts = new Map<string, number>()
     if (queryInput.includeGraphExpansion !== false) {
       const seeds = [...rrfScores.entries()]
@@ -533,17 +432,16 @@ export class SqliteVecStore {
       const row = rowById.get(docId)
       if (!row) continue
       const lex = lexicalScores.get(docId) ?? 0
-      const vec = vectorScores.get(docId) ?? 0
       const graphBoost = graphBoosts.get(docId) ?? 0
-      if (lex <= 0 && vec <= 0.12 && graphBoost <= 0) continue
+      if (lex <= 0 && graphBoost <= 0) continue
       const trust = normalizeTrustTag(row.trust_tag)
-      const baseScore = (rrfScores.get(docId) ?? 0) + graphBoost + lex * 0.05 + vec * 0.1
+      const baseScore = (rrfScores.get(docId) ?? 0) + graphBoost + lex * 0.05
       const weightedScore = baseScore * trustWeight(trust)
       combined.push({
         row,
         score: Number(weightedScore.toFixed(6)),
         lexicalScore: Number(lex.toFixed(6)),
-        vectorScore: Number(vec.toFixed(6)),
+        vectorScore: 0,
         graphBoost: Number(graphBoost.toFixed(6)),
       })
     }
@@ -561,13 +459,12 @@ export class SqliteVecStore {
 
   stats(): { brain: BrainKind, dbPath: string, docCount: number, vectorCount: number, linkCount: number } {
     const docs = this.db.prepare('SELECT COUNT(*) AS n FROM kb_docs').get()
-    const vecs = this.db.prepare('SELECT COUNT(*) AS n FROM kb_vectors').get()
     const links = this.db.prepare('SELECT COUNT(*) AS n FROM kb_links').get()
     return {
       brain: this.brain,
       dbPath: this.dbPath,
       docCount: Number(docs?.n ?? 0),
-      vectorCount: Number(vecs?.n ?? 0),
+      vectorCount: 0,
       linkCount: Number(links?.n ?? 0),
     }
   }

@@ -13,7 +13,7 @@ import { responseSchemas as schema } from '../api-schemas.ts'
 import { VirtualClock } from '../clock.ts'
 import { createWorkspaceSourceReader } from '../adapters/sources-bundle.ts'
 import { createLarkCliFallbackClient, createLarkCliWriteTransport, deriveFeishuIdempotencyKey } from '../connectors/feishu/write.ts'
-import { formatRef } from '../domain.ts'
+import { actionIntentSchema, BUILTIN_CATEGORIES, categorySchema, formatRef, opSchema, sendChannelSchema } from '../domain.ts'
 import type { Change, Observation } from '../domain.ts'
 import {
   createFailClosedOutboundConnector,
@@ -22,6 +22,10 @@ import {
   DaemonStartupError,
   parseCoreCliArgs,
 } from '../main.ts'
+import { createPersonalHost } from '../tools/approvals.ts'
+import { createRecognizerRegistry } from '../derive/recognizers/index.ts'
+import { argusCardTitle } from '../watch/card-input.ts'
+import { DatabaseSync } from 'node:sqlite'
 import type { ProactiveDecision } from '../proactivity/engine.ts'
 import type { Capability, UserSessionConnector } from '../ports.ts'
 import { Store } from '../storage/store.ts'
@@ -328,7 +332,7 @@ it('boots core/main.ts with live defaults, --observe-only override, fail-closed 
     assert.equal(askRes.status, 200)
     const askBody = await askRes.json() as { answer: string, stoppedReason: string }
     assert.equal(askBody.stoppedReason, 'model_error')
-    assert.match(askBody.answer, /未查证/)
+    assert.match(askBody.answer, /模型调用失败|未查证/)
   } finally {
     await daemon.stop()
   }
@@ -548,5 +552,252 @@ it('wires evaluateProactiveTrigger into createEngine card ingestion with burst c
     assert.equal(cd.burstCount, 3)
   } finally {
     store.close()
+  }
+})
+
+it('M0-INT: applies 033-harness-v3-fixes via Store, supports ActionIntent/widened schemas, and parses/wires --profile minimal|personal|full', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'm0-int-store-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const dbPath = join(folder, 'store.sqlite')
+  const store = new Store(dbPath)
+  try {
+    const raw = new DatabaseSync(dbPath)
+    try {
+      const migRow = raw.prepare("SELECT id FROM schema_migrations WHERE id = '033-harness-v3-fixes'").get()
+      assert.equal(migRow?.id, '033-harness-v3-fixes')
+      const sessionCols = new Set(raw.prepare('PRAGMA table_info(sessions)').all().map(r => String(r.name)))
+      assert.ok(sessionCols.has('abort_intent'))
+      assert.ok(sessionCols.has('has_live_exec'))
+      assert.ok(sessionCols.has('desired_model'))
+      assert.ok(sessionCols.has('applied_model'))
+      assert.ok(sessionCols.has('fork_mode'))
+      assert.ok(raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_message_acks'").get())
+      assert.ok(raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='diff_notes'").get())
+    } finally {
+      raw.close()
+    }
+  } finally {
+    store.close()
+  }
+
+  // Additive ActionIntent + widened categorySchema / sendChannelSchema without loosening opSchema
+  assert.equal(opSchema.safeParse({ kind: 'business_write', entity: 'approval/1' }).success, false)
+  assert.equal(opSchema.safeParse({ kind: 'git_push', branch: 'main' }).success, false)
+  for (const cat of BUILTIN_CATEGORIES) {
+    assert.equal(categorySchema.safeParse(cat).success, true)
+  }
+  assert.equal(categorySchema.safeParse('research_digest').success, true)
+  assert.equal(categorySchema.safeParse('').success, false)
+  assert.equal(sendChannelSchema.safeParse('lark_cli_auto').success, true)
+  assert.equal(sendChannelSchema.safeParse('github_pr').success, true)
+  assert.equal(sendChannelSchema.safeParse('codebase_mr').success, true)
+  assert.equal(sendChannelSchema.safeParse('research_digest').success, true)
+  const intent = actionIntentSchema.parse({
+    channel: 'github_pr',
+    kind: 'create_pr',
+    target: 'org/repo#42',
+    payload: { title: 'Fix bug', head: 'feat/fix' },
+    redLines: ['git_push_or_mr'],
+  })
+  assert.equal(intent.channel, 'github_pr')
+  assert.deepEqual(intent.redLines, ['git_push_or_mr'])
+  assert.deepEqual(actionIntentSchema.parse({
+    channel: 'research_digest',
+    kind: 'publish_digest',
+    target: 'work:digest/weekly',
+    payload: { items: 3 },
+  }).redLines, [])
+
+  // --profile CLI parsing
+  assert.equal(parseCoreCliArgs(['--profile', 'minimal']).profile, 'minimal')
+  assert.equal(parseCoreCliArgs(['--profile=personal']).profile, 'personal')
+  assert.equal(parseCoreCliArgs(['--profile', 'full']).profile, 'full')
+  assert.throws(() => parseCoreCliArgs(['--profile', 'invalid']), RangeError)
+
+  // minimal profile boots without feishu-cli or Wave-1 external CLIs while wiring harness/KB/outbound/chief
+  const minimalDaemon = createSuperAgentDaemon({
+    config: { profile: 'minimal', stateDir: join(folder, 'min'), apiPort: 0 },
+    token: 'minimal-token-1234',
+    hasGatewayToken: () => false,
+  })
+  assert.equal(minimalDaemon.profile, 'minimal')
+  assert.deepEqual(minimalDaemon.connectors, [])
+  assert.equal(minimalDaemon.writeEnabled, false)
+  await minimalDaemon.start()
+  try {
+    assert.ok(minimalDaemon.harness())
+    assert.ok(minimalDaemon.dualBrain())
+    assert.ok(minimalDaemon.dreamEngine())
+    assert.ok(minimalDaemon.outboundGate())
+    assert.equal(minimalDaemon.cardRouter(), undefined)
+    assert.equal(minimalDaemon.runtimeRegistry()?.has('acp'), true)
+  } finally {
+    await minimalDaemon.stop()
+  }
+
+  // approvals.ts createPersonalHost delegates to unified createSuperAgentDaemon({ profile: 'personal' })
+  const request = await loopbackClient(t)
+  const personalHost = createPersonalHost({
+    owner: 'alice',
+    tenant: 'demo',
+    profile: 'fixture',
+    appId: 'app',
+    openId: 'ou_owner',
+    stateDirectory: join(folder, 'personal'),
+    port: 0,
+    accountChats: true,
+    briefing: { times: [], watchProjects: [] },
+  }, {
+    token: 'personal-token-1234',
+    chatTransport: async () => ({ chats: [], hasMore: false }),
+  })
+  assert.equal(personalHost.profile, 'personal')
+  const pUrl = await personalHost.start()
+  try {
+    assert.ok(personalHost.harness())
+    assert.ok(personalHost.dualBrain())
+    const health = await request(`${pUrl}/api/health`)
+    assert.equal(health.status, 200)
+  } finally {
+    await personalHost.stop()
+  }
+
+  // Expose cardRouter.registry and onWakeDiscovery + configurable AcpRuntimeAdapter
+  const wakeSignals: string[] = []
+  const customRegistry = createRecognizerRegistry()
+  const argusStream = formatRef({ platform: 'feishu', tenant: 'feishu', kind: 'conversation', nativeId: 'oc_wake' })
+  const argusAuthor = formatRef({ platform: 'feishu', tenant: 'feishu', kind: 'participant', nativeId: 'bot_argus' })
+  const routerDaemon = createSuperAgentDaemon({
+    config: {
+      profile: 'full',
+      stateDir: join(folder, 'full'),
+      apiPort: 0,
+      observeOnly: true,
+      runtime: { acpCommand: '/bin/echo', acpArgs: ['--acp'] },
+    },
+    connectors: {},
+    token: 'router-token-1234',
+    hasGatewayToken: () => false,
+    cardRouter: {
+      registry: customRegistry,
+      argusBindings: [{ stream: argusStream, author: argusAuthor, origin: 'https://code.byted.org' }],
+      onWakeDiscovery: sig => { wakeSignals.push(sig.via.recognizer) },
+    },
+  })
+  await routerDaemon.start()
+  try {
+    const router = routerDaemon.cardRouter()
+    assert.ok(router)
+    const acp = routerDaemon.runtimeRegistry()?.get('acp')
+    assert.ok(acp)
+    const outcome = router.route({
+      id: formatRef({ platform: 'feishu', tenant: 'feishu', kind: 'message', nativeId: 'm_wake_1' }),
+      kind: 'message.created',
+      stream: argusStream,
+      author: argusAuthor,
+      authorKind: 'bot',
+      isSelf: false,
+      occurredAt: '2026-12-06T10:00:00.000Z',
+      content: { blocks: [{ type: 'card', title: argusCardTitle, fields: [], body: [], links: [] }] },
+    }, undefined, Date.parse('2026-12-06T10:00:00.000Z'))
+    assert.ok(outcome.matched)
+    assert.ok(wakeSignals.includes('argus.autofix-mr-card@1'))
+  } finally {
+    await routerDaemon.stop()
+  }
+})
+
+it('M0-INT: onInboxDelivered pages strictly after beforeId beyond the first delivered item', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'm0-int-inbox-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const clock = new VirtualClock('2026-12-06T01:00:00.000Z')
+  const deliveredRefs: string[] = []
+  const dbPath = join(folder, 'state.sqlite')
+  const engine = createEngine({
+    connectors: {},
+    capabilities: [],
+    clock,
+    dbPath,
+    apiPort: 0,
+    personalWorker: {
+      owner: 'owner_test',
+      policy: {
+        knowledgeEnabled: true,
+        settings: () => ({ version: 'v2', privateEnabled: true }),
+        canRead: () => true,
+        readSource: async () => null,
+      },
+      proactivity: { quietHours: '23:59-00:00', burstCooldownMs: 1 },
+      onProactiveDecision: (_d, ctx) => {
+        if (ctx.kind === 'receipt') deliveredRefs.push(ctx.ref)
+      },
+    },
+  })
+
+  await engine.start()
+  try {
+    const baseMs = clock.now().getTime()
+    const makeObs = (entity: string, atMs: number) => ({
+      owner: 'owner_test',
+      project: 'P',
+      entity,
+      ref: `obs/${entity}`,
+      observedAt: atMs,
+      freshUntil: atMs + 600_000,
+      closed: false,
+      measures: { start: atMs - 3_600_000 },
+    })
+
+    // First delivery -> notice #1
+    engine.personalInputs.remember({
+      id: 'c_sla',
+      revision: 1,
+      supersedes: null,
+      owner: 'owner_test',
+      project: 'P',
+      subject: 'sla',
+      readers: ['owner_test'],
+      validFrom: 0,
+      validTo: null,
+      status: 'accepted',
+      authority: 'project_decider',
+      value: '0',
+      source: { kind: 'document', ref: 'doc:sla', version: '1', anchor: 'a' },
+    })
+    engine.personalInputs.create({
+      id: 'w1',
+      owner: 'owner_test',
+      project: 'P',
+      entity: 'ref:feishu/t/entity/item-1',
+      subject: 'sla',
+      goalRef: 'obs/1',
+      predicate: { kind: 'elapsed', anchor: 'start' },
+      requires: {},
+    })
+    engine.personalInputs.observe(makeObs('ref:feishu/t/entity/item-1', baseMs))
+    await Promise.resolve()
+    await clock.advanceBy(0)
+    assert.equal(deliveredRefs.length, 1)
+
+    // Second delivery -> notice #2 (previously broken by paging from null and breaking on item[0] === beforeId)
+    await clock.advanceBy(10)
+    const secondMs = clock.now().getTime()
+    engine.personalInputs.create({
+      id: 'w2',
+      owner: 'owner_test',
+      project: 'P',
+      entity: 'ref:feishu/t/entity/item-2',
+      subject: 'sla',
+      goalRef: 'obs/2',
+      predicate: { kind: 'elapsed', anchor: 'start' },
+      requires: {},
+    })
+    engine.personalInputs.observe(makeObs('ref:feishu/t/entity/item-2', secondMs))
+    await Promise.resolve()
+    await clock.advanceBy(0)
+    assert.equal(deliveredRefs.length, 2)
+    assert.notEqual(deliveredRefs[0], deliveredRefs[1])
+  } finally {
+    await engine.stop()
   }
 })

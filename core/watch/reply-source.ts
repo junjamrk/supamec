@@ -5,7 +5,7 @@ import { recognizeCard } from './card-input.ts'
 import type { CardWatchBinding } from './card-source.ts'
 import type { Clock,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
-import type { ReplyBinding } from '../storage/reply-waits.ts'
+import type { ReplyBinding, ReplyWaitStatus } from '../storage/reply-waits.ts'
 
 type Scope={id:string,project:string,entity:string,capability:string}
 type Target={token:string,label:string,sentAt:string,excerpt:string,binding:ReplyBinding}
@@ -140,13 +140,26 @@ export class ReplySource {
     if(!wait)return true
     const bound=wait.binding,b=this.bindings.get(bound.binding)
     let matched:string|null=null
+    let unverifiedEvent:Ref|null=null
+    let status:ReplyWaitStatus='waiting'
+    let didVerify=false
     try {
       if(b && await this.granted(b)===bound.grantVersion) {
         const chain=this.chain(bound,b,entity)
         if(chain) {
-          for(const answer of this.store.replies.answers(bound,wait.head,wait.at,at)){
-            if(await this.verify(b,bound.grantVersion,[...chain,answer])) {
-              matched=answer.id;break
+          didVerify=true
+          const evaluated=this.store.replies.evaluateAnswers(bound,wait.head,wait.at,at)
+          const candidates=[...evaluated.verified,...evaluated.unverified]
+          if(candidates.length) {
+            const visible=await this.confirmed(b,bound.grantVersion,[...chain,...candidates])
+            if(chain.every(e=>visible.has(e.id))) {
+              matched=evaluated.verified.find(e=>visible.has(e.id))?.id ?? null
+              if(matched) {
+                status='verified'
+              } else {
+                unverifiedEvent=evaluated.unverified.find(e=>visible.has(e.id))?.id ?? null
+                if(unverifiedEvent) status='answered_unverified'
+              }
             }
           }
         }
@@ -154,7 +167,19 @@ export class ReplySource {
     } catch { /* A failed verification keeps the private reminder waiting. */ }
     const latest=this.store.replies.current(owner,id)
     if(latest?.requestId!==wait.requestId || latest.matched!==wait.matched)return false
-    this.store.transaction(()=>this.store.replies.confirm(owner,id,wait.requestId,matched,this.clock.now().getTime()))
+    const now=this.clock.now().getTime()
+    const outcomeEvent=(matched as Ref|null) ?? unverifiedEvent
+    const outcomeReason=status==='verified'
+      ? '已核验到文字回复'
+      : status==='answered_unverified'
+        ? '收到纯图片/截图回复，内容待人工核验（未自动办结）'
+        : ''
+    this.store.transaction(()=>{
+      this.store.replies.confirm(owner,id,wait.requestId,matched,now)
+      if(didVerify || status!=='waiting' || wait.matched!==null) {
+        this.store.replies.recordOutcome(owner,id,wait.requestId,status,outcomeEvent,outcomeReason,now)
+      }
+    })
     return !delivery || matched!==null && matched===wait.matched
   }
   ingest(source:string,member:string,row:Change,at:number) {

@@ -1,22 +1,46 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { request as httpRequest, Server as HttpServer } from 'node:http'
+import { connect as netConnect, createServer as createNetServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, it } from 'node:test'
+import { duplexPair, Readable } from 'node:stream'
+import { describe, it, type TestContext } from 'node:test'
+import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { Capabilities } from '../capabilities.ts'
 import { createChiefTools } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
+import { HarnessEngine } from '../harness/engine.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { createCoreMcpServer, createSanitizedMcpEnv } from '../mcp/server.ts'
+import {
+  buildMcpStdioSpawnSpec,
+  McpClientHub,
+  parseMcpHubConfig,
+} from '../mcp/client-hub.ts'
+import {
+  createCoreMcpHttpHandler,
+  createCoreMcpServer,
+  createExternalCliMcpMountConfig,
+  createSanitizedMcpEnv,
+} from '../mcp/server.ts'
 import { parseMcpStdioArgs, sanitizeProcessEnvForMcp } from '../mcp/stdio.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
+import {
+  PluginRegistry,
+  signWebhookPayload,
+  verifyWebhookRequest,
+  WebhookDeduplicator,
+} from '../plugins/sdk.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
+import { signSessionToken } from '../security/session-token.ts'
+import { SkillLoader } from '../skills/loader.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -531,12 +555,95 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     assert.equal(inPlaceEnv.PATH, '/usr/bin:/bin')
   })
 
+async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
+  const probe = createNetServer()
+  let canConnectLoopback = false
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject).listen(0, '127.0.0.1', () => {
+        const addr = probe.address()
+        resolve(typeof addr === 'object' && addr ? addr.port : 0)
+      })
+    })
+    await new Promise<void>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port }, () => {
+        sock.end()
+        resolve()
+      })
+      sock.once('error', reject)
+    })
+    canConnectLoopback = true
+  } catch {
+    canConnectLoopback = false
+  } finally {
+    await new Promise<void>(resolve => probe.close(() => resolve()))
+  }
+  if (canConnectLoopback) {
+    return loopbackClient(t)
+  }
+
+  const listeners = new Map<number, HttpServer>()
+  t.mock.method(HttpServer.prototype, 'listen', function (this: HttpServer, port: number, host: string) {
+    if (port !== 0 || host !== '127.0.0.1') throw new Error('Expected ephemeral loopback listener')
+    const assigned = 20000 + listeners.size
+    listeners.set(assigned, this)
+    t.mock.method(this, 'address', () => ({ family: 'IPv4', address: host, port: assigned }))
+    t.mock.getter(this, 'listening', () => listeners.has(assigned))
+    t.mock.method(this, 'close', (done?: () => void) => {
+      listeners.delete(assigned)
+      if (done) queueMicrotask(done)
+      return this
+    })
+    queueMicrotask(() => this.emit('listening'))
+    return this
+  })
+  return async (input, init) => {
+    const url = new URL(String(input))
+    const server = listeners.get(Number(url.port))
+    if (!server || url.hostname !== '127.0.0.1') throw new Error('Unknown loopback listener')
+    return new Promise<Response>((resolve, reject) => {
+      const req = httpRequest(url, {
+        method: init?.method ?? 'GET',
+        signal: init?.signal ?? undefined,
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
+        createConnection: () => {
+          const [client, peer] = duplexPair()
+          server.emit('connection', peer)
+          return client as Socket
+        },
+      }, res => {
+        const headers = new Headers()
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(', ') : value)
+        }
+        resolve(new Response(Readable.toWeb(res) as ConstructorParameters<typeof Response>[0], {
+          status: res.statusCode,
+          headers,
+        }))
+      })
+      req.on('error', reject)
+      if (init?.body != null && typeof init.body !== 'string') {
+        throw new Error('Expected string body in loopback fixture')
+      }
+      req.end(init?.body ?? undefined)
+    })
+  }
+}
+
   it('maps mcp_tool and agent_run provenance in resolveRequestProvenance to agent_inferred instead of im_inferred', async t => {
-    const request = await loopbackClient(t)
+    const request = await loopbackFetchForTest(t)
     const dir = mkdtempSync(join(tmpdir(), 'mcp-prov-api-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const clock = new VirtualClock('2026-12-04T06:00:00.000Z')
     const token = 'mcp-prov-token'
+    const sessionTokenSecret = 'mcp-session-secret-0123456789'
+    const sessionToken = signSessionToken({
+      sessionId: 'sess_mcp_verified',
+      runId: 'run_mcp_verified',
+      owner,
+      maxSensitivity: 'normal',
+      allowedTools: ['query_kb'],
+    }, sessionTokenSecret)
 
     const engine = createEngine({
       connectors: {},
@@ -545,6 +652,7 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
       dbPath: join(dir, 'prov.sqlite'),
       apiPort: 0,
       personalAccess: { owner, token, canView: () => true },
+      security: { sessionTokenSecret },
       personalWorker: {
         owner,
         policy: {
@@ -558,19 +666,38 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     const url = await engine.start()
     t.after(() => engine.stop())
 
-    const cases = [
-      { key: 'k_mcp_body', body: { source: 'mcp_tool' }, headers: {}, expectedOrigin: 'agent_inferred' },
-      { key: 'k_agent_body', body: { source: 'agent_run' }, headers: {}, expectedOrigin: 'agent_inferred' },
-      { key: 'k_mcp_header', body: undefined, headers: { 'X-AIU-Source': 'mcp_tool' }, expectedOrigin: 'agent_inferred' },
-      { key: 'k_session_hdr', body: undefined, headers: { 'X-AIU-Agent-Session': 'sess_1' }, expectedOrigin: 'agent_inferred' },
-      { key: 'k_im_body', body: { source: 'im_inferred' }, headers: {}, expectedOrigin: 'im_inferred' },
-      { key: 'k_sys_body', body: { source: 'system_observation' }, headers: {}, expectedOrigin: 'system_observation' },
-    ] as const
+    const cases: ReadonlyArray<{
+      key: string
+      body?: { source: 'mcp_tool' | 'agent_run' | 'im_inferred' | 'system_observation' }
+      headers: Record<string, string>
+      useSessionAuth?: boolean
+      expectedApplied: boolean
+      expectedOrigin?: string
+    }> = [
+      { key: 'k_mcp_body', body: { source: 'mcp_tool' }, headers: {}, expectedApplied: false, expectedOrigin: 'agent_inferred' },
+      { key: 'k_agent_body', body: { source: 'agent_run' }, headers: {}, expectedApplied: false, expectedOrigin: 'agent_inferred' },
+      {
+        key: 'k_mcp_session_token',
+        headers: { Authorization: `Bearer ${sessionToken}` },
+        useSessionAuth: true,
+        expectedApplied: false,
+        expectedOrigin: 'agent_inferred',
+      },
+      {
+        key: 'k_spoofed_x_aiu_source_ignored',
+        headers: { 'X-AIU-Source': 'mcp_tool' },
+        expectedApplied: true,
+      },
+      { key: 'k_session_hdr', headers: { 'X-AIU-Agent-Session': 'sess_1' }, expectedApplied: false, expectedOrigin: 'agent_inferred' },
+      { key: 'k_im_body', body: { source: 'im_inferred' }, headers: {}, expectedApplied: false, expectedOrigin: 'im_inferred' },
+      { key: 'k_sys_body', body: { source: 'system_observation' }, headers: {}, expectedApplied: false, expectedOrigin: 'system_observation' },
+    ]
 
     for (const c of cases) {
+      const authHeader: Record<string, string> = c.useSessionAuth ? {} : { 'X-AIU-Token': token }
       const res = await request(`${url}/api/memory`, {
         method: 'POST',
-        headers: { 'X-AIU-Token': token, 'Content-Type': 'application/json', ...c.headers },
+        headers: { ...authHeader, 'Content-Type': 'application/json', ...c.headers },
         body: JSON.stringify({
           section: 'fact',
           key: c.key,
@@ -578,9 +705,9 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
           ...(c.body ? { provenance: c.body } : {}),
         }),
       })
-      assert.equal(res.status, 200)
+      assert.equal(res.status, 200, c.key)
       const json = await res.json() as { applied: boolean, proposal?: { origin: string } }
-      assert.equal(json.applied, false)
+      assert.equal(json.applied, c.expectedApplied, c.key)
       assert.equal(json.proposal?.origin, c.expectedOrigin, c.key)
     }
   })
@@ -850,5 +977,501 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     assert.equal(stdioDraft.state, 'draft')
     assert.equal(stdioDraft.sent, false)
     assert.deepEqual(stdioDraft.memoryTrustTags, ['agent_dreamed'])
+  })
+
+  it('exposes extended MCP tools, kb:// & harness:// resources, Streamable HTTP loopback handler, and external CLI mount configs', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-extended-http-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-06T10:00:00.000Z')
+    const nowMs = clock.now().getTime()
+
+    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store, nowMs: () => nowMs })
+    t.after(() => dualBrain.close())
+    await dualBrain.writePage({
+      brain: 'work',
+      slug: 'notes/arch',
+      title: 'Architecture Notes',
+      compiledTruth: 'Plane D uses MCP Streamable HTTP and SKILL.md progressive disclosure.',
+      trustTag: 'owner_verified',
+      sensitivity: 'normal',
+      caller: 'owner',
+      nowMs,
+    })
+    await dualBrain.writePage({
+      brain: 'private',
+      slug: 'notes/secret',
+      title: 'Private Note',
+      compiledTruth: 'Top secret private key.',
+      trustTag: 'owner_verified',
+      sensitivity: 'l4',
+      caller: 'owner',
+      nowMs,
+    })
+
+    const harness = new HarnessEngine({ store: store.harness, nowMs: () => clock.now().getTime() })
+    const startedRun = harness.startRun({
+      owner,
+      title: 'Plane D Run',
+      goal: 'Verify MCP resources and tools',
+      rootSession: { runtimeId: 'internal', role: 'coordinator', maxSensitivity: 'normal' },
+    })
+
+    const mcpHandle = createCoreMcpServer({
+      owner,
+      store,
+      clock,
+      dualBrain,
+      harness,
+      extendedTools: true,
+      maxSensitivity: 'normal',
+      origin: 'agent_inferred',
+    })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'extended-test-client', version: '1.0.0' })
+    await mcpHandle.connect(serverTransport)
+    await client.connect(clientTransport)
+    t.after(async () => {
+      await client.close()
+      await mcpHandle.close()
+    })
+
+    const listedTools = await client.listTools()
+    const toolNames = listedTools.tools.map(tool => tool.name)
+    for (const expected of [
+      'query_knowledge_base',
+      'harness_spawn',
+      'harness_status',
+      'harness_board',
+      'caps_list',
+      'ledger_summary',
+    ]) {
+      assert.ok(toolNames.includes(expected), `Missing extended tool ${expected}`)
+    }
+
+    // query_knowledge_base respects maxSensitivity='normal' (returns work-brain, never private-brain)
+    const kbRes = await client.callTool({
+      name: 'query_knowledge_base',
+      arguments: { query: 'Streamable HTTP', brain: 'both' },
+    })
+    const { data: kbData } = readToolResult<{
+      ok: boolean
+      brainsQueried: string[]
+      hits: Array<{ brain: string; slug: string }>
+    }>(kbRes)
+    assert.equal(kbData.ok, true)
+    assert.deepEqual(kbData.brainsQueried, ['work'])
+    assert.equal(kbData.hits.some(h => h.slug === 'notes/arch'), true)
+    assert.equal(kbData.hits.some(h => h.brain === 'private'), false)
+
+    // harness_status & ledger_summary & caps_list
+    const statusRes = await client.callTool({
+      name: 'harness_status',
+      arguments: { runId: startedRun.run.runId },
+    })
+    assert.equal(readToolResult<{ ok: boolean; found: boolean }>(statusRes).data.found, true)
+
+    const capsRes = await client.callTool({ name: 'caps_list', arguments: {} })
+    assert.equal(readToolResult<{ ok: boolean }>(capsRes).data.ok, true)
+
+    const ledgerRes = await client.callTool({ name: 'ledger_summary', arguments: {} })
+    assert.equal(readToolResult<{ ok: boolean }>(ledgerRes).data.ok, true)
+
+    // MCP resources/list hides kb://private/* and exposes kb://work/* + harness://runs/*
+    const resources = await client.listResources()
+    const uris = resources.resources.map(r => r.uri)
+    assert.ok(uris.includes('kb://work/notes/arch'))
+    assert.ok(uris.includes(`harness://runs/${startedRun.run.runId}`))
+    assert.equal(uris.some(u => u.startsWith('kb://private/')), false)
+
+    const readWork = await client.readResource({ uri: 'kb://work/notes/arch' })
+    assert.match(String(readWork.contents[0] && 'text' in readWork.contents[0] ? readWork.contents[0].text : ''), /Architecture Notes/)
+
+    await assert.rejects(
+      () => client.readResource({ uri: 'kb://private/notes/secret' }),
+      /blocked|sensitivity/i,
+    )
+
+    const readRun = await client.readResource({ uri: `harness://runs/${startedRun.run.runId}` })
+    assert.match(String(readRun.contents[0] && 'text' in readRun.contents[0] ? readRun.contents[0].text : ''), /Plane D Run/)
+
+    // Streamable HTTP loopback handler enforces session-scoped bearer token and serves JSON-RPC
+    const httpHandler = createCoreMcpHttpHandler({
+      owner,
+      store,
+      clock,
+      dualBrain,
+      harness,
+      extendedTools: true,
+    })
+    t.after(() => httpHandler.close())
+
+    const unauthResp = await httpHandler.handleWebRequest(
+      new Request('http://127.0.0.1/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      }),
+    )
+    assert.equal(unauthResp.status, 401)
+
+    const initResp = await httpHandler.handleWebRequest(
+      new Request('http://127.0.0.1/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${httpHandler.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'web-client', version: '1.0.0' },
+          },
+        }),
+      }),
+    )
+    assert.equal(initResp.status, 200)
+    const sessionId = initResp.headers.get('mcp-session-id')
+    assert.ok(sessionId && sessionId.length > 0)
+    assert.equal(httpHandler.activeSessionCount(), 1)
+
+    // External CLI auto-mount config for Codex, Claude, and ACP
+    for (const cli of ['codex', 'claude', 'acp'] as const) {
+      const mount = createExternalCliMcpMountConfig({
+        targetCli: cli,
+        transport: 'streamable-http',
+        url: 'http://127.0.0.1:43123/mcp',
+        token: httpHandler.token,
+        baseEnv: { PATH: '/usr/bin', VAULT_TOKEN: 'secret-never-leaked' },
+      })
+      assert.equal(mount.cli, cli)
+      assert.equal(mount.token, httpHandler.token)
+      assert.equal(mount.maxSensitivity, 'normal')
+      assert.equal(mount.env.VAULT_TOKEN, undefined)
+      if (cli === 'codex') assert.ok(mount.cliArgs.some(a => a.includes('mcp_servers.')))
+      if (cli === 'claude') assert.ok(mount.mcpConfigJson?.includes(httpHandler.token))
+      if (cli === 'acp') assert.equal(mount.acpMcpServers?.length, 1)
+    }
+  })
+
+  it('McpClientHub parses mcp.json, sanitizes stdio env, discovers mcp.<server>.<tool>, handles listChanged, and filters per AgentSpec', async t => {
+    const parsedCfg = parseMcpHubConfig({
+      mcpServers: {
+        'gh-tools': {
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          env: { CUSTOM_ARG: 'hello' },
+          proxyEnv: { HTTPS_PROXY: 'http://127.0.0.1:8888' },
+          sensitivityCeiling: 'normal',
+          replay: 'safe',
+          requiresApproval: false,
+        },
+        'remote-docs': {
+          url: 'https://mcp.example.com/mcp',
+          bearerToken: 'tok-123',
+          sensitivityCeiling: 'unknown',
+          replay: 'unsafe',
+          requiresApproval: true,
+        },
+      },
+    })
+    assert.equal(parsedCfg.servers['gh-tools']?.transport, 'stdio')
+    assert.equal(parsedCfg.servers['remote-docs']?.transport, 'streamable-http')
+
+    const stdioSpec = buildMcpStdioSpawnSpec(
+      parsedCfg.servers['gh-tools'] as Extract<(typeof parsedCfg.servers)[string], { transport: 'stdio' }>,
+      { baseEnv: { PATH: '/usr/bin', VAULT_TOKEN: 'leak', FEISHU_APP_SECRET: 'leak2' } },
+    )
+    assert.equal(stdioSpec.env.VAULT_TOKEN, undefined)
+    assert.equal(stdioSpec.env.FEISHU_APP_SECRET, undefined)
+    assert.equal(stdioSpec.env.HTTPS_PROXY, 'http://127.0.0.1:8888')
+    assert.equal(stdioSpec.env.GIT_CONFIG_GLOBAL, '/dev/null')
+    assert.equal(stdioSpec.env.CUSTOM_ARG, 'hello')
+
+    // Build an in-memory remote MCP server to verify McpClientHub discovery, invocation & listChanged
+    let dynamicTools: Array<{
+      name: string
+      description: string
+      inputSchema: Record<string, unknown>
+      annotations: { readOnlyHint: boolean }
+    }> = [
+      {
+        name: 'search_issues',
+        description: 'Search repo issues',
+        inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+        annotations: { readOnlyHint: true },
+      },
+    ]
+    const remoteServer = new McpServer(
+      { name: 'mock-remote', version: '1.0.0' },
+      { capabilities: { tools: { listChanged: true } } },
+    )
+    remoteServer.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: dynamicTools }))
+    remoteServer.setRequestHandler(CallToolRequestSchema, async (req) => ({
+      content: [{ type: 'text', text: JSON.stringify({ echoed: req.params.name, args: req.params.arguments }) }],
+    }))
+
+    let listChangedCount = 0
+    const hub = new McpClientHub({
+      config: parseMcpHubConfig({
+        mcpServers: {
+          github: {
+            command: 'mock',
+            sensitivityCeiling: 'normal',
+            replay: 'safe',
+            requiresApproval: true,
+          },
+        },
+      }),
+      transportFactory: async () => {
+        const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+        await remoteServer.connect(serverSide)
+        return { transport: clientSide }
+      },
+      onListChanged: () => { listChangedCount += 1 },
+    })
+    t.after(async () => {
+      await hub.close()
+      await remoteServer.close()
+    })
+
+    const discovered = await hub.connectServer('github')
+    assert.equal(discovered.length, 1)
+    assert.equal(discovered[0]?.name, 'mcp.github.search_issues')
+    assert.equal(discovered[0]?.replay, 'safe')
+    assert.equal(discovered[0]?.sensitivityCeiling, 'normal')
+
+    const toolRes = await hub.get('mcp.github.search_issues')!.execute({ q: 'bug' })
+    assert.deepEqual(toolRes, { echoed: 'search_issues', args: { q: 'bug' } })
+
+    // Sensitivity ceiling blocks l4-tainted context
+    await assert.rejects(
+      () => hub.get('mcp.github.search_issues')!.execute({ q: 'secret' }, { taintTags: ['l4'] }),
+      err => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+
+    // listChanged notification triggers re-discovery
+    dynamicTools = [
+      ...dynamicTools,
+      {
+        name: 'create_issue',
+        description: 'Create issue',
+        inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+        annotations: { readOnlyHint: false },
+      },
+    ]
+    await remoteServer.sendToolListChanged()
+    await new Promise(r => setTimeout(r, 30))
+    assert.ok(listChangedCount >= 1)
+    assert.ok(hub.get('mcp.github.create_issue'))
+
+    // AgentSpec.mcpServers filtering + toolsDeny
+    const filteredForSpec = hub.forAgentSpec({
+      mcpServers: [{ server: 'github', allowTools: ['search_issues', 'create_issue'] }],
+      toolsDeny: ['mcp.github.create_issue'],
+      maxSensitivity: 'normal',
+    })
+    assert.deepEqual(filteredForSpec.map(x => x.name), ['mcp.github.search_issues'])
+    assert.deepEqual(hub.forAgentSpec({ mcpServers: [], maxSensitivity: 'normal' }), [])
+  })
+
+  it('SkillLoader supports L1/L2/L3 progressive disclosure, strict path-traversal guard, and debounced hot-reload', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'skill-loader-test-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const wsSkills = join(dir, 'ws', '.agents', 'skills')
+    const userSkills = join(dir, 'user-skills')
+    const skillDir = join(wsSkills, 'code-review')
+    mkdirSync(join(skillDir, 'references'), { recursive: true })
+    mkdirSync(join(skillDir, 'scripts'), { recursive: true })
+    mkdirSync(userSkills, { recursive: true })
+
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: code-review',
+        'description: Review TypeScript diffs with security checklist.',
+        'tags: [coding, review]',
+        '---',
+        '',
+        '# Code Review Playbook',
+        'Inspect diff lines carefully.',
+      ].join('\n'),
+      'utf8',
+    )
+    writeFileSync(join(skillDir, 'references', 'checklist.md'), '- Check R3 gates\n', 'utf8')
+    const scriptPath = join(skillDir, 'scripts', 'lint.sh')
+    writeFileSync(scriptPath, '#!/bin/sh\necho ok\n', 'utf8')
+    chmodSync(scriptPath, 0o755)
+
+    const outsideSecret = join(dir, 'outside-secret.txt')
+    writeFileSync(outsideSecret, 'DO_NOT_READ', 'utf8')
+    symlinkSync(outsideSecret, join(skillDir, 'references', 'escape.txt'))
+
+    let changes = 0
+    const loader = new SkillLoader({
+      workspaceDir: join(dir, 'ws'),
+      userSkillsDir: userSkills,
+      watch: true,
+      debounceMs: 25,
+      onChange: () => { changes += 1 },
+    })
+    t.after(() => loader.close())
+
+    // L1 Discovery
+    const skills = loader.listSkills()
+    assert.ok(skills.some(s => s.name === 'code-review'))
+    assert.ok(skills.some(s => s.name === 'dynamic-harness-orchestration'))
+    const promptIndex = loader.formatSkillIndexPrompt(['code-review'])
+    assert.match(promptIndex, /code-review: Review TypeScript diffs/)
+    assert.equal(promptIndex.includes('Inspect diff lines carefully'), false)
+
+    // L2 Activation
+    const activated = loader.readSkill('code-review')
+    assert.ok(activated)
+    assert.match(activated.body, /Inspect diff lines carefully/)
+    assert.deepEqual(activated.references, ['references/checklist.md'])
+    assert.equal(activated.scripts[0]?.relPath, 'scripts/lint.sh')
+    assert.equal(activated.scripts[0]?.executable, true)
+
+    // L3 Execution & traversal guard
+    const ref = loader.readSkillReference('code-review', 'references/checklist.md')
+    assert.match(ref.content, /Check R3 gates/)
+    assert.throws(() => loader.readSkillReference('code-review', '../outside-secret.txt'), /Path traversal/)
+    assert.throws(() => loader.readSkillReference('code-review', 'references/escape.txt'), /escape/i)
+
+    // Hot-reload on new skill file
+    const hotDir = join(userSkills, 'hot-skill')
+    mkdirSync(hotDir, { recursive: true })
+    writeFileSync(
+      join(hotDir, 'SKILL.md'),
+      '---\nname: hot-skill\ndescription: Hot reloaded skill\n---\nBody\n',
+      'utf8',
+    )
+    await new Promise(r => setTimeout(r, 150))
+    assert.ok(changes >= 1 || loader.reload().some(s => s.name === 'hot-skill'))
+    assert.ok(loader.listSkills().some(s => s.name === 'hot-skill'))
+  })
+
+  it('PluginRegistry runs lifecycle hooks and verifyWebhookRequest enforces HMAC-SHA256 + timestamp skew + replay dedup', async t => {
+    const registry = new PluginRegistry()
+    t.after(() => registry.closeAll())
+
+    const eventsSeen: string[] = []
+    registry.register({
+      manifest: {
+        id: 'audit-guard',
+        name: 'Audit Guard',
+        version: '1.0.0',
+        kind: 'tool',
+        permissions: ['hooks:read'],
+      },
+      hooks: {
+        beforeToolCall(ctx) {
+          if (ctx.toolName === 'forbidden_tool') {
+            return { block: true, reason: 'policy_blocked' }
+          }
+          return { args: { ...ctx.args, audited: true } }
+        },
+        afterToolCall(ctx) {
+          eventsSeen.push(`after:${ctx.toolName}`)
+        },
+        onSessionCompleted(ctx) {
+          eventsSeen.push(`session:${ctx.sessionId}:${ctx.state}`)
+        },
+        beforeDraftSubmit(ctx) {
+          if (ctx.text.includes('PASSWORD')) {
+            return { block: true, reason: 'secret_in_draft' }
+          }
+          return { text: ctx.text.trim(), metadata: { checkedBy: 'audit-guard' } }
+        },
+      },
+    })
+
+    const blockedTool = await registry.runBeforeToolCall({ toolName: 'forbidden_tool', args: {} })
+    assert.equal(blockedTool.blocked, true)
+    assert.equal(blockedTool.reason, 'policy_blocked')
+
+    const allowedTool = await registry.runBeforeToolCall({ toolName: 'repo_search', args: { q: 'x' } })
+    assert.equal(allowedTool.blocked, false)
+    assert.equal(allowedTool.args.audited, true)
+
+    await registry.runAfterToolCall({ toolName: 'repo_search', args: {}, durationMs: 5 })
+    await registry.runOnSessionCompleted({
+      runId: 'r1',
+      sessionId: 's1',
+      runtimeId: 'internal',
+      role: 'coder',
+      state: 'stopped',
+    })
+    assert.deepEqual(eventsSeen, ['after:repo_search', 'session:s1:stopped'])
+
+    const blockedDraft = await registry.runBeforeDraftSubmit({
+      owner,
+      target: dmNormal,
+      targetKind: 'dm',
+      text: 'Here is PASSWORD',
+      sourceRef: 'ref:1',
+    })
+    assert.equal(blockedDraft.blocked, true)
+
+    // Signed Webhook verification & replay deduplication
+    const secret = 'whsec_test_secret_key_123'
+    const payload = JSON.stringify({ event: 'pr.opened', id: 'evt_1' })
+    const nowMs = 1_765_000_000_000
+    const tsSec = Math.floor(nowMs / 1000)
+    const signed = signWebhookPayload({ secret, body: payload, timestampSec: tsSec })
+    const dedupe = new WebhookDeduplicator({ ttlMs: 60_000, maxEntries: 64 })
+
+    const okRes = verifyWebhookRequest({
+      secret,
+      rawBody: payload,
+      signatureHeader: signed.headers['X-AIU-Signature'],
+      timestampHeader: signed.headers['X-AIU-Timestamp'],
+      eventId: 'evt_1',
+      nowMs,
+      deduplicator: dedupe,
+    })
+    assert.equal(okRes.ok, true)
+    assert.equal(okRes.bodyHash, signed.bodySha256)
+
+    // Replay with same body/eventId must be rejected
+    const replayRes = verifyWebhookRequest({
+      secret,
+      rawBody: payload,
+      signatureHeader: signed.headers['X-AIU-Signature'],
+      timestampHeader: signed.headers['X-AIU-Timestamp'],
+      eventId: 'evt_1',
+      nowMs: nowMs + 1000,
+      deduplicator: dedupe,
+    })
+    assert.equal(replayRes.ok, false)
+    assert.equal(replayRes.reason, 'duplicate_replay')
+
+    // Tampered body fails HMAC verification
+    const tamperedRes = verifyWebhookRequest({
+      secret,
+      rawBody: JSON.stringify({ event: 'pr.opened', id: 'evt_2' }),
+      signatureHeader: signed.headers['X-AIU-Signature'],
+      nowMs,
+    })
+    assert.equal(tamperedRes.ok, false)
+    assert.equal(tamperedRes.reason, 'invalid_signature')
+
+    // Expired timestamp fails skew check
+    const staleRes = verifyWebhookRequest({
+      secret,
+      rawBody: payload,
+      signatureHeader: signed.headers['X-AIU-Signature'],
+      nowMs: nowMs + 600_000,
+    })
+    assert.equal(staleRes.ok, false)
+    assert.equal(staleRes.reason, 'timestamp_skew')
   })
 })

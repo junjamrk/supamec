@@ -1,8 +1,23 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import { opSchema, outboundStates, parseRef, participantRefSchema, streamSchema } from '../domain.ts'
-import type { Op, RedLineCode as DomainRedLineCode, Ref, SendChannel, SendMode } from '../domain.ts'
+import {
+  actionIntentSchema,
+  opSchema,
+  outboundStates,
+  parseRef,
+  participantRefSchema,
+  sendChannelSchema,
+  streamSchema,
+} from '../domain.ts'
+import type {
+  ActionIntent,
+  ExtensibleSendChannel,
+  Op,
+  RedLineCode as DomainRedLineCode,
+  Ref,
+  SendMode,
+} from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import type { Migration } from '../storage/migrations.ts'
@@ -101,6 +116,196 @@ export const outboundV2Migration: Migration = {
 
     ALTER TABLE outbound_settings ADD COLUMN allow_larkx_auto_send INTEGER NOT NULL DEFAULT 0 CHECK (allow_larkx_auto_send IN (0, 1));
   `,
+}
+
+export interface ChannelRecord {
+  channelId: ExtensibleSendChannel
+  packId: string
+  kind: string
+  displayName: string
+  requiresRedlineCheck: boolean
+  createdAt: string
+}
+
+export const CHANNELS_AND_POLICY_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS channels (
+    channel_id TEXT PRIMARY KEY,
+    pack_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    requires_redline_check INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  INSERT OR IGNORE INTO channels(channel_id, pack_id, kind, display_name, requires_redline_check, created_at) VALUES
+    ('lark_cli_auto', 'feishu', 'im', 'Feishu CLI Auto', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('larkx_manual', 'feishu', 'im', 'Feishu Manual', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('larkx_auto_risk', 'feishu', 'im', 'Feishu Auto Risk', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('github_pr', 'coding', 'git_forge', 'GitHub PR/MR', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('codebase_mr', 'coding', 'git_forge', 'Codebase MR', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('research_digest', 'research', 'digest', 'Research Digest', 0, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+
+  CREATE TABLE IF NOT EXISTS policy_dials (
+    owner TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (owner, scope_key, field)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS tool_rules (
+    rule_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    scope_level TEXT NOT NULL CHECK (scope_level IN ('deny','site','tool','connector','category')),
+    target_pattern TEXT NOT NULL,
+    effect TEXT NOT NULL CHECK (effect IN ('deny','require_approval','always_allow')),
+    priority INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS idx_tool_rules_lookup ON tool_rules(owner, scope_level, priority DESC);
+
+  CREATE TABLE IF NOT EXISTS learning_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('send_mode_promotion','initiative_demotion','dream_owner_locked')),
+    scope_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','accepted','dismissed')),
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  ) STRICT;
+`
+
+const REBUILD_PERSONAL_OUTBOUND_INTENTS_V3_SQL = `
+  CREATE TABLE personal_outbound_intents_v3 (
+    owner TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    project TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    draft_id TEXT,
+    draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+    target TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('draft','approved','submitted','confirmed','unknown','denied','unsupported')),
+    approved_at INTEGER,
+    submitted_at INTEGER,
+    resolved_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    run_id TEXT,
+    visible_at INTEGER,
+    expired INTEGER NOT NULL DEFAULT 0 CHECK (expired IN (0, 1)),
+    rejected_explicit INTEGER NOT NULL DEFAULT 0 CHECK (rejected_explicit IN (0, 1)),
+    original_body TEXT,
+    kb_page_shas_json TEXT,
+    claim_revisions_json TEXT,
+    action_intent_json TEXT,
+    PRIMARY KEY(owner, idempotency_key)
+  );
+  INSERT INTO personal_outbound_intents_v3 (
+    owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+    target, state, approved_at, submitted_at, resolved_at, updated_at, data,
+    run_id, visible_at, expired, rejected_explicit, original_body,
+    kb_page_shas_json, claim_revisions_json, action_intent_json
+  )
+  SELECT
+    owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+    target, state, approved_at, submitted_at, resolved_at, updated_at, data,
+    NULL, NULL, 0, 0, NULL, NULL, NULL, NULL
+  FROM personal_outbound_intents;
+  DROP TABLE personal_outbound_intents;
+  ALTER TABLE personal_outbound_intents_v3 RENAME TO personal_outbound_intents;
+  CREATE INDEX personal_outbound_intents_state ON personal_outbound_intents(owner, state, updated_at);
+  CREATE INDEX personal_outbound_intents_resolved ON personal_outbound_intents(owner, resolved_at);
+  CREATE INDEX personal_outbound_intents_run ON personal_outbound_intents(run_id, state);
+`
+
+const REBUILD_ECHO_REGISTRY_V3_SQL = `
+  CREATE TABLE outbound_echo_registry_v3 (
+    owner TEXT NOT NULL,
+    message_id TEXT PRIMARY KEY,
+    stream TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    reply_prefix_hash TEXT NOT NULL,
+    source_intent_id TEXT,
+    send_channel TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  INSERT INTO outbound_echo_registry_v3 (
+    owner, message_id, stream, content_hash, reply_prefix_hash,
+    source_intent_id, send_channel, expires_at, created_at
+  )
+  SELECT
+    owner, message_id, stream, content_hash, reply_prefix_hash,
+    source_intent_id, send_channel, expires_at, created_at
+  FROM outbound_echo_registry;
+  DROP TABLE outbound_echo_registry;
+  ALTER TABLE outbound_echo_registry_v3 RENAME TO outbound_echo_registry;
+  CREATE INDEX outbound_echo_registry_lookup ON outbound_echo_registry(owner, stream, expires_at);
+`
+
+export const policyAndChannelsMigration: Migration = {
+  id: '035-policy-and-channels',
+  dependsOn: ['027-outbound-v2'],
+  disableForeignKeys: true,
+  sql: `
+    ${CHANNELS_AND_POLICY_TABLES_SQL}
+    ${REBUILD_PERSONAL_OUTBOUND_INTENTS_V3_SQL}
+    ${REBUILD_ECHO_REGISTRY_V3_SQL}
+  `,
+}
+
+export function ensurePolicyAndChannelsSchema(db: DatabaseSync): void {
+  const hasIntents = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='personal_outbound_intents'").get(),
+  )
+  const hasEcho = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbound_echo_registry'").get(),
+  )
+  const intentCols = hasIntents
+    ? new Set(db.prepare('PRAGMA table_info(personal_outbound_intents)').all().map(r => String(r.name)))
+    : new Set<string>()
+  const needsIntentRebuild = hasIntents && !intentCols.has('visible_at')
+  const echoTableRow = hasEcho
+    ? (db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='outbound_echo_registry'").get() as { sql?: string } | undefined)
+    : undefined
+  const needsEchoRebuild = Boolean(echoTableRow?.sql && /CHECK\s*\(\s*send_channel\s+IN\s*\(/iu.test(echoTableRow.sql))
+
+  const fkWasOn = Number(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys) === 1
+  const inTx = db.isTransaction
+  const toggleFk = (needsIntentRebuild || needsEchoRebuild) && !inTx && fkWasOn
+  if (toggleFk) {
+    db.exec('PRAGMA foreign_keys=OFF')
+  }
+  try {
+    if (!inTx) db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(CHANNELS_AND_POLICY_TABLES_SQL)
+      if (needsIntentRebuild) {
+        db.exec(REBUILD_PERSONAL_OUTBOUND_INTENTS_V3_SQL)
+      }
+      if (needsEchoRebuild) {
+        db.exec(REBUILD_ECHO_REGISTRY_V3_SQL)
+      }
+      if (needsIntentRebuild || needsEchoRebuild) {
+        const violations = db.prepare('PRAGMA foreign_key_check').all()
+        if (violations.length > 0) {
+          throw new Error(`Foreign key check failed during ensurePolicyAndChannelsSchema: ${JSON.stringify(violations[0])}`)
+        }
+      }
+      if (!inTx) db.exec('COMMIT')
+    } catch (error) {
+      if (!inTx) db.exec('ROLLBACK')
+      throw error
+    }
+  } finally {
+    if (toggleFk) {
+      db.exec('PRAGMA foreign_keys=ON')
+    }
+  }
 }
 
 export type OutboundState = typeof outboundStates[number]
@@ -240,12 +445,20 @@ export interface OutboundIntentRecord {
   contactRef?: string
   category?: string
   sendMode?: SendMode
-  sendChannel?: SendChannel
+  sendChannel?: ExtensibleSendChannel
   isChildSession?: boolean
   memoryTrustTags?: string[]
   effectiveText?: string
   jitterMs?: number
   banRiskWarning?: string
+  runId?: string
+  visibleAt?: number | null
+  expired?: boolean
+  rejectedExplicit?: boolean
+  originalBody?: string
+  kbPageShas?: Record<string, string> | string[]
+  claimRevisions?: Record<string, string> | string[]
+  actionIntent?: ActionIntent
 }
 
 export interface SaveDraftIntentInput {
@@ -271,12 +484,20 @@ export interface SaveDraftIntentInput {
   contactRef?: string
   category?: string
   sendMode?: SendMode
-  sendChannel?: SendChannel
+  sendChannel?: ExtensibleSendChannel
   isChildSession?: boolean
   memoryTrustTags?: readonly string[]
   effectiveText?: string
   jitterMs?: number
   banRiskWarning?: string
+  runId?: string
+  visibleAt?: number | null
+  expired?: boolean
+  rejectedExplicit?: boolean
+  originalBody?: string
+  kbPageShas?: Readonly<Record<string, string>> | readonly string[]
+  claimRevisions?: Readonly<Record<string, string>> | readonly string[]
+  actionIntent?: ActionIntent
 }
 
 export interface IntentFilter {
@@ -415,6 +636,11 @@ function creationSnapshot(record: OutboundIntentRecord) {
     ...(record.effectiveText !== undefined ? { effectiveText: record.effectiveText } : {}),
     ...(record.jitterMs !== undefined ? { jitterMs: record.jitterMs } : {}),
     ...(record.banRiskWarning !== undefined ? { banRiskWarning: record.banRiskWarning } : {}),
+    ...(record.runId !== undefined ? { runId: record.runId } : {}),
+    ...(record.originalBody !== undefined ? { originalBody: record.originalBody } : {}),
+    ...(record.kbPageShas !== undefined ? { kbPageShas: record.kbPageShas } : {}),
+    ...(record.claimRevisions !== undefined ? { claimRevisions: record.claimRevisions } : {}),
+    ...(record.actionIntent !== undefined ? { actionIntent: record.actionIntent } : {}),
   }
 }
 
@@ -640,6 +866,84 @@ export class OutboundStore {
     )
   }
 
+  hasV3Schema(): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channels'").get()
+      && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_dials'").get()
+      && this.db.prepare("SELECT 1 FROM pragma_table_info('personal_outbound_intents') WHERE name='visible_at'").get(),
+    )
+  }
+
+  listChannels(): ChannelRecord[] {
+    if (!this.hasV3Schema()) return []
+    const rows = this.db.prepare('SELECT * FROM channels ORDER BY channel_id ASC').all()
+    return rows.map(row => ({
+      channelId: String(row.channel_id) as ExtensibleSendChannel,
+      packId: String(row.pack_id),
+      kind: String(row.kind),
+      displayName: String(row.display_name),
+      requiresRedlineCheck: Number(row.requires_redline_check) === 1,
+      createdAt: String(row.created_at),
+    }))
+  }
+
+  getChannel(channelId: string): ChannelRecord | null {
+    if (!this.hasV3Schema()) return null
+    const row = this.db.prepare('SELECT * FROM channels WHERE channel_id = ?').get(channelId)
+    if (!row) return null
+    return {
+      channelId: String(row.channel_id) as ExtensibleSendChannel,
+      packId: String(row.pack_id),
+      kind: String(row.kind),
+      displayName: String(row.display_name),
+      requiresRedlineCheck: Number(row.requires_redline_check) === 1,
+      createdAt: String(row.created_at),
+    }
+  }
+
+  registerChannel(input: {
+    channelId: string
+    packId: string
+    kind: string
+    displayName: string
+    requiresRedlineCheck?: boolean
+  }): ChannelRecord {
+    if (!this.hasV3Schema()) {
+      throw new OutboundError(409, 'invalid_state', 'Channel registry requires migration 035-policy-and-channels')
+    }
+    const parsedId = sendChannelSchema.safeParse(input.channelId)
+    if (!parsedId.success) {
+      throw new OutboundError(400, 'invalid_state', `Invalid channelId '${input.channelId}'`)
+    }
+    const channelId = parsedId.data
+    const packId = requireText(input.packId, 'packId')
+    const kind = requireText(input.kind, 'kind')
+    const displayName = requireText(input.displayName, 'displayName')
+    const reqRedline = input.requiresRedlineCheck !== false ? 1 : 0
+    this.db.prepare(`
+      INSERT INTO channels (channel_id, pack_id, kind, display_name, requires_redline_check, created_at)
+      VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      ON CONFLICT(channel_id) DO UPDATE SET
+        pack_id = excluded.pack_id,
+        kind = excluded.kind,
+        display_name = excluded.display_name,
+        requires_redline_check = excluded.requires_redline_check
+    `).run(channelId, packId, kind, displayName, reqRedline)
+    return this.getChannel(channelId)!
+  }
+
+  assertChannelRegistered(channelId: string): ChannelRecord {
+    const parsed = sendChannelSchema.safeParse(channelId)
+    if (!parsed.success) {
+      throw new OutboundError(400, 'invalid_state', `Invalid send channel '${channelId}'`)
+    }
+    const found = this.getChannel(parsed.data)
+    if (!found) {
+      throw new OutboundError(400, 'invalid_state', `Unregistered send channel '${channelId}'`)
+    }
+    return found
+  }
+
   private write<T>(work: () => T): T {
     const nested = this.db.isTransaction
     this.db.exec(nested ? 'SAVEPOINT outbound_store_write' : 'BEGIN IMMEDIATE')
@@ -662,22 +966,51 @@ export class OutboundStore {
 
   private persistUpdate(record: OutboundIntentRecord): OutboundIntentRecord {
     const data = JSON.stringify(record)
-    this.db
-      .prepare(`
-        UPDATE personal_outbound_intents
-        SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?
-        WHERE owner = ? AND idempotency_key = ?
-      `)
-      .run(
-        record.state,
-        record.approvedAt,
-        record.submittedAt,
-        record.resolvedAt,
-        record.updatedAt,
-        data,
-        record.owner,
-        record.idempotencyKey,
-      )
+    if (this.hasV3Schema()) {
+      this.db
+        .prepare(`
+          UPDATE personal_outbound_intents
+          SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?,
+              run_id = ?, visible_at = ?, expired = ?, rejected_explicit = ?, original_body = ?,
+              kb_page_shas_json = ?, claim_revisions_json = ?, action_intent_json = ?
+          WHERE owner = ? AND idempotency_key = ?
+        `)
+        .run(
+          record.state,
+          record.approvedAt,
+          record.submittedAt,
+          record.resolvedAt,
+          record.updatedAt,
+          data,
+          record.runId ?? null,
+          record.visibleAt ?? null,
+          record.expired ? 1 : 0,
+          record.rejectedExplicit ? 1 : 0,
+          record.originalBody ?? null,
+          record.kbPageShas ? JSON.stringify(record.kbPageShas) : null,
+          record.claimRevisions ? JSON.stringify(record.claimRevisions) : null,
+          record.actionIntent ? JSON.stringify(record.actionIntent) : null,
+          record.owner,
+          record.idempotencyKey,
+        )
+    } else {
+      this.db
+        .prepare(`
+          UPDATE personal_outbound_intents
+          SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?
+          WHERE owner = ? AND idempotency_key = ?
+        `)
+        .run(
+          record.state,
+          record.approvedAt,
+          record.submittedAt,
+          record.resolvedAt,
+          record.updatedAt,
+          data,
+          record.owner,
+          record.idempotencyKey,
+        )
+    }
     return JSON.parse(data) as OutboundIntentRecord
   }
 
@@ -685,6 +1018,14 @@ export class OutboundStore {
     const owner = requireText(input.owner, 'owner')
     const idempotencyKey = requireText(input.idempotencyKey, 'idempotencyKey')
     const draftId = input.draftId === undefined ? undefined : requireText(input.draftId, 'draftId')
+    const v3 = this.hasV3Schema()
+    if (v3 && input.sendChannel !== undefined) {
+      this.assertChannelRegistered(input.sendChannel)
+    }
+    const parsedActionIntent = input.actionIntent !== undefined ? actionIntentSchema.parse(input.actionIntent) : undefined
+    if (v3 && parsedActionIntent !== undefined) {
+      this.assertChannelRegistered(parsedActionIntent.channel)
+    }
     const candidate: OutboundIntentRecord = {
       owner,
       idempotencyKey,
@@ -714,6 +1055,18 @@ export class OutboundStore {
       ...(input.effectiveText !== undefined ? { effectiveText: input.effectiveText } : {}),
       ...(input.jitterMs !== undefined ? { jitterMs: input.jitterMs } : {}),
       ...(input.banRiskWarning !== undefined ? { banRiskWarning: input.banRiskWarning } : {}),
+      ...(input.runId !== undefined ? { runId: requireText(input.runId, 'runId') } : {}),
+      ...(input.visibleAt !== undefined ? { visibleAt: input.visibleAt } : {}),
+      ...(input.expired !== undefined ? { expired: input.expired } : {}),
+      ...(input.rejectedExplicit !== undefined ? { rejectedExplicit: input.rejectedExplicit } : {}),
+      ...(input.originalBody !== undefined ? { originalBody: input.originalBody } : {}),
+      ...(input.kbPageShas !== undefined
+        ? { kbPageShas: Array.isArray(input.kbPageShas) ? [...input.kbPageShas] : { ...(input.kbPageShas as Record<string, string>) } }
+        : {}),
+      ...(input.claimRevisions !== undefined
+        ? { claimRevisions: Array.isArray(input.claimRevisions) ? [...input.claimRevisions] : { ...(input.claimRevisions as Record<string, string>) } }
+        : {}),
+      ...(parsedActionIntent !== undefined ? { actionIntent: parsedActionIntent } : {}),
       state: 'draft',
       createdAt: at,
       approvedAt: null,
@@ -729,28 +1082,63 @@ export class OutboundStore {
       return existing
     }
     const data = JSON.stringify(candidate)
-    this.db
-      .prepare(`
-        INSERT INTO personal_outbound_intents(
-          owner, idempotency_key, project, source_ref, draft_id, draft_revision,
-          target, state, approved_at, submitted_at, resolved_at, updated_at, data
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        candidate.owner,
-        candidate.idempotencyKey,
-        candidate.project,
-        candidate.sourceRef,
-        candidate.draftId ?? null,
-        candidate.draftRevision,
-        candidate.target,
-        candidate.state,
-        candidate.approvedAt,
-        candidate.submittedAt,
-        candidate.resolvedAt,
-        candidate.updatedAt,
-        data,
-      )
+    if (v3) {
+      this.db
+        .prepare(`
+          INSERT INTO personal_outbound_intents(
+            owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+            target, state, approved_at, submitted_at, resolved_at, updated_at, data,
+            run_id, visible_at, expired, rejected_explicit, original_body,
+            kb_page_shas_json, claim_revisions_json, action_intent_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          candidate.owner,
+          candidate.idempotencyKey,
+          candidate.project,
+          candidate.sourceRef,
+          candidate.draftId ?? null,
+          candidate.draftRevision,
+          candidate.target,
+          candidate.state,
+          candidate.approvedAt,
+          candidate.submittedAt,
+          candidate.resolvedAt,
+          candidate.updatedAt,
+          data,
+          candidate.runId ?? null,
+          candidate.visibleAt ?? null,
+          candidate.expired ? 1 : 0,
+          candidate.rejectedExplicit ? 1 : 0,
+          candidate.originalBody ?? null,
+          candidate.kbPageShas ? JSON.stringify(candidate.kbPageShas) : null,
+          candidate.claimRevisions ? JSON.stringify(candidate.claimRevisions) : null,
+          candidate.actionIntent ? JSON.stringify(candidate.actionIntent) : null,
+        )
+    } else {
+      this.db
+        .prepare(`
+          INSERT INTO personal_outbound_intents(
+            owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+            target, state, approved_at, submitted_at, resolved_at, updated_at, data
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          candidate.owner,
+          candidate.idempotencyKey,
+          candidate.project,
+          candidate.sourceRef,
+          candidate.draftId ?? null,
+          candidate.draftRevision,
+          candidate.target,
+          candidate.state,
+          candidate.approvedAt,
+          candidate.submittedAt,
+          candidate.resolvedAt,
+          candidate.updatedAt,
+          data,
+        )
+    }
     return JSON.parse(data) as OutboundIntentRecord
   }
 
@@ -1119,5 +1507,176 @@ export class OutboundStore {
       `)
       .get(normalizedOwner, from, to)
     return Number(row?.count ?? 0)
+  }
+
+  markVisible(owner: string, key: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.visibleAt != null) {
+        return current
+      }
+      return this.persistUpdate({
+        ...current,
+        visibleAt: timestamp,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  markExpired(owner: string, key: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft' && current.state !== 'approved') {
+        return current
+      }
+      return this.persistUpdate({
+        ...current,
+        state: 'denied',
+        expired: true,
+        rejectedExplicit: false,
+        resolvedAt: timestamp,
+        revertedReason: 'expired_unattended',
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  markRejectedExplicit(owner: string, key: string, at: number, reason = 'rejected_explicit'): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft' && current.state !== 'approved') {
+        throw new OutboundError(409, 'invalid_state', `Cannot reject intent in state ${current.state}`)
+      }
+      return this.persistUpdate({
+        ...current,
+        state: 'denied',
+        rejectedExplicit: true,
+        expired: false,
+        resolvedAt: timestamp,
+        revertedReason: reason,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  editDraftBody(owner: string, key: string, newOp: Op, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const parsedOp = parseOp(newOp)
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft') {
+        throw new OutboundError(409, 'invalid_state', `Cannot edit intent in state ${current.state}`)
+      }
+      const originalBody = current.originalBody ?? extractOpText(current.op)
+      return this.persistUpdate({
+        ...current,
+        op: parsedOp,
+        originalBody,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  downgradeSendModeToDefault(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft') return current
+      return this.persistUpdate({
+        ...current,
+        sendMode: 'default',
+        revertedReason: reason,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  freezeRunIntents(owner: string, runId: string, reason: string, at: number): number {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedRunId = requireText(runId, 'runId')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const sourcePattern = `harness:${normalizedRunId}:%`
+      const rows = this.hasV3Schema()
+        ? this.db.prepare(`
+            SELECT idempotency_key, data
+            FROM personal_outbound_intents
+            WHERE owner = ?
+              AND (run_id = ? OR source_ref LIKE ?)
+              AND state IN ('draft', 'approved')
+          `).all(normalizedOwner, normalizedRunId, sourcePattern)
+        : this.db.prepare(`
+            SELECT idempotency_key, data
+            FROM personal_outbound_intents
+            WHERE owner = ?
+              AND source_ref LIKE ?
+              AND state IN ('draft', 'approved')
+          `).all(normalizedOwner, sourcePattern)
+      let count = 0
+      for (const r of rows) {
+        const record = JSON.parse(String(r.data)) as OutboundIntentRecord
+        this.persistUpdate({
+          ...record,
+          state: 'denied',
+          resolvedAt: record.resolvedAt ?? timestamp,
+          revertedReason: reason,
+          updatedAt: timestamp,
+        })
+        count += 1
+      }
+      return count
+    })
+  }
+
+  listUnattendedExpiredCandidates(owner: string, cutoffMs: number): OutboundIntentRecord[] {
+    const normalizedOwner = requireText(owner, 'owner')
+    const cutoff = validTime(cutoffMs)
+    const rows = this.hasV3Schema()
+      ? this.db.prepare(`
+          SELECT data FROM personal_outbound_intents
+          WHERE owner = ? AND state IN ('draft', 'approved') AND expired = 0
+          ORDER BY updated_at ASC
+        `).all(normalizedOwner)
+      : this.db.prepare(`
+          SELECT data FROM personal_outbound_intents
+          WHERE owner = ? AND state IN ('draft', 'approved')
+          ORDER BY updated_at ASC
+        `).all(normalizedOwner)
+    const out: OutboundIntentRecord[] = []
+    for (const row of rows) {
+      const rec = JSON.parse(String(row.data)) as OutboundIntentRecord
+      if (rec.createdAt <= cutoff && !rec.expired) {
+        out.push(rec)
+      }
+    }
+    return out
   }
 }

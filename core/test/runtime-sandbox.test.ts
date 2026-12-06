@@ -15,14 +15,20 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import {
+  getRuntimeCapabilities,
   isProcessAlive,
+  resolveComputerProvider,
+  resolveComputerProviderForTier,
+  resolveSandboxTierForProvider,
   RuntimeRegistry,
   type RuntimeEvent,
 } from '../runtime/adapter.ts'
 import { ClaudeRuntimeAdapter } from '../runtime/claude-adapter.ts'
 import { CodexRuntimeAdapter } from '../runtime/codex-adapter.ts'
+import { MicroVmRuntimeAdapter } from '../runtime/microvm-adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import {
+  ALL_ISOLATED_DOMAIN_EXCLUSIONS,
   assertDeterministicCanaryProbe,
   buildClaudeSandboxSpec,
   buildCodexSandboxSpec,
@@ -30,12 +36,48 @@ import {
   buildSeatbeltProfile,
   buildSrtSandboxConfig,
   buildSrtSandboxSpec,
+  ENV_ALLOWLIST,
   FEISHU_DOMAIN_EXCLUSIONS,
+  INTERNAL_DOMAIN_EXCLUSIONS,
   runDeterministicCanaryProbe,
   sanitizeChildEnv,
+  type SandboxCommandRunner,
 } from '../runtime/sandbox.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { CODEX_DISABLE_SHADOW_MEMORY_FLAGS } from '../runtime/shadow-memory.ts'
+
+const NESTED_SEATBELT = (() => {
+  const probe = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+    encoding: 'utf8',
+  })
+  return probe.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(probe.stderr ?? '')
+})()
+
+function makeMockDualControlRunner(opts: { readFileInside?: boolean } = {}): SandboxCommandRunner {
+  return async (cmd, args) => {
+    const cmdName = cmd.split('/').pop() ?? cmd
+    if (cmdName === 'codex' && args[0] === 'sandbox') {
+      return { exitCode: 1, stdout: '', stderr: 'Operation not permitted\n' }
+    }
+    const targetPath = args[args.length - 1] ?? ''
+    if (cmdName === 'sandbox-exec') {
+      const profileIdx = args.indexOf('-p')
+      const profile = profileIdx >= 0 ? args[profileIdx + 1] ?? '' : ''
+      const denied = profile
+        .split('\n')
+        .filter((l) => l.startsWith('(deny file-read* (subpath "'))
+        .map((l) => l.slice('(deny file-read* (subpath "'.length, -3))
+      if (denied.some((d) => targetPath === d || targetPath.startsWith(`${d}/`))) {
+        return { exitCode: 1, stdout: '', stderr: `cat: ${targetPath}: Operation not permitted\n` }
+      }
+      if (opts.readFileInside === false) {
+        return { exitCode: 1, stdout: '', stderr: 'mock positive control failure' }
+      }
+      return { exitCode: 0, stdout: readFileSync(targetPath, 'utf8'), stderr: '' }
+    }
+    return { exitCode: 1, stdout: '', stderr: 'Permission denied\n' }
+  }
+}
 
 async function collectEvents(
   iter: AsyncIterable<RuntimeEvent>,
@@ -114,31 +156,81 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.lark-cli')))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.config', 'lark-cli')))
 
-      // Verify real macOS Seatbelt enforcement
+      // Verify Seatbelt profile enforces write-deny and network-deny even when readOnly=false (seatbelt_rw)
+      const sessionTmpDir = join(tmp, 'session-tmp')
+      const udsProxySocketPath = join(tmp, 'egress-proxy.sock')
+      mkdirSync(sessionTmpDir, { recursive: true })
+
       const profile = buildSeatbeltProfile({
         homeDir: fakeHome,
         workBrainDir,
         readOnly: true,
+        udsProxySocketPath,
       })
 
-      const allowedRun = spawnSync('/usr/bin/sandbox-exec', [
-        '-p',
-        profile,
-        '/bin/cat',
-        join(workBrainDir, 'allowed.md'),
-      ], { encoding: 'utf8' })
-      assert.equal(allowedRun.status, 0)
-      assert.equal(allowedRun.stdout, 'WORK_BRAIN_OK')
+      assert.match(profile, /\(deny file-write\* \(subpath "\/"\)\)/)
+      assert.match(profile, /\(allow file-write\* \(literal "\/dev\/null"\)\)/)
+      assert.match(profile, /\(deny network\*\)/)
+      assert.match(profile, new RegExp(`\\(allow network-outbound \\(literal "${udsProxySocketPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\)\\)`))
 
-      for (const dir of blockedPaths) {
-        const deniedRun = spawnSync('/usr/bin/sandbox-exec', [
+      const rwProfile = buildSeatbeltProfile({
+        homeDir: fakeHome,
+        workBrainDir,
+        readOnly: false,
+        writableRoots: [join(tmp, 'worktree'), workBrainDir],
+        sessionTmpDir,
+        udsProxySocketPath,
+      })
+      assert.match(rwProfile, /\(deny file-write\* \(subpath "\/"\)\)/)
+      assert.match(rwProfile, /\(allow file-write\* \(literal "\/dev\/null"\)\)/)
+      assert.match(rwProfile, /\(deny network\*\)/)
+      assert.ok(rwProfile.includes(`(allow file-write* (subpath "${sessionTmpDir}"))`))
+      assert.ok(rwProfile.includes(`(allow file-write* (subpath "${join(tmp, 'worktree')}"))`))
+      assert.ok(rwProfile.includes(`(deny file-write* (subpath "${join(fakeHome, '.ssh')}"))`))
+      assert.ok(rwProfile.includes(`(deny file-write* (subpath "${privateBrainDir}"))`))
+
+      // Verify SBPL syntax always compiles cleanly (exit 65 indicates SBPL syntax error)
+      const syntaxCheck = spawnSync('/usr/bin/sandbox-exec', ['-p', rwProfile, '/usr/bin/true'], {
+        encoding: 'utf8',
+      })
+      assert.notEqual(syntaxCheck.status, 65, `Invalid SBPL syntax: ${syntaxCheck.stderr}`)
+
+      if (!NESTED_SEATBELT) {
+        const allowedRun = spawnSync('/usr/bin/sandbox-exec', [
           '-p',
           profile,
           '/bin/cat',
-          join(dir, 'secret.txt'),
+          join(workBrainDir, 'allowed.md'),
         ], { encoding: 'utf8' })
-        assert.notEqual(deniedRun.status, 0, `Expected Seatbelt to deny read inside ${dir}`)
-        assert.equal(deniedRun.stdout.includes('BLOCKED_SECRET'), false)
+        assert.equal(allowedRun.status, 0)
+        assert.equal(allowedRun.stdout, 'WORK_BRAIN_OK')
+
+        for (const dir of blockedPaths) {
+          const deniedRun = spawnSync('/usr/bin/sandbox-exec', [
+            '-p',
+            profile,
+            '/bin/cat',
+            join(dir, 'secret.txt'),
+          ], { encoding: 'utf8' })
+          assert.notEqual(deniedRun.status, 0, `Expected Seatbelt to deny read inside ${dir}`)
+          assert.equal(deniedRun.stdout.includes('BLOCKED_SECRET'), false)
+        }
+
+        const rwDenySsh = spawnSync('/usr/bin/sandbox-exec', [
+          '-p',
+          rwProfile,
+          '/usr/bin/touch',
+          join(fakeHome, '.ssh', 'pwned'),
+        ], { encoding: 'utf8' })
+        assert.notEqual(rwDenySsh.status, 0, 'Expected seatbelt_rw to deny writes to ~/.ssh')
+
+        const rwAllowWorktree = spawnSync('/usr/bin/sandbox-exec', [
+          '-p',
+          rwProfile,
+          '/usr/bin/touch',
+          join(sessionTmpDir, 'ok.txt'),
+        ], { encoding: 'utf8' })
+        assert.equal(rwAllowWorktree.status, 0)
       }
 
       // Refuses private-brain in workBrainDir, extraReadAllowlist, or envAllowlist
@@ -159,32 +251,80 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
     }
   })
 
-  it('sanitizes child env by stripping Vault/Feishu/private-brain tokens unless explicitly allowlisted', () => {
+  it('sanitizes child env using strict ENV_ALLOWLIST and strips AIU_CORE_TOKEN, API keys, and SSH_AUTH_SOCK', () => {
+    assert.ok(ENV_ALLOWLIST.includes('PATH'))
+    assert.ok(ENV_ALLOWLIST.includes('HOME'))
+    assert.ok(ENV_ALLOWLIST.includes('GIT_CONFIG_GLOBAL'))
+    assert.ok(ENV_ALLOWLIST.includes('GIT_CONFIG_NOSYSTEM'))
+
     const clean = sanitizeChildEnv({
       baseEnv: {
         PATH: '/usr/bin:/bin',
+        HOME: '/Users/real-host',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+        TERM: 'xterm-256color',
+        TMPDIR: '/tmp/host',
+        HTTP_PROXY: 'http://127.0.0.1:9000',
+        HTTPS_PROXY: 'http://127.0.0.1:9000',
+        NO_PROXY: 'localhost',
+        AIU_CORE_TOKEN: 'core_secret',
+        AIU_GATEWAY_KEY: 'gw_secret',
+        OPENAI_API_KEY: 'sk-openai-secret',
+        ANTHROPIC_API_KEY: 'sk-ant-secret',
+        SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
         X_AIU_TOKEN: 'secret_aiu',
         AIU_API_TOKEN: 'secret_api',
         VAULT_KEY: 'secret_vault',
         FEISHU_APP_SECRET: 'secret_feishu',
         LARK_USER_TOKEN: 'secret_lark',
+        GITHUB_TOKEN: 'ghp_secret',
+        GH_TOKEN: 'gho_secret',
+        AWS_ACCESS_KEY_ID: 'AKIA123',
+        AWS_SECRET_ACCESS_KEY: 'aws_secret',
         MY_PRIVATE_PATH: '/Users/test/.aiu-spy/brains/private-brain/notes.md',
-        SAFE_FLAG: '1',
+        ARBITRARY_HOST_VAR: 'should_be_stripped_by_allowlist',
       },
+      isolatedHomeDir: '/tmp/isolated-session-home',
       envAllowlist: {
-        FEISHU_PUBLIC_ENV: 'prod',
+        SAFE_FLAG: '1',
       },
     })
 
     assert.equal(clean.PATH, '/usr/bin:/bin')
+    assert.equal(clean.HOME, '/tmp/isolated-session-home')
+    assert.equal(clean.LANG, 'en_US.UTF-8')
+    assert.equal(clean.TERM, 'xterm-256color')
+    assert.equal(clean.GIT_CONFIG_GLOBAL, '/dev/null')
+    assert.equal(clean.GIT_CONFIG_NOSYSTEM, '1')
     assert.equal(clean.SAFE_FLAG, '1')
-    assert.equal(clean.FEISHU_PUBLIC_ENV, 'prod')
-    assert.equal(clean.X_AIU_TOKEN, undefined)
-    assert.equal(clean.AIU_API_TOKEN, undefined)
-    assert.equal(clean.VAULT_KEY, undefined)
-    assert.equal(clean.FEISHU_APP_SECRET, undefined)
-    assert.equal(clean.LARK_USER_TOKEN, undefined)
-    assert.equal(clean.MY_PRIVATE_PATH, undefined)
+    for (const stripped of [
+      'AIU_CORE_TOKEN',
+      'AIU_GATEWAY_KEY',
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'SSH_AUTH_SOCK',
+      'X_AIU_TOKEN',
+      'AIU_API_TOKEN',
+      'VAULT_KEY',
+      'FEISHU_APP_SECRET',
+      'LARK_USER_TOKEN',
+      'GITHUB_TOKEN',
+      'GH_TOKEN',
+      'AWS_ACCESS_KEY_ID',
+      'AWS_SECRET_ACCESS_KEY',
+      'MY_PRIVATE_PATH',
+      'ARBITRARY_HOST_VAR',
+    ]) {
+      assert.equal(clean[stripped], undefined, `Expected ${stripped} to be stripped`)
+    }
+
+    for (const bannedKey of ['AIU_CORE_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK']) {
+      assert.throws(
+        () => sanitizeChildEnv({ envAllowlist: { [bannedKey]: 'nope' } }),
+        (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+      )
+    }
   })
 
   it('forbids nested srt wrapping Codex or Claude and injects shadow-memory & Claude permissions.deny flags', async () => {
@@ -328,27 +468,75 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       )
 
       const srtCfg = buildSrtSandboxConfig({ cwd: tmp, homeDir: join(tmp, 'home') })
-      for (const domain of FEISHU_DOMAIN_EXCLUSIONS) {
+      for (const domain of [...FEISHU_DOMAIN_EXCLUSIONS, ...INTERNAL_DOMAIN_EXCLUSIONS]) {
         assert.ok(
           srtCfg.settings.network.deniedDomains.includes(domain),
-          `Expected Feishu domain exclusion ${domain}`,
+          `Expected isolated domain exclusion ${domain}`,
         )
       }
+      assert.deepEqual(ALL_ISOLATED_DOMAIN_EXCLUSIONS, [...FEISHU_DOMAIN_EXCLUSIONS, ...INTERNAL_DOMAIN_EXCLUSIONS])
+      assert.deepEqual(srtCfg.settings.filesystem.allowWrite, [])
+
+      const srtRwCfg = buildSrtSandboxConfig({
+        cwd: tmp,
+        homeDir: join(tmp, 'home'),
+        sandboxTier: 'seatbelt_rw',
+      })
+      assert.ok(srtRwCfg.settings.filesystem.allowWrite.includes(tmp))
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })
 
-  it('runs deterministic canary probe without LLM and fails closed if canary is readable or binary missing', async () => {
+  it('runs deterministic dual-control canary probe and rejects exit 127, 125, null timeout, missing stderr denial, or failed positive control', async () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-canary-')))
     try {
-      // Real OS Seatbelt canary probe (no LLM!)
-      const realAcp = await runDeterministicCanaryProbe({
+      if (!NESTED_SEATBELT) {
+        const realAcp = await runDeterministicCanaryProbe({
+          runtimeId: 'acp',
+          sandboxTier: 'seatbelt_ro',
+          cwd: tmp,
+        })
+        assert.equal(realAcp.passed, true, realAcp.detail)
+      }
+
+      // Dual-control pass with injected runner
+      const dualPass = await runDeterministicCanaryProbe({
         runtimeId: 'acp',
         sandboxTier: 'seatbelt_ro',
         cwd: tmp,
+        binaryResolver: (bin) => `/mock/${bin}`,
+        runner: makeMockDualControlRunner(),
       })
-      assert.equal(realAcp.passed, true, realAcp.detail)
+      assert.equal(dualPass.passed, true, dualPass.detail)
+
+      // Reject false positives on negative control: 127, 125, null timeout, missing stderr denial
+      for (const badNeg of [
+        { exitCode: 127, stdout: '', stderr: 'command not found' },
+        { exitCode: 125, stdout: '', stderr: 'container daemon error' },
+        { exitCode: null, stdout: '', stderr: 'probe timed out' },
+        { exitCode: 1, stdout: '', stderr: 'generic failure without denial text' },
+      ]) {
+        const res = await runDeterministicCanaryProbe({
+          runtimeId: 'acp',
+          sandboxTier: 'seatbelt_ro',
+          cwd: tmp,
+          binaryResolver: (bin) => `/mock/${bin}`,
+          runner: async () => badNeg,
+        })
+        assert.equal(res.passed, false, `Expected rejection for ${JSON.stringify(badNeg)}`)
+      }
+
+      // Reject when negative control passes but positive control fails (e.g. nested sandbox exit 71)
+      const failedPos = await runDeterministicCanaryProbe({
+        runtimeId: 'acp',
+        sandboxTier: 'seatbelt_ro',
+        cwd: tmp,
+        binaryResolver: (bin) => `/mock/${bin}`,
+        runner: makeMockDualControlRunner({ readFileInside: false }),
+      })
+      assert.equal(failedPos.passed, false)
+      assert.match(failedPos.detail, /positive control failed/i)
 
       // Injectable runner simulating a broken sandbox that leaks the canary file content
       let capturedCanaryPath = ''
@@ -459,6 +647,8 @@ rl.on('line', (line) => {
     ];
     globalThis.__pendingPromptId = null;
     process.stdout.write(frames.map((f) => JSON.stringify(f)).join('\\n') + '\\n');
+  } else if (msg.method === 'session/set_model') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { model: msg.params.modelId ?? msg.params.model } });
   } else if (msg.method === 'session/cancel') {
     process.exit(0);
   }
@@ -467,7 +657,10 @@ rl.on('line', (line) => {
       'utf8',
     )
 
-    const adapter = new AcpRuntimeAdapter()
+    const adapter = new AcpRuntimeAdapter({
+      wrapWithSeatbelt: !NESTED_SEATBELT,
+      probeRunner: NESTED_SEATBELT ? makeMockDualControlRunner() : undefined,
+    })
     const probe = await adapter.probe({ cwd: tmp, sandboxTier: 'seatbelt_ro' })
     assert.equal(probe.canaryPassed, true)
 
@@ -495,16 +688,35 @@ rl.on('line', (line) => {
       assert.ok(initialEvents.some((e) => e.type === 'tool_call' && e.toolName === 'search_events'))
       assert.ok(initialEvents.some((e) => e.type === 'tool_result'))
 
+      // Mid-turn switchModel defers to pending_on_idle, then applies automatically when turn finishes
+      const midTurnSwitch = await adapter.switchModel(handle, 'openai/gpt-5')
+      assert.equal(midTurnSwitch.status, 'pending_on_idle')
+
       await adapter.steer(handle, { message: 'wrap up', action: 'conclude_now' })
       const allEvents = await collectEvents(
         adapter.events(handle),
-        (ev) => ev.type === 'completed',
+        (ev) => ev.type === 'model_switched' && ev.status === 'applied',
       )
       const steeredIdx = allEvents.findIndex((e) => e.type === 'steered')
       const completedIdx = allEvents.findIndex((e) => e.type === 'completed')
       assert.ok(steeredIdx >= 0, 'Expected steered event')
       assert.ok(completedIdx >= 0, 'Expected completed event')
       assert.ok(steeredIdx < completedIdx, `Expected steered (${steeredIdx}) before completed (${completedIdx})`)
+      assert.ok(
+        allEvents.some(
+          (e) => e.type === 'model_switched' && e.status === 'pending_on_idle' && e.model === 'openai/gpt-5',
+        ),
+      )
+      assert.ok(
+        allEvents.some(
+          (e) => e.type === 'model_switched' && e.status === 'applied' && e.model === 'openai/gpt-5',
+        ),
+      )
+
+      // Idle switchModel applies immediately
+      const idleSwitch = await adapter.switchModel(handle, 'anthropic/claude-sonnet-4-5')
+      assert.equal(idleSwitch.status, 'applied')
+      assert.equal(idleSwitch.appliedModel, 'anthropic/claude-sonnet-4-5')
 
       await adapter.abort(handle, 'user_stop')
       const aborted = await collectEvents(adapter.events(handle), (ev) => ev.type === 'aborted')
@@ -559,6 +771,7 @@ rl.on('line', (line) => {
         if (bin === '/usr/bin/sandbox-exec' || bin === 'sandbox-exec') return '/usr/bin/sandbox-exec'
         return null
       },
+      probeRunner: NESTED_SEATBELT ? makeMockDualControlRunner() : undefined,
     })
 
     const probe = await adapter.probe({ cwd: tmp, homeDir: fakeHome, workBrainDir })
@@ -678,9 +891,12 @@ rl.on('line', (line) => {
 
     const adapter = new CodexRuntimeAdapter({
       defaultCommand: scriptPath,
+      probeRunner: NESTED_SEATBELT ? makeMockDualControlRunner() : undefined,
     })
-    // Probe also works against the real host codex CLI
-    const realAdapter = new CodexRuntimeAdapter()
+    // Probe also works against the real host codex CLI (with dual-control runner fallback in nested seatbelt)
+    const realAdapter = new CodexRuntimeAdapter({
+      probeRunner: NESTED_SEATBELT ? makeMockDualControlRunner() : undefined,
+    })
     const probe = await realAdapter.probe({ cwd: tmp, homeDir: fakeHome, workBrainDir })
     assert.equal(probe.available, true)
     assert.equal(probe.canaryPassed, true)
@@ -829,7 +1045,7 @@ child.on('close', (code) => process.exit(code ?? 0));
         network: { deniedDomains: string[] }
         filesystem: { denyRead: string[] }
       }
-      for (const domain of FEISHU_DOMAIN_EXCLUSIONS) {
+      for (const domain of [...FEISHU_DOMAIN_EXCLUSIONS, ...INTERNAL_DOMAIN_EXCLUSIONS]) {
         assert.ok(settings.network.deniedDomains.includes(domain))
       }
       assert.ok(settings.filesystem.denyRead.some((p) => p.endsWith('.ssh')))
@@ -837,6 +1053,188 @@ child.on('close', (code) => process.exit(code ?? 0));
     } finally {
       await pty.dispose(handle)
       assert.equal(isProcessAlive(handle.pid!), false)
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes Orca capabilities() matrix and ComputerProvider tier resolution across all 5 adapters', () => {
+    const claude = new ClaudeRuntimeAdapter()
+    const codex = new CodexRuntimeAdapter()
+    const acp = new AcpRuntimeAdapter()
+    const pty = new PtyRuntimeAdapter()
+    const microvm = new MicroVmRuntimeAdapter()
+
+    assert.equal(getRuntimeCapabilities(claude).supportsHotModelSwitch, false)
+    assert.equal(getRuntimeCapabilities(claude).supportsNativeFork, true)
+    assert.equal(getRuntimeCapabilities(claude).defaultSandboxTier, 'seatbelt_ro')
+
+    assert.equal(getRuntimeCapabilities(codex).supportsHotModelSwitch, false)
+    assert.equal(getRuntimeCapabilities(codex).supportsNativeFork, true)
+    assert.ok(getRuntimeCapabilities(codex).supportedWorkspacePermissions.includes('auto_review'))
+
+    assert.equal(getRuntimeCapabilities(acp).supportsHotModelSwitch, true)
+    assert.equal(getRuntimeCapabilities(acp).supportsPendingOnIdleModelSwitch, true)
+    assert.equal(getRuntimeCapabilities(acp).supportsNativeFork, false)
+
+    assert.equal(getRuntimeCapabilities(pty).defaultSandboxTier, 'srt')
+    assert.equal(getRuntimeCapabilities(microvm).defaultSandboxTier, 'microvm')
+
+    assert.equal(resolveComputerProviderForTier('seatbelt_rw').kind, 'local_seatbelt')
+    assert.equal(resolveComputerProviderForTier('srt').kind, 'local_srt')
+    assert.equal(resolveComputerProviderForTier('microvm').kind, 'apple_container')
+    assert.equal(resolveComputerProviderForTier('ssh_remote').kind, 'ssh_remote')
+    assert.equal(resolveSandboxTierForProvider('local_seatbelt', { readOnly: true }), 'seatbelt_ro')
+    assert.equal(resolveSandboxTierForProvider('local_seatbelt', { readOnly: false }), 'seatbelt_rw')
+
+    const degradedMicrovm = resolveComputerProvider({
+      runtimeId: 'codex',
+      preferredTier: 'microvm',
+      hasContainerCli: false,
+      readOnly: false,
+    })
+    assert.equal(degradedMicrovm.provider.kind, 'local_seatbelt')
+    assert.equal(degradedMicrovm.tier, 'seatbelt_rw')
+    assert.equal(degradedMicrovm.degraded, true)
+  })
+
+  it('enforces input.timeoutMs hard timer and terminateProcessGroup across runtime adapters', async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-timeout-')))
+    try {
+      // 1. AcpRuntimeAdapter timeout
+      const hungAcp = join(tmp, 'hung-acp.mjs')
+      writeFileSync(
+        hungAcp,
+        `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+rl.on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
+  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'acp_t' } });
+  // intentionally never reply to session/prompt
+});
+setInterval(() => {}, 10000);
+`,
+        'utf8',
+      )
+      const acp = new AcpRuntimeAdapter({ wrapWithSeatbelt: false })
+      const acpHandle = await acp.start({
+        sessionId: 'sess_acp_timeout',
+        runId: 'run_t',
+        cwd: tmp,
+        command: process.execPath,
+        commandArgs: [hungAcp],
+        prompt: 'hang',
+        sandboxTier: 'seatbelt_ro',
+        skipCanary: true,
+        timeoutMs: 120,
+      })
+      const acpEvents = await collectEvents(acp.events(acpHandle), (ev) => ev.type === 'exited', 4_000)
+      assert.ok(acpEvents.some((e) => e.type === 'error' && e.code === 'timeout'))
+      assert.ok(acpEvents.some((e) => e.type === 'aborted' && e.reason.startsWith('timeout:')))
+      assert.equal(isProcessAlive(acpHandle.pid!), false)
+      await acp.dispose(acpHandle)
+
+      // 2. ClaudeRuntimeAdapter timeout
+      const hungClaude = join(tmp, 'hung-claude.mjs')
+      writeFileSync(
+        hungClaude,
+        `#!${process.execPath}
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'c_t' }) + '\\n');
+setInterval(() => {}, 10000);
+`,
+        'utf8',
+      )
+      chmodSync(hungClaude, 0o755)
+      const claude = new ClaudeRuntimeAdapter({ defaultCommand: hungClaude })
+      const claudeHandle = await claude.start({
+        sessionId: 'sess_claude_timeout',
+        runId: 'run_t',
+        cwd: tmp,
+        command: hungClaude,
+        prompt: 'hang',
+        sandboxTier: 'seatbelt_ro',
+        skipCanary: true,
+        timeoutMs: 120,
+      })
+      const claudeEvents = await collectEvents(claude.events(claudeHandle), (ev) => ev.type === 'exited', 4_000)
+      assert.ok(claudeEvents.some((e) => e.type === 'error' && e.code === 'timeout'))
+      assert.ok(claudeEvents.some((e) => e.type === 'aborted' && e.reason.startsWith('timeout:')))
+      assert.equal(isProcessAlive(claudeHandle.pid!), false)
+      await claude.dispose(claudeHandle)
+
+      // 3. CodexRuntimeAdapter timeout
+      const hungCodex = join(tmp, 'hung-codex.mjs')
+      writeFileSync(
+        hungCodex,
+        `#!${process.execPath}
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+rl.on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: {} });
+  else if (m.method === 'thread/start') send({ jsonrpc: '2.0', id: m.id, result: { threadId: 'thr_t' } });
+  else if (m.method === 'turn/start') send({ jsonrpc: '2.0', id: m.id, result: { turnId: 'turn_t' } });
+});
+setInterval(() => {}, 10000);
+`,
+        'utf8',
+      )
+      chmodSync(hungCodex, 0o755)
+      const codex = new CodexRuntimeAdapter({ defaultCommand: hungCodex })
+      const codexHandle = await codex.start({
+        sessionId: 'sess_codex_timeout',
+        runId: 'run_t',
+        cwd: tmp,
+        homeDir: join(tmp, 'home'),
+        codexHomeDir: join(tmp, 'codex-home'),
+        command: hungCodex,
+        prompt: 'hang',
+        sandboxTier: 'seatbelt_ro',
+        skipCanary: true,
+        timeoutMs: 120,
+      })
+      const codexEvents = await collectEvents(codex.events(codexHandle), (ev) => ev.type === 'exited', 4_000)
+      assert.ok(codexEvents.some((e) => e.type === 'error' && e.code === 'timeout'))
+      assert.ok(codexEvents.some((e) => e.type === 'aborted' && e.reason.startsWith('timeout:')))
+      assert.equal(isProcessAlive(codexHandle.pid!), false)
+      await codex.dispose(codexHandle)
+
+      // 4. PtyRuntimeAdapter timeout
+      const mockSrt = join(tmp, 'mock-srt-timeout.mjs')
+      writeFileSync(
+        mockSrt,
+        `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const sepIdx = process.argv.indexOf('--');
+const cmdArgs = sepIdx >= 0 ? process.argv.slice(sepIdx + 1) : [];
+const child = spawn(cmdArgs[0], cmdArgs.slice(1), { stdio: 'inherit' });
+child.on('close', (c) => process.exit(c ?? 0));
+`,
+        'utf8',
+      )
+      chmodSync(mockSrt, 0o755)
+      const pty = new PtyRuntimeAdapter({ binaryResolver: (bin) => (bin === 'srt' ? mockSrt : null) })
+      const ptyHandle = await pty.start({
+        sessionId: 'sess_pty_timeout',
+        runId: 'run_t',
+        cwd: tmp,
+        homeDir: join(tmp, 'home'),
+        command: process.execPath,
+        commandArgs: ['-e', 'setInterval(() => {}, 10000);'],
+        prompt: 'hang',
+        sandboxTier: 'srt',
+        skipCanary: true,
+        timeoutMs: 120,
+      })
+      const ptyEvents = await collectEvents(pty.events(ptyHandle), (ev) => ev.type === 'exited', 4_000)
+      assert.ok(ptyEvents.some((e) => e.type === 'error' && e.code === 'timeout'))
+      assert.ok(ptyEvents.some((e) => e.type === 'aborted' && e.reason.startsWith('timeout:')))
+      assert.equal(isProcessAlive(ptyHandle.pid!), false)
+      await pty.dispose(ptyHandle)
+    } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })

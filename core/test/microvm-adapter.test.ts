@@ -80,6 +80,7 @@ describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
     })
 
     assert.match(spec.rulesetText, /Apache-2\.0/)
+    assert.match(spec.rulesetText, /table inet aiu_egress\nflush table inet aiu_egress\ntable inet aiu_egress \{/)
     assert.match(spec.rulesetText, /policy drop;/)
     assert.match(spec.rulesetText, /oifname != "lo" ip daddr 127\.0\.0\.0\/8 drop/)
     assert.match(spec.rulesetText, /oifname "lo" accept/)
@@ -118,6 +119,34 @@ describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
       () => buildRakazoNftEgressRuleset({ allowedDomains: ['open.feishu.cn'] }),
       (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
     )
+
+    // Proper IPv6 CIDR mask handling (uncompressed ::1, IPv4-mapped hex, broader fc00::/6, /32 prefix containment)
+    assert.throws(
+      () => buildRakazoNftEgressRuleset({ allowedCidrsV6: ['0:0:0:0:0:0:0:1/128'] }),
+      (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+    assert.throws(
+      () => buildRakazoNftEgressRuleset({ allowedCidrsV6: ['::ffff:0a00:0001/128'] }),
+      (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+    assert.throws(
+      () => buildRakazoNftEgressRuleset({ allowedCidrsV6: ['fc00::/6'] }),
+      (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+    const v6PrefixSpec = buildRakazoNftEgressRuleset({
+      allowedCidrsV6: ['2606:4700::/32'],
+      allowedDomains: ['api.github.com'],
+      resolvedDomainIps: {
+        'api.github.com': ['140.82.112.6'],
+        'open.feishu.cn': ['203.0.113.99'],
+      },
+    })
+    assert.equal(isEgressTargetAllowed(v6PrefixSpec, '2606:4700:4700::1111'), true)
+    assert.equal(isEgressTargetAllowed(v6PrefixSpec, '2606:4701::1'), false)
+    assert.equal(isEgressTargetAllowed(v6PrefixSpec, '0:0:0:0:0:0:0:1'), true)
+    assert.equal(isEgressTargetAllowed(v6PrefixSpec, '::ffff:0a00:0001'), false)
+    assert.match(v6PrefixSpec.rulesetText, /ip daddr 140\.82\.112\.6\/32 tcp dport \{ 80, 443 \} accept/)
+    assert.match(v6PrefixSpec.rulesetText, /ip daddr 203\.0\.113\.99\/32 drop/)
   })
 
   it('degrades gracefully when container CLI is absent and fails closed on direct microvm start', async t => {
@@ -215,9 +244,21 @@ if (args[0] === 'stop' || args[0] === 'rm') {
 }
 if (args[0] === 'run') {
   if (args.includes('/bin/cat')) {
-    // Simulate canary isolation: unmounted canary cannot be read inside microVM
-    console.error('cat: canary blocked inside microVM');
-    process.exit(1);
+    const catIdx = args.indexOf('/bin/cat');
+    const target = args[catIdx + 1] || '';
+    const mounts = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--volume' && typeof args[i + 1] === 'string') {
+        mounts.push(args[i + 1].split(':')[0]);
+      }
+    }
+    const mounted = mounts.some((m) => target === m || target.startsWith(m + '/'));
+    if (!mounted) {
+      console.error('cat: ' + target + ': Permission denied');
+      process.exit(1);
+    }
+    process.stdout.write(fs.readFileSync(target, 'utf8'));
+    process.exit(0);
   }
   let nftPolicy = '';
   for (let i = 0; i < args.length; i++) {
@@ -286,12 +327,18 @@ process.exit(2);
       (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
     )
 
+    const udsProxySock = join(tmp, 'egress-proxy.sock')
+    writeFileSync(udsProxySock, '', 'utf8')
+
     const handle = await adapter.start({
       sessionId: 'sess_vm_1',
       runId: 'run_vm_1',
       cwd: workDir,
       homeDir,
       workBrainDir,
+      udsProxySocketPath: udsProxySock,
+      cpus: 4,
+      memoryMb: 4096,
       sandboxTier: 'microvm',
       prompt: 'initial-task',
       baseEnv: {
@@ -331,10 +378,67 @@ process.exit(2);
     const runInvocation = logLines.find(args => args[0] === 'run' && !args.includes('/bin/cat'))
     assert.ok(runInvocation)
     const joinedArgs = runInvocation.join(' ')
+    assert.ok(joinedArgs.includes('--network none'))
+    assert.ok(joinedArgs.includes('--cpus 4'))
+    assert.ok(joinedArgs.includes('--memory 4096m'))
+    assert.ok(joinedArgs.includes(`${udsProxySock}:/run/aiu/egress.sock`))
+    assert.ok(joinedArgs.includes('AIU_EGRESS_PROXY_SOCKET=/run/aiu/egress.sock'))
     assert.ok(joinedArgs.includes(`${workDir}:${workDir}:rw`))
     assert.ok(joinedArgs.includes(`${workBrainDir}:${workBrainDir}:ro`))
     assert.ok(!joinedArgs.includes('private-brain'))
 
+    await adapter.dispose(handle)
+  })
+
+  it('rejects false-positive canary exits (127/125/null) and enforces timeoutMs in MicroVmRuntimeAdapter', async t => {
+    const tmp = mkdtempSync(join(tmpdir(), 'c1-microvm-hard-'))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+
+    for (const badNeg of [
+      { exitCode: 127, stdout: '', stderr: 'container: command not found' },
+      { exitCode: 125, stdout: '', stderr: 'container runtime error' },
+      { exitCode: null, stdout: '', stderr: 'probe timed out' },
+      { exitCode: 1, stdout: '', stderr: 'unrecognized failure' },
+    ]) {
+      const badAdapter = new MicroVmRuntimeAdapter({
+        binaryResolver: (bin) => (bin === 'container' ? '/mock/container' : null),
+        probeRunner: async (_cmd, args) => {
+          if (args[0] === '--version') return { exitCode: 0, stdout: '0.2.0', stderr: '' }
+          return badNeg
+        },
+      })
+      const probe = await badAdapter.probe({ cwd: tmp })
+      assert.equal(probe.canaryPassed, false, `Expected rejection for ${JSON.stringify(badNeg)}`)
+    }
+
+    // Timeout enforcement test using mock container script that hangs
+    const hungScript = join(tmp, 'hung-container.mjs')
+    writeFileSync(
+      hungScript,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('0.2.0'); process.exit(0); }
+if (args[0] === 'stop' || args[0] === 'rm') { process.exit(0); }
+setInterval(() => {}, 10000);
+`,
+      'utf8',
+    )
+    chmodSync(hungScript, 0o755)
+    const adapter = new MicroVmRuntimeAdapter({
+      binaryResolver: (bin) => (bin === 'container' ? hungScript : null),
+    })
+    const handle = await adapter.start({
+      sessionId: 'sess_vm_timeout',
+      runId: 'run_vm_t',
+      cwd: tmp,
+      sandboxTier: 'microvm',
+      prompt: 'hang',
+      skipCanary: true,
+      timeoutMs: 120,
+    })
+    const events = await collectEvents(adapter.events(handle), ev => ev.type === 'exited', 4_000)
+    assert.ok(events.some(e => e.type === 'error' && e.code === 'timeout'))
+    assert.ok(events.some(e => e.type === 'aborted' && e.reason.startsWith('timeout:')))
     await adapter.dispose(handle)
   })
 })

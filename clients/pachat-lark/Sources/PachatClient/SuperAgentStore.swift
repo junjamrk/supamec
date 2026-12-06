@@ -476,8 +476,19 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     self.tools = try c.decodeIfPresent([String].self, forKey: .tools) ?? []
   }
 
+  public static func sandboxTier(for runtimeId: String?, sandbox: SandboxMode) -> String {
+    let rt = (runtimeId ?? "").lowercased()
+    if rt.contains("opencode") || rt.contains("pty") {
+      return "srt"
+    }
+    if rt.contains("microvm") {
+      return "microvm"
+    }
+    return sandbox == .readOnly ? "seatbelt_ro" : "seatbelt_rw"
+  }
+
   public var sandboxTierString: String {
-    sandbox == .readOnly ? "seatbelt_ro" : "seatbelt_rw"
+    Self.sandboxTier(for: defaultRuntimeId, sandbox: sandbox)
   }
 }
 
@@ -1012,6 +1023,162 @@ public struct DreamBriefSummary: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+public struct PolicyDialChosenString: Codable, Equatable, Sendable {
+  public var value: String
+  public var source: String
+  public var revision: Int
+  public init(value: String, source: String, revision: Int) {
+    self.value = value
+    self.source = source
+    self.revision = revision
+  }
+}
+
+public struct PolicyDialChosenBool: Codable, Equatable, Sendable {
+  public var value: Bool
+  public var source: String
+  public var revision: Int
+  public init(value: Bool, source: String, revision: Int) {
+    self.value = value
+    self.source = source
+    self.revision = revision
+  }
+}
+
+public struct PolicyDialChosenInt: Codable, Equatable, Sendable {
+  public var value: Int
+  public var source: String
+  public var revision: Int
+  public init(value: Int, source: String, revision: Int) {
+    self.value = value
+    self.source = source
+    self.revision = revision
+  }
+
+  public var displayLabel: String {
+    switch value {
+    case 0: return "静默 (0)"
+    case 1: return "直达确认 (1)"
+    case 2: return "主动拟稿 (2)"
+    case 3: return "有证据可答 (3)"
+    case 4: return "主动预调研 (4)"
+    default: return "\(value)"
+    }
+  }
+}
+
+public struct PolicyDialResolved: Equatable, Sendable {
+  public var sendMode: PolicyDialChosenString
+  public var initiative: PolicyDialChosenInt
+  public var allowAuto60s: PolicyDialChosenBool
+  public init(
+    sendMode: PolicyDialChosenString,
+    initiative: PolicyDialChosenInt,
+    allowAuto60s: PolicyDialChosenBool
+  ) {
+    self.sendMode = sendMode
+    self.initiative = initiative
+    self.allowAuto60s = allowAuto60s
+  }
+}
+
+public struct LoadedPackInfo: Codable, Equatable, Identifiable, Sendable {
+  public let id: String
+  public let name: String
+  public let label: String
+  public let channelPrefix: String?
+  public init(id: String, name: String, label: String, channelPrefix: String? = nil) {
+    self.id = id
+    self.name = name
+    self.label = label
+    self.channelPrefix = channelPrefix
+  }
+}
+
+public struct PolicyDialRow: Equatable, Identifiable, Sendable {
+  public var id: String { "\(scopeKey):\(field)" }
+  public var scopeKey: String
+  public var field: String
+  public var valueDescription: String
+  public var revision: Int
+  public var updatedAt: Int64?
+}
+
+public struct HarnessDiffFile: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { path }
+  public let path: String
+  public let status: String
+  public let additions: Int
+  public let deletions: Int
+  public let oldPath: String?
+
+  public init(path: String, status: String, additions: Int, deletions: Int, oldPath: String? = nil) {
+    self.path = path
+    self.status = status
+    self.additions = additions
+    self.deletions = deletions
+    self.oldPath = oldPath
+  }
+}
+
+public struct HarnessDiffResponse: Equatable, Sendable {
+  public let sessionId: String
+  public let runId: String
+  public let worktreePath: String
+  public let branch: String?
+  public let baseSha: String
+  public let headSha: String
+  public let diffIdentity: String
+  public let files: [HarnessDiffFile]
+  public let unifiedDiff: String
+
+  public init(
+    sessionId: String,
+    runId: String,
+    worktreePath: String,
+    branch: String? = nil,
+    baseSha: String = "",
+    headSha: String = "",
+    diffIdentity: String = "",
+    files: [HarnessDiffFile] = [],
+    unifiedDiff: String = ""
+  ) {
+    self.sessionId = sessionId
+    self.runId = runId
+    self.worktreePath = worktreePath
+    self.branch = branch
+    self.baseSha = baseSha
+    self.headSha = headSha
+    self.diffIdentity = diffIdentity
+    self.files = files
+    self.unifiedDiff = unifiedDiff
+  }
+}
+
+public struct HarnessDiffNote: Equatable, Identifiable, Sendable {
+  public var id: String { noteId }
+  public let noteId: String
+  public let sessionId: String
+  public let worktreeId: String?
+  public let diffIdentity: String?
+  public let filePath: String
+  public let startLine: Int
+  public let endLine: Int
+  public let body: String
+  public let status: String
+  public let createdAt: Int64?
+  public let sentAt: Int64?
+}
+
+public struct HarnessLiveEvent: Equatable, Identifiable, Sendable {
+  public let id: String
+  public let event: String
+  public let runId: String?
+  public let sessionId: String?
+  public let summary: String
+  public let receivedAt: Date
+}
+
 // MARK: - Super Agent "我" Assets (Meta Muse + xAI Grok Bot)
 
 public enum LivePageKind: String, Codable, Equatable, Sendable {
@@ -1270,11 +1437,17 @@ public enum SuperImageHelper {
 public final class SuperAgentStore: ObservableObject {
   public let rootURL: URL
   public let vaultStorage: any SecretVaultStorage
+  public let demoMode: Bool
   private let fm = FileManager.default
   private var avatarCache: [String: NSImage] = [:]
   private var runningProcesses: [String: Process] = [:]
   private var toastTask: Task<Void, Never>?
   private var undoMemoryTask: Task<Void, Never>?
+  private var harnessStreamTask: Task<Void, Never>?
+
+  public nonisolated static func isDemoLaunch() -> Bool {
+    CommandLine.arguments.contains("--demo")
+  }
 
   // Navigation & overlays
   @Published public var route: SuperRoute = .normal
@@ -1325,6 +1498,22 @@ public final class SuperAgentStore: ObservableObject {
   @Published public var dreamRuns: [DreamRun] = []
   @Published public var latestDreamBrief: DreamBriefSummary? = nil
   @Published public var dreamDiffs: [String: String] = [:]
+  @Published public var policyDials: PolicyDialResolved? = nil
+  @Published public var policyDialRows: [PolicyDialRow] = []
+  @Published public var policyDialScopeKey: String = "owner"
+  @Published public var sessionDiffs: [String: HarnessDiffResponse] = [:]
+  @Published public var sessionDiffNotes: [String: [HarnessDiffNote]] = [:]
+  @Published public var sessionTranscripts: [String: String] = [:]
+  @Published public var harnessLiveEvents: [HarnessLiveEvent] = []
+  @Published public var lastHarnessEventId: String? = nil
+  @Published public var coreStatusOfflineReason: String? = nil
+  @Published public var activePacks: [LoadedPackInfo] = []
+  @Published public var ownerSensitivityL4: Bool = {
+    if UserDefaults.standard.object(forKey: "superagent.ownerSensitivityL4") == nil { return true }
+    return UserDefaults.standard.bool(forKey: "superagent.ownerSensitivityL4")
+  }() {
+    didSet { UserDefaults.standard.set(ownerSensitivityL4, forKey: "superagent.ownerSensitivityL4") }
+  }
   @Published public var coreBaseURL: URL? = nil
   @Published public var bearerToken: String? = nil
   private var apiSession: URLSession
@@ -1340,10 +1529,12 @@ public final class SuperAgentStore: ObservableObject {
     vaultStorage: (any SecretVaultStorage)? = nil,
     coreBaseURL: URL? = nil,
     bearerToken: String? = nil,
-    urlSessionConfiguration: URLSessionConfiguration = .ephemeral
+    urlSessionConfiguration: URLSessionConfiguration = .ephemeral,
+    demoMode: Bool = SuperAgentStore.isDemoLaunch()
   ) {
     let resolvedRoot = rootDirectory ?? Self.defaultRootURL()
     self.rootURL = resolvedRoot
+    self.demoMode = demoMode
     if let vaultStorage {
       self.vaultStorage = vaultStorage
     } else if resolvedRoot.standardizedFileURL == Self.defaultRootURL().standardizedFileURL {
@@ -1752,33 +1943,130 @@ public final class SuperAgentStore: ObservableObject {
     sharedFiles = found.sorted { $0.updatedAt > $1.updatedAt }
   }
 
-  // MARK: - Routines
+  // MARK: - Routines (Core /api/routines or --demo)
+
+  public func refreshRoutinesFromCore() async {
+    guard isCoreAPIConfigured else { return }
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "routines"])
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        let rawList = (obj["routines"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]]) ?? []
+        var mapped: [SuperRoutine] = []
+        for item in rawList {
+          if let itemData = try? JSONSerialization.data(withJSONObject: item),
+             let decoded = try? JSONDecoder().decode(SuperRoutine.self, from: itemData) {
+            mapped.append(decoded)
+            continue
+          }
+          let id = (item["id"] as? String) ?? (item["routineId"] as? String) ?? (item["routine_id"] as? String) ?? ""
+          let name = (item["name"] as? String) ?? (item["title"] as? String) ?? id
+          guard !id.isEmpty else { continue }
+          let trigRaw = ((item["triggerKind"] as? String) ?? (item["trigger_kind"] as? String) ?? "schedule").lowercased()
+          let triggerKind: RoutineTriggerKind = trigRaw == "event" ? .event : .schedule
+          let triggerLabel = (item["triggerLabel"] as? String) ?? (item["trigger_label"] as? String) ?? (item["cron"] as? String) ?? "Core Routine"
+          let runtimeId = (item["runtimeId"] as? String) ?? (item["runtime_id"] as? String) ?? "local:claude"
+          let enabled = (item["enabled"] as? Bool) ?? true
+          let desc = (item["description"] as? String) ?? (item["summary"] as? String) ?? ""
+          let inst = (item["instruction"] as? String) ?? (item["prompt"] as? String) ?? desc
+          mapped.append(SuperRoutine(
+            id: id,
+            name: name,
+            triggerKind: triggerKind,
+            triggerLabel: triggerLabel,
+            runtimeId: runtimeId,
+            enabled: enabled,
+            description: desc,
+            instruction: inst,
+            dryRunSample: RoutineDryRun(scanned: 0, matched: 0, examples: []),
+            runs: []
+          ))
+        }
+        routines = mapped
+      }
+    } catch {
+      appendAudit("拉取自动化列表失败：\(error.localizedDescription)")
+    }
+  }
 
   public func toggleRoutine(_ id: String) {
     guard let idx = routines.firstIndex(where: { $0.id == id }) else { return }
-    routines[idx].enabled.toggle()
-    persistJSON(routines, file: "routines.json")
+    let next = !routines[idx].enabled
+    routines[idx].enabled = next
+    if demoMode {
+      persistJSON(routines, file: "routines.json")
+      return
+    }
+    Task { @MainActor [weak self] in
+      _ = await self?.toggleRoutineOnCore(id: id, enabled: next)
+    }
+  }
+
+  @discardableResult
+  public func toggleRoutineOnCore(id: String, enabled: Bool) async -> Bool {
+    guard isCoreAPIConfigured else {
+      showToast("未连接本机 Core，无法同步自动化开关")
+      return false
+    }
+    do {
+      _ = try await performCoreRequest(
+        method: "PATCH",
+        segments: ["api", "routines", id],
+        jsonBody: ["enabled": enabled]
+      )
+      await refreshRoutinesFromCore()
+      return true
+    } catch {
+      appendAudit("切换自动化 \(id) 失败：\(error.localizedDescription)")
+      showToast("切换自动化失败：\(error.localizedDescription)")
+      return false
+    }
   }
 
   public func runRoutineNow(_ id: String) {
-    guard let idx = routines.firstIndex(where: { $0.id == id }) else { return }
-    let dur = Int.random(in: 580...1180)
-    let r = routines[idx]
-    let log = RoutineRunLog(
-      id: "rr_\(UUID().uuidString.prefix(6).lowercased())",
-      at: Date(),
-      durationMs: dur,
-      status: "ok",
-      summary: "手动试跑完成（\(String(format: "%.2f", Double(dur) / 1000.0))s）· 命中 \(r.dryRunSample.matched) 项，独立子线程只读执行"
-    )
-    routines[idx].runs.insert(log, at: 0)
-    if r.id == "rt_release_page", let pIdx = pages.firstIndex(where: { $0.id == "page_release_a" }) {
-      pages[pIdx].updatedAt = Date()
-      persistJSON(pages, file: "pages.json")
+    if demoMode {
+      guard let idx = routines.firstIndex(where: { $0.id == id }) else { return }
+      let r = routines[idx]
+      let log = RoutineRunLog(
+        id: "rr_\(UUID().uuidString.prefix(6).lowercased())",
+        at: Date(),
+        durationMs: 640,
+        status: "ok",
+        summary: "Demo 试跑完成 · 命中 \(r.dryRunSample.matched) 项（--demo）"
+      )
+      routines[idx].runs.insert(log, at: 0)
+      persistJSON(routines, file: "routines.json")
+      showToast("Demo 试跑完成")
+      return
     }
-    appendAudit("Routine「\(r.name)」手动试跑完成（\(r.runtimeId)）")
-    persistJSON(routines, file: "routines.json")
-    showToast("试跑完成，结果已记入执行记录")
+    Task { @MainActor [weak self] in
+      _ = await self?.runRoutineNowAsync(id)
+    }
+  }
+
+  @discardableResult
+  public func runRoutineNowAsync(_ id: String) async -> Bool {
+    guard isCoreAPIConfigured else {
+      showToast("Core 未连接，无法触发自动化试跑")
+      return false
+    }
+    do {
+      let data = try await performCoreRequest(method: "POST", segments: ["api", "routines", id, "run"], jsonBody: [:])
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let idx = routines.firstIndex(where: { $0.id == id }) {
+        let logId = (obj["runId"] as? String) ?? "rr_\(UUID().uuidString.prefix(6).lowercased())"
+        let summary = (obj["summary"] as? String) ?? "已由 Core 调度执行"
+        let duration = (obj["durationMs"] as? Int) ?? 0
+        routines[idx].runs.insert(RoutineRunLog(id: logId, at: Date(), durationMs: duration, status: (obj["status"] as? String) ?? "ok", summary: summary), at: 0)
+      }
+      await refreshRoutinesFromCore()
+      appendAudit("已触发 Core 自动化 \(id)")
+      showToast("已触发自动化执行")
+      return true
+    } catch {
+      appendAudit("触发自动化 \(id) 失败：\(error.localizedDescription)")
+      showToast("触发自动化失败：\(error.localizedDescription)")
+      return false
+    }
   }
 
   public func createRoutine(name: String, triggerKind: RoutineTriggerKind, triggerLabel: String, runtimeId: String, instruction: String) {
@@ -1786,27 +2074,95 @@ public final class SuperAgentStore: ObservableObject {
     let inst = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !n.isEmpty, !inst.isEmpty else { return }
     let trig = triggerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-    let item = SuperRoutine(
-      id: "rt_\(UUID().uuidString.prefix(6).lowercased())",
-      name: String(n.prefix(48)),
-      triggerKind: triggerKind,
-      triggerLabel: trig.isEmpty ? (triggerKind == .schedule ? "工作日 09:00" : "事件 · 飞书提及我") : String(trig.prefix(40)),
-      runtimeId: runtimeId,
-      enabled: true,
-      description: String(inst.prefix(80)),
-      instruction: String(inst.prefix(300)),
-      dryRunSample: RoutineDryRun(scanned: 22, matched: 3, examples: ["过去 7 天共匹配 3 条高相关事件", "默认独立子线程只读执行，不触发真实外发"]),
-      runs: []
-    )
-    routines.insert(item, at: 0)
-    persistJSON(routines, file: "routines.json")
-    showToast("已创建自动化「\(item.name)」")
+    let resolvedLabel = trig.isEmpty ? (triggerKind == .schedule ? "工作日 09:00" : "事件 · 提及我") : String(trig.prefix(40))
+    if demoMode {
+      let item = SuperRoutine(
+        id: "rt_\(UUID().uuidString.prefix(6).lowercased())",
+        name: String(n.prefix(48)),
+        triggerKind: triggerKind,
+        triggerLabel: resolvedLabel,
+        runtimeId: runtimeId,
+        enabled: true,
+        description: String(inst.prefix(80)),
+        instruction: String(inst.prefix(300)),
+        dryRunSample: RoutineDryRun(scanned: 0, matched: 0, examples: []),
+        runs: []
+      )
+      routines.insert(item, at: 0)
+      persistJSON(routines, file: "routines.json")
+      showToast("已创建自动化「\(item.name)」")
+      return
+    }
+    Task { @MainActor [weak self] in
+      _ = await self?.createRoutineAsync(
+        name: String(n.prefix(48)),
+        triggerKind: triggerKind,
+        triggerLabel: resolvedLabel,
+        runtimeId: runtimeId,
+        instruction: String(inst.prefix(300))
+      )
+    }
+  }
+
+  @discardableResult
+  public func createRoutineAsync(name: String, triggerKind: RoutineTriggerKind, triggerLabel: String, runtimeId: String, instruction: String) async -> Bool {
+    guard isCoreAPIConfigured else {
+      showToast("Core 未连接，无法创建自动化")
+      return false
+    }
+    do {
+      _ = try await performCoreRequest(
+        method: "POST",
+        segments: ["api", "routines"],
+        jsonBody: [
+          "name": name,
+          "triggerKind": triggerKind.rawValue,
+          "triggerLabel": triggerLabel,
+          "runtimeId": runtimeId,
+          "instruction": instruction,
+          "enabled": true,
+        ]
+      )
+      await refreshRoutinesFromCore()
+      appendAudit("已创建 Core 自动化「\(name)」")
+      showToast("已创建自动化「\(name)」")
+      return true
+    } catch {
+      appendAudit("创建自动化失败：\(error.localizedDescription)")
+      showToast("创建自动化失败：\(error.localizedDescription)")
+      return false
+    }
   }
 
   public func deleteRoutine(_ id: String) {
-    routines.removeAll { $0.id == id }
-    persistJSON(routines, file: "routines.json")
-    showToast("已删除自动化")
+    if demoMode {
+      routines.removeAll { $0.id == id }
+      persistJSON(routines, file: "routines.json")
+      showToast("已删除自动化")
+      return
+    }
+    Task { @MainActor [weak self] in
+      _ = await self?.deleteRoutineAsync(id)
+    }
+  }
+
+  @discardableResult
+  public func deleteRoutineAsync(_ id: String) async -> Bool {
+    guard isCoreAPIConfigured else {
+      showToast("Core 未连接，无法删除自动化")
+      return false
+    }
+    do {
+      _ = try await performCoreRequest(method: "DELETE", segments: ["api", "routines", id])
+      routines.removeAll { $0.id == id }
+      appendAudit("已删除 Core 自动化 \(id)")
+      showToast("已删除自动化")
+      return true
+    } catch {
+      appendAudit("删除自动化 \(id) 失败：\(error.localizedDescription)")
+      showToast("删除自动化失败：\(error.localizedDescription)")
+      return false
+    }
   }
 
   // MARK: - Skills & AgentSpecs (Real ~/.superagent/skills/*.md & agents/*.md)
@@ -1871,7 +2227,9 @@ public final class SuperAgentStore: ObservableObject {
     let sp = specs[idx]
     writeAgentMarkdownIfConfigured(sp)
     appendAudit("临时子 Agent「\(sp.name)」已固化至 ~/.superagent/agents/\(sanitizeFileName(sp.id)).md")
-    persistJSON(specs, file: "specs.json")
+    if demoMode {
+      persistJSON(specs, file: "specs.json")
+    }
     if isCoreAPIConfigured {
       _ = enqueueSpecSync(sp)
     }
@@ -1890,7 +2248,9 @@ public final class SuperAgentStore: ObservableObject {
     }
     specs.insert(normalized, at: 0)
     writeAgentMarkdownIfConfigured(normalized)
-    persistJSON(specs, file: "specs.json")
+    if demoMode {
+      persistJSON(specs, file: "specs.json")
+    }
     appendAudit("新建 Agent 蓝图「\(normalized.name)」(\(normalized.id))")
     if isCoreAPIConfigured {
       _ = enqueueSpecSync(normalized)
@@ -1913,16 +2273,18 @@ public final class SuperAgentStore: ObservableObject {
       appendAudit("保存新 Agent 蓝图「\(normalized.name)」(\(normalized.id))")
     }
     writeAgentMarkdownIfConfigured(normalized)
-    persistJSON(specs, file: "specs.json")
+    if demoMode {
+      persistJSON(specs, file: "specs.json")
+    }
     if isCoreAPIConfigured {
-      _ = enqueueSpecSync(normalized)
+      _ = enqueueSpecSync(normalized, isUpdate: specs.contains(where: { $0.id == normalized.id }))
     }
     showToast("已保存 Agent 蓝图「\(normalized.name)」")
     return true
   }
 
   @discardableResult
-  public func enqueueSpecSync(_ spec: SuperAgentSpec, runtimeIdOverride: String? = nil) -> Task<Bool, Never> {
+  public func enqueueSpecSync(_ spec: SuperAgentSpec, runtimeIdOverride: String? = nil, isUpdate: Bool = false) -> Task<Bool, Never> {
     let previous = specSyncTailTasks[spec.id]?.task
     let token = UUID()
     let task = Task { @MainActor [weak self] in
@@ -1930,7 +2292,7 @@ public final class SuperAgentStore: ObservableObject {
         _ = await previous.value
       }
       guard let self else { return false }
-      let ok = await self.syncSpecToCore(spec, runtimeIdOverride: runtimeIdOverride)
+      let ok = await self.syncSpecToCore(spec, runtimeIdOverride: runtimeIdOverride, isUpdate: isUpdate)
       if self.specSyncTailTasks[spec.id]?.id == token {
         self.specSyncTailTasks.removeValue(forKey: spec.id)
       }
@@ -1940,29 +2302,87 @@ public final class SuperAgentStore: ObservableObject {
     return task
   }
 
+  public func fetchSpecsFromCore() async {
+    guard isCoreAPIConfigured else { return }
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "harness", "specs"])
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let arr = obj["specs"] as? [[String: Any]] else { return }
+      var decoded: [SuperAgentSpec] = []
+      for item in arr {
+        let id = (item["specId"] as? String) ?? (item["spec_id"] as? String) ?? (item["id"] as? String) ?? ""
+        let name = (item["name"] as? String) ?? id
+        guard !id.isEmpty else { continue }
+        let role = (item["role"] as? String) ?? "general"
+        let runtimeId = (item["runtimeId"] as? String) ?? (item["runtime_id"] as? String)
+        let model = (item["model"] as? String) ?? ""
+        let tier = (item["sandboxTier"] as? String) ?? (item["sandbox_tier"] as? String) ?? "seatbelt_ro"
+        let sandbox: SandboxMode = tier == "seatbelt_ro" ? .readOnly : .workspaceWrite
+        let prompt = (item["systemPrompt"] as? String) ?? (item["system_prompt"] as? String) ?? ""
+        let tools = (item["tools"] as? [String]) ?? []
+        let summary = (item["summary"] as? String) ?? (prompt.isEmpty ? "\(name) · \(role)" : String(prompt.prefix(140)))
+        decoded.append(SuperAgentSpec(
+          id: id,
+          name: name,
+          kind: .configured,
+          summary: summary,
+          defaultRuntimeId: runtimeId,
+          iconAsset: nil,
+          enforcement: sandbox == .readOnly ? .hard : .approval,
+          role: role,
+          model: model,
+          sandbox: sandbox,
+          systemPrompt: prompt,
+          tools: tools
+        ))
+      }
+      specs = decoded
+    } catch {
+      appendAudit("拉取 Agent 蓝图失败：\(error.localizedDescription)")
+    }
+  }
+
   @discardableResult
-  public func syncSpecToCore(_ spec: SuperAgentSpec, runtimeIdOverride: String? = nil) async -> Bool {
+  public func syncSpecToCore(_ spec: SuperAgentSpec, runtimeIdOverride: String? = nil, isUpdate: Bool = false) async -> Bool {
     guard isCoreAPIConfigured else { return false }
-    let resolvedRuntime = [spec.defaultRuntimeId, runtimeIdOverride, "local:claude"]
+    let resolvedRuntime = [runtimeIdOverride, spec.defaultRuntimeId, "local:claude"]
       .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
       .first { !$0.isEmpty } ?? "local:claude"
+    let resolvedTier = SuperAgentSpec.sandboxTier(for: resolvedRuntime, sandbox: spec.sandbox)
     let payload: [String: Any] = [
       "spec_id": spec.id,
       "name": spec.name,
       "role": spec.role,
       "runtime_id": resolvedRuntime,
       "model": spec.model,
-      "sandbox_tier": spec.sandboxTierString,
-      "max_sensitivity": "normal",
+      "sandbox_tier": resolvedTier,
+      "max_sensitivity": ownerSensitivityL4 ? "l4" : "normal",
       "system_prompt": spec.systemPrompt,
       "tools": spec.tools,
     ]
     do {
-      _ = try await performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "specs"],
-        jsonBody: payload
-      )
+      if isUpdate {
+        do {
+          _ = try await performCoreRequest(
+            method: "PATCH",
+            segments: ["api", "harness", "specs", spec.id],
+            jsonBody: payload
+          )
+        } catch CoreReadError.missing {
+          _ = try await performCoreRequest(
+            method: "POST",
+            segments: ["api", "harness", "specs"],
+            jsonBody: payload
+          )
+        }
+      } else {
+        _ = try await performCoreRequest(
+          method: "POST",
+          segments: ["api", "harness", "specs"],
+          jsonBody: payload
+        )
+      }
+      await fetchSpecsFromCore()
       appendAudit("已同步 Agent 蓝图「\(spec.name)」(\(spec.id)) 至 Core")
       return true
     } catch {
@@ -1972,13 +2392,50 @@ public final class SuperAgentStore: ObservableObject {
   }
 
   @discardableResult
+  public func deleteSpecFromCore(_ specId: String) async -> Bool {
+    let cleanId = specId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanId.isEmpty else { return false }
+    if isCoreAPIConfigured {
+      do {
+        _ = try await performCoreRequest(method: "DELETE", segments: ["api", "harness", "specs", cleanId])
+      } catch CoreReadError.missing {
+        // Already absent on Core
+      } catch {
+        appendAudit("从 Core 删除 Agent 蓝图 \(cleanId) 失败：\(error.localizedDescription)")
+        showToast("删除蓝图失败：\(error.localizedDescription)")
+        return false
+      }
+    }
+    specs.removeAll { $0.id == cleanId }
+    let mdURL = rootURL.appendingPathComponent("agents", isDirectory: true)
+      .appendingPathComponent("\(sanitizeFileName(cleanId)).md")
+    try? fm.removeItem(at: mdURL)
+    if demoMode {
+      if demoMode {
+      persistJSON(specs, file: "specs.json")
+    }
+    }
+    appendAudit("已删除 Agent 蓝图 \(cleanId)")
+    showToast("已删除 Agent 蓝图")
+    return true
+  }
+
+  @discardableResult
   public func deleteSpec(_ specId: String) -> Bool {
     guard let removed = specs.first(where: { $0.id == specId }) else { return false }
     specs.removeAll { $0.id == specId }
     let mdURL = rootURL.appendingPathComponent("agents", isDirectory: true)
       .appendingPathComponent("\(sanitizeFileName(specId)).md")
     try? fm.removeItem(at: mdURL)
-    persistJSON(specs, file: "specs.json")
+    if demoMode {
+      if demoMode {
+      persistJSON(specs, file: "specs.json")
+    }
+    } else if isCoreAPIConfigured {
+      Task { @MainActor [weak self] in
+        _ = await self?.deleteSpecFromCore(specId)
+      }
+    }
     appendAudit("删除 Agent 蓝图「\(removed.name)」(\(specId))")
     showToast("已删除 Agent 蓝图")
     return true
@@ -2057,7 +2514,9 @@ public final class SuperAgentStore: ObservableObject {
     case .interact: connectors[idx].statusText = "可交互 · 受门禁保护"
     }
     appendAudit("连接器「\(c.name)」权限调整为 \(level.rawValue)")
-    persistJSON(connectors, file: "connectors.json")
+    if demoMode {
+      persistJSON(connectors, file: "connectors.json")
+    }
     let msg = level == .off ? "已关闭 \(c.name)" : level == .read ? "\(c.name) 已设为只读" : "\(c.name) 已开启可交互（受门禁保护）"
     showToast(msg)
     return true
@@ -2120,11 +2579,20 @@ public final class SuperAgentStore: ObservableObject {
     let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanId.isEmpty, isCoreAPIConfigured else { return false }
     do {
-      let data = try await performCoreRequest(
-        method: "POST",
-        segments: ["api", "memory", "dream", cleanId, "revert"],
-        jsonBody: [:]
-      )
+      let data: Data
+      do {
+        data = try await performCoreRequest(
+          method: "POST",
+          segments: ["api", "kb", "dream", cleanId, "revert"],
+          jsonBody: [:]
+        )
+      } catch CoreReadError.missing {
+        data = try await performCoreRequest(
+          method: "POST",
+          segments: ["api", "memory", "dream", cleanId, "revert"],
+          jsonBody: [:]
+        )
+      }
       if let updated = decodeDreamRunResponse(from: data) {
         upsertDreamRun(updated)
       } else if let idx = dreamRuns.firstIndex(where: { $0.dreamId == cleanId }) {
@@ -2146,7 +2614,12 @@ public final class SuperAgentStore: ObservableObject {
     let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanId.isEmpty, isCoreAPIConfigured else { return nil }
     do {
-      let data = try await performCoreRequest(method: "GET", segments: ["api", "memory", "dream", cleanId, "diff"])
+      let data: Data
+      do {
+        data = try await performCoreRequest(method: "GET", segments: ["api", "kb", "dream", cleanId, "diff"])
+      } catch CoreReadError.missing {
+        data = try await performCoreRequest(method: "GET", segments: ["api", "memory", "dream", cleanId, "diff"])
+      }
       if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
         let diff = (obj["diff"] as? String)
           ?? (obj["diffSummary"] as? String)
@@ -2254,7 +2727,636 @@ public final class SuperAgentStore: ObservableObject {
     }
   }
 
+  // MARK: - Unified Core Projections (/api/status, /api/policy/dials, /api/harness/*)
+
+  public func refreshFromCore() async {
+    guard isCoreAPIConfigured else {
+      coreStatusOfflineReason = "Core API 未连接"
+      return
+    }
+    await withTaskGroup(of: Void.self) { group in
+      group.addTask { await self.refreshCoreStatus() }
+      group.addTask { await self.fetchPacksFromCore() }
+      group.addTask { await self.refreshHarnessState() }
+      group.addTask { await self.fetchSpecsFromCore() }
+      group.addTask { await self.refreshRoutinesFromCore() }
+      group.addTask { await self.refreshMemoryStatus() }
+      group.addTask { await self.fetchPolicyDials(scopeKey: self.policyDialScopeKey) }
+    }
+  }
+
+  public func fetchPacksFromCore() async {
+    guard isCoreAPIConfigured else { return }
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "packs"])
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+      let arr = (obj["packs"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]]) ?? []
+      activePacks = arr.compactMap { item in
+        let id = (item["id"] as? String) ?? ""
+        guard !id.isEmpty else { return nil }
+        let name = (item["name"] as? String) ?? id
+        let label = (item["label"] as? String) ?? (item["displayName"] as? String) ?? name
+        let prefix = (item["channelPrefix"] as? String) ?? (item["platform"] as? String)
+        return LoadedPackInfo(id: id, name: name, label: label, channelPrefix: prefix)
+      }
+    } catch CoreReadError.missing {
+      // Optional endpoint on older Core builds
+    } catch {
+      appendAudit("读取 Scenario Packs 失败：\(error.localizedDescription)")
+    }
+  }
+
+  public func refreshCoreStatus() async {
+    guard isCoreAPIConfigured else {
+      coreStatusOfflineReason = "Core API 未配置"
+      return
+    }
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "status"])
+      coreStatusOfflineReason = nil
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let hostsArr = obj["hosts"] as? [[String: Any]], !hostsArr.isEmpty {
+          let decoder = JSONDecoder()
+          if let hData = try? JSONSerialization.data(withJSONObject: hostsArr),
+             let decoded = try? decoder.decode([SuperHost].self, from: hData) {
+            hosts = decoded
+          }
+        }
+        if let connArr = obj["connectors"] as? [[String: Any]] {
+          var mapped: [SuperConnector] = []
+          for item in connArr {
+            let id = (item["id"] as? String) ?? (item["name"] as? String) ?? ""
+            let name = (item["name"] as? String) ?? id
+            guard !id.isEmpty else { continue }
+
+            let link = (item["link"] as? String)?.lowercased()
+            let errText = (item["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let gapCount: Int = {
+              if let arr = item["gaps"] as? [[String: Any]] { return arr.count }
+              if let n = item["gaps"] as? Int { return n }
+              return 0
+            }()
+
+            let category = (item["category"] as? String) ?? "Channel Pack"
+            let derivedDesc: String = {
+              if let explicit = (item["desc"] as? String) ?? (item["description"] as? String), !explicit.isEmpty {
+                return explicit
+              }
+              if let errText, !errText.isEmpty { return "错误：\(errText)" }
+              if gapCount > 0 { return "当前连接状态 \(link ?? "unknown")，存在 \(gapCount) 段历史缺口待补齐。" }
+              return "Core 实时连接器（\(link ?? "online")）"
+            }()
+
+            let level: ConnectorLevel = {
+              if let levelRaw = item["level"] as? String, let parsed = ConnectorLevel(rawValue: levelRaw) {
+                return parsed
+              }
+              if link == "offline" || (errText != nil && !errText!.isEmpty) { return .off }
+              return .read
+            }()
+            let maxRaw = (item["maxLevel"] as? String) ?? (item["max_level"] as? String) ?? "interact"
+            let maxLevel = ConnectorLevel(rawValue: maxRaw) ?? .interact
+            let statusText: String = {
+              if let explicit = (item["statusText"] as? String) ?? (item["status"] as? String), !explicit.isEmpty {
+                return explicit
+              }
+              if let errText, !errText.isEmpty { return "异常 · \(errText)" }
+              switch link {
+              case "online": return gapCount > 0 ? "在线 · \(gapCount) 缺口" : "在线"
+              case "catching_up": return "补齐历史中"
+              case "offline": return "离线"
+              default: return link ?? "在线"
+              }
+            }()
+            let hint = (item["accountHint"] as? String) ?? (link ?? "")
+            let glyph = (item["glyph"] as? String) ?? String(name.prefix(1)).uppercased()
+            let tint = (item["tintHex"] as? String) ?? (level == .off ? "#fdeeed" : "#e8f3ec")
+            mapped.append(SuperConnector(
+              id: id,
+              name: name,
+              category: category,
+              desc: derivedDesc,
+              level: level,
+              maxLevel: maxLevel,
+              lockReason: item["lockReason"] as? String,
+              statusText: statusText,
+              accountHint: hint,
+              glyph: glyph,
+              tintHex: tint
+            ))
+          }
+          connectors = mapped
+        }
+      }
+      if let rtData = try? await performCoreRequest(method: "GET", segments: ["api", "runtimes", "probe"]),
+         let rtObj = try? JSONSerialization.jsonObject(with: rtData) as? [String: Any],
+         let rtArr = rtObj["runtimes"] as? [[String: Any]] {
+        var probed: [SuperRuntime] = []
+        for item in rtArr {
+          let rid = (item["id"] as? String) ?? (item["runtimeId"] as? String) ?? ""
+          guard !rid.isEmpty else { continue }
+          let hostId = (item["hostId"] as? String) ?? "local"
+          let presetRaw = (item["preset"] as? String) ?? rid.components(separatedBy: ":").last ?? "claude"
+          let preset = CliPreset(rawValue: presetRaw) ?? .claude
+          let name = (item["name"] as? String) ?? preset.defaultName
+          let ok = (item["available"] as? Bool) ?? (item["ok"] as? Bool) ?? false
+          let version = (item["version"] as? String) ?? "acp"
+          let path = item["binaryPath"] as? String
+          probed.append(SuperRuntime(
+            id: rid,
+            hostId: hostId,
+            preset: preset,
+            name: name,
+            version: version,
+            binaryPath: path,
+            detectedOnDisk: ok,
+            channel: .acp,
+            auth: ok ? .ok : .offline,
+            authHint: item["hint"] as? String,
+            hidden: false,
+            recentCwds: [],
+            capabilities: []
+          ))
+        }
+        if !probed.isEmpty {
+          runtimes = probed
+        }
+      }
+    } catch {
+      coreStatusOfflineReason = error.localizedDescription
+      appendAudit("拉取 Core 状态失败：\(error.localizedDescription)")
+    }
+  }
+
+  // MARK: - Orca Policy Dials Inheritance (/api/policy/dials)
+
+  public func fetchPolicyDials(scopeKey: String = "owner", scopeChain: [String]? = nil) async {
+    let cleanScope = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedScope = cleanScope.isEmpty ? "owner" : cleanScope
+    policyDialScopeKey = resolvedScope
+    guard isCoreAPIConfigured else { return }
+    let chain = (scopeChain ?? (resolvedScope == "owner" ? ["owner"] : [resolvedScope, "owner"]))
+      .joined(separator: ",")
+    do {
+      let data = try await performCoreRequest(
+        method: "GET",
+        segments: ["api", "policy", "dials"],
+        query: [
+          URLQueryItem(name: "scopeKey", value: resolvedScope),
+          URLQueryItem(name: "scopeChain", value: chain),
+        ]
+      )
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+      if let res = obj["resolved"] as? [String: Any] {
+        func parseStr(_ key: String, fallback: String) -> PolicyDialChosenString {
+          if let entry = res[key] as? [String: Any] {
+            return PolicyDialChosenString(
+              value: (entry["value"] as? String) ?? fallback,
+              source: (entry["source"] as? String) ?? "default",
+              revision: (entry["revision"] as? Int) ?? 0
+            )
+          }
+          return PolicyDialChosenString(value: fallback, source: "default", revision: 0)
+        }
+        func parseInitiative(_ key: String, fallback: Int) -> PolicyDialChosenInt {
+          if let entry = res[key] as? [String: Any] {
+            let rawVal = entry["value"]
+            let resolved: Int = {
+              if let i = rawVal as? Int { return i }
+              if let d = rawVal as? Double { return Int(d) }
+              if let n = rawVal as? NSNumber { return n.intValue }
+              if let s = rawVal as? String {
+                if let i = Int(s) { return i }
+                switch s.lowercased() {
+                case "strict": return 0
+                case "normal": return 1
+                case "proactive": return 2
+                default: return fallback
+                }
+              }
+              return fallback
+            }()
+            return PolicyDialChosenInt(
+              value: resolved,
+              source: (entry["source"] as? String) ?? "default",
+              revision: (entry["revision"] as? Int) ?? 0
+            )
+          }
+          return PolicyDialChosenInt(value: fallback, source: "default", revision: 0)
+        }
+        func parseBool(_ key: String, fallback: Bool) -> PolicyDialChosenBool {
+          if let entry = res[key] as? [String: Any] {
+            return PolicyDialChosenBool(
+              value: (entry["value"] as? Bool) ?? fallback,
+              source: (entry["source"] as? String) ?? "default",
+              revision: (entry["revision"] as? Int) ?? 0
+            )
+          }
+          return PolicyDialChosenBool(value: fallback, source: "default", revision: 0)
+        }
+        policyDials = PolicyDialResolved(
+          sendMode: parseStr("sendMode", fallback: "default"),
+          initiative: parseInitiative("initiative", fallback: 1),
+          allowAuto60s: parseBool("allowAuto60s", fallback: false)
+        )
+      }
+      if let rows = obj["dials"] as? [[String: Any]] {
+        policyDialRows = rows.compactMap { row in
+          guard let sk = (row["scopeKey"] as? String) ?? (row["scope_key"] as? String),
+                let field = row["field"] as? String else { return nil }
+          let rawVal = row["value"] ?? row["valueJson"] ?? row["value_json"] ?? ""
+          return PolicyDialRow(
+            scopeKey: sk,
+            field: field,
+            valueDescription: String(describing: rawVal),
+            revision: (row["revision"] as? Int) ?? 1,
+            updatedAt: (row["updatedAt"] as? Int64) ?? (row["updated_at"] as? Int64)
+          )
+        }
+      }
+    } catch {
+      appendAudit("拉取 Orca Policy Dials 失败：\(error.localizedDescription)")
+    }
+  }
+
+  @discardableResult
+  public func setPolicyDial(scopeKey: String, field: String, value: Any) async -> Bool {
+    guard isCoreAPIConfigured else { return false }
+    do {
+      _ = try await performCoreRequest(
+        method: "PUT",
+        segments: ["api", "policy", "dials"],
+        jsonBody: [
+          "scopeKey": scopeKey,
+          "field": field,
+          "value": value,
+        ]
+      )
+      await fetchPolicyDials(scopeKey: scopeKey)
+      appendAudit("已覆盖策略滑块 \(scopeKey).\(field)")
+      showToast("已保存策略覆盖")
+      return true
+    } catch {
+      appendAudit("设置策略滑块 \(scopeKey).\(field) 失败：\(error.localizedDescription)")
+      showToast("设置策略失败：\(error.localizedDescription)")
+      return false
+    }
+  }
+
+  @discardableResult
+  public func resetPolicyDial(scopeKey: String, field: String) async -> Bool {
+    guard isCoreAPIConfigured else { return false }
+    do {
+      _ = try await performCoreRequest(
+        method: "DELETE",
+        segments: ["api", "policy", "dials"],
+        query: [
+          URLQueryItem(name: "scopeKey", value: scopeKey),
+          URLQueryItem(name: "field", value: field),
+        ]
+      )
+      await fetchPolicyDials(scopeKey: scopeKey)
+      appendAudit("已恢复策略继承 \(scopeKey).\(field)")
+      showToast("已恢复继承默认值")
+      return true
+    } catch {
+      appendAudit("恢复策略继承 \(scopeKey).\(field) 失败：\(error.localizedDescription)")
+      showToast("恢复继承失败：\(error.localizedDescription)")
+      return false
+    }
+  }
+
   // MARK: - Dynamic Harness Controls (Core /api/harness/*)
+
+  @discardableResult
+  public func createHarnessRun(
+    title: String,
+    goal: String = "",
+    originStream: String? = nil,
+    originRef: String? = nil
+  ) async -> HarnessRun? {
+    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanTitle.isEmpty, isCoreAPIConfigured else { return nil }
+    var payload: [String: Any] = [
+      "title": cleanTitle,
+      "goal": goal.trimmingCharacters(in: .whitespacesAndNewlines),
+    ]
+    if let originStream, !originStream.isEmpty { payload["originStream"] = originStream }
+    if let originRef, !originRef.isEmpty { payload["originRef"] = originRef }
+    do {
+      let data = try await performCoreRequest(method: "POST", segments: ["api", "harness", "runs"], jsonBody: payload)
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let runObj = obj["run"],
+         let rData = try? JSONSerialization.data(withJSONObject: runObj),
+         let run = try? JSONDecoder().decode(HarnessRun.self, from: rData) {
+        if let idx = harnessRuns.firstIndex(where: { $0.runId == run.runId }) {
+          harnessRuns[idx] = run
+        } else {
+          harnessRuns.insert(run, at: 0)
+        }
+        appendAudit("已新建 Harness 运行「\(run.title)」(\(run.runId))")
+        showToast("已创建协作 Run")
+        return run
+      }
+      await refreshHarnessState()
+      return harnessRuns.first
+    } catch {
+      appendAudit("创建 Harness 运行失败：\(error.localizedDescription)")
+      showToast("创建协作 Run 失败：\(error.localizedDescription)")
+      return nil
+    }
+  }
+
+  @discardableResult
+  public func killHarnessSession(sessionId: String, reason: String = "owner_ui_kill") async -> Bool {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, isCoreAPIConfigured else { return false }
+    do {
+      let data = try await performCoreRequest(
+        method: "POST",
+        segments: ["api", "harness", "sessions", cleanSess, "kill"],
+        jsonBody: ["reason": reason]
+      )
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let sessObj = obj["session"], !(sessObj is NSNull),
+         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
+         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData) {
+        upsertHarnessSession(sess)
+      } else if let idx = harnessSessions.firstIndex(where: { $0.sessionId == cleanSess }) {
+        harnessSessions[idx].state = .stopped
+      }
+      appendAudit("已终止 Harness 会话 \(cleanSess)")
+      showToast("已终止该 Agent 会话")
+      return true
+    } catch {
+      appendAudit("终止会话 \(cleanSess) 失败：\(error.localizedDescription)")
+      showToast("终止会话失败：\(error.localizedDescription)")
+      return false
+    }
+  }
+
+  @discardableResult
+  public func resumeHarnessSession(sessionId: String) async -> Bool {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, isCoreAPIConfigured else { return false }
+    do {
+      let data = try await performCoreRequest(
+        method: "POST",
+        segments: ["api", "harness", "sessions", cleanSess, "resume"],
+        jsonBody: [:]
+      )
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let sessObj = obj["session"], !(sessObj is NSNull),
+         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
+         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData) {
+        upsertHarnessSession(sess)
+      } else if let idx = harnessSessions.firstIndex(where: { $0.sessionId == cleanSess }) {
+        harnessSessions[idx].state = .running
+      }
+      appendAudit("已恢复 Harness 会话 \(cleanSess)")
+      showToast("已恢复 Agent 会话")
+      return true
+    } catch {
+      appendAudit("恢复会话 \(cleanSess) 失败：\(error.localizedDescription)")
+      showToast("恢复会话失败：\(error.localizedDescription)")
+      return false
+    }
+  }
+
+  public func fetchSessionTranscript(sessionId: String) async -> String? {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, isCoreAPIConfigured else { return nil }
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "harness", "sessions", cleanSess, "transcript"])
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        let text = (obj["transcript"] as? String)
+          ?? (obj["text"] as? String)
+          ?? (obj["output"] as? String)
+          ?? (obj["events"] as? [[String: Any]]).map { evs in
+            evs.map { e in
+              let kind = (e["kind"] as? String) ?? (e["type"] as? String) ?? "log"
+              let msg = (e["text"] as? String) ?? (e["summary"] as? String) ?? (e["line"] as? String) ?? ""
+              return "[\(kind)] \(msg)"
+            }.joined(separator: "\n")
+          }
+          ?? String(data: data, encoding: .utf8)
+          ?? ""
+        sessionTranscripts[cleanSess] = text
+        return text
+      }
+      let raw = String(data: data, encoding: .utf8) ?? ""
+      sessionTranscripts[cleanSess] = raw
+      return raw
+    } catch {
+      appendAudit("拉取会话 \(cleanSess) 原始日志失败：\(error.localizedDescription)")
+      return nil
+    }
+  }
+
+  public func subscribeHarnessEvents(runId: String, lastEventId: String? = nil) {
+    let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanRun.isEmpty, isCoreAPIConfigured,
+          let base = Self.validatedLoopbackURL(coreBaseURL),
+          let token = bearerToken else { return }
+    harnessStreamTask?.cancel()
+    let resumeId = lastEventId ?? lastHarnessEventId
+    harnessStreamTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      guard let client = try? CoreReadClient(baseURL: base, token: token, configuration: self.apiSession.configuration) else { return }
+      do {
+        let (stream, _) = try await client.streamSSE(
+          ["api", "harness", "runs", cleanRun, "events"],
+          method: "GET",
+          lastEventId: resumeId,
+          timeout: 120
+        )
+        for try await ev in stream {
+          try Task.checkCancellation()
+          if let evId = ev.id, !evId.isEmpty {
+            self.lastHarnessEventId = evId
+          }
+          var sessionId: String? = nil
+          var summary = ev.data
+          if let data = ev.data.data(using: .utf8),
+             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            sessionId = (obj["sessionId"] as? String) ?? (obj["session_id"] as? String)
+            summary = (obj["summary"] as? String) ?? (obj["message"] as? String) ?? (obj["text"] as? String) ?? ev.data
+          }
+          let item = HarnessLiveEvent(
+            id: ev.id ?? UUID().uuidString,
+            event: ev.event ?? "progress",
+            runId: cleanRun,
+            sessionId: sessionId,
+            summary: summary,
+            receivedAt: Date()
+          )
+          self.harnessLiveEvents.insert(item, at: 0)
+          if self.harnessLiveEvents.count > 80 {
+            self.harnessLiveEvents = Array(self.harnessLiveEvents.prefix(80))
+          }
+          if ev.event == "session_updated" || ev.event == "run_updated" {
+            await self.refreshHarnessRunDetail(runId: cleanRun)
+          }
+        }
+      } catch is CancellationError {
+        return
+      } catch {
+        self.appendAudit("Harness SSE 订阅中断：\(error.localizedDescription)")
+      }
+    }
+  }
+
+  public func stopHarnessEventStream() {
+    harnessStreamTask?.cancel()
+    harnessStreamTask = nil
+  }
+
+  public func fetchSessionDiff(sessionId: String, baseRef: String? = nil) async -> HarnessDiffResponse? {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, isCoreAPIConfigured else { return nil }
+    let query = baseRef.flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "baseRef", value: $0)] } ?? []
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "harness", "sessions", cleanSess, "diff"], query: query)
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      let rawFiles = (obj["files"] as? [[String: Any]]) ?? []
+      let files = rawFiles.compactMap { f -> HarnessDiffFile? in
+        guard let path = f["path"] as? String else { return nil }
+        return HarnessDiffFile(
+          path: path,
+          status: (f["status"] as? String) ?? "modified",
+          additions: (f["additions"] as? Int) ?? 0,
+          deletions: (f["deletions"] as? Int) ?? 0,
+          oldPath: f["oldPath"] as? String
+        )
+      }
+      let res = HarnessDiffResponse(
+        sessionId: (obj["sessionId"] as? String) ?? cleanSess,
+        runId: (obj["runId"] as? String) ?? "",
+        worktreePath: (obj["worktreePath"] as? String) ?? "",
+        branch: obj["branch"] as? String,
+        baseSha: (obj["baseSha"] as? String) ?? "",
+        headSha: (obj["headSha"] as? String) ?? "",
+        diffIdentity: (obj["diffIdentity"] as? String) ?? "",
+        files: files,
+        unifiedDiff: (obj["unifiedDiff"] as? String) ?? (obj["diff"] as? String) ?? ""
+      )
+      sessionDiffs[cleanSess] = res
+      await fetchDiffNotes(sessionId: cleanSess)
+      return res
+    } catch {
+      appendAudit("拉取会话 \(cleanSess) Diff 失败：\(error.localizedDescription)")
+      return nil
+    }
+  }
+
+  public func fetchDiffNotes(sessionId: String) async {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, isCoreAPIConfigured else { return }
+    do {
+      let data = try await performCoreRequest(method: "GET", segments: ["api", "harness", "sessions", cleanSess, "diff-notes"])
+      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let arr = (obj["notes"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]]) else { return }
+      sessionDiffNotes[cleanSess] = arr.compactMap(Self.parseDiffNote)
+    } catch {
+      appendAudit("拉取 Diff 批注失败：\(error.localizedDescription)")
+    }
+  }
+
+  @discardableResult
+  public func addDiffNote(
+    sessionId: String,
+    filePath: String,
+    startLine: Int,
+    endLine: Int,
+    body: String,
+    diffIdentity: String? = nil
+  ) async -> HarnessDiffNote? {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanPath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, !cleanPath.isEmpty, !cleanBody.isEmpty, startLine >= 1, endLine >= startLine, isCoreAPIConfigured else {
+      return nil
+    }
+    var payload: [String: Any] = [
+      "filePath": cleanPath,
+      "startLine": startLine,
+      "endLine": endLine,
+      "body": cleanBody,
+    ]
+    if let diffIdentity, !diffIdentity.isEmpty {
+      payload["diffIdentity"] = diffIdentity
+    }
+    do {
+      let data = try await performCoreRequest(
+        method: "POST",
+        segments: ["api", "harness", "sessions", cleanSess, "diff-notes"],
+        jsonBody: payload
+      )
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let noteObj = (obj["note"] as? [String: Any]) ?? (obj["noteId"] != nil ? obj : nil),
+         let parsed = Self.parseDiffNote(noteObj) {
+        var list = sessionDiffNotes[cleanSess] ?? []
+        list.append(parsed)
+        sessionDiffNotes[cleanSess] = list
+        showToast("已保存行区间批注")
+        return parsed
+      }
+      await fetchDiffNotes(sessionId: cleanSess)
+      return sessionDiffNotes[cleanSess]?.last
+    } catch {
+      appendAudit("添加 Diff 批注失败：\(error.localizedDescription)")
+      showToast("添加批注失败：\(error.localizedDescription)")
+      return nil
+    }
+  }
+
+  @discardableResult
+  public func sendDiffNotes(sessionId: String, noteIds: [String]? = nil) async -> Bool {
+    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanSess.isEmpty, isCoreAPIConfigured else { return false }
+    var payload: [String: Any] = [:]
+    if let noteIds, !noteIds.isEmpty {
+      payload["noteIds"] = noteIds
+    }
+    do {
+      _ = try await performCoreRequest(
+        method: "POST",
+        segments: ["api", "harness", "sessions", cleanSess, "diff-notes", "send"],
+        jsonBody: payload
+      )
+      await fetchDiffNotes(sessionId: cleanSess)
+      appendAudit("已将 Diff 批注回发给会话 \(cleanSess)")
+      showToast("已将批注发送给 Agent 处理")
+      return true
+    } catch {
+      appendAudit("回发 Diff 批注失败：\(error.localizedDescription)")
+      showToast("回发批注失败：\(error.localizedDescription)")
+      return false
+    }
+  }
+
+  private static func parseDiffNote(_ row: [String: Any]) -> HarnessDiffNote? {
+    let noteId = (row["noteId"] as? String) ?? (row["note_id"] as? String) ?? (row["id"] as? String) ?? ""
+    let sessionId = (row["sessionId"] as? String) ?? (row["session_id"] as? String) ?? ""
+    let filePath = (row["filePath"] as? String) ?? (row["file_path"] as? String) ?? ""
+    let body = (row["body"] as? String) ?? ""
+    guard !noteId.isEmpty, !filePath.isEmpty else { return nil }
+    let startLine = (row["startLine"] as? Int) ?? (row["start_line"] as? Int) ?? 1
+    let endLine = (row["endLine"] as? Int) ?? (row["end_line"] as? Int) ?? startLine
+    return HarnessDiffNote(
+      noteId: noteId,
+      sessionId: sessionId,
+      worktreeId: (row["worktreeId"] as? String) ?? (row["worktree_id"] as? String),
+      diffIdentity: (row["diffIdentity"] as? String) ?? (row["diff_identity"] as? String),
+      filePath: filePath,
+      startLine: startLine,
+      endLine: endLine,
+      body: body,
+      status: (row["status"] as? String) ?? "pending",
+      createdAt: (row["createdAt"] as? Int64) ?? (row["created_at"] as? Int64),
+      sentAt: (row["sentAt"] as? Int64) ?? (row["sent_at"] as? Int64)
+    )
+  }
 
   public func refreshHarnessState() async {
     guard isCoreAPIConfigured else { return }
@@ -2327,12 +3429,21 @@ public final class SuperAgentStore: ObservableObject {
     runId: String,
     specId: String,
     runtimeId: String,
-    model: String? = nil
+    model: String? = nil,
+    prompt: String? = nil,
+    standby: Bool = false,
+    cwd: String? = nil,
+    workspaceMode: String? = nil
   ) async -> Bool {
     let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanSpec = specId.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanRuntime = runtimeId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !cleanRun.isEmpty, !cleanSpec.isEmpty, !cleanRuntime.isEmpty, isCoreAPIConfigured else {
+      return false
+    }
+    guard !cleanPrompt.isEmpty || standby else {
+      showToast("请填写初始任务 Prompt，或显式勾选「待命模式」后再加入 Agent")
       return false
     }
     if let localSpec = specs.first(where: { $0.id == cleanSpec }) {
@@ -2344,7 +3455,17 @@ public final class SuperAgentStore: ObservableObject {
       "specId": cleanSpec,
       "runtimeId": cleanRuntime,
       "source": "owner_ui",
+      "auto_start": !cleanPrompt.isEmpty && !standby,
     ]
+    if !cleanPrompt.isEmpty {
+      payload["prompt"] = cleanPrompt
+    }
+    if let cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
+      payload["cwd"] = cwd
+    }
+    if let workspaceMode = workspaceMode?.trimmingCharacters(in: .whitespacesAndNewlines), !workspaceMode.isEmpty {
+      payload["workspace_mode"] = workspaceMode
+    }
     if let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanModel.isEmpty {
       payload["model"] = cleanModel
     }
@@ -2649,7 +3770,9 @@ public final class SuperAgentStore: ObservableObject {
     }
     memoryMarkdown = lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
     try? writeText(memoryMarkdown, to: rootURL.appendingPathComponent("Memory.md"))
-    persistJSON(memorySentences, file: "memory-sentences.json")
+    if demoMode || !memorySentences.isEmpty {
+      persistJSON(memorySentences, file: "memory-sentences.json")
+    }
   }
 
   // MARK: - Vault (Zero-Exposure Masked Credentials in macOS Keychain; 0600 metadata only)
@@ -2761,7 +3884,9 @@ public final class SuperAgentStore: ObservableObject {
         runtimes[i].detectedOnDisk = false
       }
     }
-    persistJSON(runtimes, file: "runtimes.json")
+    if demoMode {
+      persistJSON(runtimes, file: "runtimes.json")
+    }
   }
 
   // MARK: - Q2 Runtime / Session / Turn / Permission / Stale Operations
@@ -2828,7 +3953,9 @@ public final class SuperAgentStore: ObservableObject {
     guard let idx = runtimes.firstIndex(where: { $0.id == id }) else { return }
     runtimes[idx].auth = auth
     runtimes[idx].authHint = auth == .ok ? nil : auth == .loginRequired ? "需要通过终端完成 SSO 登录" : "探针离线"
-    persistJSON(runtimes, file: "runtimes.json")
+    if demoMode {
+      persistJSON(runtimes, file: "runtimes.json")
+    }
     appendAudit("运行时 \(id) 状态切换为 \(auth.rawValue)")
     showToast("\(runtimes[idx].name) 状态已更新")
   }
@@ -2836,7 +3963,9 @@ public final class SuperAgentStore: ObservableObject {
   public func toggleRuntimeHidden(_ id: String) {
     guard let idx = runtimes.firstIndex(where: { $0.id == id }) else { return }
     runtimes[idx].hidden.toggle()
-    persistJSON(runtimes, file: "runtimes.json")
+    if demoMode {
+      persistJSON(runtimes, file: "runtimes.json")
+    }
   }
 
   public func addHostOrRuntime(hostId: String, hostLabel: String, sshTarget: String?, preset: CliPreset, name: String) {
@@ -2844,7 +3973,9 @@ public final class SuperAgentStore: ObservableObject {
     guard !hid.isEmpty else { return }
     if !hosts.contains(where: { $0.id == hid }) {
       hosts.append(SuperHost(id: hid, label: hostLabel.isEmpty ? hid : hostLabel, shortLabel: String(hid.prefix(6)), isLocal: false, sshTarget: sshTarget, latencyMs: 24))
-      persistJSON(hosts, file: "hosts.json")
+      if demoMode {
+        persistJSON(hosts, file: "hosts.json")
+      }
     }
     let rid = "\(hid):\(preset.rawValue)"
     guard !runtimes.contains(where: { $0.id == rid }) else {
@@ -2870,7 +4001,9 @@ public final class SuperAgentStore: ObservableObject {
       ]
     )
     runtimes.append(rt)
-    persistJSON(runtimes, file: "runtimes.json")
+    if demoMode {
+      persistJSON(runtimes, file: "runtimes.json")
+    }
     appendAudit("新增运行时槽 \(rid)")
     showToast("已接入 \(rid)")
   }
@@ -2972,15 +4105,20 @@ public final class SuperAgentStore: ObservableObject {
     )
 
     sessions.insert(session, at: 0)
-    persistJSON(runtimes, file: "runtimes.json")
+    if demoMode {
+      persistJSON(runtimes, file: "runtimes.json")
+    }
     persistSessionsAndPermissions()
     appendAudit("原子创建 \(sessId) + Turn #1 (\(runtimeId), origin=\(origin.rawValue)\(useLive ? ", live" : ""))")
     if useLive {
       executeLiveLocalCLI(sessionId: sessId, turnId: turnId, runtime: rt, cwd: cleanCwd, prompt: cleanPrompt)
       return sessions.first(where: { $0.id == sessId }) ?? session
-    } else {
+    } else if demoMode {
       scheduleSimulatedTurn(sessionId: sessId, turnId: turnId, runtime: rt, prompt: cleanPrompt, isEphemeral: origin == .agent)
       return session
+    } else {
+      executeLiveLocalCLI(sessionId: sessId, turnId: turnId, runtime: rt, cwd: cleanCwd, prompt: cleanPrompt)
+      return sessions.first(where: { $0.id == sessId }) ?? session
     }
   }
 
@@ -3021,8 +4159,10 @@ public final class SuperAgentStore: ObservableObject {
 
     if sess.isLiveMode && rt.hostId == "local" && rt.binaryPath != nil {
       executeLiveLocalCLI(sessionId: sess.id, turnId: turnId, runtime: rt, cwd: sess.cwd, prompt: clean)
-    } else {
+    } else if demoMode {
       scheduleSimulatedTurn(sessionId: sess.id, turnId: turnId, runtime: rt, prompt: clean, isEphemeral: sess.origin == .agent)
+    } else {
+      executeLiveLocalCLI(sessionId: sess.id, turnId: turnId, runtime: rt, cwd: sess.cwd, prompt: clean)
     }
   }
 
@@ -3074,32 +4214,34 @@ public final class SuperAgentStore: ObservableObject {
         let sid = sessions[sIdx].id
         let tid = sessions[sIdx].turns[tIdx].id
         let rid = sessions[sIdx].runtimeId
-        Task { @MainActor [weak self] in
-          try? await Task.sleep(nanoseconds: 750_000_000)
-          guard let self,
-                let si = self.sessions.firstIndex(where: { $0.id == sid }),
-                let ti = self.sessions[si].turns.firstIndex(where: { $0.id == tid }),
-                self.sessions[si].turns[ti].status == "running" else { return }
-          let hash = SuperImageHelper.sha256Short("report:\(sid):\(tid)")
-          let doneAt = Date()
-          self.sessions[si].turns[ti].status = "completed"
-          self.sessions[si].turns[ti].finishedAt = doneAt
-          self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: doneAt, ok: true, text: "PASS · 14/14 竞态单测全绿（0 data race，0.42s）"))
-          self.sessions[si].turns[ti].response = "命令已通过并全部绿灯。Diff 与测试报告已附 sha256 哈希，可直接回到幕僚台核对草稿并签发。"
-          self.sessions[si].turns[ti].artifacts.append(SuperArtifact(
-            id: "art_\(UUID().uuidString.prefix(8).lowercased())",
-            turnId: tid,
-            kind: "test_report",
-            title: "go test -race 报告",
-            summary: "14 passed, 0 failed, 0 race (0.42s)",
-            sha256: hash,
-            uri: "artifact://\(rid)/\(sid)/race.log",
-            createdAt: doneAt
-          ))
-          self.sessions[si].status = .done
-          self.sessions[si].updatedAt = doneAt
-          self.sessions[si].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: doneAt, kind: "ok", text: "ok   pkg/retry  0.421s  (14 tests, -race clean) · sha256=\(hash)"))
-          self.persistSessionsAndPermissions()
+        if demoMode {
+          Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard let self,
+                  let si = self.sessions.firstIndex(where: { $0.id == sid }),
+                  let ti = self.sessions[si].turns.firstIndex(where: { $0.id == tid }),
+                  self.sessions[si].turns[ti].status == "running" else { return }
+            let hash = SuperImageHelper.sha256Short("report:\(sid):\(tid)")
+            let doneAt = Date()
+            self.sessions[si].turns[ti].status = "completed"
+            self.sessions[si].turns[ti].finishedAt = doneAt
+            self.sessions[si].turns[ti].steps.append(TurnStep(id: UUID().uuidString, at: doneAt, ok: true, text: "PASS · Demo 竞态单测全绿"))
+            self.sessions[si].turns[ti].response = "命令已通过并全部绿灯（--demo）。"
+            self.sessions[si].turns[ti].artifacts.append(SuperArtifact(
+              id: "art_\(UUID().uuidString.prefix(8).lowercased())",
+              turnId: tid,
+              kind: "test_report",
+              title: "go test -race 报告",
+              summary: "14 passed, 0 failed, 0 race (0.42s)",
+              sha256: hash,
+              uri: "artifact://\(rid)/\(sid)/race.log",
+              createdAt: doneAt
+            ))
+            self.sessions[si].status = .done
+            self.sessions[si].updatedAt = doneAt
+            self.sessions[si].ptyLog.append(PtyLogLine(id: UUID().uuidString, at: doneAt, kind: "ok", text: "ok   pkg/retry  0.421s  (14 tests, -race clean) · sha256=\(hash)"))
+            self.persistSessionsAndPermissions()
+          }
         }
         return true
       }
@@ -3191,6 +4333,7 @@ public final class SuperAgentStore: ObservableObject {
   }
 
   private func scheduleSimulatedTurn(sessionId: String, turnId: String, runtime: SuperRuntime, prompt: String, isEphemeral: Bool) {
+    guard demoMode else { return }
     let lower = prompt.lowercased()
     let needsShell = ["test", "race", "build", "run", "单测", "审批", "patch", "lint"].contains { lower.contains($0) }
     Task { @MainActor [weak self] in
@@ -3283,7 +4426,9 @@ public final class SuperAgentStore: ObservableObject {
   public func appendAudit(_ text: String) {
     hubAuditLog.insert(HubAuditEntry(id: "aud_\(UUID().uuidString.prefix(6).lowercased())", at: Date(), text: text), at: 0)
     if hubAuditLog.count > 40 { hubAuditLog = Array(hubAuditLog.prefix(40)) }
-    persistJSON(hubAuditLog, file: "audit-log.json")
+    if demoMode {
+      persistJSON(hubAuditLog, file: "audit-log.json")
+    }
   }
 
   private func persistSessionsAndPermissions() {
@@ -3301,6 +4446,7 @@ public final class SuperAgentStore: ObservableObject {
       collected.append(existing)
     }
     permissions = collected
+    guard demoMode else { return }
     persistJSON(sessions, file: "sessions.json")
     persistJSON(permissions, file: "permissions.json")
   }
@@ -3308,6 +4454,10 @@ public final class SuperAgentStore: ObservableObject {
   // MARK: - Reset Demo Overlay (Preserves ~/.superagent/ User Files Unless Confirmed!)
 
   public func resetDemoSessionsAndOverlay() {
+    guard demoMode else {
+      showToast("当前为真实模式（需使用 --demo 启动才可重置演示数据）")
+      return
+    }
     for (_, p) in runningProcesses where p.isRunning { p.terminate() }
     runningProcesses.removeAll()
     seedExecutionDemoData(forceSeedAll: true)
@@ -3393,7 +4543,7 @@ public final class SuperAgentStore: ObservableObject {
         "- 重要判断附上原始消息或代码行号引用。",
         "",
         "## 不可绕过的边界",
-        "- 绝不代点飞书审批或未授权的外部写操作。",
+        "- 绝不代点审批或未授权的外部写操作。",
         "- 全部外发草稿必须经过 5 秒本地撤回缓冲与 WAL 幂等记录。",
         "- 未关联事态的临时 CLI 会话禁止直接外发消息。",
         "- 临时子 Agent 仅允许单次放行或拒绝，禁止会话级自动放行。",
@@ -3404,22 +4554,46 @@ public final class SuperAgentStore: ObservableObject {
 
     if let loadedMem: [MemorySentence] = loadJSON([MemorySentence].self, file: "memory-sentences.json") {
       memorySentences = loadedMem
-    } else {
+    } else if demoMode {
       memorySentences = [
         MemorySentence(id: "ms_1", section: .rhythm, text: "担任研发平台技术负责人，每天 09:30 至 12:00 为深度工作时段，非阻塞事项汇总到 12:15 或晚报处理。", source: "初始设定", updatedAt: now.addingTimeInterval(-5 * 86400)),
         MemorySentence(id: "ms_2", section: .rhythm, text: "后端核心仓 backend-core 托管在远程开发机 devbox-bj-02，涉及重试与并发改动优先执行 go test -race。", source: "昨晚自动整理 · sess_mr17_bj02", updatedAt: now.addingTimeInterval(-8 * 3600)),
         MemorySentence(id: "ms_3", section: .focus, text: "本周最高优先级是推进发布 A 灰度与 MR!17 安全合入，审批单 APR_801 须等 MR!17 评审完成后再处理。", source: "昨晚自动整理 · 幕僚台", updatedAt: now.addingTimeInterval(-6 * 3600)),
         MemorySentence(id: "ms_4", section: .focus, text: "正在日常 dogfooding Pachat Core 纯 SwiftUI 桌面端与本机 CLI 接入。", source: "对话沉淀", updatedAt: now.addingTimeInterval(-86400)),
         MemorySentence(id: "ms_5", section: .style, text: "对外回复与周报习惯先给 1 句明确结论，再列关键风险与截止时间，避免空洞套话与装饰性表情。", source: "对话指令", updatedAt: now.addingTimeInterval(-4 * 86400)),
-        MemorySentence(id: "ms_6", section: .style, text: "小林发送周报核对后常在 10 分钟内补发 v2 数据表链接，起草前优先确认是否为最新版本。", source: "自动观察 · 飞书会话", updatedAt: now.addingTimeInterval(-2 * 86400)),
+        MemorySentence(id: "ms_6", section: .style, text: "小林发送周报核对后常在 10 分钟内补发 v2 数据表链接，起草前优先确认是否为最新版本。", source: "自动观察 · 协作会话", updatedAt: now.addingTimeInterval(-2 * 86400)),
       ]
       persistJSON(memorySentences, file: "memory-sentences.json")
+    } else {
+      memorySentences = []
     }
     let memURL = rootURL.appendingPathComponent("Memory.md")
     if let s = try? String(contentsOf: memURL, encoding: .utf8) {
       memoryMarkdown = s
     } else {
       syncMemoryMarkdownToDisk()
+    }
+
+    guard demoMode else {
+      reloadSharedFiles()
+      if let loadedVault: [VaultSecret] = loadJSON([VaultSecret].self, file: "vault.json") {
+        vault = loadedVault
+      } else {
+        vault = []
+        persistVaultMetadata()
+      }
+      pages = []
+      routines = []
+      connectors = []
+      hosts = []
+      runtimes = []
+      sessions = []
+      permissions = []
+      specs = []
+      skills = []
+      hubAuditLog = []
+      migrateLegacyVaultSecretsIfPresent()
+      return
     }
 
     if let loadedPages: [LivePage] = loadJSON([LivePage].self, file: "pages.json") {
@@ -3605,7 +4779,9 @@ public final class SuperAgentStore: ObservableObject {
         ),
       ]
       for sp in specs { writeAgentMarkdownIfConfigured(sp) }
+      if demoMode {
       persistJSON(specs, file: "specs.json")
+    }
     }
 
     seedExecutionDemoData(now: now, forceSeedAll: false)
@@ -3613,6 +4789,7 @@ public final class SuperAgentStore: ObservableObject {
   }
 
   private func seedExecutionDemoData(now: Date = Date(), forceSeedAll: Bool = false) {
+    guard demoMode else { return }
     let home = fm.homeDirectoryForCurrentUser.path
 
     if !forceSeedAll, let loadedHosts: [SuperHost] = loadJSON([SuperHost].self, file: "hosts.json") {

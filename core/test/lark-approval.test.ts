@@ -185,7 +185,9 @@ it('discovers an approval with no chat, applies the signed deadline, and display
   assert.equal(detail.capability,'lark-approval')
   assert.equal(detail.fields.find(f=>f.key==='actionRequired')?.value,true)
   assert.ok(!JSON.stringify(detail).includes('ou_self'))
-  const shared=await request(url+'/api/entities/'+encodeURIComponent(key))
+  const sharedUnauth=await request(url+'/api/entities/'+encodeURIComponent(key))
+  assert.equal(sharedUnauth.status,403)
+  const shared=await read('/api/entities/'+encodeURIComponent(key))
   assert.equal(shared.status,404)
   const pics=process.env.PACHAT_APPROVAL_PICTURES, gallery=process.env.PACHAT_APPROVAL_GALLERY
   if (pics) {

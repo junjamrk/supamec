@@ -3,8 +3,13 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { SendMode } from '../domain.ts'
 import { isProcessAlive, type RuntimeSensitivity, type SandboxTier } from '../runtime/adapter.ts'
 import {
+  type AbortIntent,
   type AgentSpec,
+  type AgentSpecBudget,
   type BoardMessage,
+  type BoardMessageAck,
+  type DiffNote,
+  type DiffNoteStatus,
   type DurableRequestRecord,
   type DurableRequestScope,
   type DurableRequestStatus,
@@ -12,6 +17,8 @@ import {
   type DurableToolStatus,
   type DurableTranscriptMessage,
   type DurableTranscriptToolCall,
+  ensureHarnessV3Schema,
+  type ForkMode,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
@@ -22,6 +29,7 @@ import {
   type ProviderCeiling,
   resolveProviderSensitivityCeiling,
   sensitivityFromTaintTags,
+  type SessionKind,
   type SharedTask,
   type TaskStatus,
   type ToolReplayPolicy,
@@ -51,6 +59,7 @@ export interface CreateSessionInput {
   parentSessionId?: string | null
   depth?: number
   agentSpecId?: string | null
+  kind?: SessionKind
   runtimeId: string
   model?: string
   providerCeiling?: ProviderCeiling
@@ -71,6 +80,14 @@ export interface CreateSessionInput {
   state?: HarnessState
   blockedReason?: string | null
   summary?: string | null
+  abortIntent?: AbortIntent | null
+  hasLiveExec?: boolean
+  desiredModel?: string | null
+  appliedModel?: string | null
+  desiredPermission?: string | null
+  appliedPermission?: string | null
+  appliedEvidence?: string | null
+  forkMode?: ForkMode | null
   nowMs?: number
 }
 
@@ -130,6 +147,37 @@ export interface UpsertAgentSpecInput {
   maxSensitivity?: RuntimeSensitivity
   systemPrompt?: string
   tools?: readonly string[]
+  avatar?: string | null
+  description?: string | null
+  command?: string | null
+  args?: readonly string[]
+  workspaceMode?: WorkspaceMode
+  defaultCwd?: string | null
+  workspacePermission?: string
+  memoryScope?: string
+  sendMode?: SendMode
+  budget?: AgentSpecBudget | null
+  toolsDeny?: readonly string[]
+  mcpServers?: readonly unknown[]
+  skills?: readonly string[]
+  triggers?: readonly unknown[]
+  dailyCheckins?: boolean
+  contentSha256?: string | null
+  sourcePath?: string | null
+  deletedAt?: number | null
+  nowMs?: number
+}
+
+export interface CreateDiffNoteInput {
+  noteId?: string
+  runId: string
+  sessionId: string
+  worktreeId: string
+  filePath: string
+  startLine: number
+  endLine: number
+  body: string
+  diffIdentity: string
   nowMs?: number
 }
 
@@ -179,6 +227,30 @@ export class HarnessStore {
 
   constructor(db: DatabaseSync) {
     this.db = db
+    this.ensureV3SchemaIfNeeded()
+  }
+
+  private ensureV3SchemaIfNeeded(): void {
+    const hasSessions = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get(),
+    )
+    if (!hasSessions) return
+    const hasAcks = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'board_message_acks'").get(),
+    )
+    const hasDiffNotes = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'diff_notes'").get(),
+    )
+    const sessionCols = new Set(
+      this.db.prepare('PRAGMA table_info(sessions)').all().map((r) => String(r.name)),
+    )
+    if (!hasAcks || !hasDiffNotes || !sessionCols.has('abort_intent') || !sessionCols.has('has_live_exec')) {
+      ensureHarnessV3Schema(this.db)
+    }
+  }
+
+  runInTransaction<T>(work: () => T): T {
+    return this.withSavepoint(work)
   }
 
   private withSavepoint<T>(work: () => T): T {
@@ -317,14 +389,62 @@ export class HarnessStore {
     const systemPrompt = input.systemPrompt ?? ''
     const toolsJson = JSON.stringify(input.tools ?? [])
 
-    const existing = this.getAgentSpec(specId)
+    const existing = this.getAgentSpec(specId, { includeDeleted: true })
     const createdAt = existing?.createdAt ?? now
+
+    const avatar = input.avatar !== undefined ? input.avatar : (existing?.avatar ?? null)
+    const description = input.description !== undefined ? input.description : (existing?.description ?? null)
+    const command = input.command !== undefined ? input.command : (existing?.command ?? null)
+    const argsJson =
+      input.args !== undefined
+        ? JSON.stringify(input.args)
+        : existing?.args !== undefined
+          ? JSON.stringify(existing.args)
+          : null
+    const workspaceMode = input.workspaceMode ?? existing?.workspaceMode ?? 'inherit'
+    const defaultCwd = input.defaultCwd !== undefined ? input.defaultCwd : (existing?.defaultCwd ?? null)
+    const workspacePermission = input.workspacePermission ?? existing?.workspacePermission ?? 'ask'
+    const memoryScope = input.memoryScope ?? existing?.memoryScope ?? 'isolated'
+    const sendMode = input.sendMode ?? existing?.sendMode ?? 'default'
+    const budgetJson =
+      input.budget !== undefined
+        ? (input.budget === null ? null : JSON.stringify(input.budget))
+        : (existing?.budget ? JSON.stringify(existing.budget) : null)
+    const toolsDenyJson =
+      input.toolsDeny !== undefined
+        ? JSON.stringify(input.toolsDeny)
+        : (existing?.toolsDeny ? JSON.stringify(existing.toolsDeny) : null)
+    const mcpServersJson =
+      input.mcpServers !== undefined
+        ? JSON.stringify(input.mcpServers)
+        : (existing?.mcpServers ? JSON.stringify(existing.mcpServers) : null)
+    const skillsJson =
+      input.skills !== undefined
+        ? JSON.stringify(input.skills)
+        : (existing?.skills ? JSON.stringify(existing.skills) : null)
+    const triggersJson =
+      input.triggers !== undefined
+        ? JSON.stringify(input.triggers)
+        : (existing?.triggers ? JSON.stringify(existing.triggers) : null)
+    const dailyCheckins =
+      input.dailyCheckins !== undefined
+        ? (input.dailyCheckins ? 1 : 0)
+        : (existing?.dailyCheckins ? 1 : 0)
+    const contentSha256 =
+      input.contentSha256 !== undefined ? input.contentSha256 : (existing?.contentSha256 ?? null)
+    const sourcePath = input.sourcePath !== undefined ? input.sourcePath : (existing?.sourcePath ?? null)
+    const deletedAt = input.deletedAt !== undefined ? input.deletedAt : null
 
     this.db.prepare(`
       INSERT INTO agent_specs (
         spec_id, owner, name, role, runtime_id, model, sandbox_tier,
-        max_sensitivity, system_prompt, tools_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        max_sensitivity, system_prompt, tools_json,
+        avatar, description, command, args_json, workspace_mode, default_cwd,
+        workspace_permission, memory_scope, send_mode, budget_json,
+        tools_deny_json, mcp_servers_json, skills_json, triggers_json,
+        daily_checkins, content_sha256, source_path, deleted_at,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(spec_id) DO UPDATE SET
         name = excluded.name,
         role = excluded.role,
@@ -334,6 +454,24 @@ export class HarnessStore {
         max_sensitivity = excluded.max_sensitivity,
         system_prompt = excluded.system_prompt,
         tools_json = excluded.tools_json,
+        avatar = excluded.avatar,
+        description = excluded.description,
+        command = excluded.command,
+        args_json = excluded.args_json,
+        workspace_mode = excluded.workspace_mode,
+        default_cwd = excluded.default_cwd,
+        workspace_permission = excluded.workspace_permission,
+        memory_scope = excluded.memory_scope,
+        send_mode = excluded.send_mode,
+        budget_json = excluded.budget_json,
+        tools_deny_json = excluded.tools_deny_json,
+        mcp_servers_json = excluded.mcp_servers_json,
+        skills_json = excluded.skills_json,
+        triggers_json = excluded.triggers_json,
+        daily_checkins = excluded.daily_checkins,
+        content_sha256 = excluded.content_sha256,
+        source_path = excluded.source_path,
+        deleted_at = excluded.deleted_at,
         updated_at = excluded.updated_at
     `).run(
       specId,
@@ -346,32 +484,64 @@ export class HarnessStore {
       maxSensitivity,
       systemPrompt,
       toolsJson,
+      avatar,
+      description,
+      command,
+      argsJson,
+      workspaceMode,
+      defaultCwd,
+      workspacePermission,
+      memoryScope,
+      sendMode,
+      budgetJson,
+      toolsDenyJson,
+      mcpServersJson,
+      skillsJson,
+      triggersJson,
+      dailyCheckins,
+      contentSha256,
+      sourcePath,
+      deletedAt,
       createdAt,
       now,
     )
-    return this.getAgentSpec(specId)!
+    return this.getAgentSpec(specId, { includeDeleted: deletedAt !== null })!
   }
 
-  getAgentSpec(specId: string): AgentSpec | null {
-    const row = this.db.prepare('SELECT * FROM agent_specs WHERE spec_id = ?').get(specId)
+  getAgentSpec(specId: string, opts: { includeDeleted?: boolean } = {}): AgentSpec | null {
+    const row = this.db.prepare(`
+      SELECT * FROM agent_specs
+      WHERE spec_id = ? AND (? = 1 OR deleted_at IS NULL)
+    `).get(specId, opts.includeDeleted ? 1 : 0)
     return row ? this.mapAgentSpec(row) : null
   }
 
-  listAgentSpecs(owner?: string): AgentSpec[] {
+  listAgentSpecs(owner?: string, opts: { includeDeleted?: boolean } = {}): AgentSpec[] {
     const rows = this.db.prepare(`
       SELECT * FROM agent_specs
       WHERE (? IS NULL OR owner = ?)
+        AND (? = 1 OR deleted_at IS NULL)
       ORDER BY updated_at DESC, spec_id ASC
-    `).all(owner ?? null, owner ?? null)
+    `).all(owner ?? null, owner ?? null, opts.includeDeleted ? 1 : 0)
     return rows.map((r) => this.mapAgentSpec(r))
   }
 
-  deleteAgentSpec(specId: string): boolean {
+  deleteAgentSpec(specId: string, opts: { soft?: boolean; nowMs?: number } = {}): boolean {
+    if (opts.soft) {
+      const now = opts.nowMs ?? Date.now()
+      const res = this.db.prepare(`
+        UPDATE agent_specs SET deleted_at = ?, updated_at = ? WHERE spec_id = ? AND deleted_at IS NULL
+      `).run(now, now, specId)
+      return Number(res.changes) > 0
+    }
     const res = this.db.prepare('DELETE FROM agent_specs WHERE spec_id = ?').run(specId)
     return Number(res.changes) > 0
   }
 
   private mapAgentSpec(row: Record<string, unknown>): AgentSpec {
+    const rawBudget = typeof row.budget_json === 'string' && row.budget_json ? parseJsonSafe(row.budget_json) : null
+    const rawMcp = typeof row.mcp_servers_json === 'string' && row.mcp_servers_json ? parseJsonSafe(row.mcp_servers_json) : null
+    const rawTriggers = typeof row.triggers_json === 'string' && row.triggers_json ? parseJsonSafe(row.triggers_json) : null
     return {
       specId: String(row.spec_id),
       owner: String(row.owner),
@@ -383,6 +553,24 @@ export class HarnessStore {
       maxSensitivity: String(row.max_sensitivity) as ProviderCeiling,
       systemPrompt: String(row.system_prompt),
       tools: parseStringArray(row.tools_json),
+      avatar: row.avatar == null ? null : String(row.avatar),
+      description: row.description == null ? null : String(row.description),
+      command: row.command == null ? null : String(row.command),
+      args: row.args_json == null ? [] : parseStringArray(row.args_json),
+      workspaceMode: (row.workspace_mode == null ? 'inherit' : String(row.workspace_mode)) as WorkspaceMode,
+      defaultCwd: row.default_cwd == null ? null : String(row.default_cwd),
+      workspacePermission: row.workspace_permission == null ? 'ask' : String(row.workspace_permission),
+      memoryScope: row.memory_scope == null ? 'isolated' : String(row.memory_scope),
+      sendMode: (row.send_mode == null ? 'default' : String(row.send_mode)) as SendMode,
+      budget: rawBudget && typeof rawBudget === 'object' && !Array.isArray(rawBudget) ? (rawBudget as AgentSpecBudget) : null,
+      toolsDeny: row.tools_deny_json == null ? [] : parseStringArray(row.tools_deny_json),
+      mcpServers: Array.isArray(rawMcp) ? rawMcp : [],
+      skills: row.skills_json == null ? [] : parseStringArray(row.skills_json),
+      triggers: Array.isArray(rawTriggers) ? rawTriggers : [],
+      dailyCheckins: Number(row.daily_checkins ?? 0) === 1,
+      contentSha256: row.content_sha256 == null ? null : String(row.content_sha256),
+      sourcePath: row.source_path == null ? null : String(row.source_path),
+      deletedAt: row.deleted_at == null ? null : Number(row.deleted_at),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     }
@@ -399,21 +587,29 @@ export class HarnessStore {
     const taintTags = normalizeTaintTags(input.taintTags)
     const maxSensitivity = input.maxSensitivity ?? sensitivityFromTaintTags(taintTags, 'normal')
     const state: HarnessState = input.state ?? 'running'
+    const kind: SessionKind =
+      input.kind ??
+      (input.role === 'helper' ? 'helper' : input.role === 'chief_coordinator' ? 'coordinator' : 'worker')
+    const desiredModel = input.desiredModel !== undefined ? input.desiredModel : (model || null)
 
     this.db.prepare(`
       INSERT INTO sessions (
-        session_id, run_id, parent_session_id, depth, agent_spec_id,
+        session_id, run_id, parent_session_id, depth, agent_spec_id, kind,
         runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
         sandbox_tier, native_session_id, boot_epoch, pid, pgid,
         taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
-        state, blocked_reason, stop_requested_at, exit_code, summary, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        state, blocked_reason, stop_requested_at, exit_code, summary,
+        abort_intent, has_live_exec, desired_model, applied_model,
+        desired_permission, applied_permission, applied_evidence, fork_mode,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       sessionId,
       input.runId,
       input.parentSessionId ?? null,
       input.depth ?? 0,
       input.agentSpecId ?? null,
+      kind,
       input.runtimeId,
       model,
       providerCeiling,
@@ -436,6 +632,14 @@ export class HarnessStore {
       state === 'stopped' ? now : null,
       null,
       input.summary ?? null,
+      input.abortIntent ?? null,
+      input.hasLiveExec ? 1 : 0,
+      desiredModel,
+      input.appliedModel ?? null,
+      input.desiredPermission ?? null,
+      input.appliedPermission ?? null,
+      input.appliedEvidence ?? null,
+      input.forkMode ?? null,
       now,
       now,
     )
@@ -489,14 +693,25 @@ export class HarnessStore {
   countActiveGlobalSessions(): number {
     const row = this.db.prepare(`
       SELECT COUNT(*) AS count FROM sessions
-      WHERE state IN ('running', 'waiting')
+      WHERE state = 'running' AND has_live_exec = 1
     `).get()
+    return Number(row?.count ?? 0)
+  }
+
+  countConcurrentHelpers(parentSessionId: string): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS count FROM sessions
+      WHERE parent_session_id = ?
+        AND (kind = 'helper' OR role = 'helper')
+        AND state = 'running'
+    `).get(parentSessionId)
     return Number(row?.count ?? 0)
   }
 
   updateSession(
     sessionId: string,
     patch: Partial<{
+      kind: SessionKind
       model: string
       providerCeiling: ProviderCeiling
       nativeSessionId: string | null
@@ -513,6 +728,14 @@ export class HarnessStore {
       exitCode: number | null
       summary: string | null
       worktreePath: string | null
+      abortIntent: AbortIntent | null
+      hasLiveExec: boolean
+      desiredModel: string | null
+      appliedModel: string | null
+      desiredPermission: string | null
+      appliedPermission: string | null
+      appliedEvidence: string | null
+      forkMode: ForkMode | null
     }>,
     nowMs = Date.now(),
   ): HarnessSession | null {
@@ -533,6 +756,7 @@ export class HarnessStore {
 
     this.db.prepare(`
       UPDATE sessions SET
+        kind = ?,
         model = ?,
         provider_ceiling = ?,
         native_session_id = ?,
@@ -549,9 +773,18 @@ export class HarnessStore {
         exit_code = ?,
         summary = ?,
         worktree_path = ?,
+        abort_intent = ?,
+        has_live_exec = ?,
+        desired_model = ?,
+        applied_model = ?,
+        desired_permission = ?,
+        applied_permission = ?,
+        applied_evidence = ?,
+        fork_mode = ?,
         updated_at = ?
       WHERE session_id = ?
     `).run(
+      patch.kind ?? current.kind ?? 'worker',
       patch.model ?? current.model,
       patch.providerCeiling ?? current.providerCeiling,
       patch.nativeSessionId !== undefined ? patch.nativeSessionId : current.nativeSessionId,
@@ -568,6 +801,14 @@ export class HarnessStore {
       patch.exitCode !== undefined ? patch.exitCode : current.exitCode,
       patch.summary !== undefined ? patch.summary : current.summary,
       patch.worktreePath !== undefined ? patch.worktreePath : current.worktreePath,
+      patch.abortIntent !== undefined ? patch.abortIntent : (current.abortIntent ?? null),
+      (patch.hasLiveExec !== undefined ? patch.hasLiveExec : Boolean(current.hasLiveExec)) ? 1 : 0,
+      patch.desiredModel !== undefined ? patch.desiredModel : (current.desiredModel ?? null),
+      patch.appliedModel !== undefined ? patch.appliedModel : (current.appliedModel ?? null),
+      patch.desiredPermission !== undefined ? patch.desiredPermission : (current.desiredPermission ?? null),
+      patch.appliedPermission !== undefined ? patch.appliedPermission : (current.appliedPermission ?? null),
+      patch.appliedEvidence !== undefined ? patch.appliedEvidence : (current.appliedEvidence ?? null),
+      patch.forkMode !== undefined ? patch.forkMode : (current.forkMode ?? null),
       nowMs,
       sessionId,
     )
@@ -612,6 +853,7 @@ export class HarnessStore {
       parentSessionId: row.parent_session_id == null ? null : String(row.parent_session_id),
       depth: Number(row.depth),
       agentSpecId: row.agent_spec_id == null ? null : String(row.agent_spec_id),
+      kind: (row.kind == null ? 'worker' : String(row.kind)) as SessionKind,
       runtimeId: String(row.runtime_id),
       model: String(row.model),
       providerCeiling: String(row.provider_ceiling) as ProviderCeiling,
@@ -634,6 +876,14 @@ export class HarnessStore {
       stopRequestedAt: row.stop_requested_at == null ? null : Number(row.stop_requested_at),
       exitCode: row.exit_code == null ? null : Number(row.exit_code),
       summary: row.summary == null ? null : String(row.summary),
+      abortIntent: row.abort_intent == null ? null : (String(row.abort_intent) as AbortIntent),
+      hasLiveExec: Number(row.has_live_exec ?? 0) === 1,
+      desiredModel: row.desired_model == null ? null : String(row.desired_model),
+      appliedModel: row.applied_model == null ? null : String(row.applied_model),
+      desiredPermission: row.desired_permission == null ? null : String(row.desired_permission),
+      appliedPermission: row.applied_permission == null ? null : String(row.applied_permission),
+      appliedEvidence: row.applied_evidence == null ? null : String(row.applied_evidence),
+      forkMode: row.fork_mode == null ? null : (String(row.fork_mode) as ForkMode),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     }
@@ -757,10 +1007,35 @@ export class HarnessStore {
     } = {},
   ): BoardMessage[] {
     const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)))
+    if (opts.forSessionId) {
+      const rows = this.db.prepare(`
+        SELECT bm.*, ack.acked_at AS session_acked_at
+        FROM board_messages bm
+        LEFT JOIN board_message_acks ack
+          ON ack.msg_id = bm.msg_id AND ack.session_id = ?
+        WHERE bm.run_id = ?
+          AND (bm.to_session_id IS NULL OR bm.to_session_id = ?)
+          AND (? IS NULL OR bm.topic = ?)
+          AND (? IS NULL OR bm.created_at >= ?)
+          AND (? = 0 OR (ack.acked_at IS NULL AND (bm.to_session_id IS NULL OR bm.acked_at IS NULL)))
+        ORDER BY bm.created_at ASC, bm.msg_id ASC
+        LIMIT ?
+      `).all(
+        opts.forSessionId,
+        runId,
+        opts.forSessionId,
+        opts.topic ?? null,
+        opts.topic ?? null,
+        opts.sinceMs ?? null,
+        opts.sinceMs ?? null,
+        opts.unackedOnly ? 1 : 0,
+        limit,
+      )
+      return rows.map((r) => this.mapBoardMessage(r, true))
+    }
     const rows = this.db.prepare(`
       SELECT * FROM board_messages
       WHERE run_id = ?
-        AND (? IS NULL OR to_session_id IS NULL OR to_session_id = ?)
         AND (? IS NULL OR topic = ?)
         AND (? IS NULL OR created_at >= ?)
         AND (? = 0 OR acked_at IS NULL)
@@ -768,8 +1043,6 @@ export class HarnessStore {
       LIMIT ?
     `).all(
       runId,
-      opts.forSessionId ?? null,
-      opts.forSessionId ?? null,
       opts.topic ?? null,
       opts.topic ?? null,
       opts.sinceMs ?? null,
@@ -780,12 +1053,56 @@ export class HarnessStore {
     return rows.map((r) => this.mapBoardMessage(r))
   }
 
-  ackBoardMessage(msgId: string, nowMs = Date.now()): BoardMessage | null {
-    this.db.prepare('UPDATE board_messages SET acked_at = COALESCE(acked_at, ?) WHERE msg_id = ?').run(nowMs, msgId)
+  ackBoardMessage(msgId: string, sessionIdOrNowMs?: string | number, nowMs?: number): BoardMessage | null {
+    if (typeof sessionIdOrNowMs === 'string') {
+      const sessionId = sessionIdOrNowMs
+      const ts = nowMs ?? Date.now()
+      const msg = this.getBoardMessage(msgId)
+      if (!msg) return null
+      this.db.prepare(`
+        INSERT OR IGNORE INTO board_message_acks (msg_id, session_id, acked_at)
+        VALUES (?, ?, ?)
+      `).run(msgId, sessionId, ts)
+      if (msg.toSessionId === sessionId) {
+        this.db.prepare('UPDATE board_messages SET acked_at = COALESCE(acked_at, ?) WHERE msg_id = ?').run(ts, msgId)
+      }
+      const row = this.db.prepare(`
+        SELECT bm.*, ack.acked_at AS session_acked_at
+        FROM board_messages bm
+        LEFT JOIN board_message_acks ack
+          ON ack.msg_id = bm.msg_id AND ack.session_id = ?
+        WHERE bm.msg_id = ?
+      `).get(sessionId, msgId)
+      return row ? this.mapBoardMessage(row, true) : null
+    }
+    const ts = sessionIdOrNowMs ?? Date.now()
+    this.db.prepare('UPDATE board_messages SET acked_at = COALESCE(acked_at, ?) WHERE msg_id = ?').run(ts, msgId)
     return this.getBoardMessage(msgId)
   }
 
-  private mapBoardMessage(row: Record<string, unknown>): BoardMessage {
+  listBoardMessageAcks(msgId: string): BoardMessageAck[] {
+    const rows = this.db.prepare(`
+      SELECT msg_id, session_id, acked_at
+      FROM board_message_acks
+      WHERE msg_id = ?
+      ORDER BY acked_at ASC, session_id ASC
+    `).all(msgId)
+    return rows.map((r) => ({
+      msgId: String(r.msg_id),
+      sessionId: String(r.session_id),
+      ackedAt: Number(r.acked_at),
+    }))
+  }
+
+  private mapBoardMessage(row: Record<string, unknown>, sessionScoped = false): BoardMessage {
+    let ackedAt: number | null = row.acked_at == null ? null : Number(row.acked_at)
+    if (sessionScoped) {
+      if (row.session_acked_at != null) {
+        ackedAt = Number(row.session_acked_at)
+      } else if (row.to_session_id == null) {
+        ackedAt = null
+      }
+    }
     return {
       msgId: String(row.msg_id),
       runId: String(row.run_id),
@@ -796,7 +1113,7 @@ export class HarnessStore {
       trustTag: String(row.trust_tag) as HarnessTrustTag,
       taintTags: parseStringArray(row.taint_tags_json),
       deliveredAt: row.delivered_at == null ? null : Number(row.delivered_at),
-      ackedAt: row.acked_at == null ? null : Number(row.acked_at),
+      ackedAt,
       createdAt: Number(row.created_at),
     }
   }
@@ -1237,6 +1554,8 @@ export class HarnessStore {
                 bootEpoch: opts.currentBootEpoch,
                 pid: null,
                 pgid: null,
+                hasLiveExec: false,
+                abortIntent: null,
               },
               now,
             )
@@ -1261,6 +1580,8 @@ export class HarnessStore {
                 state: 'stopped',
                 pid: null,
                 pgid: null,
+                hasLiveExec: false,
+                abortIntent: null,
                 stopRequestedAt: sess.stopRequestedAt ?? now,
                 summary: sess.summary ?? 'Recovered on startup as stopped (no resumable native session)',
               },
@@ -1303,5 +1624,227 @@ export class HarnessStore {
         replayedSideEffects: 0,
       }
     })
+  }
+
+  // ---- Fork Transcript Cloning ----
+
+  cloneTranscriptForFork(
+    sourceSessionId: string,
+    targetSessionId: string,
+    opts: { upToSeq?: number; nowMs?: number } = {},
+  ): { clonedMessages: number; clonedCheckpoints: number } {
+    return this.withSavepoint(() => {
+      const upToSeq = opts.upToSeq ?? null
+      const rows = this.db.prepare(`
+        SELECT seq, role, content, tool_calls_json, tool_call_id, tool_name, is_error, created_at
+        FROM durable_transcript
+        WHERE session_id = ?
+          AND (? IS NULL OR seq <= ?)
+        ORDER BY seq ASC
+      `).all(sourceSessionId, upToSeq, upToSeq)
+
+      const insertMsg = this.db.prepare(`
+        INSERT OR REPLACE INTO durable_transcript (
+          session_id, seq, role, content, tool_calls_json, tool_call_id, tool_name, is_error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      const referencedCallIds = new Set<string>()
+      for (const r of rows) {
+        insertMsg.run(
+          targetSessionId,
+          Number(r.seq),
+          String(r.role),
+          String(r.content ?? ''),
+          r.tool_calls_json == null ? null : String(r.tool_calls_json),
+          r.tool_call_id == null ? null : String(r.tool_call_id),
+          r.tool_name == null ? null : String(r.tool_name),
+          Number(r.is_error ?? 0),
+          Number(r.created_at),
+        )
+        if (typeof r.tool_call_id === 'string' && r.tool_call_id) {
+          referencedCallIds.add(r.tool_call_id)
+        }
+        if (typeof r.tool_calls_json === 'string' && r.tool_calls_json) {
+          const parsed = parseJsonSafe(r.tool_calls_json)
+          if (Array.isArray(parsed)) {
+            for (const tc of parsed) {
+              if (tc && typeof tc === 'object' && typeof (tc as { callId?: unknown }).callId === 'string') {
+                referencedCallIds.add((tc as { callId: string }).callId)
+              }
+            }
+          }
+        }
+      }
+
+      let clonedCheckpoints = 0
+      if (referencedCallIds.size > 0) {
+        const ckpts = this.db.prepare(`
+          SELECT tool_call_id, tool_name, args_json, replay_policy, status, result_json, error_message, started_at, finished_at
+          FROM durable_tool_checkpoints
+          WHERE session_id = ?
+        `).all(sourceSessionId)
+        const insertCkpt = this.db.prepare(`
+          INSERT OR REPLACE INTO durable_tool_checkpoints (
+            session_id, tool_call_id, tool_name, args_json, replay_policy, status, result_json, error_message, started_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        for (const c of ckpts) {
+          const callId = String(c.tool_call_id)
+          if (!referencedCallIds.has(callId)) continue
+          insertCkpt.run(
+            targetSessionId,
+            callId,
+            String(c.tool_name),
+            String(c.args_json),
+            String(c.replay_policy),
+            String(c.status),
+            c.result_json == null ? null : String(c.result_json),
+            c.error_message == null ? null : String(c.error_message),
+            Number(c.started_at),
+            c.finished_at == null ? null : Number(c.finished_at),
+          )
+          clonedCheckpoints += 1
+        }
+      }
+
+      return { clonedMessages: rows.length, clonedCheckpoints }
+    })
+  }
+
+  // ---- Scoped Outbound Freeze (stopRun) ----
+
+  freezeRunScopedOutboundIntents(runId: string, reason: string, nowMs = Date.now()): number {
+    const hasTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_outbound_intents'").get(),
+    )
+    if (!hasTable) return 0
+    const cols = new Set(
+      this.db.prepare('PRAGMA table_info(personal_outbound_intents)').all().map((r) => String(r.name)),
+    )
+    const hasRunIdCol = cols.has('run_id')
+    const sourcePattern = `harness:${runId}:%`
+    const rows = hasRunIdCol
+      ? this.db.prepare(`
+          SELECT owner, idempotency_key, data
+          FROM personal_outbound_intents
+          WHERE (run_id = ? OR source_ref LIKE ?)
+            AND state IN ('draft', 'approved')
+        `).all(runId, sourcePattern)
+      : this.db.prepare(`
+          SELECT owner, idempotency_key, data
+          FROM personal_outbound_intents
+          WHERE source_ref LIKE ?
+            AND state IN ('draft', 'approved')
+        `).all(sourcePattern)
+
+    if (rows.length === 0) return 0
+
+    return this.withSavepoint(() => {
+      const updateStmt = this.db.prepare(`
+        UPDATE personal_outbound_intents
+        SET state = 'denied',
+            resolved_at = COALESCE(resolved_at, ?),
+            updated_at = ?,
+            data = ?
+        WHERE owner = ? AND idempotency_key = ?
+      `)
+      let count = 0
+      for (const r of rows) {
+        const owner = String(r.owner)
+        const key = String(r.idempotency_key)
+        const parsed = parseJsonSafe(r.data)
+        const nextData =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? {
+                ...(parsed as Record<string, unknown>),
+                state: 'denied',
+                resolvedAt: (parsed as { resolvedAt?: unknown }).resolvedAt ?? nowMs,
+                updatedAt: nowMs,
+                revertedReason: reason,
+              }
+            : { state: 'denied', resolvedAt: nowMs, updatedAt: nowMs, revertedReason: reason }
+        const res = updateStmt.run(nowMs, nowMs, JSON.stringify(nextData), owner, key)
+        count += Number(res.changes)
+      }
+      return count
+    })
+  }
+
+  // ---- Diff Notes ----
+
+  createDiffNote(input: CreateDiffNoteInput): DiffNote {
+    const now = input.nowMs ?? Date.now()
+    const noteId = input.noteId?.trim() || `note_${randomUUID()}`
+    this.db.prepare(`
+      INSERT INTO diff_notes (
+        note_id, run_id, session_id, worktree_id, file_path,
+        start_line, end_line, body, diff_identity, status, created_at, sent_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+    `).run(
+      noteId,
+      input.runId,
+      input.sessionId,
+      input.worktreeId,
+      input.filePath,
+      input.startLine,
+      input.endLine,
+      input.body,
+      input.diffIdentity,
+      now,
+    )
+    return this.getDiffNote(noteId)!
+  }
+
+  getDiffNote(noteId: string): DiffNote | null {
+    const row = this.db.prepare('SELECT * FROM diff_notes WHERE note_id = ?').get(noteId)
+    return row ? this.mapDiffNote(row) : null
+  }
+
+  listDiffNotes(sessionId: string, opts: { status?: DiffNoteStatus } = {}): DiffNote[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM diff_notes
+      WHERE session_id = ?
+        AND (? IS NULL OR status = ?)
+      ORDER BY created_at ASC, note_id ASC
+    `).all(sessionId, opts.status ?? null, opts.status ?? null)
+    return rows.map((r) => this.mapDiffNote(r))
+  }
+
+  markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
+    if (noteIds.length === 0) return 0
+    return this.withSavepoint(() => {
+      const stmt = this.db.prepare(`
+        UPDATE diff_notes
+        SET status = 'sent', sent_at = ?
+        WHERE note_id = ? AND status = 'pending'
+      `)
+      let count = 0
+      for (const id of noteIds) {
+        count += Number(stmt.run(nowMs, id).changes)
+      }
+      return count
+    })
+  }
+
+  resolveDiffNote(noteId: string): DiffNote | null {
+    this.db.prepare("UPDATE diff_notes SET status = 'resolved' WHERE note_id = ?").run(noteId)
+    return this.getDiffNote(noteId)
+  }
+
+  private mapDiffNote(row: Record<string, unknown>): DiffNote {
+    return {
+      noteId: String(row.note_id),
+      runId: String(row.run_id),
+      sessionId: String(row.session_id),
+      worktreeId: String(row.worktree_id),
+      filePath: String(row.file_path),
+      startLine: Number(row.start_line),
+      endLine: Number(row.end_line),
+      body: String(row.body),
+      diffIdentity: String(row.diff_identity),
+      status: String(row.status) as DiffNoteStatus,
+      createdAt: Number(row.created_at),
+      sentAt: row.sent_at == null ? null : Number(row.sent_at),
+    }
   }
 }

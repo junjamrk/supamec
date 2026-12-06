@@ -61,8 +61,9 @@ it('publishes only private wakeups for committed owner receipts and checks acces
       httpGet(path,{headers:forged},res=>{ res.resume(); resolve(res.statusCode) }).on('error',reject)
     }) : (await fetch(path,{headers:forged})).status
   assert.equal(status,403)
+  assert.equal((await fetch(url+'/api/events')).status,403)
   const stream = await fetch(path,{headers}), reader = stream.body!.getReader()
-  const publicStream = await fetch(url+'/api/events'), publicReader = publicStream.body!.getReader()
+  const publicStream = await fetch(url+'/api/events',{headers}), publicReader = publicStream.body!.getReader()
   const read = async () => new TextDecoder().decode((await reader.read()).value)
   assert.equal(stream.headers.get('content-type'),'text/event-stream')
   assert.equal(await read(),'event: ready\ndata:\n\n')

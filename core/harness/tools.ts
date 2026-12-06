@@ -3,6 +3,7 @@ import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { SensitivityLevel } from '../chief/tools.ts'
 import { messageRefSchema, participantRefSchema, sendModes, streamSchema, type Ref } from '../domain.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
+import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import {
   extractMemoryTrustTags,
   TRUST_TAGS,
@@ -23,6 +24,7 @@ import {
   providerCeilingSchema,
   sandboxTierSchema,
   sensitivityFromTaintTags,
+  sessionKindSchema,
   spawnModeSchema,
   spawnSourceSchema,
   taskStatusSchema,
@@ -39,8 +41,10 @@ export interface HarnessToolContext {
   readonly sessionId?: string
   readonly source?: SpawnSource
   readonly isAgentTurn?: boolean
+  readonly parentAllowedTools?: readonly string[]
   readonly previousResult?: unknown
   readonly dualBrain?: DualBrainKB
+  readonly memoryRouter?: MemoryRouter
   readonly outboundGate?: OutboundGate
   readonly superAgentStore?: SuperAgentStore
   readonly streamSensitivity?: (stream: Ref) => SensitivityLevel
@@ -68,6 +72,7 @@ const defineAgentSchema = z.object({
   maxSensitivity: providerCeilingSchema.default('normal'),
   systemPrompt: z.string().default(''),
   tools: z.array(z.string().trim().min(1)).default([]),
+  toolsDeny: z.array(z.string().trim().min(1)).optional(),
 }).strict()
 
 const spawnTaskShardSchema = z.object({
@@ -83,6 +88,8 @@ const spawnSchema = z.object({
   count: z.number().int().min(1).max(32).optional(),
   tasks: z.array(spawnTaskShardSchema).optional(),
   agentSpecId: z.string().trim().min(1).optional(),
+  specId: z.string().trim().min(1).optional(),
+  kind: sessionKindSchema.optional(),
   runtimeId: z.string().trim().min(1).optional(),
   model: z.string().trim().optional(),
   providerCeiling: providerCeilingSchema.optional(),
@@ -91,6 +98,7 @@ const spawnSchema = z.object({
   cwd: z.string().trim().min(1).optional(),
   sandboxTier: sandboxTierSchema.optional(),
   nativeSessionId: z.string().trim().min(1).nullable().optional(),
+  forkUpToSeq: z.number().int().min(1).optional(),
   taintTags: z.array(z.string().trim().min(1)).optional(),
   maxSensitivity: providerCeilingSchema.optional(),
   sendMode: z.enum(sendModes).optional(),
@@ -190,6 +198,27 @@ const killSchema = z.object({
   cascadeChildren: z.boolean().default(true),
 }).strict()
 
+const handoffToAgentSchema = z.object({
+  target: z.string().trim().min(1),
+  reason: z.string().trim().min(1).max(4_000),
+  fromSessionId: z.string().trim().min(1).optional(),
+  payload: z.unknown().optional(),
+  crossAvatar: z.boolean().optional(),
+  deliveryKey: z.string().trim().min(1).max(160).optional(),
+  autoStart: z.boolean().optional(),
+}).strict()
+
+const harnessControlSchema = z.object({
+  action: z.enum(['list_runs', 'steer', 'interrupt', 'switch_model', 'stop_run', 'resume', 'kill']),
+  runId: z.string().trim().min(1).optional(),
+  sessionId: z.string().trim().min(1).optional(),
+  message: z.string().trim().min(1).max(4_000).optional(),
+  prompt: z.string().trim().min(1).max(4_000).optional(),
+  reason: z.string().trim().min(1).max(400).optional(),
+  targetModel: z.string().trim().min(1).max(160).optional(),
+  cascadeChildren: z.boolean().default(true),
+}).strict()
+
 const runWorkflowSchema = z.object({
   mode: workflowModeSchema,
   steps: z.array(z.object({
@@ -283,7 +312,7 @@ function assertControlAuthorization(
   engine: HarnessEngine,
   ctx: HarnessToolContext,
   targetSessionId: string,
-  toolName: 'steer' | 'interrupt' | 'kill',
+  toolName: 'steer' | 'interrupt' | 'kill' | 'resume' | 'switch_model',
 ): { target: HarnessSession; caller: HarnessSession | null } {
   const target = engine.store.getSession(targetSessionId)
   if (!target) {
@@ -320,6 +349,7 @@ export function createHarnessTools(
     defaultOwner?: string
     registerOnEngine?: boolean
     dualBrain?: DualBrainKB
+    memoryRouter?: MemoryRouter
     outboundGate?: OutboundGate
     superAgentStore?: SuperAgentStore
     streamSensitivity?: (stream: Ref) => SensitivityLevel
@@ -327,9 +357,21 @@ export function createHarnessTools(
 ): HarnessToolset {
   const defaultOwner = opts.defaultOwner ?? 'owner'
   const sessionCitations = new Map<string, Set<TrustTag>>()
+  const sessionKnowledgeRevs = new Map<string, Set<string>>()
+  const sessionClaimRevs = new Map<string, Set<string>>()
+  const sessionKbPageShas = new Map<string, Set<string>>()
 
   const citationKey = (ctx: HarnessToolContext): string =>
     `${ctx.runId}:${ctx.sessionId ?? '_run'}`
+
+  const addToBucket = (map: Map<string, Set<string>>, key: string, val: string): void => {
+    let b = map.get(key)
+    if (!b) {
+      b = new Set<string>()
+      map.set(key, b)
+    }
+    b.add(val)
+  }
 
   const recordSessionTrustTag = (ctx: HarnessToolContext, tag: TrustTag, citation?: MemoryCitation): void => {
     const key = citationKey(ctx)
@@ -365,6 +407,7 @@ export function createHarnessTools(
     execute(input, ctx) {
       return engine.defineAgent({
         runId: ctx.runId,
+        sessionId: ctx.sessionId,
         specId: input.specId,
         owner: ctx.owner,
         name: input.name,
@@ -375,6 +418,7 @@ export function createHarnessTools(
         maxSensitivity: input.maxSensitivity,
         systemPrompt: input.systemPrompt,
         tools: input.tools,
+        ...(input.toolsDeny ? { toolsDeny: input.toolsDeny } : {}),
       })
     },
   }
@@ -395,7 +439,8 @@ export function createHarnessTools(
         mode: input.mode,
         count: input.count,
         tasks: input.tasks,
-        agentSpecId: input.agentSpecId,
+        agentSpecId: input.agentSpecId ?? input.specId,
+        kind: input.kind,
         runtimeId: input.runtimeId,
         model: input.model,
         providerCeiling: isAgent ? undefined : input.providerCeiling,
@@ -404,6 +449,7 @@ export function createHarnessTools(
         cwd: input.cwd,
         sandboxTier: input.sandboxTier,
         nativeSessionId: input.nativeSessionId,
+        forkUpToSeq: input.forkUpToSeq,
         taintTags: input.taintTags,
         maxSensitivity: input.maxSensitivity,
         sendMode: input.sendMode,
@@ -480,7 +526,7 @@ export function createHarnessTools(
 
   const messageAgent: HarnessTool<z.infer<typeof messageAgentSchema>> = {
     name: 'message_agent',
-    description: 'Send a direct board message to a specific peer or child session.',
+    description: 'Send a direct board message to a specific peer or child session (supports 5-tier addressing).',
     inputSchema: messageAgentSchema,
     readOnly: false,
     execute(input, ctx) {
@@ -490,10 +536,18 @@ export function createHarnessTools(
       if (!fromSessionId) {
         throw new Error('message_agent requires fromSessionId or active ctx.sessionId')
       }
+      const resolved = engine.resolveAddressingTarget({
+        runId: ctx.runId,
+        owner: ctx.owner,
+        target: input.toSessionId,
+      })
+      const targetSessionId = resolved?.broadcast
+        ? null
+        : (resolved?.session?.sessionId ?? input.toSessionId)
       return engine.postBoard({
         runId: ctx.runId,
         fromSessionId,
-        toSessionId: input.toSessionId,
+        toSessionId: targetSessionId,
         topic: input.topic,
         body: input.body,
         trustTag: input.trustTag,
@@ -510,9 +564,13 @@ export function createHarnessTools(
     // Fail-closed: long-blocking wait must not auto-block startup recovery for up to 300s.
     replay: 'unsafe',
     execute(input, ctx) {
+      const forSessionId =
+        ctx.isAgentTurn === true && input.waitFor === 'board_message'
+          ? requireBoundSessionId(ctx, 'wait')
+          : (input.forSessionId ?? ctx.sessionId)
       return engine.wait({
         runId: ctx.runId,
-        forSessionId: input.forSessionId ?? ctx.sessionId,
+        forSessionId,
         waitFor: input.waitFor,
         targetSessionId: input.targetSessionId,
         targetTaskId: input.targetTaskId,
@@ -687,10 +745,8 @@ export function createHarnessTools(
     inputSchema: queryKbSchema,
     readOnly: true,
     async execute(input, ctx) {
-      const dualBrain = ctx.dualBrain ?? opts.dualBrain
-      if (!dualBrain) {
-        return { available: false, citations: [], memoryTrustTags: [] }
-      }
+      const memoryRouter = ctx.memoryRouter ?? opts.memoryRouter
+      const dualBrain = memoryRouter?.dualBrain ?? ctx.dualBrain ?? opts.dualBrain
       const session = ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null
       const caller = session && session.runtimeId === 'internal' && session.maxSensitivity === 'l4'
         ? 'owner'
@@ -698,6 +754,54 @@ export function createHarnessTools(
       const maxSensitivity: SensitivityLevel = caller === 'external'
         ? 'normal'
         : (session?.maxSensitivity ?? 'normal')
+      const key = citationKey(ctx)
+
+      if (memoryRouter) {
+        const retrieved = await memoryRouter.retrieve({
+          owner: ctx.owner,
+          query: input.query,
+          caller,
+          maxSensitivity,
+          limit: input.limit ?? 6,
+        })
+        for (const sec of retrieved.sections) {
+          recordSessionTrustTag(ctx, sec.trustTag, {
+            trustTag: sec.trustTag,
+            sensitivity: sec.sensitivity,
+            brain: sec.brain,
+            slug: sec.slug,
+            sourceRef: sec.sourceRef || `${sec.brain}:${sec.slug}`,
+          })
+          let rev = `${sec.brain}:${sec.slug}@${sec.updatedAt}`
+          if (dualBrain) {
+            try {
+              const sha = dualBrain.getHeadSha(sec.brain)
+              rev = `${sec.brain}:${sec.slug}@${sha}`
+              addToBucket(sessionKbPageShas, key, `${sec.brain}:${sec.slug}:${sha}`)
+            } catch {
+              // ignore unavailable repo head
+            }
+          }
+          addToBucket(sessionKnowledgeRevs, key, rev)
+        }
+        for (const hit of retrieved.claims) {
+          const c = hit.claim
+          recordSessionTrustTag(ctx, c.trustTag, {
+            trustTag: c.trustTag,
+            sensitivity: c.sensitivity,
+            brain: c.brain,
+            slug: c.claimId,
+            sourceRef: c.sourceRef,
+          })
+          addToBucket(sessionClaimRevs, key, c.claimId)
+          addToBucket(sessionKnowledgeRevs, key, `claim:${c.claimId}@${c.tRecordedAt}`)
+        }
+        return retrieved
+      }
+
+      if (!dualBrain) {
+        return { available: false, citations: [], memoryTrustTags: [] }
+      }
       const brief = await dualBrain.brief(input.query, {
         owner: ctx.owner,
         caller,
@@ -713,6 +817,7 @@ export function createHarnessTools(
           slug: c.slug,
           sourceRef: c.sourceRef,
         })
+        addToBucket(sessionKnowledgeRevs, key, `${c.brain}:${c.slug}`)
       }
       return brief
     },
@@ -762,6 +867,11 @@ export function createHarnessTools(
         ? { kind: 'reply' as const, target: input.replyTo, text: input.text }
         : { kind: 'send' as const, text: input.text }
 
+      const key = citationKey(ctx)
+      const knowledgeRevisions = [...(sessionKnowledgeRevs.get(key) ?? [])].sort()
+      const claimRevisions = [...(sessionClaimRevs.get(key) ?? [])].sort()
+      const kbPageShas = [...(sessionKbPageShas.get(key) ?? [])].sort()
+
       const draftInput = {
         owner: ctx.owner,
         initiatedBy,
@@ -770,7 +880,9 @@ export function createHarnessTools(
         target: input.target,
         targetKind: input.targetKind,
         op,
-        knowledgeRevisions: [],
+        knowledgeRevisions,
+        ...(claimRevisions.length > 0 ? { claimRevisions } : {}),
+        ...(kbPageShas.length > 0 ? { kbPageShas } : {}),
         audience: input.audience,
         grantVersion: 'local-v1',
         provenance: [
@@ -815,6 +927,98 @@ export function createHarnessTools(
     },
   }
 
+  const handoffToAgentTool: HarnessTool<z.infer<typeof handoffToAgentSchema>> = {
+    name: 'handoff_to_agent',
+    description: 'Hand off work to another agent via 5-tier addressing (sessionId, specId, spec name, role, or @coordinator) with hop limits, loop detection, taint propagation, and idempotent deliveryKey.',
+    inputSchema: handoffToAgentSchema,
+    readOnly: false,
+    execute(input, ctx) {
+      const fromSessionId = ctx.isAgentTurn === true
+        ? requireBoundSessionId(ctx, 'handoff_to_agent')
+        : (input.fromSessionId ?? ctx.sessionId)
+      if (!fromSessionId) {
+        throw new Error('handoff_to_agent requires fromSessionId or active ctx.sessionId')
+      }
+      return engine.handoffToAgent({
+        runId: ctx.runId,
+        fromSessionId,
+        target: input.target,
+        reason: input.reason,
+        payload: input.payload,
+        crossAvatar: input.crossAvatar,
+        deliveryKey: input.deliveryKey,
+        autoStart: input.autoStart,
+      })
+    },
+  }
+
+  const harnessControlTool: HarnessTool<z.infer<typeof harnessControlSchema>> = {
+    name: 'harness_control',
+    description: 'Unified session/run control tool supporting list_runs, steer, interrupt, switch_model, stop_run, resume, and kill.',
+    inputSchema: harnessControlSchema,
+    readOnly: false,
+    async execute(input, ctx) {
+      if (input.action === 'list_runs') {
+        const runs = engine.store.listRuns({ owner: ctx.owner, limit: 20 })
+        return {
+          ok: true,
+          runs: runs.map((r) => ({
+            runId: r.runId,
+            title: r.title,
+            state: r.state,
+            outboxFrozen: r.outboxFrozen,
+            sessions: engine.store.listSessions({ runId: r.runId }),
+          })),
+        }
+      }
+      if (input.action === 'stop_run') {
+        if (ctx.isAgentTurn === true) {
+          throw new HarnessPolicyError('privilege_escalation', 'I4', 'Agent turns cannot call stop_run directly')
+        }
+        const runId = input.runId ?? ctx.runId
+        const stopped = await engine.stopRun(runId, input.reason ?? input.message ?? 'Stopped via harness_control')
+        return { ok: true, run: stopped.run, stoppedSessions: stopped.stoppedSessions }
+      }
+      const targetSessionId = input.sessionId ?? ctx.sessionId
+      if (!targetSessionId) {
+        throw new Error(`harness_control '${input.action}' requires sessionId`)
+      }
+      if (input.action === 'steer') {
+        if (!input.message) throw new Error('harness_control steer requires message')
+        assertControlAuthorization(engine, ctx, targetSessionId, 'steer')
+        const session = await engine.steerSession(targetSessionId, input.message, 'steer')
+        return { ok: true, session }
+      }
+      if (input.action === 'interrupt') {
+        assertControlAuthorization(engine, ctx, targetSessionId, 'interrupt')
+        const session = await engine.interruptSession(targetSessionId, input.reason ?? input.message ?? 'Interrupted')
+        return { ok: true, session }
+      }
+      if (input.action === 'resume') {
+        assertControlAuthorization(engine, ctx, targetSessionId, 'resume')
+        const session = await engine.resumeSession(targetSessionId, {
+          ...(input.prompt ? { prompt: input.prompt } : {}),
+        })
+        return { ok: true, session }
+      }
+      if (input.action === 'kill') {
+        assertControlAuthorization(engine, ctx, targetSessionId, 'kill')
+        const stopped = await engine.killSession(targetSessionId, {
+          reason: input.reason ?? input.message,
+          cascadeChildren: input.cascadeChildren,
+        })
+        return { ok: true, stoppedSessions: stopped }
+      }
+      if (!input.targetModel) throw new Error('harness_control switch_model requires targetModel')
+      assertControlAuthorization(engine, ctx, targetSessionId, 'switch_model')
+      const session = engine.switchModel({
+        sessionId: targetSessionId,
+        targetModel: input.targetModel,
+      })
+      return { ok: true, session }
+    },
+  }
+
   const tools: readonly HarnessTool[] = [
     defineAgent as HarnessTool,
     spawnTool as HarnessTool,
@@ -832,6 +1036,8 @@ export function createHarnessTools(
     runWorkflowTool as HarnessTool,
     queryKbTool as HarnessTool,
     createDraftTool as HarnessTool,
+    handoffToAgentTool as HarnessTool,
+    harnessControlTool as HarnessTool,
   ]
 
   const byName = new Map<string, HarnessTool>()
@@ -859,23 +1065,31 @@ export function createHarnessTools(
         source: 'agent',
         isAgentTurn: true,
       }
-      return tools.map((tool): HarnessLoopTool => {
-        const schemaObj = zodToJsonSchema(tool.inputSchema, {
-          name: tool.name,
-          $refStrategy: 'none',
-        }) as { definitions?: Record<string, Record<string, unknown>> } & Record<string, unknown>
-        const parameters = schemaObj.definitions?.[tool.name] ?? schemaObj
-        return {
-          name: tool.name,
-          description: tool.description,
-          parameters,
-          replay: resolveToolReplayPolicy(tool),
-          execute: async (params) => {
-            const parsed = tool.inputSchema.parse(params ?? {})
-            return tool.execute(parsed, agentTurnCtx)
-          },
-        }
-      })
+      const session = ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null
+      const allowedNames = engine.resolveSessionAllowedTools(
+        session,
+        tools.map((t) => t.name),
+        ctx.parentAllowedTools,
+      )
+      return tools
+        .filter((tool) => allowedNames.has(tool.name))
+        .map((tool): HarnessLoopTool => {
+          const schemaObj = zodToJsonSchema(tool.inputSchema, {
+            name: tool.name,
+            $refStrategy: 'none',
+          }) as { definitions?: Record<string, Record<string, unknown>> } & Record<string, unknown>
+          const parameters = schemaObj.definitions?.[tool.name] ?? schemaObj
+          return {
+            name: tool.name,
+            description: tool.description,
+            parameters,
+            replay: resolveToolReplayPolicy(tool),
+            execute: async (params) => {
+              const parsed = tool.inputSchema.parse(params ?? {})
+              return tool.execute(parsed, agentTurnCtx)
+            },
+          }
+        })
     },
   }
 }

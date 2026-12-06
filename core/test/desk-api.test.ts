@@ -14,6 +14,7 @@ import { formatRef, type Change, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
 import type { ChatModelPort } from '../model/aiu-gateway.ts'
 import type { UserSessionConnector } from '../ports.ts'
+import { signSessionToken } from '../security/session-token.ts'
 import { classifyReplyEvent, isImageOnlyReply } from '../storage/reply-waits.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
@@ -302,12 +303,14 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
       },
     }
 
+    const sessionSecret = 'desk-api-test-session-secret-0123456789'
     const engine = createEngine({
       connectors: {},
       capabilities: [],
       clock,
       dbPath: join(dir, 'prov.sqlite'),
       apiPort: 0,
+      security: { sessionTokenSecret: sessionSecret },
       personalAccess: { owner, token, canView: () => true },
       personalWorker: {
         owner,
@@ -323,22 +326,37 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
     const url = await engine.start()
     t.after(() => engine.stop())
 
-    // 1. Untrusted / agent_run / im_inferred / mcp_tool POST /api/memory MUST NOT write owner_memory directly!
+    const agentSessionTok = signSessionToken(
+      {
+        sessionId: 'sess_desk_mcp_1',
+        runId: 'run_desk_mcp_1',
+        owner,
+        maxSensitivity: 'normal',
+        allowedTools: ['manage_memory'],
+      },
+      sessionSecret,
+    )
+
+    // 1. Untrusted / agent_run / im_inferred / verified session-token POST /api/memory MUST NOT write owner_memory directly!
     const untrustedCases: Array<{
       label: string
       headers: Record<string, string>
+      useSessionToken?: boolean
       provenance?: { source?: 'owner_local' | 'owner_ui' | 'agent_run' | 'im_inferred' | 'mcp_tool' | 'system_observation', untrusted?: boolean }
     }> = [
       { label: 'body untrusted', headers: {}, provenance: { source: 'owner_local', untrusted: true } },
       { label: 'agent_run', headers: {}, provenance: { source: 'agent_run' } },
       { label: 'im_inferred', headers: {}, provenance: { source: 'im_inferred' } },
-      { label: 'mcp_tool header', headers: { 'X-AIU-Source': 'mcp_tool' } },
+      { label: 'session_token ignoring spoofed owner provenance', headers: { Authorization: `Bearer ${agentSessionTok}`, 'X-AIU-Source': 'owner_local' }, useSessionToken: true, provenance: { source: 'owner_local', untrusted: false } },
       { label: 'untrusted header overriding body', headers: { 'X-AIU-Untrusted': 'true' }, provenance: { source: 'owner_local', untrusted: false } },
     ]
     for (const caseSpec of untrustedCases) {
+      const authHeaders: Record<string, string> = caseSpec.useSessionToken
+        ? caseSpec.headers
+        : { 'X-AIU-Token': token, ...caseSpec.headers }
       const res = await request(`${url}/api/memory`, {
         method: 'POST',
-        headers: { 'X-AIU-Token': token, 'Content-Type': 'application/json', ...caseSpec.headers },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           section: 'soul',
           key: `inject_${caseSpec.label.replace(/\s+/g, '_')}`,

@@ -354,20 +354,70 @@ export function materializeIsolatedCodexHome(opts: {
   }
 }
 
+export const SHADOW_MEMORY_ENV_ALLOWLIST: readonly string[] = [
+  'PATH',
+  'HOME',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'TMPDIR',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_NOSYSTEM',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+]
+
+const SHADOW_MEMORY_ALLOWED_KEYS = new Set<string>(SHADOW_MEMORY_ENV_ALLOWLIST)
+
+const SHADOW_MEMORY_STRIPPED_KEY_PATTERNS: readonly RegExp[] = [
+  /^AIU_CORE_TOKEN$/i,
+  /^AIU_GATEWAY_/i,
+  /^OPENAI_API_KEY$/i,
+  /^ANTHROPIC_API_KEY$/i,
+  /^SSH_AUTH_SOCK$/i,
+  /^X_AIU_TOKEN$/i,
+  /^AIU_API_TOKEN$/i,
+  /^AIU_VAULT_/i,
+  /^VAULT_/i,
+  /^SUPERAGENT_VAULT_/i,
+  /^KEYCHAIN_/i,
+  /^FEISHU_.*(?:SECRET|TOKEN|KEY|COOKIE)/i,
+  /^LARK_.*(?:SECRET|TOKEN|KEY|COOKIE)/i,
+  /^TENANT_ACCESS_TOKEN$/i,
+  /^USER_ACCESS_TOKEN$/i,
+  /^APP_SECRET$/i,
+  /^AIU_PRIVATE_BRAIN/i,
+  /^GITHUB_TOKEN$/i,
+  /^GH_TOKEN$/i,
+  /^AWS_/i,
+]
+
 export function buildSanitizedEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   overrides: Readonly<Record<string, string | undefined>> = {},
 ): Record<string, string> {
-  const out: Record<string, string> = {}
+  const out: Record<string, string> = {
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
   for (const [k, v] of Object.entries(baseEnv)) {
-    if (typeof v === 'string') {
-      out[k] = v
-    }
+    if (typeof v !== 'string') continue
+    if (!SHADOW_MEMORY_ALLOWED_KEYS.has(k)) continue
+    if (SHADOW_MEMORY_STRIPPED_KEY_PATTERNS.some((re) => re.test(k))) continue
+    if (/(?:^|[/\\])private-brain(?:[/\\]|$)/i.test(v)) continue
+    out[k] = v
   }
   for (const [k, v] of Object.entries(overrides)) {
     if (v === undefined) {
       delete out[k]
     } else {
+      if (SHADOW_MEMORY_STRIPPED_KEY_PATTERNS.some((re) => re.test(k))) {
+        continue
+      }
+      if (/(?:^|[/\\])private-brain(?:[/\\]|$)/i.test(v)) {
+        continue
+      }
       out[k] = v
     }
   }

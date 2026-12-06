@@ -3,8 +3,21 @@ import assert from 'node:assert/strict'
 import type { Runner } from '../adapters/commands.ts'
 import { changeSchema, formatRef, plainText, type Change, type Ref } from '../domain.ts'
 import type { Gap } from '../ports.ts'
-import { createFeishuCliTransport, FeishuCliSource, type FeishuCliTransport } from '../connectors/feishu-cli/connector.ts'
-import { computeAtMeCoverageDiff, messageFingerprint, reconcileCrossSpace, type StreamAliasMap } from '../connectors/feishu-cli/dedupe.ts'
+import { buildFeishuRuntimeConnectors, createFeishuCliTransport, FeishuCliSource, type FeishuCliTransport } from '../connectors/feishu-cli/connector.ts'
+import {
+  buildBidirectionalStreamAliases,
+  computeAtMeCoverageDiff,
+  fingerprintStreamCandidates,
+  messageFingerprint,
+  reconcileBeforeIngest,
+  reconcileCrossSpace,
+  resolveBidirectionalStreamAlias,
+  streamAliasFingerprint,
+  type StreamAliasMap,
+} from '../connectors/feishu-cli/dedupe.ts'
+import type { FeedClient } from '../connectors/feishu/connector.ts'
+import { PositionHistory } from '../connectors/feishu/history.ts'
+import { createLazyLarkxReadConnector } from '../connectors/feishu/live.ts'
 import { normalizeOfficialMessage, officialMessageSchema, type OfficialMessage } from '../connectors/feishu-cli/normalize.ts'
 import { runReadConnectorContract } from './connector-contract.ts'
 
@@ -604,5 +617,219 @@ describe('reconcileCrossSpace and computeAtMeCoverageDiff', () => {
     })
     assert.throws(() => computeAtMeCoverageDiff(-1, 2, window), RangeError)
     assert.throws(() => computeAtMeCoverageDiff(1, 2, { from: window.to, to: window.from }), RangeError)
+  })
+})
+
+describe('M0-C connector poll metadata, bidirectional dedupe, lazy larkx forwarding, and PositionHistory O(Δ) cursor', () => {
+  it('declares poll deliveryMode, 60s pollIntervalMs, and 14d initialHistoryMs on FeishuCliSource and lazy connector', () => {
+    const transport: FeishuCliTransport = {
+      async status() {
+        return { appId, openId: ownerOpenId, grantedAt: '2026-12-03T00:00:00.000Z', available: true }
+      },
+      async listChats() { return { items: [] } },
+      async exactHistory() { return { items: [] } },
+    }
+    const expected14dMs = 14 * 24 * 60 * 60 * 1000
+    const eager = new FeishuCliSource({ tenant, profile: 'default', appId, openId: ownerOpenId }, transport)
+    assert.equal(eager.deliveryMode, 'poll')
+    assert.equal(eager.pollIntervalMs, 60_000)
+    assert.equal(eager.initialHistoryMs, expected14dMs)
+
+    const built = buildFeishuRuntimeConnectors({ tenant, profile: 'default', transport })
+    const lazy = built['feishu-cli']!
+    assert.equal(lazy.deliveryMode, 'poll')
+    assert.equal(lazy.pollIntervalMs, 60_000)
+    assert.equal(lazy.initialHistoryMs, expected14dMs)
+  })
+
+  it('supports bidirectional stream alias fingerprinting (numeric_id <-> oc_id) and reconcileBeforeIngest', () => {
+    const canonicalRef = ref('conversation', roomNumericA)
+    const officialRef = ref('conversation', roomOcA)
+    const unmappedRef = ref('conversation', roomOcB)
+    const aliases: StreamAliasMap = new Map([[officialRef, canonicalRef]])
+
+    const bidir = buildBidirectionalStreamAliases(aliases)
+    assert.equal(bidir.ocToNumeric.get(officialRef), canonicalRef)
+    assert.equal(bidir.numericToOc.get(canonicalRef), officialRef)
+
+    assert.deepEqual(resolveBidirectionalStreamAlias(officialRef, aliases), {
+      canonicalStream: canonicalRef,
+      pairedStream: canonicalRef,
+      direction: 'oc_to_numeric',
+    })
+    assert.deepEqual(resolveBidirectionalStreamAlias(canonicalRef, aliases), {
+      canonicalStream: canonicalRef,
+      pairedStream: officialRef,
+      direction: 'numeric_to_oc',
+    })
+
+    const fpOfficial = streamAliasFingerprint(officialRef, aliases)
+    const fpNumeric = streamAliasFingerprint(canonicalRef, aliases)
+    assert.equal(fpOfficial.fingerprint, fpNumeric.fingerprint)
+    assert.equal(fpOfficial.canonicalStream, canonicalRef)
+
+    const nativeMsg: Change = {
+      id: ref('message', '700101'),
+      kind: 'message.created',
+      stream: canonicalRef,
+      author: ref('participant', '9001'),
+      occurredAt: '2026-12-03T06:00:10.000Z',
+      isSelf: false,
+      authorKind: 'human',
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '发布窗口已确认' }] }] },
+    }
+    const matchingOfficial: Change = {
+      id: ref('message', 'om_101'),
+      kind: 'message.created',
+      stream: officialRef,
+      author: ref('participant', 'ou_sender'),
+      occurredAt: '2026-12-03T06:00:10.750Z',
+      isSelf: false,
+      authorKind: 'human',
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '发布窗口已确认' }] }] },
+    }
+    const uniqueOfficial: Change = {
+      ...matchingOfficial,
+      id: ref('message', 'om_102'),
+      occurredAt: '2026-12-03T06:01:00.000Z',
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '新的后续消息' }] }] },
+    }
+    const unmappedOfficial: Change = {
+      ...uniqueOfficial,
+      id: ref('message', 'om_103'),
+      stream: unmappedRef,
+    }
+
+    const candidates = fingerprintStreamCandidates([nativeMsg], [matchingOfficial, uniqueOfficial, unmappedOfficial])
+    assert.deepEqual(candidates.map(c => ({ officialStream: c.officialStream, numericStream: c.numericStream, matchedFingerprints: c.matchedFingerprints })), [
+      { officialStream: officialRef, numericStream: canonicalRef, matchedFingerprints: 1 },
+    ])
+
+    const pre = reconcileBeforeIngest([nativeMsg], [matchingOfficial, uniqueOfficial, unmappedOfficial], aliases)
+    assert.equal(pre.skippedDuplicates.length, 1)
+    assert.equal(pre.skippedDuplicates[0]?.officialId, matchingOfficial.id)
+    assert.deepEqual(pre.toIngest.map(x => ({ id: x.change.id, canonicalStream: x.canonicalStream })), [
+      { id: uniqueOfficial.id, canonicalStream: canonicalRef },
+      { id: unmappedOfficial.id, canonicalStream: unmappedRef },
+    ])
+  })
+
+  it('forwards confirmMessages, historyHead, and verifyHistoryWindow on createLazyLarkxReadConnector and fails closed on revoke', async () => {
+    const ownerNum = '111111'
+    const roomNum = '222222'
+    const baseSec = 2_000_000_000
+    const rows = [1, 2, 3].map(pos => ({
+      msg_id: String(500000 + pos),
+      chat_id: roomNum,
+      from_id: ownerNum,
+      position: pos,
+      msg_type_name: 'TEXT',
+      content: `msg-${pos}`,
+      scope: '',
+      anchor: '',
+      create_time: baseSec + pos,
+    }))
+    const client: FeedClient = {
+      async me() { return { account: 'work', region: 'feishu', hasLogin: true, userId: ownerNum } },
+      async chats() { return [{ chatId: roomNum, name: 'Test Room', type: 2, lastPosition: 3 }] },
+      async history(chat, { start, count = 1 } = {}) {
+        const list = rows.filter(r => r.chat_id === chat)
+        return start === undefined ? list.slice(-count) : list.filter(r => r.position >= start && r.position < start + count)
+      },
+      async messages() { return [] },
+      async *listen() {},
+    }
+    const lazy = createLazyLarkxReadConnector({
+      tenant,
+      account: 'work',
+      home: '/unused',
+      python: '/unused',
+      region: 'feishu',
+      userId: ownerNum,
+      roomIds: [roomNum],
+      client,
+      lease: () => () => {},
+    })
+
+    const me = await lazy.me()
+    const streamRef = ref('conversation', roomNum)
+    const head = await lazy.historyHead?.(streamRef, me.owner, me.grantVersion)
+    assert.equal(head, 3)
+
+    const verifiedWindow = await lazy.verifyHistoryWindow?.(streamRef, me.owner, me.grantVersion, 1, 3, () => true)
+    assert.equal(verifiedWindow, true)
+
+    const page = await lazy.backfill(
+      streamRef,
+      new Date((baseSec + 1) * 1000).toISOString(),
+      new Date((baseSec + 3) * 1000).toISOString(),
+    )
+    assert.equal(page.items.length, 3)
+    const confirmed = await lazy.confirmMessages?.(me.owner, page.items)
+    assert.equal(confirmed?.size, 3)
+
+    await lazy.revoke()
+    assert.equal(await lazy.historyHead?.(streamRef, me.owner, me.grantVersion), null)
+    assert.equal(await lazy.verifyHistoryWindow?.(streamRef, me.owner, me.grantVersion, 1, 3, () => true), false)
+    assert.equal((await lazy.confirmMessages?.(me.owner, page.items))?.size, 0)
+  })
+
+  it('tracks per-stream last_position in PositionHistory for O(Δ) incremental backfill', async () => {
+    const baseSec = 2_000_000_000
+    const room = '222222'
+    const rows = Array.from({ length: 25 }, (_, i) => ({
+      msg_id: String(600001 + i),
+      chat_id: room,
+      from_id: '333333',
+      position: i + 1,
+      msg_type_name: 'TEXT',
+      content: `row-${i + 1}`,
+      scope: '',
+      anchor: '',
+      create_time: baseSec + i + 1,
+    }))
+    const requestedStarts: number[] = []
+    const history = new PositionHistory({
+      async history(_chat, range) {
+        if (range.start === undefined) return rows.slice(-range.count)
+        requestedStarts.push(range.start)
+        return rows.filter(r => r.position >= range.start! && r.position < range.start! + range.count)
+      },
+      async messages() {
+        return rows.slice(0, 10).map(r => ({ ...r, position: 0 }))
+      },
+    }, { tenant, ownerId: '111111' }, 10, 5)
+
+    const t0 = new Date((baseSec + 1) * 1000).toISOString()
+    const t1 = new Date((baseSec + 25) * 1000).toISOString()
+    let pageToken: string | undefined
+    const firstItems: Change[] = []
+    do {
+      const page = await history.read(room, t0, t1, 'grant-1', pageToken)
+      assert.deepEqual(page.gaps, [])
+      firstItems.push(...page.items)
+      pageToken = page.next
+    } while (pageToken)
+    assert.equal(firstItems.length, 25)
+    assert.deepEqual(requestedStarts, [1, 11, 21])
+    assert.equal(history.lastPosition(room), 25)
+
+    // Append 2 new messages and perform incremental forward backfill
+    rows.push(
+      { msg_id: '600026', chat_id: room, from_id: '333333', position: 26, msg_type_name: 'TEXT', content: 'row-26', scope: '', anchor: '', create_time: baseSec + 26 },
+      { msg_id: '600027', chat_id: room, from_id: '333333', position: 27, msg_type_name: 'TEXT', content: 'row-27', scope: '', anchor: '', create_time: baseSec + 27 },
+    )
+    requestedStarts.length = 0
+    const t2 = new Date((baseSec + 27) * 1000).toISOString()
+    const incPage = await history.read(room, new Date((baseSec + 20) * 1000).toISOString(), t2, 'grant-1')
+    assert.deepEqual(incPage.gaps, [])
+    assert.deepEqual(requestedStarts, [20])
+    assert.equal(incPage.next, undefined)
+    assert.equal(history.lastPosition(room), 27)
+    assert.ok(incPage.items.some(i => i.id === ref('message', '600026')))
+    assert.ok(incPage.items.some(i => i.id === ref('message', '600027')))
+
+    history.clear()
+    assert.equal(history.lastPosition(room), undefined)
   })
 })

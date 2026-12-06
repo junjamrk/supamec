@@ -1,10 +1,13 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
   AsyncEventQueue,
   terminateProcessGroup,
   type RuntimeAdapter,
+  type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeProbeInput,
   type RuntimeProbeResult,
@@ -44,6 +47,8 @@ interface ClaudeSessionState {
   stdoutBuf: string
   stdoutDecoder: StringDecoder
   toolNamesById: Map<string, string>
+  tempDir?: string
+  timeoutTimer?: NodeJS.Timeout
   startedEmitted: boolean
   completedEmitted: boolean
   aborted: boolean
@@ -65,6 +70,19 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
     this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
     this.probeRunner = opts.probeRunner
+  }
+
+  capabilities(): RuntimeCapabilities {
+    return {
+      supportsHotModelSwitch: false,
+      supportsNativeFork: true,
+      supportedWorkspacePermissions: ['read_only', 'accept_edits', 'ask'],
+      defaultSandboxTier: 'seatbelt_ro',
+      supportedSandboxTiers: ['seatbelt_ro', 'seatbelt_rw'],
+      supportsStreaming: true,
+      supportsSteer: true,
+      supportsPendingOnIdleModelSwitch: false,
+    }
   }
 
   async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
@@ -112,44 +130,66 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
   }
 
   async start(input: RuntimeStartInput): Promise<RuntimeSessionHandle> {
-    const spec = buildClaudeSandboxSpec({
-      command: input.command ?? this.defaultCommand,
-      cwd: input.worktreePath ?? input.cwd,
-      sandboxTier: input.sandboxTier,
-      workBrainDir: input.workBrainDir,
-      homeDir: input.homeDir,
-      model: input.model,
-      nativeSessionId: input.nativeSessionId,
-      systemPrompt: input.systemPrompt,
-      maxSensitivity: input.maxSensitivity,
-      extraReadAllowlist: input.extraReadAllowlist,
-      extraArgs: [...(input.commandArgs ?? []), ...(input.extraArgs ?? [])],
-      envAllowlist: input.envAllowlist,
-      baseEnv: input.baseEnv,
-    })
+    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-claude-'))
+    const sessionHomeDir = input.isolatedHomeDir ? resolve(input.isolatedHomeDir) : join(tempDir, 'home')
+    const sessionTmpDir = input.sessionTmpDir ? resolve(input.sessionTmpDir) : join(tempDir, 'tmp')
+    mkdirSync(sessionHomeDir, { recursive: true, mode: 0o700 })
+    mkdirSync(sessionTmpDir, { recursive: true, mode: 0o700 })
 
-    if (!input.skipCanary) {
-      await assertDeterministicCanaryProbe({
-        runtimeId: 'claude',
+    let spec: ReturnType<typeof buildClaudeSandboxSpec>
+    try {
+      spec = buildClaudeSandboxSpec({
+        command: input.command ?? this.defaultCommand,
+        cwd: input.worktreePath ?? input.cwd,
         sandboxTier: input.sandboxTier,
-        command: spec.command,
-        cwd: input.cwd,
         workBrainDir: input.workBrainDir,
         homeDir: input.homeDir,
-        env: input.baseEnv,
-        runner: this.probeRunner,
-        binaryResolver: this.binaryResolver,
+        isolatedHomeDir: sessionHomeDir,
+        sessionTmpDir,
+        udsProxySocketPath: input.udsProxySocketPath,
+        workspacePermission: input.workspacePermission,
+        model: input.model,
+        nativeSessionId: input.nativeSessionId,
+        systemPrompt: input.systemPrompt,
+        maxSensitivity: input.maxSensitivity,
+        extraReadAllowlist: input.extraReadAllowlist,
+        extraArgs: [...(input.commandArgs ?? []), ...(input.extraArgs ?? [])],
+        envAllowlist: input.envAllowlist,
+        baseEnv: input.baseEnv,
       })
+
+      if (!input.skipCanary) {
+        await assertDeterministicCanaryProbe({
+          runtimeId: 'claude',
+          sandboxTier: input.sandboxTier,
+          command: spec.command,
+          cwd: input.cwd,
+          workBrainDir: input.workBrainDir,
+          homeDir: input.homeDir,
+          env: input.baseEnv,
+          runner: this.probeRunner,
+          binaryResolver: this.binaryResolver,
+        })
+      }
+    } catch (err) {
+      rmSync(tempDir, { recursive: true, force: true })
+      throw err
     }
 
     // Never wrap Claude inside srt / sandbox-exec! Launch Claude binary directly with native flags & permissions.deny.
     const cwd = resolve(input.worktreePath ?? input.cwd)
-    const child = this.spawnFn(spec.command, spec.args, {
-      cwd,
-      env: spec.env,
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    let child: ChildProcess
+    try {
+      child = this.spawnFn(spec.command, spec.args, {
+        cwd,
+        env: spec.env,
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      rmSync(tempDir, { recursive: true, force: true })
+      throw err
+    }
 
     const pid = child.pid
     const pgid = pid
@@ -172,6 +212,7 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
       stdoutBuf: '',
       stdoutDecoder: new StringDecoder('utf8'),
       toolNamesById: new Map(),
+      tempDir,
       startedEmitted: false,
       completedEmitted: false,
       aborted: false,
@@ -226,6 +267,14 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
     })
 
     child.on('close', (code, signal) => {
+      if (state.timeoutTimer) {
+        clearTimeout(state.timeoutTimer)
+        state.timeoutTimer = undefined
+      }
+      if (state.tempDir) {
+        rmSync(state.tempDir, { recursive: true, force: true })
+        state.tempDir = undefined
+      }
       if (!state.exitedEmitted) {
         state.exitedEmitted = true
         state.queue.push({
@@ -252,6 +301,25 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
       pgid,
       nativeSessionId: handle.nativeSessionId,
     })
+
+    if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+      const timeoutMs = input.timeoutMs
+      state.timeoutTimer = setTimeout(() => {
+        if (state.aborted || state.disposed) return
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          code: 'timeout',
+          message: `Claude session timed out after ${timeoutMs}ms`,
+          fatal: true,
+        })
+        void this.abort(handle, `timeout:${timeoutMs}ms`)
+      }, timeoutMs)
+      state.timeoutTimer.unref?.()
+    }
 
     this.writeStreamJsonUserMessage(state, input.prompt)
 
@@ -294,6 +362,10 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.aborted || state.disposed) return
     state.aborted = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
 
     state.queue.push({
       type: 'aborted',
@@ -316,6 +388,10 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state) return
     state.disposed = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
     this.sessions.delete(handle.sessionId)
     try {
       state.child.stdin?.end()
@@ -323,6 +399,10 @@ export class ClaudeRuntimeAdapter implements RuntimeAdapter {
       // ignore
     }
     await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 200 })
+    if (state.tempDir) {
+      rmSync(state.tempDir, { recursive: true, force: true })
+      state.tempDir = undefined
+    }
     state.queue.close()
   }
 

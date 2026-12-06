@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -7,6 +7,7 @@ import {
   AsyncEventQueue,
   terminateProcessGroup,
   type RuntimeAdapter,
+  type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeProbeInput,
   type RuntimeProbeResult,
@@ -48,6 +49,7 @@ interface PtySessionState {
   stderrDecoder: StringDecoder
   outputBuf: string
   tempDir: string
+  timeoutTimer?: NodeJS.Timeout
   aborted: boolean
   disposed: boolean
   exitedEmitted: boolean
@@ -69,6 +71,19 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
     this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
     this.probeRunner = opts.probeRunner
+  }
+
+  capabilities(): RuntimeCapabilities {
+    return {
+      supportsHotModelSwitch: false,
+      supportsNativeFork: false,
+      supportedWorkspacePermissions: ['read_only', 'accept_edits', 'ask'],
+      defaultSandboxTier: 'srt',
+      supportedSandboxTiers: ['srt'],
+      supportsStreaming: true,
+      supportsSteer: true,
+      supportsPendingOnIdleModelSwitch: false,
+    }
   }
 
   async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
@@ -126,38 +141,53 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
     }
 
     const cwd = resolve(input.worktreePath ?? input.cwd)
+    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-pty-srt-'))
+    const sessionHomeDir = input.isolatedHomeDir ? resolve(input.isolatedHomeDir) : join(tempDir, 'home')
+    const sessionTmpDir = input.sessionTmpDir ? resolve(input.sessionTmpDir) : join(tempDir, 'tmp')
+    mkdirSync(sessionHomeDir, { recursive: true, mode: 0o700 })
+    mkdirSync(sessionTmpDir, { recursive: true, mode: 0o700 })
 
-    // Always fail-closed if srt is absent on PATH
-    const srtSpec = buildSrtSandboxSpec({
-      cwd,
-      homeDir: input.homeDir,
-      workBrainDir: input.workBrainDir,
-      extraReadAllowlist: input.extraReadAllowlist,
-      allowWrite: false,
-      maxSensitivity: input.maxSensitivity,
-      runtimeId: this.id,
-      envAllowlist: input.envAllowlist,
-      baseEnv: input.baseEnv,
-      binaryResolver: this.binaryResolver,
-    })
-
-    if (!input.skipCanary) {
-      await assertDeterministicCanaryProbe({
-        runtimeId: this.id,
-        sandboxTier: 'srt',
+    let srtSpec: ReturnType<typeof buildSrtSandboxSpec>
+    try {
+      // Always fail-closed if srt is absent on PATH
+      srtSpec = buildSrtSandboxSpec({
         cwd,
-        workBrainDir: input.workBrainDir,
         homeDir: input.homeDir,
-        env: input.baseEnv,
-        runner: this.probeRunner,
+        workBrainDir: input.workBrainDir,
+        extraReadAllowlist: input.extraReadAllowlist,
+        allowWrite: input.workspacePermission === 'accept_edits',
+        sandboxTier: 'srt',
+        workspacePermission: input.workspacePermission,
+        isolatedHomeDir: sessionHomeDir,
+        sessionTmpDir,
+        udsProxySocketPath: input.udsProxySocketPath,
+        maxSensitivity: input.maxSensitivity,
+        runtimeId: this.id,
+        envAllowlist: input.envAllowlist,
+        baseEnv: input.baseEnv,
         binaryResolver: this.binaryResolver,
       })
+
+      if (!input.skipCanary) {
+        await assertDeterministicCanaryProbe({
+          runtimeId: this.id,
+          sandboxTier: 'srt',
+          cwd,
+          workBrainDir: input.workBrainDir,
+          homeDir: input.homeDir,
+          env: input.baseEnv,
+          runner: this.probeRunner,
+          binaryResolver: this.binaryResolver,
+        })
+      }
+    } catch (err) {
+      rmSync(tempDir, { recursive: true, force: true })
+      throw err
     }
 
     const targetCommand = input.command ?? this.defaultCommand
     const targetArgs = [...this.defaultArgs, ...(input.commandArgs ?? []), ...(input.extraArgs ?? [])]
 
-    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-pty-srt-'))
     const settingsPath = join(tempDir, 'srt-settings.json')
     writeFileSync(settingsPath, srtSpec.settingsJson, { encoding: 'utf8', mode: 0o600 })
 
@@ -252,6 +282,10 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
     })
 
     child.on('close', (code, signal) => {
+      if (state.timeoutTimer) {
+        clearTimeout(state.timeoutTimer)
+        state.timeoutTimer = undefined
+      }
       rmSync(state.tempDir, { recursive: true, force: true })
       if (!state.aborted && !state.disposed && code === 0) {
         state.queue.push({
@@ -300,6 +334,25 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
       pgid,
       nativeSessionId,
     })
+
+    if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+      const timeoutMs = input.timeoutMs
+      state.timeoutTimer = setTimeout(() => {
+        if (state.aborted || state.disposed) return
+        state.queue.push({
+          type: 'error',
+          sessionId: handle.sessionId,
+          runId: handle.runId,
+          runtimeId: this.id,
+          ts: new Date().toISOString(),
+          code: 'timeout',
+          message: `PTY session timed out after ${timeoutMs}ms`,
+          fatal: true,
+        })
+        void this.abort(handle, `timeout:${timeoutMs}ms`)
+      }, timeoutMs)
+      state.timeoutTimer.unref?.()
+    }
 
     if (input.prompt) {
       const stdin = child.stdin
@@ -351,6 +404,10 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.aborted || state.disposed) return
     state.aborted = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
 
     state.queue.push({
       type: 'aborted',
@@ -373,6 +430,10 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(handle.sessionId)
     if (!state) return
     state.disposed = true
+    if (state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer)
+      state.timeoutTimer = undefined
+    }
     this.sessions.delete(handle.sessionId)
     try {
       state.child.stdin?.end()

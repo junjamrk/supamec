@@ -127,6 +127,46 @@ export function createLazyLarkxReadConnector(settings: LarkxRuntimeSettings): Us
     async backfill(ref: Ref, from: string, to: string, page?: string) {
       return (await ensureInner()).backfill(ref, from, to, page)
     },
+    async historyHead(stream: Ref, sessionOwner: Ref, grantVersion: string): Promise<number | null> {
+      if (revoked) return null
+      try {
+        const conn = await ensureInner()
+        return typeof conn.historyHead === 'function'
+          ? await conn.historyHead(stream, sessionOwner, grantVersion)
+          : null
+      } catch {
+        return null
+      }
+    },
+    async verifyHistoryWindow(
+      stream: Ref,
+      owner: Ref,
+      version: string,
+      first: number,
+      last: number,
+      matches: (row: Change) => boolean,
+    ): Promise<boolean> {
+      if (revoked) return false
+      try {
+        const conn = await ensureInner()
+        return typeof conn.verifyHistoryWindow === 'function'
+          ? await conn.verifyHistoryWindow(stream, owner, version, first, last, matches)
+          : false
+      } catch {
+        return false
+      }
+    },
+    async confirmMessages(expectedOwner: Ref, rows: readonly Change[]): Promise<Set<Ref>> {
+      if (revoked) return new Set()
+      try {
+        const conn = await ensureInner()
+        return typeof conn.confirmMessages === 'function'
+          ? await conn.confirmMessages(expectedOwner, rows)
+          : new Set()
+      } catch {
+        return new Set()
+      }
+    },
     async *watch(cursor?: string, signal?: AbortSignal): AsyncGenerator<Change> {
       if (revoked || signal?.aborted) return
       let conn: FeishuReadConnector

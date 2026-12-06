@@ -3,7 +3,7 @@ import { zodToJsonSchema } from 'zod-to-json-schema'
 import { freshnessOf, type Capabilities } from '../capabilities.ts'
 import type { Clock } from '../clock.ts'
 import { buildFunnelView } from '../derive/funnel.ts'
-import { messageRefSchema, participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
+import { messageRefSchema, participantRefSchema, plainText, sendModes, streamSchema, type Change, type Ref } from '../domain.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import { isDreamConsolidationAllowed } from '../knowledge/dream.ts'
@@ -11,19 +11,24 @@ import type { HarnessEngine } from '../harness/engine.ts'
 import {
   isExternalCliRuntime,
   isSensitivityPermitted,
+  providerCeilingSchema,
+  sandboxTierSchema,
   sensitivityFromTaintTags,
+  workspaceModeSchema,
+  type AgentSpec,
   type ToolReplayPolicy,
 } from '../harness/schema.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import {
   extractMemoryTrustTags,
+  normalizeTrustTag,
   TRUST_TAGS,
   type MemoryCitation,
   type MemoryCitationLike,
   type TrustTag,
 } from '../knowledge/trust.ts'
 import type { ToolDefinitionSpec } from '../model/aiu-gateway.ts'
-import type { OutboundGate } from '../outbound/gate.ts'
+import type { CreateDraftInput, OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import type { PersonalLedger } from '../personal-ledger.ts'
 import type { Store } from '../storage/store.ts'
@@ -45,6 +50,118 @@ export interface McpShapeTool<I = unknown, O = unknown> {
   execute(input: I, ctx: ChiefToolContext): Promise<O> | O
 }
 
+export interface MemoryRouterHitLike {
+  readonly brain?: 'work' | 'private'
+  readonly slug?: string
+  readonly title?: string
+  readonly section?: string
+  readonly sectionTitle?: string
+  readonly sectionContent?: string
+  readonly excerpt?: string
+  readonly content?: string
+  readonly score?: number
+  readonly lexicalScore?: number
+  readonly trustTag?: TrustTag | string
+  readonly sensitivity?: SensitivityLevel
+  readonly sourceRef?: string
+  readonly bodyHash?: string
+  readonly pageSha?: string
+  readonly commitSha?: string
+  readonly claimId?: string
+  readonly revision?: string | number
+  readonly wikilinks?: readonly string[]
+}
+
+export interface MemoryRouterClaimLike {
+  readonly claimId: string
+  readonly brain?: 'work' | 'private'
+  readonly subjectId?: string
+  readonly predicate?: string
+  readonly value?: unknown
+  readonly trustTag?: TrustTag | string
+  readonly sensitivity?: SensitivityLevel
+  readonly sourceRef?: string
+  readonly tRecordedAt?: string
+}
+
+export type MemoryRouterClaimEntry = MemoryRouterClaimLike | { readonly claim: MemoryRouterClaimLike; readonly score?: number }
+
+export interface MemoryRouterRetrieveLike {
+  readonly brainsQueried?: readonly ('work' | 'private')[]
+  readonly hits?: readonly MemoryRouterHitLike[]
+  readonly sections?: readonly MemoryRouterHitLike[]
+  readonly claims?: readonly MemoryRouterClaimEntry[]
+  readonly promptText?: string
+  readonly contextText?: string
+}
+
+export interface MemoryRouterPort {
+  retrieve?(input: {
+    query: string
+    owner: string
+    caller?: 'owner' | 'external'
+    maxSensitivity?: SensitivityLevel
+    brains?: readonly ('work' | 'private')[]
+    limit?: number
+  }): Promise<MemoryRouterRetrieveLike>
+  search?(input: {
+    query: string
+    owner?: string
+    caller?: 'owner' | 'external'
+    maxSensitivity?: SensitivityLevel
+    brains?: readonly ('work' | 'private')[]
+    limit?: number
+  }): Promise<{
+    brainsQueried?: readonly ('work' | 'private')[]
+    hits: readonly MemoryRouterHitLike[]
+  }>
+  assemblePromptContext?(input: {
+    query: string
+    owner: string
+    caller?: 'owner' | 'external'
+    maxSensitivity?: SensitivityLevel
+    limit?: number
+  }): Promise<{
+    text?: string
+    prompt?: string
+    promptText?: string
+    citations?: readonly MemoryRouterHitLike[]
+    claims?: readonly MemoryRouterClaimEntry[]
+    retrieval?: MemoryRouterRetrieveLike
+  }>
+}
+
+export interface AgentSpecSyncPort {
+  syncFromDisk?(): Promise<unknown> | unknown
+  syncAll?(): unknown
+  syncDbToFile?(specId: string): unknown
+  deleteSpec?(specId: string, opts?: { soft?: boolean; nowMs?: number }): boolean
+  writeSpecToDisk?(spec: AgentSpec): Promise<unknown> | unknown
+  deleteSpecFromDisk?(specId: string): Promise<unknown> | unknown
+  listSpecs?(owner: string): readonly AgentSpec[] | Promise<readonly AgentSpec[]>
+}
+
+export interface SkillEntryLike {
+  readonly name: string
+  readonly description?: string
+  readonly layer?: string
+  readonly path?: string
+  readonly content?: string
+}
+
+export interface SkillLoaderPort {
+  listSkills?(): readonly SkillEntryLike[] | Promise<readonly SkillEntryLike[]>
+  formatSkillIndexPrompt?(filterNames?: readonly string[]): string
+  readSkill?(name: string): Promise<SkillEntryLike | string | null> | SkillEntryLike | string | null
+  getSkill?(name: string): Promise<SkillEntryLike | string | null> | SkillEntryLike | string | null
+}
+
+export interface ChiefKnowledgeCitation {
+  readonly knowledgeRevision?: string
+  readonly claimRevision?: string
+  readonly kbPageSha?: string
+}
+
 export interface ChiefToolContext {
   readonly owner: string
   readonly store: Store
@@ -61,11 +178,21 @@ export interface ChiefToolContext {
   readonly entitySensitivity?: (entityKey: string) => SensitivityLevel
   readonly excludedStreams?: () => readonly Ref[]
   readonly dualBrain?: DualBrainKB
+  readonly memoryRouter?: MemoryRouterPort
   readonly dreamEngine?: DreamEngine
   readonly harness?: HarnessEngine
   readonly harnessTools?: HarnessToolset
+  readonly agentSpecSync?: AgentSpecSyncPort
+  readonly skillLoader?: SkillLoaderPort
+  readonly mcpClientHub?: { toChiefTools(): readonly McpShapeTool[] }
   readonly memoryCitations?: readonly MemoryCitationLike[]
   readonly onMemoryCitation?: (citation: MemoryCitation) => void
+  readonly onKnowledgeRef?: (ref: ChiefKnowledgeCitation) => void
+  readonly getCitedKnowledgeRefs?: () => {
+    knowledgeRevisions: readonly string[]
+    claimRevisions: readonly string[]
+    kbPageShas: readonly string[]
+  }
   readonly onTaintObserved?: (sensitivity: SensitivityLevel, tags?: readonly string[]) => void
   readonly getTurnTaint?: () => { maxSensitivity: SensitivityLevel; taintTags: readonly string[] }
   readonly getCitedMemoryTrustTags?: () => readonly TrustTag[]
@@ -234,6 +361,9 @@ const createDraftSchema = z.object({
   ownerHasSentToTarget: z.boolean().optional().describe('本人是否曾向该私聊对象发过消息'),
   ownerHasPostedInTarget: z.boolean().optional().describe('本人是否曾在该群发过消息'),
   memoryTrustTags: z.array(z.enum(TRUST_TAGS)).optional().describe('本草稿引用的记忆可信标签（用于 Loophole 5 安全降级）'),
+  knowledgeRevisions: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的 KB/知识修订版本列表'),
+  claimRevisions: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的结构化 claim 修订列表'),
+  kbPageShas: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的 KB 页面 SHA 列表'),
 }).strict()
 
 export function createChiefTools(): readonly McpShapeTool[] {
@@ -608,23 +738,63 @@ export function createChiefTools(): readonly McpShapeTool[] {
         ...extractMemoryTrustTags(ctx.memoryCitations ?? []),
         ...(ctx.getCitedMemoryTrustTags?.() ?? []),
       ])
+      const citedRefs = ctx.getCitedKnowledgeRefs?.()
+      const knowledgeRevisionsSet = new Set<string>([
+        ...(input.knowledgeRevisions ?? []),
+        ...(citedRefs?.knowledgeRevisions ?? []),
+      ])
+      const claimRevisionsSet = new Set<string>([
+        ...(input.claimRevisions ?? []),
+        ...(citedRefs?.claimRevisions ?? []),
+      ])
+      const kbPageShasSet = new Set<string>([
+        ...(input.kbPageShas ?? []),
+        ...(citedRefs?.kbPageShas ?? []),
+      ])
+
+      const caller = ctx.origin === 'owner_local' && ctx.maxSensitivity !== 'normal' ? 'owner' : 'external'
+      const recordDualBrainPageRevision = (brain: 'work' | 'private', slug: string) => {
+        if (!ctx.dualBrain) return
+        if (caller === 'external' && brain === 'private') return
+        const page = ctx.dualBrain.readPage(brain, slug, caller)
+        if (!page) return
+        collectedTrustTags.add(page.trustTag)
+        let sha: string | undefined
+        try {
+          sha = ctx.dualBrain.getHeadSha(brain)
+        } catch {
+          sha = undefined
+        }
+        knowledgeRevisionsSet.add(sha ? `${brain}:${slug}@${sha}` : `${brain}:${slug}`)
+        if (sha) {
+          kbPageShasSet.add(`${brain}:${slug}:${sha}`)
+        }
+      }
+
       if (ctx.dualBrain) {
-        const refMatch = /^(?:kb:)?(work|private):([^\s]+)$/u.exec(input.sourceRef.trim())
-        if (refMatch) {
-          const brain = refMatch[1] as 'work' | 'private'
-          const slug = refMatch[2]!
-          const caller = ctx.origin === 'owner_local' && ctx.maxSensitivity === 'l4' ? 'owner' : 'external'
-          if (!(caller === 'external' && brain === 'private')) {
-            const page = ctx.dualBrain.readPage(brain, slug, caller)
-            if (page) {
-              collectedTrustTags.add(page.trustTag)
+        for (const item of ctx.memoryCitations ?? []) {
+          if (item && typeof item === 'object' && 'brain' in item && 'slug' in item) {
+            const c = item as MemoryCitation
+            if ((c.brain === 'work' || c.brain === 'private') && c.slug) {
+              recordDualBrainPageRevision(c.brain, c.slug)
             }
           }
         }
+        const refMatch = /^(?:kb:)?(work|private):([^\s]+)$/u.exec(input.sourceRef.trim())
+        if (refMatch) {
+          recordDualBrainPageRevision(refMatch[1] as 'work' | 'private', refMatch[2]!)
+        }
       }
-      const memoryTrustTags = [...collectedTrustTags].sort()
 
-      const intent = ctx.outboundGate.createDraft({
+      const memoryTrustTags = [...collectedTrustTags].sort()
+      const knowledgeRevisions = [...knowledgeRevisionsSet].sort()
+      const claimRevisions = [...claimRevisionsSet].sort()
+      const kbPageShas = [...kbPageShasSet].sort()
+
+      const draftPayload: CreateDraftInput & {
+        claimRevisions?: readonly string[]
+        kbPageShas?: readonly string[]
+      } = {
         owner: ctx.owner,
         initiatedBy: 'owner',
         project: input.project ?? ctx.defaultProject ?? 'default',
@@ -632,7 +802,7 @@ export function createChiefTools(): readonly McpShapeTool[] {
         target: input.target,
         targetKind: input.targetKind,
         op,
-        knowledgeRevisions: [],
+        knowledgeRevisions,
         audience: input.audience,
         grantVersion: ctx.grantVersion ?? 'local-v1',
         provenance: [{
@@ -646,10 +816,14 @@ export function createChiefTools(): readonly McpShapeTool[] {
         contactRef: input.target,
         category: 'general',
         ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
+        ...(claimRevisions.length > 0 ? { claimRevisions } : {}),
+        ...(kbPageShas.length > 0 ? { kbPageShas } : {}),
         ...(isAgentOrigin ? { isChildSession: true, requestedSendMode: 'default' as const } : {}),
         ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
         ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
-      })
+      }
+
+      const intent = ctx.outboundGate.createDraft(draftPayload)
       ctx.onDraftCreated?.(intent.idempotencyKey)
       return {
         ok: true,
@@ -660,6 +834,9 @@ export function createChiefTools(): readonly McpShapeTool[] {
         origin: ctx.origin,
         sendMode: intent.sendMode ?? 'default',
         ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
+        knowledgeRevisions,
+        ...(claimRevisions.length > 0 ? { claimRevisions } : {}),
+        ...(kbPageShas.length > 0 ? { kbPageShas } : {}),
         contextScopeKey: scopeKey,
         contextRev,
         redLines: intent.redLines,
@@ -686,67 +863,220 @@ export function createChiefTools(): readonly McpShapeTool[] {
 export function createExtendedChiefTools(): readonly McpShapeTool[] {
   const base = createChiefTools()
 
+  async function executeKbQuery(
+    input: { query: string, brain?: 'work' | 'private' | 'both', limit?: number },
+    ctx: ChiefToolContext,
+  ) {
+    if (!ctx.memoryRouter && !ctx.dualBrain) {
+      return { ok: false, error: 'MemoryRouter and DualBrainKB are not configured on this host', hits: [] }
+    }
+    const caller = ctx.origin === 'owner_local' ? 'owner' : 'external'
+    const maxSens: SensitivityLevel = caller === 'external'
+      ? 'normal'
+      : (ctx.maxSensitivity ?? 'l4')
+    const brains: Array<'work' | 'private'> | undefined =
+      input.brain === 'work' ? ['work']
+      : input.brain === 'private' ? (caller === 'owner' && maxSens !== 'normal' ? ['private'] : ['work'])
+      : undefined
+    const limit = input.limit ?? 6
+
+    if (ctx.memoryRouter) {
+      const routerRes = ctx.memoryRouter.retrieve
+        ? await ctx.memoryRouter.retrieve({
+            query: input.query,
+            owner: ctx.owner,
+            caller,
+            maxSensitivity: maxSens,
+            ...(brains ? { brains } : {}),
+            limit,
+          })
+        : ctx.memoryRouter.search
+          ? await ctx.memoryRouter.search({
+              query: input.query,
+              owner: ctx.owner,
+              caller,
+              maxSensitivity: maxSens,
+              ...(brains ? { brains } : {}),
+              limit,
+            })
+          : undefined
+
+      if (routerRes) {
+        const rawHits: readonly MemoryRouterHitLike[] =
+          ('hits' in routerRes && Array.isArray(routerRes.hits) ? routerRes.hits : undefined)
+          ?? ('sections' in routerRes && Array.isArray(routerRes.sections) ? routerRes.sections : undefined)
+          ?? []
+        const rawClaimEntries: readonly MemoryRouterClaimEntry[] =
+          'claims' in routerRes && Array.isArray(routerRes.claims) ? routerRes.claims : []
+        const rawClaims: MemoryRouterClaimLike[] = rawClaimEntries.map(entry =>
+          'claim' in entry ? entry.claim : entry,
+        )
+        const safeHits = rawHits.filter(h => !(caller === 'external' && h.brain === 'private'))
+        for (const h of safeHits) {
+          const brain = h.brain ?? 'work'
+          const slug = h.slug ?? h.title ?? 'unknown'
+          const trustTag = normalizeTrustTag(h.trustTag, 'owner_verified')
+          const sens: SensitivityLevel = h.sensitivity ?? (brain === 'private' ? 'l4' : 'normal')
+          ctx.onMemoryCitation?.({
+            brain,
+            slug,
+            sourceRef: h.sourceRef ?? `${brain}:${slug}`,
+            sensitivity: sens,
+            trustTag,
+          })
+          ctx.onCitation?.(`${brain}:${slug}`)
+          const sha = h.commitSha ?? h.pageSha ?? h.bodyHash
+          const rev = h.revision !== undefined
+            ? `${brain}:${slug}@${h.revision}`
+            : sha
+              ? `${brain}:${slug}@${sha}`
+              : `${brain}:${slug}`
+          ctx.onKnowledgeRef?.({
+            knowledgeRevision: rev,
+            ...(sha ? { kbPageSha: `${brain}:${slug}:${sha}` } : {}),
+            ...(h.claimId ? { claimRevision: `${h.claimId}` } : {}),
+          })
+          if (brain === 'private' || sens === 'l4') {
+            ctx.onTaintObserved?.('l4', ['kb:private', `kb:${brain}:${slug}`])
+          } else if (sens === 'unknown') {
+            ctx.onTaintObserved?.('unknown')
+          }
+        }
+        for (const c of rawClaims) {
+          if (caller === 'external' && (c.brain === 'private' || c.sensitivity === 'l4')) continue
+          const trustTag = normalizeTrustTag(c.trustTag, 'owner_verified')
+          const sens: SensitivityLevel = c.sensitivity ?? (c.brain === 'private' ? 'l4' : 'normal')
+          ctx.onMemoryCitation?.({
+            ...(c.brain ? { brain: c.brain } : {}),
+            slug: c.claimId,
+            sourceRef: c.sourceRef ?? `claim:${c.claimId}`,
+            sensitivity: sens,
+            trustTag,
+          })
+          ctx.onCitation?.(`claim:${c.claimId}`)
+          ctx.onKnowledgeRef?.({
+            knowledgeRevision: `claim:${c.claimId}${c.tRecordedAt ? `@${c.tRecordedAt}` : ''}`,
+            claimRevision: c.claimId,
+          })
+          if (sens === 'l4' || c.brain === 'private') ctx.onTaintObserved?.('l4', ['claim:l4'])
+          else if (sens === 'unknown') ctx.onTaintObserved?.('unknown')
+        }
+        return {
+          ok: true,
+          caller,
+          maxSensitivity: maxSens,
+          brainsQueried: routerRes.brainsQueried ?? brains ?? (caller === 'owner' && maxSens === 'l4' ? ['work', 'private'] : ['work']),
+          hits: safeHits.map(h => {
+            const rawContent = h.content ?? h.sectionContent
+            return {
+              brain: h.brain ?? 'work',
+              slug: h.slug ?? '',
+              title: h.title ?? h.slug ?? '',
+              ...(h.sectionTitle ? { sectionTitle: h.sectionTitle } : {}),
+              excerpt: h.excerpt ?? rawContent?.slice(0, 240) ?? '',
+              ...(rawContent !== undefined ? { content: rawContent } : {}),
+              score: h.score ?? 1,
+              ...(h.lexicalScore !== undefined ? { lexicalScore: h.lexicalScore } : {}),
+              trustTag: normalizeTrustTag(h.trustTag, 'owner_verified'),
+              sensitivity: h.sensitivity ?? (h.brain === 'private' ? 'l4' : 'normal'),
+              wikilinks: h.wikilinks ?? [],
+              ...(h.bodyHash ? { bodyHash: h.bodyHash } : {}),
+              ...(h.commitSha ?? h.pageSha ? { pageSha: h.commitSha ?? h.pageSha } : {}),
+            }
+          }),
+          ...(rawClaims.length > 0 ? { claims: rawClaims } : {}),
+        }
+      }
+    }
+
+    if (!ctx.dualBrain) {
+      return { ok: false, error: 'DualBrainKB is not configured on this host', hits: [] }
+    }
+
+    const result = await ctx.dualBrain.search({
+      query: input.query,
+      limit,
+      caller,
+      maxSensitivity: maxSens,
+      ...(brains ? { brains } : {}),
+    })
+    const headShas = new Map<'work' | 'private', string>()
+    for (const b of result.brainsQueried) {
+      try {
+        headShas.set(b, ctx.dualBrain.getHeadSha(b))
+      } catch {
+        // ignore if repo head unavailable
+      }
+    }
+    for (const h of result.hits) {
+      ctx.onMemoryCitation?.({
+        brain: h.brain,
+        slug: h.slug,
+        sourceRef: h.sourceRef,
+        sensitivity: h.sensitivity,
+        trustTag: h.trustTag,
+      })
+      ctx.onCitation?.(`${h.brain}:${h.slug}`)
+      const sha = headShas.get(h.brain)
+      ctx.onKnowledgeRef?.({
+        knowledgeRevision: sha ? `${h.brain}:${h.slug}@${sha}` : `${h.brain}:${h.slug}`,
+        ...(sha ? { kbPageSha: `${h.brain}:${h.slug}:${sha}` } : {}),
+      })
+      if (h.brain === 'private' || h.sensitivity === 'l4') {
+        ctx.onTaintObserved?.('l4', ['kb:private', `kb:${h.brain}:${h.slug}`])
+      } else if (h.sensitivity === 'unknown') {
+        ctx.onTaintObserved?.('unknown')
+      }
+    }
+    return {
+      ok: true,
+      caller,
+      maxSensitivity: maxSens,
+      brainsQueried: result.brainsQueried,
+      hits: result.hits.map(h => ({
+        brain: h.brain,
+        slug: h.slug,
+        title: h.title,
+        excerpt: h.excerpt,
+        score: h.score,
+        lexicalScore: h.lexicalScore,
+        vectorScore: h.vectorScore,
+        trustTag: h.trustTag,
+        sensitivity: h.sensitivity,
+        wikilinks: h.wikilinks,
+        ...(headShas.get(h.brain) ? { pageSha: headShas.get(h.brain) } : {}),
+      })),
+    }
+  }
+
+  const kbQuerySchema = z.object({
+    query: z.string().trim().min(1).max(500),
+    brain: z.enum(['work', 'private', 'both']).optional(),
+    limit: z.number().int().min(1).max(20).optional(),
+  }).strict()
+
   const queryKnowledgeBase: McpShapeTool<{
     query: string
     brain?: 'work' | 'private' | 'both'
     limit?: number
   }> = {
     name: 'query_knowledge_base',
-    description: 'Search the Git-backed dual-brain Markdown knowledge base (FTS5 + local neural embedding + 1-hop wikilinks) with sensitivity & trust-tag enforcement.',
+    description: 'Search the Git-backed dual-brain Markdown knowledge base (PageIndex + FTS5 + 1-hop wikilinks) with sensitivity & trust-tag enforcement.',
     readOnly: true,
-    inputSchema: z.object({
-      query: z.string().trim().min(1).max(500),
-      brain: z.enum(['work', 'private', 'both']).optional(),
-      limit: z.number().int().min(1).max(20).optional(),
-    }).strict(),
-    async execute(input, ctx) {
-      if (!ctx.dualBrain) {
-        return { ok: false, error: 'DualBrainKB is not configured on this host', hits: [] }
-      }
-      const caller = ctx.origin === 'owner_local' ? 'owner' : 'external'
-      const maxSens: SensitivityLevel = caller === 'external'
-        ? 'normal'
-        : (ctx.maxSensitivity ?? 'l4')
-      const brains: Array<'work' | 'private'> | undefined =
-        input.brain === 'work' ? ['work']
-        : input.brain === 'private' ? (caller === 'owner' && maxSens !== 'normal' ? ['private'] : ['work'])
-        : undefined
-      const result = await ctx.dualBrain.search({
-        query: input.query,
-        limit: input.limit ?? 6,
-        caller,
-        maxSensitivity: maxSens,
-        ...(brains ? { brains } : {}),
-      })
-      for (const h of result.hits) {
-        ctx.onMemoryCitation?.({
-          brain: h.brain,
-          slug: h.slug,
-          sourceRef: h.sourceRef,
-          sensitivity: h.sensitivity,
-          trustTag: h.trustTag,
-        })
-        ctx.onCitation?.(`${h.brain}:${h.slug}`)
-      }
-      return {
-        ok: true,
-        caller,
-        maxSensitivity: maxSens,
-        brainsQueried: result.brainsQueried,
-        hits: result.hits.map(h => ({
-          brain: h.brain,
-          slug: h.slug,
-          title: h.title,
-          excerpt: h.excerpt,
-          score: h.score,
-          lexicalScore: h.lexicalScore,
-          vectorScore: h.vectorScore,
-          trustTag: h.trustTag,
-          sensitivity: h.sensitivity,
-          wikilinks: h.wikilinks,
-        })),
-      }
-    },
+    inputSchema: kbQuerySchema,
+    execute: (input, ctx) => executeKbQuery(input, ctx),
+  }
+
+  const queryKb: McpShapeTool<{
+    query: string
+    brain?: 'work' | 'private' | 'both'
+    limit?: number
+  }> = {
+    name: 'query_kb',
+    description: 'Search DualBrainKB / MemoryRouter (embedding-free PageIndex + CJK FTS5 + wikilinks + claims) with sensitivity & trust-tag enforcement.',
+    readOnly: true,
+    inputSchema: kbQuerySchema,
+    execute: (input, ctx) => executeKbQuery(input, ctx),
   }
 
   const writeKnowledgePage: McpShapeTool<{
@@ -806,6 +1136,11 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         sourceRef: `chief:${ctx.origin}`,
         nowMs: ctx.clock.now().getTime(),
       })
+      ctx.onCitation?.(`${written.brain}:${written.slug}`)
+      ctx.onKnowledgeRef?.({
+        knowledgeRevision: `${written.brain}:${written.slug}@${written.commitSha}`,
+        kbPageSha: `${written.brain}:${written.slug}:${written.commitSha}`,
+      })
       return {
         ok: true,
         brain: written.brain,
@@ -817,10 +1152,230 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     },
   }
 
+  const listAgentSpecs: McpShapeTool<{ includeDeleted?: boolean }> = {
+    name: 'list_agent_specs',
+    description: 'List configured reusable AgentSpec definitions for the current owner (synced with ~/.aiu-spy/agents/*.md).',
+    readOnly: true,
+    inputSchema: z.object({
+      includeDeleted: z.boolean().optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (ctx.agentSpecSync?.listSpecs && !input.includeDeleted) {
+        const specs = await ctx.agentSpecSync.listSpecs(ctx.owner)
+        return { ok: true, count: specs.length, specs }
+      }
+      const specs = ctx.harness
+        ? ctx.harness.store.listAgentSpecs(ctx.owner, { includeDeleted: input.includeDeleted })
+        : ctx.store.harness.listAgentSpecs(ctx.owner, { includeDeleted: input.includeDeleted })
+      return { ok: true, count: specs.length, specs }
+    },
+  }
+
+  const defineAgent: McpShapeTool<{
+    specId?: string
+    name: string
+    role: string
+    runtimeId?: string
+    model?: string
+    sandboxTier?: 'seatbelt_ro' | 'seatbelt_rw' | 'srt' | 'microvm' | 'ssh_remote'
+    maxSensitivity?: 'normal' | 'l4' | 'unknown'
+    systemPrompt?: string
+    tools?: string[]
+    toolsDeny?: string[]
+    avatar?: string | null
+    description?: string | null
+    workspaceMode?: 'inherit' | 'worktree' | 'remote'
+    defaultCwd?: string | null
+    sendMode?: 'strict' | 'default' | 'auto-60s' | 'auto-silent'
+    skills?: string[]
+    dailyCheckins?: boolean
+    runId?: string
+  }> = {
+    name: 'define_agent',
+    description: 'Create or update a reusable AgentSpec definition in SQLite and bidirectional Markdown sync.',
+    readOnly: false,
+    inputSchema: z.object({
+      specId: z.string().trim().min(1).optional(),
+      name: z.string().trim().min(1).max(120),
+      role: z.string().trim().min(1).max(120),
+      runtimeId: z.string().trim().min(1).default('internal'),
+      model: z.string().trim().max(160).optional(),
+      sandboxTier: sandboxTierSchema.default('seatbelt_ro'),
+      maxSensitivity: providerCeilingSchema.default('normal'),
+      systemPrompt: z.string().max(16_000).default(''),
+      tools: z.array(z.string().trim().min(1)).default([]),
+      toolsDeny: z.array(z.string().trim().min(1)).optional(),
+      avatar: z.string().nullable().optional(),
+      description: z.string().nullable().optional(),
+      workspaceMode: workspaceModeSchema.optional(),
+      defaultCwd: z.string().nullable().optional(),
+      sendMode: z.enum(sendModes).optional(),
+      skills: z.array(z.string().trim().min(1)).optional(),
+      dailyCheckins: z.boolean().optional(),
+      runId: z.string().trim().min(1).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (ctx.origin === 'im_inferred' || ctx.origin === 'system_observation') {
+        return { ok: false, blocked: true, invariant: 'I6', reason: 'untrusted_caller_cannot_define_agent_spec' }
+      }
+      const payload = {
+        specId: input.specId,
+        owner: ctx.owner,
+        name: input.name,
+        role: input.role,
+        runtimeId: input.runtimeId ?? 'internal',
+        model: input.model,
+        sandboxTier: input.sandboxTier ?? 'seatbelt_ro',
+        maxSensitivity: input.maxSensitivity ?? 'normal',
+        systemPrompt: input.systemPrompt ?? '',
+        tools: input.tools ?? [],
+        ...(input.toolsDeny ? { toolsDeny: input.toolsDeny } : {}),
+        ...(input.avatar !== undefined ? { avatar: input.avatar } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.workspaceMode !== undefined ? { workspaceMode: input.workspaceMode } : {}),
+        ...(input.defaultCwd !== undefined ? { defaultCwd: input.defaultCwd } : {}),
+        ...(input.sendMode !== undefined ? { sendMode: input.sendMode } : {}),
+        ...(input.skills !== undefined ? { skills: input.skills } : {}),
+        ...(input.dailyCheckins !== undefined ? { dailyCheckins: input.dailyCheckins } : {}),
+        nowMs: ctx.clock.now().getTime(),
+      }
+      const spec = ctx.harness
+        ? ctx.harness.defineAgent({ ...payload, ...(input.runId ? { runId: input.runId } : {}) })
+        : ctx.store.harness.upsertAgentSpec(payload)
+      if (ctx.agentSpecSync?.writeSpecToDisk) {
+        await ctx.agentSpecSync.writeSpecToDisk(spec)
+      } else if (ctx.agentSpecSync?.syncDbToFile) {
+        ctx.agentSpecSync.syncDbToFile(spec.specId)
+      }
+      return { ok: true, spec }
+    },
+  }
+
+  const deleteAgentSpec: McpShapeTool<{ specId: string, soft?: boolean }> = {
+    name: 'delete_agent_spec',
+    description: 'Delete a reusable AgentSpec definition owned by the current owner.',
+    readOnly: false,
+    inputSchema: z.object({
+      specId: z.string().trim().min(1),
+      soft: z.boolean().optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (ctx.origin === 'im_inferred' || ctx.origin === 'system_observation') {
+        return { ok: false, blocked: true, invariant: 'I6', reason: 'untrusted_caller_cannot_delete_agent_spec' }
+      }
+      const harnessStore = ctx.harness?.store ?? ctx.store.harness
+      const existing = harnessStore.getAgentSpec(input.specId)
+      if (!existing || existing.owner !== ctx.owner) {
+        return { ok: false, error: `AgentSpec not found: ${input.specId}` }
+      }
+      const deleted = ctx.agentSpecSync?.deleteSpec
+        ? ctx.agentSpecSync.deleteSpec(input.specId, { soft: input.soft, nowMs: ctx.clock.now().getTime() })
+        : harnessStore.deleteAgentSpec(input.specId, {
+            soft: input.soft,
+            nowMs: ctx.clock.now().getTime(),
+          })
+      if (deleted && !ctx.agentSpecSync?.deleteSpec && ctx.agentSpecSync?.deleteSpecFromDisk) {
+        await ctx.agentSpecSync.deleteSpecFromDisk(input.specId)
+      }
+      return { ok: deleted, specId: input.specId }
+    },
+  }
+
+  const handoffToAgent: McpShapeTool<{
+    runId: string
+    fromSessionId?: string
+    target: string
+    reason: string
+    payload?: unknown
+    crossAvatar?: boolean
+    deliveryKey?: string
+    autoStart?: boolean
+  }> = {
+    name: 'handoff_to_agent',
+    description: 'Hand off execution from an active run session to another agent session or AgentSpec (5-tier addressing, hop limit & I3 taint checked).',
+    readOnly: false,
+    inputSchema: z.object({
+      runId: z.string().trim().min(1),
+      fromSessionId: z.string().trim().min(1).optional(),
+      target: z.string().trim().min(1),
+      reason: z.string().trim().min(1).max(4_000),
+      payload: z.unknown().optional(),
+      crossAvatar: z.boolean().optional(),
+      deliveryKey: z.string().trim().min(1).max(160).optional(),
+      autoStart: z.boolean().optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (!ctx.harness) {
+        return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      }
+      const run = ctx.harness.store.getRun(input.runId)
+      if (!run || run.owner !== ctx.owner) {
+        return { ok: false, error: `Run not found: ${input.runId}` }
+      }
+      const sessions = ctx.harness.store.listSessions({ runId: run.runId })
+      const fromSessionId = input.fromSessionId
+        ?? sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId
+        ?? sessions.find(s => s.state !== 'stopped')?.sessionId
+      if (!fromSessionId) {
+        return { ok: false, error: `No active source session found in run '${run.runId}'` }
+      }
+      const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
+      if (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal') {
+        ctx.harness.store.addSessionTaint(
+          fromSessionId,
+          [
+            ...turnTaint.taintTags,
+            ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+          ],
+          ctx.clock.now().getTime(),
+        )
+      }
+      return ctx.harness.handoffToAgent({
+        runId: run.runId,
+        fromSessionId,
+        target: input.target,
+        reason: input.reason,
+        payload: input.payload,
+        crossAvatar: input.crossAvatar,
+        deliveryKey: input.deliveryKey,
+        autoStart: input.autoStart,
+      })
+    },
+  }
+
+  const readSkill: McpShapeTool<{ name?: string, action?: 'read' | 'list' }> = {
+    name: 'read_skill',
+    description: 'List or read installed SKILL.md playbooks from the SkillLoader registry.',
+    readOnly: true,
+    inputSchema: z.object({
+      name: z.string().trim().min(1).max(160).optional(),
+      action: z.enum(['read', 'list']).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (!ctx.skillLoader) {
+        return { ok: false, error: 'SkillLoader is not configured on this host', skills: [] }
+      }
+      if (input.action === 'list' || !input.name) {
+        const skills = await (ctx.skillLoader.listSkills?.() ?? [])
+        return { ok: true, count: skills.length, skills }
+      }
+      const loaded = await (ctx.skillLoader.readSkill?.(input.name) ?? ctx.skillLoader.getSkill?.(input.name) ?? null)
+      if (!loaded) {
+        return { ok: false, error: `Skill not found: ${input.name}` }
+      }
+      if (typeof loaded === 'string') {
+        return { ok: true, skill: { name: input.name, content: loaded } }
+      }
+      return { ok: true, skill: loaded }
+    },
+  }
+
   const harnessSpawn: McpShapeTool<{
     runId?: string
     runTitle?: string
-    role: string
+    specId?: string
+    agentSpecId?: string
+    role?: string
     runtimeId?: string
     model?: string
     mode?: 'single' | 'n' | 'tasks' | 'fork'
@@ -835,12 +1390,14 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     requestId?: string
   }> = {
     name: 'harness_spawn',
-    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (internal pi-agent-core, codex, claude, acp, pty) with I1-I7 guardrails.',
+    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (by role or specId across internal, codex, claude, acp, pty, microvm) with I1-I7 guardrails.',
     readOnly: false,
     inputSchema: z.object({
       runId: z.string().trim().min(1).optional(),
       runTitle: z.string().trim().min(1).max(200).optional(),
-      role: z.string().trim().min(1).max(120),
+      specId: z.string().trim().min(1).max(160).optional(),
+      agentSpecId: z.string().trim().min(1).max(160).optional(),
+      role: z.string().trim().min(1).max(120).optional(),
       runtimeId: z.string().trim().min(1).optional(),
       model: z.string().trim().max(160).optional(),
       mode: z.enum(['single', 'n', 'tasks', 'fork']).default('single'),
@@ -861,6 +1418,15 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     async execute(input, ctx) {
       if (!ctx.harness) {
         return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      }
+      const requestedSpecId = input.agentSpecId ?? input.specId
+      const spec = requestedSpecId ? ctx.harness.store.getAgentSpec(requestedSpecId) : null
+      if (requestedSpecId && (!spec || spec.owner !== ctx.owner)) {
+        return { ok: false, error: `AgentSpec not found: ${requestedSpecId}` }
+      }
+      const effectiveRole = input.role ?? spec?.role
+      if (!effectiveRole) {
+        return { ok: false, error: 'role or specId is required' }
       }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       const existingRun = input.runId ? ctx.harness.store.getRun(input.runId) : null
@@ -886,8 +1452,8 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       } else {
         const started = ctx.harness.startRun({
           owner: ctx.owner,
-          title: input.runTitle ?? `Chief: ${input.role}`,
-          goal: input.prompt?.slice(0, 400) ?? input.role,
+          title: input.runTitle ?? `Chief: ${effectiveRole}`,
+          goal: input.prompt?.slice(0, 400) ?? effectiveRole,
           rootSession: {
             runtimeId: 'internal',
             role: 'chief_coordinator',
@@ -900,7 +1466,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         parentSessionId = started.rootSession?.sessionId ?? null
       }
 
-      const runtimeId = input.runtimeId ?? 'internal'
+      const runtimeId = input.runtimeId ?? spec?.runtimeId ?? 'internal'
       const shouldStart = input.autoStart ?? Boolean(input.prompt?.trim())
       const spawned = await ctx.harness.spawn({
         runId,
@@ -909,9 +1475,10 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         mode: input.mode ?? 'single',
         count: input.count,
         tasks: input.tasks,
+        ...(requestedSpecId ? { agentSpecId: requestedSpecId } : {}),
         runtimeId,
         model: input.model,
-        role: input.role,
+        role: effectiveRole,
         workspaceMode: input.workspaceMode,
         cwd: input.cwd,
         sandboxTier: input.sandboxTier,
@@ -949,6 +1516,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         runId,
         sessions: latestSessions.map(s => ({
           sessionId: s.sessionId,
+          agentSpecId: s.agentSpecId,
           role: s.role,
           runtimeId: s.runtimeId,
           model: s.model,
@@ -1044,21 +1612,27 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
   }
 
   const harnessControl: McpShapeTool<{
-    action: 'list_runs' | 'steer' | 'interrupt' | 'switch_model' | 'stop_run'
+    action: 'list_runs' | 'steer' | 'interrupt' | 'switch_model' | 'stop_run' | 'resume' | 'kill'
     runId?: string
     sessionId?: string
     message?: string
+    prompt?: string
+    reason?: string
     targetModel?: string
+    cascadeChildren?: boolean
   }> = {
     name: 'harness_control',
-    description: 'Inspect active Harness runs/sessions, steer or interrupt a worker, hot-switch model (I3 taint-checked), or trigger cascade Stop.',
+    description: 'Inspect active Harness runs/sessions, steer/interrupt/resume/kill a worker, hot-switch model (I3 taint-checked), or trigger cascade Stop.',
     readOnly: false,
     inputSchema: z.object({
-      action: z.enum(['list_runs', 'steer', 'interrupt', 'switch_model', 'stop_run']),
+      action: z.enum(['list_runs', 'steer', 'interrupt', 'switch_model', 'stop_run', 'resume', 'kill']),
       runId: z.string().trim().min(1).optional(),
       sessionId: z.string().trim().min(1).optional(),
       message: z.string().trim().min(1).max(4_000).optional(),
+      prompt: z.string().trim().min(1).max(4_000).optional(),
+      reason: z.string().trim().min(1).max(400).optional(),
       targetModel: z.string().trim().min(1).max(160).optional(),
+      cascadeChildren: z.boolean().optional(),
     }).strict(),
     async execute(input, ctx) {
       if (!ctx.harness) {
@@ -1088,7 +1662,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         if (!input.runId) return { ok: false, error: 'runId is required' }
         const run = ctx.harness.store.getRun(input.runId)
         if (!run || run.owner !== ctx.owner) return { ok: false, error: 'Run not found' }
-        const stopped = await ctx.harness.stopRun(run.runId, input.message ?? 'Stopped by Chief')
+        const stopped = await ctx.harness.stopRun(run.runId, input.reason ?? input.message ?? 'Stopped by Chief')
         return { ok: true, run: stopped.run, stoppedCount: stopped.stoppedSessions.length }
       }
       if (!input.sessionId) return { ok: false, error: 'sessionId is required' }
@@ -1126,8 +1700,21 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         return { ok: true, session: updated }
       }
       if (input.action === 'interrupt') {
-        const updated = await ctx.harness.interruptSession(sess.sessionId, input.message ?? 'Interrupted by Chief')
+        const updated = await ctx.harness.interruptSession(sess.sessionId, input.reason ?? input.message ?? 'Interrupted by Chief')
         return { ok: true, session: updated }
+      }
+      if (input.action === 'resume') {
+        const updated = await ctx.harness.resumeSession(sess.sessionId, {
+          prompt: input.prompt ?? input.message,
+        })
+        return { ok: true, session: updated }
+      }
+      if (input.action === 'kill') {
+        const killedSessions = await ctx.harness.killSession(sess.sessionId, {
+          reason: input.reason ?? input.message ?? 'Killed by Chief',
+          cascadeChildren: input.cascadeChildren,
+        })
+        return { ok: true, killedSessions }
       }
       if (!input.targetModel) return { ok: false, error: 'targetModel is required' }
       const updated = ctx.harness.switchModel({
@@ -1141,7 +1728,13 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
   return [
     ...base,
     queryKnowledgeBase as McpShapeTool,
+    queryKb as McpShapeTool,
     writeKnowledgePage as McpShapeTool,
+    listAgentSpecs as McpShapeTool,
+    defineAgent as McpShapeTool,
+    deleteAgentSpec as McpShapeTool,
+    handoffToAgent as McpShapeTool,
+    readSkill as McpShapeTool,
     harnessSpawn as McpShapeTool,
     harnessBoard as McpShapeTool,
     harnessControl as McpShapeTool,

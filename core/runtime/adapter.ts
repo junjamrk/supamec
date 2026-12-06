@@ -8,6 +8,200 @@ export type SandboxTier = 'seatbelt_ro' | 'seatbelt_rw' | 'srt' | 'microvm' | 's
 
 export type RuntimeSensitivity = 'normal' | 'l4' | 'unknown'
 
+export type WorkspacePermission = 'read_only' | 'accept_edits' | 'auto_review' | 'ask'
+
+export type ComputerProviderKind =
+  | 'local_seatbelt'
+  | 'local_srt'
+  | 'apple_container'
+  | 'ssh_remote'
+
+export interface RuntimeCapabilities {
+  supportsHotModelSwitch: boolean
+  supportsNativeFork: boolean
+  supportedWorkspacePermissions: readonly WorkspacePermission[]
+  defaultSandboxTier: SandboxTier
+  supportedSandboxTiers?: readonly SandboxTier[]
+  supportsStreaming?: boolean
+  supportsSteer?: boolean
+  supportsPendingOnIdleModelSwitch?: boolean
+}
+
+export interface RuntimeSwitchModelResult {
+  status: 'applied' | 'pending_on_idle' | 'requires_restart' | 'unsupported'
+  desiredModel: string
+  appliedModel?: string
+  evidence?: string
+}
+
+export interface RuntimeForkResult {
+  nativeSessionId: string
+  forkMode: 'native' | 'summary_snapshot'
+}
+
+export interface ComputerProvider {
+  readonly kind: ComputerProviderKind
+  readonly displayName: string
+  readonly sandboxTiers: readonly SandboxTier[]
+  readonly supportsUdsProxy: boolean
+  readonly supportsWritableRoots: boolean
+  resolveTier(opts?: { readOnly?: boolean; preferredTier?: SandboxTier }): SandboxTier
+}
+
+export const EXTERNAL_CLI_RUNTIME_IDS: readonly string[] = [
+  'codex',
+  'claude',
+  'opencode',
+  'acp',
+  'pty',
+  'microvm',
+]
+
+export const DEFAULT_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
+  supportsHotModelSwitch: false,
+  supportsNativeFork: false,
+  supportedWorkspacePermissions: ['read_only', 'ask'],
+  defaultSandboxTier: 'seatbelt_ro',
+  supportedSandboxTiers: ['seatbelt_ro'],
+  supportsStreaming: true,
+  supportsSteer: true,
+  supportsPendingOnIdleModelSwitch: false,
+}
+
+export const COMPUTER_PROVIDERS: Readonly<Record<ComputerProviderKind, ComputerProvider>> = {
+  local_seatbelt: {
+    kind: 'local_seatbelt',
+    displayName: 'macOS Seatbelt (sandbox-exec)',
+    sandboxTiers: ['seatbelt_ro', 'seatbelt_rw'],
+    supportsUdsProxy: true,
+    supportsWritableRoots: true,
+    resolveTier: (opts) => {
+      if (opts?.readOnly) return 'seatbelt_ro'
+      if (opts?.preferredTier === 'seatbelt_ro') return 'seatbelt_ro'
+      return 'seatbelt_rw'
+    },
+  },
+  local_srt: {
+    kind: 'local_srt',
+    displayName: 'Anthropic srt (Seatbelt / Linux bwrap)',
+    sandboxTiers: ['srt'],
+    supportsUdsProxy: true,
+    supportsWritableRoots: true,
+    resolveTier: () => 'srt',
+  },
+  apple_container: {
+    kind: 'apple_container',
+    displayName: 'Apple Container MicroVM',
+    sandboxTiers: ['microvm'],
+    supportsUdsProxy: true,
+    supportsWritableRoots: true,
+    resolveTier: () => 'microvm',
+  },
+  ssh_remote: {
+    kind: 'ssh_remote',
+    displayName: 'SSH Remote Host',
+    sandboxTiers: ['ssh_remote'],
+    supportsUdsProxy: false,
+    supportsWritableRoots: true,
+    resolveTier: () => 'ssh_remote',
+  },
+}
+
+export function resolveComputerProviderForTier(tier: SandboxTier): ComputerProvider {
+  switch (tier) {
+    case 'seatbelt_ro':
+    case 'seatbelt_rw':
+      return COMPUTER_PROVIDERS.local_seatbelt
+    case 'srt':
+      return COMPUTER_PROVIDERS.local_srt
+    case 'microvm':
+      return COMPUTER_PROVIDERS.apple_container
+    case 'ssh_remote':
+      return COMPUTER_PROVIDERS.ssh_remote
+  }
+}
+
+export function resolveSandboxTierForProvider(
+  providerKind: ComputerProviderKind,
+  opts?: { readOnly?: boolean; preferredTier?: SandboxTier },
+): SandboxTier {
+  return COMPUTER_PROVIDERS[providerKind].resolveTier(opts)
+}
+
+export function resolveComputerProvider(opts: {
+  runtimeId?: string
+  preferredTier?: SandboxTier
+  providerKind?: ComputerProviderKind
+  readOnly?: boolean
+  hasContainerCli?: boolean
+  hasSrt?: boolean
+  hasSeatbelt?: boolean
+  hasSshHost?: boolean
+} = {}): { provider: ComputerProvider; tier: SandboxTier; degraded: boolean; reason?: string } {
+  const runtimeLower = (opts.runtimeId ?? '').trim().toLowerCase()
+  const preferred = opts.preferredTier ?? (opts.providerKind ? resolveSandboxTierForProvider(opts.providerKind, opts) : undefined)
+
+  if (preferred === 'ssh_remote' || opts.providerKind === 'ssh_remote') {
+    if (opts.hasSshHost) {
+      return {
+        provider: COMPUTER_PROVIDERS.ssh_remote,
+        tier: 'ssh_remote',
+        degraded: false,
+      }
+    }
+    const fallbackProvider = opts.hasSeatbelt === false && opts.hasSrt ? COMPUTER_PROVIDERS.local_srt : COMPUTER_PROVIDERS.local_seatbelt
+    return {
+      provider: fallbackProvider,
+      tier: fallbackProvider.resolveTier({ readOnly: opts.readOnly }),
+      degraded: true,
+      reason: 'SSH remote host is not configured; falling back to local sandbox provider',
+    }
+  }
+
+  if (preferred === 'microvm' || opts.providerKind === 'apple_container') {
+    if (opts.hasContainerCli !== false) {
+      return {
+        provider: COMPUTER_PROVIDERS.apple_container,
+        tier: 'microvm',
+        degraded: false,
+      }
+    }
+    if (runtimeLower === 'pty' || runtimeLower === 'opencode') {
+      return {
+        provider: COMPUTER_PROVIDERS.local_srt,
+        tier: 'srt',
+        degraded: true,
+        reason: 'Apple container CLI unavailable; degrading to local_srt',
+      }
+    }
+    const tier = COMPUTER_PROVIDERS.local_seatbelt.resolveTier({ readOnly: opts.readOnly })
+    return {
+      provider: COMPUTER_PROVIDERS.local_seatbelt,
+      tier,
+      degraded: true,
+      reason: 'Apple container CLI unavailable; degrading to local_seatbelt',
+    }
+  }
+
+  if (preferred === 'srt' || opts.providerKind === 'local_srt' || runtimeLower === 'pty' || runtimeLower === 'opencode') {
+    return {
+      provider: COMPUTER_PROVIDERS.local_srt,
+      tier: 'srt',
+      degraded: false,
+    }
+  }
+
+  const tier = COMPUTER_PROVIDERS.local_seatbelt.resolveTier({
+    readOnly: opts.readOnly,
+    preferredTier: preferred,
+  })
+  return {
+    provider: COMPUTER_PROVIDERS.local_seatbelt,
+    tier,
+    degraded: false,
+  }
+}
+
 export interface RuntimeProbeInput {
   cwd?: string
   sandboxTier?: SandboxTier
@@ -48,6 +242,12 @@ export interface RuntimeStartInput {
   baseEnv?: NodeJS.ProcessEnv
   timeoutMs?: number
   skipCanary?: boolean
+  udsProxySocketPath?: string
+  isolatedHomeDir?: string
+  sessionTmpDir?: string
+  cpus?: number
+  memoryMb?: number
+  workspacePermission?: WorkspacePermission
 }
 
 export interface RuntimeSessionHandle {
@@ -143,6 +343,16 @@ export type RuntimeEvent =
       fatal?: boolean
     }
   | {
+      type: 'model_switched'
+      sessionId: string
+      runId: string
+      runtimeId: string
+      ts: string
+      model: string
+      status: 'applied' | 'pending_on_idle'
+      evidence?: string
+    }
+  | {
       type: 'exited'
       sessionId: string
       runId: string
@@ -154,12 +364,19 @@ export type RuntimeEvent =
 
 export interface RuntimeAdapter {
   readonly id: string
+  capabilities?(): RuntimeCapabilities
   probe(input?: RuntimeProbeInput): Promise<RuntimeProbeResult>
   start(input: RuntimeStartInput): Promise<RuntimeSessionHandle>
   steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void>
   events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent>
+  switchModel?(handle: RuntimeSessionHandle, model: string): Promise<RuntimeSwitchModelResult>
+  fork?(handle: RuntimeSessionHandle, opts?: { prompt?: string }): Promise<RuntimeForkResult>
   abort(handle: RuntimeSessionHandle, reason?: string): Promise<void>
   dispose(handle: RuntimeSessionHandle): Promise<void>
+}
+
+export function getRuntimeCapabilities(adapter: RuntimeAdapter): RuntimeCapabilities {
+  return adapter.capabilities?.() ?? DEFAULT_RUNTIME_CAPABILITIES
 }
 
 export { RuntimeSandboxError }

@@ -1,8 +1,17 @@
 import { z } from 'zod'
+import { sanitizeChildEnv } from '../runtime/sandbox.ts'
 import { commandFor } from './commands.ts'
 import { readCommand } from './exec.ts'
 import { withReadSlot } from './read-slot.ts'
 import { codebaseArgs,codebaseData,decimalId,tenantId,unavailable,verifyAccount,type MRCommand,type ReviewerPage } from './codebase-command.ts'
+
+export function buildCodebaseRosterChildEnv(baseEnv:NodeJS.ProcessEnv=process.env):Record<string,string> {
+  return sanitizeChildEnv({
+    baseEnv,
+    envAllowlist:{BYTEDCLI_NO_AUTO_UPGRADE:'1'},
+    runtimeId:'codebase-rosters',
+  })
+}
 
 type RosterRead=Extract<MRCommand,{kind:'identity'|'reviewers'}>
 export interface RosterSession {read(command:RosterRead):Promise<unknown>,close():Promise<void>}
@@ -15,8 +24,7 @@ async function openSession():Promise<RosterSession> {
   const classify=(error:unknown)=>error instanceof McpError && error.code===ErrorCode.RequestTimeout ?
     {kind:'timeout' as const,message:'Codebase request timed out'} : unavailable()
   const client=new Client({name:'aiu-spy-codebase-read',version:'1'})
-  const env:Record<string,string>={BYTEDCLI_NO_AUTO_UPGRADE:'1'}
-  for(const [k,v] of Object.entries(process.env))if(v!==undefined && k!=='BYTEDCLI_NO_AUTO_UPGRADE')env[k]=v
+  const env=buildCodebaseRosterChildEnv(process.env)
   const transport=new StdioClientTransport({command:'bytedcli',
     args:['--no-auto-upgrade','mcp','--allow-domains','codebase','--load-mode','lazy','--max-response-buffer-mib','8'],
     env,stderr:'ignore',maxBufferSize:16*1024*1024})

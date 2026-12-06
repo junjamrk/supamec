@@ -67,8 +67,8 @@ enum CoreReadError: LocalizedError, Equatable {
     case .missingToken: return "启动器需要提供 AIU_CORE_TOKEN。"
     case .forbidden: return "Core 未授权此访问。请核对启动器提供的令牌。"
     case .identityChanged: return "Core 身份已变化，请刷新个人提醒。"
-    case .chatAccess(let scope): return scope.map { "飞书会话缺少读取权限 " + $0 } ?? "当前飞书身份无法读取此会话，请核对账号与权限。"
-    case .chatPageExpired: return "飞书会话的翻页位置已失效，请刷新会话。"
+    case .chatAccess(let scope): return scope.map { "当前通道缺少读取权限 " + $0 } ?? "当前账号身份无法读取此会话，请核对账号与权限。"
+    case .chatPageExpired: return "会话翻页位置已失效，请刷新会话。"
     case .missing: return "这条记录当前不可见。"
     case .unavailable: return "无法连接本机 Core。"
     case .badResponse: return "Core 响应与当前客户端的读取协议不符。"
@@ -88,6 +88,8 @@ final class LocalCoreDelegate: NSObject, URLSessionTaskDelegate {
 public final class CoreReadClient {
   private let origin: URL
   public var baseURLString: String { origin.absoluteString }
+  public var authToken: String { token }
+  public var urlSessionConfiguration: URLSessionConfiguration { session.configuration }
   private let token: String
   private let session: URLSession
 
@@ -119,7 +121,13 @@ public final class CoreReadClient {
   }
   deinit { session.invalidateAndCancel() }
 
-  private func makeRequest(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil) throws -> URLRequest {
+  private func makeRequest(
+    _ segments: [String],
+    query: [URLQueryItem] = [],
+    body: Data? = nil,
+    method: String? = nil,
+    accept: String = "application/json"
+  ) throws -> URLRequest {
     guard var endpoint = URLComponents(url: origin, resolvingAgainstBaseURL: false) else { throw CoreReadError.invalidOrigin }
     let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
     var encoded: [String] = []
@@ -135,18 +143,217 @@ public final class CoreReadClient {
     }
     guard let url = endpoint.url else { throw CoreReadError.badResponse }
     var request = URLRequest(url: url)
-    request.httpMethod = body == nil ? "GET" : "POST"
+    request.httpMethod = method ?? (body == nil ? "GET" : "POST")
     if let body {
       request.httpBody = body
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
     request.setValue(token, forHTTPHeaderField: "X-AIU-Token")
-    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    request.setValue(accept, forHTTPHeaderField: "Accept")
     return request
   }
 
-  func request<T: Decodable>(_ segments: [String], query: [URLQueryItem] = [], body: Data? = nil, timeout: TimeInterval? = nil, acceptCreated: Bool = false) async throws -> T {
-    var request = try makeRequest(segments, query: query, body: body)
+  public func requestData(
+    _ segments: [String],
+    query: [URLQueryItem] = [],
+    method: String? = nil,
+    body: Data? = nil,
+    timeout: TimeInterval? = nil,
+    acceptCreated: Bool = true
+  ) async throws -> (Data, HTTPURLResponse) {
+    var req = try makeRequest(segments, query: query, body: body, method: method)
+    if let timeout { req.timeoutInterval = timeout }
+    let data: Data
+    let response: URLResponse
+    do { (data, response) = try await session.data(for: req) }
+    catch { throw CoreReadError.unavailable }
+    try validate(response, acceptCreated: acceptCreated)
+    guard let http = response as? HTTPURLResponse else { throw CoreReadError.badResponse }
+    return (data, http)
+  }
+
+  public struct SSEEvent: Sendable, Equatable {
+    public let id: String?
+    public let event: String?
+    public let data: String
+  }
+
+  public func streamSSE(
+    _ segments: [String],
+    query: [URLQueryItem] = [],
+    method: String? = nil,
+    body: Data? = nil,
+    lastEventId: String? = nil,
+    timeout: TimeInterval = 90
+  ) async throws -> (AsyncThrowingStream<SSEEvent, Error>, HTTPURLResponse) {
+    var req = try makeRequest(segments, query: query, body: body, method: method, accept: "text/event-stream")
+    req.timeoutInterval = timeout
+    if let lastEventId, !lastEventId.isEmpty {
+      req.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
+    }
+    let bytes: URLSession.AsyncBytes
+    let response: URLResponse
+    do { (bytes, response) = try await session.bytes(for: req) }
+    catch { throw CoreReadError.unavailable }
+    try validate(response, acceptCreated: true)
+    guard let http = response as? HTTPURLResponse else { throw CoreReadError.badResponse }
+
+    let stream = AsyncThrowingStream<SSEEvent, Error> { continuation in
+      let task = Task {
+        var lineBuffer: [UInt8] = []
+        var currentEvent: String?
+        var currentId: String?
+        var dataLines: [String] = []
+
+        func flushEvent() {
+          guard currentId != nil || currentEvent != nil || !dataLines.isEmpty else { return }
+          let payload = dataLines.joined(separator: "\n")
+          continuation.yield(SSEEvent(id: currentId, event: currentEvent, data: payload))
+          currentEvent = nil
+          currentId = nil
+          dataLines.removeAll(keepingCapacity: true)
+        }
+
+        do {
+          for try await byte in bytes {
+            try Task.checkCancellation()
+            if byte == 0x0A { // LF
+              if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+              let line = String(decoding: lineBuffer, as: UTF8.self)
+              lineBuffer.removeAll(keepingCapacity: true)
+              if line.isEmpty {
+                flushEvent()
+              } else if line.hasPrefix(":") {
+                continue
+              } else if let colon = line.firstIndex(of: ":") {
+                let field = String(line[..<colon])
+                var val = String(line[line.index(after: colon)...])
+                if val.hasPrefix(" ") { val.removeFirst() }
+                switch field {
+                case "event": currentEvent = val
+                case "id": currentId = val
+                case "data": dataLines.append(val)
+                default: break
+                }
+              }
+            } else {
+              lineBuffer.append(byte)
+            }
+          }
+          if !lineBuffer.isEmpty {
+            if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+            let line = String(decoding: lineBuffer, as: UTF8.self)
+            if line.hasPrefix("data:") {
+              var val = String(line.dropFirst(5))
+              if val.hasPrefix(" ") { val.removeFirst() }
+              dataLines.append(val)
+            }
+          }
+          flushEvent()
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in
+        task.cancel()
+        bytes.task.cancel()
+      }
+    }
+    return (stream, http)
+  }
+
+  public enum StreamOrJSONResponse {
+    case sse(AsyncThrowingStream<SSEEvent, Error>)
+    case json(Data)
+  }
+
+  public func requestStreamOrJSON(
+    _ segments: [String],
+    query: [URLQueryItem] = [],
+    method: String = "POST",
+    body: Data? = nil,
+    timeout: TimeInterval = 60
+  ) async throws -> StreamOrJSONResponse {
+    var req = try makeRequest(segments, query: query, body: body, method: method, accept: "text/event-stream, application/json")
+    req.timeoutInterval = timeout
+    let bytes: URLSession.AsyncBytes
+    let response: URLResponse
+    do { (bytes, response) = try await session.bytes(for: req) }
+    catch { throw CoreReadError.unavailable }
+    try validate(response, acceptCreated: true)
+    guard let http = response as? HTTPURLResponse else { throw CoreReadError.badResponse }
+    let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? http.mimeType ?? "").lowercased()
+    if !contentType.contains("text/event-stream") {
+      var raw = Data()
+      for try await byte in bytes {
+        try Task.checkCancellation()
+        raw.append(byte)
+      }
+      return .json(raw)
+    }
+    let stream = AsyncThrowingStream<SSEEvent, Error> { continuation in
+      let task = Task {
+        var lineBuffer: [UInt8] = []
+        var currentEvent: String?
+        var currentId: String?
+        var dataLines: [String] = []
+        func flushEvent() {
+          guard currentId != nil || currentEvent != nil || !dataLines.isEmpty else { return }
+          continuation.yield(SSEEvent(id: currentId, event: currentEvent, data: dataLines.joined(separator: "\n")))
+          currentEvent = nil
+          currentId = nil
+          dataLines.removeAll(keepingCapacity: true)
+        }
+        do {
+          for try await byte in bytes {
+            try Task.checkCancellation()
+            if byte == 0x0A {
+              if lineBuffer.last == 0x0D { lineBuffer.removeLast() }
+              let line = String(decoding: lineBuffer, as: UTF8.self)
+              lineBuffer.removeAll(keepingCapacity: true)
+              if line.isEmpty {
+                flushEvent()
+              } else if line.hasPrefix(":") {
+                continue
+              } else if let colon = line.firstIndex(of: ":") {
+                let field = String(line[..<colon])
+                var val = String(line[line.index(after: colon)...])
+                if val.hasPrefix(" ") { val.removeFirst() }
+                switch field {
+                case "event": currentEvent = val
+                case "id": currentId = val
+                case "data": dataLines.append(val)
+                default: break
+                }
+              }
+            } else {
+              lineBuffer.append(byte)
+            }
+          }
+          flushEvent()
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in
+        task.cancel()
+        bytes.task.cancel()
+      }
+    }
+    return .sse(stream)
+  }
+
+  func request<T: Decodable>(
+    _ segments: [String],
+    query: [URLQueryItem] = [],
+    body: Data? = nil,
+    method: String? = nil,
+    timeout: TimeInterval? = nil,
+    acceptCreated: Bool = false
+  ) async throws -> T {
+    var request = try makeRequest(segments, query: query, body: body, method: method)
     if let timeout { request.timeoutInterval = timeout }
     let data: Data
     let response: URLResponse
@@ -296,7 +503,7 @@ public final class CoreReadClient {
 
 @MainActor
 public final class CoreInbox: ObservableObject {
-  let api: CoreReadClient
+  public let api: CoreReadClient
   @Published private(set) var notices: [CoreNotice] = []
   @Published private(set) var selected: CoreNotice?
   @Published private(set) var decision: CoreDecision?
@@ -328,7 +535,11 @@ public final class CoreInbox: ObservableObject {
   private var _superAgent: SuperAgentStore?
   public var superAgent: SuperAgentStore {
     if let existing = _superAgent { return existing }
-    let created = SuperAgentStore()
+    let created = SuperAgentStore(
+      coreBaseURL: URL(string: api.baseURLString),
+      bearerToken: api.authToken,
+      urlSessionConfiguration: api.urlSessionConfiguration
+    )
     _superAgent = created
     return created
   }
