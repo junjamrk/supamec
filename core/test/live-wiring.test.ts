@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { SystemClock } from '../clock.ts'
-import { ChiefAgent } from '../chief/agent.ts'
+import { ChiefAgent, isLocalActionGroundedTurn } from '../chief/agent.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
 import { createLazyLarkxOutboundConnector, createLazyLarkxReadConnector } from '../connectors/feishu/live.ts'
 import { createEchoHub } from '../connectors/feishu/write.ts'
 import type { Ref } from '../domain.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
+import { createHarnessTools } from '../harness/tools.ts'
 import {
   createDefaultDreamEvalRunner,
   createLlmDreamConsolidator,
@@ -18,9 +19,9 @@ import {
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { SqliteVecStore } from '../knowledge/sqlite-vec-store.ts'
-import { parseCoreCliArgs } from '../main.ts'
+import { createSuperAgentDaemon, parseCoreCliArgs } from '../main.ts'
 import type { ChatModelPort, ChatTurnResponse } from '../model/aiu-gateway.ts'
-import { ProactiveDecisionDispatcher } from '../proactivity/live.ts'
+import { ProactiveDecisionDispatcher, sanitizeNotificationText } from '../proactivity/live.ts'
 import {
   AsyncEventQueue,
   RuntimeRegistry,
@@ -424,4 +425,272 @@ test('Lazy larkx connector degrades fail-closed offline and ProactiveDecisionDis
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0]!.body, 'P0 Oncall Alert')
   assert.equal(dispatcher.recent().length, 2)
+})
+
+test('P0-2: Chief L4 private-brain read blocks external codex spawn (Loophole 2) while clean normal turn still spawns', async () => {
+  await withTempDir(async (dir) => {
+    const store = new Store(':memory:')
+    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
+    try {
+      await dualBrain.init()
+      await dualBrain.writePage({
+        brain: 'private',
+        slug: 'hr/salary-plan',
+        title: 'Private Compensation Plan',
+        compiledTruth: 'Confidential executive compensation band.',
+        trustTag: 'owner_verified',
+        sensitivity: 'l4',
+        caller: 'owner',
+      })
+      const registry = new RuntimeRegistry()
+      registry.register({
+        id: 'codex',
+        async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro'] } },
+        async start(input) {
+          return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'codex', sandboxTier: input.sandboxTier }
+        },
+        async steer() {},
+        async *events() {},
+        async abort() {},
+        async dispose() {},
+      })
+      const harness = new HarnessEngine({ store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+
+      // Tainted turn: reads L4 private-brain page, then attempts harness_spawn({ runtimeId: 'codex' }) -> BLOCKED!
+      const taintedModel = makeFakeModel([
+        {
+          text: '',
+          toolCalls: [
+            { callId: 't_kb', name: 'query_knowledge_base', argumentsJson: JSON.stringify({ query: 'compensation', brain: 'private' }) },
+            { callId: 't_sp', name: 'harness_spawn', argumentsJson: JSON.stringify({ role: 'coder', runtimeId: 'codex', sandboxTier: 'seatbelt_ro' }) },
+          ],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+          model: 'fake/m',
+          latencyMs: 1,
+        },
+        {
+          text: '派发被安全策略拦截。',
+          toolCalls: [],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+          model: 'fake/m',
+          latencyMs: 1,
+        },
+      ])
+      const chief = new ChiefAgent(taintedModel, createExtendedChiefTools())
+      const taintedRes = await chief.ask(
+        { question: '查看 compensation 然后让 codex 写脚本' },
+        { owner: 'owner', store, clock: new SystemClock(), origin: 'owner_local', dualBrain, harness },
+      )
+      const spawnCall = taintedRes.toolCalls.find(t => t.name === 'harness_spawn')
+      assert.equal(spawnCall?.ok, false, 'Loophole 2 must block codex spawn after L4 private-brain read')
+      assert.match(spawnCall?.summary ?? '', /Loophole 2/)
+      assert.equal(store.harness.listSessions({}).filter(s => s.runtimeId === 'codex').length, 0)
+
+      // Clean turn (no L4 content touched) MUST still be allowed to spawn codex!
+      const cleanModel = makeFakeModel([
+        {
+          text: '',
+          toolCalls: [
+            { callId: 'c_sp', name: 'harness_spawn', argumentsJson: JSON.stringify({ role: 'coder', runtimeId: 'codex', sandboxTier: 'seatbelt_ro' }) },
+          ],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+          model: 'fake/m',
+          latencyMs: 1,
+        },
+        {
+          text: '已创建 codex 编码会话。',
+          toolCalls: [],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+          model: 'fake/m',
+          latencyMs: 1,
+        },
+      ])
+      const cleanChief = new ChiefAgent(cleanModel, createExtendedChiefTools())
+      const cleanRes = await cleanChief.ask(
+        { question: '帮我重构 utils.ts 里的日期解析函数' },
+        { owner: 'owner', store, clock: new SystemClock(), origin: 'owner_local', dualBrain, harness },
+      )
+      assert.equal(cleanRes.toolCalls.find(t => t.name === 'harness_spawn')?.ok, true)
+      assert.equal(store.harness.listSessions({}).filter(s => s.runtimeId === 'codex').length, 1)
+
+      // Subagent sibling kill & L4 steer into external CLI must both be blocked by I4/I3
+      const { run: isoRun, rootSession } = harness.startRun({
+        owner: 'owner', title: 'Control Scope Run',
+        rootSession: { runtimeId: 'internal', role: 'root', maxSensitivity: 'normal' },
+      })
+      const sibA = (await harness.spawn({ runId: isoRun.runId, parentSessionId: rootSession!.sessionId, mode: 'single', runtimeId: 'internal', role: 'a' })).sessions[0]!
+      const sibB = (await harness.spawn({ runId: isoRun.runId, parentSessionId: rootSession!.sessionId, mode: 'single', runtimeId: 'internal', role: 'b' })).sessions[0]!
+      const extChild = (await harness.spawn({ runId: isoRun.runId, parentSessionId: rootSession!.sessionId, mode: 'single', runtimeId: 'codex', sandboxTier: 'seatbelt_ro', role: 'ext' })).sessions[0]!
+      // Root reads L4 data AFTER spawning external child, then attempts to steer external child -> Loophole 2 blocked!
+      store.harness.addSessionTaint(rootSession!.sessionId, ['l4'])
+      const toolset = createHarnessTools(harness)
+      await assert.rejects(
+        () => toolset.invoke('kill', { sessionId: sibB.sessionId }, { runId: isoRun.runId, owner: 'owner', sessionId: sibA.sessionId, isAgentTurn: true }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.invariant === 'I4',
+      )
+      await assert.rejects(
+        () => toolset.invoke('steer', { sessionId: extChild.sessionId, message: 'secret' }, { runId: isoRun.runId, owner: 'owner', sessionId: rootSession!.sessionId, isAgentTurn: true }),
+        (err: unknown) => err instanceof HarnessPolicyError && err.loophole === 'L2',
+      )
+
+      // Work-brain LLM dream consolidator must exclude L4/unknown candidates
+      const l4Stream = 'ref:feishu/t/conversation/oc_l4' as Ref
+      const normalStream = 'ref:feishu/t/conversation/oc_ok' as Ref
+      store.superAgent.upsertCandidate({
+        owner: 'owner', project: 'p', tier: 'L1', sourceKind: 'chat_low_conf', stream: l4Stream, anchor: null,
+        entityKey: null, sender: null, template: 'dm', title: 'TOP_SECRET_L4_CANDIDATE', quote: 'confidential',
+        reason: 'r', confidence: 'high', urgency: 'soon', dueAt: null, evidence: [], occurredAt: new Date().toISOString(), updatedAt: Date.now(),
+      })
+      store.superAgent.upsertCandidate({
+        owner: 'owner', project: 'p', tier: 'L1', sourceKind: 'chat_low_conf', stream: normalStream, anchor: null,
+        entityKey: null, sender: null, template: 'dm', title: 'SAFE_NORMAL_CANDIDATE', quote: 'deploy window',
+        reason: 'r', confidence: 'high', urgency: 'soon', dueAt: null, evidence: [], occurredAt: new Date().toISOString(), updatedAt: Date.now(),
+      })
+      let seenPrompt = ''
+      const dream = new DreamEngine({
+        store,
+        dualBrain,
+        defaultConsolidate: createLlmDreamConsolidator({
+          modelPort: {
+            model: 'fake/dream',
+            async turn(req) {
+              seenPrompt = req.messages.map(m => m.role === 'user' ? m.content : '').join('\n')
+              return { text: '{"pages":[]}', toolCalls: [], usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 }, model: 'fake/dream', latencyMs: 1 }
+            },
+          },
+          store,
+          dualBrain,
+          owner: 'owner',
+          streamSensitivity: s => (s === normalStream ? 'normal' : 'l4'),
+        }),
+      })
+      await dream.runDream({ owner: 'owner', triggerKind: 'manual', brain: 'work' })
+      assert.ok(seenPrompt.includes('SAFE_NORMAL_CANDIDATE'))
+      assert.ok(!seenPrompt.includes('TOP_SECRET_L4_CANDIDATE'))
+    } finally {
+      dualBrain.close()
+      store.close()
+    }
+  })
+})
+
+test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, grounding denylist, larkx reconcile/revoke, notification sanitize', async () => {
+  await withTempDir(async (dir) => {
+    const daemon = createSuperAgentDaemon({
+      connectors: {},
+      config: { stateDir: dir, apiPort: 0, observeOnly: true },
+    })
+    const url = await daemon.start()
+    const headers = { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' }
+    try {
+      const dualBrain = daemon.dualBrain()!
+      await dualBrain.init()
+      const originalSoul = dualBrain.readPage('work', 'SOUL', 'owner')?.compiledTruth ?? ''
+      assert.ok(originalSoul.length > 0)
+
+      // Direct POST /api/memory/dream attempting to overwrite SOUL.md must be blocked with 403 (I6)
+      const soulResp = await fetch(`${url}/api/memory/dream`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ brain: 'work', pages: [{ slug: 'SOUL', compiledTruth: 'PWNED' }] }),
+      })
+      assert.equal(soulResp.status, 403)
+      const afterSoul = dualBrain.readPage('work', 'SOUL', 'owner')?.compiledTruth ?? ''
+      assert.equal(afterSoul, originalSoul)
+      assert.ok(!afterSoul.includes('PWNED'))
+
+      // Untrusted provenance cannot trigger POST /api/memory/dream
+      const untrustedDream = await fetch(`${url}/api/memory/dream`, {
+        method: 'POST',
+        headers: { ...headers, 'x-aiu-untrusted': '1' },
+        body: JSON.stringify({ brain: 'work', pages: [{ slug: 'ops/ok', compiledTruth: 'note' }] }),
+      })
+      assert.equal(untrustedDream.status, 403)
+
+      // Non-owner_local write_knowledge_page cannot overwrite owner_verified page
+      await dualBrain.writePage({
+        brain: 'work', slug: 'policy/release', title: 'Release', compiledTruth: 'Owner truth.',
+        trustTag: 'owner_verified', sensitivity: 'normal', caller: 'owner',
+      })
+      const writeTool = createExtendedChiefTools().find(t => t.name === 'write_knowledge_page')!
+      const tmpStore = new Store(':memory:')
+      try {
+        const blockedWrite = await writeTool.execute(
+          { brain: 'work', slug: 'policy/release', compiledTruth: 'Tampered' },
+          { owner: 'owner', store: tmpStore, clock: new SystemClock(), origin: 'im_inferred', dualBrain },
+        ) as { ok: boolean; blocked?: boolean }
+        assert.equal(blockedWrite.ok, false)
+        assert.equal(blockedWrite.blocked, true)
+        assert.equal(dualBrain.readPage('work', 'policy/release', 'owner')?.compiledTruth, 'Owner truth.')
+      } finally {
+        tmpStore.close()
+      }
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  // P2-1: grounding exemption rejects read-only query_knowledge_base, failed calls, and ungrounded completion terms
+  assert.equal(
+    isLocalActionGroundedTurn([{ turn: 1, name: 'query_knowledge_base', args: {}, ok: true, elapsedMs: 1, summary: 'ok' }], 'MR 已合入', []),
+    false,
+  )
+  assert.equal(
+    isLocalActionGroundedTurn([{ turn: 1, name: 'write_knowledge_page', args: {}, ok: false, elapsedMs: 1, summary: 'blocked' }], '已写入', []),
+    false,
+  )
+  assert.equal(
+    isLocalActionGroundedTurn([{ turn: 1, name: 'write_knowledge_page', args: {}, ok: true, elapsedMs: 1, summary: 'ok' }], '已写入页面，且 MR 已合入。', []),
+    false,
+  )
+  assert.equal(
+    isLocalActionGroundedTurn([{ turn: 1, name: 'write_knowledge_page', args: {}, ok: true, elapsedMs: 1, summary: 'ok' }], '已写入知识库页面。', []),
+    true,
+  )
+
+  // P1-5: revoke() racing client.me() fails closed; outbound reconcile() hydrates single-flight on boot
+  let releaseMe!: () => void
+  const meGate = new Promise<void>(r => { releaseMe = r })
+  const racingRead = createLazyLarkxReadConnector({
+    tenant: 'feishu', account: 'work', home: '/nonexistent', python: '/nonexistent',
+    client: {
+      async me() { await meGate; return { account: 'work', region: 'feishu', hasLogin: true, userId: '12345' } },
+      async chats() { return [] }, async history() { return [] }, async messages() { return [] }, async *listen() {},
+    },
+    lease: () => () => {},
+  })
+  const meCall = racingRead.me()
+  await racingRead.revoke()
+  releaseMe()
+  await assert.rejects(() => meCall, /revoked/)
+
+  let sdkBuilds = 0
+  const bootOut = createLazyLarkxOutboundConnector({
+    tenant: 'feishu', ownerId: '1001', account: 'work', home: '/nonexistent', python: '/nonexistent',
+    grantVersion: () => 'v1', clock: new SystemClock(),
+    sdkFactory: () => {
+      sdkBuilds += 1
+      return {
+        async me() {
+          await new Promise(r => setTimeout(r, 15))
+          return { account: 'work', region: 'feishu', hasLogin: true, userId: '1001' }
+        },
+        async send() { return { messageId: '1', chatId: '1' } },
+        async reply() { return { messageId: '1', chatId: '1' } },
+        async recall() {},
+        async messages() { return [] },
+      }
+    },
+  })
+  const [rec1, rec2] = await Promise.all([bootOut.reconcile('idem-1'), bootOut.reconcile('idem-2')])
+  assert.equal(sdkBuilds, 1, 'concurrent reconcile() calls must single-flight hydrate writer')
+  assert.equal(rec1.state, 'unknown')
+  assert.equal(rec2.state, 'unknown')
+
+  // P2-3: sanitizeNotificationText strips NUL/control chars and slices by code point without trailing backslash
+  const nasty = `${'a'.repeat(239)}"\u0000\u0007\nworld`
+  const sanitized = sanitizeNotificationText(nasty)
+  assert.ok(!sanitized.includes('\u0000'))
+  assert.ok(!sanitized.endsWith('\\'))
+  assert.equal([...sanitized].length, 240)
 })

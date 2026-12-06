@@ -1018,6 +1018,28 @@ export class HarnessStore {
     return Boolean(row)
   }
 
+  /**
+   * Returns `true` strictly when persisted transcript ends in an unfinished turn
+   * (trailing `user` prompt, or trailing `assistant` message with `toolCalls` awaiting results/follow-up LLM turn).
+   */
+  hasIncompleteTranscript(sessionId: string): boolean {
+    const transcript = this.loadTranscript(sessionId)
+    if (transcript.length === 0) return false
+    let lastUserIdx = -1
+    let lastAssistantIdx = -1
+    for (let i = 0; i < transcript.length; i += 1) {
+      const role = transcript[i]!.role
+      if (role === 'user') lastUserIdx = i
+      else if (role === 'assistant') lastAssistantIdx = i
+    }
+    if (lastUserIdx > lastAssistantIdx) return true
+    if (lastAssistantIdx >= 0) {
+      const calls = transcript[lastAssistantIdx]!.toolCalls ?? []
+      return calls.length > 0
+    }
+    return false
+  }
+
   beginToolCheckpoint(input: {
     sessionId: string
     toolCallId: string
@@ -1111,6 +1133,7 @@ export class HarnessStore {
     scope: DurableRequestScope
     requestId: string
     status: DurableRequestStatus
+    bootEpoch?: string | null
     sessionId?: string | null
     runId?: string | null
     responseJson?: string | null
@@ -1120,10 +1143,11 @@ export class HarnessStore {
     const now = input.nowMs ?? Date.now()
     this.db.prepare(`
       INSERT INTO durable_requests (
-        owner, scope, request_id, status, session_id, run_id, response_json, error_message, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        owner, scope, request_id, status, boot_epoch, session_id, run_id, response_json, error_message, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(owner, scope, request_id) DO UPDATE SET
         status = excluded.status,
+        boot_epoch = COALESCE(excluded.boot_epoch, durable_requests.boot_epoch),
         session_id = COALESCE(excluded.session_id, durable_requests.session_id),
         run_id = COALESCE(excluded.run_id, durable_requests.run_id),
         response_json = COALESCE(excluded.response_json, durable_requests.response_json),
@@ -1134,6 +1158,7 @@ export class HarnessStore {
       input.scope,
       input.requestId,
       input.status,
+      input.bootEpoch ?? null,
       input.sessionId ?? null,
       input.runId ?? null,
       input.responseJson ?? null,
@@ -1150,6 +1175,7 @@ export class HarnessStore {
       scope: String(r.scope) as DurableRequestScope,
       requestId: String(r.request_id),
       status: String(r.status) as DurableRequestStatus,
+      bootEpoch: r.boot_epoch == null ? null : String(r.boot_epoch),
       sessionId: r.session_id == null ? null : String(r.session_id),
       runId: r.run_id == null ? null : String(r.run_id),
       responseJson: r.response_json == null ? null : String(r.response_json),

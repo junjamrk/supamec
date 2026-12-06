@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { z } from 'zod'
+import type { Ref } from '../domain.ts'
 import type { ChatModelPort } from '../model/aiu-gateway.ts'
 import type { Store } from '../storage/store.ts'
 import type { KbDreamRunRecord, KbDreamTriggerKind } from '../storage/super-agent.ts'
@@ -207,6 +208,7 @@ export function createLlmDreamConsolidator(options: {
   store: Store
   dualBrain: DualBrainKB
   owner: string
+  streamSensitivity?: (stream: Ref) => SensitivityLevel
   maxPages?: number
   timeoutMs?: number
 }): DreamConsolidator {
@@ -217,12 +219,27 @@ export function createLlmDreamConsolidator(options: {
     const isPrivate = ctx.brain === 'private'
     const allMemory = options.store.superAgent.listMemory(options.owner)
     const scopedMemory = allMemory.filter((m) => {
+      if (isPrivate) return true
       const combined = `${m.project}\0${m.key}\0${m.sourceRef}\0${m.value}`
       const looksL4 = /\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) || L4_SECRET_LEAK_RE.test(combined)
-      return isPrivate ? true : !looksL4
+      if (looksL4) return false
+      if (m.sourceRef.startsWith('ref:')) {
+        if (!options.streamSensitivity) return false
+        return options.streamSensitivity(m.sourceRef as Ref) === 'normal'
+      }
+      return true
     }).slice(0, 40)
 
     const candidates = options.store.superAgent.listCandidates(options.owner, { state: 'open' })
+      .filter((c) => {
+        if (isPrivate) return true
+        if (!c.stream || !c.stream.startsWith('ref:')) return false
+        if (!options.streamSensitivity || options.streamSensitivity(c.stream as Ref) !== 'normal') {
+          return false
+        }
+        const combined = `${c.project}\0${c.title}\0${c.quote}\0${c.reason}`
+        return !/\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) && !L4_SECRET_LEAK_RE.test(combined)
+      })
       .slice(0, 25)
 
     const existingPages = await options.dualBrain.adapterFor(ctx.brain).listDocuments({
@@ -503,6 +520,15 @@ export class DreamEngine {
 
       const writeWorktreePage = (page: DreamPageConsolidation): string => {
         const slug = normalizePageSlug(page.slug)
+        const gate = isDreamConsolidationAllowed(brain, {
+          slug,
+          title: page.title,
+          compiledTruth: page.compiledTruth,
+          timelineEntry: page.timelineEntry,
+        })
+        if (!gate.allowed) {
+          throw new Error(`I6 write gate blocked dream write to '${slug}': ${gate.reason}`)
+        }
         const defaultSens: SensitivityLevel = brain === 'private' ? 'l4' : 'normal'
         const sensitivity = page.sensitivity ?? defaultSens
         if (brain === 'work' && sensitivity === 'l4') {

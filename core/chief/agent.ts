@@ -18,7 +18,12 @@ import {
   resolveToolReplayPolicy,
   type HarnessLoopTool,
 } from '../harness/agent-loop.ts'
-import { extractMemoryTrustTags, type TrustTag } from '../knowledge/trust.ts'
+import {
+  maxSensitivityLevel,
+  type DurableToolCheckpoint,
+  type DurableTranscriptMessage,
+} from '../harness/schema.ts'
+import { extractMemoryTrustTags, TRUST_TAGS, type TrustTag } from '../knowledge/trust.ts'
 import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage } from '../model/aiu-gateway.ts'
 import type { OwnerMemoryRecord } from '../storage/super-agent.ts'
 import { createChiefTools, toModelToolSpecs, type ChiefToolContext, type McpShapeTool, type SensitivityLevel } from './tools.ts'
@@ -132,7 +137,9 @@ export function estimateMemoryTokens(text: string): number {
   return Math.max(1, Math.ceil(cjk * 1.1 + other / 3.5))
 }
 
-export function inferMemorySensitivity(record: OwnerMemoryRecord & { sensitivity?: SensitivityLevel }): SensitivityLevel {
+export function inferMemorySensitivity(
+  record: Pick<OwnerMemoryRecord, 'project' | 'key' | 'sourceRef'> & { sensitivity?: SensitivityLevel },
+): SensitivityLevel {
   if (record.sensitivity === 'normal' || record.sensitivity === 'l4' || record.sensitivity === 'unknown') {
     return record.sensitivity
   }
@@ -354,7 +361,6 @@ function splitAnswerClauses(answer: string): string[] {
 }
 
 const LOCAL_ACTION_ONLY_TOOLS = new Set([
-  'query_knowledge_base',
   'write_knowledge_page',
   'manage_memory',
   'harness_spawn',
@@ -362,15 +368,225 @@ const LOCAL_ACTION_ONLY_TOOLS = new Set([
   'harness_control',
 ])
 
-function isLocalActionGroundedTurn(toolCalls: readonly ChiefToolTrace[], answer: string, draftKeys: readonly string[]): boolean {
+const UNEXEMPT_BUSINESS_COMPLETION_RE = /(?:已发送|已代发|消息已发|已回复|审批已通过|已审批|已拒绝|已合入|已合并|已解决|已关闭|构建成功|流水线通过|\b(?:merged|approved|rejected|resolved|closed|deployed|sent)\b)/iu
+
+export function isLocalActionGroundedTurn(
+  toolCalls: readonly ChiefToolTrace[],
+  answer: string,
+  draftKeys: readonly string[],
+): boolean {
   if (draftKeys.length > 0 || toolCalls.length === 0) return false
   const hasOkLocal = toolCalls.some(t => t.ok && LOCAL_ACTION_ONLY_TOOLS.has(t.name))
   if (!hasOkLocal) return false
   const touchedExternal = toolCalls.some(t => !LOCAL_ACTION_ONLY_TOOLS.has(t.name))
   if (touchedExternal) return false
-  // Never exempt answers claiming an external message/approval/MR was sent or completed.
-  if (/(?:已发送给|已代发|消息已发|审批已通过|MR\s*已合并|PR\s*已合并)/iu.test(answer)) return false
+  // Never exempt answers claiming an external message/approval/MR/issue was sent or completed.
+  if (UNEXEMPT_BUSINESS_COMPLETION_RE.test(answer)) return false
   return true
+}
+
+const VALID_TRUST_TAG_SET = new Set<string>(TRUST_TAGS)
+
+function parsePersistedToolJson(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const meterIdx = trimmed.lastIndexOf('\n[meter ')
+  const body = meterIdx >= 0 ? trimmed.slice(0, meterIdx).trim() : trimmed
+  try {
+    const parsed: unknown = JSON.parse(body)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    // Truncated or non-JSON tool payloads are skipped gracefully.
+  }
+  return null
+}
+
+function rehydrateChiefStateFromPersistedTools(
+  rows: readonly DurableTranscriptMessage[],
+  checkpoints: readonly DurableToolCheckpoint[],
+  opts: {
+    includeGroundingAndDrafts: boolean
+    processedCallIds: Set<string>
+    recordedCallIds: Set<string>
+    baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>
+    citations: Set<string>
+    draftKeys: string[]
+    citedTrustTags: Set<TrustTag>
+    citedObligations: ChiefObligationSummary[]
+    citedEntityKeys: Set<string>
+    citedEventRefs: Set<string>
+    toolCalls: ChiefToolTrace[]
+    recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
+  },
+): void {
+  const entries: Array<{ callId: string; toolName: string; content: string; isError: boolean }> = []
+  const seenInRows = new Set<string>()
+  for (const row of rows) {
+    if (row.role !== 'tool' || !row.toolName) continue
+    const callId = row.toolCallId ?? `seq_${row.seq}`
+    seenInRows.add(callId)
+    entries.push({ callId, toolName: row.toolName, content: row.content, isError: Boolean(row.isError) })
+  }
+  for (const ckpt of checkpoints) {
+    if (seenInRows.has(ckpt.toolCallId)) continue
+    if (ckpt.status !== 'completed' && ckpt.status !== 'error') continue
+    if (!ckpt.resultJson) continue
+    entries.push({
+      callId: ckpt.toolCallId,
+      toolName: ckpt.toolName,
+      content: ckpt.resultJson,
+      isError: ckpt.status === 'error',
+    })
+  }
+
+  for (const entry of entries) {
+    if (opts.processedCallIds.has(entry.callId)) continue
+    opts.processedCallIds.add(entry.callId)
+    const parsed = parsePersistedToolJson(entry.content)
+    const resultOk = !entry.isError && parsed?.ok !== false
+
+    if (opts.includeGroundingAndDrafts && !opts.recordedCallIds.has(entry.callId)) {
+      opts.recordedCallIds.add(entry.callId)
+      opts.toolCalls.push({
+        turn: 0,
+        name: entry.toolName,
+        args: {},
+        ok: resultOk,
+        elapsedMs: 0,
+        summary: resultOk ? 'resumed from transcript' : 'resumed error/interrupted',
+      })
+    }
+
+    if (!parsed) continue
+
+    if (entry.toolName === 'query_knowledge_base') {
+      const hits = Array.isArray(parsed.hits) ? parsed.hits : []
+      for (const rawHit of hits) {
+        if (!rawHit || typeof rawHit !== 'object') continue
+        const hit = rawHit as Record<string, unknown>
+        if (typeof hit.trustTag === 'string' && VALID_TRUST_TAG_SET.has(hit.trustTag)) {
+          opts.citedTrustTags.add(hit.trustTag as TrustTag)
+        }
+        const brain = typeof hit.brain === 'string' ? hit.brain : undefined
+        const slug = typeof hit.slug === 'string' ? hit.slug : undefined
+        if (opts.includeGroundingAndDrafts && brain && slug) {
+          opts.citations.add(`${brain}:${slug}`)
+        }
+        if (brain === 'private' || hit.sensitivity === 'l4') {
+          opts.recordTurnTaint('l4', ['kb:private', ...(brain && slug ? [`kb:${brain}:${slug}`] : [])])
+        } else if (hit.sensitivity === 'unknown') {
+          opts.recordTurnTaint('unknown')
+        }
+      }
+    } else if (entry.toolName === 'manage_memory') {
+      const items = Array.isArray(parsed.items) ? parsed.items : []
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue
+        const item = rawItem as Record<string, unknown>
+        const sourceRef = typeof item.sourceRef === 'string' ? item.sourceRef : ''
+        const tag: TrustTag = sourceRef.startsWith('dream:')
+          ? 'agent_dreamed'
+          : sourceRef.startsWith('im:')
+            ? 'third_party_untrusted'
+            : 'owner_verified'
+        opts.citedTrustTags.add(tag)
+        const recSens = inferMemorySensitivity({
+          project: String(item.project ?? ''),
+          key: String(item.key ?? ''),
+          sourceRef,
+        })
+        if (recSens === 'l4') {
+          opts.recordTurnTaint('l4', ['memory:l4'])
+        } else if (sourceRef.startsWith('ref:') && opts.baseCtx.streamSensitivity) {
+          opts.recordTurnTaint(opts.baseCtx.streamSensitivity(sourceRef as Ref), [`stream:${sourceRef}`])
+        }
+      }
+    } else if (entry.toolName === 'create_draft') {
+      if (Array.isArray(parsed.memoryTrustTags)) {
+        for (const t of parsed.memoryTrustTags) {
+          if (typeof t === 'string' && VALID_TRUST_TAG_SET.has(t)) {
+            opts.citedTrustTags.add(t as TrustTag)
+          }
+        }
+      }
+      if (
+        opts.includeGroundingAndDrafts
+        && parsed.ok === true
+        && typeof parsed.idempotencyKey === 'string'
+        && parsed.idempotencyKey
+        && !opts.draftKeys.includes(parsed.idempotencyKey)
+      ) {
+        opts.draftKeys.push(parsed.idempotencyKey)
+      }
+    } else if (entry.toolName === 'harness_board' || entry.toolName === 'harness_spawn') {
+      const msgs = Array.isArray(parsed.messages)
+        ? parsed.messages
+        : Array.isArray(parsed.boardMessages)
+          ? parsed.boardMessages
+          : []
+      for (const rawMsg of msgs) {
+        if (!rawMsg || typeof rawMsg !== 'object') continue
+        const msg = rawMsg as Record<string, unknown>
+        if (typeof msg.trustTag === 'string' && VALID_TRUST_TAG_SET.has(msg.trustTag)) {
+          opts.citedTrustTags.add(msg.trustTag as TrustTag)
+        }
+        if (Array.isArray(msg.taintTags)) {
+          const tags = msg.taintTags.filter((t): t is string => typeof t === 'string')
+          if (tags.includes('l4')) opts.recordTurnTaint('l4', tags)
+          else if (tags.includes('unknown')) opts.recordTurnTaint('unknown', tags)
+        }
+      }
+    }
+
+    if (entry.toolName === 'search_events' || entry.toolName === 'get_thread') {
+      const items = Array.isArray(parsed.items) ? parsed.items : []
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue
+        const item = rawItem as Record<string, unknown>
+        if (typeof item.stream === 'string' && opts.baseCtx.streamSensitivity) {
+          opts.recordTurnTaint(opts.baseCtx.streamSensitivity(item.stream as Ref), [`stream:${item.stream}`])
+        }
+        if (opts.includeGroundingAndDrafts && typeof item.id === 'string' && item.id.startsWith('ref:')) {
+          opts.citations.add(item.id)
+        }
+      }
+    } else if (entry.toolName === 'get_entity_status' && parsed.found === true && typeof parsed.entityKey === 'string') {
+      if (opts.baseCtx.entitySensitivity) {
+        opts.recordTurnTaint(opts.baseCtx.entitySensitivity(parsed.entityKey))
+      } else if (/(?:^|[:/_-])l4(?:$|[:/_-])|private[-_]brain/iu.test(parsed.entityKey)) {
+        opts.recordTurnTaint('l4', ['entity:l4'])
+      }
+      if (opts.includeGroundingAndDrafts) {
+        opts.citations.add(parsed.entityKey)
+      }
+    } else if (entry.toolName === 'list_obligations') {
+      for (const bucket of ['interrupt', 'pending_me', 'waiting_other', 'brief'] as const) {
+        const list = Array.isArray(parsed[bucket]) ? parsed[bucket] : []
+        for (const rawEntry of list) {
+          if (!rawEntry || typeof rawEntry !== 'object') continue
+          const item = rawEntry as Record<string, unknown>
+          if (typeof item.stream === 'string' && opts.baseCtx.streamSensitivity) {
+            opts.recordTurnTaint(opts.baseCtx.streamSensitivity(item.stream as Ref), [`stream:${item.stream}`])
+          }
+          if (opts.includeGroundingAndDrafts && typeof item.id === 'string') {
+            opts.citations.add(item.id)
+          }
+        }
+      }
+    }
+
+    if (opts.includeGroundingAndDrafts) {
+      collectToolGrounding(
+        entry.toolName,
+        parsed,
+        opts.citedObligations,
+        opts.citedEntityKeys,
+        opts.citedEventRefs,
+      )
+    }
+  }
 }
 
 function validateChiefFinalAnswer(
@@ -445,28 +661,58 @@ function validateChiefFinalAnswer(
  * supports `requestId` admission idempotency, and enforces `replay: 'safe' | 'unsafe'` on crash recovery.
  */
 export class ChiefAgent {
+  readonly bootEpoch: string
   private readonly model: ChatModelPort
   private readonly tools: readonly McpShapeTool[]
   private readonly toolSpecs: ReturnType<typeof toModelToolSpecs>
   private readonly now: () => number
+  private readonly inflightRequests = new Map<string, Promise<ChiefAskResult>>()
 
   constructor(
     model: ChatModelPort,
     tools: readonly McpShapeTool[] = createChiefTools(),
     now: () => number = () => Date.now(),
+    bootEpoch?: string,
   ) {
     this.model = model
     this.tools = tools
     this.toolSpecs = toModelToolSpecs(this.tools)
     this.now = now
+    this.bootEpoch = bootEpoch ?? `chief_boot_${randomUUID()}`
   }
 
   async ask(input: ChiefAskInput, baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>): Promise<ChiefAskResult> {
-    const question = input.question.trim()
     const requestId = input.requestId?.trim() || undefined
-    const durableStore = baseCtx.store.harness
+    if (requestId) {
+      const inflightKey = `${baseCtx.owner}\0chief_ask\0${requestId}`
+      const existingPromise = this.inflightRequests.get(inflightKey)
+      if (existingPromise) {
+        const res = await existingPromise
+        return { ...res, requestId, deduplicated: true }
+      }
+      const runPromise = this.executeAsk(input, baseCtx, requestId)
+      this.inflightRequests.set(inflightKey, runPromise)
+      try {
+        return await runPromise
+      } finally {
+        if (this.inflightRequests.get(inflightKey) === runPromise) {
+          this.inflightRequests.delete(inflightKey)
+        }
+      }
+    }
+    return this.executeAsk(input, baseCtx, undefined)
+  }
 
-    // Path A: admission-level `requestId` idempotency — return completed result or resume crashed in-flight session.
+  private async executeAsk(
+    input: ChiefAskInput,
+    baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
+    requestId: string | undefined,
+  ): Promise<ChiefAskResult> {
+    const question = input.question.trim()
+    const durableStore = baseCtx.store.harness
+    const currentBootEpoch = this.bootEpoch
+
+    // Path A: admission-level `requestId` idempotency — return completed result or resume crashed prior-boot session.
     let shouldResume = false
     let sessionId = input.sessionId?.trim() || ''
     if (requestId) {
@@ -479,16 +725,21 @@ export class ChiefAgent {
           // fall through to fresh execution if stored JSON is corrupt
         }
       }
-      if (prior?.status === 'in_flight' && prior.sessionId && durableStore.hasResumableTranscript(prior.sessionId)) {
-        sessionId = prior.sessionId
-        shouldResume = true
+      if (prior?.status === 'in_flight') {
+        if (prior.bootEpoch === currentBootEpoch) {
+          throw new Error(`Chief request '${requestId}' is already in_flight in boot epoch '${currentBootEpoch}'`)
+        }
+        if (prior.sessionId && durableStore.hasResumableTranscript(prior.sessionId)) {
+          sessionId = prior.sessionId
+          shouldResume = true
+        }
       }
     }
     if (!sessionId) {
       sessionId = requestId
         ? `chief_req_${createHash('sha256').update(`${baseCtx.owner}\0${requestId}`).digest('hex').slice(0, 24)}`
         : `chief_${randomUUID()}`
-    } else if (!shouldResume && input.sessionId?.trim() && durableStore.hasResumableTranscript(sessionId) && !requestId) {
+    } else if (!shouldResume && input.sessionId?.trim() && !requestId && durableStore.hasIncompleteTranscript(sessionId)) {
       shouldResume = true
     }
 
@@ -504,252 +755,379 @@ export class ChiefAgent {
         scope: 'chief_ask',
         requestId,
         status: 'in_flight',
+        bootEpoch: currentBootEpoch,
         sessionId,
         nowMs: startedAt,
       })
     }
 
-    const citations = new Set<string>()
-    const draftKeys: string[] = []
-    const toolCalls: ChiefToolTrace[] = []
-    const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
-    let activeTurn = 1
+    try {
+      const citations = new Set<string>()
+      const draftKeys: string[] = []
+      const toolCalls: ChiefToolTrace[] = []
+      const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+      let activeTurn = 1
 
-    const memory = baseCtx.store.superAgent.listMemory(baseCtx.owner)
-    const effectiveMaxSens = baseCtx.maxSensitivity ?? (input.sensitivity === 'normal' ? 'normal' : undefined)
-    const rankedMemory = scoreMemoryRelevance(memory, question, {
-      defaultProject: baseCtx.defaultProject,
-      maxSensitivity: effectiveMaxSens,
-      maxTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-    })
-
-    const citedTrustTags = new Set<TrustTag>(extractMemoryTrustTags(baseCtx.memoryCitations ?? []))
-    const memoryLines = rankedMemory.selected.map(m => m.line)
-    if (baseCtx.dualBrain) {
-      const caller = baseCtx.origin === 'owner_local' ? 'owner' : 'external'
-      const kbMaxSens: SensitivityLevel = caller === 'external'
-        ? 'normal'
-        : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
-      const brief = await baseCtx.dualBrain.brief(question, {
-        owner: baseCtx.owner,
-        caller,
-        maxSensitivity: kbMaxSens,
-        limit: 4,
-        maxChars: 900,
-      })
-      for (const hit of brief.citations) {
-        citedTrustTags.add(hit.trustTag)
-        citations.add(`${hit.brain}:${hit.slug}`)
-        memoryLines.push(`[kb:${hit.brain}/${hit.slug} | ${hit.trustTag}] ${hit.title}: ${hit.excerpt}`)
+      let turnSensitivity: SensitivityLevel = input.sensitivity === 'l4' && baseCtx.maxSensitivity !== 'normal'
+        ? 'l4'
+        : 'normal'
+      const turnTaintTags = new Set<string>(turnSensitivity === 'l4' ? ['l4', 'input:l4'] : [])
+      const recordTurnTaint = (level: SensitivityLevel, tags: readonly string[] = []) => {
+        turnSensitivity = maxSensitivityLevel(turnSensitivity, level)
+        for (const tag of tags) {
+          const clean = tag.trim()
+          if (clean) turnTaintTags.add(clean)
+        }
+        if (level === 'l4') turnTaintTags.add('l4')
+        else if (level === 'unknown') turnTaintTags.add('unknown')
       }
-    }
 
-    const instructions = buildChiefInstructions(
-      memoryLines,
-      DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-      this.tools.map(t => t.name),
-    )
+      const memory = baseCtx.store.superAgent.listMemory(baseCtx.owner)
+      const effectiveMaxSens = baseCtx.maxSensitivity ?? (input.sensitivity === 'normal' ? 'normal' : undefined)
+      const rankedMemory = scoreMemoryRelevance(memory, question, {
+        defaultProject: baseCtx.defaultProject,
+        maxSensitivity: effectiveMaxSens,
+        maxTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
+        sensitivityOf: rec => {
+          const inferred = inferMemorySensitivity(rec)
+          if (inferred === 'l4') return 'l4'
+          if (rec.sourceRef.startsWith('ref:') && baseCtx.streamSensitivity) {
+            return baseCtx.streamSensitivity(rec.sourceRef as Ref)
+          }
+          return inferred
+        },
+      })
 
-    const citedObligations: ChiefObligationSummary[] = []
-    const citedEntityKeys = new Set<string>()
-    const citedEventRefs = new Set<string>()
-    const ctx: ChiefToolContext = {
-      ...baseCtx,
-      onMemoryCitation: citation => {
-        citedTrustTags.add(citation.trustTag)
-        baseCtx.onMemoryCitation?.(citation)
-      },
-      getCitedMemoryTrustTags: () => {
-        const extra = baseCtx.getCitedMemoryTrustTags?.() ?? []
-        return [...new Set([...citedTrustTags, ...extra])]
-      },
-      onCitation: ref => {
-        if (!ref) return
-        citations.add(ref)
-        if (baseCtx.store.entity(ref)) citedEntityKeys.add(ref)
-        else if (ref.startsWith('ref:')) citedEventRefs.add(ref)
-      },
-      onDraftCreated: key => { if (key && !draftKeys.includes(key)) draftKeys.push(key) },
-    }
-
-    const makeMeter = (turns: number): ChiefMeterSnapshot => ({
-      turns,
-      maxTurns,
-      inputTokens: usage.inputTokens,
-      cachedInputTokens: usage.cachedInputTokens,
-      outputTokens: usage.outputTokens,
-      totalTokens: usage.totalTokens,
-      maxTotalTokens,
-      elapsedMs: Math.max(0, this.now() - startedAt),
-      timeoutMs,
-    })
-
-    const recordedCallIds = new Set<string>()
-    const loopTools: HarnessLoopTool[] = this.tools.map((tool, idx) => ({
-      name: tool.name,
-      description: tool.description,
-      parameters: this.toolSpecs[idx]!.parameters,
-      replay: resolveToolReplayPolicy(tool),
-      execute: async (params, toolCtx) => {
-        const t0 = this.now()
-        const validated = tool.inputSchema.safeParse(params ?? {})
-        if (!validated.success) {
-          const payload = { ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5) }
-          recordedCallIds.add(toolCtx.toolCallId)
-          toolCalls.push({
-            turn: activeTurn,
-            name: tool.name,
-            args: params ?? {},
-            ok: false,
-            elapsedMs: Math.max(0, this.now() - t0),
-            summary: 'invalid args',
-          })
-          return payload
+      for (const item of rankedMemory.selected) {
+        const rec = item.record
+        const recSens = inferMemorySensitivity(rec)
+        if (recSens === 'l4') {
+          recordTurnTaint('l4', ['memory:l4'])
+        } else if (rec.sourceRef.startsWith('ref:') && baseCtx.streamSensitivity) {
+          const streamSens = baseCtx.streamSensitivity(rec.sourceRef as Ref)
+          if (streamSens !== 'normal') recordTurnTaint(streamSens, [`stream:${rec.sourceRef}`])
         }
-        try {
-          const result = await tool.execute(validated.data, ctx)
-          collectToolGrounding(tool.name, result, citedObligations, citedEntityKeys, citedEventRefs)
-          const serialized = JSON.stringify(result)
-          recordedCallIds.add(toolCtx.toolCallId)
-          toolCalls.push({
-            turn: activeTurn,
-            name: tool.name,
-            args: validated.data,
-            ok: true,
-            elapsedMs: Math.max(0, this.now() - t0),
-            summary: `ok (${serialized.length} chars)`,
-          })
-          return result
-        } catch (error) {
-          const errMsg = error instanceof Error ? error.message : String(error)
-          recordedCallIds.add(toolCtx.toolCallId)
-          toolCalls.push({
-            turn: activeTurn,
-            name: tool.name,
-            args: validated.data,
-            ok: false,
-            elapsedMs: Math.max(0, this.now() - t0),
-            summary: errMsg.slice(0, 120),
-          })
-          return { ok: false, error: errMsg }
-        }
-      },
-    }))
+      }
 
-    const loop = new HarnessAgentLoop({
-      sessionId,
-      model: this.model.model,
-      systemPrompt: instructions,
-      sensitivity: input.sensitivity ?? 'unknown',
-      modelPort: this.model,
-      tools: loopTools,
-      initialMessages: input.history,
-      durableStore,
-      maxTurns,
-      budgetTokens: maxTotalTokens,
-      timeoutMs,
-      nowMs: this.now,
-      formatToolOutput: (raw, meta) => `${truncateOutput(raw, maxToolChars)}\n${formatTailMeter(makeMeter(meta.turn))}`,
-      onEvent: (ev) => {
-        if (ev.type === 'turn_start') {
-          activeTurn = ev.turn
-        } else if (ev.type === 'turn_end') {
-          usage.inputTokens += ev.usage.input
-          usage.cachedInputTokens += ev.usage.cachedInput
-          usage.outputTokens += ev.usage.output
-          usage.totalTokens += ev.usage.total
-        } else if (ev.type === 'tool_end' && !recordedCallIds.has(ev.toolCallId)) {
-          recordedCallIds.add(ev.toolCallId)
-          toolCalls.push({
-            turn: activeTurn,
-            name: ev.toolName,
-            args: {},
-            ok: !ev.isError,
-            elapsedMs: ev.elapsedMs,
-            summary: ev.isError ? 'unknown tool' : 'ok',
-          })
-        }
-      },
-    })
-
-    const loopRes = shouldResume ? await loop.resume() : await loop.run(question)
-    const turns = loopRes.turns
-    const lastText = loopRes.text.trim()
-
-    if (loopRes.stoppedReason === 'error') {
-      const msg = loopRes.errorMessage ?? 'Model error'
-      if (requestId) {
-        durableStore.upsertDurableRequest({
+      const citedTrustTags = new Set<TrustTag>(extractMemoryTrustTags(baseCtx.memoryCitations ?? []))
+      const memoryLines = rankedMemory.selected.map(m => m.line)
+      if (baseCtx.dualBrain) {
+        const caller = baseCtx.origin === 'owner_local' ? 'owner' : 'external'
+        const kbMaxSens: SensitivityLevel = caller === 'external'
+          ? 'normal'
+          : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
+        const brief = await baseCtx.dualBrain.brief(question, {
           owner: baseCtx.owner,
-          scope: 'chief_ask',
-          requestId,
-          status: 'failed',
-          sessionId,
-          errorMessage: msg,
-          nowMs: this.now(),
+          caller,
+          maxSensitivity: kbMaxSens,
+          limit: 4,
+          maxChars: 900,
+        })
+        for (const hit of brief.citations) {
+          citedTrustTags.add(hit.trustTag)
+          citations.add(`${hit.brain}:${hit.slug}`)
+          if (hit.brain === 'private' || hit.sensitivity === 'l4') {
+            recordTurnTaint('l4', ['kb:private', `kb:${hit.brain}:${hit.slug}`])
+          } else if (hit.sensitivity === 'unknown') {
+            recordTurnTaint('unknown')
+          }
+          memoryLines.push(`[kb:${hit.brain}/${hit.slug} | ${hit.trustTag}] ${hit.title}: ${hit.excerpt}`)
+        }
+      }
+
+      const instructions = buildChiefInstructions(
+        memoryLines,
+        DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
+        this.tools.map(t => t.name),
+      )
+
+      const citedObligations: ChiefObligationSummary[] = []
+      const citedEntityKeys = new Set<string>()
+      const citedEventRefs = new Set<string>()
+      const recordedCallIds = new Set<string>()
+      const rehydratedCallIds = new Set<string>()
+
+      const priorTranscript = durableStore.loadTranscript(sessionId)
+      const priorCheckpoints = priorTranscript.length > 0 ? durableStore.listToolCheckpoints(sessionId) : []
+      if (priorTranscript.length > 0 || priorCheckpoints.length > 0) {
+        rehydrateChiefStateFromPersistedTools(priorTranscript, priorCheckpoints, {
+          includeGroundingAndDrafts: shouldResume,
+          processedCallIds: rehydratedCallIds,
+          recordedCallIds,
+          baseCtx,
+          citations,
+          draftKeys,
+          citedTrustTags,
+          citedObligations,
+          citedEntityKeys,
+          citedEventRefs,
+          toolCalls,
+          recordTurnTaint,
         })
       }
-      return {
-        answer: lastText || `模型调用失败：${msg}`,
+
+      const ctx: ChiefToolContext = {
+        ...baseCtx,
+        onMemoryCitation: citation => {
+          citedTrustTags.add(citation.trustTag)
+          if (citation.brain === 'private' || citation.sensitivity === 'l4') {
+            recordTurnTaint('l4', [citation.brain ? `kb:${citation.brain}` : 'memory:l4'])
+          } else if (citation.sensitivity === 'unknown') {
+            recordTurnTaint('unknown')
+          }
+          baseCtx.onMemoryCitation?.(citation)
+        },
+        onTaintObserved: (level, tags) => {
+          recordTurnTaint(level, tags)
+          baseCtx.onTaintObserved?.(level, tags)
+        },
+        getTurnTaint: () => {
+          const parentTaint = baseCtx.getTurnTaint?.()
+          const combinedSens = parentTaint
+            ? maxSensitivityLevel(turnSensitivity, parentTaint.maxSensitivity)
+            : turnSensitivity
+          const combinedTags = [...new Set([...turnTaintTags, ...(parentTaint?.taintTags ?? [])])].sort()
+          return { maxSensitivity: combinedSens, taintTags: combinedTags }
+        },
+        getCitedMemoryTrustTags: () => {
+          const extra = baseCtx.getCitedMemoryTrustTags?.() ?? []
+          return [...new Set([...citedTrustTags, ...extra])]
+        },
+        onCitation: ref => {
+          if (!ref) return
+          citations.add(ref)
+          if (baseCtx.store.entity(ref)) citedEntityKeys.add(ref)
+          else if (ref.startsWith('ref:')) citedEventRefs.add(ref)
+        },
+        onDraftCreated: key => { if (key && !draftKeys.includes(key)) draftKeys.push(key) },
+      }
+
+      const makeMeter = (turns: number): ChiefMeterSnapshot => ({
+        turns,
+        maxTurns,
+        inputTokens: usage.inputTokens,
+        cachedInputTokens: usage.cachedInputTokens,
+        outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens,
+        maxTotalTokens,
+        elapsedMs: Math.max(0, this.now() - startedAt),
+        timeoutMs,
+      })
+
+      const loopTools: HarnessLoopTool[] = this.tools.map((tool, idx) => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: this.toolSpecs[idx]!.parameters,
+        replay: resolveToolReplayPolicy(tool),
+        execute: async (params, toolCtx) => {
+          const t0 = this.now()
+          const validated = tool.inputSchema.safeParse(params ?? {})
+          if (!validated.success) {
+            const payload = { ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5) }
+            recordedCallIds.add(toolCtx.toolCallId)
+            rehydratedCallIds.add(toolCtx.toolCallId)
+            toolCalls.push({
+              turn: activeTurn,
+              name: tool.name,
+              args: params ?? {},
+              ok: false,
+              elapsedMs: Math.max(0, this.now() - t0),
+              summary: 'invalid args',
+            })
+            return payload
+          }
+          try {
+            const result = await tool.execute(validated.data, ctx)
+            collectToolGrounding(tool.name, result, citedObligations, citedEntityKeys, citedEventRefs)
+            const serialized = JSON.stringify(result)
+            const resultObj = result && typeof result === 'object' && !Array.isArray(result)
+              ? result as Record<string, unknown>
+              : null
+            const resultOk = resultObj?.ok !== false
+            const failSummary = resultObj
+              ? String(resultObj.reason ?? resultObj.error ?? 'failed').slice(0, 120)
+              : 'failed'
+            recordedCallIds.add(toolCtx.toolCallId)
+            rehydratedCallIds.add(toolCtx.toolCallId)
+            toolCalls.push({
+              turn: activeTurn,
+              name: tool.name,
+              args: validated.data,
+              ok: resultOk,
+              elapsedMs: Math.max(0, this.now() - t0),
+              summary: resultOk ? `ok (${serialized.length} chars)` : failSummary,
+            })
+            return result
+          } catch (error) {
+            const errMsg = error instanceof Error ? error.message : String(error)
+            recordedCallIds.add(toolCtx.toolCallId)
+            rehydratedCallIds.add(toolCtx.toolCallId)
+            toolCalls.push({
+              turn: activeTurn,
+              name: tool.name,
+              args: validated.data,
+              ok: false,
+              elapsedMs: Math.max(0, this.now() - t0),
+              summary: errMsg.slice(0, 120),
+            })
+            return { ok: false, error: errMsg }
+          }
+        },
+      }))
+
+      const loop = new HarnessAgentLoop({
+        sessionId,
+        model: this.model.model,
+        systemPrompt: instructions,
+        sensitivity: baseCtx.maxSensitivity === 'normal' ? 'normal' : (input.sensitivity ?? 'unknown'),
+        modelPort: this.model,
+        tools: loopTools,
+        initialMessages: input.history,
+        durableStore,
+        maxTurns,
+        budgetTokens: maxTotalTokens,
+        timeoutMs,
+        nowMs: this.now,
+        formatToolOutput: (raw, meta) => `${truncateOutput(raw, maxToolChars)}\n${formatTailMeter(makeMeter(meta.turn))}`,
+        onEvent: (ev) => {
+          if (ev.type === 'turn_start') {
+            activeTurn = ev.turn
+          } else if (ev.type === 'turn_end') {
+            usage.inputTokens += ev.usage.input
+            usage.cachedInputTokens += ev.usage.cachedInput
+            usage.outputTokens += ev.usage.output
+            usage.totalTokens += ev.usage.total
+          } else if (ev.type === 'tool_end' && !recordedCallIds.has(ev.toolCallId)) {
+            recordedCallIds.add(ev.toolCallId)
+            rehydratedCallIds.add(ev.toolCallId)
+            toolCalls.push({
+              turn: activeTurn,
+              name: ev.toolName,
+              args: {},
+              ok: !ev.isError,
+              elapsedMs: ev.elapsedMs,
+              summary: ev.isError ? 'unknown tool' : 'ok',
+            })
+          }
+        },
+      })
+
+      const loopRes = shouldResume ? await loop.resume() : await loop.run(question)
+      if (shouldResume) {
+        rehydrateChiefStateFromPersistedTools(
+          durableStore.loadTranscript(sessionId),
+          durableStore.listToolCheckpoints(sessionId),
+          {
+            includeGroundingAndDrafts: true,
+            processedCallIds: rehydratedCallIds,
+            recordedCallIds,
+            baseCtx,
+            citations,
+            draftKeys,
+            citedTrustTags,
+            citedObligations,
+            citedEntityKeys,
+            citedEventRefs,
+            toolCalls,
+            recordTurnTaint,
+          },
+        )
+      }
+
+      const turns = loopRes.turns
+      const lastText = loopRes.text.trim()
+
+      if (loopRes.stoppedReason === 'error') {
+        const msg = loopRes.errorMessage ?? 'Model error'
+        if (requestId) {
+          durableStore.upsertDurableRequest({
+            owner: baseCtx.owner,
+            scope: 'chief_ask',
+            requestId,
+            status: 'failed',
+            bootEpoch: currentBootEpoch,
+            sessionId,
+            errorMessage: msg,
+            nowMs: this.now(),
+          })
+        }
+        return {
+          answer: lastText || `模型调用失败：${msg}`,
+          citations: [...citations],
+          draftKeys,
+          toolCalls,
+          meter: makeMeter(Math.max(1, turns)),
+          stoppedReason: 'model_error',
+          model: this.model.model,
+          sessionId,
+          ...(requestId ? { requestId } : {}),
+          ...(loopRes.resumed ? { resumed: true } : {}),
+          ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
+          ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
+        }
+      }
+
+      const stoppedReason: ChiefAskResult['stoppedReason'] =
+        loopRes.stoppedReason === 'budget_exceeded' ? 'max_tokens'
+        : loopRes.stoppedReason === 'aborted' ? 'timeout'
+        : loopRes.stoppedReason
+
+      const rawAnswer = lastText || (
+        stoppedReason === 'timeout'
+          ? '已达到本次查询时间上限，请缩小问题范围后重试。'
+          : stoppedReason === 'max_tokens'
+            ? '已达到本次查询 token 预算上限，请缩小问题范围后重试。'
+            : '已完成最大轮次工具检索，但尚未生成最终答复，请参考引用记录或进一步限定问题。'
+      )
+
+      const validated = lastText
+        ? validateChiefFinalAnswer(rawAnswer, citedObligations, citedEntityKeys, citedEventRefs, baseCtx, this.now(), draftKeys, toolCalls)
+        : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] } }
+
+      const finalResult: ChiefAskResult = {
+        answer: validated.answer,
         citations: [...citations],
         draftKeys,
         toolCalls,
-        meter: makeMeter(Math.max(1, turns)),
-        stoppedReason: 'model_error',
+        meter: makeMeter(turns),
+        stoppedReason,
         model: this.model.model,
+        validation: validated.validation,
         sessionId,
         ...(requestId ? { requestId } : {}),
         ...(loopRes.resumed ? { resumed: true } : {}),
         ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
         ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
       }
+
+      if (requestId) {
+        durableStore.upsertDurableRequest({
+          owner: baseCtx.owner,
+          scope: 'chief_ask',
+          requestId,
+          status: 'completed',
+          bootEpoch: currentBootEpoch,
+          sessionId,
+          responseJson: JSON.stringify(finalResult),
+          nowMs: this.now(),
+        })
+      }
+
+      return finalResult
+    } catch (error) {
+      if (requestId) {
+        durableStore.upsertDurableRequest({
+          owner: baseCtx.owner,
+          scope: 'chief_ask',
+          requestId,
+          status: 'failed',
+          bootEpoch: currentBootEpoch,
+          sessionId,
+          errorMessage: error instanceof Error ? error.message : String(error),
+          nowMs: this.now(),
+        })
+      }
+      throw error
     }
-
-    const stoppedReason: ChiefAskResult['stoppedReason'] =
-      loopRes.stoppedReason === 'budget_exceeded' ? 'max_tokens'
-      : loopRes.stoppedReason === 'aborted' ? 'timeout'
-      : loopRes.stoppedReason
-
-    const rawAnswer = lastText || (
-      stoppedReason === 'timeout'
-        ? '已达到本次查询时间上限，请缩小问题范围后重试。'
-        : stoppedReason === 'max_tokens'
-          ? '已达到本次查询 token 预算上限，请缩小问题范围后重试。'
-          : '已完成最大轮次工具检索，但尚未生成最终答复，请参考引用记录或进一步限定问题。'
-    )
-
-    const validated = lastText
-      ? validateChiefFinalAnswer(rawAnswer, citedObligations, citedEntityKeys, citedEventRefs, baseCtx, this.now(), draftKeys, toolCalls)
-      : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] } }
-
-    const finalResult: ChiefAskResult = {
-      answer: validated.answer,
-      citations: [...citations],
-      draftKeys,
-      toolCalls,
-      meter: makeMeter(turns),
-      stoppedReason,
-      model: this.model.model,
-      validation: validated.validation,
-      sessionId,
-      ...(requestId ? { requestId } : {}),
-      ...(loopRes.resumed ? { resumed: true } : {}),
-      ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
-      ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
-    }
-
-    if (requestId) {
-      durableStore.upsertDurableRequest({
-        owner: baseCtx.owner,
-        scope: 'chief_ask',
-        requestId,
-        status: 'completed',
-        sessionId,
-        responseJson: JSON.stringify(finalResult),
-        nowMs: this.now(),
-      })
-    }
-
-    return finalResult
   }
 }

@@ -8,7 +8,7 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import { isDreamConsolidationAllowed } from '../knowledge/dream.ts'
 import type { HarnessEngine } from '../harness/engine.ts'
-import type { ToolReplayPolicy } from '../harness/schema.ts'
+import { isExternalCliRuntime, sensitivityFromTaintTags, type ToolReplayPolicy } from '../harness/schema.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import {
   extractMemoryTrustTags,
@@ -61,6 +61,8 @@ export interface ChiefToolContext {
   readonly harnessTools?: HarnessToolset
   readonly memoryCitations?: readonly MemoryCitationLike[]
   readonly onMemoryCitation?: (citation: MemoryCitation) => void
+  readonly onTaintObserved?: (sensitivity: SensitivityLevel, tags?: readonly string[]) => void
+  readonly getTurnTaint?: () => { maxSensitivity: SensitivityLevel; taintTags: readonly string[] }
   readonly getCitedMemoryTrustTags?: () => readonly TrustTag[]
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
@@ -247,7 +249,13 @@ export function createChiefTools(): readonly McpShapeTool[] {
         limit: input.limit ?? 10,
         excludeStreams: ctx.excludedStreams?.(),
       }).filter(r => isStreamAllowed(r.stream, ctx))
-      for (const r of rows) ctx.onCitation?.(r.id)
+      for (const r of rows) {
+        ctx.onCitation?.(r.id)
+        if (ctx.streamSensitivity) {
+          const sens = ctx.streamSensitivity(r.stream)
+          if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`stream:${r.stream}`])
+        }
+      }
       return {
         count: rows.length,
         items: rows.map(r => compactMessage(r, ctx.store)),
@@ -266,7 +274,13 @@ export function createChiefTools(): readonly McpShapeTool[] {
       }
       const res = ctx.store.threadContext(input.stream, input.anchor, input.radius ?? 6)
       if (!res) return { found: false, items: [] }
-      for (const r of res.items) ctx.onCitation?.(r.id)
+      for (const r of res.items) {
+        ctx.onCitation?.(r.id)
+        if (ctx.streamSensitivity) {
+          const sens = ctx.streamSensitivity(r.stream)
+          if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`stream:${r.stream}`])
+        }
+      }
       return {
         found: true,
         stream: res.stream,
@@ -362,6 +376,17 @@ export function createChiefTools(): readonly McpShapeTool[] {
       ) =>
         filterProject(items).map(entry => {
           ctx.onCitation?.(entry.id)
+          if (ctx.streamSensitivity) {
+            const streams = [
+              entry.stream,
+              entry.candidate?.stream,
+              ...(entry.item?.streams ?? []),
+            ].filter((s): s is Ref => typeof s === 'string' && s.startsWith('ref:'))
+            for (const s of streams) {
+              const sens = ctx.streamSensitivity(s)
+              if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`stream:${s}`])
+            }
+          }
           return {
             disposition: semanticDisposition,
             kind: entry.kind,
@@ -435,6 +460,12 @@ export function createChiefTools(): readonly McpShapeTool[] {
           const live = await ctx.caps.entity(input.entityKey)
           if (live) {
             ctx.onCitation?.(input.entityKey)
+            if (ctx.entitySensitivity) {
+              const sens = ctx.entitySensitivity(input.entityKey)
+              if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`entity:${input.entityKey}`])
+            } else if (/(?:^|[:/_-])l4(?:$|[:/_-])|private[-_]brain/iu.test(input.entityKey)) {
+              ctx.onTaintObserved?.('l4', ['entity:l4'])
+            }
             return { found: true, refreshed: true, contextRev, ...live }
           }
         } catch (error) {
@@ -461,6 +492,12 @@ export function createChiefTools(): readonly McpShapeTool[] {
         return { found: false, contextRev }
       }
       ctx.onCitation?.(input.entityKey)
+      if (ctx.entitySensitivity) {
+        const sens = ctx.entitySensitivity(input.entityKey)
+        if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`entity:${input.entityKey}`])
+      } else if (/(?:^|[:/_-])l4(?:$|[:/_-])|private[-_]brain/iu.test(input.entityKey)) {
+        ctx.onTaintObserved?.('l4', ['entity:l4'])
+      }
       return {
         found: true,
         refreshed: false,
@@ -738,6 +775,17 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       if (input.brain === 'private' && (caller === 'external' || ctx.maxSensitivity === 'normal')) {
         return { ok: false, blocked: true, invariant: 'I3', reason: 'cannot_write_private_brain_from_normal_scope' }
       }
+      if (ctx.origin !== 'owner_local') {
+        const existingPage = ctx.dualBrain.readPage(input.brain, input.slug, caller)
+        if (existingPage?.trustTag === 'owner_verified') {
+          return {
+            ok: false,
+            blocked: true,
+            invariant: 'I6',
+            reason: 'untrusted_caller_cannot_overwrite_owner_verified_page',
+          }
+        }
+      }
       const trustTag: TrustTag = ctx.origin === 'owner_local' ? 'agent_dreamed' : 'third_party_untrusted'
       const written = await ctx.dualBrain.writePage({
         brain: input.brain,
@@ -809,6 +857,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       if (!ctx.harness) {
         return { ok: false, error: 'HarnessEngine is not configured on this host' }
       }
+      const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       const existingRun = input.runId ? ctx.harness.store.getRun(input.runId) : null
       let runId: string
       let parentSessionId: string | null = null
@@ -819,6 +868,16 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         runId = existingRun.runId
         const sessions = ctx.harness.store.listSessions({ runId })
         parentSessionId = sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId ?? null
+        if (parentSessionId && (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal')) {
+          ctx.harness.store.addSessionTaint(
+            parentSessionId,
+            [
+              ...turnTaint.taintTags,
+              ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+            ],
+            ctx.clock.now().getTime(),
+          )
+        }
       } else {
         const started = ctx.harness.startRun({
           owner: ctx.owner,
@@ -827,7 +886,8 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
           rootSession: {
             runtimeId: 'internal',
             role: 'chief_coordinator',
-            maxSensitivity: 'normal',
+            maxSensitivity: turnTaint.maxSensitivity,
+            taintTags: [...turnTaint.taintTags],
             sendMode: 'default',
           },
         })
@@ -850,6 +910,8 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         workspaceMode: input.workspaceMode,
         cwd: input.cwd,
         sandboxTier: input.sandboxTier,
+        ...(turnTaint.taintTags.length > 0 ? { taintTags: [...turnTaint.taintTags] } : {}),
+        ...(turnTaint.maxSensitivity !== 'normal' ? { maxSensitivity: turnTaint.maxSensitivity } : {}),
         prompt: input.prompt,
         autoStart: shouldStart,
         postResultToBoard: true,
@@ -863,7 +925,20 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       }
 
       const latestSessions = spawned.sessions.map(s => ctx.harness!.store.getSession(s.sessionId) ?? s)
-      const boardMessages = ctx.harness.store.readBoardMessages(runId, { limit: 20 })
+      const boardMessages = parentSessionId
+        ? ctx.harness.readBoard({ runId, sessionId: parentSessionId, limit: 20 }).messages
+        : ctx.harness.store.readBoardMessages(runId, { limit: 20 })
+      for (const m of boardMessages) {
+        const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
+        if (msgSens !== 'normal' || m.taintTags.length > 0) {
+          ctx.onTaintObserved?.(msgSens, m.taintTags)
+        }
+        ctx.onMemoryCitation?.({
+          trustTag: m.trustTag,
+          sensitivity: msgSens,
+          sourceRef: `board:${m.msgId}`,
+        })
+      }
       return {
         ok: true,
         runId,
@@ -886,6 +961,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
           topic: m.topic,
           body: m.body.slice(0, 1000),
           trustTag: m.trustTag,
+          taintTags: m.taintTags,
         })),
       }
     },
@@ -918,25 +994,47 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       if (!run || run.owner !== ctx.owner) {
         return { ok: false, error: `Run not found: ${input.runId}` }
       }
+      const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
+      const sessions = ctx.harness.store.listSessions({ runId: run.runId })
+      const rootOrFirst = sessions.find(s => s.depth === 0) ?? sessions[0]
       if (input.action === 'post') {
         if (!input.body) return { ok: false, error: 'body is required for post' }
-        const sessions = ctx.harness.store.listSessions({ runId: run.runId })
-        const sender = sessions.find(s => s.depth === 0) ?? sessions[0]
-        if (!sender) return { ok: false, error: 'No session exists in run to post from' }
+        if (!rootOrFirst) return { ok: false, error: 'No session exists in run to post from' }
+        const extraTags = [
+          ...turnTaint.taintTags,
+          ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+        ]
         const posted = ctx.harness.postBoard({
           runId: run.runId,
-          fromSessionId: sender.sessionId,
+          fromSessionId: rootOrFirst.sessionId,
           toSessionId: input.toSessionId ?? null,
           topic: input.topic ?? 'general',
           body: input.body,
+          ...(extraTags.length > 0 ? { taintTags: extraTags } : {}),
         })
         return { ok: true, message: posted }
       }
-      const messages = ctx.harness.store.readBoardMessages(run.runId, {
+      if (!rootOrFirst) {
+        return { ok: true, runId: run.runId, messages: [] }
+      }
+      const readRes = ctx.harness.readBoard({
+        runId: run.runId,
+        sessionId: rootOrFirst.sessionId,
         topic: input.topic,
         limit: input.limit ?? 30,
       })
-      return { ok: true, runId: run.runId, messages }
+      for (const m of readRes.messages) {
+        const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
+        if (msgSens !== 'normal' || m.taintTags.length > 0) {
+          ctx.onTaintObserved?.(msgSens, m.taintTags)
+        }
+        ctx.onMemoryCitation?.({
+          trustTag: m.trustTag,
+          sensitivity: msgSens,
+          sourceRef: `board:${m.msgId}`,
+        })
+      }
+      return { ok: true, runId: run.runId, messages: readRes.messages, mergedTaintTags: readRes.mergedTaintTags }
     },
   }
 
@@ -996,6 +1094,26 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       }
       if (input.action === 'steer') {
         if (!input.message) return { ok: false, error: 'message is required' }
+        const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
+        if (turnTaint.maxSensitivity === 'l4' && isExternalCliRuntime(sess.runtimeId)) {
+          return {
+            ok: false,
+            blocked: true,
+            invariant: 'I3',
+            loophole: 'L2',
+            reason: `Loophole 2 blocked: cannot steer external CLI runtime '${sess.runtimeId}' from L4-tainted Chief turn`,
+          }
+        }
+        if (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal') {
+          ctx.harness.store.addSessionTaint(
+            sess.sessionId,
+            [
+              ...turnTaint.taintTags,
+              ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+            ],
+            ctx.clock.now().getTime(),
+          )
+        }
         const updated = await ctx.harness.steerSession(sess.sessionId, input.message, 'steer')
         return { ok: true, session: updated }
       }

@@ -616,6 +616,8 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       try {
         return await engine.start()
       } catch (error) {
+        frontAppTracker.stop()
+        nlEmbedderClose?.()
         const code = (error as NodeJS.ErrnoException | null)?.code
         if (code === 'EADDRINUSE') {
           const diagnostics = {

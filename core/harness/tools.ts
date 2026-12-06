@@ -14,9 +14,11 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord } from '../outbound/intents.ts'
 import type { SuperAgentStore } from '../storage/super-agent.ts'
 import { resolveToolReplayPolicy, type HarnessLoopTool, type ToolReplayPolicy } from './agent-loop.ts'
-import type { HarnessEngine, RegisteredEngineTool } from './engine.ts'
+import { HarnessPolicyError, type HarnessEngine, type RegisteredEngineTool } from './engine.ts'
 import {
   harnessStateSchema,
+  isExternalCliRuntime,
+  isSensitivityPermitted,
   maxSensitivityLevel,
   providerCeilingSchema,
   sandboxTierSchema,
@@ -27,6 +29,7 @@ import {
   trustTagSchema,
   workflowModeSchema,
   workspaceModeSchema,
+  type HarnessSession,
   type SpawnSource,
 } from './schema.ts'
 
@@ -260,6 +263,57 @@ function requireBoundSessionId(ctx: HarnessToolContext, toolName: string): strin
   return ctx.sessionId
 }
 
+function isSameOrDescendantSession(
+  engine: HarnessEngine,
+  ancestorId: string,
+  target: HarnessSession,
+): boolean {
+  let cursor: HarnessSession | null = target
+  const visited = new Set<string>()
+  while (cursor) {
+    if (cursor.sessionId === ancestorId) return true
+    if (visited.has(cursor.sessionId) || !cursor.parentSessionId) return false
+    visited.add(cursor.sessionId)
+    cursor = engine.store.getSession(cursor.parentSessionId)
+  }
+  return false
+}
+
+function assertControlAuthorization(
+  engine: HarnessEngine,
+  ctx: HarnessToolContext,
+  targetSessionId: string,
+  toolName: 'steer' | 'interrupt' | 'kill',
+): { target: HarnessSession; caller: HarnessSession | null } {
+  const target = engine.store.getSession(targetSessionId)
+  if (!target) {
+    throw new HarnessPolicyError('not_found', 'I5', `Session not found: ${targetSessionId}`)
+  }
+  if (target.runId !== ctx.runId) {
+    throw new HarnessPolicyError(
+      'privilege_escalation',
+      'I4',
+      `${toolName} blocked: target session '${targetSessionId}' belongs to a different run`,
+    )
+  }
+  if (ctx.isAgentTurn !== true) {
+    return { target, caller: ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null }
+  }
+  const callerId = requireBoundSessionId(ctx, toolName)
+  const caller = engine.store.getSession(callerId)
+  if (!caller || caller.runId !== ctx.runId) {
+    throw new HarnessPolicyError('not_found', 'I4', `Caller session not found in run: ${callerId}`)
+  }
+  if (!isSameOrDescendantSession(engine, callerId, target)) {
+    throw new HarnessPolicyError(
+      'privilege_escalation',
+      'I4',
+      `${toolName} blocked: session '${callerId}' can only control itself or its descendant sessions`,
+    )
+  }
+  return { target, caller }
+}
+
 export function createHarnessTools(
   engine: HarnessEngine,
   opts: {
@@ -395,6 +449,8 @@ export function createHarnessTools(
     description: 'Read shared board messages for a session (enforces taint propagation and L4 board isolation).',
     inputSchema: readBoardSchema,
     readOnly: true,
+    // Fail-closed: `ack: true` mutates `acked_at`, so crash recovery must never blind-replay and drop unacked rows.
+    replay: 'unsafe',
     execute(input, ctx) {
       const sessionId = ctx.isAgentTurn === true
         ? requireBoundSessionId(ctx, 'read_board')
@@ -451,6 +507,8 @@ export function createHarnessTools(
     description: 'Zero-token async wait on board messages, task updates, or child session state transitions.',
     inputSchema: waitSchema,
     readOnly: true,
+    // Fail-closed: long-blocking wait must not auto-block startup recovery for up to 300s.
+    replay: 'unsafe',
     execute(input, ctx) {
       return engine.wait({
         runId: ctx.runId,
@@ -528,7 +586,33 @@ export function createHarnessTools(
     description: 'Inject a steering instruction into a running or waiting session.',
     inputSchema: steerSchema,
     readOnly: false,
-    execute(input) {
+    execute(input, ctx) {
+      const { target, caller } = assertControlAuthorization(engine, ctx, input.sessionId, 'steer')
+      if (caller && input.action !== 'interrupt') {
+        const callerSens = sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity)
+        if (callerSens === 'l4' && isExternalCliRuntime(target.runtimeId)) {
+          throw new HarnessPolicyError(
+            'taint_violation',
+            'I3',
+            `Loophole 2 blocked: L4-tainted session '${caller.sessionId}' cannot steer external CLI session '${target.sessionId}'`,
+            'L2',
+          )
+        }
+        if (!isSensitivityPermitted(callerSens, target.providerCeiling)) {
+          throw new HarnessPolicyError(
+            'taint_violation',
+            'I3',
+            `Loophole 2 blocked: caller sensitivity '${callerSens}' exceeds target ceiling '${target.providerCeiling}'`,
+            'L2',
+          )
+        }
+        if (caller.taintTags.length > 0 || callerSens !== 'normal') {
+          engine.store.addSessionTaint(
+            target.sessionId,
+            [...caller.taintTags, ...(callerSens === 'l4' ? ['l4'] : callerSens === 'unknown' ? ['unknown'] : [])],
+          )
+        }
+      }
       return engine.steerSession(input.sessionId, input.message, input.action)
     },
   }
@@ -538,7 +622,8 @@ export function createHarnessTools(
     description: 'Interrupt an active session and transition it to waiting.',
     inputSchema: interruptSchema,
     readOnly: false,
-    execute(input) {
+    execute(input, ctx) {
+      assertControlAuthorization(engine, ctx, input.sessionId, 'interrupt')
       return engine.interruptSession(input.sessionId, input.reason)
     },
   }
@@ -569,7 +654,8 @@ export function createHarnessTools(
     description: 'Terminate a session (and optionally its child subtree) cleanly.',
     inputSchema: killSchema,
     readOnly: false,
-    execute(input) {
+    execute(input, ctx) {
+      assertControlAuthorization(engine, ctx, input.sessionId, 'kill')
       return engine.killSession(input.sessionId, {
         reason: input.reason,
         cascadeChildren: input.cascadeChildren,

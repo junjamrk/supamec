@@ -523,6 +523,7 @@ export interface DurableRequestRecord {
   scope: DurableRequestScope
   requestId: string
   status: DurableRequestStatus
+  bootEpoch: string | null
   sessionId: string | null
   runId: string | null
   responseJson: string | null
@@ -582,11 +583,30 @@ export const durableAgentLoopMigration: Migration = {
   sql: DURABLE_AGENT_LOOP_SQL,
 }
 
+export const durableRequestBootEpochMigration: Migration = {
+  id: '032-durable-request-boot-epoch',
+  dependsOn: ['031-durable-agent-loop'],
+  sql: 'ALTER TABLE durable_requests ADD COLUMN boot_epoch TEXT;',
+}
+
+function ensureDurableRequestBootEpochColumn(db: { exec(sql: string): unknown }): void {
+  try {
+    db.exec('ALTER TABLE durable_requests ADD COLUMN boot_epoch TEXT;')
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    if (!/duplicate column name/iu.test(msg)) {
+      throw error
+    }
+  }
+}
+
 export function ensureDurableAgentLoopSchema(db: { exec(sql: string): unknown }): void {
   db.exec(DURABLE_AGENT_LOOP_SQL)
+  ensureDurableRequestBootEpochColumn(db)
 }
 
 export function ensureDynamicHarnessSchema(db: { exec(sql: string): unknown }): void {
   db.exec(DYNAMIC_HARNESS_SQL)
   db.exec(DURABLE_AGENT_LOOP_SQL)
+  ensureDurableRequestBootEpochColumn(db)
 }

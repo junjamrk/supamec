@@ -360,6 +360,8 @@ export class HarnessEngine {
   private readonly loops = new Map<string, HarnessAgentLoop>()
   private readonly runtimeHandles = new Map<string, RuntimeSessionHandle>()
   private readonly executions = new Map<string, Promise<void>>()
+  private readonly launchingSessions = new Set<string>()
+  private readonly inflightSpawns = new Map<string, Promise<SpawnResult>>()
   private readonly progress = new Map<string, SessionProgressTracker>()
   private readonly eventListeners = new Set<(event: HarnessEvent) => void>()
 
@@ -453,6 +455,9 @@ export class HarnessEngine {
     if (session.state === 'stopped') {
       throw new HarnessPolicyError('invalid_state', 'I1', `Cannot launch stopped session: ${sessionId}`)
     }
+    if (this.executions.has(sessionId) || this.launchingSessions.has(sessionId)) {
+      throw new HarnessPolicyError('invalid_state', 'I1', `Session '${sessionId}' is already executing`)
+    }
 
     const spec = session.agentSpecId ? this.store.getAgentSpec(session.agentSpecId) : null
     const systemPrompt =
@@ -464,21 +469,58 @@ export class HarnessEngine {
 
     const adapter = session.runtimeId !== 'internal' ? this.resolveRuntimeAdapter(session.runtimeId) : undefined
     if (adapter) {
-      const handle = await adapter.start({
-        sessionId: session.sessionId,
-        runId: session.runId,
-        cwd: session.cwd,
-        ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
-        ...(this.workBrainDir ? { workBrainDir: this.workBrainDir } : {}),
-        ...(session.model ? { model: session.model } : {}),
-        prompt,
-        systemPrompt,
-        sandboxTier: session.sandboxTier,
-        maxSensitivity: session.maxSensitivity,
-        ...(session.nativeSessionId ? { nativeSessionId: session.nativeSessionId } : {}),
-        skipCanary: input.skipCanaryProbe ?? !this.runCanaryProbeOnSpawn,
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-      })
+      this.launchingSessions.add(session.sessionId)
+      let handle: RuntimeSessionHandle
+      try {
+        handle = await adapter.start({
+          sessionId: session.sessionId,
+          runId: session.runId,
+          cwd: session.cwd,
+          ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
+          ...(this.workBrainDir ? { workBrainDir: this.workBrainDir } : {}),
+          ...(session.model ? { model: session.model } : {}),
+          prompt,
+          systemPrompt,
+          sandboxTier: session.sandboxTier,
+          maxSensitivity: session.maxSensitivity,
+          ...(session.nativeSessionId ? { nativeSessionId: session.nativeSessionId } : {}),
+          skipCanary: input.skipCanaryProbe ?? !this.runCanaryProbeOnSpawn,
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        })
+      } finally {
+        this.launchingSessions.delete(session.sessionId)
+      }
+
+      // Guard against stopRun() / killSession() racing with async adapter.start() (I5).
+      const postStartRun = this.store.getRun(session.runId)
+      const postStartSession = this.store.getSession(session.sessionId)
+      if (
+        !postStartRun
+        || postStartRun.state === 'stopped'
+        || postStartRun.outboxFrozen
+        || !postStartSession
+        || postStartSession.state === 'stopped'
+      ) {
+        try {
+          await adapter.abort(handle, 'Session or run stopped during launch')
+        } catch {
+          // best-effort abort
+        }
+        try {
+          await adapter.dispose(handle)
+        } catch {
+          // best-effort dispose
+        }
+        throw new HarnessPolicyError(
+          'invalid_state',
+          'I5',
+          `Cannot launch session '${session.sessionId}': session or run was stopped during startup`,
+        )
+      }
+
+      if (postStartRun.state !== 'running') {
+        this.store.updateRunState(postStartRun.runId, 'running', { nowMs: this.nowMs() })
+      }
       this.runtimeHandles.set(session.sessionId, handle)
       const running = this.store.updateSession(
         session.sessionId,
@@ -675,7 +717,7 @@ export class HarnessEngine {
    */
   async resumeSession(
     sessionId: string,
-    opts: { systemPrompt?: string; maxTurns?: number; postResultToBoard?: boolean; timeoutMs?: number } = {},
+    opts: { prompt?: string; systemPrompt?: string; maxTurns?: number; postResultToBoard?: boolean; timeoutMs?: number } = {},
   ): Promise<HarnessSession> {
     const session = this.store.getSession(sessionId)
     if (!session) {
@@ -688,9 +730,23 @@ export class HarnessEngine {
     if (session.state === 'stopped') {
       throw new HarnessPolicyError('invalid_state', 'I1', `Cannot resume stopped session: ${sessionId}`)
     }
-    if (this.executions.has(sessionId)) {
+    if (this.executions.has(sessionId) || this.launchingSessions.has(sessionId)) {
       return session
     }
+
+    const externalAdapter = session.runtimeId !== 'internal'
+      ? this.resolveRuntimeAdapter(session.runtimeId)
+      : undefined
+    if (externalAdapter && session.nativeSessionId && session.nativeSessionId.trim().length > 0) {
+      return this.launchSession(sessionId, {
+        prompt: opts.prompt?.trim() || 'Continue.',
+        systemPrompt: opts.systemPrompt,
+        maxTurns: opts.maxTurns,
+        postResultToBoard: opts.postResultToBoard,
+        timeoutMs: opts.timeoutMs,
+      })
+    }
+
     if (!this.store.hasResumableTranscript(sessionId)) {
       throw new HarnessPolicyError('invalid_state', 'I1', `Session '${sessionId}' has no durable transcript to resume`)
     }
@@ -730,6 +786,34 @@ export class HarnessEngine {
     }
 
     const now = this.nowMs()
+    if (session.budgetTokens > 0 && session.usedTokens >= session.budgetTokens) {
+      const blocked = this.store.updateSession(
+        session.sessionId,
+        { state: 'blocked', blockedReason: 'budget_exceeded' },
+        now,
+      )!
+      this.emitAndRecordEvent({
+        runId: session.runId,
+        sessionId: session.sessionId,
+        kind: 'loop.finished',
+        taintTags: blocked.taintTags,
+        payload: {
+          stoppedReason: 'budget_exceeded',
+          resumed: cfg.mode === 'resume',
+          replayedTools: [],
+          interruptedTools: [],
+          turns: 0,
+          totalTokens: 0,
+          chars: 0,
+        },
+        nowMs: now,
+      })
+      return blocked
+    }
+    const remainingBudget = session.budgetTokens > 0
+      ? Math.max(1, session.budgetTokens - session.usedTokens)
+      : 0
+
     const loopTools = this.defaultLoopTools ? this.defaultLoopTools(session, run) : []
     const loop = new HarnessAgentLoop({
       sessionId: session.sessionId,
@@ -740,7 +824,7 @@ export class HarnessEngine {
       durableStore: this.store,
       tools: loopTools,
       maxTurns: cfg.maxTurns,
-      budgetTokens: session.budgetTokens,
+      budgetTokens: remainingBudget,
       timeoutMs: cfg.timeoutMs,
       nowMs: this.nowMs,
       onEvent: (ev) => {
@@ -788,13 +872,16 @@ export class HarnessEngine {
             nowMs: evNow,
           })
         } else if (ev.type === 'turn_end') {
-          const nextUsed = current.usedTokens + ev.usage.total
-          this.store.updateSession(session.sessionId, { usedTokens: nextUsed }, evNow)
+          const updatedSess = this.store.addSessionTokens(session.sessionId, ev.usage.total, evNow)
+          const nextUsed = updatedSess?.usedTokens ?? (current.usedTokens + ev.usage.total)
           this.recordProgress(session.sessionId, `turn_end:${ev.turn}:${nextUsed}`)
         }
       },
     })
     this.loops.set(session.sessionId, loop)
+    if (run.state !== 'running') {
+      this.store.updateRunState(run.runId, 'running', { nowMs: now })
+    }
     const running = this.store.updateSession(
       session.sessionId,
       { state: 'running', blockedReason: null },
@@ -1129,31 +1216,69 @@ export class HarnessEngine {
   // ---- Spawn (I1, I3+L2, I4, I5, I7) ----
 
   async spawn(input: SpawnInput): Promise<SpawnResult> {
-    const now = this.nowMs()
-    const source: SpawnSource = input.source ?? 'agent'
     const run = this.store.getRun(input.runId)
     if (!run) {
       throw new HarnessPolicyError('not_found', 'I1', `Run not found: ${input.runId}`)
     }
-
-    // Path A: admission-level `requestId` idempotency — reattach to existing subagent handle on retry/restart.
     const requestId = input.requestId?.trim() || undefined
     if (requestId) {
+      const inflightKey = `${run.owner}\0harness_spawn\0${requestId}`
+      const active = this.inflightSpawns.get(inflightKey)
+      if (active) {
+        const res = await active
+        return { ...res, deduplicated: true }
+      }
+      const p = this.executeSpawn(input, run, requestId)
+      this.inflightSpawns.set(inflightKey, p)
+      try {
+        return await p
+      } finally {
+        if (this.inflightSpawns.get(inflightKey) === p) {
+          this.inflightSpawns.delete(inflightKey)
+        }
+      }
+    }
+    return this.executeSpawn(input, run, undefined)
+  }
+
+  private async executeSpawn(
+    input: SpawnInput,
+    run: HarnessRun,
+    requestId: string | undefined,
+  ): Promise<SpawnResult> {
+    const now = this.nowMs()
+    const source: SpawnSource = input.source ?? 'agent'
+
+    // Path A: admission-level `requestId` idempotency — reattach to existing subagent handle on retry/restart.
+    let priorPlannedSessionIds: string[] | undefined
+    if (requestId) {
       const prior = this.store.getDurableRequest(run.owner, 'harness_spawn', requestId)
-      if (prior && prior.responseJson && prior.status !== 'failed') {
-        try {
-          const saved = JSON.parse(prior.responseJson) as { sessionIds?: string[]; taskIds?: string[] }
-          const existingSessions = (saved.sessionIds ?? [])
-            .map((id) => this.store.getSession(id))
-            .filter((s): s is HarnessSession => Boolean(s))
-          if (existingSessions.length > 0) {
-            const existingTasks = (saved.taskIds ?? [])
-              .map((id) => this.store.getTask(id))
-              .filter((t): t is SharedTask => Boolean(t))
-            return { sessions: existingSessions, tasks: existingTasks, deduplicated: true }
+      if (prior && prior.status !== 'failed') {
+        if (prior.responseJson) {
+          try {
+            const saved = JSON.parse(prior.responseJson) as { sessionIds?: string[]; taskIds?: string[] }
+            const existingSessions = (saved.sessionIds ?? [])
+              .map((id) => this.store.getSession(id))
+              .filter((s): s is HarnessSession => Boolean(s))
+            if (existingSessions.length > 0) {
+              const existingTasks = (saved.taskIds ?? [])
+                .map((id) => this.store.getTask(id))
+                .filter((t): t is SharedTask => Boolean(t))
+              return { sessions: existingSessions, tasks: existingTasks, deduplicated: true }
+            }
+            if (prior.status === 'in_flight' && Array.isArray(saved.sessionIds) && saved.sessionIds.length > 0) {
+              priorPlannedSessionIds = saved.sessionIds
+            }
+          } catch {
+            // fall through to fresh spawn if stored JSON is corrupt
           }
-        } catch {
-          // fall through to fresh spawn if stored JSON is corrupt
+        }
+        if (prior.status === 'in_flight' && prior.bootEpoch === this.bootEpoch) {
+          throw new HarnessPolicyError(
+            'invalid_state',
+            'I1',
+            `Spawn request '${requestId}' is already in_flight in boot epoch '${this.bootEpoch}'`,
+          )
         }
       }
     }
@@ -1230,253 +1355,301 @@ export class HarnessEngine {
     // I7: sandbox floor validation
     this.validateSandboxFloor(targetRuntimeId, targetSandboxTier)
 
-    // Real RuntimeAdapter deterministic probe when registered & enabled (default true)
-    if (this.runCanaryProbeOnSpawn && !input.skipCanaryProbe) {
-      const adapter = this.resolveRuntimeAdapter(targetRuntimeId)
-      if (adapter) {
-        const probe = await adapter.probe({
-          cwd: input.cwd ?? parent?.cwd ?? process.cwd(),
-          sandboxTier: targetSandboxTier,
-        })
-        if (!probe.available || !probe.canaryPassed) {
-          throw new HarnessPolicyError(
-            'sandbox_violation',
-            'I7',
-            `Sandbox probe failed for runtime ${targetRuntimeId}: ${probe.canaryDetail ?? 'unavailable'}`,
-          )
-        }
-      }
-    }
-
-    // I4: Monotonic permissions (only explicit owner_ui bypasses child monotonic ceiling)
-    if (input.sendMode === 'auto-60s') {
-      throw new HarnessPolicyError('privilege_escalation', 'I4', "SendMode 'auto-60s' is globally disallowed")
-    }
-
-    if (parent && source !== 'owner_ui') {
-      // Sandbox monotonicity
-      if (SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier]) {
-        throw new HarnessPolicyError(
-          'privilege_escalation',
-          'I4',
-          `Child sandboxTier '${targetSandboxTier}' exceeds parent '${parent.sandboxTier}'`,
-        )
-      }
-      // Sensitivity ceiling monotonicity
-      const requestedMaxSens = input.maxSensitivity ?? spec?.maxSensitivity
-      if (
-        requestedMaxSens !== undefined &&
-        !isSensitivityPermitted(requestedMaxSens, parent.maxSensitivity)
-      ) {
-        throw new HarnessPolicyError(
-          'privilege_escalation',
-          'I4',
-          `Child maxSensitivity '${requestedMaxSens}' exceeds parent '${parent.maxSensitivity}'`,
-        )
-      }
-    }
-
-    const childSendMode: SendMode = parent
-      ? clampChildSendMode(input.sendMode, parent.sendMode, source)
-      : (input.sendMode ?? 'default')
-
-    // I3 + Loophole 2: Taint inheritance on spawn / fork
-    const inheritedTags = parent ? parent.taintTags : []
-    const combinedTaintTags = mergeTaintTags(inheritedTags, input.taintTags ?? [])
-    const baseSensFloor =
-      parent && source !== 'owner_ui'
-        ? parent.maxSensitivity
-        : (input.maxSensitivity ?? spec?.maxSensitivity ?? parent?.maxSensitivity ?? 'normal')
-    const effectiveSensitivity = sensitivityFromTaintTags(combinedTaintTags, baseSensFloor)
-
-    // Loophole 2: fork (or child spawn) inherits full parent taint and FORBIDS 'l4' when target runtime is an external CLI
-    if (isExternalCliRuntime(targetRuntimeId) && effectiveSensitivity === 'l4') {
-      this.emitAndRecordEvent({
-        runId: run.runId,
-        sessionId: parent?.sessionId ?? null,
-        kind: 'security.loophole2_blocked',
-        taintTags: combinedTaintTags,
-        payload: {
-          mode: input.mode,
-          targetRuntimeId,
-          targetModel,
-          effectiveSensitivity,
-        },
-        nowMs: now,
-      })
-      throw new HarnessPolicyError(
-        'taint_violation',
-        'I3',
-        `Loophole 2 blocked: cannot ${input.mode === 'fork' ? 'fork' : 'spawn'} L4-tainted context to external CLI runtime '${targetRuntimeId}'`,
-        'L2',
-      )
-    }
-
-    if (!isSensitivityPermitted(effectiveSensitivity, targetProviderCeiling)) {
-      throw new HarnessPolicyError(
-        'taint_violation',
-        'I3',
-        `Session sensitivity '${effectiveSensitivity}' exceeds target provider ceiling '${targetProviderCeiling}' (${targetModel})`,
-        input.mode === 'fork' ? 'L2' : undefined,
-      )
-    }
-
-    // I5 + I4: Budget slicing
-    let perChildBudget = input.budgetTokens
-    if (parent && source !== 'owner_ui') {
-      const siblingAllocated = this.store
-        .listChildSessions(parent.sessionId)
-        .reduce((acc, c) => acc + c.budgetTokens, 0)
-      const parentRemaining = Math.max(0, parent.budgetTokens - parent.usedTokens - siblingAllocated)
-      if (perChildBudget !== undefined) {
-        if (perChildBudget * spawnCount > parentRemaining) {
-          throw new HarnessPolicyError(
-            'budget_exceeded',
-            'I4',
-            `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${parentRemaining})`,
-          )
-        }
-      } else {
-        perChildBudget = Math.floor(parentRemaining / spawnCount)
-      }
-    } else if (perChildBudget === undefined) {
-      perChildBudget = Math.max(10_000, Math.floor(run.budgetTokens / Math.max(1, spawnCount)))
-    }
-
-    const baseCwd = resolve(input.cwd ?? parent?.cwd ?? process.cwd())
-    const workspaceMode: WorkspaceMode = input.workspaceMode ?? 'inherit'
+    // Write-ahead `in_flight` record BEFORE async `adapter.probe()` and `launchSession()` (I1/I2).
+    const plannedSessionIds =
+      priorPlannedSessionIds && priorPlannedSessionIds.length === spawnCount
+        ? priorPlannedSessionIds
+        : Array.from({ length: spawnCount }, () => `sess_${randomUUID()}`)
     const createdTasks: SharedTask[] = []
-    if (input.mode === 'tasks' && input.tasks && input.tasks.length > 0) {
-      for (const t of input.tasks) {
-        createdTasks.push(
-          this.store.createTask({
-            taskId: t.taskId,
-            runId: run.runId,
-            title: t.title,
-            description: t.description,
-            requiredRole: t.requiredRole ?? input.role ?? spec?.role ?? null,
-            dependsOn: t.dependsOn,
-            nowMs: now,
-          }),
-        )
-      }
-    }
-
     const createdSessions: HarnessSession[] = []
-    for (let idx = 0; idx < spawnCount; idx++) {
-      const sessionId = `sess_${randomUUID()}`
-      let worktreePath: string | null = null
-      let effectiveCwd = baseCwd
-      if (workspaceMode === 'worktree') {
-        const wt = this.worktreePreparer({
-          repoCwd: baseCwd,
-          sessionId,
-          runId: run.runId,
-        })
-        worktreePath = wt.worktreePath
-        effectiveCwd = wt.worktreePath
-      }
-
-      const taskForShard = input.mode === 'tasks' ? createdTasks[idx] : undefined
-      const sess = this.store.createSession({
-        sessionId,
-        runId: run.runId,
-        parentSessionId: parent?.sessionId ?? null,
-        depth,
-        agentSpecId: spec?.specId ?? null,
-        runtimeId: targetRuntimeId,
-        model: targetModel,
-        providerCeiling: targetProviderCeiling,
-        role: taskForShard?.requiredRole ?? input.role ?? spec?.role ?? parent?.role ?? 'worker',
-        workspaceMode,
-        cwd: effectiveCwd,
-        worktreePath,
-        sandboxTier: targetSandboxTier,
-        nativeSessionId: input.mode === 'fork' ? (input.nativeSessionId ?? null) : (input.nativeSessionId ?? null),
-        bootEpoch: this.bootEpoch,
-        taintTags: combinedTaintTags,
-        maxSensitivity: effectiveSensitivity,
-        sendMode: childSendMode,
-        budgetTokens: perChildBudget,
-        state: 'running',
-        summary: input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null),
-        nowMs: now,
-      })
-
-      this.progress.set(sess.sessionId, {
-        lastProgressAt: now,
-        lastSignature: 'spawned',
-        noProgressPolls: 0,
-      })
-
-      if (taskForShard) {
-        this.store.claimTask({
-          taskId: taskForShard.taskId,
-          sessionId: sess.sessionId,
-          expectedVersion: taskForShard.version,
-          nowMs: now,
-        })
-      }
-
-      this.emitAndRecordEvent({
-        runId: run.runId,
-        sessionId: sess.sessionId,
-        kind: input.mode === 'fork' ? 'session.forked' : 'session.spawned',
-        taintTags: sess.taintTags,
-        payload: {
-          mode: input.mode,
-          source,
-          parentSessionId: parent?.sessionId ?? null,
-          depth,
-          runtimeId: sess.runtimeId,
-          model: sess.model,
-          workspaceMode: sess.workspaceMode,
-          worktreePath: sess.worktreePath,
-          sandboxTier: sess.sandboxTier,
-          sendMode: sess.sendMode,
-          budgetTokens: sess.budgetTokens,
-          forkedFromNativeSessionId: input.mode === 'fork' ? parent?.nativeSessionId ?? null : undefined,
-        },
-        nowMs: now,
-      })
-
-      let finalSess = sess
-      const explicitPrompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
-      if (input.autoStart === true || explicitPrompt.length > 0) {
-        const shardPrompt = taskForShard
-          ? `${explicitPrompt ? `${explicitPrompt}\n\n` : ''}Task: ${taskForShard.title}${taskForShard.description ? `\n${taskForShard.description}` : ''}`
-          : explicitPrompt
-        const launchPrompt = shardPrompt || input.summary?.trim() || `Execute role: ${sess.role}`
-        finalSess = await this.launchSession(sess.sessionId, {
-          prompt: launchPrompt,
-          systemPrompt: input.systemPrompt,
-          maxTurns: input.maxTurns,
-          postResultToBoard: input.postResultToBoard,
-          skipCanaryProbe: input.skipCanaryProbe,
-          timeoutMs: input.timeoutMs,
-        })
-      }
-
-      createdSessions.push(finalSess)
-    }
-
-    const refreshedTasks = createdTasks.map((t) => this.store.getTask(t.taskId) ?? t)
     if (requestId) {
       this.store.upsertDurableRequest({
         owner: run.owner,
         scope: 'harness_spawn',
         requestId,
-        status: 'completed',
+        status: 'in_flight',
+        bootEpoch: this.bootEpoch,
         runId: run.runId,
-        sessionId: createdSessions[0]?.sessionId ?? null,
+        sessionId: plannedSessionIds[0] ?? null,
         responseJson: JSON.stringify({
-          sessionIds: createdSessions.map((s) => s.sessionId),
-          taskIds: refreshedTasks.map((t) => t.taskId),
+          sessionIds: plannedSessionIds,
+          taskIds: [],
         }),
-        nowMs: this.nowMs(),
+        nowMs: now,
       })
     }
-    return { sessions: createdSessions, tasks: refreshedTasks }
+
+    try {
+      // Real RuntimeAdapter deterministic probe when registered & enabled (default true)
+      if (this.runCanaryProbeOnSpawn && !input.skipCanaryProbe) {
+        const adapter = this.resolveRuntimeAdapter(targetRuntimeId)
+        if (adapter) {
+          const probe = await adapter.probe({
+            cwd: input.cwd ?? parent?.cwd ?? process.cwd(),
+            sandboxTier: targetSandboxTier,
+          })
+          if (!probe.available || !probe.canaryPassed) {
+            throw new HarnessPolicyError(
+              'sandbox_violation',
+              'I7',
+              `Sandbox probe failed for runtime ${targetRuntimeId}: ${probe.canaryDetail ?? 'unavailable'}`,
+            )
+          }
+        }
+      }
+
+      // I4: Monotonic permissions (only explicit owner_ui bypasses child monotonic ceiling)
+      if (input.sendMode === 'auto-60s') {
+        throw new HarnessPolicyError('privilege_escalation', 'I4', "SendMode 'auto-60s' is globally disallowed")
+      }
+
+      if (parent && source !== 'owner_ui') {
+        // Sandbox monotonicity
+        if (SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier]) {
+          throw new HarnessPolicyError(
+            'privilege_escalation',
+            'I4',
+            `Child sandboxTier '${targetSandboxTier}' exceeds parent '${parent.sandboxTier}'`,
+          )
+        }
+        // Sensitivity ceiling monotonicity
+        const requestedMaxSens = input.maxSensitivity ?? spec?.maxSensitivity
+        if (
+          requestedMaxSens !== undefined &&
+          !isSensitivityPermitted(requestedMaxSens, parent.maxSensitivity)
+        ) {
+          throw new HarnessPolicyError(
+            'privilege_escalation',
+            'I4',
+            `Child maxSensitivity '${requestedMaxSens}' exceeds parent '${parent.maxSensitivity}'`,
+          )
+        }
+      }
+
+      const childSendMode: SendMode = parent
+        ? clampChildSendMode(input.sendMode, parent.sendMode, source)
+        : (input.sendMode ?? 'default')
+
+      // I3 + Loophole 2: Taint inheritance on spawn / fork
+      const inheritedTags = parent ? parent.taintTags : []
+      const combinedTaintTags = mergeTaintTags(inheritedTags, input.taintTags ?? [])
+      const baseSensFloor =
+        parent && source !== 'owner_ui'
+          ? parent.maxSensitivity
+          : (input.maxSensitivity ?? spec?.maxSensitivity ?? parent?.maxSensitivity ?? 'normal')
+      const effectiveSensitivity = sensitivityFromTaintTags(combinedTaintTags, baseSensFloor)
+
+      // Loophole 2: fork (or child spawn) inherits full parent taint and FORBIDS 'l4' when target runtime is an external CLI
+      if (isExternalCliRuntime(targetRuntimeId) && effectiveSensitivity === 'l4') {
+        this.emitAndRecordEvent({
+          runId: run.runId,
+          sessionId: parent?.sessionId ?? null,
+          kind: 'security.loophole2_blocked',
+          taintTags: combinedTaintTags,
+          payload: {
+            mode: input.mode,
+            targetRuntimeId,
+            targetModel,
+            effectiveSensitivity,
+          },
+          nowMs: now,
+        })
+        throw new HarnessPolicyError(
+          'taint_violation',
+          'I3',
+          `Loophole 2 blocked: cannot ${input.mode === 'fork' ? 'fork' : 'spawn'} L4-tainted context to external CLI runtime '${targetRuntimeId}'`,
+          'L2',
+        )
+      }
+
+      if (!isSensitivityPermitted(effectiveSensitivity, targetProviderCeiling)) {
+        throw new HarnessPolicyError(
+          'taint_violation',
+          'I3',
+          `Session sensitivity '${effectiveSensitivity}' exceeds target provider ceiling '${targetProviderCeiling}' (${targetModel})`,
+          input.mode === 'fork' ? 'L2' : undefined,
+        )
+      }
+
+      // I5 + I4: Budget slicing
+      let perChildBudget = input.budgetTokens
+      if (parent && source !== 'owner_ui') {
+        const siblingAllocated = this.store
+          .listChildSessions(parent.sessionId)
+          .reduce((acc, c) => acc + c.budgetTokens, 0)
+        const parentRemaining = Math.max(0, parent.budgetTokens - parent.usedTokens - siblingAllocated)
+        if (perChildBudget !== undefined) {
+          if (perChildBudget * spawnCount > parentRemaining) {
+            throw new HarnessPolicyError(
+              'budget_exceeded',
+              'I4',
+              `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${parentRemaining})`,
+            )
+          }
+        } else {
+          perChildBudget = Math.floor(parentRemaining / spawnCount)
+        }
+      } else if (perChildBudget === undefined) {
+        perChildBudget = Math.max(10_000, Math.floor(run.budgetTokens / Math.max(1, spawnCount)))
+      }
+
+      const baseCwd = resolve(input.cwd ?? parent?.cwd ?? process.cwd())
+      const workspaceMode: WorkspaceMode = input.workspaceMode ?? 'inherit'
+      if (input.mode === 'tasks' && input.tasks && input.tasks.length > 0) {
+        for (const t of input.tasks) {
+          createdTasks.push(
+            this.store.createTask({
+              taskId: t.taskId,
+              runId: run.runId,
+              title: t.title,
+              description: t.description,
+              requiredRole: t.requiredRole ?? input.role ?? spec?.role ?? null,
+              dependsOn: t.dependsOn,
+              nowMs: now,
+            }),
+          )
+        }
+      }
+
+      if (run.state !== 'running') {
+        this.store.updateRunState(run.runId, 'running', { nowMs: now })
+      }
+
+      for (let idx = 0; idx < spawnCount; idx++) {
+        const sessionId = plannedSessionIds[idx]!
+        let worktreePath: string | null = null
+        let effectiveCwd = baseCwd
+        if (workspaceMode === 'worktree') {
+          const wt = this.worktreePreparer({
+            repoCwd: baseCwd,
+            sessionId,
+            runId: run.runId,
+          })
+          worktreePath = wt.worktreePath
+          effectiveCwd = wt.worktreePath
+        }
+
+        const taskForShard = input.mode === 'tasks' ? createdTasks[idx] : undefined
+        const sess = this.store.createSession({
+          sessionId,
+          runId: run.runId,
+          parentSessionId: parent?.sessionId ?? null,
+          depth,
+          agentSpecId: spec?.specId ?? null,
+          runtimeId: targetRuntimeId,
+          model: targetModel,
+          providerCeiling: targetProviderCeiling,
+          role: taskForShard?.requiredRole ?? input.role ?? spec?.role ?? parent?.role ?? 'worker',
+          workspaceMode,
+          cwd: effectiveCwd,
+          worktreePath,
+          sandboxTier: targetSandboxTier,
+          nativeSessionId: input.mode === 'fork' ? (input.nativeSessionId ?? null) : (input.nativeSessionId ?? null),
+          bootEpoch: this.bootEpoch,
+          taintTags: combinedTaintTags,
+          maxSensitivity: effectiveSensitivity,
+          sendMode: childSendMode,
+          budgetTokens: perChildBudget,
+          state: 'running',
+          summary: input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null),
+          nowMs: now,
+        })
+
+        this.progress.set(sess.sessionId, {
+          lastProgressAt: now,
+          lastSignature: 'spawned',
+          noProgressPolls: 0,
+        })
+
+        if (taskForShard) {
+          this.store.claimTask({
+            taskId: taskForShard.taskId,
+            sessionId: sess.sessionId,
+            expectedVersion: taskForShard.version,
+            nowMs: now,
+          })
+        }
+
+        this.emitAndRecordEvent({
+          runId: run.runId,
+          sessionId: sess.sessionId,
+          kind: input.mode === 'fork' ? 'session.forked' : 'session.spawned',
+          taintTags: sess.taintTags,
+          payload: {
+            mode: input.mode,
+            source,
+            parentSessionId: parent?.sessionId ?? null,
+            depth,
+            runtimeId: sess.runtimeId,
+            model: sess.model,
+            workspaceMode: sess.workspaceMode,
+            worktreePath: sess.worktreePath,
+            sandboxTier: sess.sandboxTier,
+            sendMode: sess.sendMode,
+            budgetTokens: sess.budgetTokens,
+            forkedFromNativeSessionId: input.mode === 'fork' ? parent?.nativeSessionId ?? null : undefined,
+          },
+          nowMs: now,
+        })
+
+        let finalSess = sess
+        const explicitPrompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+        if (input.autoStart === true || explicitPrompt.length > 0) {
+          const shardPrompt = taskForShard
+            ? `${explicitPrompt ? `${explicitPrompt}\n\n` : ''}Task: ${taskForShard.title}${taskForShard.description ? `\n${taskForShard.description}` : ''}`
+            : explicitPrompt
+          const launchPrompt = shardPrompt || input.summary?.trim() || `Execute role: ${sess.role}`
+          finalSess = await this.launchSession(sess.sessionId, {
+            prompt: launchPrompt,
+            systemPrompt: input.systemPrompt,
+            maxTurns: input.maxTurns,
+            postResultToBoard: input.postResultToBoard,
+            skipCanaryProbe: input.skipCanaryProbe,
+            timeoutMs: input.timeoutMs,
+          })
+        }
+
+        createdSessions.push(finalSess)
+      }
+
+      const refreshedTasks = createdTasks.map((t) => this.store.getTask(t.taskId) ?? t)
+      if (requestId) {
+        this.store.upsertDurableRequest({
+          owner: run.owner,
+          scope: 'harness_spawn',
+          requestId,
+          status: 'completed',
+          bootEpoch: this.bootEpoch,
+          runId: run.runId,
+          sessionId: createdSessions[0]?.sessionId ?? null,
+          responseJson: JSON.stringify({
+            sessionIds: createdSessions.map((s) => s.sessionId),
+            taskIds: refreshedTasks.map((t) => t.taskId),
+          }),
+          nowMs: this.nowMs(),
+        })
+      }
+      return { sessions: createdSessions, tasks: refreshedTasks }
+    } catch (error) {
+      if (requestId) {
+        this.store.upsertDurableRequest({
+          owner: run.owner,
+          scope: 'harness_spawn',
+          requestId,
+          status: 'failed',
+          bootEpoch: this.bootEpoch,
+          runId: run.runId,
+          sessionId: createdSessions[0]?.sessionId ?? null,
+          responseJson: JSON.stringify({
+            sessionIds: createdSessions.map((s) => s.sessionId),
+            taskIds: createdTasks.map((t) => t.taskId),
+          }),
+          errorMessage: error instanceof Error ? error.message : String(error),
+          nowMs: this.nowMs(),
+        })
+      }
+      throw error
+    }
   }
 
   // ---- Board & Peer Messaging (I3 + Loophole 3) ----
@@ -1840,15 +2013,38 @@ export class HarnessEngine {
       return updated
     }
 
-    loop?.steer(message)
-    if (adapter && handle) {
+    let updated: HarnessSession
+    if (loop) {
+      loop.steer(message)
+      updated =
+        session.state === 'waiting' || session.state === 'blocked'
+          ? this.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
+          : session
+    } else if (adapter && handle) {
       await adapter.steer(handle, { message, action })
+      updated =
+        session.state === 'waiting' || session.state === 'blocked'
+          ? this.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
+          : session
+    } else if (
+      (session.state === 'waiting' || session.state === 'blocked')
+      && !this.executions.has(sessionId)
+      && !this.launchingSessions.has(sessionId)
+      && ((session.runtimeId !== 'internal' && Boolean(adapter)) || (session.runtimeId === 'internal' && Boolean(this.modelPort)))
+    ) {
+      // No active in-memory loop/handle after prior turn finished -> launch a continuation turn instead of stranding state='running'.
+      updated = await this.launchSession(sessionId, { prompt: message })
+    } else {
+      updated =
+        session.state === 'waiting' || session.state === 'blocked'
+          ? this.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
+          : session
     }
 
-    const updated =
-      session.state === 'waiting' || session.state === 'blocked'
-        ? this.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
-        : session
+    const parentRun = this.store.getRun(session.runId)
+    if (parentRun && parentRun.state !== 'running' && updated.state === 'running') {
+      this.store.updateRunState(parentRun.runId, 'running', { nowMs: now })
+    }
 
     this.recordProgress(sessionId, `steer:${sha256Hex(message).slice(0, 12)}`)
     this.emitAndRecordEvent({

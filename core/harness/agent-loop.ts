@@ -187,6 +187,32 @@ function parseJsonObjectSafe(raw: string): JsonObject {
   return {}
 }
 
+function inspectToolResultError(raw: unknown): { isError: boolean; errorMessage?: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { isError: false }
+  const obj = raw as Record<string, unknown>
+  if (obj.ok !== false) return { isError: false }
+  const reason = typeof obj.error === 'string' && obj.error.trim()
+    ? obj.error.trim()
+    : typeof obj.reason === 'string' && obj.reason.trim()
+      ? obj.reason.trim()
+      : 'tool_returned_ok_false'
+  return { isError: true, errorMessage: reason }
+}
+
+function serializeAgentToolResult(result: unknown): string {
+  if (result && typeof result === 'object' && 'content' in result) {
+    const content = (result as { content?: Message['content'] }).content
+    const text = content !== undefined ? extractTextContent(content) : ''
+    if (text) return text
+  }
+  if (typeof result === 'string' && result) return result
+  try {
+    return JSON.stringify(result ?? { ok: false, error: 'Tool call did not execute' })
+  } catch {
+    return JSON.stringify({ ok: false, error: 'Tool call did not execute' })
+  }
+}
+
 function toChatTurnMessages(messages: readonly Message[]): ChatTurnMessage[] {
   const out: ChatTurnMessage[] = []
   for (const msg of messages) {
@@ -442,6 +468,9 @@ export class HarnessAgentLoop {
   private lastText = ''
   private errorMessage: string | undefined
   private toolStartTimes = new Map<string, number>()
+  private persistedToolCallIds = new Set<string>()
+  private pendingSteerMessages = new Set<Message>()
+  private activeAbortController: AbortController | null = null
 
   constructor(options: HarnessAgentLoopOptions) {
     this.options = options
@@ -506,11 +535,13 @@ export class HarnessAgentLoop {
                 })
               : rawSerialized
             const doneAt = this.nowMs()
+            const errInfo = inspectToolResultError(raw)
             this.durableStore?.completeToolCheckpoint({
               sessionId: this.sessionId,
               toolCallId,
-              status: 'completed',
+              status: errInfo.isError ? 'error' : 'completed',
               resultJson: formatted,
+              ...(errInfo.isError ? { errorMessage: errInfo.errorMessage } : {}),
               nowMs: doneAt,
             })
             this.durableStore?.appendTranscriptMessage(
@@ -520,10 +551,11 @@ export class HarnessAgentLoop {
                 content: formatted,
                 toolCallId,
                 toolName: tool.name,
-                isError: false,
+                isError: errInfo.isError,
               },
               doneAt,
             )
+            this.persistedToolCallIds.add(toolCallId)
             return {
               content: [{ type: 'text', text: formatted }],
               details: raw,
@@ -551,6 +583,7 @@ export class HarnessAgentLoop {
               },
               doneAt,
             )
+            this.persistedToolCallIds.add(toolCallId)
             throw error
           }
         },
@@ -645,6 +678,45 @@ export class HarnessAgentLoop {
       } else if (event.type === 'tool_execution_end') {
         const started = this.toolStartTimes.get(event.toolCallId) ?? this.nowMs()
         this.toolStartTimes.delete(event.toolCallId)
+        // Persist transcript row + checkpoint synchronously when tool.execute was bypassed
+        // (unknown tool, schema-invalid args, beforeToolCall block, truncated response, or abort).
+        if (this.durableStore && !this.persistedToolCallIds.has(event.toolCallId)) {
+          const existingCkpt = this.durableStore.getToolCheckpoint(this.sessionId, event.toolCallId)
+          if (!existingCkpt || existingCkpt.status === 'pending') {
+            const doneAt = this.nowMs()
+            const content = serializeAgentToolResult(event.result)
+            if (!existingCkpt) {
+              this.durableStore.beginToolCheckpoint({
+                sessionId: this.sessionId,
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                argsJson: '{}',
+                replayPolicy: 'unsafe',
+                nowMs: started,
+              })
+            }
+            this.durableStore.completeToolCheckpoint({
+              sessionId: this.sessionId,
+              toolCallId: event.toolCallId,
+              status: event.isError ? 'error' : 'completed',
+              resultJson: content,
+              errorMessage: event.isError ? content.slice(0, 400) : null,
+              nowMs: doneAt,
+            })
+            this.durableStore.appendTranscriptMessage(
+              this.sessionId,
+              {
+                role: 'tool',
+                content,
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                isError: Boolean(event.isError),
+              },
+              doneAt,
+            )
+          }
+          this.persistedToolCallIds.add(event.toolCallId)
+        }
         await this.emit({
           type: 'tool_end',
           toolName: event.toolName,
@@ -653,6 +725,14 @@ export class HarnessAgentLoop {
           isError: event.isError,
           elapsedMs: Math.max(0, this.nowMs() - started),
         })
+      } else if (event.type === 'message_end' && event.message.role === 'user') {
+        if (this.pendingSteerMessages.delete(event.message)) {
+          this.durableStore?.appendTranscriptMessage(
+            this.sessionId,
+            { role: 'user', content: extractTextContent(event.message.content) },
+            this.nowMs(),
+          )
+        }
       } else if (event.type === 'message_end' && event.message.role === 'assistant') {
         if (event.message.stopReason === 'aborted') {
           this.stoppedReason = this.timedOut ? 'timeout' : 'aborted'
@@ -675,16 +755,20 @@ export class HarnessAgentLoop {
 
   steer(message: string): void {
     const now = this.nowMs()
-    this.durableStore?.appendTranscriptMessage(this.sessionId, { role: 'user', content: message }, now)
-    this.agent.steer({
+    const userMsg: Message = {
       role: 'user',
       content: message,
       timestamp: now,
-    })
+    }
+    // Deferred persistence: written in `agent.subscribe` on `message_end` when `pi-agent-core`
+    // drains `steeringQueue` strictly AFTER in-flight tool results are persisted.
+    this.pendingSteerMessages.add(userMsg)
+    this.agent.steer(userMsg)
   }
 
   abort(): void {
     this.stoppedReason = this.timedOut ? 'timeout' : 'aborted'
+    this.activeAbortController?.abort()
     this.agent.abort()
   }
 
@@ -705,6 +789,7 @@ export class HarnessAgentLoop {
     this.lastText = ''
     this.errorMessage = undefined
     this.toolStartTimes.clear()
+    this.persistedToolCallIds.clear()
   }
 
   private readStoppedReason(): HarnessAgentLoopResult['stoppedReason'] {
@@ -712,23 +797,29 @@ export class HarnessAgentLoop {
   }
 
   private async executeWithTimer(
-    driver: () => Promise<void>,
+    driver: (signal: AbortSignal) => Promise<void>,
     meta: { resumed: boolean; replayedTools: string[]; interruptedTools: string[] },
   ): Promise<HarnessAgentLoopResult> {
+    const abortController = new AbortController()
+    this.activeAbortController = abortController
     let timer: NodeJS.Timeout | undefined
     if (this.timeoutMs !== undefined) {
       timer = setTimeout(() => {
         this.timedOut = true
         this.stoppedReason = 'timeout'
+        abortController.abort()
         this.agent.abort()
       }, this.timeoutMs)
       timer.unref?.()
     }
     try {
-      await driver()
+      await driver(abortController.signal)
       await this.agent.waitForIdle()
     } finally {
       if (timer) clearTimeout(timer)
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null
+      }
     }
 
     if (this.timedOut) {
@@ -774,7 +865,11 @@ export class HarnessAgentLoop {
 
     if (this.durableStore) {
       const existing = this.durableStore.loadTranscript(this.sessionId)
-      if (existing.length === 0 && this.options.initialMessages?.length) {
+      if (existing.length > 0) {
+        // Multi-turn continuation: seed Agent from the authoritative persisted transcript.
+        this.pendingSteerMessages.clear()
+        this.agent = this.buildAgent(toPiMessages(existing, buildPiModel(this.modelId)))
+      } else if (this.options.initialMessages?.length) {
         for (const m of this.options.initialMessages) {
           if (m.role === 'user') {
             this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: m.content }, now)
@@ -870,140 +965,186 @@ export class HarnessAgentLoop {
           interruptedTools,
         }
       }
+    }
 
-      const recordedToolCallIds = new Set<string>()
-      for (let i = lastAssistantIdx + 1; i < transcript.length; i += 1) {
-        const row = transcript[i]!
-        if (row.role === 'tool' && row.toolCallId) {
-          recordedToolCallIds.add(row.toolCallId)
-        }
-      }
-
-      for (const tc of calls) {
-        if (recordedToolCallIds.has(tc.callId)) continue
-        const ckpt = this.durableStore.getToolCheckpoint(this.sessionId, tc.callId)
-        const now = this.nowMs()
-
-        if (ckpt?.status === 'completed') {
-          this.durableStore.appendTranscriptMessage(
-            this.sessionId,
-            {
-              role: 'tool',
-              content: ckpt.resultJson ?? '{}',
-              toolCallId: tc.callId,
-              toolName: tc.name,
-              isError: false,
-            },
-            now,
-          )
-          continue
-        }
-        if (ckpt?.status === 'error') {
-          this.durableStore.appendTranscriptMessage(
-            this.sessionId,
-            {
-              role: 'tool',
-              content: ckpt.resultJson ?? JSON.stringify({ ok: false, error: ckpt.errorMessage ?? 'Tool failed prior to crash' }),
-              toolCallId: tc.callId,
-              toolName: tc.name,
-              isError: true,
-            },
-            now,
-          )
-          continue
-        }
-
-        const tool = this.toolsByName.get(tc.name)
-        const replayPolicy: ToolReplayPolicy =
-          tool?.replay === 'safe' && ckpt?.replayPolicy !== 'unsafe'
-            ? 'safe'
-            : 'unsafe'
-
-        if (tool && replayPolicy === 'safe') {
-          const params = parseJsonObjectSafe(tc.argumentsJson)
-          this.durableStore.beginToolCheckpoint({
-            sessionId: this.sessionId,
-            toolCallId: tc.callId,
-            toolName: tc.name,
-            argsJson: tc.argumentsJson,
-            replayPolicy: 'safe',
-            nowMs: now,
-          })
-          try {
-            const raw = await tool.execute(params, { toolCallId: tc.callId })
-            const rawSerialized = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {})
-            const formatted = this.options.formatToolOutput
-              ? this.options.formatToolOutput(rawSerialized, { turn: 0, toolName: tc.name, toolCallId: tc.callId })
-              : rawSerialized
-            const doneAt = this.nowMs()
-            this.durableStore.completeToolCheckpoint({
-              sessionId: this.sessionId,
-              toolCallId: tc.callId,
-              status: 'completed',
-              resultJson: formatted,
-              nowMs: doneAt,
-            })
-            this.durableStore.appendTranscriptMessage(
-              this.sessionId,
-              { role: 'tool', content: formatted, toolCallId: tc.callId, toolName: tc.name, isError: false },
-              doneAt,
-            )
-          } catch (error) {
-            const errMsg = error instanceof Error ? error.message : String(error)
-            const errPayload = JSON.stringify({ ok: false, error: errMsg })
-            const doneAt = this.nowMs()
-            this.durableStore.completeToolCheckpoint({
-              sessionId: this.sessionId,
-              toolCallId: tc.callId,
-              status: 'error',
-              errorMessage: errMsg,
-              resultJson: errPayload,
-              nowMs: doneAt,
-            })
-            this.durableStore.appendTranscriptMessage(
-              this.sessionId,
-              { role: 'tool', content: errPayload, toolCallId: tc.callId, toolName: tc.name, isError: true },
-              doneAt,
-            )
+    const store = this.durableStore
+    return this.executeWithTimer(async (signal) => {
+      if (lastAssistantIdx > lastUserIdx) {
+        const lastAssistant = transcript[lastAssistantIdx]!
+        const calls = lastAssistant.toolCalls ?? []
+        const recordedToolCallIds = new Set<string>()
+        for (let i = lastAssistantIdx + 1; i < transcript.length; i += 1) {
+          const row = transcript[i]!
+          if (row.role === 'tool' && row.toolCallId) {
+            recordedToolCallIds.add(row.toolCallId)
           }
-          replayedTools.push(tc.callId)
-          await this.emit({ type: 'tool_replayed', toolName: tc.name, toolCallId: tc.callId })
-        } else {
-          const payload = makeInterruptedToolPayload(tc.name, tc.callId)
-          if (!ckpt) {
-            this.durableStore.beginToolCheckpoint({
+        }
+
+        for (const tc of calls) {
+          if (signal.aborted) return
+          if (recordedToolCallIds.has(tc.callId)) continue
+          const ckpt = store.getToolCheckpoint(this.sessionId, tc.callId)
+          const now = this.nowMs()
+
+          if (ckpt?.status === 'completed') {
+            store.appendTranscriptMessage(
+              this.sessionId,
+              {
+                role: 'tool',
+                content: ckpt.resultJson ?? '{}',
+                toolCallId: tc.callId,
+                toolName: tc.name,
+                isError: false,
+              },
+              now,
+            )
+            continue
+          }
+          if (ckpt?.status === 'error') {
+            store.appendTranscriptMessage(
+              this.sessionId,
+              {
+                role: 'tool',
+                content: ckpt.resultJson ?? JSON.stringify({ ok: false, error: ckpt.errorMessage ?? 'Tool failed prior to crash' }),
+                toolCallId: tc.callId,
+                toolName: tc.name,
+                isError: true,
+              },
+              now,
+            )
+            continue
+          }
+
+          const tool = this.toolsByName.get(tc.name)
+          const replayPolicy: ToolReplayPolicy =
+            tool?.replay === 'safe' && ckpt?.replayPolicy !== 'unsafe'
+              ? 'safe'
+              : 'unsafe'
+
+          if (tool && replayPolicy === 'safe') {
+            const params = parseJsonObjectSafe(tc.argumentsJson)
+            if (this.options.beforeToolCall) {
+              const gate = await this.options.beforeToolCall(tc.name, params)
+              if (signal.aborted) return
+              if (gate?.block) {
+                const blockedReason = gate.reason || 'Tool execution was blocked'
+                const blockedPayload = JSON.stringify({ ok: false, blocked: true, error: blockedReason })
+                if (!ckpt) {
+                  store.beginToolCheckpoint({
+                    sessionId: this.sessionId,
+                    toolCallId: tc.callId,
+                    toolName: tc.name,
+                    argsJson: tc.argumentsJson,
+                    replayPolicy: 'safe',
+                    nowMs: now,
+                  })
+                }
+                const doneAt = this.nowMs()
+                store.completeToolCheckpoint({
+                  sessionId: this.sessionId,
+                  toolCallId: tc.callId,
+                  status: 'error',
+                  errorMessage: blockedReason,
+                  resultJson: blockedPayload,
+                  nowMs: doneAt,
+                })
+                store.appendTranscriptMessage(
+                  this.sessionId,
+                  { role: 'tool', content: blockedPayload, toolCallId: tc.callId, toolName: tc.name, isError: true },
+                  doneAt,
+                )
+                continue
+              }
+            }
+            store.beginToolCheckpoint({
               sessionId: this.sessionId,
               toolCallId: tc.callId,
               toolName: tc.name,
               argsJson: tc.argumentsJson,
-              replayPolicy: 'unsafe',
+              replayPolicy: 'safe',
               nowMs: now,
             })
+            try {
+              const raw = await tool.execute(params, { toolCallId: tc.callId, signal })
+              if (signal.aborted) return
+              const rawSerialized = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {})
+              const formatted = this.options.formatToolOutput
+                ? this.options.formatToolOutput(rawSerialized, { turn: 0, toolName: tc.name, toolCallId: tc.callId })
+                : rawSerialized
+              const doneAt = this.nowMs()
+              const errInfo = inspectToolResultError(raw)
+              store.completeToolCheckpoint({
+                sessionId: this.sessionId,
+                toolCallId: tc.callId,
+                status: errInfo.isError ? 'error' : 'completed',
+                resultJson: formatted,
+                ...(errInfo.isError ? { errorMessage: errInfo.errorMessage } : {}),
+                nowMs: doneAt,
+              })
+              store.appendTranscriptMessage(
+                this.sessionId,
+                { role: 'tool', content: formatted, toolCallId: tc.callId, toolName: tc.name, isError: errInfo.isError },
+                doneAt,
+              )
+            } catch (error) {
+              if (signal.aborted) return
+              const errMsg = error instanceof Error ? error.message : String(error)
+              const errPayload = JSON.stringify({ ok: false, error: errMsg })
+              const doneAt = this.nowMs()
+              store.completeToolCheckpoint({
+                sessionId: this.sessionId,
+                toolCallId: tc.callId,
+                status: 'error',
+                errorMessage: errMsg,
+                resultJson: errPayload,
+                nowMs: doneAt,
+              })
+              store.appendTranscriptMessage(
+                this.sessionId,
+                { role: 'tool', content: errPayload, toolCallId: tc.callId, toolName: tc.name, isError: true },
+                doneAt,
+              )
+            }
+            replayedTools.push(tc.callId)
+            await this.emit({ type: 'tool_replayed', toolName: tc.name, toolCallId: tc.callId })
+          } else {
+            const payload = makeInterruptedToolPayload(tc.name, tc.callId)
+            if (!ckpt) {
+              store.beginToolCheckpoint({
+                sessionId: this.sessionId,
+                toolCallId: tc.callId,
+                toolName: tc.name,
+                argsJson: tc.argumentsJson,
+                replayPolicy: 'unsafe',
+                nowMs: now,
+              })
+            }
+            store.completeToolCheckpoint({
+              sessionId: this.sessionId,
+              toolCallId: tc.callId,
+              status: 'interrupted',
+              resultJson: payload,
+              errorMessage: 'interrupted_by_restart',
+              nowMs: this.nowMs(),
+            })
+            store.appendTranscriptMessage(
+              this.sessionId,
+              { role: 'tool', content: payload, toolCallId: tc.callId, toolName: tc.name, isError: true },
+              this.nowMs(),
+            )
+            interruptedTools.push(tc.callId)
+            await this.emit({ type: 'tool_interrupted', toolName: tc.name, toolCallId: tc.callId })
           }
-          this.durableStore.completeToolCheckpoint({
-            sessionId: this.sessionId,
-            toolCallId: tc.callId,
-            status: 'interrupted',
-            resultJson: payload,
-            errorMessage: 'interrupted_by_restart',
-            nowMs: this.nowMs(),
-          })
-          this.durableStore.appendTranscriptMessage(
-            this.sessionId,
-            { role: 'tool', content: payload, toolCallId: tc.callId, toolName: tc.name, isError: true },
-            this.nowMs(),
-          )
-          interruptedTools.push(tc.callId)
-          await this.emit({ type: 'tool_interrupted', toolName: tc.name, toolCallId: tc.callId })
         }
       }
-    }
 
-    const reconciled = this.durableStore.loadTranscript(this.sessionId)
-    const rebuilt = toPiMessages(reconciled, buildPiModel(this.modelId))
-    this.agent = this.buildAgent(rebuilt)
-
-    return this.executeWithTimer(() => this.agent.continue(), {
+      if (signal.aborted) return
+      const reconciled = store.loadTranscript(this.sessionId)
+      const rebuilt = toPiMessages(reconciled, buildPiModel(this.modelId))
+      this.pendingSteerMessages.clear()
+      this.agent = this.buildAgent(rebuilt)
+      await this.agent.continue()
+    }, {
       resumed: true,
       replayedTools,
       interruptedTools,

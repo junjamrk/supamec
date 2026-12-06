@@ -7,9 +7,19 @@ import { SystemClock } from '../clock.ts'
 import { ChiefAgent } from '../chief/agent.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
 import { HarnessAgentLoop, resolveToolReplayPolicy } from '../harness/agent-loop.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
+import { createHarnessTools } from '../harness/tools.ts'
+import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import { OutboundGate } from '../outbound/gate.ts'
+import {
+  AsyncEventQueue,
+  RuntimeRegistry,
+  type RuntimeAdapter,
+  type RuntimeEvent,
+  type RuntimeSessionHandle,
+} from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
 
 function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
@@ -371,4 +381,462 @@ test('HarnessEngine.spawn and HTTP endpoints honor requestId deduplication and s
       await daemon.stop()
     }
   })
+})
+
+test('P0-1: concurrent duplicate requestId coalesces ChiefAgent.ask and HarnessEngine.spawn without double execution', async () => {
+  const store = new Store(':memory:')
+  try {
+    let chiefCalls = 0
+    let releaseChief!: () => void
+    const chiefGate = new Promise<void>(r => { releaseChief = r })
+    const chiefModel: ChatModelPort = {
+      model: 'fake/slow-chief',
+      async turn() {
+        chiefCalls += 1
+        await chiefGate
+        return makeResponse('Single coalesced answer.')
+      },
+    }
+    const chief = new ChiefAgent(chiefModel, createExtendedChiefTools())
+    const ctx = { owner: 'owner', store, clock: new SystemClock(), origin: 'owner_local' as const }
+
+    const p1 = chief.ask({ question: 'Check status', requestId: 'concurrent-req-1' }, ctx)
+    const p2 = chief.ask({ question: 'Check status', requestId: 'concurrent-req-1' }, ctx)
+    // Wait briefly so p1 writes in_flight + user prompt row while blocked on model gate.
+    await new Promise(r => setTimeout(r, 20))
+    const inFlightRow = store.harness.getDurableRequest('owner', 'chief_ask', 'concurrent-req-1')
+    assert.equal(inFlightRow?.status, 'in_flight')
+    assert.equal(inFlightRow?.bootEpoch, chief.bootEpoch)
+
+    // A separate ChiefAgent claiming the exact same bootEpoch must fail-closed instead of double-resuming.
+    const twinChief = new ChiefAgent(chiefModel, createExtendedChiefTools(), () => Date.now(), chief.bootEpoch)
+    await assert.rejects(
+      () => twinChief.ask({ question: 'Check status', requestId: 'concurrent-req-1' }, ctx),
+      /already in_flight/,
+    )
+
+    releaseChief()
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(chiefCalls, 1)
+    assert.equal(r1.sessionId, r2.sessionId)
+    assert.equal(r2.deduplicated, true)
+    assert.equal(r1.answer, 'Single coalesced answer.')
+    assert.equal(r2.answer, 'Single coalesced answer.')
+    assert.ok(r1.sessionId)
+    assert.equal(store.harness.loadTranscript(r1.sessionId).filter(m => m.role === 'user').length, 1)
+
+    // Concurrent HarnessEngine.spawn sharing requestId while adapter.probe() is pending
+    let probeCalls = 0
+    let releaseProbe!: () => void
+    const probeGate = new Promise<void>(r => { releaseProbe = r })
+    const registry = new RuntimeRegistry()
+    const fakeAdapter: RuntimeAdapter = {
+      id: 'codex',
+      async probe() {
+        probeCalls += 1
+        // Verify write-ahead in_flight row was recorded BEFORE probe finishes.
+        const req = store.harness.getDurableRequest('owner', 'harness_spawn', 'spawn-concurrent-1')
+        assert.equal(req?.status, 'in_flight')
+        await probeGate
+        return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro'] }
+      },
+      async start(input) {
+        return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'codex', sandboxTier: input.sandboxTier }
+      },
+      async steer() {},
+      async *events() {},
+      async abort() {},
+      async dispose() {},
+    }
+    registry.register(fakeAdapter)
+    const harness = new HarnessEngine({ store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: true })
+    const { run } = harness.startRun({ owner: 'owner', title: 'Concurrent Spawn Run' })
+    const sp1 = harness.spawn({
+      runId: run.runId, mode: 'single', source: 'owner_ui', runtimeId: 'codex',
+      sandboxTier: 'seatbelt_ro', role: 'reviewer', requestId: 'spawn-concurrent-1',
+    })
+    const sp2 = harness.spawn({
+      runId: run.runId, mode: 'single', source: 'owner_ui', runtimeId: 'codex',
+      sandboxTier: 'seatbelt_ro', role: 'reviewer', requestId: 'spawn-concurrent-1',
+    })
+    await new Promise(r => setTimeout(r, 20))
+    releaseProbe()
+    const [sr1, sr2] = await Promise.all([sp1, sp2])
+    assert.equal(probeCalls, 1)
+    assert.equal(sr1.sessions[0]!.sessionId, sr2.sessions[0]!.sessionId)
+    assert.equal(sr2.deduplicated, true)
+    assert.equal(store.harness.listSessions({ runId: run.runId }).length, 1)
+  } finally {
+    store.close()
+  }
+})
+
+test('P1-1: steer() preserves [assistant, tool, user] transcript ordering mid-batch and steerSession() continues waiting sessions', async () => {
+  const store = new Store(':memory:')
+  try {
+    let releaseTool!: () => void
+    const toolGate = new Promise<void>(r => { releaseTool = r })
+    let turnCount = 0
+    const seenMessages: ChatTurnRequest['messages'][] = []
+    const modelPort: ChatModelPort = {
+      model: 'fake/steer-model',
+      async turn(req) {
+        turnCount += 1
+        seenMessages.push(req.messages)
+        if (turnCount === 1) {
+          return makeResponse('', [{ callId: 'tc_slow', name: 'slow_op', argumentsJson: '{}' }])
+        }
+        return makeResponse('Done after steer.')
+      },
+    }
+    const loop = new HarnessAgentLoop({
+      sessionId: 'sess_steer_order',
+      model: 'fake/steer-model',
+      modelPort,
+      durableStore: store.harness,
+      tools: [{
+        name: 'slow_op',
+        description: 'slow unsafe tool',
+        parameters: { type: 'object', properties: {} },
+        replay: 'unsafe',
+        async execute() {
+          await toolGate
+          return { ok: true, step: 1 }
+        },
+      }],
+    })
+    const runPromise = loop.run('Start work')
+    await new Promise(r => setTimeout(r, 20))
+    // Steer while slow_op is STILL executing.
+    loop.steer('Change focus to security')
+    // Must NOT persist steered user message before slow_op tool result is written!
+    const midRoles = store.harness.loadTranscript('sess_steer_order').map(m => m.role)
+    assert.deepEqual(midRoles, ['user', 'assistant'])
+    assert.equal(store.harness.hasIncompleteTranscript('sess_steer_order'), true)
+
+    releaseTool()
+    const res = await runPromise
+    assert.equal(res.text, 'Done after steer.')
+    const finalRoles = store.harness.loadTranscript('sess_steer_order').map(m => m.role)
+    assert.deepEqual(finalRoles, ['user', 'assistant', 'tool', 'user', 'assistant'])
+    assert.equal(store.harness.hasIncompleteTranscript('sess_steer_order'), false)
+
+    // Steer on an idle 'waiting' session in HarnessEngine must launch a real continuation turn.
+    let workerTurns = 0
+    const workerModel: ChatModelPort = {
+      model: 'fake/worker-steer',
+      async turn(req) {
+        workerTurns += 1
+        if (workerTurns === 1) return makeResponse('Turn 1 reply.')
+        assert.ok(req.messages.some(m => m.role === 'assistant' && m.content.includes('Turn 1 reply.')))
+        assert.ok(req.messages.some(m => m.role === 'user' && m.content.includes('Follow-up instruction')))
+        return makeResponse('Turn 2 steered reply.')
+      },
+    }
+    const harness = new HarnessEngine({ store: store.harness, modelPort: workerModel })
+    const { run } = harness.startRun({ owner: 'owner', title: 'Steer Idle Test' })
+    const sp = await harness.spawn({
+      runId: run.runId, mode: 'single', source: 'owner_ui', runtimeId: 'internal', role: 'worker', prompt: 'Initial task',
+    })
+    const sid = sp.sessions[0]!.sessionId
+    assert.equal(await harness.waitForSessionIdle(sid, 5_000), true)
+    assert.equal(harness.store.getSession(sid)!.state, 'waiting')
+
+    await harness.steerSession(sid, 'Follow-up instruction')
+    assert.equal(await harness.waitForSessionIdle(sid, 5_000), true)
+    assert.equal(workerTurns, 2)
+    assert.equal(harness.store.getSession(sid)!.state, 'waiting')
+    assert.match(harness.store.getSession(sid)!.summary ?? '', /Turn 2 steered reply/)
+  } finally {
+    store.close()
+  }
+})
+
+test('P1-2: ChiefAgent multi-turn sessionId preserves history and crash-resume rehydrates draftKeys, grounding, and Loophole 5 trustTags', async () => {
+  await withTempDir(async (dir) => {
+    const store = new Store(':memory:')
+    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
+    try {
+      await dualBrain.init()
+      const clock = new SystemClock()
+      const seenTurns: ChatTurnRequest[] = []
+      const multiModel: ChatModelPort = {
+        model: 'fake/multi',
+        async turn(req) {
+          seenTurns.push(req)
+          return makeResponse(`Reply #${seenTurns.length}`)
+        },
+      }
+      const chief = new ChiefAgent(multiModel, createExtendedChiefTools())
+      const baseCtx = { owner: 'owner', store, clock, origin: 'owner_local' as const, dualBrain }
+
+      const t1 = await chief.ask({ question: 'Question one', sessionId: 'sess_multi_1' }, baseCtx)
+      assert.equal(t1.answer, 'Reply #1')
+      // Turn 2 WITHOUT requestId must NOT drop the follow-up question!
+      const t2 = await chief.ask({ question: 'Question two', sessionId: 'sess_multi_1' }, baseCtx)
+      assert.equal(t2.answer, 'Reply #2')
+      assert.equal(seenTurns.length, 2)
+      assert.ok(seenTurns[1]!.messages.some(m => m.role === 'user' && m.content === 'Question one'))
+      assert.ok(seenTurns[1]!.messages.some(m => m.role === 'assistant' && m.content === 'Reply #1'))
+      assert.ok(seenTurns[1]!.messages.some(m => m.role === 'user' && m.content === 'Question two'))
+
+      // Turn 3 WITH new requestId must also preserve prior turns.
+      const t3 = await chief.ask({ question: 'Question three', sessionId: 'sess_multi_1', requestId: 'req-turn-3' }, baseCtx)
+      assert.equal(t3.answer, 'Reply #3')
+      assert.equal(seenTurns[2]!.messages.filter(m => m.role === 'user').length, 3)
+
+      // Crash-resume after pre-crash query_knowledge_base (agent_dreamed) + create_draft + get_entity_status.
+      const outboundGate = new OutboundGate({
+        store: store.outbound,
+        breaker: store.breaker,
+        connector: {
+          async write() { return { state: 'unsupported' } },
+          async reconcile() { return { state: 'unknown' } },
+        },
+        clock,
+      })
+      const entityKey = 'mr:repo/demo#7'
+      const nowIso = clock.now().toISOString()
+      store.record({
+        status: 'ok',
+        source: { capability: 'scm', command: 'get_mr', args: [entityKey] },
+        entityKey,
+        entityType: 'mr',
+        freshness: { maxAgeSec: 300, swrSec: 600, sieSec: 900 },
+        observedAt: nowIso,
+        fields: { state: 'merged', title: 'Fix crash' },
+      }, nowIso)
+
+      const crashSid = 'sess_chief_rehydrate'
+      store.harness.upsertDurableRequest({
+        owner: 'owner',
+        scope: 'chief_ask',
+        requestId: 'req-rehydrate',
+        status: 'in_flight',
+        bootEpoch: 'old_boot_epoch',
+        sessionId: crashSid,
+        nowMs: 1000,
+      })
+      store.harness.appendTranscriptMessage(crashSid, { role: 'user', content: '查 MR 并起草回复' }, 1000)
+      store.harness.appendTranscriptMessage(crashSid, {
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { callId: 'tc_kb', name: 'query_knowledge_base', argumentsJson: '{"query":"demo"}' },
+          { callId: 'tc_ent', name: 'get_entity_status', argumentsJson: JSON.stringify({ entityKey }) },
+          { callId: 'tc_draft1', name: 'create_draft', argumentsJson: '{}' },
+        ],
+      }, 1001)
+      store.harness.appendTranscriptMessage(crashSid, {
+        role: 'tool',
+        toolCallId: 'tc_kb',
+        toolName: 'query_knowledge_base',
+        content: JSON.stringify({
+          ok: true,
+          hits: [{ brain: 'work', slug: 'ops/note', trustTag: 'agent_dreamed', sensitivity: 'normal' }],
+        }) + '\n[meter turn=1/8]',
+      }, 1002)
+      store.harness.appendTranscriptMessage(crashSid, {
+        role: 'tool',
+        toolCallId: 'tc_ent',
+        toolName: 'get_entity_status',
+        content: JSON.stringify({ ok: true, found: true, entityKey, entityType: 'mr' }),
+      }, 1003)
+      store.harness.appendTranscriptMessage(crashSid, {
+        role: 'tool',
+        toolCallId: 'tc_draft1',
+        toolName: 'create_draft',
+        content: JSON.stringify({ ok: true, idempotencyKey: 'dk_pre_crash_1', memoryTrustTags: ['agent_dreamed'] }),
+      }, 1004)
+
+      let resumeStep = 0
+      const resumeModel: ChatModelPort = {
+        model: 'fake/resume-chief',
+        async turn() {
+          resumeStep += 1
+          if (resumeStep === 1) {
+            return makeResponse('', [{
+              callId: 'tc_draft2',
+              name: 'create_draft',
+              argumentsJson: JSON.stringify({
+                target: 'ref:feishu/t/conversation/oc_1',
+                targetKind: 'dm',
+                text: 'MR 已合入，请确认。',
+                sourceRef: 'chat:1',
+              }),
+            }])
+          }
+          return makeResponse('MR 已合入，已准备两条草稿待确认。')
+        },
+      }
+      const resumedChief = new ChiefAgent(resumeModel, createExtendedChiefTools())
+      const resumedRes = await resumedChief.ask(
+        { question: '查 MR 并起草回复', requestId: 'req-rehydrate' },
+        {
+          owner: 'owner',
+          store,
+          clock,
+          origin: 'owner_local',
+          dualBrain,
+          outboundGate,
+          streamSensitivity: () => 'normal',
+        },
+      )
+      assert.equal(resumedRes.resumed, true)
+      assert.equal(resumedRes.validation?.outcome, 'accepted', 'pre-crash get_entity_status grounding must survive resume')
+      assert.ok(resumedRes.draftKeys.includes('dk_pre_crash_1'), 'pre-crash draftKeys must survive resume')
+      assert.equal(resumedRes.draftKeys.length, 2)
+      const secondDraft = store.outbound.getIntent('owner', resumedRes.draftKeys[1]!)
+      assert.ok(secondDraft?.memoryTrustTags?.includes('agent_dreamed'), 'Loophole 5: pre-crash agent_dreamed trustTag must propagate to post-resume draft')
+    } finally {
+      dualBrain.close()
+      store.close()
+    }
+  })
+})
+
+test('P2-2, P2-4 & P1-6: non-executed tool rows, unsafe read_board/wait replay, beforeToolCall on resume, token accounting, and external resume', async () => {
+  const store = new Store(':memory:')
+  try {
+    // 1. P2-2: read_board and wait default to replay='unsafe'
+    const engineForTools = new HarnessEngine({ store: store.harness })
+    const toolset = createHarnessTools(engineForTools)
+    assert.equal(resolveToolReplayPolicy(toolset.byName.get('read_board')!), 'unsafe')
+    assert.equal(resolveToolReplayPolicy(toolset.byName.get('wait')!), 'unsafe')
+
+    // 2. P2-2: unknown tool & beforeToolCall-blocked tool persist role:'tool' transcript rows
+    let step = 0
+    const loop = new HarnessAgentLoop({
+      sessionId: 'sess_non_exec',
+      model: 'fake/m',
+      durableStore: store.harness,
+      modelPort: {
+        model: 'fake/m',
+        async turn() {
+          step += 1
+          if (step === 1) {
+            return makeResponse('', [
+              { callId: 'tc_unknown', name: 'does_not_exist', argumentsJson: '{}' },
+              { callId: 'tc_blocked', name: 'blocked_tool', argumentsJson: '{}' },
+            ])
+          }
+          return makeResponse('Handled errors.')
+        },
+      },
+      tools: [{
+        name: 'blocked_tool',
+        description: 'blocked',
+        parameters: { type: 'object', properties: {} },
+        replay: 'safe',
+        execute() { return { ok: true } },
+      }],
+      beforeToolCall: async (name) => name === 'blocked_tool' ? { block: true, reason: 'policy_denied' } : undefined,
+    })
+    await loop.run('Trigger bad tools')
+    const rows = store.harness.loadTranscript('sess_non_exec')
+    const toolIds = rows.filter(r => r.role === 'tool').map(r => r.toolCallId)
+    assert.deepEqual(toolIds, ['tc_unknown', 'tc_blocked'])
+
+    // 3. P2-2: resume() enforces beforeToolCall on safe replay
+    let safeReplayed = 0
+    store.harness.appendTranscriptMessage('sess_resume_gate', { role: 'user', content: 'go' }, 100)
+    store.harness.appendTranscriptMessage('sess_resume_gate', {
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ callId: 'tc_safe_block', name: 'safe_reader', argumentsJson: '{}' }],
+    }, 101)
+    const gatedLoop = new HarnessAgentLoop({
+      sessionId: 'sess_resume_gate',
+      model: 'fake/m',
+      durableStore: store.harness,
+      modelPort: { model: 'fake/m', async turn() { return makeResponse('Blocked cleanly.') } },
+      tools: [{
+        name: 'safe_reader',
+        description: 'safe',
+        parameters: { type: 'object', properties: {} },
+        replay: 'safe',
+        execute() { safeReplayed += 1; return { ok: true } },
+      }],
+      beforeToolCall: async () => ({ block: true, reason: 'denied_on_resume' }),
+    })
+    await gatedLoop.resume()
+    assert.equal(safeReplayed, 0)
+    assert.equal(store.harness.getToolCheckpoint('sess_resume_gate', 'tc_safe_block')?.status, 'error')
+
+    // 4. P2-4: runs.used_tokens updated + exhausted budget blocks on resumeSession
+    const tokenHarness = new HarnessEngine({
+      store: store.harness,
+      modelPort: { model: 'fake/tok', async turn() { return makeResponse('ok') } },
+    })
+    const { run: tokRun } = tokenHarness.startRun({ owner: 'owner', title: 'Token Run', budgetTokens: 1000 })
+    const tokSpawn = await tokenHarness.spawn({
+      runId: tokRun.runId, mode: 'single', source: 'owner_ui', runtimeId: 'internal',
+      role: 'worker', budgetTokens: 60, prompt: 'spend 60',
+    })
+    const tokSid = tokSpawn.sessions[0]!.sessionId
+    assert.equal(await tokenHarness.waitForSessionIdle(tokSid, 5_000), true)
+    assert.equal(store.harness.getRun(tokRun.runId)!.usedTokens, 60)
+    // Resume when budget is already exhausted (60 >= 60) must immediately block without calling model.
+    store.harness.updateSession(tokSid, { state: 'waiting', blockedReason: null })
+    const blockedSess = await tokenHarness.resumeSession(tokSid)
+    assert.equal(blockedSess.state, 'blocked')
+    assert.equal(blockedSess.blockedReason, 'budget_exceeded')
+
+    // 5. P1-6: external resumeSession uses nativeSessionId, launchSession disposes handle on stopRun race, run.state -> running
+    let startedNativeId: string | undefined
+    let disposedCount = 0
+    let releaseRaceStart!: () => void
+    const raceStartGate = new Promise<void>(r => { releaseRaceStart = r })
+    let raceMode = false
+    const extRegistry = new RuntimeRegistry()
+    extRegistry.register({
+      id: 'codex',
+      async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro'] } },
+      async start(input): Promise<RuntimeSessionHandle> {
+        startedNativeId = input.nativeSessionId
+        if (raceMode) await raceStartGate
+        return {
+          sessionId: input.sessionId, runId: input.runId, runtimeId: 'codex',
+          nativeSessionId: input.nativeSessionId ?? 'thr_ext_1', sandboxTier: input.sandboxTier,
+        }
+      },
+      async steer() {},
+      events(handle) {
+        const q = new AsyncEventQueue<RuntimeEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'completed', sessionId: handle.sessionId, runId: handle.runId, runtimeId: 'codex', ts: new Date().toISOString(), text: 'Resumed ext.' })
+          q.close()
+        })
+        return q
+      },
+      async abort() {},
+      async dispose() { disposedCount += 1 },
+    })
+    const extHarness = new HarnessEngine({ store: store.harness, runtimeRegistry: extRegistry, runCanaryProbeOnSpawn: false })
+    const { run: extRun } = extHarness.startRun({ owner: 'owner', title: 'External Resume Run' })
+    const extSp = await extHarness.spawn({
+      runId: extRun.runId, mode: 'single', source: 'owner_ui', runtimeId: 'codex',
+      sandboxTier: 'seatbelt_ro', role: 'coder', nativeSessionId: 'thr_prev_boot',
+    })
+    const extSid = extSp.sessions[0]!.sessionId
+    store.harness.updateSession(extSid, { state: 'waiting' })
+    store.harness.updateRunState(extRun.runId, 'waiting')
+    await extHarness.resumeSession(extSid)
+    assert.equal(startedNativeId, 'thr_prev_boot')
+    assert.equal(store.harness.getRun(extRun.runId)!.state, 'running', 'resumed run must transition back to running for stallTimer')
+    assert.equal(await extHarness.waitForSessionIdle(extSid, 5_000), true)
+
+    // Race stopRun() during async adapter.start() -> handle disposed and throws I5 error
+    raceMode = true
+    const beforeDispose = disposedCount
+    const launchRace = extHarness.launchSession(extSid, { prompt: 'Will be stopped mid-start' })
+    await new Promise(r => setTimeout(r, 15))
+    await extHarness.stopRun(extRun.runId, 'Owner hit stop')
+    releaseRaceStart()
+    await assert.rejects(() => launchRace, (err: unknown) => err instanceof HarnessPolicyError && err.invariant === 'I5')
+    assert.equal(disposedCount, beforeDispose + 1)
+    assert.equal(store.harness.getSession(extSid)!.state, 'stopped')
+  } finally {
+    store.close()
+  }
 })

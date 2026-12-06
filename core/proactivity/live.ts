@@ -13,13 +13,24 @@ export interface ProactiveNotificationRecord {
   deliveredMacOs: boolean
 }
 
-function escapeAppleScriptString(raw: string): string {
-  return raw
-    .replace(/\\/gu, '\\\\')
-    .replace(/"/gu, '\\"')
+const OSASCRIPT_NOTIFY = [
+  'on run argv',
+  'display notification (item 2 of argv) with title (item 1 of argv)',
+  'end run',
+].join('\n')
+
+const OSASCRIPT_NOTIFY_WITH_SUBTITLE = [
+  'on run argv',
+  'display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)',
+  'end run',
+].join('\n')
+
+export function sanitizeNotificationText(raw: string): string {
+  const cleaned = raw
     .replace(/[\r\n\t]+/gu, ' ')
+    .replace(/[\u0000-\u001f\u007f]/gu, '')
     .trim()
-    .slice(0, 240)
+  return [...cleaned].slice(0, 240).join('')
 }
 
 export type MacOsNotifier = (title: string, body: string, subtitle?: string) => void
@@ -27,16 +38,20 @@ export type MacOsNotifier = (title: string, body: string, subtitle?: string) => 
 export function createMacOsNotifier(): MacOsNotifier {
   return (title, body, subtitle) => {
     if (process.platform !== 'darwin') return
-    const safeTitle = escapeAppleScriptString(title)
-    const safeBody = escapeAppleScriptString(body)
-    const safeSub = subtitle ? escapeAppleScriptString(subtitle) : ''
-    const script = safeSub
-      ? `display notification "${safeBody}" with title "${safeTitle}" subtitle "${safeSub}"`
-      : `display notification "${safeBody}" with title "${safeTitle}"`
-    const child = execFile('/usr/bin/osascript', ['-e', script], { timeout: 3_000 }, () => {
-      // Notification failure must never crash daemon ingestion.
-    })
-    child.unref?.()
+    const safeTitle = sanitizeNotificationText(title)
+    const safeBody = sanitizeNotificationText(body)
+    const safeSub = subtitle ? sanitizeNotificationText(subtitle) : ''
+    const args = safeSub
+      ? ['-e', OSASCRIPT_NOTIFY_WITH_SUBTITLE, safeTitle, safeBody, safeSub]
+      : ['-e', OSASCRIPT_NOTIFY, safeTitle, safeBody]
+    try {
+      const child = execFile('/usr/bin/osascript', args, { timeout: 3_000 }, () => {
+        // Notification failure must never crash daemon ingestion.
+      })
+      child.unref?.()
+    } catch {
+      // Never throw synchronously inside connector ingestion callbacks.
+    }
   }
 }
 

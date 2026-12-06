@@ -53,23 +53,34 @@ export function createLazyLarkxReadConnector(settings: LarkxRuntimeSettings): Us
         let userId = settings.userId
         if (!region || !userId) {
           const me = await client.me()
+          if (revoked) {
+            throw new Error('Feishu larkx source revoked')
+          }
           if (!me.hasLogin || !me.userId || !/^[1-9]\d*$/u.test(me.userId)) {
             throw new Error('Feishu larkx account is not logged in')
           }
           region = me.region
           userId = me.userId
         }
+        if (revoked) {
+          throw new Error('Feishu larkx source revoked')
+        }
         const roomIds: 'all' | [string, ...string[]] =
           Array.isArray(settings.roomIds) && settings.roomIds.length > 0
             ? [settings.roomIds[0]!, ...settings.roomIds.slice(1)]
             : 'all'
-        inner = new FeishuReadConnector(
+        const created = new FeishuReadConnector(
           settings.tenant,
           { account: settings.account, region, userId, roomIds },
           client,
           lease,
           settings.botIds ?? [],
         )
+        if (revoked) {
+          await created.revoke()
+          throw new Error('Feishu larkx source revoked')
+        }
+        inner = created
         return inner
       })().finally(() => {
         hydrating = null
@@ -189,29 +200,37 @@ export function createLazyLarkxOutboundConnector(options: {
   sdkFactory?: () => Pick<Lark, 'me' | 'send' | 'reply' | 'recall' | 'messages'>
 }): OutboundConnector {
   let writer: FeishuWriter | null = null
+  let hydratingWriter: Promise<FeishuWriter> | null = null
   const echoHub = options.echoHub ?? createEchoHub()
 
   async function ensureWriter(): Promise<FeishuWriter> {
     if (writer) return writer
-    const sdk = options.sdkFactory
-      ? options.sdkFactory()
-      : createLark({ account: options.account, home: options.home, python: options.python })
-    const me = await sdk.me()
-    if (!me.hasLogin || !me.userId) {
-      throw new Error('Feishu larkx outbound session is offline')
+    if (!hydratingWriter) {
+      hydratingWriter = (async () => {
+        const sdk = options.sdkFactory
+          ? options.sdkFactory()
+          : createLark({ account: options.account, home: options.home, python: options.python })
+        const me = await sdk.me()
+        if (!me.hasLogin || !me.userId) {
+          throw new Error('Feishu larkx outbound session is offline')
+        }
+        writer = new FeishuWriter({
+          tenant: options.tenant,
+          ownerId: me.userId || options.ownerId,
+          grantVersion: options.grantVersion,
+          link: () => 'online',
+          isRevoked: () => false,
+          transport: createLarkxWriteTransport(sdk),
+          echoHub,
+          clock: options.clock,
+          echoTimeoutMs: 0,
+        })
+        return writer
+      })().finally(() => {
+        hydratingWriter = null
+      })
     }
-    writer = new FeishuWriter({
-      tenant: options.tenant,
-      ownerId: me.userId || options.ownerId,
-      grantVersion: options.grantVersion,
-      link: () => 'online',
-      isRevoked: () => false,
-      transport: createLarkxWriteTransport(sdk),
-      echoHub,
-      clock: options.clock,
-      echoTimeoutMs: 0,
-    })
-    return writer
+    return hydratingWriter
   }
 
   return {
@@ -224,8 +243,12 @@ export function createLazyLarkxOutboundConnector(options: {
       }
     },
     async reconcile(idempotencyKey) {
-      if (!writer) return { state: 'unknown' }
-      return writer.reconcile(idempotencyKey)
+      try {
+        const w = await ensureWriter()
+        return await w.reconcile(idempotencyKey)
+      } catch {
+        return { state: 'unknown' }
+      }
     },
   }
 }

@@ -529,6 +529,11 @@ export async function handleSuperAgentRoute(
           respond(res, 503, { error: 'DreamEngine is not configured on this host' })
           return true
         }
+        const prov = resolveRequestProvenance(req)
+        if (prov.untrusted) {
+          respond(res, 403, { error: 'Untrusted provenance cannot trigger dream consolidation', invariant: 'I6' })
+          return true
+        }
         const parsed = memoryDreamRequest.safeParse(await readJsonOptional(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid dream trigger payload')
         const triggerKind = parsed.data.trigger_kind ?? parsed.data.triggerKind ?? 'manual'
@@ -550,19 +555,28 @@ export async function handleSuperAgentRoute(
             ? { sourceRef: p.sourceRef ?? p.source_ref }
             : {}),
         }))
-        const dreamRes = await deps.dreamEngine.runDream({
-          owner,
-          triggerKind,
-          brain: parsed.data.brain,
-          consolidations,
-          nowMs,
-        })
-        respond(res, 200, {
-          dream_run: dreamRes.run ?? null,
-          skipped: dreamRes.skipped,
-          ...(dreamRes.reason ? { reason: dreamRes.reason } : {}),
-          ...(dreamRes.briefLine ? { brief_line: dreamRes.briefLine } : {}),
-        })
+        try {
+          const dreamRes = await deps.dreamEngine.runDream({
+            owner,
+            triggerKind,
+            brain: parsed.data.brain,
+            consolidations,
+            nowMs,
+          })
+          respond(res, 200, {
+            dream_run: dreamRes.run ?? null,
+            skipped: dreamRes.skipped,
+            ...(dreamRes.reason ? { reason: dreamRes.reason } : {}),
+            ...(dreamRes.briefLine ? { brief_line: dreamRes.briefLine } : {}),
+          })
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          if (/^I6 write gate blocked|^Loophole 6 blocked/u.test(msg)) {
+            respond(res, 403, { error: msg, invariant: msg.startsWith('I6') ? 'I6' : 'I3' })
+            return true
+          }
+          throw error
+        }
         return true
       }
       if (path.length === 6 && path[3] === 'dream' && path[4] && path[5] === 'diff') {
@@ -903,7 +917,7 @@ export async function handleSuperAgentRoute(
           {
             question: parsed.data.question,
             history: parsed.data.history,
-            sensitivity: parsed.data.sensitivity,
+            sensitivity: prov.untrusted ? 'normal' : parsed.data.sensitivity,
             ...(requestId ? { requestId } : {}),
             ...(sessionId ? { sessionId } : {}),
             limits: {
@@ -917,6 +931,7 @@ export async function handleSuperAgentRoute(
             store: deps.store,
             clock: deps.clock,
             origin: prov.origin,
+            ...(prov.untrusted ? { maxSensitivity: 'normal' as const } : {}),
             ledger: deps.ledger,
             caps: deps.caps,
             outboundGate: deps.outboundGate,

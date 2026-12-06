@@ -13,7 +13,12 @@ import { ChatWorker,type ChatIntakeConfig } from './derive/chat-worker.ts'
 import type { ChatLine, ChatVerdict } from './derive/chat-intake.ts'
 import { CardRouter } from './derive/card-router.ts'
 import type { ArgusBinding } from './derive/recognizers/index.ts'
-import { ChiefAgent, type ChiefAskInput, type ChiefAskResult } from './chief/agent.ts'
+import {
+  ChiefAgent,
+  isLocalActionGroundedTurn,
+  type ChiefAskInput,
+  type ChiefAskResult,
+} from './chief/agent.ts'
 import { createExtendedChiefTools, type ChiefToolContext, type SensitivityLevel } from './chief/tools.ts'
 import { HarnessEngine, type WorktreePreparer } from './harness/engine.ts'
 import { createHarnessTools, type HarnessToolset } from './harness/tools.ts'
@@ -236,21 +241,9 @@ function wrapValidatedChief(base: ChiefAgent, store: Store, clock: Clock, owner:
       entities,
     }
     const candidateAnswer = result.stoppedReason === 'model_error' ? '' : result.answer
-    const localActionToolNames = new Set([
-      'query_knowledge_base',
-      'write_knowledge_page',
-      'manage_memory',
-      'harness_spawn',
-      'harness_board',
-      'harness_control',
-    ])
     const onlyLocalActionTools =
-      result.draftKeys.length === 0
-      && result.toolCalls.length > 0
-      && result.toolCalls.some(t => t.ok && localActionToolNames.has(t.name))
-      && result.toolCalls.every(t => localActionToolNames.has(t.name))
-      && result.validation?.outcome === 'accepted'
-      && !/(?:已发送给|已代发|消息已发|审批已通过|MR\s*已合并|PR\s*已合并)/iu.test(candidateAnswer)
+      result.validation?.outcome === 'accepted'
+      && isLocalActionGroundedTurn(result.toolCalls, candidateAnswer, result.draftKeys)
     if (onlyLocalActionTools) return result
     const checked = validateOrDegradeChiefAnswer(
       { answer: candidateAnswer, citations: result.citations, obligations },
@@ -561,6 +554,7 @@ export function createEngine(options: EngineOptions) {
               store,
               dualBrain,
               owner: ownerForKnowledge,
+              streamSensitivity: config.chief.streamSensitivity,
             })
           : undefined)
       const defaultDreamEvalRunner =

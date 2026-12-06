@@ -1,8 +1,9 @@
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcessByStdio } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 export type AsyncLocalEmbedder = (text: string) => Promise<Float32Array>
@@ -145,7 +146,7 @@ export class AppleNlEmbedder {
   private readonly requestTimeoutMs: number
   private readonly cache = new Map<string, Float32Array>()
   private readonly pending = new Map<string, PendingEmbed>()
-  private child: ChildProcessWithoutNullStreams | null = null
+  private child: ChildProcessByStdio<Writable, Readable, null> | null = null
   private stdoutBuf = ''
   private nextId = 1
   private closed = false
@@ -162,15 +163,37 @@ export class AppleNlEmbedder {
     this.requestTimeoutMs = Math.max(500, options.requestTimeoutMs ?? 8_000)
   }
 
-  private ensureWorker(): ChildProcessWithoutNullStreams {
+  private rejectAllFor(child: ChildProcessByStdio<Writable, Readable, null>, reason: string): void {
+    if (this.child === child) {
+      this.child = null
+      this.stdoutBuf = ''
+    }
+    for (const [id, req] of this.pending.entries()) {
+      this.pending.delete(id)
+      clearTimeout(req.timer)
+      req.reject(new Error(reason))
+    }
+  }
+
+  private resetWorker(child: ChildProcessByStdio<Writable, Readable, null>, reason: string): void {
+    this.rejectAllFor(child, reason)
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // best-effort termination
+    }
+  }
+
+  private ensureWorker(): ChildProcessByStdio<Writable, Readable, null> {
     if (this.closed) {
       throw new Error('AppleNlEmbedder is closed')
     }
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return this.child
     }
+    // Ignore stderr so CoreML/NaturalLanguage warnings can never fill the 64 KB OS pipe buffer and deadlock.
     const child = spawn(this.binaryPath, [], {
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'ignore'],
       env: { ...process.env, AIU_NETWORK_DISABLED: '1', NO_PROXY: '*' },
     })
     child.unref()
@@ -202,16 +225,9 @@ export class AppleNlEmbedder {
         }
       }
     })
-    const rejectAll = (reason: string) => {
-      for (const [id, req] of this.pending.entries()) {
-        this.pending.delete(id)
-        clearTimeout(req.timer)
-        req.reject(new Error(reason))
-      }
-      if (this.child === child) this.child = null
-    }
-    child.on('error', err => rejectAll(`nl-embed worker error: ${err.message}`))
-    child.on('exit', code => rejectAll(`nl-embed worker exited (${String(code)})`))
+    child.stdin.on('error', err => this.resetWorker(child, `nl-embed stdin error: ${err.message}`))
+    child.on('error', err => this.rejectAllFor(child, `nl-embed worker error: ${err.message}`))
+    child.on('exit', code => this.rejectAllFor(child, `nl-embed worker exited (${String(code)})`))
     this.child = child
     return child
   }
@@ -231,12 +247,16 @@ export class AppleNlEmbedder {
     const id = String(this.nextId++)
     const vec = await new Promise<Float32Array>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error('Apple NLEmbedding request timed out'))
+        this.resetWorker(child, 'Apple NLEmbedding request timed out')
       }, this.requestTimeoutMs)
       timer.unref?.()
       this.pending.set(id, { resolve, reject, timer })
-      child.stdin.write(`${JSON.stringify({ id, text })}\n`)
+      try {
+        child.stdin.write(`${JSON.stringify({ id, text })}\n`)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.resetWorker(child, `nl-embed stdin write failed: ${msg}`)
+      }
     })
 
     if (this.cache.size >= this.maxCacheEntries) {
