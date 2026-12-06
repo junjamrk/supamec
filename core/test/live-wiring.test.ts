@@ -533,6 +533,23 @@ test('P0-2: Chief L4 private-brain read blocks external codex spawn (Loophole 2)
         (err: unknown) => err instanceof HarnessPolicyError && err.loophole === 'L2',
       )
 
+      // P2-2 (#34): Chief harness_control(steer) from L4-tainted turn into internal session with providerCeiling='normal' blocked by I3
+      const normalCeilingInternal = (await harness.spawn({
+        runId: isoRun.runId, source: 'owner_ui', mode: 'single', runtimeId: 'internal',
+        providerCeiling: 'normal', maxSensitivity: 'normal', role: 'low_ceiling',
+      })).sessions[0]!
+      const controlTool = createExtendedChiefTools().find(t => t.name === 'harness_control')!
+      const blockedSteer = await controlTool.execute(
+        { action: 'steer', sessionId: normalCeilingInternal.sessionId, message: 'confidential L4 info' },
+        {
+          owner: 'owner', store, clock: new SystemClock(), origin: 'owner_local', harness,
+          getTurnTaint: () => ({ maxSensitivity: 'l4', taintTags: ['l4', 'kb:private'] }),
+        },
+      ) as { ok: boolean; blocked?: boolean; invariant?: string }
+      assert.equal(blockedSteer.ok, false)
+      assert.equal(blockedSteer.blocked, true)
+      assert.equal(blockedSteer.invariant, 'I3')
+
       // Work-brain LLM dream consolidator must exclude L4/unknown candidates
       const l4Stream = 'ref:feishu/t/conversation/oc_l4' as Ref
       const normalStream = 'ref:feishu/t/conversation/oc_ok' as Ref

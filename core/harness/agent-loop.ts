@@ -258,8 +258,29 @@ function toPiMessages(
   rows: readonly Pick<DurableTranscriptMessage, 'role' | 'content' | 'toolCalls' | 'toolCallId' | 'toolName' | 'isError' | 'createdAt'>[],
   model: Model<'openai-completions'>,
 ): Message[] {
+  // Index toolResult rows by callId so every assistant.toolCalls block is immediately followed by
+  // its matching tool results (also repairs out-of-order legacy transcripts prior to P1-1).
+  const toolRowIndexByCallId = new Map<string, number>()
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i]!
+    if (r.role === 'tool' && r.toolCallId && !toolRowIndexByCallId.has(r.toolCallId)) {
+      toolRowIndexByCallId.set(r.toolCallId, i)
+    }
+  }
+  const makeToolResult = (
+    row: Pick<DurableTranscriptMessage, 'content' | 'toolCallId' | 'toolName' | 'isError' | 'createdAt'>,
+  ): ToolResultMessage => ({
+    role: 'toolResult',
+    toolCallId: row.toolCallId ?? '',
+    toolName: row.toolName ?? 'unknown',
+    content: [{ type: 'text', text: row.content }],
+    isError: Boolean(row.isError),
+    timestamp: row.createdAt,
+  })
+  const consumedToolIndices = new Set<number>()
   const out: Message[] = []
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!
     if (row.role === 'user') {
       out.push({ role: 'user', content: row.content, timestamp: row.createdAt })
       continue
@@ -267,7 +288,8 @@ function toPiMessages(
     if (row.role === 'assistant') {
       const content: Array<TextContent | ToolCall> = []
       if (row.content) content.push({ type: 'text', text: row.content })
-      for (const tc of row.toolCalls ?? []) {
+      const calls = row.toolCalls ?? []
+      for (const tc of calls) {
         content.push({
           type: 'toolCall',
           id: tc.callId,
@@ -275,7 +297,7 @@ function toPiMessages(
           arguments: parseJsonObjectSafe(tc.argumentsJson),
         })
       }
-      const hasTools = (row.toolCalls?.length ?? 0) > 0
+      const hasTools = calls.length > 0
       const assistant: AssistantMessage = {
         role: 'assistant',
         content,
@@ -287,17 +309,17 @@ function toPiMessages(
         timestamp: row.createdAt,
       }
       out.push(assistant)
+      for (const tc of calls) {
+        const matchIdx = toolRowIndexByCallId.get(tc.callId)
+        if (matchIdx !== undefined && !consumedToolIndices.has(matchIdx)) {
+          consumedToolIndices.add(matchIdx)
+          out.push(makeToolResult(rows[matchIdx]!))
+        }
+      }
       continue
     }
-    const toolResult: ToolResultMessage = {
-      role: 'toolResult',
-      toolCallId: row.toolCallId ?? '',
-      toolName: row.toolName ?? 'unknown',
-      content: [{ type: 'text', text: row.content }],
-      isError: Boolean(row.isError),
-      timestamp: row.createdAt,
-    }
-    out.push(toolResult)
+    if (consumedToolIndices.has(i)) continue
+    out.push(makeToolResult(row))
   }
   return out
 }
@@ -859,16 +881,100 @@ export class HarnessAgentLoop {
     }
   }
 
+  private async closeDanglingToolCalls(
+    store: DurableLoopStore,
+    transcript: readonly DurableTranscriptMessage[],
+    interruptedTools: string[],
+    skipAssistantIdx = -1,
+  ): Promise<boolean> {
+    const recordedToolCallIds = new Set<string>()
+    for (const row of transcript) {
+      if (row.role === 'tool' && row.toolCallId) {
+        recordedToolCallIds.add(row.toolCallId)
+      }
+    }
+    let mutated = false
+    for (let i = 0; i < transcript.length; i += 1) {
+      if (i === skipAssistantIdx) continue
+      const row = transcript[i]!
+      if (row.role !== 'assistant' || !row.toolCalls?.length) continue
+      for (const tc of row.toolCalls) {
+        if (recordedToolCallIds.has(tc.callId)) continue
+        const ckpt = store.getToolCheckpoint(this.sessionId, tc.callId)
+        const ts = this.nowMs()
+        if (ckpt?.status === 'completed') {
+          store.appendTranscriptMessage(
+            this.sessionId,
+            {
+              role: 'tool',
+              content: ckpt.resultJson ?? '{}',
+              toolCallId: tc.callId,
+              toolName: tc.name,
+              isError: false,
+            },
+            ts,
+          )
+        } else if (ckpt?.status === 'error') {
+          store.appendTranscriptMessage(
+            this.sessionId,
+            {
+              role: 'tool',
+              content: ckpt.resultJson ?? JSON.stringify({ ok: false, error: ckpt.errorMessage ?? 'Tool failed prior to crash' }),
+              toolCallId: tc.callId,
+              toolName: tc.name,
+              isError: true,
+            },
+            ts,
+          )
+        } else {
+          const payload = makeInterruptedToolPayload(tc.name, tc.callId)
+          if (!ckpt) {
+            store.beginToolCheckpoint({
+              sessionId: this.sessionId,
+              toolCallId: tc.callId,
+              toolName: tc.name,
+              argsJson: tc.argumentsJson,
+              replayPolicy: 'unsafe',
+              nowMs: ts,
+            })
+          }
+          store.completeToolCheckpoint({
+            sessionId: this.sessionId,
+            toolCallId: tc.callId,
+            status: 'interrupted',
+            resultJson: payload,
+            errorMessage: 'interrupted_by_restart',
+            nowMs: this.nowMs(),
+          })
+          store.appendTranscriptMessage(
+            this.sessionId,
+            { role: 'tool', content: payload, toolCallId: tc.callId, toolName: tc.name, isError: true },
+            this.nowMs(),
+          )
+          interruptedTools.push(tc.callId)
+          await this.emit({ type: 'tool_interrupted', toolName: tc.name, toolCallId: tc.callId })
+        }
+        recordedToolCallIds.add(tc.callId)
+        mutated = true
+      }
+    }
+    return mutated
+  }
+
   async run(prompt: string): Promise<HarnessAgentLoopResult> {
     this.resetCounters()
     const now = this.nowMs()
+    const interruptedTools: string[] = []
 
     if (this.durableStore) {
       const existing = this.durableStore.loadTranscript(this.sessionId)
       if (existing.length > 0) {
-        // Multi-turn continuation: seed Agent from the authoritative persisted transcript.
+        // Close any dangling assistant.toolCalls left by a prior mid-tool crash BEFORE appending
+        // the new user message so providers never reject the session with HTTP 400.
+        const repaired = await this.closeDanglingToolCalls(this.durableStore, existing, interruptedTools)
+        const seedRows = repaired ? this.durableStore.loadTranscript(this.sessionId) : existing
         this.pendingSteerMessages.clear()
-        this.agent = this.buildAgent(toPiMessages(existing, buildPiModel(this.modelId)))
+        this.agent = this.buildAgent(toPiMessages(seedRows, buildPiModel(this.modelId)))
       } else if (this.options.initialMessages?.length) {
         for (const m of this.options.initialMessages) {
           if (m.role === 'user') {
@@ -889,13 +995,13 @@ export class HarnessAgentLoop {
         }
       }
       // Write-ahead user prompt before hitting the LLM.
-      this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: prompt }, now)
+      this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: prompt }, this.nowMs())
     }
 
     return this.executeWithTimer(() => this.agent.prompt(prompt), {
       resumed: false,
       replayedTools: [],
-      interruptedTools: [],
+      interruptedTools,
     })
   }
 
@@ -969,6 +1075,13 @@ export class HarnessAgentLoop {
 
     const store = this.durableStore
     return this.executeWithTimer(async (signal) => {
+      // Repair any earlier dangling toolCalls (e.g., legacy transcript where a user row followed assistant.toolCalls).
+      await this.closeDanglingToolCalls(
+        store,
+        transcript,
+        interruptedTools,
+        lastAssistantIdx > lastUserIdx ? lastAssistantIdx : -1,
+      )
       if (lastAssistantIdx > lastUserIdx) {
         const lastAssistant = transcript[lastAssistantIdx]!
         const calls = lastAssistant.toolCalls ?? []

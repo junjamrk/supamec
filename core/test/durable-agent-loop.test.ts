@@ -836,6 +836,54 @@ test('P2-2, P2-4 & P1-6: non-executed tool rows, unsafe read_board/wait replay, 
     await assert.rejects(() => launchRace, (err: unknown) => err instanceof HarnessPolicyError && err.invariant === 'I5')
     assert.equal(disposedCount, beforeDispose + 1)
     assert.equal(store.harness.getSession(extSid)!.state, 'stopped')
+
+    // 6. P2-1 (#34): calling run() / steerSession() on a mid-tool crashed transcript must close dangling
+    //    assistant.toolCalls BEFORE appending the new user message (zero orphan function_call -> 400).
+    let seenDanglingReq: ChatTurnRequest | undefined
+    const repairHarness = new HarnessEngine({
+      store: store.harness,
+      modelPort: {
+        model: 'fake/repair',
+        async turn(req) {
+          seenDanglingReq = req
+          return makeResponse('Recovered cleanly on new prompt.')
+        },
+      },
+    })
+    const { run: repRun } = repairHarness.startRun({ owner: 'owner', title: 'Dangling Tool Repair Run' })
+    const repSess = (await repairHarness.spawn({
+      runId: repRun.runId, mode: 'single', source: 'owner_ui', runtimeId: 'internal', role: 'worker',
+    })).sessions[0]!
+    store.harness.appendTranscriptMessage(repSess.sessionId, { role: 'user', content: 'Initial request' }, 1000)
+    store.harness.appendTranscriptMessage(repSess.sessionId, {
+      role: 'assistant',
+      content: '',
+      toolCalls: [
+        { callId: 'tc_cached_ok', name: 'cached_tool', argumentsJson: '{}' },
+        { callId: 'tc_pending_crash', name: 'write_tool', argumentsJson: '{}' },
+      ],
+    }, 1001)
+    store.harness.beginToolCheckpoint({
+      sessionId: repSess.sessionId, toolCallId: 'tc_cached_ok', toolName: 'cached_tool',
+      argsJson: '{}', replayPolicy: 'unsafe', nowMs: 1002,
+    })
+    store.harness.completeToolCheckpoint({
+      sessionId: repSess.sessionId, toolCallId: 'tc_cached_ok', status: 'completed',
+      resultJson: '{"cached":true}', nowMs: 1003,
+    })
+    store.harness.beginToolCheckpoint({
+      sessionId: repSess.sessionId, toolCallId: 'tc_pending_crash', toolName: 'write_tool',
+      argsJson: '{}', replayPolicy: 'unsafe', nowMs: 1004,
+    })
+    store.harness.updateSession(repSess.sessionId, { state: 'waiting' })
+
+    await repairHarness.steerSession(repSess.sessionId, 'New instruction after crash')
+    assert.equal(await repairHarness.waitForSessionIdle(repSess.sessionId, 5_000), true)
+    const repairedRoles = store.harness.loadTranscript(repSess.sessionId).map(r => r.role)
+    assert.deepEqual(repairedRoles, ['user', 'assistant', 'tool', 'tool', 'user', 'assistant'])
+    assert.equal(store.harness.getToolCheckpoint(repSess.sessionId, 'tc_pending_crash')?.status, 'interrupted')
+    assert.ok(seenDanglingReq)
+    assert.deepEqual(seenDanglingReq.messages.map(m => m.role), ['user', 'assistant', 'tool', 'tool', 'user'])
   } finally {
     store.close()
   }

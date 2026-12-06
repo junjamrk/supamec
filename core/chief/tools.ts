@@ -8,7 +8,12 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import { isDreamConsolidationAllowed } from '../knowledge/dream.ts'
 import type { HarnessEngine } from '../harness/engine.ts'
-import { isExternalCliRuntime, sensitivityFromTaintTags, type ToolReplayPolicy } from '../harness/schema.ts'
+import {
+  isExternalCliRuntime,
+  isSensitivityPermitted,
+  sensitivityFromTaintTags,
+  type ToolReplayPolicy,
+} from '../harness/schema.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import {
   extractMemoryTrustTags,
@@ -1095,13 +1100,16 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       if (input.action === 'steer') {
         if (!input.message) return { ok: false, error: 'message is required' }
         const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
-        if (turnTaint.maxSensitivity === 'l4' && isExternalCliRuntime(sess.runtimeId)) {
+        if (
+          (turnTaint.maxSensitivity === 'l4' && isExternalCliRuntime(sess.runtimeId))
+          || !isSensitivityPermitted(turnTaint.maxSensitivity, sess.providerCeiling)
+        ) {
           return {
             ok: false,
             blocked: true,
             invariant: 'I3',
             loophole: 'L2',
-            reason: `Loophole 2 blocked: cannot steer external CLI runtime '${sess.runtimeId}' from L4-tainted Chief turn`,
+            reason: `Loophole 2 blocked: cannot steer session '${sess.sessionId}' (runtime '${sess.runtimeId}', ceiling '${sess.providerCeiling}') from '${turnTaint.maxSensitivity}'-tainted Chief turn`,
           }
         }
         if (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal') {
