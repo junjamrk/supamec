@@ -10,6 +10,11 @@ import type { SensitivityLevel } from './chief/tools.ts'
 import { SystemClock } from './clock.ts'
 import { buildFeishuRuntimeConnectors } from './connectors/feishu-cli/connector.ts'
 import {
+  createLazyLarkxOutboundConnector,
+  createLazyLarkxReadConnector,
+  hasLocalLarkxRuntime,
+} from './connectors/feishu/live.ts'
+import {
   createEchoHub,
   createLarkCliFallbackClient,
   createLarkCliWriteTransport,
@@ -18,6 +23,11 @@ import {
 import { DEFAULT_TIME_ZONE } from './derive/chat-intake.ts'
 import type { Ref } from './domain.ts'
 import { createEngine } from './engine.ts'
+import {
+  createAppleNlEmbedderIfAvailable,
+  defaultNlEmbedBinaryPath,
+  type AppleNlEmbedderProbe,
+} from './knowledge/apple-nl-embedder.ts'
 import type { Claim } from './knowledge/select.ts'
 import {
   createAiuGatewayModel,
@@ -28,6 +38,11 @@ import { ModelFailure } from './model/structured.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { DecisionInputs } from './personal-agent.ts'
 import type { ModelPort, ModelRequest, UserSessionConnector } from './ports.ts'
+import {
+  createFrontAppTracker,
+  ProactiveDecisionDispatcher,
+  type MacOsNotifier,
+} from './proactivity/live.ts'
 import type { SavedDecision } from './watch/repository.ts'
 
 const sensitivityLevelSchema = z.enum(['normal', 'l4', 'unknown'])
@@ -66,17 +81,39 @@ const mainConfigSchema = z.object({
     openId: z.string().trim().min(1).optional(),
     confirmedAliases: z.record(z.string(), z.string()).default({}),
   }).default({}),
+  feishuLarkx: z.object({
+    enabled: z.boolean().optional(),
+    account: z.string().trim().min(1).default('work'),
+    region: z.enum(['feishu', 'lark']).optional(),
+    userId: z.string().trim().min(1).optional(),
+    home: z.string().trim().min(1).default('~/.aiu-spy/lark-chat-home'),
+    python: z.string().trim().min(1).default('~/.aiu-spy/lark-chat-venv/bin/python3'),
+    roomIds: z.union([z.literal('all'), z.array(z.string().trim().min(1))]).default('all'),
+  }).default({}),
   knowledge: z.object({
     allowedRoots: z.array(z.string().trim().min(1)).default([]),
     brainsDir: z.string().trim().min(1).optional(),
     preferBunGBrain: z.boolean().optional(),
+    localEmbeddings: z.boolean().optional(),
+    nlEmbedBinaryPath: z.string().trim().min(1).optional(),
+    dreamIntervalMs: z.number().int().min(0).optional(),
     defaultSensitivity: sensitivityLevelSchema.default('unknown'),
     streamSensitivity: z.record(z.string(), sensitivityLevelSchema).default({}),
     callerSensitivity: sensitivityLevelSchema.optional(),
   }).default({}),
+  proactivity: z.object({
+    quietHours: z.string().trim().min(1).default('22:30-08:30'),
+    burstCooldownMs: z.number().int().positive().optional(),
+    allowP0Breakthrough: z.boolean().default(true),
+    macosNotifications: z.boolean().optional(),
+    frontAppPoll: z.boolean().optional(),
+    briefingTimes: z.array(z.string().regex(/^\d{2}:\d{2}$/u)).default(['09:00', '13:30', '18:30']),
+    briefingEnabled: z.boolean().default(true),
+  }).default({}),
   runtime: z.object({
     maxConcurrentSessions: z.number().int().positive().optional(),
     runCanaryProbeOnSpawn: z.boolean().optional(),
+    stallPollIntervalMs: z.number().int().min(0).optional(),
   }).default({}),
 }).passthrough()
 
@@ -120,6 +157,7 @@ export function loadCoreMainConfig(configPath?: string): CoreMainConfig {
 }
 
 export interface CoreCliOverrides {
+  help?: boolean
   configPath?: string
   observeOnly?: boolean
   apiPort?: number
@@ -131,7 +169,9 @@ export function parseCoreCliArgs(argv: readonly string[]): CoreCliOverrides {
   const out: CoreCliOverrides = {}
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--config' && argv[i + 1]) {
+    if (arg === '--help' || arg === '-h') {
+      out.help = true
+    } else if (arg === '--config' && argv[i + 1]) {
       out.configPath = argv[++i]
     } else if (arg?.startsWith('--config=')) {
       out.configPath = arg.slice('--config='.length)
@@ -285,6 +325,8 @@ export interface BootCoreOptions {
   triageModel?: ModelPort
   chiefModel?: ChatModelPort
   hasGatewayToken?: () => boolean
+  notifier?: MacOsNotifier
+  liveCliMode?: boolean
 }
 
 /** Boots the standalone Super Agent Core v2 daemon bound strictly to `127.0.0.1` with `0o077` umask. */
@@ -296,7 +338,9 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     gateway: { ...loaded.gateway, ...options.config?.gateway },
     capabilities: { ...loaded.capabilities, ...options.config?.capabilities },
     feishuCli: { ...loaded.feishuCli, ...options.config?.feishuCli },
+    feishuLarkx: { ...loaded.feishuLarkx, ...options.config?.feishuLarkx },
     knowledge: { ...loaded.knowledge, ...options.config?.knowledge },
+    proactivity: { ...loaded.proactivity, ...options.config?.proactivity },
     runtime: { ...loaded.runtime, ...options.config?.runtime },
   })
   const stateDir = expandHome(cfg.stateDir ?? join(homedir(), '.aiu-spy', 'v2'))
@@ -360,9 +404,19 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
 
   const writeEnabled = !cfg.observeOnly && cfg.capabilities.write
   const grantVersion = 'local-v1'
+  const sharedEchoHub = createEchoHub()
+  const larkxHome = expandHome(cfg.feishuLarkx.home)
+  const larkxPython = expandHome(cfg.feishuLarkx.python)
+  const larkxAvailable = hasLocalLarkxRuntime({
+    account: cfg.feishuLarkx.account,
+    home: larkxHome,
+    python: larkxPython,
+  })
+  const isIsolatedTestConfig = Boolean(options.config?.stateDir || options.config?.dbPath) && !options.liveCliMode
+  const enableLarkx = cfg.feishuLarkx.enabled ?? (!isIsolatedTestConfig && larkxAvailable)
+
   let liveWriter: FeishuWriter | undefined
   if (!options.outboundConnector && writeEnabled) {
-    const echoHub = createEchoHub()
     const ownerNativeId = cfg.feishuCli.openId ?? cfg.owner
     liveWriter = new FeishuWriter({
       tenant: cfg.tenant,
@@ -383,27 +437,86 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         runner: options.feishuWriteRunner,
         readRunner: options.feishuCliRunner,
       }),
-      echoHub,
+      echoHub: sharedEchoHub,
       clock,
       echoTimeoutMs: 0,
     })
   }
+
+  const larkxOutboundConnector: OutboundConnector | undefined =
+    !options.outboundConnector && writeEnabled && enableLarkx && larkxAvailable
+      ? createLazyLarkxOutboundConnector({
+          tenant: cfg.tenant,
+          ownerId: cfg.feishuLarkx.userId ?? cfg.feishuCli.openId ?? cfg.owner,
+          account: cfg.feishuLarkx.account,
+          home: larkxHome,
+          python: larkxPython,
+          grantVersion: () => grantVersion,
+          clock,
+          echoHub: sharedEchoHub,
+        })
+      : undefined
 
   const outboundConnector: OutboundConnector =
     options.outboundConnector ?? liveWriter ?? createFailClosedOutboundConnector()
 
   const aliasesEntries = Object.entries(cfg.feishuCli.confirmedAliases)
   const confirmedAliases = aliasesEntries.length > 0 ? new Map(aliasesEntries) : undefined
-  const connectors: Record<string, UserSessionConnector> = options.connectors ?? buildFeishuRuntimeConnectors({
-    tenant: cfg.tenant,
-    profile: cfg.feishuCli.profile,
-    appId: cfg.feishuCli.appId,
-    openId: cfg.feishuCli.openId,
-    enabled: cfg.feishuCli.enabled,
-    confirmedAliases,
-    runner: options.feishuCliRunner,
-    writer: liveWriter,
+  const connectors: Record<string, UserSessionConnector> = options.connectors ?? {
+    ...buildFeishuRuntimeConnectors({
+      tenant: cfg.tenant,
+      profile: cfg.feishuCli.profile,
+      appId: cfg.feishuCli.appId,
+      openId: cfg.feishuCli.openId,
+      enabled: cfg.feishuCli.enabled,
+      confirmedAliases,
+      runner: options.feishuCliRunner,
+      writer: liveWriter,
+    }),
+    ...(enableLarkx && larkxAvailable
+      ? {
+          'feishu-larkx': createLazyLarkxReadConnector({
+            tenant: cfg.tenant,
+            account: cfg.feishuLarkx.account,
+            home: larkxHome,
+            python: larkxPython,
+            region: cfg.feishuLarkx.region,
+            userId: cfg.feishuLarkx.userId,
+            roomIds: cfg.feishuLarkx.roomIds,
+            echoHub: sharedEchoHub,
+          }),
+        }
+      : {}),
+  }
+
+  const shouldEnableLocalEmbeddings =
+    cfg.knowledge.localEmbeddings
+    ?? (Boolean(options.liveCliMode) || (!isIsolatedTestConfig && process.env.NODE_TEST_CONTEXT === undefined))
+  let nlEmbedderProbe: AppleNlEmbedderProbe | null = null
+  let nlEmbedderClose: (() => void) | undefined
+  let asyncEmbedder: ((text: string) => Promise<Float32Array>) | undefined
+  let embedderMode = 'hash_128'
+  if (shouldEnableLocalEmbeddings) {
+    const binPath = cfg.knowledge.nlEmbedBinaryPath
+      ? expandHome(cfg.knowledge.nlEmbedBinaryPath)
+      : defaultNlEmbedBinaryPath(stateDir)
+    const created = createAppleNlEmbedderIfAvailable({ binaryPath: binPath })
+    nlEmbedderProbe = created.probe
+    if (created.embedder) {
+      asyncEmbedder = created.embedder.embed
+      nlEmbedderClose = () => created.embedder?.close()
+      embedderMode = `apple_nl_${created.probe.dim}d`
+    }
+  }
+
+  const frontAppTracker = createFrontAppTracker({
+    enabled: cfg.proactivity.frontAppPoll ?? Boolean(options.liveCliMode),
   })
+  const proactiveDispatcher = new ProactiveDecisionDispatcher({
+    macosNotifications: cfg.proactivity.macosNotifications ?? Boolean(options.liveCliMode),
+    notifier: options.notifier,
+  })
+  const dreamIntervalMs = cfg.knowledge.dreamIntervalMs ?? (options.liveCliMode ? 6 * 3_600_000 : 0)
 
   const engine = createEngine({
     connectors,
@@ -414,10 +527,15 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     runtime: {
       maxConcurrentSessions: cfg.runtime.maxConcurrentSessions,
       runCanaryProbeOnSpawn: cfg.runtime.runCanaryProbeOnSpawn,
+      stallPollIntervalMs: cfg.runtime.stallPollIntervalMs,
     },
     knowledge: {
       baseDir: brainsDir,
       preferBunGBrain: cfg.knowledge.preferBunGBrain,
+      asyncEmbedder,
+      embedderMode,
+      onEmbedderClose: nlEmbedderClose,
+      dreamIntervalMs,
     },
     personalAccess: {
       owner: cfg.owner,
@@ -430,8 +548,21 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     },
     personalWorker: {
       owner: cfg.owner,
+      ...(cfg.proactivity.briefingEnabled && cfg.proactivity.briefingTimes.length > 0
+        ? { briefing: { timeZone: cfg.timeZone, times: cfg.proactivity.briefingTimes } }
+        : {}),
       capabilities,
       triageModel,
+      proactivity: {
+        timeZone: cfg.timeZone,
+        quietHours: cfg.proactivity.quietHours,
+        ...(cfg.proactivity.burstCooldownMs !== undefined ? { burstCooldownMs: cfg.proactivity.burstCooldownMs } : {}),
+        allowP0Breakthrough: cfg.proactivity.allowP0Breakthrough,
+        getFrontApp: () => frontAppTracker.current(),
+      },
+      onProactiveDecision: (decision, ctx) => {
+        proactiveDispatcher.handle(decision, { kind: ctx.kind, ref: ctx.ref, title: ctx.title }, clock.now().getTime())
+      },
       policy: {
         knowledgeEnabled: true,
         settings: () => ({ version: 'super-agent-v2', privateEnabled: true }),
@@ -446,6 +577,9 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       },
       outbound: {
         connector: outboundConnector,
+        ...(liveWriter ? { larkCliConnector: liveWriter } : {}),
+        ...(larkxOutboundConnector ? { larkxConnector: larkxOutboundConnector } : {}),
+        observeOnly: cfg.observeOnly,
         grantVersion,
       },
       chief: {
@@ -468,8 +602,12 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     gatewayBaseUrl: chiefGateway.baseUrl,
     hasGatewayToken: hasToken(),
     writeEnabled,
+    larkxWriteConfigured: Boolean(larkxOutboundConnector),
+    embedderMode,
+    embedderProbe: nlEmbedderProbe,
     connectors: Object.keys(connectors),
     policy: sensitivityPolicy,
+    recentProactiveDecisions: (limit?: number) => proactiveDispatcher.recent(limit),
     harness: () => engine.harness(),
     dualBrain: () => engine.dualBrain(),
     dreamEngine: () => engine.dreamEngine(),
@@ -504,13 +642,30 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         )
       }
     },
-    stop: () => engine.stop(),
+    stop: async () => {
+      frontAppTracker.stop()
+      await engine.stop()
+      nlEmbedderClose?.()
+    },
   }
 }
 
 async function runCli() {
   process.umask(0o077)
   const cli = parseCoreCliArgs(process.argv.slice(2))
+  if (cli.help) {
+    console.log([
+      'Usage: node core/main.ts [options]',
+      '  --config <path>      Load JSON config (default ~/.aiu-spy/v2/config.json)',
+      '  --port <port>        HTTP API loopback port (default 8766)',
+      '  --state-dir <dir>    State directory (default ~/.aiu-spy/v2)',
+      '  --db <path>          SQLite path (default <state-dir>/super-agent.sqlite)',
+      '  --observe-only       Disable all live outbound writes (fail-closed)',
+      '  --live               Enable live outbound connector gated by OutboundGate',
+      '  -h, --help           Show this help message',
+    ].join('\n'))
+    return
+  }
   const configOverride: Partial<CoreMainConfig> = {
     ...(cli.observeOnly !== undefined ? { observeOnly: cli.observeOnly } : {}),
     ...(cli.apiPort !== undefined ? { apiPort: cli.apiPort } : {}),
@@ -519,6 +674,7 @@ async function runCli() {
   }
   const daemon = createSuperAgentDaemon({
     configPath: cli.configPath,
+    liveCliMode: true,
     ...(Object.keys(configOverride).length > 0 ? { config: configOverride } : {}),
   })
   const url = await daemon.start()
@@ -526,6 +682,7 @@ async function runCli() {
     status: 'listening',
     url,
     dbPath: daemon.dbPath,
+    brainsDir: daemon.brainsDir,
     tokenPath: daemon.tokenPath,
     triageModel: daemon.triageModel,
     chiefModel: daemon.chiefModel,
@@ -533,6 +690,8 @@ async function runCli() {
     hasGatewayToken: daemon.hasGatewayToken,
     observeOnly: daemon.config.observeOnly,
     writeEnabled: daemon.writeEnabled,
+    larkxWriteConfigured: daemon.larkxWriteConfigured,
+    embedderMode: daemon.embedderMode,
     connectors: daemon.connectors,
   }))
   const stop = async (signal: string) => {

@@ -14,10 +14,17 @@ import type { ChatLine, ChatVerdict } from './derive/chat-intake.ts'
 import { CardRouter } from './derive/card-router.ts'
 import type { ArgusBinding } from './derive/recognizers/index.ts'
 import { ChiefAgent, type ChiefAskInput, type ChiefAskResult } from './chief/agent.ts'
-import type { ChiefToolContext, SensitivityLevel } from './chief/tools.ts'
+import { createExtendedChiefTools, type ChiefToolContext, type SensitivityLevel } from './chief/tools.ts'
 import { HarnessEngine, type WorktreePreparer } from './harness/engine.ts'
 import { createHarnessTools, type HarnessToolset } from './harness/tools.ts'
-import { DreamEngine } from './knowledge/dream.ts'
+import type { AsyncLocalEmbedder } from './knowledge/apple-nl-embedder.ts'
+import {
+  createDefaultDreamEvalRunner,
+  createLlmDreamConsolidator,
+  DreamEngine,
+  type DreamConsolidator,
+  type DreamEvalRunner,
+} from './knowledge/dream.ts'
 import { DualBrainKB } from './knowledge/dual-brain.ts'
 import type { ChatModelPort } from './model/aiu-gateway.ts'
 import { AutoSendBreaker } from './outbound/breaker.ts'
@@ -87,7 +94,7 @@ interface PersonalWorkerOptions {
   /** Optional triage ModelPort (used for ChatWorker classification when chatIntake omits an explicit override). */
   triageModel?: ModelPort
   /** Proactivity policy for `evaluateProactiveTrigger` during ingestion/tick evaluation. */
-  proactivity?: ProactivityPolicy
+  proactivity?: ProactivityPolicy & { getFrontApp?: () => string | undefined }
   onProactiveDecision?: (
     decision: ProactiveDecision,
     context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier },
@@ -107,13 +114,20 @@ export interface EngineOptions {
     maxConcurrentSessions?: number
     runCanaryProbeOnSpawn?: boolean
     worktreePreparer?: WorktreePreparer
+    stallPollIntervalMs?: number
   }
   knowledge?: {
     baseDir?: string
     privateKbPath?: string
     workKbPath?: string
     preferBunGBrain?: boolean
+    asyncEmbedder?: AsyncLocalEmbedder
+    embedderMode?: string
+    onEmbedderClose?: () => void
     regressionDir?: string
+    defaultDreamConsolidate?: DreamConsolidator
+    defaultDreamEvalRunner?: DreamEvalRunner
+    dreamIntervalMs?: number
   }
 }
 
@@ -222,6 +236,22 @@ function wrapValidatedChief(base: ChiefAgent, store: Store, clock: Clock, owner:
       entities,
     }
     const candidateAnswer = result.stoppedReason === 'model_error' ? '' : result.answer
+    const localActionToolNames = new Set([
+      'query_knowledge_base',
+      'write_knowledge_page',
+      'manage_memory',
+      'harness_spawn',
+      'harness_board',
+      'harness_control',
+    ])
+    const onlyLocalActionTools =
+      result.draftKeys.length === 0
+      && result.toolCalls.length > 0
+      && result.toolCalls.some(t => t.ok && localActionToolNames.has(t.name))
+      && result.toolCalls.every(t => localActionToolNames.has(t.name))
+      && result.validation?.outcome === 'accepted'
+      && !/(?:已发送给|已代发|消息已发|审批已通过|MR\s*已合并|PR\s*已合并)/iu.test(candidateAnswer)
+    if (onlyLocalActionTools) return result
     const checked = validateOrDegradeChiefAnswer(
       { answer: candidateAnswer, citations: result.citations, obligations },
       verdictCtx,
@@ -392,7 +422,12 @@ export function createEngine(options: EngineOptions) {
     let discovery:ReturnType<CardSource['scheduleDiscovery']>|undefined
     let dualBrain: DualBrainKB | undefined
     let tempBrainsDir: string | undefined
+    let harnessRef: HarnessEngine | undefined
+    let stallTimer: NodeJS.Timeout | undefined
+    let dreamTimer: NodeJS.Timeout | undefined
     shutdown = async () => {
+      if (stallTimer) { clearInterval(stallTimer); stallTimer = undefined }
+      if (dreamTimer) { clearInterval(dreamTimer); dreamTimer = undefined }
       activePersonal = undefined
       activeDocuments = undefined
       activeDiscovery = undefined
@@ -403,6 +438,7 @@ export function createEngine(options: EngineOptions) {
       activeRuntimeRegistry = undefined
       try {
         try {
+          await harnessRef?.shutdownActiveExecutions('Engine shutdown')
           await briefings?.stop()
           try { await Promise.all([documents?.stop(),discovery?.stop(),chats?.stop()]) } finally { await worker?.stop() }
         } finally {
@@ -485,7 +521,7 @@ export function createEngine(options: EngineOptions) {
       }
       const chief = config?.chief
         ? wrapValidatedChief(
-            new ChiefAgent(config.chief.model, undefined, () => options.clock.now().getTime()),
+            new ChiefAgent(config.chief.model, createExtendedChiefTools(), () => options.clock.now().getTime()),
             store,
             options.clock,
             config.owner,
@@ -509,38 +545,112 @@ export function createEngine(options: EngineOptions) {
         workKbPath: options.knowledge?.workKbPath,
         store,
         preferBunGBrain: options.knowledge?.preferBunGBrain,
+        asyncEmbedder: options.knowledge?.asyncEmbedder,
+        embedderMode: options.knowledge?.embedderMode,
+        onClose: options.knowledge?.onEmbedderClose,
         nowMs: () => options.clock.now().getTime(),
       })
       activeDualBrain = dualBrain
+      const regressionDir = options.knowledge?.regressionDir ?? join(dualBrain.baseDir, 'dream-regressions')
+      const ownerForKnowledge = config?.owner ?? access?.owner ?? 'owner'
+      const defaultDreamConsolidate =
+        options.knowledge?.defaultDreamConsolidate
+        ?? (config?.chief?.model
+          ? createLlmDreamConsolidator({
+              modelPort: config.chief.model,
+              store,
+              dualBrain,
+              owner: ownerForKnowledge,
+            })
+          : undefined)
+      const defaultDreamEvalRunner =
+        options.knowledge?.defaultDreamEvalRunner
+        ?? createDefaultDreamEvalRunner({ regressionDir })
       const dreamEngine = new DreamEngine({
         store,
         dualBrain,
         nowMs: () => options.clock.now().getTime(),
-        regressionDir: options.knowledge?.regressionDir,
+        regressionDir,
+        defaultConsolidate: defaultDreamConsolidate,
+        defaultEvalRunner: defaultDreamEvalRunner,
       })
       activeDreamEngine = dreamEngine
 
+      let harnessToolsRef: HarnessToolset | undefined
       const harness = new HarnessEngine({
         store: store.harness,
         runtimeRegistry,
+        modelPort: config?.chief?.model,
+        workBrainDir: dualBrain.workBrainDir,
+        defaultLoopTools: (session, run) =>
+          harnessToolsRef
+            ? harnessToolsRef.toLoopTools({
+                runId: run.runId,
+                owner: run.owner,
+                sessionId: session.sessionId,
+                source: 'agent',
+                isAgentTurn: true,
+              })
+            : [],
         outboundGate,
         maxConcurrentSessions: options.runtime?.maxConcurrentSessions,
         runCanaryProbeOnSpawn: options.runtime?.runCanaryProbeOnSpawn,
         worktreePreparer: options.runtime?.worktreePreparer,
         nowMs: () => options.clock.now().getTime(),
       })
+      harnessRef = harness
       harness.store.recoverOnStartup({
         currentBootEpoch: harness.bootEpoch,
         nowMs: options.clock.now().getTime(),
       })
       activeHarness = harness
       const harnessTools: HarnessToolset = createHarnessTools(harness, {
-        defaultOwner: config?.owner ?? access?.owner ?? 'owner',
+        defaultOwner: ownerForKnowledge,
         dualBrain,
         outboundGate,
         superAgentStore: store.superAgent,
         streamSensitivity: config?.chief?.streamSensitivity,
       })
+      harnessToolsRef = harnessTools
+
+      const stallPollMs = options.runtime?.stallPollIntervalMs ?? (options.dbPath !== ':memory:' ? 30_000 : 0)
+      if (stallPollMs > 0) {
+        stallTimer = setInterval(() => {
+          try {
+            const runningRuns = harness.store.listRuns({ state: 'running', limit: 50 })
+            for (const r of runningRuns) {
+              harness.detectStalls(r.runId)
+            }
+          } catch {
+            // Stall poll must never terminate the daemon.
+          }
+        }, Math.max(1_000, stallPollMs))
+        stallTimer.unref?.()
+      }
+
+      const dreamIntervalMs = options.knowledge?.dreamIntervalMs ?? 0
+      if (dreamIntervalMs > 0 && defaultDreamConsolidate) {
+        let dreamBusy = false
+        dreamTimer = setInterval(() => {
+          if (dreamBusy) return
+          dreamBusy = true
+          void dreamEngine.runDream({
+            owner: ownerForKnowledge,
+            triggerKind: 'idle',
+            brain: 'work',
+            nowMs: options.clock.now().getTime(),
+          }).catch(err => config?.onError?.(err)).finally(() => { dreamBusy = false })
+        }, Math.max(5_000, dreamIntervalMs))
+        dreamTimer.unref?.()
+      }
+
+      const resolveProactivityPolicy = (): ProactivityPolicy | undefined => {
+        if (!config?.proactivity) return undefined
+        const dynamicFront = config.proactivity.getFrontApp?.()
+        return dynamicFront !== undefined
+          ? { ...config.proactivity, frontApp: dynamicFront }
+          : config.proactivity
+      }
       sources = Object.entries(options.connectors)
         .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
           (source,member,row,at,version)=>{
@@ -557,7 +667,10 @@ export function createEngine(options: EngineOptions) {
                   title: cand.title,
                   isP0: cand.urgency === 'immediate',
                   nowMs: at,
-                }, config.proactivity)
+                }, resolveProactivityPolicy())
+                if (decision.action === 'notify_now') {
+                  api?.inboxEvents.changed(config.owner)
+                }
                 config.onProactiveDecision?.(decision, {
                   kind: 'candidate',
                   ref: cand.anchor ?? cand.id,
@@ -591,7 +704,7 @@ export function createEngine(options: EngineOptions) {
                 ref: item.id,
                 title: item.reason,
                 nowMs: atMs,
-              }, config.proactivity)
+              }, resolveProactivityPolicy())
               config.onProactiveDecision?.(decision, {
                 kind: 'receipt',
                 ref: item.id,

@@ -273,7 +273,7 @@ export class SqliteVecStore {
     }
   }
 
-  upsert(doc: KBIndexDocument): void {
+  upsert(doc: KBIndexDocument, precomputedEmbedding?: Float32Array | number[]): void {
     const slug = doc.slug.trim()
     if (!slug) throw new Error('KB document slug must be non-empty')
     const docId = `${this.brain}:${slug}`
@@ -288,7 +288,7 @@ export class SqliteVecStore {
     const contentHash = createHash('sha256')
       .update(JSON.stringify([slug, doc.title, doc.compiledTruth, doc.timeline, doc.body, trustTag, sensitivity, wikilinks]))
       .digest('hex')
-    const embedding = toFloat32Array(this.embedder(combinedText))
+    const embedding = toFloat32Array(precomputedEmbedding ?? this.embedder(combinedText))
     const norm = vectorNorm(embedding)
 
     this.withTx(() => {
@@ -356,11 +356,14 @@ export class SqliteVecStore {
     })
   }
 
-  replaceAll(docs: readonly KBIndexDocument[]): { indexed: number } {
+  replaceAll(
+    docs: readonly KBIndexDocument[],
+    precomputedEmbeddings?: ReadonlyMap<string, Float32Array | number[]>,
+  ): { indexed: number } {
     return this.withTx(() => {
       this.db.exec('DELETE FROM kb_fts; DELETE FROM kb_vectors; DELETE FROM kb_links; DELETE FROM kb_docs;')
       for (const doc of docs) {
-        this.upsert(doc)
+        this.upsert(doc, precomputedEmbeddings?.get(doc.slug.trim()))
       }
       return { indexed: docs.length }
     })
@@ -385,7 +388,7 @@ export class SqliteVecStore {
     return out
   }
 
-  search(queryInput: KBSearchQuery): KBSearchHit[] {
+  search(queryInput: KBSearchQuery, precomputedQueryEmbedding?: Float32Array | number[]): KBSearchHit[] {
     const query = queryInput.query.trim()
     const limit = Math.max(1, Math.min(50, Math.floor(queryInput.limit ?? 10)))
     const maxSensitivity = queryInput.maxSensitivity ?? 'normal'
@@ -458,8 +461,8 @@ export class SqliteVecStore {
       }
     }
 
-    // Cosine vector similarity
-    const qVec = toFloat32Array(this.embedder(query))
+    // Cosine vector similarity (strictly match vector dimensionality across embedder upgrades)
+    const qVec = toFloat32Array(precomputedQueryEmbedding ?? this.embedder(query))
     const qNorm = vectorNorm(qVec)
     const vectorScores = new Map<string, number>()
     if (qNorm > 0) {
@@ -467,8 +470,10 @@ export class SqliteVecStore {
       for (const vr of vecRows) {
         const docId = String(vr.doc_id)
         if (!rowById.has(docId)) continue
+        const dim = Number(vr.dim)
+        if (dim !== qVec.length) continue
         const blob = vr.embedding_blob as Uint8Array
-        const vec = decodeFloat32Blob(blob, Number(vr.dim))
+        const vec = decodeFloat32Blob(blob, dim)
         const sim = cosineSimilarity(qVec, qNorm, vec, Number(vr.norm))
         if (sim > 0.05) {
           vectorScores.set(docId, sim)

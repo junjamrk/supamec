@@ -216,7 +216,14 @@ export function scoreMemoryRelevance(
  * Concise (~180-word) environment prompt.
  * Stable prefix preserves KV-cache hits across turns; runtime telemetry is appended at the tail via `[meter ...]`.
  */
-export function buildChiefInstructions(memoryLines: readonly string[], maxMemoryTokens = DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET): string {
+export function buildChiefInstructions(
+  memoryLines: readonly string[],
+  maxMemoryTokens = DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
+  toolNames?: readonly string[],
+): string {
+  const listedTools = toolNames && toolNames.length > 0
+    ? toolNames.join('、')
+    : 'search_events、get_thread、list_obligations、get_entity_status、manage_memory、create_draft'
   const base = [
     '你是用户的个人工作大脑（Chief）。请用简洁、直接的中文回答，不堆砌术语。',
     '硬性边界：',
@@ -225,7 +232,7 @@ export function buildChiefInstructions(memoryLines: readonly string[], maxMemory
     '3. 没有业务系统终态证据或责任人明确完成回复前，绝不把事项说成“已完成”。',
     '4. 写外发消息只能调用 create_draft 生成待审批草稿；必须明确告知用户“草稿已生成，等待你确认后才会发送”，绝不能声称已发送。',
     '5. 无证据的推测归类为待核（L3）；优先先给结论和下一步建议。',
-    '可用工具：search_events、get_thread、list_obligations、get_entity_status、manage_memory、create_draft。',
+    `可用工具：${listedTools}。`,
   ]
   if (memoryLines.length > 0) {
     const budget = Math.max(1, Math.min(DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, maxMemoryTokens))
@@ -330,6 +337,26 @@ function splitAnswerClauses(answer: string): string[] {
   return clauses
 }
 
+const LOCAL_ACTION_ONLY_TOOLS = new Set([
+  'query_knowledge_base',
+  'write_knowledge_page',
+  'manage_memory',
+  'harness_spawn',
+  'harness_board',
+  'harness_control',
+])
+
+function isLocalActionGroundedTurn(toolCalls: readonly ChiefToolTrace[], answer: string, draftKeys: readonly string[]): boolean {
+  if (draftKeys.length > 0 || toolCalls.length === 0) return false
+  const hasOkLocal = toolCalls.some(t => t.ok && LOCAL_ACTION_ONLY_TOOLS.has(t.name))
+  if (!hasOkLocal) return false
+  const touchedExternal = toolCalls.some(t => !LOCAL_ACTION_ONLY_TOOLS.has(t.name))
+  if (touchedExternal) return false
+  // Never exempt answers claiming an external message/approval/MR was sent or completed.
+  if (/(?:已发送给|已代发|消息已发|审批已通过|MR\s*已合并|PR\s*已合并)/iu.test(answer)) return false
+  return true
+}
+
 function validateChiefFinalAnswer(
   answer: string,
   obligations: readonly ChiefObligationSummary[],
@@ -338,6 +365,7 @@ function validateChiefFinalAnswer(
   baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
   nowMs: number,
   draftKeys: readonly string[],
+  toolCalls: readonly ChiefToolTrace[] = [],
 ): { answer: string, validation: ChiefAnswerValidation } {
   const entities = new Map<string, EntityFreshnessEntry>()
   for (const key of entityKeys) {
@@ -362,12 +390,15 @@ function validateChiefFinalAnswer(
   }
 
   const violations: VerdictViolation[] = []
+  const localActionGrounded = isLocalActionGroundedTurn(toolCalls, answer, draftKeys)
   const clauses = splitAnswerClauses(answer)
   for (const clause of clauses) {
     const res = validateVerdict({ conclusion: clause, evidence }, context)
     if (!res.ok) {
       for (const v of res.violations) {
-        if (v.code !== 'too_long') violations.push(v)
+        if (v.code === 'too_long') continue
+        if (localActionGrounded && v.code === 'ungrounded_state') continue
+        violations.push(v)
       }
     }
   }
@@ -458,7 +489,11 @@ export class ChiefAgent {
       }
     }
 
-    const instructions = buildChiefInstructions(memoryLines)
+    const instructions = buildChiefInstructions(
+      memoryLines,
+      DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
+      this.tools.map(t => t.name),
+    )
 
     const citedObligations: ChiefObligationSummary[] = []
     const citedEntityKeys = new Set<string>()
@@ -624,7 +659,7 @@ export class ChiefAgent {
     )
 
     const validated = lastText
-      ? validateChiefFinalAnswer(rawAnswer, citedObligations, citedEntityKeys, citedEventRefs, baseCtx, this.now(), draftKeys)
+      ? validateChiefFinalAnswer(rawAnswer, citedObligations, citedEntityKeys, citedEventRefs, baseCtx, this.now(), draftKeys, toolCalls)
       : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] } }
 
     return {

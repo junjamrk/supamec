@@ -2,6 +2,7 @@ import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import type { AsyncLocalEmbedder } from './apple-nl-embedder.ts'
 import {
   SqliteVecStore,
   type KBIndexDocument,
@@ -30,6 +31,7 @@ export interface GBrainAdapterStats {
   docCount: number
   vectorCount: number
   linkCount: number
+  embedderMode?: string
 }
 
 /**
@@ -64,6 +66,21 @@ export interface GBrainAdapterOptions {
   bunPath?: string
   gbrainEntrypoint?: string
   embedder?: LocalEmbedder
+  asyncEmbedder?: AsyncLocalEmbedder
+  embedderMode?: string
+}
+
+async function safeAsyncEmbed(
+  asyncEmbedder: AsyncLocalEmbedder | undefined,
+  text: string,
+): Promise<Float32Array | undefined> {
+  if (!asyncEmbedder) return undefined
+  try {
+    const vec = await asyncEmbedder(text)
+    return vec.length > 0 ? vec : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
@@ -72,16 +89,22 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
   readonly dbPath: string
   readonly repoDir: string
   private readonly store: SqliteVecStore
+  private readonly asyncEmbedder?: AsyncLocalEmbedder
+  private readonly embedderMode: string
 
   constructor(options: {
     brain: BrainKind
     dbPath: string
     repoDir: string
     embedder?: LocalEmbedder
+    asyncEmbedder?: AsyncLocalEmbedder
+    embedderMode?: string
   }) {
     this.brain = options.brain
     this.dbPath = options.dbPath
     this.repoDir = options.repoDir
+    this.asyncEmbedder = options.asyncEmbedder
+    this.embedderMode = options.embedderMode ?? (options.asyncEmbedder ? 'async_local' : (options.embedder ? 'custom' : 'hash_128'))
     this.store = new SqliteVecStore({
       brain: options.brain,
       dbPath: options.dbPath,
@@ -94,7 +117,9 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
   }
 
   async upsertDocument(doc: KBIndexDocument): Promise<void> {
-    this.store.upsert(doc)
+    const combinedText = `${doc.title}\n${doc.compiledTruth}\n${doc.body}`
+    const precomputed = await safeAsyncEmbed(this.asyncEmbedder, combinedText)
+    this.store.upsert(doc, precomputed)
   }
 
   async deleteDocument(slug: string): Promise<boolean> {
@@ -110,11 +135,21 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
   }
 
   async query(query: KBSearchQuery): Promise<KBSearchHit[]> {
-    return this.store.search(query)
+    const precomputed = await safeAsyncEmbed(this.asyncEmbedder, query.query)
+    return this.store.search(query, precomputed)
   }
 
   async reindexAll(docs: readonly KBIndexDocument[]): Promise<{ indexed: number }> {
-    return this.store.replaceAll(docs)
+    if (!this.asyncEmbedder) {
+      return this.store.replaceAll(docs)
+    }
+    const vectors = new Map<string, Float32Array>()
+    for (const doc of docs) {
+      const combinedText = `${doc.title}\n${doc.compiledTruth}\n${doc.body}`
+      const vec = await safeAsyncEmbed(this.asyncEmbedder, combinedText)
+      if (vec) vectors.set(doc.slug.trim(), vec)
+    }
+    return this.store.replaceAll(docs, vectors)
   }
 
   async stats(): Promise<GBrainAdapterStats> {
@@ -127,6 +162,7 @@ export class SqliteVecGBrainAdapter implements GBrainIndexAdapter {
       docCount: s.docCount,
       vectorCount: s.vectorCount,
       linkCount: s.linkCount,
+      embedderMode: this.embedderMode,
     }
   }
 
@@ -376,5 +412,7 @@ export function createGBrainAdapter(options: GBrainAdapterOptions): GBrainIndexA
     dbPath: options.dbPath,
     repoDir: options.repoDir,
     embedder: options.embedder,
+    asyncEmbedder: options.asyncEmbedder,
+    embedderMode: options.embedderMode,
   })
 }

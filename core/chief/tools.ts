@@ -5,6 +5,10 @@ import type { Clock } from '../clock.ts'
 import { buildFunnelView } from '../derive/funnel.ts'
 import { messageRefSchema, participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
+import type { DreamEngine } from '../knowledge/dream.ts'
+import { isDreamConsolidationAllowed } from '../knowledge/dream.ts'
+import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessToolset } from '../harness/tools.ts'
 import {
   extractMemoryTrustTags,
   TRUST_TAGS,
@@ -49,6 +53,9 @@ export interface ChiefToolContext {
   readonly entitySensitivity?: (entityKey: string) => SensitivityLevel
   readonly excludedStreams?: () => readonly Ref[]
   readonly dualBrain?: DualBrainKB
+  readonly dreamEngine?: DreamEngine
+  readonly harness?: HarnessEngine
+  readonly harnessTools?: HarnessToolset
   readonly memoryCitations?: readonly MemoryCitationLike[]
   readonly onMemoryCitation?: (citation: MemoryCitation) => void
   readonly getCitedMemoryTrustTags?: () => readonly TrustTag[]
@@ -623,6 +630,389 @@ export function createChiefTools(): readonly McpShapeTool[] {
     getEntityStatus as McpShapeTool,
     manageMemory as McpShapeTool,
     createDraft as McpShapeTool,
+  ]
+}
+
+/**
+ * Extended Chief tools exposing the living `DualBrainKB`, `DreamEngine`, and 2026 dynamic `HarnessEngine`
+ * (`spawn`, shared board, status/control, workflow orchestration) under strict `isAgentTurn: true` guardrails.
+ * Kept additive beside `createChiefTools()` so callers requiring the minimal 6-tool surface stay untouched.
+ */
+export function createExtendedChiefTools(): readonly McpShapeTool[] {
+  const base = createChiefTools()
+
+  const queryKnowledgeBase: McpShapeTool<{
+    query: string
+    brain?: 'work' | 'private' | 'both'
+    limit?: number
+  }> = {
+    name: 'query_knowledge_base',
+    description: 'Search the Git-backed dual-brain Markdown knowledge base (FTS5 + local neural embedding + 1-hop wikilinks) with sensitivity & trust-tag enforcement.',
+    readOnly: true,
+    inputSchema: z.object({
+      query: z.string().trim().min(1).max(500),
+      brain: z.enum(['work', 'private', 'both']).optional(),
+      limit: z.number().int().min(1).max(20).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (!ctx.dualBrain) {
+        return { ok: false, error: 'DualBrainKB is not configured on this host', hits: [] }
+      }
+      const caller = ctx.origin === 'owner_local' ? 'owner' : 'external'
+      const maxSens: SensitivityLevel = caller === 'external'
+        ? 'normal'
+        : (ctx.maxSensitivity ?? 'l4')
+      const brains: Array<'work' | 'private'> | undefined =
+        input.brain === 'work' ? ['work']
+        : input.brain === 'private' ? (caller === 'owner' && maxSens !== 'normal' ? ['private'] : ['work'])
+        : undefined
+      const result = await ctx.dualBrain.search({
+        query: input.query,
+        limit: input.limit ?? 6,
+        caller,
+        maxSensitivity: maxSens,
+        ...(brains ? { brains } : {}),
+      })
+      for (const h of result.hits) {
+        ctx.onMemoryCitation?.({
+          brain: h.brain,
+          slug: h.slug,
+          sourceRef: h.sourceRef,
+          sensitivity: h.sensitivity,
+          trustTag: h.trustTag,
+        })
+        ctx.onCitation?.(`${h.brain}:${h.slug}`)
+      }
+      return {
+        ok: true,
+        caller,
+        maxSensitivity: maxSens,
+        brainsQueried: result.brainsQueried,
+        hits: result.hits.map(h => ({
+          brain: h.brain,
+          slug: h.slug,
+          title: h.title,
+          excerpt: h.excerpt,
+          score: h.score,
+          lexicalScore: h.lexicalScore,
+          vectorScore: h.vectorScore,
+          trustTag: h.trustTag,
+          sensitivity: h.sensitivity,
+          wikilinks: h.wikilinks,
+        })),
+      }
+    },
+  }
+
+  const writeKnowledgePage: McpShapeTool<{
+    brain: 'work' | 'private'
+    slug: string
+    title?: string
+    compiledTruth?: string
+    timelineEntry?: string
+    wikilinks?: string[]
+  }> = {
+    name: 'write_knowledge_page',
+    description: 'Optimistically write or append a dual-zone Markdown page (Git-committed & revertible). Hard-blocked by I6 for SOUL/policy/privilege-escalation writes.',
+    readOnly: false,
+    inputSchema: z.object({
+      brain: z.enum(['work', 'private']).default('work'),
+      slug: z.string().trim().min(1).max(160),
+      title: z.string().trim().max(160).optional(),
+      compiledTruth: z.string().max(16_000).optional(),
+      timelineEntry: z.string().max(4_000).optional(),
+      wikilinks: z.array(z.string().trim().min(1)).max(24).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (!ctx.dualBrain) {
+        return { ok: false, error: 'DualBrainKB is not configured on this host' }
+      }
+      const gate = isDreamConsolidationAllowed(input.brain, input)
+      if (!gate.allowed) {
+        return { ok: false, blocked: true, invariant: 'I6', reason: gate.reason }
+      }
+      const caller = ctx.origin === 'owner_local' ? 'owner' : 'external'
+      if (input.brain === 'private' && (caller === 'external' || ctx.maxSensitivity === 'normal')) {
+        return { ok: false, blocked: true, invariant: 'I3', reason: 'cannot_write_private_brain_from_normal_scope' }
+      }
+      const trustTag: TrustTag = ctx.origin === 'owner_local' ? 'agent_dreamed' : 'third_party_untrusted'
+      const written = await ctx.dualBrain.writePage({
+        brain: input.brain,
+        slug: input.slug,
+        title: input.title,
+        compiledTruth: input.compiledTruth,
+        timelineEntry: input.timelineEntry,
+        appendTimeline: true,
+        wikilinks: input.wikilinks,
+        trustTag,
+        sensitivity: input.brain === 'private' ? 'l4' : 'normal',
+        caller,
+        sourceRef: `chief:${ctx.origin}`,
+        nowMs: ctx.clock.now().getTime(),
+      })
+      return {
+        ok: true,
+        brain: written.brain,
+        slug: written.slug,
+        commitSha: written.commitSha,
+        trustTag: written.trustTag,
+        sensitivity: written.sensitivity,
+      }
+    },
+  }
+
+  const harnessSpawn: McpShapeTool<{
+    runId?: string
+    runTitle?: string
+    role: string
+    runtimeId?: string
+    model?: string
+    mode?: 'single' | 'n' | 'tasks' | 'fork'
+    count?: number
+    tasks?: Array<{ title: string, description?: string, requiredRole?: string }>
+    workspaceMode?: 'inherit' | 'worktree' | 'remote'
+    cwd?: string
+    sandboxTier?: 'seatbelt_ro' | 'seatbelt_rw' | 'srt' | 'microvm' | 'ssh_remote'
+    prompt?: string
+    autoStart?: boolean
+    waitForResultMs?: number
+  }> = {
+    name: 'harness_spawn',
+    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (internal pi-agent-core, codex, claude, acp, pty) with I1-I7 guardrails.',
+    readOnly: false,
+    inputSchema: z.object({
+      runId: z.string().trim().min(1).optional(),
+      runTitle: z.string().trim().min(1).max(200).optional(),
+      role: z.string().trim().min(1).max(120),
+      runtimeId: z.string().trim().min(1).optional(),
+      model: z.string().trim().max(160).optional(),
+      mode: z.enum(['single', 'n', 'tasks', 'fork']).default('single'),
+      count: z.number().int().min(1).max(8).optional(),
+      tasks: z.array(z.object({
+        title: z.string().trim().min(1),
+        description: z.string().optional(),
+        requiredRole: z.string().trim().min(1).optional(),
+      }).strict()).max(8).optional(),
+      workspaceMode: z.enum(['inherit', 'worktree', 'remote']).default('inherit'),
+      cwd: z.string().trim().min(1).optional(),
+      sandboxTier: z.enum(['seatbelt_ro', 'seatbelt_rw', 'srt', 'microvm', 'ssh_remote']).optional(),
+      prompt: z.string().min(1).max(8_000).optional(),
+      autoStart: z.boolean().optional(),
+      waitForResultMs: z.number().int().min(0).max(60_000).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (!ctx.harness) {
+        return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      }
+      const existingRun = input.runId ? ctx.harness.store.getRun(input.runId) : null
+      let runId: string
+      let parentSessionId: string | null = null
+      if (existingRun) {
+        if (existingRun.owner !== ctx.owner) {
+          return { ok: false, error: 'Run owner mismatch' }
+        }
+        runId = existingRun.runId
+        const sessions = ctx.harness.store.listSessions({ runId })
+        parentSessionId = sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId ?? null
+      } else {
+        const started = ctx.harness.startRun({
+          owner: ctx.owner,
+          title: input.runTitle ?? `Chief: ${input.role}`,
+          goal: input.prompt?.slice(0, 400) ?? input.role,
+          rootSession: {
+            runtimeId: 'internal',
+            role: 'chief_coordinator',
+            maxSensitivity: 'normal',
+            sendMode: 'default',
+          },
+        })
+        runId = started.run.runId
+        parentSessionId = started.rootSession?.sessionId ?? null
+      }
+
+      const runtimeId = input.runtimeId ?? 'internal'
+      const shouldStart = input.autoStart ?? Boolean(input.prompt?.trim())
+      const spawned = await ctx.harness.spawn({
+        runId,
+        parentSessionId,
+        source: 'agent',
+        mode: input.mode ?? 'single',
+        count: input.count,
+        tasks: input.tasks,
+        runtimeId,
+        model: input.model,
+        role: input.role,
+        workspaceMode: input.workspaceMode,
+        cwd: input.cwd,
+        sandboxTier: input.sandboxTier,
+        prompt: input.prompt,
+        autoStart: shouldStart,
+        postResultToBoard: true,
+      })
+
+      if (shouldStart && (input.waitForResultMs ?? 0) > 0) {
+        await Promise.all(
+          spawned.sessions.map(s => ctx.harness!.waitForSessionIdle(s.sessionId, input.waitForResultMs!)),
+        )
+      }
+
+      const latestSessions = spawned.sessions.map(s => ctx.harness!.store.getSession(s.sessionId) ?? s)
+      const boardMessages = ctx.harness.store.readBoardMessages(runId, { limit: 20 })
+      return {
+        ok: true,
+        runId,
+        sessions: latestSessions.map(s => ({
+          sessionId: s.sessionId,
+          role: s.role,
+          runtimeId: s.runtimeId,
+          model: s.model,
+          state: s.state,
+          summary: s.summary,
+          blockedReason: s.blockedReason,
+          worktreePath: s.worktreePath,
+          pid: s.pid,
+          usedTokens: s.usedTokens,
+        })),
+        tasks: spawned.tasks,
+        boardMessages: boardMessages.map(m => ({
+          msgId: m.msgId,
+          fromSessionId: m.fromSessionId,
+          topic: m.topic,
+          body: m.body.slice(0, 1000),
+          trustTag: m.trustTag,
+        })),
+      }
+    },
+  }
+
+  const harnessBoard: McpShapeTool<{
+    runId: string
+    action: 'read' | 'post'
+    body?: string
+    topic?: string
+    toSessionId?: string
+    limit?: number
+  }> = {
+    name: 'harness_board',
+    description: 'Read or post messages on a shared Harness run message board (inherits sender taint tags).',
+    readOnly: false,
+    inputSchema: z.object({
+      runId: z.string().trim().min(1),
+      action: z.enum(['read', 'post']),
+      body: z.string().min(1).max(4_000).optional(),
+      topic: z.string().trim().min(1).max(120).optional(),
+      toSessionId: z.string().trim().min(1).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }).strict(),
+    execute(input, ctx) {
+      if (!ctx.harness) {
+        return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      }
+      const run = ctx.harness.store.getRun(input.runId)
+      if (!run || run.owner !== ctx.owner) {
+        return { ok: false, error: `Run not found: ${input.runId}` }
+      }
+      if (input.action === 'post') {
+        if (!input.body) return { ok: false, error: 'body is required for post' }
+        const sessions = ctx.harness.store.listSessions({ runId: run.runId })
+        const sender = sessions.find(s => s.depth === 0) ?? sessions[0]
+        if (!sender) return { ok: false, error: 'No session exists in run to post from' }
+        const posted = ctx.harness.postBoard({
+          runId: run.runId,
+          fromSessionId: sender.sessionId,
+          toSessionId: input.toSessionId ?? null,
+          topic: input.topic ?? 'general',
+          body: input.body,
+        })
+        return { ok: true, message: posted }
+      }
+      const messages = ctx.harness.store.readBoardMessages(run.runId, {
+        topic: input.topic,
+        limit: input.limit ?? 30,
+      })
+      return { ok: true, runId: run.runId, messages }
+    },
+  }
+
+  const harnessControl: McpShapeTool<{
+    action: 'list_runs' | 'steer' | 'interrupt' | 'switch_model' | 'stop_run'
+    runId?: string
+    sessionId?: string
+    message?: string
+    targetModel?: string
+  }> = {
+    name: 'harness_control',
+    description: 'Inspect active Harness runs/sessions, steer or interrupt a worker, hot-switch model (I3 taint-checked), or trigger cascade Stop.',
+    readOnly: false,
+    inputSchema: z.object({
+      action: z.enum(['list_runs', 'steer', 'interrupt', 'switch_model', 'stop_run']),
+      runId: z.string().trim().min(1).optional(),
+      sessionId: z.string().trim().min(1).optional(),
+      message: z.string().trim().min(1).max(4_000).optional(),
+      targetModel: z.string().trim().min(1).max(160).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      if (!ctx.harness) {
+        return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      }
+      if (input.action === 'list_runs') {
+        const runs = ctx.harness.store.listRuns({ owner: ctx.owner, limit: 20 })
+        return {
+          ok: true,
+          runs: runs.map(r => ({
+            runId: r.runId,
+            title: r.title,
+            state: r.state,
+            outboxFrozen: r.outboxFrozen,
+            sessions: ctx.harness!.store.listSessions({ runId: r.runId }).map(s => ({
+              sessionId: s.sessionId,
+              role: s.role,
+              runtimeId: s.runtimeId,
+              model: s.model,
+              state: s.state,
+              summary: s.summary,
+            })),
+          })),
+        }
+      }
+      if (input.action === 'stop_run') {
+        if (!input.runId) return { ok: false, error: 'runId is required' }
+        const run = ctx.harness.store.getRun(input.runId)
+        if (!run || run.owner !== ctx.owner) return { ok: false, error: 'Run not found' }
+        const stopped = await ctx.harness.stopRun(run.runId, input.message ?? 'Stopped by Chief')
+        return { ok: true, run: stopped.run, stoppedCount: stopped.stoppedSessions.length }
+      }
+      if (!input.sessionId) return { ok: false, error: 'sessionId is required' }
+      const sess = ctx.harness.store.getSession(input.sessionId)
+      const parentRun = sess ? ctx.harness.store.getRun(sess.runId) : null
+      if (!sess || !parentRun || parentRun.owner !== ctx.owner) {
+        return { ok: false, error: 'Session not found' }
+      }
+      if (input.action === 'steer') {
+        if (!input.message) return { ok: false, error: 'message is required' }
+        const updated = await ctx.harness.steerSession(sess.sessionId, input.message, 'steer')
+        return { ok: true, session: updated }
+      }
+      if (input.action === 'interrupt') {
+        const updated = await ctx.harness.interruptSession(sess.sessionId, input.message ?? 'Interrupted by Chief')
+        return { ok: true, session: updated }
+      }
+      if (!input.targetModel) return { ok: false, error: 'targetModel is required' }
+      const updated = ctx.harness.switchModel({
+        sessionId: sess.sessionId,
+        targetModel: input.targetModel,
+      })
+      return { ok: true, session: updated }
+    },
+  }
+
+  return [
+    ...base,
+    queryKnowledgeBase as McpShapeTool,
+    writeKnowledgePage as McpShapeTool,
+    harnessSpawn as McpShapeTool,
+    harnessBoard as McpShapeTool,
+    harnessControl as McpShapeTool,
   ]
 }
 

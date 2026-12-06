@@ -750,6 +750,12 @@ export async function handleSuperAgentRoute(
           sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier,
           maxSensitivity: parsed.data.max_sensitivity ?? parsed.data.maxSensitivity,
           summary: parsed.data.summary,
+          prompt: parsed.data.prompt,
+          systemPrompt: parsed.data.system_prompt ?? parsed.data.systemPrompt,
+          autoStart: parsed.data.auto_start ?? parsed.data.autoStart,
+          maxTurns: parsed.data.max_turns ?? parsed.data.maxTurns,
+          postResultToBoard: parsed.data.post_result_to_board ?? parsed.data.postResultToBoard,
+          skipCanaryProbe: parsed.data.skip_canary_probe ?? parsed.data.skipCanaryProbe,
         })
         respond(res, 200, {
           session: spawned.sessions[0] ?? null,
@@ -892,6 +898,9 @@ export async function handleSuperAgentRoute(
             caps: deps.caps,
             outboundGate: deps.outboundGate,
             dualBrain: deps.dualBrain,
+            dreamEngine: deps.dreamEngine,
+            harness: deps.harness,
+            harnessTools: deps.harnessTools,
             defaultProject: deps.defaultProject,
             grantVersion: deps.grantVersion,
             streamSensitivity: deps.streamSensitivity,

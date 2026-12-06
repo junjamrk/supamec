@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import type { AsyncLocalEmbedder } from './apple-nl-embedder.ts'
 import { createGBrainAdapter, type GBrainAdapterStats, type GBrainIndexAdapter } from './gbrain-adapter.ts'
 import type { KBIndexDocument, KBSearchHit, LocalEmbedder } from './sqlite-vec-store.ts'
 import {
@@ -35,6 +36,9 @@ export interface DualBrainOptions {
   bunPath?: string
   gbrainEntrypoint?: string
   embedder?: LocalEmbedder
+  asyncEmbedder?: AsyncLocalEmbedder
+  embedderMode?: string
+  onClose?: () => void
   nowMs?: () => number
 }
 
@@ -334,6 +338,8 @@ export class DualBrainKB {
       bunPath: options.bunPath,
       gbrainEntrypoint: options.gbrainEntrypoint,
       embedder: options.embedder,
+      asyncEmbedder: options.asyncEmbedder,
+      embedderMode: options.embedderMode,
     })
     this.workAdapter = createGBrainAdapter({
       brain: 'work',
@@ -343,8 +349,13 @@ export class DualBrainKB {
       bunPath: options.bunPath,
       gbrainEntrypoint: options.gbrainEntrypoint,
       embedder: options.embedder,
+      asyncEmbedder: options.asyncEmbedder,
+      embedderMode: options.embedderMode,
     })
+    this.onClose = options.onClose
   }
+
+  private readonly onClose?: () => void
 
   adapterFor(brain: BrainKind): GBrainIndexAdapter {
     return brain === 'private' ? this.privateAdapter : this.workAdapter
@@ -852,7 +863,11 @@ export class DualBrainKB {
   }
 
   close(): void {
-    this.privateAdapter.close()
-    this.workAdapter.close()
+    try {
+      this.privateAdapter.close()
+      this.workAdapter.close()
+    } finally {
+      this.onClose?.()
+    }
   }
 }
