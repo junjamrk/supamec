@@ -52,6 +52,7 @@ enum DeskDrawerContent: Equatable {
 /// Pure SwiftUI Chief's Desk (default main stage inside Pachat Core), embedding Queue & Spatial Canvas.
 public struct PersonalDeskConversation: View {
   @ObservedObject private var desk: DeskStore
+  @ObservedObject private var superAgent: SuperAgentStore
   private let messageSize: CGFloat
   private let english: Bool
   private let reduceMotion: Bool
@@ -76,6 +77,7 @@ public struct PersonalDeskConversation: View {
     onOpenWorker: ((DeskWorker) -> Void)? = nil
   ) {
     self.desk = inbox.desk
+    self.superAgent = inbox.superAgent
     self.messageSize = messageSize
     self.english = english
     self.reduceMotion = reduceMotion
@@ -262,7 +264,7 @@ public struct PersonalDeskConversation: View {
         // Dynamic Chief Strategy Card
         VStack(alignment: .leading, spacing: 7) {
           HStack(spacing: 6) {
-            DeskAssetAvatar(assetName: "hermes", label: "P", color: Theme.agent, size: 20)
+            SuperAssistantAvatarView(store: superAgent, size: 20)
             Text("幕僚编排").font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
             Spacer()
             Text(verbatim: "\(pending.count) 项待处理").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
@@ -561,6 +563,9 @@ public struct PersonalDeskConversation: View {
     .shadow(color: active ? Theme.agent.opacity(0.08) : .clear, radius: 8, y: 2)
     .contentShape(RoundedRectangle(cornerRadius: 16))
     .onTapGesture { desk.selectedId = ep.id }
+    .onDrag {
+      NSItemProvider(object: "\(SuperAgentStore.dragEpisodePrefix)\(ep.id)" as NSString)
+    }
   }
 
   private func isDispatch(_ a: DeskCardIntel.QuickAction) -> Bool {
@@ -840,13 +845,94 @@ public struct PersonalDeskConversation: View {
         .background(job.status == .stale ? Color(rgb: 0xfef6e7) : Color(rgb: 0xf4effe), in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke((job.status == .stale ? Color(rgb: 0x9a5b13) : Theme.agent).opacity(0.24), lineWidth: 1))
       } else {
-        Text("点击上方推荐 Agent 即可启动只读备料；完整日志归档在左侧对应 Agent 会话中。")
+        Text("点击上方推荐 Agent 快速备料，或直接把左侧事态卡拖到最左 64px CLI 运行时槽中派发。")
           .font(Theme.font(12)).foregroundStyle(Theme.muted)
       }
+      linkedSessionsStrip(ep)
     }
     .padding(16)
     .background(.white, in: RoundedRectangle(cornerRadius: 16))
     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
+  }
+
+  private func linkedSessionsStrip(_ ep: DeskEpisode) -> some View {
+    let linked = superAgent.sessions(forEpisodeId: ep.id, episodeTitle: ep.title)
+    let preferredRuntimeId: String = {
+      let online = superAgent.runtimes.filter { !$0.hidden && $0.auth == .ok }
+      if ep.systemOfRecord == "codebase-mr" {
+        return online.first(where: { $0.id == "bj02:codex" || $0.preset == .codex })?.id ?? online.first?.id ?? "local:codex"
+      }
+      return online.first(where: { $0.preset == .claude })?.id ?? online.first?.id ?? "local:claude"
+    }()
+
+    return VStack(alignment: .leading, spacing: 7) {
+      Rectangle()
+        .fill(.clear)
+        .frame(height: 1)
+        .overlay(
+          Rectangle()
+            .stroke(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        )
+        .padding(.top, 2)
+
+      HStack {
+        Text(verbatim: "关联 Session（1:N · 共 \(linked.count) 个）")
+          .font(Theme.font(11.5, .bold))
+          .foregroundStyle(Theme.muted)
+        Spacer()
+        Button("+ 派到 CLI…") {
+          superAgent.requestDispatch(runtimeId: preferredRuntimeId, episodeId: ep.id)
+        }
+        .font(Theme.font(11, .semibold))
+        .foregroundStyle(Theme.agent)
+      }
+
+      if linked.isEmpty {
+        Text("暂无已挂载的 CLI Session。可点右上「+ 派到 CLI…」或将左侧事态卡拖入左轨运行时槽。")
+          .font(Theme.font(11.5))
+          .foregroundStyle(Theme.muted)
+      } else {
+        ForEach(linked) { s in
+          let rt = superAgent.runtimes.first(where: { $0.id == s.runtimeId })
+          let isBlocked = s.status == .blocked || s.ptyNeedsOtp
+          let isStale = s.turns.contains(where: \.stale)
+          let dotColor: Color = isBlocked ? Color(rgb: 0xd4892a)
+            : s.status == .working ? Theme.agent
+            : s.status == .lost ? Color(rgb: 0x9b9ba2)
+            : Theme.green
+
+          HStack(spacing: 8) {
+            Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
+            if let rt {
+              CliSpriteIconView(preset: rt.preset, size: 15, reduceMotion: true, muted: s.status == .lost)
+            }
+            Text(verbatim: s.title).font(Theme.font(12, .semibold)).lineLimit(1)
+            Text(verbatim: "\(s.runtimeId) · \(s.turns.count) Turn")
+              .font(.system(size: 10.5, design: .monospaced))
+              .foregroundStyle(Theme.muted)
+              .lineLimit(1)
+            if isStale {
+              Text("Turn stale")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(Color(rgb: 0xc0352b))
+                .padding(.horizontal, 5).frame(height: 16)
+                .background(Color(rgb: 0xfdeeed), in: RoundedRectangle(cornerRadius: 4))
+            }
+            Spacer(minLength: 4)
+            Button(isBlocked ? "去审批 →" : "查看 →") {
+              superAgent.openSession(s.id)
+            }
+            .font(Theme.font(11, .semibold))
+            .foregroundStyle(isBlocked ? Color(rgb: 0x9a5b13) : Theme.agent)
+            .padding(.horizontal, 9).frame(height: 23)
+            .background(isBlocked ? Color(rgb: 0xfef6e7) : Theme.purple, in: Capsule())
+          }
+          .padding(.horizontal, 10).padding(.vertical, 8)
+          .background(isBlocked ? Color(rgb: 0xfef9ef) : Color(rgb: 0xfafafb), in: RoundedRectangle(cornerRadius: 11))
+          .overlay(RoundedRectangle(cornerRadius: 11).stroke(isBlocked ? Color(rgb: 0xe8c68e) : Theme.line, lineWidth: 1))
+        }
+      }
+    }
   }
 
   private func ghostDraftCard(_ ep: DeskEpisode, segments: [DeskDraftSegment]) -> some View {

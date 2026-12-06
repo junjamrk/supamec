@@ -433,6 +433,14 @@ struct SuperAgentModalHost: View {
         .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
       }
 
+      if let pending = superAgent.pendingDispatch {
+        modalBackdrop { superAgent.pendingDispatch = nil }
+        SuperAgentDispatchModal(pending: pending, store: superAgent, desk: desk) {
+          superAgent.pendingDispatch = nil
+        }
+        .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
+      }
+
       // Floating bottom-center undo & micro toast
       VStack(spacing: 8) {
         Spacer()
@@ -468,6 +476,7 @@ struct SuperAgentModalHost: View {
     .animation(motion, value: superAgent.settingsOpen)
     .animation(motion, value: superAgent.profileOpen)
     .animation(motion, value: superAgent.addCliOpen)
+    .animation(motion, value: superAgent.pendingDispatch)
     .animation(motion, value: superAgent.toastMessage)
     .animation(motion, value: superAgent.pendingMemoryUndo?.item.id)
   }

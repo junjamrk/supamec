@@ -391,8 +391,20 @@ struct ChatView: View {
   }
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Picture("wordmark", 137, 35).padding(.leading, 24).padding(.top, 19).frame(
-        height: 67, alignment: .top)
+      if !inbox.live, let reader = inbox.personalInbox {
+        HStack(spacing: 6) {
+          Picture("wordmark", 114, 29)
+          Spacer(minLength: 4)
+          SuperAgentBrandStatusView(inbox: reader, store: reader.superAgent, desk: reader.desk)
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 14)
+        .padding(.top, 20)
+        .frame(height: 64, alignment: .top)
+      } else {
+        Picture("wordmark", 137, 35).padding(.leading, 24).padding(.top, 19).frame(
+          height: 67, alignment: .top)
+      }
       if inbox.live || inbox.personalInbox == nil {
       HStack(spacing: 2) {
         ForEach([false, true], id: \.self) { isContacts in

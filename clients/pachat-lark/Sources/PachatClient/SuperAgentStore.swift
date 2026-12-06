@@ -8,6 +8,16 @@ import UniformTypeIdentifiers
 
 // MARK: - Navigation & Tabs
 
+public struct PendingEpisodeDispatch: Equatable, Identifiable, Sendable {
+  public var id: String { "\(runtimeId)::\(episodeId)" }
+  public let runtimeId: String
+  public let episodeId: String
+  public init(runtimeId: String, episodeId: String) {
+    self.runtimeId = runtimeId
+    self.episodeId = episodeId
+  }
+}
+
 public enum SuperRoute: Equatable, Sendable {
   case normal
   case me
@@ -1279,6 +1289,7 @@ public final class SuperAgentStore: ObservableObject {
   @Published public var profileOpen: Bool = false
   @Published public var profileTab: SuperProfileTab = .me
   @Published public var addCliOpen: Bool = false
+  @Published public var pendingDispatch: PendingEpisodeDispatch? = nil
   @Published public var createPageRequested: Bool = false
   @Published public var toastMessage: String? = nil
   @Published public var pendingMemoryUndo: SuperUndoMemory? = nil
@@ -1428,8 +1439,54 @@ public final class SuperAgentStore: ObservableObject {
   public var blockedSessionsCount: Int { sessions.filter { $0.status == .blocked || $0.ptyNeedsOtp }.count }
   public var workingSessionsCount: Int { sessions.filter { $0.status == .working }.count }
 
+  public nonisolated static let dragEpisodePrefix = "pachat-episode:"
+
+  public nonisolated static func parseDraggedEpisodeId(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix(dragEpisodePrefix) else { return nil }
+    let id = String(trimmed.dropFirst(dragEpisodePrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    return id.isEmpty ? nil : id
+  }
+
+  public func requestDispatch(runtimeId: String, episodeId: String) {
+    guard let rt = runtimes.first(where: { $0.id == runtimeId }) else {
+      showToast("未找到目标运行时")
+      return
+    }
+    guard rt.auth == .ok else {
+      showToast("\(rt.name) 当前不可用，请先恢复在线或登录状态")
+      return
+    }
+    pendingDispatch = PendingEpisodeDispatch(runtimeId: runtimeId, episodeId: episodeId)
+  }
+
   public func sessions(for runtimeId: String) -> [SuperSession] {
     sessions.filter { $0.runtimeId == runtimeId }
+  }
+
+  public func sessions(forEpisodeId episodeId: String, episodeTitle: String? = nil) -> [SuperSession] {
+    let tail = episodeTitle?
+      .components(separatedBy: "·")
+      .last?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let matched = sessions.filter { s in
+      if s.episodeId == episodeId { return true }
+      if s.episodeId == nil, s.origin == .router, !tail.isEmpty, let st = s.episodeTitle {
+        return st == episodeTitle || st.contains(tail) || (tail.contains("小林") && st.contains("小林"))
+      }
+      return false
+    }
+    func rank(_ s: SuperSession) -> Int {
+      if s.status == .blocked || s.ptyNeedsOtp { return 0 }
+      if s.status == .working { return 1 }
+      if s.status == .done || s.status == .idle { return 2 }
+      return 3
+    }
+    return matched.sorted { a, b in
+      let ra = rank(a), rb = rank(b)
+      if ra != rb { return ra < rb }
+      return a.updatedAt > b.updatedAt
+    }
   }
 
   public func activeCount(for runtimeId: String) -> Int {

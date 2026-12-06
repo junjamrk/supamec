@@ -10,7 +10,9 @@ v2 架构设计见 [docs/architecture-personal-agent-v2.md](docs/architecture-pe
 |---|---|---|
 | `core/` | SuperAgent Core v2 后端（`ChiefAgent`、durable `HarnessAgentLoop`、4 状态 `HarnessEngine`、`DualBrainKB`、`DreamEngine`、飞书 `larkx` / `lark-cli`、`OutboundGate`、本地 MCP、loopback HTTP API） | Node.js `>= 24` / TypeScript + `core/knowledge/nl-embed.swift` |
 | `clients/pachat-lark/` | 原生 macOS 客户端（`PachatClient` 静态库、`PachatCore` 完整宿主 App、`PachatLark` 轻量提醒窗、`Resources/` 原生图标与字体、`scripts/build-app.sh`） | Swift 5.9 / SwiftUI / AppKit |
+| `clients/pachat-desk/` | 交互式 Web 快速原型台（`server.ts`、`demo-core.ts`、`public/`，复用了 `clients/pachat-lark/Resources/assets`） | Node.js `>= 24` / Vanilla JS |
 | `scripts/dev-desktop.sh` | 一键联调脚本（按需构建 `dist/Pachat Core.app`、拉起 `core/main.ts` 并注入 `AIU_CORE_TOKEN`） | Bash |
+| `scripts/dev-web.sh` | 一键启动 Web 原型台（默认复用或拉起 `demo-core.ts` 于 `8765`，并在 `127.0.0.1:5178` 提供 UI） | Bash |
 | `dist/` | 本地构建产物目录（`Pachat Core.app`，已加入 `.gitignore`） | macOS `.app` |
 | `engine/`、`mac/`、`ear/`、`web/`、`web-src/` | 历史 v1 目录（保留兼容，v2 主链路不依赖） | Legacy |
 
@@ -22,6 +24,9 @@ npm ci
 
 # 2. 一键启动 Core v2（默认 --observe-only, 127.0.0.1:8766）并打开原生 Pachat Core.app
 npm run dev:desktop
+
+# 2b. 可选：启动交互式 Web 快速原型台（http://127.0.0.1:5178/）
+npm run dev:web
 
 # 3. 单独构建签名后的原生 macOS 应用（输出 dist/Pachat Core.app）
 npm run app:build           # debug 快速增量构建

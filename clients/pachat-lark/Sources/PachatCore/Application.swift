@@ -132,6 +132,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     guard sender === window, !quitting else { return true }
     if let reader = inbox?.personalInbox, inbox?.live == false {
       let sa = reader.superAgent
+      if sa.pendingDispatch != nil { sa.pendingDispatch = nil; return false }
       if sa.profileOpen { sa.profileOpen = false; return false }
       if sa.addCliOpen { sa.addCliOpen = false; return false }
       if sa.settingsOpen { sa.settingsOpen = false; return false }

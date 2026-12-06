@@ -257,6 +257,42 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   #expect(fm.fileExists(atPath: root.appendingPathComponent("agents/spec_eph_race.md").path))
 }
 
+@MainActor
+@Test func draggedEpisodeParsingRequestDispatchAndLinkedSessionsOrdering() throws {
+  let root = try makeTempSuperDir()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  #expect(SuperAgentStore.parseDraggedEpisodeId("pachat-episode:ep_abc123") == "ep_abc123")
+  #expect(SuperAgentStore.parseDraggedEpisodeId("  pachat-episode:ep_42 \n") == "ep_42")
+  #expect(SuperAgentStore.parseDraggedEpisodeId("pachat-episode:   ") == nil)
+  #expect(SuperAgentStore.parseDraggedEpisodeId("other-payload") == nil)
+
+  let store = SuperAgentStore(rootDirectory: root, autoProbe: false)
+  // Offline or login_required runtime must be rejected cleanly
+  store.requestDispatch(runtimeId: "bj02:opencode", episodeId: "ep_1")
+  #expect(store.pendingDispatch == nil)
+  store.requestDispatch(runtimeId: "bj02:claude", episodeId: "ep_1")
+  #expect(store.pendingDispatch == nil)
+
+  // Online runtime opens pendingDispatch
+  store.requestDispatch(runtimeId: "local:codex", episodeId: "ep_1")
+  #expect(store.pendingDispatch == PendingEpisodeDispatch(runtimeId: "local:codex", episodeId: "ep_1"))
+
+  // Linked sessions query returns exact episodeId bindings with blocked first
+  let s1 = try #require(store.createSession(runtimeId: "local:codex", cwd: "/tmp", prompt: "first check", episodeId: "ep_linked", episodeTitle: "发布 A · 灰度"))
+  let s2 = try #require(store.createSession(runtimeId: "local:claude", cwd: "/tmp", prompt: "second check", episodeId: "ep_linked", episodeTitle: "发布 A · 灰度"))
+  if let i1 = store.sessions.firstIndex(where: { $0.id == s1.id }) { store.sessions[i1].status = .done }
+  if let i2 = store.sessions.firstIndex(where: { $0.id == s2.id }) { store.sessions[i2].status = .blocked }
+  let linked = store.sessions(forEpisodeId: "ep_linked", episodeTitle: "发布 A · 灰度")
+  #expect(linked.count == 2)
+  #expect(linked[0].id == s2.id)
+  #expect(linked[1].id == s1.id)
+
+  // Seeded router session fallback matches MR!17 title before Core id attachment
+  let mrLinked = store.sessions(forEpisodeId: "ep_unseen_mr", episodeTitle: "研发项目 · demo/work!17")
+  #expect(mrLinked.contains(where: { $0.id == "sess_mr17_bj02" }))
+}
+
 private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable {
   struct RecordedCall {
     let method: String

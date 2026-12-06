@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Live Synced Owner & Assistant Avatar Views
 
@@ -559,6 +560,7 @@ private struct DockRuntimeSlot: View {
   let pulsePhase: Bool
 
   @State private var hovering = false
+  @State private var isDropTarget = false
   @State private var showTelemetry = false
   @State private var hoverTask: Task<Void, Never>?
 
@@ -595,11 +597,15 @@ private struct DockRuntimeSlot: View {
     } label: {
       ZStack {
         ZStack {
+          let activeDrop = isDropTarget && runtime.auth == .ok
           RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .fill(Color.white.opacity(runtime.auth == .offline ? 0.72 : 0.96))
-            .shadow(color: .black.opacity(hovering ? 0.09 : 0.045), radius: hovering ? 5 : 2, y: 1)
+            .fill(activeDrop ? Color(rgb: 0xf4effe) : Color.white.opacity(runtime.auth == .offline ? 0.72 : 0.96))
+            .shadow(color: .black.opacity((hovering || activeDrop) ? 0.1 : 0.045), radius: (hovering || activeDrop) ? 6 : 2, y: 1)
 
-          if hasBlocked {
+          if activeDrop {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+              .strokeBorder(Theme.agent, style: StrokeStyle(lineWidth: 1.9, dash: [4, 2.5]))
+          } else if hasBlocked {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
               .strokeBorder(
                 Color(rgb: 0xd4892a).opacity(reduceMotion ? 0.95 : (pulsePhase ? 0.95 : 0.42)),
@@ -631,8 +637,9 @@ private struct DockRuntimeSlot: View {
           )
         }
         .frame(width: 40, height: 40)
-        .scaleEffect(hovering && !reduceMotion ? 1.04 : 1.0)
+        .scaleEffect((isDropTarget && runtime.auth == .ok) && !reduceMotion ? 1.09 : (hovering && !reduceMotion ? 1.04 : 1.0))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isDropTarget)
         .overlay(alignment: .bottomTrailing) {
           Circle()
             .fill(ledColor)
@@ -681,6 +688,18 @@ private struct DockRuntimeSlot: View {
           }
         }
       }
+    }
+    .onDrop(of: [.plainText], isTargeted: $isDropTarget) { providers in
+      guard let provider = providers.first else { return false }
+      let targetId = runtime.id
+      _ = provider.loadObject(ofClass: NSString.self) { reading, _ in
+        guard let raw = reading as? String,
+              let epId = SuperAgentStore.parseDraggedEpisodeId(raw) else { return }
+        Task { @MainActor in
+          store.requestDispatch(runtimeId: targetId, episodeId: epId)
+        }
+      }
+      return true
     }
     .popover(isPresented: $showTelemetry, arrowEdge: .trailing) {
       telemetryPopover
