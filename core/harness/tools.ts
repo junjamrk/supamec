@@ -13,7 +13,7 @@ import {
 import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord } from '../outbound/intents.ts'
 import type { SuperAgentStore } from '../storage/super-agent.ts'
-import type { HarnessLoopTool } from './agent-loop.ts'
+import { resolveToolReplayPolicy, type HarnessLoopTool, type ToolReplayPolicy } from './agent-loop.ts'
 import type { HarnessEngine, RegisteredEngineTool } from './engine.ts'
 import {
   harnessStateSchema,
@@ -51,6 +51,7 @@ export interface HarnessTool<I = unknown, O = unknown> {
   readonly description: string
   readonly inputSchema: z.ZodType<I, z.ZodTypeDef, unknown>
   readonly readOnly: boolean
+  readonly replay?: ToolReplayPolicy
   execute(input: I, ctx: HarnessToolContext): Promise<O> | O
 }
 
@@ -97,6 +98,7 @@ const spawnSchema = z.object({
   autoStart: z.boolean().optional(),
   maxTurns: z.number().int().min(1).max(20).optional(),
   postResultToBoard: z.boolean().optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
   source: spawnSourceSchema.optional(),
   parentSessionId: z.string().trim().min(1).nullable().optional(),
   skipCanaryProbe: z.boolean().optional(),
@@ -358,6 +360,7 @@ export function createHarnessTools(
         autoStart: input.autoStart,
         maxTurns: input.maxTurns,
         postResultToBoard: input.postResultToBoard,
+        requestId: input.requestId,
         skipCanaryProbe: isAgent ? false : input.skipCanaryProbe,
       })
     },
@@ -780,6 +783,7 @@ export function createHarnessTools(
           name: tool.name,
           description: tool.description,
           parameters,
+          replay: resolveToolReplayPolicy(tool),
           execute: async (params) => {
             const parsed = tool.inputSchema.parse(params ?? {})
             return tool.execute(parsed, agentTurnCtx)

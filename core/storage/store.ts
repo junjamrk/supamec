@@ -52,7 +52,7 @@ import { OutboundEchoRegistry } from '../outbound/echo.ts'
 import { SendModeStore } from '../outbound/send-mode.ts'
 import { proactivityDeskMigration } from '../proactivity/engine.ts'
 import { ensureReviewLearningsOriginSupport, livingKbMigration, SuperAgentStore, superAgentMigration } from './super-agent.ts'
-import { dynamicHarnessMigration } from '../harness/schema.ts'
+import { durableAgentLoopMigration, dynamicHarnessMigration } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
 
 export const MIGRATIONS = [
@@ -76,6 +76,7 @@ export const MIGRATIONS = [
   proactivityDeskMigration,
   dynamicHarnessMigration,
   livingKbMigration,
+  durableAgentLoopMigration,
 ] as const
 
 export class Store {

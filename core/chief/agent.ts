@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto'
 import {
   degradeChiefAnswer,
   UNVERIFIED_BADGE,
@@ -12,6 +13,11 @@ import {
   type VerdictViolation,
 } from '../contract/verdict.ts'
 import type { Ref } from '../domain.ts'
+import {
+  HarnessAgentLoop,
+  resolveToolReplayPolicy,
+  type HarnessLoopTool,
+} from '../harness/agent-loop.ts'
 import { extractMemoryTrustTags, type TrustTag } from '../knowledge/trust.ts'
 import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage } from '../model/aiu-gateway.ts'
 import type { OwnerMemoryRecord } from '../storage/super-agent.ts'
@@ -61,6 +67,12 @@ export interface ChiefAskResult {
   stoppedReason: 'completed' | 'max_turns' | 'max_tokens' | 'timeout' | 'model_error'
   model: string
   validation?: ChiefAnswerValidation
+  sessionId?: string
+  requestId?: string
+  deduplicated?: boolean
+  resumed?: boolean
+  replayedTools?: string[]
+  interruptedTools?: string[]
 }
 
 export interface ChiefAskInput {
@@ -68,6 +80,10 @@ export interface ChiefAskInput {
   history?: readonly ChatTurnMessage[]
   sensitivity?: 'normal' | 'l4' | 'unknown'
   limits?: ChiefLimits
+  /** Admission-level idempotency key (`pi-durable` semantics): deduplicates retries & resumes crashed runs. */
+  requestId?: string
+  /** Optional durable transcript session ID for resuming an interrupted Chief turn. */
+  sessionId?: string
 }
 
 const DEFAULT_MAX_TURNS = 8
@@ -424,14 +440,13 @@ function validateChiefFinalAnswer(
 }
 
 /**
- * Thin (~180-line) native TypeScript tool-calling loop for Phase 1 `Chief`.
- * Uses append-only message history (preserving KV cache), tail `Meter` awareness,
- * 6 MCP-isomorphic pure TS tools, and hard turn / token / wall-clock limits.
+ * Interactive `Chief` agent unified onto the durable `HarnessAgentLoop` (`@earendil-works/pi-agent-core`).
+ * Persists write-ahead transcript & tool checkpoints into SQLite (`031-durable-agent-loop`),
+ * supports `requestId` admission idempotency, and enforces `replay: 'safe' | 'unsafe'` on crash recovery.
  */
 export class ChiefAgent {
   private readonly model: ChatModelPort
   private readonly tools: readonly McpShapeTool[]
-  private readonly toolMap: Map<string, McpShapeTool>
   private readonly toolSpecs: ReturnType<typeof toModelToolSpecs>
   private readonly now: () => number
 
@@ -442,23 +457,63 @@ export class ChiefAgent {
   ) {
     this.model = model
     this.tools = tools
-    this.toolMap = new Map(tools.map(t => [t.name, t]))
     this.toolSpecs = toModelToolSpecs(this.tools)
     this.now = now
   }
 
   async ask(input: ChiefAskInput, baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>): Promise<ChiefAskResult> {
     const question = input.question.trim()
+    const requestId = input.requestId?.trim() || undefined
+    const durableStore = baseCtx.store.harness
+
+    // Path A: admission-level `requestId` idempotency — return completed result or resume crashed in-flight session.
+    let shouldResume = false
+    let sessionId = input.sessionId?.trim() || ''
+    if (requestId) {
+      const prior = durableStore.getDurableRequest(baseCtx.owner, 'chief_ask', requestId)
+      if (prior?.status === 'completed' && prior.responseJson) {
+        try {
+          const cached = JSON.parse(prior.responseJson) as ChiefAskResult
+          return { ...cached, requestId, deduplicated: true }
+        } catch {
+          // fall through to fresh execution if stored JSON is corrupt
+        }
+      }
+      if (prior?.status === 'in_flight' && prior.sessionId && durableStore.hasResumableTranscript(prior.sessionId)) {
+        sessionId = prior.sessionId
+        shouldResume = true
+      }
+    }
+    if (!sessionId) {
+      sessionId = requestId
+        ? `chief_req_${createHash('sha256').update(`${baseCtx.owner}\0${requestId}`).digest('hex').slice(0, 24)}`
+        : `chief_${randomUUID()}`
+    } else if (!shouldResume && input.sessionId?.trim() && durableStore.hasResumableTranscript(sessionId) && !requestId) {
+      shouldResume = true
+    }
+
     const maxTurns = Math.max(1, Math.min(20, Math.floor(input.limits?.maxTurns ?? DEFAULT_MAX_TURNS)))
     const timeoutMs = Math.max(1_000, Math.min(180_000, Math.floor(input.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS)))
     const maxTotalTokens = Math.max(1_000, Math.floor(input.limits?.maxTotalTokens ?? DEFAULT_MAX_TOTAL_TOKENS))
     const maxToolChars = Math.max(500, Math.floor(input.limits?.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS))
 
     const startedAt = this.now()
+    if (requestId) {
+      durableStore.upsertDurableRequest({
+        owner: baseCtx.owner,
+        scope: 'chief_ask',
+        requestId,
+        status: 'in_flight',
+        sessionId,
+        nowMs: startedAt,
+      })
+    }
+
     const citations = new Set<string>()
     const draftKeys: string[] = []
     const toolCalls: ChiefToolTrace[] = []
     const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+    let activeTurn = 1
 
     const memory = baseCtx.store.superAgent.listMemory(baseCtx.owner)
     const effectiveMaxSens = baseCtx.maxSensitivity ?? (input.sensitivity === 'normal' ? 'normal' : undefined)
@@ -517,11 +572,6 @@ export class ChiefAgent {
       onDraftCreated: key => { if (key && !draftKeys.includes(key)) draftKeys.push(key) },
     }
 
-    const messages: ChatTurnMessage[] = [
-      ...(input.history ?? []),
-      { role: 'user', content: question },
-    ]
-
     const makeMeter = (turns: number): ChiefMeterSnapshot => ({
       turns,
       maxTurns,
@@ -534,121 +584,131 @@ export class ChiefAgent {
       timeoutMs,
     })
 
-    let turns = 0
-    let lastText = ''
-    let stoppedReason: ChiefAskResult['stoppedReason'] = 'max_turns'
-    const sensitivity = input.sensitivity ?? 'unknown'
-
-    for (let step = 1; step <= maxTurns; step++) {
-      const elapsed = Math.max(0, this.now() - startedAt)
-      if (elapsed >= timeoutMs) {
-        stoppedReason = 'timeout'
-        break
-      }
-      if (usage.totalTokens >= maxTotalTokens) {
-        stoppedReason = 'max_tokens'
-        break
-      }
-
-      turns = step
-      let response
-      try {
-        response = await this.model.turn({
-          instructions,
-          messages,
-          tools: this.toolSpecs,
-          sensitivity,
-          timeoutMs: Math.max(1_000, timeoutMs - elapsed),
-        })
-      } catch (error) {
-        stoppedReason = 'model_error'
-        const msg = error instanceof Error ? error.message : String(error)
-        return {
-          answer: lastText || `模型调用失败：${msg}`,
-          citations: [...citations],
-          draftKeys,
-          toolCalls,
-          meter: makeMeter(turns),
-          stoppedReason,
-          model: this.model.model,
-        }
-      }
-
-      usage.inputTokens += response.usage.inputTokens
-      usage.cachedInputTokens += response.usage.cachedInputTokens
-      usage.outputTokens += response.usage.outputTokens
-      usage.totalTokens += response.usage.totalTokens
-      if (response.text.trim()) lastText = response.text.trim()
-
-      // Append assistant message verbatim (never rewrite earlier turns so KV cache stays warm).
-      messages.push({
-        role: 'assistant',
-        content: response.text,
-        ...(response.toolCalls.length ? { toolCalls: response.toolCalls } : {}),
-      })
-
-      if (!response.toolCalls.length) {
-        stoppedReason = 'completed'
-        break
-      }
-
-      const meterLine = formatTailMeter(makeMeter(turns))
-      for (const call of response.toolCalls) {
+    const recordedCallIds = new Set<string>()
+    const loopTools: HarnessLoopTool[] = this.tools.map((tool, idx) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: this.toolSpecs[idx]!.parameters,
+      replay: resolveToolReplayPolicy(tool),
+      execute: async (params, toolCtx) => {
         const t0 = this.now()
-        const tool = this.toolMap.get(call.name)
-        let parsedArgs: unknown = {}
-        let outputPayload: string
-        let ok = false
-        let summary = ''
-        if (!tool) {
-          outputPayload = JSON.stringify({ ok: false, error: `Unknown tool: ${call.name}` })
-          summary = 'unknown tool'
-        } else {
-          try {
-            const rawObj: unknown = call.argumentsJson.trim() ? JSON.parse(call.argumentsJson) : {}
-            const validated = tool.inputSchema.safeParse(rawObj)
-            if (!validated.success) {
-              outputPayload = JSON.stringify({ ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5) })
-              summary = 'invalid args'
-            } else {
-              parsedArgs = validated.data
-              const result = await tool.execute(validated.data, ctx)
-              collectToolGrounding(tool.name, result, citedObligations, citedEntityKeys, citedEventRefs)
-              ok = true
-              outputPayload = JSON.stringify(result)
-              summary = `ok (${outputPayload.length} chars)`
-            }
-          } catch (error) {
-            const errMsg = error instanceof Error ? error.message : String(error)
-            outputPayload = JSON.stringify({ ok: false, error: errMsg })
-            summary = errMsg.slice(0, 120)
-          }
+        const validated = tool.inputSchema.safeParse(params ?? {})
+        if (!validated.success) {
+          const payload = { ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5) }
+          recordedCallIds.add(toolCtx.toolCallId)
+          toolCalls.push({
+            turn: activeTurn,
+            name: tool.name,
+            args: params ?? {},
+            ok: false,
+            elapsedMs: Math.max(0, this.now() - t0),
+            summary: 'invalid args',
+          })
+          return payload
         }
-        toolCalls.push({
-          turn: step,
-          name: call.name,
-          args: parsedArgs,
-          ok,
-          elapsedMs: Math.max(0, this.now() - t0),
-          summary,
-        })
-        messages.push({
-          role: 'tool',
-          callId: call.callId,
-          name: call.name,
-          output: `${truncateOutput(outputPayload, maxToolChars)}\n${meterLine}`,
-        })
-      }
+        try {
+          const result = await tool.execute(validated.data, ctx)
+          collectToolGrounding(tool.name, result, citedObligations, citedEntityKeys, citedEventRefs)
+          const serialized = JSON.stringify(result)
+          recordedCallIds.add(toolCtx.toolCallId)
+          toolCalls.push({
+            turn: activeTurn,
+            name: tool.name,
+            args: validated.data,
+            ok: true,
+            elapsedMs: Math.max(0, this.now() - t0),
+            summary: `ok (${serialized.length} chars)`,
+          })
+          return result
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error)
+          recordedCallIds.add(toolCtx.toolCallId)
+          toolCalls.push({
+            turn: activeTurn,
+            name: tool.name,
+            args: validated.data,
+            ok: false,
+            elapsedMs: Math.max(0, this.now() - t0),
+            summary: errMsg.slice(0, 120),
+          })
+          return { ok: false, error: errMsg }
+        }
+      },
+    }))
 
-      if (usage.totalTokens >= maxTotalTokens) {
-        stoppedReason = 'max_tokens'
-        break
+    const loop = new HarnessAgentLoop({
+      sessionId,
+      model: this.model.model,
+      systemPrompt: instructions,
+      sensitivity: input.sensitivity ?? 'unknown',
+      modelPort: this.model,
+      tools: loopTools,
+      initialMessages: input.history,
+      durableStore,
+      maxTurns,
+      budgetTokens: maxTotalTokens,
+      timeoutMs,
+      nowMs: this.now,
+      formatToolOutput: (raw, meta) => `${truncateOutput(raw, maxToolChars)}\n${formatTailMeter(makeMeter(meta.turn))}`,
+      onEvent: (ev) => {
+        if (ev.type === 'turn_start') {
+          activeTurn = ev.turn
+        } else if (ev.type === 'turn_end') {
+          usage.inputTokens += ev.usage.input
+          usage.cachedInputTokens += ev.usage.cachedInput
+          usage.outputTokens += ev.usage.output
+          usage.totalTokens += ev.usage.total
+        } else if (ev.type === 'tool_end' && !recordedCallIds.has(ev.toolCallId)) {
+          recordedCallIds.add(ev.toolCallId)
+          toolCalls.push({
+            turn: activeTurn,
+            name: ev.toolName,
+            args: {},
+            ok: !ev.isError,
+            elapsedMs: ev.elapsedMs,
+            summary: ev.isError ? 'unknown tool' : 'ok',
+          })
+        }
+      },
+    })
+
+    const loopRes = shouldResume ? await loop.resume() : await loop.run(question)
+    const turns = loopRes.turns
+    const lastText = loopRes.text.trim()
+
+    if (loopRes.stoppedReason === 'error') {
+      const msg = loopRes.errorMessage ?? 'Model error'
+      if (requestId) {
+        durableStore.upsertDurableRequest({
+          owner: baseCtx.owner,
+          scope: 'chief_ask',
+          requestId,
+          status: 'failed',
+          sessionId,
+          errorMessage: msg,
+          nowMs: this.now(),
+        })
       }
-      if (this.now() - startedAt >= timeoutMs) {
-        stoppedReason = 'timeout'
-        break
+      return {
+        answer: lastText || `模型调用失败：${msg}`,
+        citations: [...citations],
+        draftKeys,
+        toolCalls,
+        meter: makeMeter(Math.max(1, turns)),
+        stoppedReason: 'model_error',
+        model: this.model.model,
+        sessionId,
+        ...(requestId ? { requestId } : {}),
+        ...(loopRes.resumed ? { resumed: true } : {}),
+        ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
+        ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
       }
     }
+
+    const stoppedReason: ChiefAskResult['stoppedReason'] =
+      loopRes.stoppedReason === 'budget_exceeded' ? 'max_tokens'
+      : loopRes.stoppedReason === 'aborted' ? 'timeout'
+      : loopRes.stoppedReason
 
     const rawAnswer = lastText || (
       stoppedReason === 'timeout'
@@ -662,7 +722,7 @@ export class ChiefAgent {
       ? validateChiefFinalAnswer(rawAnswer, citedObligations, citedEntityKeys, citedEventRefs, baseCtx, this.now(), draftKeys, toolCalls)
       : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] } }
 
-    return {
+    const finalResult: ChiefAskResult = {
       answer: validated.answer,
       citations: [...citations],
       draftKeys,
@@ -671,6 +731,25 @@ export class ChiefAgent {
       stoppedReason,
       model: this.model.model,
       validation: validated.validation,
+      sessionId,
+      ...(requestId ? { requestId } : {}),
+      ...(loopRes.resumed ? { resumed: true } : {}),
+      ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
+      ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
     }
+
+    if (requestId) {
+      durableStore.upsertDurableRequest({
+        owner: baseCtx.owner,
+        scope: 'chief_ask',
+        requestId,
+        status: 'completed',
+        sessionId,
+        responseJson: JSON.stringify(finalResult),
+        nowMs: this.now(),
+      })
+    }
+
+    return finalResult
   }
 }

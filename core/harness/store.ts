@@ -5,6 +5,13 @@ import { isProcessAlive, type RuntimeSensitivity, type SandboxTier } from '../ru
 import {
   type AgentSpec,
   type BoardMessage,
+  type DurableRequestRecord,
+  type DurableRequestScope,
+  type DurableRequestStatus,
+  type DurableToolCheckpoint,
+  type DurableToolStatus,
+  type DurableTranscriptMessage,
+  type DurableTranscriptToolCall,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
@@ -17,6 +24,7 @@ import {
   sensitivityFromTaintTags,
   type SharedTask,
   type TaskStatus,
+  type ToolReplayPolicy,
   type WorkspaceMode,
 } from './schema.ts'
 
@@ -939,6 +947,218 @@ export class HarnessStore {
     }
   }
 
+  // ---- Durable Transcript, Tool Checkpoints & Request Idempotency (Path A) ----
+
+  appendTranscriptMessage(
+    sessionId: string,
+    msg: {
+      role: 'user' | 'assistant' | 'tool'
+      content: string
+      toolCalls?: readonly DurableTranscriptToolCall[]
+      toolCallId?: string
+      toolName?: string
+      isError?: boolean
+    },
+    nowMs = Date.now(),
+  ): number {
+    return this.withSavepoint(() => {
+      const row = this.db
+        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM durable_transcript WHERE session_id = ?')
+        .get(sessionId) as { max_seq?: number } | undefined
+      const seq = Number(row?.max_seq ?? 0) + 1
+      this.db.prepare(`
+        INSERT INTO durable_transcript (
+          session_id, seq, role, content, tool_calls_json, tool_call_id, tool_name, is_error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        sessionId,
+        seq,
+        msg.role,
+        msg.content,
+        msg.toolCalls && msg.toolCalls.length > 0 ? JSON.stringify(msg.toolCalls) : null,
+        msg.toolCallId ?? null,
+        msg.toolName ?? null,
+        msg.isError ? 1 : 0,
+        nowMs,
+      )
+      return seq
+    })
+  }
+
+  loadTranscript(sessionId: string): DurableTranscriptMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM durable_transcript WHERE session_id = ? ORDER BY seq ASC')
+      .all(sessionId)
+    return rows.map((r) => {
+      let toolCalls: DurableTranscriptToolCall[] | undefined
+      if (typeof r.tool_calls_json === 'string' && r.tool_calls_json) {
+        const parsed = parseJsonSafe(r.tool_calls_json)
+        if (Array.isArray(parsed)) {
+          toolCalls = parsed as DurableTranscriptToolCall[]
+        }
+      }
+      return {
+        sessionId: String(r.session_id),
+        seq: Number(r.seq),
+        role: String(r.role) as DurableTranscriptMessage['role'],
+        content: String(r.content ?? ''),
+        ...(toolCalls ? { toolCalls } : {}),
+        ...(typeof r.tool_call_id === 'string' ? { toolCallId: r.tool_call_id } : {}),
+        ...(typeof r.tool_name === 'string' ? { toolName: r.tool_name } : {}),
+        ...(Number(r.is_error ?? 0) === 1 ? { isError: true } : {}),
+        createdAt: Number(r.created_at),
+      }
+    })
+  }
+
+  hasResumableTranscript(sessionId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS found FROM durable_transcript WHERE session_id = ? LIMIT 1')
+      .get(sessionId)
+    return Boolean(row)
+  }
+
+  beginToolCheckpoint(input: {
+    sessionId: string
+    toolCallId: string
+    toolName: string
+    argsJson: string
+    replayPolicy: ToolReplayPolicy
+    nowMs?: number
+  }): void {
+    const now = input.nowMs ?? Date.now()
+    this.db.prepare(`
+      INSERT INTO durable_tool_checkpoints (
+        session_id, tool_call_id, tool_name, args_json, replay_policy, status,
+        result_json, error_message, started_at, finished_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)
+      ON CONFLICT(session_id, tool_call_id) DO UPDATE SET
+        tool_name = excluded.tool_name,
+        args_json = excluded.args_json,
+        replay_policy = excluded.replay_policy,
+        status = 'pending',
+        result_json = NULL,
+        error_message = NULL,
+        started_at = excluded.started_at,
+        finished_at = NULL
+    `).run(input.sessionId, input.toolCallId, input.toolName, input.argsJson, input.replayPolicy, now)
+  }
+
+  completeToolCheckpoint(input: {
+    sessionId: string
+    toolCallId: string
+    status: Exclude<DurableToolStatus, 'pending'>
+    resultJson?: string | null
+    errorMessage?: string | null
+    nowMs?: number
+  }): void {
+    const now = input.nowMs ?? Date.now()
+    this.db.prepare(`
+      UPDATE durable_tool_checkpoints
+      SET status = ?, result_json = ?, error_message = ?, finished_at = ?
+      WHERE session_id = ? AND tool_call_id = ?
+    `).run(
+      input.status,
+      input.resultJson ?? null,
+      input.errorMessage ?? null,
+      now,
+      input.sessionId,
+      input.toolCallId,
+    )
+  }
+
+  getToolCheckpoint(sessionId: string, toolCallId: string): DurableToolCheckpoint | null {
+    const row = this.db
+      .prepare('SELECT * FROM durable_tool_checkpoints WHERE session_id = ? AND tool_call_id = ?')
+      .get(sessionId, toolCallId)
+    return row ? this.mapToolCheckpoint(row) : null
+  }
+
+  listToolCheckpoints(sessionId: string, status?: DurableToolStatus): DurableToolCheckpoint[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM durable_tool_checkpoints
+      WHERE session_id = ? AND (? IS NULL OR status = ?)
+      ORDER BY started_at ASC, tool_call_id ASC
+    `).all(sessionId, status ?? null, status ?? null)
+    return rows.map((r) => this.mapToolCheckpoint(r))
+  }
+
+  private mapToolCheckpoint(r: Record<string, unknown>): DurableToolCheckpoint {
+    return {
+      sessionId: String(r.session_id),
+      toolCallId: String(r.tool_call_id),
+      toolName: String(r.tool_name),
+      argsJson: String(r.args_json),
+      replayPolicy: r.replay_policy === 'safe' ? 'safe' : 'unsafe',
+      status: String(r.status) as DurableToolStatus,
+      resultJson: r.result_json == null ? null : String(r.result_json),
+      errorMessage: r.error_message == null ? null : String(r.error_message),
+      startedAt: Number(r.started_at),
+      finishedAt: r.finished_at == null ? null : Number(r.finished_at),
+    }
+  }
+
+  getDurableRequest(owner: string, scope: DurableRequestScope, requestId: string): DurableRequestRecord | null {
+    const row = this.db.prepare(`
+      SELECT * FROM durable_requests
+      WHERE owner = ? AND scope = ? AND request_id = ?
+    `).get(owner, scope, requestId)
+    return row ? this.mapDurableRequest(row) : null
+  }
+
+  upsertDurableRequest(input: {
+    owner: string
+    scope: DurableRequestScope
+    requestId: string
+    status: DurableRequestStatus
+    sessionId?: string | null
+    runId?: string | null
+    responseJson?: string | null
+    errorMessage?: string | null
+    nowMs?: number
+  }): DurableRequestRecord {
+    const now = input.nowMs ?? Date.now()
+    this.db.prepare(`
+      INSERT INTO durable_requests (
+        owner, scope, request_id, status, session_id, run_id, response_json, error_message, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner, scope, request_id) DO UPDATE SET
+        status = excluded.status,
+        session_id = COALESCE(excluded.session_id, durable_requests.session_id),
+        run_id = COALESCE(excluded.run_id, durable_requests.run_id),
+        response_json = COALESCE(excluded.response_json, durable_requests.response_json),
+        error_message = excluded.error_message,
+        updated_at = excluded.updated_at
+    `).run(
+      input.owner,
+      input.scope,
+      input.requestId,
+      input.status,
+      input.sessionId ?? null,
+      input.runId ?? null,
+      input.responseJson ?? null,
+      input.errorMessage ?? null,
+      now,
+      now,
+    )
+    return this.getDurableRequest(input.owner, input.scope, input.requestId)!
+  }
+
+  private mapDurableRequest(r: Record<string, unknown>): DurableRequestRecord {
+    return {
+      owner: String(r.owner),
+      scope: String(r.scope) as DurableRequestScope,
+      requestId: String(r.request_id),
+      status: String(r.status) as DurableRequestStatus,
+      sessionId: r.session_id == null ? null : String(r.session_id),
+      runId: r.run_id == null ? null : String(r.run_id),
+      responseJson: r.response_json == null ? null : String(r.response_json),
+      errorMessage: r.error_message == null ? null : String(r.error_message),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }
+  }
+
   // ---- Startup Crash Recovery (I1) ----
 
   /**
@@ -953,7 +1173,9 @@ export class HarnessStore {
     const checkPid = opts.isPidAlive ?? isProcessAlive
     const canResume =
       opts.canResumeNativeSession ??
-      ((s: HarnessSession) => Boolean(s.nativeSessionId && s.nativeSessionId.trim().length > 0))
+      ((s: HarnessSession) =>
+        Boolean(s.nativeSessionId && s.nativeSessionId.trim().length > 0)
+        || this.hasResumableTranscript(s.sessionId))
 
     return this.withSavepoint(() => {
       const activeRuns = this.db

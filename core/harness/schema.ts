@@ -479,6 +479,114 @@ export const dynamicHarnessMigration: Migration = {
   sql: DYNAMIC_HARNESS_SQL,
 }
 
+export const toolReplayPolicies = ['safe', 'unsafe'] as const
+export type ToolReplayPolicy = (typeof toolReplayPolicies)[number]
+
+export interface DurableTranscriptToolCall {
+  callId: string
+  name: string
+  argumentsJson: string
+}
+
+export interface DurableTranscriptMessage {
+  sessionId: string
+  seq: number
+  role: 'user' | 'assistant' | 'tool'
+  content: string
+  toolCalls?: DurableTranscriptToolCall[]
+  toolCallId?: string
+  toolName?: string
+  isError?: boolean
+  createdAt: number
+}
+
+export type DurableToolStatus = 'pending' | 'completed' | 'error' | 'interrupted'
+
+export interface DurableToolCheckpoint {
+  sessionId: string
+  toolCallId: string
+  toolName: string
+  argsJson: string
+  replayPolicy: ToolReplayPolicy
+  status: DurableToolStatus
+  resultJson: string | null
+  errorMessage: string | null
+  startedAt: number
+  finishedAt: number | null
+}
+
+export type DurableRequestScope = 'chief_ask' | 'harness_spawn'
+export type DurableRequestStatus = 'in_flight' | 'completed' | 'failed'
+
+export interface DurableRequestRecord {
+  owner: string
+  scope: DurableRequestScope
+  requestId: string
+  status: DurableRequestStatus
+  sessionId: string | null
+  runId: string | null
+  responseJson: string | null
+  errorMessage: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export const DURABLE_AGENT_LOOP_SQL = `
+  CREATE TABLE IF NOT EXISTS durable_transcript (
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user','assistant','tool')),
+    content TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT,
+    tool_call_id TEXT,
+    tool_name TEXT,
+    is_error INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, seq)
+  );
+
+  CREATE TABLE IF NOT EXISTS durable_tool_checkpoints (
+    session_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    replay_policy TEXT NOT NULL DEFAULT 'unsafe' CHECK (replay_policy IN ('safe','unsafe')),
+    status TEXT NOT NULL CHECK (status IN ('pending','completed','error','interrupted')),
+    result_json TEXT,
+    error_message TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    PRIMARY KEY (session_id, tool_call_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_durable_tool_status
+    ON durable_tool_checkpoints(session_id, status);
+
+  CREATE TABLE IF NOT EXISTS durable_requests (
+    owner TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('chief_ask','harness_spawn')),
+    request_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('in_flight','completed','failed')),
+    session_id TEXT,
+    run_id TEXT,
+    response_json TEXT,
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (owner, scope, request_id)
+  );
+`
+
+export const durableAgentLoopMigration: Migration = {
+  id: '031-durable-agent-loop',
+  dependsOn: ['029-dynamic-harness'],
+  sql: DURABLE_AGENT_LOOP_SQL,
+}
+
+export function ensureDurableAgentLoopSchema(db: { exec(sql: string): unknown }): void {
+  db.exec(DURABLE_AGENT_LOOP_SQL)
+}
+
 export function ensureDynamicHarnessSchema(db: { exec(sql: string): unknown }): void {
   db.exec(DYNAMIC_HARNESS_SQL)
+  db.exec(DURABLE_AGENT_LOOP_SQL)
 }

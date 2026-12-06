@@ -8,6 +8,7 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import { isDreamConsolidationAllowed } from '../knowledge/dream.ts'
 import type { HarnessEngine } from '../harness/engine.ts'
+import type { ToolReplayPolicy } from '../harness/schema.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import {
   extractMemoryTrustTags,
@@ -34,6 +35,8 @@ export interface McpShapeTool<I = unknown, O = unknown> {
   readonly description: string
   readonly inputSchema: z.ZodType<I, z.ZodTypeDef, unknown>
   readonly readOnly: boolean
+  /** Crash-recovery replay policy (`'safe'` auto-replays, default `'unsafe'` reports interruption). */
+  readonly replay?: ToolReplayPolicy
   execute(input: I, ctx: ChiefToolContext): Promise<O> | O
 }
 
@@ -776,6 +779,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     prompt?: string
     autoStart?: boolean
     waitForResultMs?: number
+    requestId?: string
   }> = {
     name: 'harness_spawn',
     description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (internal pi-agent-core, codex, claude, acp, pty) with I1-I7 guardrails.',
@@ -799,6 +803,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       prompt: z.string().min(1).max(8_000).optional(),
       autoStart: z.boolean().optional(),
       waitForResultMs: z.number().int().min(0).max(60_000).optional(),
+      requestId: z.string().trim().min(1).max(160).optional(),
     }).strict(),
     async execute(input, ctx) {
       if (!ctx.harness) {
@@ -848,6 +853,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         prompt: input.prompt,
         autoStart: shouldStart,
         postResultToBoard: true,
+        requestId: input.requestId,
       })
 
       if (shouldStart && (input.waitForResultMs ?? 0) > 0) {

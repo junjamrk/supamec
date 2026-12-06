@@ -82,6 +82,10 @@ const learningDecisionSchema = z.object({
 const chiefAskSchema = z.object({
   question: z.string().trim().min(1).max(4000),
   sensitivity: z.enum(['normal', 'l4', 'unknown']).optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
+  request_id: z.string().trim().min(1).max(160).optional(),
+  sessionId: z.string().trim().min(1).max(160).optional(),
+  session_id: z.string().trim().min(1).max(160).optional(),
   maxTurns: z.number().int().min(1).max(16).optional(),
   timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
   maxTotalTokens: z.number().int().min(1_000).max(200_000).optional(),
@@ -756,10 +760,12 @@ export async function handleSuperAgentRoute(
           maxTurns: parsed.data.max_turns ?? parsed.data.maxTurns,
           postResultToBoard: parsed.data.post_result_to_board ?? parsed.data.postResultToBoard,
           skipCanaryProbe: parsed.data.skip_canary_probe ?? parsed.data.skipCanaryProbe,
+          requestId: parsed.data.request_id ?? parsed.data.requestId ?? headerValue(req.headers['idempotency-key']),
         })
         respond(res, 200, {
           session: spawned.sessions[0] ?? null,
           sessions: spawned.sessions,
+          ...(spawned.deduplicated ? { deduplicated: true } : {}),
         })
         return true
       }
@@ -828,6 +834,19 @@ export async function handleSuperAgentRoute(
         return true
       }
 
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'resume') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existingSess = deps.harness.store.getSession(path[4])
+        const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
+        if (!existingSess || !parentRun || parentRun.owner !== owner) {
+          respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        const session = await deps.harness.resumeSession(existingSess.sessionId)
+        respond(res, 200, { ok: true, session })
+        return true
+      }
+
       respond(res, 404, { error: 'Not found' })
       return true
     }
@@ -878,11 +897,15 @@ export async function handleSuperAgentRoute(
         const parsed = chiefAskSchema.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid Chief ask payload')
         const prov = resolveRequestProvenance(req, parsed.data.provenance)
+        const requestId = parsed.data.requestId ?? parsed.data.request_id ?? headerValue(req.headers['idempotency-key'])
+        const sessionId = parsed.data.sessionId ?? parsed.data.session_id
         const answer = await deps.chief.ask(
           {
             question: parsed.data.question,
             history: parsed.data.history,
             sensitivity: parsed.data.sensitivity,
+            ...(requestId ? { requestId } : {}),
+            ...(sessionId ? { sessionId } : {}),
             limits: {
               ...(parsed.data.maxTurns !== undefined ? { maxTurns: parsed.data.maxTurns } : {}),
               ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),

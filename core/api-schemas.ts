@@ -235,6 +235,8 @@ export const harnessAddAgentRequest = z.object({
   postResultToBoard: z.boolean().optional(),
   skip_canary_probe: z.boolean().optional(),
   skipCanaryProbe: z.boolean().optional(),
+  request_id: z.string().trim().min(1).max(160).optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
 }).strict().refine(
   v => Boolean((v.spec_id ?? v.specId) || (v.runtime_id ?? v.runtimeId)),
   { message: 'spec_id or runtime_id is required' },
