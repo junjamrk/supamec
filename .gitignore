@@ -1,4 +1,6 @@
 node_modules/
+/dist/
+clients/pachat-lark/dist/
 engine/dist/
 mac/.build/
 mac/.swiftpm/

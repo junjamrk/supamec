@@ -1,4 +1,39 @@
-# AIU-SPY 3.0 · Personal SuperAgent
+# AIU-SPY · Personal SuperAgent v2 Monorepo
+
+本仓库已整合为自包含 Monorepo，同时包含 **Node.js Core v2 守护进程** 与 **纯 SwiftUI macOS 原生应用 `Pachat Core.app`**（零 WebKit，无需外部 Pachat `0.4.0` 源码路径或手工打补丁）。
+
+v2 架构设计见 [docs/architecture-personal-agent-v2.md](docs/architecture-personal-agent-v2.md)，净室血统说明见 [docs/lineage.md](docs/lineage.md)。
+
+## Monorepo 目录结构
+
+| 目录 | 角色 | 技术栈 |
+|---|---|---|
+| `core/` | SuperAgent Core v2 后端（`ChiefAgent`、durable `HarnessAgentLoop`、4 状态 `HarnessEngine`、`DualBrainKB`、`DreamEngine`、飞书 `larkx` / `lark-cli`、`OutboundGate`、本地 MCP、loopback HTTP API） | Node.js `>= 24` / TypeScript + `core/knowledge/nl-embed.swift` |
+| `clients/pachat-lark/` | 原生 macOS 客户端（`PachatClient` 静态库、`PachatCore` 完整宿主 App、`PachatLark` 轻量提醒窗、`Resources/` 原生图标与字体、`scripts/build-app.sh`） | Swift 5.9 / SwiftUI / AppKit |
+| `scripts/dev-desktop.sh` | 一键联调脚本（按需构建 `dist/Pachat Core.app`、拉起 `core/main.ts` 并注入 `AIU_CORE_TOKEN`） | Bash |
+| `dist/` | 本地构建产物目录（`Pachat Core.app`，已加入 `.gitignore`） | macOS `.app` |
+| `engine/`、`mac/`、`ear/`、`web/`、`web-src/` | 历史 v1 目录（保留兼容，v2 主链路不依赖） | Legacy |
+
+## v2 快速启动
+
+```bash
+# 1. 安装 Node 依赖
+npm ci
+
+# 2. 一键启动 Core v2（默认 --observe-only, 127.0.0.1:8766）并打开原生 Pachat Core.app
+npm run dev:desktop
+
+# 3. 单独构建签名后的原生 macOS 应用（输出 dist/Pachat Core.app）
+npm run app:build           # debug 快速增量构建
+npm run app:build:release   # release 优化构建
+
+# 4. 运行 v2 全量校验（TypeScript 类型检查 + Core 单测 + Swift 原生单测 + .app 打包签名）
+npm run v2:check
+```
+
+---
+
+## 历史 v1 说明
 
 > **个人数字分身 SuperAgent**：飞书、Meego、Codebase 等全平台感官退居幕后，台前只呈现「你与分身的事项/项目/会议/研发 Sessions」。外部有人找你时，分身先查证并处理一遍——简单确定且无风险的事直接替你办掉并向主线汇报；复杂敏感事项自动归流到对应项目 Session，用万物可点的 `A2UI` 实体胶囊与一键动作按钮等你点一下放行。
 
