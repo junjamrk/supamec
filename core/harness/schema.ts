@@ -1,0 +1,550 @@
+import { immutableSet } from '../sdk/collections.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import { sendModes, type SendMode } from '../domain.ts'
+import type { RuntimeSensitivity } from '../runtime/types.ts'
+import {
+  AGENT_SPEC_V4_COLUMNS,
+  AGENT_SPEC_V5_COLUMNS,
+  DURABLE_AGENT_LOOP_SQL,
+  durableAgentLoopMigration,
+  durableRequestBootEpochMigration,
+  DYNAMIC_HARNESS_SQL,
+  dynamicHarnessMigration,
+  ensureAgentSpecsSchema as ensureAgentSpecsSchemaMigration,
+  ensureDurableAgentLoopSchema as ensureDurableAgentLoopSchemaMigration,
+  ensureDynamicHarnessSchema as ensureDynamicHarnessSchemaMigration,
+  ensureHarnessV3Schema as ensureHarnessV3SchemaMigration,
+  ensureHarnessV4Schema as ensureHarnessV4SchemaMigration,
+  HARNESS_V3_FIXES_SQL,
+  harnessV3FixesMigration,
+  SESSIONS_V4_TABLE_SQL,
+} from '../storage/migrations/index.ts'
+import {
+  AGENT_EFFORTS,
+  PROVIDER_CEILINGS,
+  SANDBOX_TIERS,
+  WORKSPACE_MODES as WORKSPACE_MODES_V4,
+  agentEffortSchema,
+  agentSpecBudgetSchema,
+  agentSpecEgressSchema,
+  agentSpecSchema,
+  providerCeilingSchema,
+  sandboxTierSchema,
+  workspaceModeSchema as workspaceModeV4Schema,
+  type AgentEffort,
+  type AgentSpec as AgentSpecV4,
+  type AgentSpecBudget,
+  type AgentSpecEgress,
+  type ProviderCeiling,
+  type SandboxTier,
+  type WorkspaceMode as WorkspaceModeV4,
+} from './agent-spec.ts'
+
+export {
+  AGENT_EFFORTS,
+  PROVIDER_CEILINGS,
+  SANDBOX_TIERS,
+  WORKSPACE_MODES_V4,
+  agentEffortSchema,
+  agentSpecBudgetSchema,
+  agentSpecEgressSchema,
+  agentSpecSchema,
+  providerCeilingSchema,
+  sandboxTierSchema,
+  workspaceModeV4Schema,
+  type AgentEffort,
+  type AgentSpecV4,
+  type AgentSpecBudget,
+  type AgentSpecEgress,
+  type ProviderCeiling,
+  type SandboxTier,
+  type WorkspaceModeV4,
+}
+
+export const WORKSPACE_MODES = ['inherit', 'worktree', 'microvm', 'remote'] as const
+export type WorkspaceMode = (typeof WORKSPACE_MODES)[number]
+export const workspaceModeSchema = z.enum(WORKSPACE_MODES)
+export type AgentSpec = AgentSpecV4
+
+/**
+ * Exact 4 states for runs and sessions (`running | waiting | blocked | stopped`).
+ */
+export const HARNESS_STATES = ['running', 'waiting', 'blocked', 'stopped'] as const
+export type HarnessState = (typeof HARNESS_STATES)[number]
+export const harnessStateSchema = z.enum(HARNESS_STATES)
+
+export const TASK_STATUSES = ['open', 'claimed', 'ready_for_verification', 'done', 'blocked', 'cancelled'] as const
+export type TaskStatus = (typeof TASK_STATUSES)[number]
+export const taskStatusSchema = z.enum(TASK_STATUSES)
+
+export const TRUST_TAGS = [
+  'owner_verified',
+  'agent_dreamed',
+  'third_party_untrusted',
+  'repo_declared',
+] as const
+export type HarnessTrustTag = (typeof TRUST_TAGS)[number]
+export const trustTagSchema = z.enum(TRUST_TAGS)
+
+export const SPAWN_MODES = ['single', 'n', 'tasks', 'fork'] as const
+export type SpawnMode = (typeof SPAWN_MODES)[number]
+export const spawnModeSchema = z.enum(SPAWN_MODES)
+
+export const WORKFLOW_MODES = ['parallel', 'pipeline'] as const
+export type WorkflowMode = (typeof WORKFLOW_MODES)[number]
+export const workflowModeSchema = z.enum(WORKFLOW_MODES)
+
+export const WRITE_GATE_KINDS = [
+  'third_party_rule_instruction',
+  'soul_or_send_policy',
+  'privilege_escalation',
+] as const
+export type HardWriteGateKind = (typeof WRITE_GATE_KINDS)[number]
+export const hardWriteGateKindSchema = z.enum(WRITE_GATE_KINDS)
+
+export const SPAWN_SOURCES = ['agent', 'owner_ui', 'system'] as const
+export type SpawnSource = (typeof SPAWN_SOURCES)[number]
+export const spawnSourceSchema = z.enum(SPAWN_SOURCES)
+
+export const ABORT_INTENTS = ['interrupt', 'kill', 'stop_run'] as const
+export type AbortIntent = (typeof ABORT_INTENTS)[number]
+export const abortIntentSchema = z.enum(ABORT_INTENTS)
+
+export const FORK_MODES = ['native', 'transcript_clone', 'summary_snapshot'] as const
+export type ForkMode = (typeof FORK_MODES)[number]
+export const forkModeSchema = z.enum(FORK_MODES)
+
+export const SESSION_KINDS = ['chief', 'coordinator', 'worker', 'helper'] as const
+export type SessionKind = (typeof SESSION_KINDS)[number]
+export const sessionKindSchema = z.enum(SESSION_KINDS)
+
+export const DIFF_NOTE_STATUSES = ['pending', 'sent', 'resolved'] as const
+export type DiffNoteStatus = (typeof DIFF_NOTE_STATUSES)[number]
+export const diffNoteStatusSchema = z.enum(DIFF_NOTE_STATUSES)
+
+export const EXTERNAL_CLI_RUNTIMES: ReadonlySet<string> = immutableSet([
+  'codex',
+  'claude',
+  'opencode',
+  'acp',
+  'pty',
+  'microvm',
+])
+
+export const INTERNAL_RUNTIMES: ReadonlySet<string> = immutableSet([
+  'internal',
+  'local',
+  'chief',
+  'harness',
+  'pi-agent-core',
+])
+
+export const SENSITIVITY_RANK: Readonly<Record<RuntimeSensitivity, number>> = {
+  normal: 0,
+  unknown: 1,
+  l4: 2,
+}
+
+export const SEND_MODE_RANK: Readonly<Record<SendMode, number>> = {
+  strict: 0,
+  default: 1,
+  'auto-60s': 2,
+  'auto-silent': 3,
+}
+
+export const SANDBOX_PRIVILEGE_RANK: Readonly<Record<SandboxTier, number>> = {
+  seatbelt_ro: 0,
+  seatbelt_egress: 1,
+  microvm: 2,
+  srt: 3,
+  seatbelt_rw: 4,
+  ssh_remote: 5,
+}
+
+export function extractCanonicalRuntimeId(runtimeId: string): string {
+  const normalized = runtimeId.trim().toLowerCase()
+  if (!normalized) return ''
+  const colonIdx = normalized.indexOf(':')
+  if (colonIdx > 0 && colonIdx < normalized.length - 1) {
+    const head = normalized.slice(0, colonIdx)
+    const tail = normalized.slice(colonIdx + 1)
+    if (EXTERNAL_CLI_RUNTIMES.has(head)) {
+      return head
+    }
+    return extractCanonicalRuntimeId(tail)
+  }
+  for (const ext of EXTERNAL_CLI_RUNTIMES) {
+    if (normalized === ext || normalized.startsWith(`${ext}-`)) {
+      return ext
+    }
+  }
+  return normalized
+}
+
+export function isExternalCliRuntime(runtimeId: string): boolean {
+  return EXTERNAL_CLI_RUNTIMES.has(extractCanonicalRuntimeId(runtimeId))
+}
+
+export function maxSensitivityLevel(a: RuntimeSensitivity, b: RuntimeSensitivity): RuntimeSensitivity {
+  return SENSITIVITY_RANK[a] >= SENSITIVITY_RANK[b] ? a : b
+}
+
+export function isSensitivityPermitted(
+  required: RuntimeSensitivity,
+  ceiling: RuntimeSensitivity,
+): boolean {
+  return SENSITIVITY_RANK[required] <= SENSITIVITY_RANK[ceiling]
+}
+
+export function normalizeTaintTags(tags: readonly string[] | undefined): string[] {
+  const out = new Set<string>()
+  if (!tags) return []
+  for (const raw of tags) {
+    const trimmed = raw.trim()
+    if (trimmed.length > 0) {
+      out.add(trimmed)
+    }
+  }
+  return [...out].sort()
+}
+
+export function mergeTaintTags(
+  existing: readonly string[],
+  incoming: readonly string[],
+): string[] {
+  return normalizeTaintTags([...existing, ...incoming])
+}
+
+export function sensitivityFromTaintTags(
+  taintTags: readonly string[],
+  floor: RuntimeSensitivity = 'normal',
+): RuntimeSensitivity {
+  let effective: RuntimeSensitivity = floor
+  for (const tag of taintTags) {
+    const lower = tag.toLowerCase()
+    if (
+      lower === 'l4' ||
+      lower === 'sensitivity:l4' ||
+      lower.startsWith('l4:') ||
+      lower.includes(':l4') ||
+      lower.includes('private-brain')
+    ) {
+      return 'l4'
+    }
+    if (lower === 'unknown' || lower === 'sensitivity:unknown' || lower.startsWith('unknown:')) {
+      effective = maxSensitivityLevel(effective, 'unknown')
+    }
+  }
+  return effective
+}
+
+export function isFirstPartyModelPrefix(model: string, prefixes: readonly string[] = []): boolean {
+  const lowerModel = model.trim().toLowerCase()
+  if (
+    lowerModel.startsWith('aiu-gateway/') ||
+    lowerModel.startsWith('aiu/') ||
+    lowerModel.startsWith('internal/') ||
+    lowerModel.startsWith('local/') ||
+    lowerModel.startsWith('first-party/')
+  ) {
+    return true
+  }
+  return prefixes.some(raw => {
+    const prefix = raw.trim().toLowerCase()
+    return Boolean(prefix) && lowerModel.startsWith(prefix)
+  })
+}
+
+export function resolveProviderSensitivityCeiling(
+  model: string,
+  runtimeId: string,
+  explicitCeiling?: ProviderCeiling,
+  firstPartyPrefixes: readonly string[] = [],
+): ProviderCeiling {
+  const canonicalRuntime = extractCanonicalRuntimeId(runtimeId)
+  const isExternalRuntime = isExternalCliRuntime(runtimeId)
+  const lowerModel = model.trim().toLowerCase()
+
+  const isFirstPartyModel = isFirstPartyModelPrefix(lowerModel, firstPartyPrefixes)
+
+  const isClearlyExternalModel =
+    lowerModel.startsWith('openai/') ||
+    lowerModel.startsWith('anthropic/') ||
+    lowerModel.startsWith('openrouter/') ||
+    lowerModel.startsWith('external/') ||
+    lowerModel.startsWith('gpt-') ||
+    lowerModel.startsWith('o1-') ||
+    lowerModel.startsWith('o3-') ||
+    lowerModel.startsWith('claude-') ||
+    lowerModel.startsWith('codex-') ||
+    lowerModel.startsWith('gemini-')
+
+  let inferredModelCeiling: ProviderCeiling = isFirstPartyModel
+    ? 'l4'
+    : isClearlyExternalModel
+      ? 'normal'
+      : INTERNAL_RUNTIMES.has(canonicalRuntime) && (!lowerModel || lowerModel === 'default')
+        ? 'l4'
+        : 'normal'
+
+  if (explicitCeiling !== undefined) {
+    if (isExternalRuntime && explicitCeiling === 'l4') {
+      // External CLIs never receive L4 data.
+      inferredModelCeiling = 'unknown'
+    } else if (isClearlyExternalModel && explicitCeiling === 'l4') {
+      inferredModelCeiling = 'normal'
+    } else {
+      inferredModelCeiling = explicitCeiling
+    }
+  }
+
+  if (isExternalRuntime && inferredModelCeiling === 'l4') {
+    return 'unknown'
+  }
+  if (isExternalRuntime && !explicitCeiling) {
+    return 'normal'
+  }
+  return inferredModelCeiling
+}
+
+export function clampChildSendMode(
+  requested: SendMode | undefined,
+  parentSendMode: SendMode,
+  source: SpawnSource,
+): SendMode {
+  if (requested === 'auto-60s') {
+    throw new Error("SendMode 'auto-60s' is globally disallowed")
+  }
+  if (source === 'owner_ui') {
+    return requested ?? parentSendMode
+  }
+  // I4: children NEVER inherit auto-* and are clamped <= 'default'
+  const baseMode = requested ?? parentSendMode
+  if (baseMode === 'strict' || parentSendMode === 'strict') {
+    return 'strict'
+  }
+  return 'default'
+}
+
+export const harnessRunSchema = z.object({
+  runId: z.string().min(1),
+  owner: z.string().min(1),
+  title: z.string().min(1),
+  goal: z.string(),
+  state: harnessStateSchema,
+  originStream: z.string().nullable(),
+  originRef: z.string().nullable(),
+  maxDepth: z.number().int().min(0),
+  maxChildren: z.number().int().min(1),
+  outboxFrozen: z.boolean(),
+  blockedReason: z.string().nullable(),
+  budgetTokens: z.number().int().min(0),
+  usedTokens: z.number().int().min(0),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  stoppedAt: z.number().int().nullable(),
+})
+export type HarnessRun = z.infer<typeof harnessRunSchema>
+
+export const harnessSessionSchema = z.object({
+  sessionId: z.string().min(1),
+  runId: z.string().min(1),
+  parentSessionId: z.string().nullable(),
+  depth: z.number().int().min(0),
+  agentSpecId: z.string().nullable(),
+  kind: sessionKindSchema.optional(),
+  runtimeId: z.string().min(1),
+  model: z.string(),
+  providerCeiling: providerCeilingSchema,
+  role: z.string().min(1),
+  workspaceMode: workspaceModeSchema,
+  cwd: z.string().min(1),
+  worktreePath: z.string().nullable(),
+  sandboxTier: sandboxTierSchema,
+  nativeSessionId: z.string().nullable(),
+  bootEpoch: z.string().min(1),
+  pid: z.number().int().nullable(),
+  pgid: z.number().int().nullable(),
+  taintTags: z.array(z.string()),
+  maxSensitivity: providerCeilingSchema,
+  sendMode: z.enum(sendModes),
+  budgetTokens: z.number().int().min(0),
+  usedTokens: z.number().int().min(0),
+  turns: z.number().int().min(0).optional(),
+  inputTokens: z.number().int().min(0).optional(),
+  cachedInputTokens: z.number().int().min(0).optional(),
+  outputTokens: z.number().int().min(0).optional(),
+  costUsd: z.number().min(0).optional(),
+  state: harnessStateSchema,
+  blockedReason: z.string().nullable(),
+  stopRequestedAt: z.number().int().nullable(),
+  exitCode: z.number().int().nullable(),
+  summary: z.string().nullable(),
+  abortIntent: abortIntentSchema.nullable().optional(),
+  hasLiveExec: z.boolean().optional(),
+  desiredModel: z.string().nullable().optional(),
+  appliedModel: z.string().nullable().optional(),
+  desiredPermission: z.string().nullable().optional(),
+  appliedPermission: z.string().nullable().optional(),
+  appliedEvidence: z.string().nullable().optional(),
+  forkMode: forkModeSchema.nullable().optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+})
+export type HarnessSession = z.infer<typeof harnessSessionSchema>
+
+export const harnessEventSchema = z.object({
+  seq: z.number().int().positive(),
+  runId: z.string().min(1),
+  sessionId: z.string().nullable(),
+  kind: z.string().min(1),
+  taintTags: z.array(z.string()),
+  payload: z.unknown(),
+  artifactSha256: z.string().nullable(),
+  createdAt: z.number().int(),
+})
+export type HarnessEvent = z.infer<typeof harnessEventSchema>
+
+export const boardMessageSchema = z.object({
+  msgId: z.string().min(1),
+  runId: z.string().min(1),
+  fromSessionId: z.string().min(1),
+  toSessionId: z.string().nullable(),
+  topic: z.string().min(1),
+  body: z.string(),
+  trustTag: trustTagSchema,
+  taintTags: z.array(z.string()),
+  deliveredAt: z.number().int().nullable(),
+  ackedAt: z.number().int().nullable(),
+  createdAt: z.number().int(),
+})
+export type BoardMessage = z.infer<typeof boardMessageSchema>
+
+export const sharedTaskSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string(),
+  requiredRole: z.string().nullable(),
+  dependsOn: z.array(z.string()),
+  status: taskStatusSchema,
+  claimedBySessionId: z.string().nullable(),
+  version: z.number().int().min(1),
+  resultSummary: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+})
+export type SharedTask = z.infer<typeof sharedTaskSchema>
+
+export const boardMessageAckSchema = z.object({
+  msgId: z.string().min(1),
+  sessionId: z.string().min(1),
+  ackedAt: z.number().int(),
+})
+export type BoardMessageAck = z.infer<typeof boardMessageAckSchema>
+
+export const diffNoteSchema = z.object({
+  noteId: z.string().min(1),
+  runId: z.string().min(1),
+  sessionId: z.string().min(1),
+  worktreeId: z.string().min(1),
+  filePath: z.string().min(1),
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+  body: z.string(),
+  diffIdentity: z.string().min(1),
+  status: diffNoteStatusSchema,
+  createdAt: z.number().int(),
+  sentAt: z.number().int().nullable(),
+})
+export type DiffNote = z.infer<typeof diffNoteSchema>
+
+export {
+  DYNAMIC_HARNESS_SQL,
+  dynamicHarnessMigration,
+}
+
+export const toolReplayPolicies = ['safe', 'unsafe'] as const
+export type ToolReplayPolicy = (typeof toolReplayPolicies)[number]
+
+export interface DurableTranscriptToolCall {
+  callId: string
+  name: string
+  argumentsJson: string
+}
+
+export interface DurableTranscriptMessage {
+  sessionId: string
+  seq: number
+  role: 'user' | 'assistant' | 'tool'
+  content: string
+  toolCalls?: DurableTranscriptToolCall[]
+  toolCallId?: string
+  toolName?: string
+  isError?: boolean
+  createdAt: number
+}
+
+export type DurableToolStatus = 'pending' | 'completed' | 'error' | 'interrupted'
+
+export interface DurableToolCheckpoint {
+  sessionId: string
+  toolCallId: string
+  toolName: string
+  argsJson: string
+  replayPolicy: ToolReplayPolicy
+  status: DurableToolStatus
+  resultJson: string | null
+  errorMessage: string | null
+  startedAt: number
+  finishedAt: number | null
+}
+
+export type DurableRequestScope = 'chief_ask' | 'harness_spawn'
+export type DurableRequestStatus = 'in_flight' | 'completed' | 'failed'
+
+export interface DurableRequestRecord {
+  owner: string
+  scope: DurableRequestScope
+  requestId: string
+  status: DurableRequestStatus
+  bootEpoch: string | null
+  sessionId: string | null
+  runId: string | null
+  responseJson: string | null
+  errorMessage: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export {
+  AGENT_SPEC_V4_COLUMNS,
+  AGENT_SPEC_V5_COLUMNS,
+  DURABLE_AGENT_LOOP_SQL,
+  durableAgentLoopMigration,
+  durableRequestBootEpochMigration,
+  HARNESS_V3_FIXES_SQL,
+  harnessV3FixesMigration,
+  SESSIONS_V4_TABLE_SQL,
+}
+
+export function ensureHarnessV3Schema(db: DatabaseSync | { exec(sql: string): unknown }): void {
+  ensureHarnessV3SchemaMigration(db)
+}
+
+export function ensureDurableAgentLoopSchema(db: { exec(sql: string): unknown }): void {
+  ensureDurableAgentLoopSchemaMigration(db)
+}
+
+export function ensureDynamicHarnessSchema(db: DatabaseSync | { exec(sql: string): unknown }): void {
+  ensureDynamicHarnessSchemaMigration(db)
+}
+
+export function ensureAgentSpecsSchema(db: DatabaseSync | { exec(sql: string): unknown }): void {
+  ensureAgentSpecsSchemaMigration(db)
+}
+
+export function ensureHarnessV4Schema(db: DatabaseSync | { exec(sql: string): unknown }): void {
+  ensureHarnessV4SchemaMigration(db)
+}

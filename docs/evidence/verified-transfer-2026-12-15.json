@@ -1,0 +1,307 @@
+{
+  "date": "2026-12-15",
+  "model": "gguf:626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+  "node": "v24.15.0",
+  "temperature": 0,
+  "seed": 42,
+  "arms": ["cold","recent","nearest","transfer"],
+  "runtime": "llama-cpp-python 0.3.38",
+  "workspaceBase": "e8601ea",
+  "generatedAndRechecked": 300,
+  "key": "Per-case arrays follow arms. 1 = full pass, 0 = failure. recovered/regressed compare transfer to that row. Bound is rescored on the same cases, never an extra independent trial. Prefix scores use the cold model answer as fallback. App arms are separate.",
+  "traceDigests": {
+    "main": {"trace.jsonl":"21e4e6d85d6c29c7ee35f958b30177c970f8acf4e50211337476aa555f61043c","outcomes.jsonl":"b6dab764af2510f1ff5609fc3fd112cbef4073d438bbeb9eb2b5d6fc5b043305","scores.json":"509a87e5c7144a02f43f449fb32bff826721852def08497b190909a4bb33b50d"},
+    "extended": {"trace.jsonl":"7a566f5719e8e16f9c51821fef081cfceaa508010c7e30c57352cdb779c4dac4","outcomes.jsonl":"4c5585d4670f189676988b77d4e089c5d48846afd9617a877cecfdb5de0311d7","scores.json":"1e036bbb6af7843527d7dd4a1c9f4647feab6935b8f14d4b8d381bdbeae44096"}
+  },
+  "controls": {
+    "imports": [{"files":7,"compiler":7,"index":3},{"files":42,"compiler":42,"index":41}],
+    "actual": {"nearest":10,"transfer":10},
+    "assignments": 1680,
+    "distribution": {"nearest":{"4":360,"5":360,"6":330,"7":360,"8":120,"9":120,"10":30},"transfer":{"4":1566,"5":18,"6":92,"7":1,"8":1,"9":1,"10":1}}
+  },
+  "recheckSourceSha256": {
+    "scripts/transfer/run.mjs": "804cb860b80c40bb1caad880e2e69253b2ae0c71eb092c124bf06993234e9ab8",
+    "scripts/transfer/controls.mjs": "cc6ae24f4e72963108aa44b51ff0ef7364759d547a3a7029c68e6a8ac7369f20",
+    "scripts/transfer/agenda.mjs": "65e2cb0521254b4f845e7ba638586dc055ebfbcc3e6f56101deb8128f2658203",
+    "scripts/transfer/code.mjs": "6e5b2238e3b7dacbd4914ea3db2196dcd3b0fde716fb58f7703e8f6bf03a498e",
+    "scripts/transfer/migration.mjs": "270ba10430d87a44ba2735aea865669c05138964d3d6f7e56c83440e87bc61c1",
+    "scripts/local-workflows-smoke.mjs": "0fafba18c109479c2f494de7cafca3f4beaf9b271171a8ee3499a5c412cc171d",
+    "core/knowledge/evolution/transfer.ts": "fdc57d875391db94711c2dc233dad8ce1bbcf26c857f4f11c01fbd506f6a5bc4",
+    "core/storage/observations.ts": "af8f560b3cb2426b1778f975d1604a7957f9829dca128e0c607b55fc91bbe1a3",
+    "packs/local-workflows/ci.ts": "6c61fd8b72d433cceec78706c095c3a67803b0f38fb25c937681d4e987aedf8b",
+    "packs/local-workflows/commitments.ts": "e5ac5bd5d96c45ce3e9c3e9999ff807f154a28660eb46cde5016e343c574298e",
+    "packs/local-workflows/index.ts": "190d35708e6b71952f1b410bb1a517479d0080b0514d215215070fb8749e1efe"
+  },
+  "domains": {
+    "agenda": {
+      "planDigest": "1c8ea68e83e4118d2d9d17a4d950a1ced0f0f20d29296605034e625e74d745a9",
+      "hashes": {
+        "run.mjs": "b96f52aa62226220972a85aa0d59b239636659a61bc9107477df02156943e0be",
+        "agenda.mjs": "e49d70ea0a71fd9a064006cdc821e4ba7fa86e5b4db291273de0a9c4d06e48f3",
+        "agenda.txt": "e709f9cbd6e94ec2b1f7f4c9a51a544d7a001aae95d796efd610b139627efc92",
+        "../local-gguf.mjs": "2074eda091c778a48604e73ef0900faf4c5793ad616f730d2bc9f8f841951545",
+        "../../core/tools/eval/local-gguf.py": "0cd1460b6e6e55c5709a504f4e55b9fbee24db68cdcad42a54f2d81db6b1afa2",
+        "../../core/knowledge/evolution/transfer.ts": "65d2eff28418814b5def9ca71adcb3cbe86ad93a57eca4ac012a826655f3cdcd"
+      },
+      "history": ["agenda-20240203-01","agenda-20240203-02","agenda-20240204-03","agenda-20240204-04","agenda-20250201-05","agenda-20250201-06","agenda-20250201-07","agenda-20250202-08","agenda-20250202-09"],
+      "scores": [
+        {"policy":"prompt","arm":"cold","passed":0,"total":10,"recovered":[],"regressed":[],"tokens":7243},
+        {"policy":"prompt","arm":"recent","passed":1,"total":10,"recovered":[],"regressed":["agenda-20260131-13"],"tokens":7640},
+        {"policy":"prompt","arm":"nearest","passed":1,"total":10,"recovered":[],"regressed":["agenda-20260131-13"],"tokens":7652},
+        {"policy":"prompt","arm":"transfer","passed":0,"total":10,"recovered":[],"regressed":[],"tokens":7570}
+      ],
+      "cases": [
+        {"id":"agenda-20260131-10","passed":[0,0,0,0],"sources":["agenda-20250202-09","agenda-20250201-06","agenda-20240204-03"],"keys":["trip"]},
+        {"id":"agenda-20260131-11","passed":[0,0,0,0],"sources":["agenda-20250201-07","agenda-20250201-05","agenda-20240203-02"],"keys":["company"]},
+        {"id":"agenda-20260131-12","passed":[0,0,0,0],"sources":["agenda-20250202-08","agenda-20240204-04","agenda-20240203-01"],"keys":["company","trip"]},
+        {"id":"agenda-20260131-13","passed":[0,1,1,0],"sources":[],"keys":[]},
+        {"id":"agenda-20260131-14","passed":[0,0,0,0],"sources":["agenda-20250202-09","agenda-20250201-06","agenda-20240204-03"],"keys":["trip"]},
+        {"id":"agenda-20260201-15","passed":[0,0,0,0],"sources":["agenda-20250202-08","agenda-20240204-04","agenda-20240203-01"],"keys":["company","trip"]},
+        {"id":"agenda-20260201-16","passed":[0,0,0,0],"sources":[],"keys":[]},
+        {"id":"agenda-20260201-17","passed":[0,0,0,0],"sources":["agenda-20250202-09","agenda-20250201-06","agenda-20240204-03"],"keys":["trip"]},
+        {"id":"agenda-20260201-18","passed":[0,0,0,0],"sources":["agenda-20250201-07","agenda-20250201-05","agenda-20240203-02"],"keys":["company"]},
+        {"id":"agenda-20260201-19","passed":[0,0,0,0],"sources":["agenda-20250201-07","agenda-20250201-05","agenda-20240203-02"],"keys":["company"]}
+      ],
+      "feasible": [6,7,7,6]
+    },
+    "code": {
+      "planDigest": "77bc4d1ceb823eaee8d77ff720aca6191ac31dd23a5a1654bc4f9e2afd7430d0",
+      "hashes": {
+        "run.mjs": "b96f52aa62226220972a85aa0d59b239636659a61bc9107477df02156943e0be",
+        "code.mjs": "6e5b2238e3b7dacbd4914ea3db2196dcd3b0fde716fb58f7703e8f6bf03a498e",
+        "../local-gguf.mjs": "2074eda091c778a48604e73ef0900faf4c5793ad616f730d2bc9f8f841951545",
+        "../../core/tools/eval/local-gguf.py": "0cd1460b6e6e55c5709a504f4e55b9fbee24db68cdcad42a54f2d81db6b1afa2",
+        "../../core/knowledge/evolution/transfer.ts": "65d2eff28418814b5def9ca71adcb3cbe86ad93a57eca4ac012a826655f3cdcd"
+      },
+      "history": ["code-headerTemplateFor","code-isAtOrBeforeCursor","code-isSubstantiveMinutesText","code-hasJunitXmlFailure","code-stripTrailingTiming","code-readCard"],
+      "scores": [
+        {"policy":"prompt","arm":"cold","passed":0,"total":6,"recovered":[],"regressed":[],"tokens":2177},
+        {"policy":"prompt","arm":"recent","passed":0,"total":6,"recovered":[],"regressed":[],"tokens":2589},
+        {"policy":"prompt","arm":"nearest","passed":0,"total":6,"recovered":[],"regressed":[],"tokens":2484},
+        {"policy":"prompt","arm":"transfer","passed":0,"total":6,"recovered":[],"regressed":[],"tokens":2375}
+      ],
+      "cases": [
+        {"id":"code-resolveClaimPredicateSpec","passed":[0,0,0,0],"sources":["code-readCard","code-isAtOrBeforeCursor","code-headerTemplateFor"],"keys":["input"],"assertions":[0,0,0,0]},
+        {"id":"code-extractWikilinksFromText","passed":[0,0,0,0],"sources":["code-stripTrailingTiming","code-hasJunitXmlFailure","code-isSubstantiveMinutesText"],"keys":["input"],"assertions":[0,0,0,0]},
+        {"id":"code-cosineSimilarity","passed":[0,0,0,0],"sources":[],"keys":[],"assertions":[0,0,0,0]},
+        {"id":"code-computeReliabilityMultiplier","passed":[0,0,0,0],"sources":[],"keys":[],"assertions":[0,0,0,0]},
+        {"id":"code-stripSequentialLineNumberPrefixes","passed":[0,0,0,0],"sources":["code-stripTrailingTiming","code-hasJunitXmlFailure","code-isSubstantiveMinutesText"],"keys":["input"],"assertions":[0,0,0,0]},
+        {"id":"code-normalizeAppliedRules","passed":[0,0,0,0],"sources":["code-readCard","code-isAtOrBeforeCursor","code-headerTemplateFor"],"keys":["input"],"assertions":[2,1,1,1]}
+      ],
+      "assertions": [2,1,1,1]
+    },
+    "planner": {
+      "planDigest": "a29844cd0ec67467e423e95a2d524da500086a321ed9863d013bd98937697896",
+      "hashes": {
+        "run.mjs": "2dd9f96349fd0f6469105f18e4c92d87e750e30329fd2bad23662b2f73b52761",
+        "agenda.mjs": "65e2cb0521254b4f845e7ba638586dc055ebfbcc3e6f56101deb8128f2658203",
+        "planner.txt": "02254b12cb0b39eb7d7a61fc09d645ffe8340273016f6a82d53731a531f831b6",
+        "../local-gguf.mjs": "2074eda091c778a48604e73ef0900faf4c5793ad616f730d2bc9f8f841951545",
+        "../../core/tools/eval/local-gguf.py": "0cd1460b6e6e55c5709a504f4e55b9fbee24db68cdcad42a54f2d81db6b1afa2",
+        "../../core/knowledge/evolution/transfer.ts": "65d2eff28418814b5def9ca71adcb3cbe86ad93a57eca4ac012a826655f3cdcd"
+      },
+      "history": ["agenda-20240203-01","agenda-20240203-02","agenda-20240204-03","agenda-20240204-04","agenda-20250201-05","agenda-20250201-06","agenda-20250201-07","agenda-20250202-08","agenda-20250202-09"],
+      "scores": [
+        {"policy":"prompt","arm":"cold","passed":3,"total":10,"recovered":["planner-20260131-02","planner-20260201-08"],"regressed":["planner-20260131-05"],"tokens":2410},
+        {"policy":"prompt","arm":"recent","passed":2,"total":10,"recovered":["planner-20260131-02","planner-20260201-08"],"regressed":[],"tokens":2808},
+        {"policy":"prompt","arm":"nearest","passed":4,"total":10,"recovered":[],"regressed":[],"tokens":2816},
+        {"policy":"prompt","arm":"transfer","passed":4,"total":10,"recovered":[],"regressed":[],"tokens":2736},
+        {"policy":"bound","arm":"cold","passed":4,"total":10,"recovered":["planner-20260131-01","planner-20260131-02","planner-20260131-04","planner-20260201-06","planner-20260201-07","planner-20260201-08"],"regressed":[],"tokens":2410},
+        {"policy":"bound","arm":"recent","passed":6,"total":10,"recovered":["planner-20260131-01","planner-20260131-02","planner-20260201-07","planner-20260201-08"],"regressed":[],"tokens":2808},
+        {"policy":"bound","arm":"nearest","passed":10,"total":10,"recovered":[],"regressed":[],"tokens":2816},
+        {"policy":"bound","arm":"transfer","passed":10,"total":10,"recovered":[],"regressed":[],"tokens":2736}
+      ],
+      "cases": [
+        {"id":"planner-20260131-01","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["agenda-20250201-07","agenda-20250201-05","agenda-20240203-02"],"keys":["company"]},
+        {"id":"planner-20260131-02","passed":[0,0,1,1],"bound":[0,0,1,1],"sources":["agenda-20250202-08","agenda-20240204-04","agenda-20240203-01"],"keys":["company","trip"]},
+        {"id":"planner-20260131-03","passed":[1,1,1,1],"bound":[1,1,1,1],"sources":[],"keys":[]},
+        {"id":"planner-20260131-04","passed":[0,0,0,0],"bound":[0,1,1,1],"sources":["agenda-20250202-09","agenda-20250201-06","agenda-20240204-03"],"keys":["trip"]},
+        {"id":"planner-20260131-05","passed":[1,0,0,0],"bound":[1,1,1,1],"sources":["agenda-20250202-08","agenda-20240204-04","agenda-20240203-01"],"keys":["company","trip"]},
+        {"id":"planner-20260201-06","passed":[0,0,0,0],"bound":[0,1,1,1],"sources":["agenda-20250202-09","agenda-20250201-06","agenda-20240204-03"],"keys":["trip"]},
+        {"id":"planner-20260201-07","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["agenda-20250201-07","agenda-20250201-05","agenda-20240203-02"],"keys":["company"]},
+        {"id":"planner-20260201-08","passed":[0,0,1,1],"bound":[0,0,1,1],"sources":["agenda-20250202-08","agenda-20240204-04","agenda-20240203-01"],"keys":["company","trip"]},
+        {"id":"planner-20260201-09","passed":[0,0,0,0],"bound":[1,1,1,1],"sources":[],"keys":[]},
+        {"id":"planner-20260201-10","passed":[1,1,1,1],"bound":[1,1,1,1],"sources":["agenda-20250202-09","agenda-20250201-06","agenda-20240204-03"],"keys":["trip"]}
+      ],
+      "boundWithFrozenColdFallbackByExamplesPerStrategy": [4,4,4,10],
+      "actionsApplied": [{"attempted":10,"passed":4},{"attempted":10,"passed":6},{"attempted":10,"passed":10},{"attempted":10,"passed":10}],
+      "feasible": [10,10,10,10]
+    },
+    "migration": {
+      "planDigest": "e2d1b5dd89252ee3b7daf4764853544b8139a7a6e629fe1299a3c2c5bf22adbc",
+      "hashes": {
+        "run.mjs": "2dd9f96349fd0f6469105f18e4c92d87e750e30329fd2bad23662b2f73b52761",
+        "migration.mjs": "02f1aea1dcb0a7a1e5938a7977206d47f7eebeb497c1991a5a884c9d824f1859",
+        "../local-gguf.mjs": "2074eda091c778a48604e73ef0900faf4c5793ad616f730d2bc9f8f841951545",
+        "../../core/tools/eval/local-gguf.py": "0cd1460b6e6e55c5709a504f4e55b9fbee24db68cdcad42a54f2d81db6b1afa2",
+        "../../core/knowledge/evolution/transfer.ts": "65d2eff28418814b5def9ca71adcb3cbe86ad93a57eca4ac012a826655f3cdcd"
+      },
+      "history": [
+        "sdk-bytedance-adapters-oncall-types",
+        "sdk-bytedance-tools-recorder-recorded-response",
+        "sdk-bytedance-recognizers-card-handlers",
+        "sdk-bytedance-tools-recorder-capture",
+        "sdk-coding-code-intel-symbol-graph",
+        "sdk-bytedance-tools-eval-eval-synthetic-gold"
+      ],
+      "scores": [
+        {"policy":"prompt","arm":"cold","passed":0,"total":7,"recovered":[],"regressed":[],"tokens":1810},
+        {"policy":"prompt","arm":"recent","passed":0,"total":7,"recovered":[],"regressed":[],"tokens":2289},
+        {"policy":"prompt","arm":"nearest","passed":0,"total":7,"recovered":[],"regressed":[],"tokens":2250},
+        {"policy":"prompt","arm":"transfer","passed":0,"total":7,"recovered":[],"regressed":[],"tokens":2114},
+        {"policy":"bound","arm":"cold","passed":0,"total":7,"recovered":["sdk-personal-ops-index","sdk-bytedance-tools-recorder-record","sdk-bytedance-tools-recorder-codebase","sdk-research-index"],"regressed":[],"tokens":1810},
+        {"policy":"bound","arm":"recent","passed":2,"total":7,"recovered":["sdk-personal-ops-index","sdk-research-index"],"regressed":[],"tokens":2289},
+        {"policy":"bound","arm":"nearest","passed":4,"total":7,"recovered":[],"regressed":[],"tokens":2250},
+        {"policy":"bound","arm":"transfer","passed":4,"total":7,"recovered":[],"regressed":[],"tokens":2114}
+      ],
+      "cases": [
+        {"id":"sdk-personal-ops-index","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-tools-recorder-record","passed":[0,0,0,0],"bound":[0,1,1,1],"sources":["sdk-bytedance-tools-eval-eval-synthetic-gold","sdk-bytedance-tools-recorder-capture","sdk-bytedance-tools-recorder-recorded-response"],"keys":["area"],"compiler":true,"index":false},
+        {"id":"sdk-feishu-connectors-feishu-history","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-tools-recorder-codebase","passed":[0,0,0,0],"bound":[0,1,1,1],"sources":["sdk-bytedance-tools-eval-eval-synthetic-gold","sdk-bytedance-tools-recorder-capture","sdk-bytedance-tools-recorder-recorded-response"],"keys":["area"],"compiler":true,"index":false},
+        {"id":"sdk-research-index","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-feishu-tools-eval-feishu-feed","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":["sdk-bytedance-tools-eval-eval-synthetic-gold","sdk-bytedance-tools-recorder-capture","sdk-bytedance-tools-recorder-recorded-response"],"keys":["area"],"compiler":true,"index":false},
+        {"id":"sdk-dynamic-loader-types","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":false}
+      ],
+      "boundWithFrozenColdFallbackByExamplesPerStrategy": [0,0,0,4],
+      "actionsApplied": [{"attempted":0,"passed":0},{"attempted":2,"passed":2},{"attempted":4,"passed":4},{"attempted":4,"passed":4}],
+      "controls": {"compiler":7,"index":3,"groups":27,"symbols":37,"files":7}
+    },
+    "extended": {
+      "planDigest": "fddd72362df07db593bf8884fb675b2e09a4083315b63fb394a82c32deec38d6",
+      "hashes": {
+        "run.mjs": "332bcdaaad93520ec0ce8b3d7fd38a72223dfe886847b5df285a8fbb2316dd59",
+        "migration.mjs": "270ba10430d87a44ba2735aea865669c05138964d3d6f7e56c83440e87bc61c1",
+        "../local-gguf.mjs": "2074eda091c778a48604e73ef0900faf4c5793ad616f730d2bc9f8f841951545",
+        "../../core/tools/eval/local-gguf.py": "0cd1460b6e6e55c5709a504f4e55b9fbee24db68cdcad42a54f2d81db6b1afa2",
+        "../../core/knowledge/evolution/transfer.ts": "65d2eff28418814b5def9ca71adcb3cbe86ad93a57eca4ac012a826655f3cdcd"
+      },
+      "history": [
+        "sdk-bytedance-adapters-oncall-types",
+        "sdk-bytedance-tools-recorder-recorded-response",
+        "sdk-bytedance-recognizers-card-handlers",
+        "sdk-bytedance-tools-recorder-capture",
+        "sdk-coding-code-intel-symbol-graph",
+        "sdk-bytedance-tools-eval-eval-synthetic-gold"
+      ],
+      "scores": [
+        {"policy":"prompt","arm":"cold","passed":0,"total":42,"recovered":["sdk-bytedance-adapters-keys","sdk-bytedance-adapters-oncall-parse","sdk-bytedance-recognizers-index","sdk-coding-code-patch","sdk-feishu-adapters-keys"],"regressed":[],"tokens":10053},
+        {"policy":"prompt","arm":"recent","passed":6,"total":42,"recovered":["sdk-coding-code-patch"],"regressed":["sdk-feishu-connectors-feishu-cli-normalize","sdk-feishu-connectors-feishu-bundle"],"tokens":12915},
+        {"policy":"prompt","arm":"nearest","passed":5,"total":42,"recovered":["sdk-bytedance-adapters-keys","sdk-bytedance-adapters-oncall-parse"],"regressed":["sdk-feishu-connectors-feishu-cli-normalize","sdk-feishu-connectors-feishu-bundle"],"tokens":12350},
+        {"policy":"prompt","arm":"transfer","passed":5,"total":42,"recovered":[],"regressed":[],"tokens":11542},
+        {"policy":"bound","arm":"cold","passed":0,"total":42,"recovered":["sdk-bytedance-adapters-codebase-mr","sdk-bytedance-adapters-codebase-source","sdk-bytedance-adapters-keys","sdk-bytedance-adapters-oncall-parse","sdk-bytedance-adapters-source-package","sdk-bytedance-adapters-sources-bundle","sdk-bytedance-recognizers-index","sdk-bytedance-recognizers-ops","sdk-bytedance-recognizers-vcs","sdk-coding-code-intel-ast-parser","sdk-coding-code-intel-code-trigram-index","sdk-coding-code-intel-index","sdk-coding-code-ops","sdk-coding-code-patch","sdk-coding-code-paths","sdk-coding-code-tools","sdk-coding-git-forge-sandbox","sdk-coding-git-forge-transports","sdk-coding-git-forge-types","sdk-coding-git-forge","sdk-coding-gitea","sdk-coding-sealed-test-guard","sdk-feishu-adapters-keys","sdk-feishu-adapters-lark-approval","sdk-feishu-recognizers-card-handlers","sdk-feishu-recognizers-index","sdk-github-index","sdk-research-transforms","sdk-templates-webhook-cli"],"regressed":[],"tokens":10053},
+        {"policy":"bound","arm":"recent","passed":6,"total":42,"recovered":["sdk-bytedance-adapters-codebase-mr","sdk-bytedance-adapters-codebase-source","sdk-bytedance-adapters-source-package","sdk-bytedance-adapters-sources-bundle","sdk-bytedance-recognizers-ops","sdk-bytedance-recognizers-vcs","sdk-coding-code-intel-ast-parser","sdk-coding-code-intel-code-trigram-index","sdk-coding-code-intel-index","sdk-coding-code-ops","sdk-coding-code-patch","sdk-coding-code-paths","sdk-coding-code-tools","sdk-coding-git-forge-sandbox","sdk-coding-git-forge-transports","sdk-coding-git-forge-types","sdk-coding-git-forge","sdk-coding-gitea","sdk-coding-sealed-test-guard","sdk-feishu-adapters-lark-approval","sdk-feishu-recognizers-card-handlers","sdk-feishu-recognizers-index","sdk-github-index","sdk-research-transforms","sdk-templates-webhook-cli"],"regressed":["sdk-feishu-connectors-feishu-cli-normalize","sdk-feishu-connectors-feishu-bundle"],"tokens":12915},
+        {"policy":"bound","arm":"nearest","passed":31,"total":42,"recovered":[],"regressed":["sdk-feishu-connectors-feishu-cli-normalize","sdk-feishu-connectors-feishu-bundle"],"tokens":12350},
+        {"policy":"bound","arm":"transfer","passed":29,"total":42,"recovered":[],"regressed":[],"tokens":11542}
+      ],
+      "cases": [
+        {"id":"sdk-bytedance-adapters-codebase-mr","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-adapters-codebase-source","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-adapters-keys","passed":[0,1,0,1],"bound":[0,1,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-adapters-oncall-parse","passed":[0,1,0,1],"bound":[0,1,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-adapters-source-package","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-adapters-sources-bundle","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-recognizers-index","passed":[0,1,1,1],"bound":[0,1,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-recognizers-ops","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-recognizers-vcs","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-bytedance-tools-recorder-commands","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":["sdk-bytedance-tools-eval-eval-synthetic-gold","sdk-bytedance-tools-recorder-capture","sdk-bytedance-tools-recorder-recorded-response"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-intel-ast-parser","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-intel-code-trigram-index","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-intel-index","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-ops","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-patch","passed":[0,0,1,1],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-paths","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-code-tools","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-git-forge-sandbox","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-git-forge-transports","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-git-forge-types","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-git-forge","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-gitea","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-coding-sealed-test-guard","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-dynamic-loader-security","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-dynamic-loader","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":false},
+        {"id":"sdk-feishu-adapters-keys","passed":[0,1,1,1],"bound":[0,1,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-feishu-adapters-lark-approval","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-cli-normalize","passed":[0,1,1,0],"bound":[0,1,1,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-cli-stream-source","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-bundle","passed":[0,1,1,0],"bound":[0,1,1,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-card","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-connector","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-fallback","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-lease","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-live","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-write-types","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-connectors-feishu-write","passed":[0,0,0,0],"bound":[0,0,0,0],"sources":[],"keys":[],"compiler":true,"index":true},
+        {"id":"sdk-feishu-recognizers-card-handlers","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-feishu-recognizers-index","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-github-index","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-research-transforms","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true},
+        {"id":"sdk-templates-webhook-cli","passed":[0,0,0,0],"bound":[0,0,1,1],"sources":["sdk-coding-code-intel-symbol-graph","sdk-bytedance-recognizers-card-handlers","sdk-bytedance-adapters-oncall-types"],"keys":["area"],"compiler":true,"index":true}
+      ],
+      "boundWithFrozenColdFallbackByExamplesPerStrategy": [0,0,0,29],
+      "actionsApplied": [{"attempted":0,"passed":0},{"attempted":0,"passed":0},{"attempted":29,"passed":29},{"attempted":29,"passed":29}],
+      "controls": {"compiler":42,"index":41,"groups":105,"symbols":257,"files":42}
+    }
+  },
+  "app": {
+    "plan": "Shared fit snapshot per app, restart for every task and arm, virtual +180 days. Control forgets verified experience. Same input revision, event ID, two experts and route. After the initial ledger failures, cases 7-9 are the additional batch. Source data is synthetic.",
+    "files": {"before.json":"6223e1644180ba619c00fee9c8460b068425a558c160923281eab206aa73e94f","paired.json":"a2604d8b847f1e3b4ed918b6a522d34177a57437ca13f532832899835969fd36","fixed.json":"638933be08c8f427f6f61232807c60693830e595a5732ee82c7b8f575b86eb40"},
+    "beforeLedgerReplay": [
+      {"app":"ci-repair","case":1,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1276,"input":"94f8ce105f31d35399889b27a3e7e81aca2d79a05f182566094a47b3955c8403","output":"6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43"},
+      {"app":"commitment-audit","case":1,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1550,"input":"bf4d876f6c63f5d5fa90c4132073c77c4eb527dda432b84f5374c6d3f2e81398","output":"58d98a820cd31d6ac824d343bc9e30927e8235a086f2c83ab5c8406a49e06eb6"},
+      {"app":"ci-repair","case":2,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1280,"input":"d16d43e226df5a04f74b41852dc92093ec9d7764134461f5538d3ae9cb9280d2","output":"4d5e2baacb0a842b3e175a171dcaed4b873caca9f5bbdc720cc34f032d0814a1"},
+      {"app":"commitment-audit","case":2,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1552,"input":"b02d22e143cee1ca78ab815b422baae7d36e4754ea6aa674416e9c69c4281514","output":"059b2d4891aa0137df69ce61bc640dea55b3e8b1af35036a97be6f0133b2529a"},
+      {"app":"ci-repair","case":3,"arm":"fit","passed":false,"recall":false,"replayed":false,"tokens":1266,"input":"4cb89c58788e2e1a74fadec52a7a39d5e3b1882728964bb4040252726db8bc60","output":null},
+      {"app":"commitment-audit","case":3,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1536,"input":"334f1b3cef3ad11571cc13ac7db52ead84877fd2fe85624ff2f0c781d05802a8","output":"aafcea878127386d4ca4164580231bc4e378bbd02538170e226f27426d7462fa"},
+      {"app":"ci-repair","case":4,"arm":"adaptive","passed":true,"recall":false,"replayed":false,"tokens":1332,"input":"8d602c6b34778037d5e1bb4f53de4dbcc035da04d86fe6651a248ff1b5a73014","output":"094ccf4331839eec04948aa9f2a359fa12df650a59a9b654c5643040ee2aaa3d"},
+      {"app":"commitment-audit","case":4,"arm":"adaptive","passed":false,"recall":true,"replayed":false,"tokens":1798,"input":"39a4342e40d8e947ce6cbb01be104c25eb4b314cf64516ca0ef7d8d70392bd0a","output":null},
+      {"app":"ci-repair","case":4,"arm":"control","passed":true,"recall":false,"replayed":false,"tokens":1332,"input":"8d602c6b34778037d5e1bb4f53de4dbcc035da04d86fe6651a248ff1b5a73014","output":"094ccf4331839eec04948aa9f2a359fa12df650a59a9b654c5643040ee2aaa3d"},
+      {"app":"commitment-audit","case":4,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1775,"input":"39a4342e40d8e947ce6cbb01be104c25eb4b314cf64516ca0ef7d8d70392bd0a","output":null},
+      {"app":"ci-repair","case":5,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1320,"input":"fb89df4ffba3cbde724e51515ece21df6314d71389910a93705e15a45b0a23c6","output":null},
+      {"app":"commitment-audit","case":5,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1791,"input":"7e11e69ee0d192c265f98a406522025be6c4224da9c1aafb6b7cd7f93b4c8e6a","output":null},
+      {"app":"ci-repair","case":5,"arm":"adaptive","passed":false,"recall":false,"replayed":false,"tokens":1320,"input":"fb89df4ffba3cbde724e51515ece21df6314d71389910a93705e15a45b0a23c6","output":null},
+      {"app":"commitment-audit","case":5,"arm":"adaptive","passed":false,"recall":true,"replayed":false,"tokens":1814,"input":"7e11e69ee0d192c265f98a406522025be6c4224da9c1aafb6b7cd7f93b4c8e6a","output":null},
+      {"app":"ci-repair","case":6,"arm":"adaptive","passed":true,"recall":false,"replayed":false,"tokens":1310,"input":"2a5e8a8452784e04c1221943dbbd8444a9ccbb4961fa0c8063d501cfc54d1ef8","output":"42f106bc51f4310e10a2aca1307befc2a8279e1849fb62b994e8326cdf7a5711"},
+      {"app":"commitment-audit","case":6,"arm":"adaptive","passed":false,"recall":true,"replayed":false,"tokens":1802,"input":"6775f79dd03ccda561c815c8ec2de1f6986a0ac508408ab1f0c35002eca1d743","output":null},
+      {"app":"ci-repair","case":6,"arm":"control","passed":true,"recall":false,"replayed":false,"tokens":1310,"input":"2a5e8a8452784e04c1221943dbbd8444a9ccbb4961fa0c8063d501cfc54d1ef8","output":"42f106bc51f4310e10a2aca1307befc2a8279e1849fb62b994e8326cdf7a5711"},
+      {"app":"commitment-audit","case":6,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1779,"input":"6775f79dd03ccda561c815c8ec2de1f6986a0ac508408ab1f0c35002eca1d743","output":null}
+    ],
+    "final": [
+      {"app":"ci-repair","case":1,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1276,"input":"94f8ce105f31d35399889b27a3e7e81aca2d79a05f182566094a47b3955c8403","output":"6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43"},
+      {"app":"commitment-audit","case":1,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1544,"input":"bf4d876f6c63f5d5fa90c4132073c77c4eb527dda432b84f5374c6d3f2e81398","output":"58d98a820cd31d6ac824d343bc9e30927e8235a086f2c83ab5c8406a49e06eb6"},
+      {"app":"ci-repair","case":2,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1268,"input":"d16d43e226df5a04f74b41852dc92093ec9d7764134461f5538d3ae9cb9280d2","output":"4d5e2baacb0a842b3e175a171dcaed4b873caca9f5bbdc720cc34f032d0814a1"},
+      {"app":"commitment-audit","case":2,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1554,"input":"b02d22e143cee1ca78ab815b422baae7d36e4754ea6aa674416e9c69c4281514","output":"059b2d4891aa0137df69ce61bc640dea55b3e8b1af35036a97be6f0133b2529a"},
+      {"app":"ci-repair","case":3,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1256,"input":"4cb89c58788e2e1a74fadec52a7a39d5e3b1882728964bb4040252726db8bc60","output":"81fbbfda3a9df2d4e182ce1254f0b3be6d68816fa26bde29b995b89ffc99e257"},
+      {"app":"commitment-audit","case":3,"arm":"fit","passed":true,"recall":false,"replayed":false,"tokens":1550,"input":"334f1b3cef3ad11571cc13ac7db52ead84877fd2fe85624ff2f0c781d05802a8","output":"aafcea878127386d4ca4164580231bc4e378bbd02538170e226f27426d7462fa"},
+      {"app":"ci-repair","case":4,"arm":"adaptive","passed":true,"recall":true,"replayed":false,"tokens":1353,"input":"8d602c6b34778037d5e1bb4f53de4dbcc035da04d86fe6651a248ff1b5a73014","output":"094ccf4331839eec04948aa9f2a359fa12df650a59a9b654c5643040ee2aaa3d"},
+      {"app":"commitment-audit","case":4,"arm":"adaptive","passed":true,"recall":true,"replayed":true,"tokens":1800,"input":"39a4342e40d8e947ce6cbb01be104c25eb4b314cf64516ca0ef7d8d70392bd0a","output":"db8a3fa89fca719bc7925415e41516f28bff174aab9673c365c37f5947da8761"},
+      {"app":"ci-repair","case":4,"arm":"control","passed":true,"recall":false,"replayed":false,"tokens":1334,"input":"8d602c6b34778037d5e1bb4f53de4dbcc035da04d86fe6651a248ff1b5a73014","output":"094ccf4331839eec04948aa9f2a359fa12df650a59a9b654c5643040ee2aaa3d"},
+      {"app":"commitment-audit","case":4,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1777,"input":"39a4342e40d8e947ce6cbb01be104c25eb4b314cf64516ca0ef7d8d70392bd0a","output":null},
+      {"app":"ci-repair","case":5,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1318,"input":"fb89df4ffba3cbde724e51515ece21df6314d71389910a93705e15a45b0a23c6","output":null},
+      {"app":"commitment-audit","case":5,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1773,"input":"7e11e69ee0d192c265f98a406522025be6c4224da9c1aafb6b7cd7f93b4c8e6a","output":null},
+      {"app":"ci-repair","case":5,"arm":"adaptive","passed":true,"recall":true,"replayed":false,"tokens":1337,"input":"fb89df4ffba3cbde724e51515ece21df6314d71389910a93705e15a45b0a23c6","output":"f0dc46bff17f26bac5aee12f7e76316886465fa793cfb8819eb1d84d6c49c53e"},
+      {"app":"commitment-audit","case":5,"arm":"adaptive","passed":true,"recall":true,"replayed":true,"tokens":1796,"input":"7e11e69ee0d192c265f98a406522025be6c4224da9c1aafb6b7cd7f93b4c8e6a","output":"4911b693325412d6321c7bd3624b4c0d39c032bc581e79f6ffa8b909182d4222"},
+      {"app":"ci-repair","case":6,"arm":"adaptive","passed":true,"recall":true,"replayed":false,"tokens":1347,"input":"2a5e8a8452784e04c1221943dbbd8444a9ccbb4961fa0c8063d501cfc54d1ef8","output":"42f106bc51f4310e10a2aca1307befc2a8279e1849fb62b994e8326cdf7a5711"},
+      {"app":"commitment-audit","case":6,"arm":"adaptive","passed":true,"recall":true,"replayed":true,"tokens":1800,"input":"6775f79dd03ccda561c815c8ec2de1f6986a0ac508408ab1f0c35002eca1d743","output":"43b1b4958cee82e861b6bd3faf23beb5534f923afa6ceee99d031a6f08a0f55e"},
+      {"app":"ci-repair","case":6,"arm":"control","passed":true,"recall":false,"replayed":false,"tokens":1328,"input":"2a5e8a8452784e04c1221943dbbd8444a9ccbb4961fa0c8063d501cfc54d1ef8","output":"42f106bc51f4310e10a2aca1307befc2a8279e1849fb62b994e8326cdf7a5711"},
+      {"app":"commitment-audit","case":6,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1777,"input":"6775f79dd03ccda561c815c8ec2de1f6986a0ac508408ab1f0c35002eca1d743","output":null},
+      {"app":"commitment-audit","case":7,"arm":"control","passed":false,"recall":false,"replayed":false,"tokens":1795,"input":"aa001f4ecc00775d334140556f0268894d5df92d30d445a37705f69fe6f77a02","output":null},
+      {"app":"commitment-audit","case":7,"arm":"adaptive","passed":true,"recall":true,"replayed":true,"tokens":1818,"input":"aa001f4ecc00775d334140556f0268894d5df92d30d445a37705f69fe6f77a02","output":"26d0a7085df53f3b198e8f61a67259fd887f2a845226536c4577bc2d3f9956e8"},
+      {"app":"commitment-audit","case":8,"arm":"adaptive","passed":true,"recall":true,"replayed":false,"tokens":1825,"input":"b0534d28764610beebb144e17665e035840882d07146dcab06e461800c1319a4","output":"1879f0ccd9850d07d4f2f030d3c44432b8d344faca12fb1bdc8759cbf4cd5b3e"},
+      {"app":"commitment-audit","case":8,"arm":"control","passed":true,"recall":false,"replayed":false,"tokens":1802,"input":"b0534d28764610beebb144e17665e035840882d07146dcab06e461800c1319a4","output":"1879f0ccd9850d07d4f2f030d3c44432b8d344faca12fb1bdc8759cbf4cd5b3e"},
+      {"app":"commitment-audit","case":9,"arm":"control","passed":true,"recall":false,"replayed":false,"tokens":1812,"input":"a3215e10ba8def9691d44a989782227fba9ab93f544b643c55cc561aaf49d47c","output":"c392e9ecd183589bfc167b65b756b8ffbc02c5db5389186cab1481cb0fa632bb"},
+      {"app":"commitment-audit","case":9,"arm":"adaptive","passed":true,"recall":true,"replayed":false,"tokens":1835,"input":"a3215e10ba8def9691d44a989782227fba9ab93f544b643c55cc561aaf49d47c","output":"c392e9ecd183589bfc167b65b756b8ffbc02c5db5389186cab1481cb0fa632bb"}
+    ],
+    "fixedTool": [
+      {"name":"ci-repair-transfer-4","tries":2,"outputHash":"094ccf4331839eec04948aa9f2a359fa12df650a59a9b654c5643040ee2aaa3d"},
+      {"name":"commitment-audit-transfer-4","tries":1,"outputHash":"db8a3fa89fca719bc7925415e41516f28bff174aab9673c365c37f5947da8761"},
+      {"name":"ci-repair-transfer-5","tries":2,"outputHash":"f0dc46bff17f26bac5aee12f7e76316886465fa793cfb8819eb1d84d6c49c53e"},
+      {"name":"commitment-audit-transfer-5","tries":1,"outputHash":"4911b693325412d6321c7bd3624b4c0d39c032bc581e79f6ffa8b909182d4222"},
+      {"name":"ci-repair-transfer-6","tries":2,"outputHash":"42f106bc51f4310e10a2aca1307befc2a8279e1849fb62b994e8326cdf7a5711"},
+      {"name":"commitment-audit-transfer-6","tries":1,"outputHash":"43b1b4958cee82e861b6bd3faf23beb5534f923afa6ceee99d031a6f08a0f55e"},
+      {"name":"commitment-audit-transfer-7","tries":1,"outputHash":"26d0a7085df53f3b198e8f61a67259fd887f2a845226536c4577bc2d3f9956e8"},
+      {"name":"commitment-audit-transfer-8","tries":1,"outputHash":"1879f0ccd9850d07d4f2f030d3c44432b8d344faca12fb1bdc8759cbf4cd5b3e"},
+      {"name":"commitment-audit-transfer-9","tries":1,"outputHash":"c392e9ecd183589bfc167b65b756b8ffbc02c5db5389186cab1481cb0fa632bb"}
+    ]
+  }
+}

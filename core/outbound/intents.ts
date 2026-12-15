@@ -1,0 +1,691 @@
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type { Op } from '../domain.ts'
+import { writeResultSchema } from '../ports.ts'
+import type { WriteResult } from '../ports.ts'
+import {
+  actionKindFromDomainIntent,
+  bindingOf,
+  bindingsMatch,
+  computeIntentIdempotencyKey,
+  deriveChannelIdempotencyKey,
+  deriveOpFromDomainIntent,
+  detectCommitmentCues,
+  evaluateGroupAudience,
+  evaluateRedLines,
+  extractDomainIntentText,
+  extractOpText,
+  hasMentionAllCue,
+  normalizeBinding,
+  outboundKey,
+  parseOp,
+  requireText,
+  sameOutcome,
+  VALID_STATES,
+  validTime,
+} from './intent-policy.ts'
+import {
+  assertChannelRegisteredDb,
+  decodeIntent,
+  getAllowRiskAutoSendDb,
+  getChannelDb,
+  hasV2SchemaDb,
+  hasV3SchemaDb,
+  insertDraftInTxDb,
+  listChannelsDb,
+  persistIntentUpdateDb,
+  readIntentDb,
+  readStopRowDb,
+  registerChannelDb,
+  setAllowRiskAutoSendDb,
+} from './intent-store-channels.ts'
+import {
+  CHANNELS_AND_POLICY_TABLES_SQL,
+  ensurePolicyAndChannelsSchema,
+  OutboundError,
+  outboundMigration,
+  outboundV2Migration,
+  policyAndChannelsMigration,
+  type ApprovalBinding,
+  type AudienceWarning,
+  type AudienceWarningCode,
+  type ChannelRecord,
+  type GroupAudienceInput,
+  type IntentFilter,
+  type IntentIdempotencyKeyInput,
+  type NormalizedApprovalBinding,
+  type OutboundActionKind,
+  type OutboundErrorCode,
+  type OutboundErrorStatus,
+  type OutboundIntentRecord,
+  type OutboundState,
+  type ProvenanceItem,
+  type RedLineCode,
+  type RedLineHit,
+  type RedLineInput,
+  type SaveDraftIntentInput,
+  type Sensitivity,
+  type StopState,
+  type TargetKind,
+} from './intent-types.ts'
+
+export {
+  actionKindFromDomainIntent,
+  bindingOf,
+  bindingsMatch,
+  CHANNELS_AND_POLICY_TABLES_SQL,
+  computeIntentIdempotencyKey,
+  deriveChannelIdempotencyKey,
+  deriveOpFromDomainIntent,
+  detectCommitmentCues,
+  ensurePolicyAndChannelsSchema,
+  evaluateGroupAudience,
+  evaluateRedLines,
+  extractDomainIntentText,
+  extractOpText,
+  hasMentionAllCue,
+  normalizeBinding,
+  OutboundError,
+  outboundKey,
+  outboundMigration,
+  outboundV2Migration,
+  policyAndChannelsMigration,
+  type ApprovalBinding,
+  type AudienceWarning,
+  type AudienceWarningCode,
+  type ChannelRecord,
+  type GroupAudienceInput,
+  type IntentFilter,
+  type IntentIdempotencyKeyInput,
+  type NormalizedApprovalBinding,
+  type OutboundActionKind,
+  type OutboundErrorCode,
+  type OutboundErrorStatus,
+  type OutboundIntentRecord,
+  type OutboundState,
+  type ProvenanceItem,
+  type RedLineCode,
+  type RedLineHit,
+  type RedLineInput,
+  type SaveDraftIntentInput,
+  type Sensitivity,
+  type StopState,
+  type TargetKind,
+}
+
+export class OutboundStore {
+  private readonly db: DatabaseSync
+
+  constructor(db: DatabaseSync) {
+    this.db = db
+  }
+
+  get rawDb(): DatabaseSync {
+    return this.db
+  }
+
+  hasV2Schema(): boolean {
+    return hasV2SchemaDb(this.db)
+  }
+
+  hasV3Schema(): boolean {
+    return hasV3SchemaDb(this.db)
+  }
+
+  listChannels(): ChannelRecord[] {
+    return listChannelsDb(this.db)
+  }
+
+  getChannel(channelId: string): ChannelRecord | null {
+    return getChannelDb(this.db, channelId)
+  }
+
+  registerChannel(input: {
+    channelId: string
+    packId: string
+    kind: string
+    displayName: string
+    requiresRedlineCheck?: boolean
+  }): ChannelRecord {
+    return registerChannelDb(this.db, input)
+  }
+
+  assertChannelRegistered(channelId: string): ChannelRecord {
+    return assertChannelRegisteredDb(this.db, channelId)
+  }
+
+  private write<T>(work: () => T): T {
+    const nested = this.db.isTransaction
+    this.db.exec(nested ? 'SAVEPOINT outbound_store_write' : 'BEGIN IMMEDIATE')
+    try {
+      const result = work()
+      this.db.exec(nested ? 'RELEASE outbound_store_write' : 'COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec(nested ? 'ROLLBACK TO outbound_store_write; RELEASE outbound_store_write' : 'ROLLBACK')
+      throw error
+    }
+  }
+
+  private readIntent(owner: string, key: string): OutboundIntentRecord | null {
+    return readIntentDb(this.db, owner, key)
+  }
+
+  private persistUpdate(record: OutboundIntentRecord): OutboundIntentRecord {
+    return persistIntentUpdateDb(this.db, record)
+  }
+
+  private insertDraftInTx(input: SaveDraftIntentInput, at: number): OutboundIntentRecord {
+    return insertDraftInTxDb(this.db, input, at)
+  }
+
+  private readStopRow(owner: string): StopState {
+    return readStopRowDb(this.db, owner)
+  }
+
+  getStopState(owner: string): StopState {
+    return this.readStopRow(requireText(owner, 'owner'))
+  }
+
+  isStopped(owner: string): boolean {
+    return this.getStopState(owner).stopped
+  }
+
+  setStopped(owner: string, stopped: boolean, at: number, reason?: string): StopState {
+    const normalizedOwner = requireText(owner, 'owner')
+    const timestamp = validTime(at)
+    const stoppedAt = stopped ? timestamp : null
+    const savedReason = reason === undefined ? null : reason
+    return this.write(() => {
+      this.db
+        .prepare(`
+          INSERT INTO outbound_settings(owner, stopped, stopped_at, reason, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(owner) DO UPDATE SET
+            stopped = excluded.stopped,
+            stopped_at = excluded.stopped_at,
+            reason = excluded.reason,
+            updated_at = excluded.updated_at
+        `)
+        .run(normalizedOwner, stopped ? 1 : 0, stoppedAt, savedReason, timestamp)
+      return {
+        owner: normalizedOwner,
+        stopped,
+        stoppedAt,
+        reason: savedReason,
+        updatedAt: timestamp,
+      }
+    })
+  }
+
+  getAllowRiskAutoSend(owner: string): boolean {
+    return getAllowRiskAutoSendDb(this.db, owner)
+  }
+
+  setAllowRiskAutoSend(
+    owner: string,
+    allow: boolean,
+    at: number,
+  ): { owner: string; allowRiskAutoSend: boolean; updatedAt: number } {
+    return setAllowRiskAutoSendDb(this.db, work => this.write(work), owner, allow, at)
+  }
+
+  saveDraftIntent(input: SaveDraftIntentInput, at: number): OutboundIntentRecord {
+    const timestamp = validTime(at)
+    return this.write(() => this.insertDraftInTx(input, timestamp))
+  }
+
+  getIntent(owner: string, key: string): OutboundIntentRecord | null {
+    return this.readIntent(requireText(owner, 'owner'), requireText(key, 'idempotencyKey'))
+  }
+
+  listIntents(owner: string, filter: IntentFilter = {}): OutboundIntentRecord[] {
+    const clauses: string[] = ['owner = ?']
+    const params: SQLInputValue[] = [requireText(owner, 'owner')]
+
+    if (filter.state !== undefined) {
+      const states: readonly OutboundState[] = typeof filter.state === 'string' ? [filter.state] : filter.state
+      if (states.length === 0) return []
+      for (const state of states) {
+        if (!VALID_STATES.has(state)) {
+          throw new OutboundError(400, 'invalid_state', `Unknown outbound state: ${state}`)
+        }
+      }
+      clauses.push(`state IN (${states.map(() => '?').join(', ')})`)
+      params.push(...states)
+    }
+    if (filter.project !== undefined) {
+      clauses.push('project = ?')
+      params.push(requireText(filter.project, 'project'))
+    }
+    if (filter.sourceRef !== undefined) {
+      clauses.push('source_ref = ?')
+      params.push(requireText(filter.sourceRef, 'sourceRef'))
+    }
+    let limitClause = ''
+    if (filter.limit !== undefined) {
+      if (!Number.isSafeInteger(filter.limit) || filter.limit < 1) {
+        throw new RangeError('limit must be a positive safe integer')
+      }
+      limitClause = ' LIMIT ?'
+      params.push(filter.limit)
+    }
+    const rows = this.db
+      .prepare(`SELECT data FROM personal_outbound_intents WHERE ${clauses.join(' AND ')} ORDER BY updated_at ASC, idempotency_key ASC${limitClause}`)
+      .all(...params)
+    return rows.map(row => decodeIntent(String(row.data)))
+  }
+
+  markApproved(
+    owner: string,
+    key: string,
+    expected: ApprovalBinding,
+    at: number,
+    acknowledgedRedLines?: boolean,
+  ): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const normalizedExpected = normalizeBinding(expected)
+    const timestamp = validTime(at)
+
+    const outcome = this.write<
+      | { ok: true, intent: OutboundIntentRecord }
+      | { ok: false, error: OutboundError }
+    >(() => {
+      if (this.readStopRow(normalizedOwner).stopped) {
+        return { ok: false, error: new OutboundError(423, 'stopped', 'Outbound queue is frozen') }
+      }
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        return { ok: false, error: new OutboundError(404, 'not_found', 'Outbound intent not found') }
+      }
+      if (current.state !== 'draft' && current.state !== 'approved') {
+        return {
+          ok: false,
+          error: new OutboundError(409, 'invalid_state', `Cannot approve intent in state ${current.state}`),
+        }
+      }
+      if (!bindingsMatch(bindingOf(current), normalizedExpected)) {
+        if (current.state === 'approved') {
+          const { acknowledgedRedLines: _ack, ...rest } = current
+          this.persistUpdate({
+            ...rest,
+            state: 'draft',
+            approvedAt: null,
+            revertedReason: 'stale_approval',
+            updatedAt: timestamp,
+          })
+        }
+        return {
+          ok: false,
+          error: new OutboundError(409, 'stale_approval', 'Approval binding does not match current intent snapshot'),
+        }
+      }
+      if (current.state === 'approved') {
+        if (acknowledgedRedLines === true && current.acknowledgedRedLines !== true) {
+          return {
+            ok: true,
+            intent: this.persistUpdate({ ...current, acknowledgedRedLines: true, updatedAt: timestamp }),
+          }
+        }
+        return { ok: true, intent: current }
+      }
+      const { revertedReason: _reason, ...rest } = current
+      const approved: OutboundIntentRecord = {
+        ...rest,
+        state: 'approved',
+        approvedAt: timestamp,
+        updatedAt: timestamp,
+        ...(acknowledgedRedLines !== undefined ? { acknowledgedRedLines } : {}),
+      }
+      return { ok: true, intent: this.persistUpdate(approved) }
+    })
+
+    if (!outcome.ok) throw outcome.error
+    return outcome.intent
+  }
+
+  markSubmitted(owner: string, key: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      if (this.readStopRow(normalizedOwner).stopped) {
+        throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+      }
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state === 'submitted') return current
+      if (current.state !== 'approved') {
+        throw new OutboundError(409, 'invalid_state', `Cannot submit intent in state ${current.state}`)
+      }
+      return this.persistUpdate({
+        ...current,
+        state: 'submitted',
+        submittedAt: timestamp,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  markOutcome(
+    owner: string,
+    key: string,
+    result: WriteResult,
+    at: number,
+    meta?: { lastError?: string },
+  ): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const parsed = writeResultSchema.parse(result)
+    const timestamp = validTime(at)
+    const cleanError = typeof meta?.lastError === 'string' && meta.lastError.trim() ? meta.lastError.trim() : undefined
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (sameOutcome(current, parsed) && (cleanError === undefined || current.lastError === cleanError)) return current
+      if (current.state !== 'submitted') {
+        throw new OutboundError(409, 'invalid_state', `Cannot record outcome for intent in state ${current.state}`)
+      }
+      const { receipt: _r, deeplink: _d, degraded: _g, evidence: _e, lastError: _le, ...rest } = current
+      const resolvedAt = parsed.state === 'unknown' ? null : timestamp
+      const updated: OutboundIntentRecord = {
+        ...rest,
+        state: parsed.state,
+        resolvedAt,
+        updatedAt: timestamp,
+        ...(parsed.state === 'confirmed' ? { receipt: parsed.receipt } : {}),
+        ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+        ...(parsed.state !== 'confirmed' && parsed.deeplink !== undefined ? { deeplink: parsed.deeplink } : {}),
+        ...(parsed.degraded !== undefined ? { degraded: parsed.degraded } : {}),
+        ...(parsed.state !== 'confirmed' && cleanError !== undefined ? { lastError: cleanError } : {}),
+      }
+      return this.persistUpdate(updated)
+    })
+  }
+
+  revertToDraft(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const normalizedReason = requireText(reason, 'reason')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'approved') {
+        throw new OutboundError(409, 'invalid_state', `Cannot revert intent in state ${current.state}`)
+      }
+      const { acknowledgedRedLines: _ack, ...rest } = current
+      return this.persistUpdate({
+        ...rest,
+        state: 'draft',
+        approvedAt: null,
+        revertedReason: normalizedReason,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  resolveUnknown(
+    owner: string,
+    key: string,
+    resolution: 'mark_sent' | 'abandon',
+    at: number,
+    note?: string,
+  ): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'unknown') {
+        throw new OutboundError(409, 'invalid_state', `Cannot resolve intent in state ${current.state}`)
+      }
+      const nextState: OutboundState = resolution === 'mark_sent' ? 'confirmed' : 'denied'
+      return this.persistUpdate({
+        ...current,
+        state: nextState,
+        manualResolution: true,
+        resolution,
+        resolvedAt: timestamp,
+        updatedAt: timestamp,
+        ...(note !== undefined ? { resolutionNote: note } : {}),
+      })
+    })
+  }
+
+  resubmitUnknown(
+    owner: string,
+    oldKey: string,
+    newDraft: SaveDraftIntentInput,
+    at: number,
+    note?: string,
+  ): { previous: OutboundIntentRecord, next: OutboundIntentRecord } {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedOldKey = requireText(oldKey, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedOldKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'unknown') {
+        throw new OutboundError(409, 'invalid_state', `Cannot resolve intent in state ${current.state}`)
+      }
+      if (newDraft.idempotencyKey === normalizedOldKey) {
+        throw new OutboundError(409, 'conflict', 'Resend intent must have a new idempotency key')
+      }
+      const next = this.insertDraftInTx(newDraft, timestamp)
+      const previous = this.persistUpdate({
+        ...current,
+        state: 'denied',
+        manualResolution: true,
+        resolution: 'resend',
+        resubmittedAs: next.idempotencyKey,
+        resolvedAt: timestamp,
+        updatedAt: timestamp,
+        ...(note !== undefined ? { resolutionNote: note } : {}),
+      })
+      return { previous, next }
+    })
+  }
+
+  confirmedCountInWindow(owner: string, fromMs: number, toMs: number): number {
+    const normalizedOwner = requireText(owner, 'owner')
+    const from = validTime(fromMs)
+    const to = validTime(toMs)
+    if (to < from) {
+      throw new RangeError('toMs must be greater than or equal to fromMs')
+    }
+    const row = this.db
+      .prepare(`
+        SELECT COUNT(*) AS count
+        FROM personal_outbound_intents
+        WHERE owner = ? AND state = 'confirmed' AND resolved_at >= ? AND resolved_at < ?
+      `)
+      .get(normalizedOwner, from, to)
+    return Number(row?.count ?? 0)
+  }
+
+  markVisible(owner: string, key: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.visibleAt != null) {
+        return current
+      }
+      return this.persistUpdate({
+        ...current,
+        visibleAt: timestamp,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  markExpired(owner: string, key: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft' && current.state !== 'approved') {
+        return current
+      }
+      return this.persistUpdate({
+        ...current,
+        state: 'denied',
+        expired: true,
+        rejectedExplicit: false,
+        resolvedAt: timestamp,
+        revertedReason: 'expired_unattended',
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  markRejectedExplicit(owner: string, key: string, at: number, reason = 'rejected_explicit'): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft' && current.state !== 'approved') {
+        throw new OutboundError(409, 'invalid_state', `Cannot reject intent in state ${current.state}`)
+      }
+      return this.persistUpdate({
+        ...current,
+        state: 'denied',
+        rejectedExplicit: true,
+        expired: false,
+        resolvedAt: timestamp,
+        revertedReason: reason,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  editDraftBody(owner: string, key: string, newOp: Op, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const parsedOp = parseOp(newOp)
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft') {
+        throw new OutboundError(409, 'invalid_state', `Cannot edit intent in state ${current.state}`)
+      }
+      if (current.op.kind === 'action' || parsedOp.kind === 'action') {
+        throw new OutboundError(409, 'invalid_state', 'Review a new action instead of editing message text')
+      }
+      const originalBody = current.originalBody ?? extractOpText(current.op)
+      return this.persistUpdate({
+        ...current,
+        op: parsedOp,
+        originalBody,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  downgradeSendModeToDefault(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedKey = requireText(key, 'idempotencyKey')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const current = this.readIntent(normalizedOwner, normalizedKey)
+      if (!current) {
+        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.state !== 'draft') return current
+      return this.persistUpdate({
+        ...current,
+        sendMode: 'default',
+        revertedReason: reason,
+        updatedAt: timestamp,
+      })
+    })
+  }
+
+  freezeRunIntents(owner: string, runId: string, reason: string, at: number): number {
+    const normalizedOwner = requireText(owner, 'owner')
+    const normalizedRunId = requireText(runId, 'runId')
+    const timestamp = validTime(at)
+    return this.write(() => {
+      const sourcePattern = `harness:${normalizedRunId}:%`
+      const rows = this.hasV3Schema()
+        ? this.db.prepare(`
+            SELECT idempotency_key, data
+            FROM personal_outbound_intents
+            WHERE owner = ?
+              AND (run_id = ? OR source_ref LIKE ?)
+              AND state IN ('draft', 'approved')
+          `).all(normalizedOwner, normalizedRunId, sourcePattern)
+        : this.db.prepare(`
+            SELECT idempotency_key, data
+            FROM personal_outbound_intents
+            WHERE owner = ?
+              AND source_ref LIKE ?
+              AND state IN ('draft', 'approved')
+          `).all(normalizedOwner, sourcePattern)
+      let count = 0
+      for (const r of rows) {
+        const record = decodeIntent(String(r.data))
+        this.persistUpdate({
+          ...record,
+          state: 'denied',
+          resolvedAt: record.resolvedAt ?? timestamp,
+          revertedReason: reason,
+          updatedAt: timestamp,
+        })
+        count += 1
+      }
+      return count
+    })
+  }
+
+  listUnattendedExpiredCandidates(owner: string, cutoffMs: number): OutboundIntentRecord[] {
+    const normalizedOwner = requireText(owner, 'owner')
+    const cutoff = validTime(cutoffMs)
+    const rows = this.hasV3Schema()
+      ? this.db.prepare(`
+          SELECT data FROM personal_outbound_intents
+          WHERE owner = ? AND state IN ('draft', 'approved') AND expired = 0
+          ORDER BY updated_at ASC
+        `).all(normalizedOwner)
+      : this.db.prepare(`
+          SELECT data FROM personal_outbound_intents
+          WHERE owner = ? AND state IN ('draft', 'approved')
+          ORDER BY updated_at ASC
+        `).all(normalizedOwner)
+    const out: OutboundIntentRecord[] = []
+    for (const row of rows) {
+      const rec = decodeIntent(String(row.data))
+      if (rec.createdAt <= cutoff && !rec.expired) {
+        out.push(rec)
+      }
+    }
+    return out
+  }
+}

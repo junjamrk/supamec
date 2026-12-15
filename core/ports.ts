@@ -1,0 +1,227 @@
+import { z } from 'zod'
+import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
+import type { Change, Conversation, Freshness, Initiative, Obligation, Observation, Op, Participant, Ref, SendMode } from './domain.ts'
+import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
+import type { OutboundIntentRecord } from './outbound/intent-types.ts'
+
+export type { Clock } from './clock.ts'
+export type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
+export const gapSchema = z.object({ from: instantSchema, to: instantSchema, reason: z.string() })
+export const unverifiedLocalGap = 'unverified_local_record'
+export type Gap = z.infer<typeof gapSchema>
+export interface Page<T> { items: T[], next?: string, gaps: Gap[] }
+export const probeSchema = z.object({
+  live: z.enum(['push', 'poll', 'none']), history: z.enum(['range', 'snapshot', 'none']),
+  actions: z.record(z.enum(['send', 'reply', 'edit', 'recall', 'react', 'markRead']), z.enum(['user', 'deeplink'])),
+})
+export type Probe = z.infer<typeof probeSchema>
+export const linkSchema = z.enum(['online', 'degraded', 'offline', 'revoked'])
+export type Link = z.infer<typeof linkSchema>
+export const outcomeEvidenceSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('not_configured') }),
+  z.object({ kind: z.literal('provider_accepted'), reference: z.string().min(1).optional() }),
+  z.object({ kind: z.literal('read_back'), reference: z.string().min(1), version: z.string().min(1) }),
+  z.object({ kind: z.literal('historical_unverified') }),
+])
+export type OutcomeEvidence = z.infer<typeof outcomeEvidenceSchema>
+export const writeResultSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('confirmed'), receipt: refSchema, evidence: z.object({ kind: z.literal('read_back'), reference: z.string().min(1), version: z.string().min(1) }).optional(), degraded: z.boolean().optional() }),
+  z.object({ state: z.enum(['unknown', 'denied', 'unsupported']), evidence: outcomeEvidenceSchema.optional(), deeplink: z.string().optional(), degraded: z.boolean().optional() }),
+])
+export type WriteResult = z.infer<typeof writeResultSchema>
+// An expired opaque token requires overlapping backfill and a fresh subscription.
+export class WatchCursorExpired extends Error {}
+/** An exact-target route owned by an installation. Never eligible for automatic writes. */
+export interface ManualDelivery {
+  readonly targets: readonly Ref[]
+  readonly grantVersion: string
+  submit(intent: OutboundIntentRecord, op: Op): Promise<WriteResult>
+  inspect(intent: OutboundIntentRecord): Promise<WriteResult>
+}
+export interface UserSessionConnector {
+  readonly manualDelivery?: ManualDelivery
+  /** Advance upstream acknowledgements only after the entire polling batch committed. */
+  commitPoll?(): void
+  /** Pure projection of the persisted public Change. null keeps the input archived only. */
+  projectPerception?(row: Readonly<Change>): import('./perception/source-events.ts').SourcePerception | null
+  readonly archiveAccess?: 'private'
+  readonly deliveryMode?: 'push' | 'poll'
+  readonly pollIntervalMs?: number
+  readonly initialHistoryMs?: number
+  readonly watchResume?: 'history'
+  me(): Promise<{ owner: Ref, grantVersion: string }>
+  resolve(alias: Ref): Promise<Ref | null>
+  streams(page?: string): Promise<Page<Ref>>
+  probe(target: Ref): Promise<Probe>
+  status(): Promise<{ link: Link }>
+  watch(cursor?: string, signal?: AbortSignal): AsyncIterable<Change>
+  backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>>
+  write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult>
+  reconcile(idempotencyKey: string): Promise<WriteResult>
+  revoke(): Promise<void>
+  conversation?(ref: Ref): Promise<Conversation | null>
+  historyHead?(stream:Ref,sessionOwner:Ref,grantVersion:string):Promise<number|null>
+  verifyHistoryWindow?(stream:Ref,owner:Ref,version:string,first:number,last:number,matches:(row:Change)=>boolean):Promise<boolean>
+  confirmMessages?(expectedOwner:Ref,rows:readonly Change[]):Promise<Set<Ref>>
+  participant?(ref: Ref): Promise<Participant | null>
+}
+export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness, slowScanMs?:number }
+export const entityLookupRouteSchema = z.object({
+  platform: z.string().regex(/\S/u), tenant: z.string().regex(/\S/u),
+  nativeIdPrefix: z.string().regex(/\S/u), entityType: z.string().min(1), freshness: freshnessSchema,
+}).strict()
+export type EntityLookupRoute = z.infer<typeof entityLookupRouteSchema>
+export type ResponsibilityFact = {
+  phase: 'pending_me' | 'waiting_other' | 'released' | 'done'
+  revision: number
+  /** Optional business time of the new assignment needed to reopen a personally completed step. */
+  reopenAt?: number
+  policy: string
+  conclusion: string
+  conclusionEn?: string
+  resolutionScope?: 'personal-step' | 'final-instance'
+  category: Obligation['category']
+}
+
+export interface ProjectedObligation {
+  readonly phase: 'pending_me' | 'waiting_other' | 'released' | 'done'
+  readonly direction?: 'i_owe' | 'owed_to_me' | 'waiting_on'
+  readonly revision: number
+  readonly reopenAt?: number
+  readonly policy: string
+  readonly conclusion: string
+  readonly conclusionEn?: string
+  readonly resolutionScope?: 'personal-step' | 'final-instance'
+  readonly category: Obligation['category']
+  readonly entityKey?: string
+  readonly stream?: string
+  readonly staleAfterMs?: number
+}
+
+export interface Capability {
+  /** Reads labels from archives created before responsibilities had bilingual conclusions. */
+  legacyConclusionEn?(value:string):string | undefined
+  responsibility?(item: Observation): ResponsibilityFact | null
+  projectObligation?(entity: Observation, selfId: string, prev?: Obligation | null): ProjectedObligation | null
+  descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
+    evidence?: EvidenceContract[], aclScope?: 'shared' | 'owner', schedulable?: boolean }
+  authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
+  /** One live object read, bracketed by source-side principal and grant checks. */
+  getAuthorized?(subject: EvidenceSubject): Promise<{observation:Observation,grant:BusinessGrant}>
+  /** An adapter may attest the grant used to enumerate membership. Object access still needs getAuthorized. */
+  discoverAuthorized?(query:string,scope:{owner:string,project:string,nativeIdPrefix?:string}):Promise<{keys:string[],grant:BusinessGrant}>
+  discoverKeys?(query:string,scope:{owner:string,project:string,nativeIdPrefix?:string}):Promise<string[]>
+  discover(queryName: string): Promise<Observation[]>
+  get(entityKey: string): Promise<Observation>
+}
+
+export interface EvaluateToolCallInput {
+  owner: string
+  tool: string
+  args?: Record<string, unknown>
+  toolKind?: string
+  cwd?: string
+  targetUrl?: string
+  connector?: string
+  category?: string
+  site?: string
+  scopeChain?: readonly string[]
+  taintTags?: readonly string[]
+  redLines?: readonly { code: string; reason?: string; refs?: readonly string[] }[]
+  redLineInput?: Record<string, unknown>
+}
+
+export interface ToolGateVerdict {
+  decision: 'deny' | 'require_approval' | 'always_allow'
+  reason: string
+  matchedRules: readonly unknown[]
+  winningScopeLevel?: 'deny' | 'site' | 'tool' | 'connector' | 'category'
+  redLines: readonly { code: string; reason?: string; refs?: readonly string[] }[]
+  taintNarrowed: boolean
+  effectiveSendMode: SendMode
+  dials?: {
+    sendMode: { value: SendMode; source: string; revision: number }
+    initiative: { value: Initiative; source: string; revision: number }
+    allowAuto60s: { value: boolean; source: string; revision: number }
+  }
+}
+
+export interface PolicyGatePort {
+  evaluateToolCall(input: EvaluateToolCallInput): ToolGateVerdict
+}
+export interface ModelRequest<T> {
+  purpose:'classify'|'knowledge'|'chief'|'draft'|'rule'
+  promptVersion:string
+  sensitivity:'normal'|'l4'|'unknown'
+  instructions:string
+  context:string
+  schemaName:string
+  output:z.ZodType<T>
+  signal?: AbortSignal
+  abortSignal?: AbortSignal
+}
+export interface ModelPort {
+  readonly model:string
+  generate<T>(request:ModelRequest<T>):Promise<T>
+}
+
+export interface ToolDefinitionSpec {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+}
+
+export interface ToolCallItem {
+  callId: string
+  name: string
+  argumentsJson: string
+}
+
+export type ChatTurnMessage =
+  | { role: 'user', content: string }
+  | { role: 'assistant', content: string, toolCalls?: ToolCallItem[] }
+  | { role: 'tool', callId: string, name: string, output: string }
+
+export interface ChatTurnRequest {
+  instructions: string
+  messages: readonly ChatTurnMessage[]
+  tools: readonly ToolDefinitionSpec[]
+  sensitivity: 'normal' | 'l4' | 'unknown'
+  timeoutMs?: number
+  model?: string
+  effort?: 'low' | 'medium' | 'high' | 'max'
+  signal?: AbortSignal
+  abortSignal?: AbortSignal
+}
+
+export interface ChatTurnUsage {
+  inputTokens: number
+  cachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  costUsd?: number
+}
+
+export interface ChatTurnResponse {
+  text: string
+  toolCalls: ToolCallItem[]
+  usage: ChatTurnUsage
+  model: string
+  latencyMs: number
+}
+
+export type StreamChunk =
+  | { type: 'text_delta', delta: string }
+  | { type: 'reasoning_delta', delta: string }
+  | { type: 'tool_call', call: ToolCallItem }
+  | { type: 'tool_result', callId: string, name: string, output: string, isError?: boolean }
+  | { type: 'usage', usage: ChatTurnUsage }
+  | { type: 'done', response?: ChatTurnResponse }
+
+export interface ChatModelPort {
+  readonly model: string
+  turn(request: ChatTurnRequest): Promise<ChatTurnResponse>
+  streamTurn?(request: ChatTurnRequest): AsyncIterable<StreamChunk>
+}
+
+export * from './pack-ports.ts'

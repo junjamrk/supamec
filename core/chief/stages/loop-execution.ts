@@ -1,0 +1,318 @@
+import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
+import { sensitivityFromTaintTags } from '../../harness/schema.ts'
+import type { ChatModelPort, ChatTurnUsage } from '../../model/aiu-gateway.ts'
+import {
+  evaluateChiefBeforeToolCall,
+  MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS,
+  shouldTriggerHardVerificationGate,
+} from '../intent-router.ts'
+import {
+  buildChiefLoopTools,
+  createChiefLoopModelPort,
+  formatTailMeter,
+  isEmptyToolResult,
+  runConcurrentSubtasksWithSlowTailAbort,
+  truncateToolOutput,
+} from '../loop-helpers.ts'
+import type {
+  ActiveSessionEntry,
+  AdaptivePlanResult,
+  ChiefAskInput,
+  ChiefMeterSnapshot,
+  LoopExecutionOutput,
+  SlowTailConvergenceResult,
+  TurnContextState,
+} from '../stage-types.ts'
+
+export { isEmptyToolResult, runConcurrentSubtasksWithSlowTailAbort }
+
+export interface FastPathEscalationCheckInput {
+  intentMode: TurnContextState['intentClassification']['mode']
+  consecutiveEmptyRounds: number
+  heterogeneousSourceCount: number
+  escalationsUsed: number
+  maxEscalations?: number
+  totalTokens: number
+  maxTotalTokens: number
+  elapsedMs: number
+  timeoutMs: number
+}
+
+export interface FastPathEscalationDecision {
+  escalate: boolean
+  reason: 'consecutive_misses' | 'heterogeneous_sources' | 'not_fast_path' | 'escalation_cap_reached' | 'insufficient_token_budget' | 'insufficient_time_budget' | 'threshold_not_met'
+}
+
+export function shouldEscalateFastPath(input: FastPathEscalationCheckInput): FastPathEscalationDecision {
+  if (input.intentMode !== 'fast_path') return { escalate: false, reason: 'not_fast_path' }
+  if (input.escalationsUsed >= (input.maxEscalations ?? 1)) {
+    return { escalate: false, reason: 'escalation_cap_reached' }
+  }
+  const triggerReason = input.consecutiveEmptyRounds >= 2
+    ? 'consecutive_misses'
+    : input.heterogeneousSourceCount >= 3
+      ? 'heterogeneous_sources'
+      : null
+  if (!triggerReason) return { escalate: false, reason: 'threshold_not_met' }
+  const remTokenRatio = input.maxTotalTokens > 0
+    ? Math.max(0, input.maxTotalTokens - input.totalTokens) / input.maxTotalTokens
+    : 0
+  if (remTokenRatio < 0.5) return { escalate: false, reason: 'insufficient_token_budget' }
+  const remTimeRatio = input.timeoutMs > 0
+    ? Math.max(0, input.timeoutMs - input.elapsedMs) / input.timeoutMs
+    : 0
+  if (remTimeRatio < 0.5) return { escalate: false, reason: 'insufficient_time_budget' }
+  return { escalate: true, reason: triggerReason }
+}
+
+export interface LoopExecutionStageInput {
+  input: ChiefAskInput
+  turn: TurnContextState
+  plan: AdaptivePlanResult
+  model: ChatModelPort
+  now: () => number
+  activeSessions: Map<string, ActiveSessionEntry>
+}
+
+export function computeSwarmFanoutTimeoutBudget(remainingTurnMs: number): number {
+  if (remainingTurnMs < 2_000) {
+    return Math.max(100, remainingTurnMs)
+  }
+  // Anthropic Lead-Subagent Effort Scaling: reserve at least 30% (floor 1200ms) for Lead synthesis & Verdict validation.
+  const leadSynthesisReserveMs = Math.max(1_200, Math.floor(remainingTurnMs * 0.30))
+  return Math.max(500, remainingTurnMs - leadSynthesisReserveMs)
+}
+
+export class LoopExecutionStage {
+  async execute(params: LoopExecutionStageInput): Promise<LoopExecutionOutput> {
+    const { input, turn, plan, model, now, activeSessions } = params
+    const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+    const failedCallsAndFixes: Array<{ tool: string; error: string; fix?: string }> = []
+    const recentToolFailures = new Map<string, { tool: string; error: string }>()
+    const callArgsById = new Map<string, Record<string, unknown>>()
+    let activeTurn = 1
+    let approvalBlockedReason: string | undefined
+    let escalationsUsed = 0
+    let consecutiveEmptyRounds = 0
+    let currentTurnToolCount = 0
+    let currentTurnAllEmpty = true
+    const heterogeneousSources = new Set<string>()
+    let slowTailMeta: SlowTailConvergenceResult | undefined
+
+    let effectivePrompt = turn.question
+    const hasExplicitSwarm = Boolean(input.swarmSubtasks && input.swarmSubtasks.length > 0)
+    const canAutoSwarm = hasExplicitSwarm || Boolean(input.readonlyHelperRunner) || turn.hasLiveHarnessBackend
+    if (plan.mode === 'parallel_readonly_swarm' && canAutoSwarm) {
+      const remBeforeSwarm = Math.max(100, turn.timeoutMs - Math.max(0, now() - turn.startedAt))
+      const derivedQueries = hasExplicitSwarm
+        ? undefined
+        : await plan.deriveReadonlySubqueries({ timeoutMs: Math.min(2_500, Math.floor(remBeforeSwarm * 0.20)) })
+      const remForFanout = Math.max(100, turn.timeoutMs - Math.max(0, now() - turn.startedAt))
+      const swarmRes = await plan.fanoutReadonlyHelpers({
+        ...(hasExplicitSwarm ? { subtasks: input.swarmSubtasks } : {}),
+        ...(input.readonlyHelperRunner ? { helperRunner: input.readonlyHelperRunner } : {}),
+        ...(derivedQueries ? { queries: derivedQueries, sources: derivedQueries.map(q => q.source) } : {}),
+        reason: 'parallel_readonly_swarm',
+        timeoutMs: computeSwarmFanoutTimeoutBudget(remForFanout),
+        abortSignal: input.abortSignal,
+      })
+      for (const c of swarmRes.citations) turn.citations.add(c)
+      if (swarmRes.timedOut) slowTailMeta = swarmRes
+      if (swarmRes.evidenceSummaries.length > 0) {
+        effectivePrompt = `${turn.question}\n\n[Read-Only Swarm Evidence]\n${swarmRes.evidenceSummaries.join('\n')}`
+      }
+    }
+
+    const makeMeter = (turns: number): ChiefMeterSnapshot => ({
+      turns, maxTurns: turn.maxTurns, inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens,
+      outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, maxTotalTokens: turn.maxTotalTokens,
+      elapsedMs: Math.max(0, now() - turn.startedAt), timeoutMs: turn.timeoutMs,
+    })
+
+    const hasCanonicalQueryKb = turn.turnTools.some((t) => t.name === 'query_kb')
+    const loopTools = buildChiefLoopTools({
+      turn, now, hasCanonicalQueryKb, getActiveTurn: () => activeTurn, recentToolFailures, failedCallsAndFixes,
+      onToolObserved: (toolName, nonEmpty) => {
+        currentTurnToolCount += 1
+        if (nonEmpty) currentTurnAllEmpty = false
+        heterogeneousSources.add(toolName)
+      },
+    })
+
+    const onChunk = input.onChunk
+    const modelPortForLoop = createChiefLoopModelPort(model, turn.effectiveModel, onChunk)
+    const persistedSess = turn.durableStore.getSession(turn.sessionId)
+    const loop = new HarnessAgentLoop({
+      sessionId: turn.sessionId, runId: turn.runId, model: turn.effectiveModel, systemPrompt: turn.instructions,
+      sensitivity: turn.resolvedCtx.maxSensitivity === 'normal'
+        ? 'normal' : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'unknown')),
+      modelPort: modelPortForLoop, tools: loopTools, initialMessages: input.history, durableStore: turn.durableStore,
+      lcm: turn.lcm, compactionThreshold70: 0.70,
+      initialCounters: persistedSess ? {
+        turns: persistedSess.turns ?? 0, inputTokens: persistedSess.inputTokens ?? 0,
+        cachedInputTokens: persistedSess.cachedInputTokens ?? 0, outputTokens: persistedSess.outputTokens ?? 0,
+        totalTokens: persistedSess.usedTokens ?? 0, costUsd: persistedSess.costUsd ?? 0,
+      } : undefined,
+      maxTurns: turn.maxTurns, budgetTokens: turn.maxTotalTokens, timeoutMs: turn.timeoutMs, nowMs: now,
+      formatToolOutput: (raw, meta) => `${truncateToolOutput(raw, turn.maxToolChars)}\n${formatTailMeter(makeMeter(meta.turn))}`,
+      onSafetyMetadataExtracted: (meta) => {
+        if (meta.taintTags.length > 0) {
+          turn.recordTurnTaint(sensitivityFromTaintTags(meta.taintTags, 'normal'), meta.taintTags)
+          turn.durableStore.addSessionTaint(turn.sessionId, meta.taintTags, now())
+        }
+        for (const dk of meta.draftKeys) if (!turn.draftKeys.includes(dk)) turn.draftKeys.push(dk)
+        for (const c of meta.citations) {
+          if (typeof c === 'string') turn.citations.add(c)
+          else if (c.claimId) turn.citations.add(`claim:${c.claimId}`)
+        }
+      },
+      beforeToolCall: async (toolName, args) => {
+        if (MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS.has(toolName)) {
+          plan.ensureMutatingDag()
+        }
+        return evaluateChiefBeforeToolCall({
+          toolName, args, owner: turn.resolvedCtx.owner, sessionId: turn.sessionId, runId: turn.runId,
+          turnTools: turn.turnTools, hasCanonicalQueryKb, turnTaintTags: turn.turnTaintTags,
+          policyGate: turn.policyGate, hookBus: turn.hookBus, durableStore: turn.durableStore, now,
+          onApprovalBlocked: (reason) => { approvalBlockedReason = reason },
+          onAbortLoop: () => loop.abort(),
+        })
+      },
+      onEvent: async (ev) => {
+        if (ev.type === 'turn_start') {
+          activeTurn = ev.turn
+          currentTurnToolCount = 0
+          currentTurnAllEmpty = true
+        } else if (ev.type === 'text_delta') {
+          await onChunk?.({ type: 'text_delta', delta: ev.delta })
+        } else if (ev.type === 'reasoning_delta') {
+          await onChunk?.({ type: 'reasoning_delta', delta: ev.delta })
+        } else if (ev.type === 'tool_start') {
+          const safeStartArgs = ev.args && typeof ev.args === 'object' && !Array.isArray(ev.args)
+            ? (ev.args as Record<string, unknown>)
+            : {}
+          callArgsById.set(ev.toolCallId, safeStartArgs)
+          await onChunk?.({
+            type: 'tool_call',
+            call: { callId: ev.toolCallId, name: ev.toolName, argumentsJson: JSON.stringify(ev.args ?? {}) },
+          })
+        } else if (ev.type === 'turn_end') {
+          usage.inputTokens += ev.usage.input; usage.cachedInputTokens += ev.usage.cachedInput
+          usage.outputTokens += ev.usage.output; usage.totalTokens += ev.usage.total
+          turn.durableStore.recordSessionTurnUsage(turn.sessionId, {
+            turnsDelta: 1, inputTokens: ev.usage.input, cachedInputTokens: ev.usage.cachedInput,
+            outputTokens: ev.usage.output, totalTokens: ev.usage.total,
+          }, now())
+          await onChunk?.({
+            type: 'usage',
+            usage: { inputTokens: ev.usage.input, cachedInputTokens: ev.usage.cachedInput, outputTokens: ev.usage.output, totalTokens: ev.usage.total },
+          })
+          if (currentTurnToolCount > 0) consecutiveEmptyRounds = currentTurnAllEmpty ? consecutiveEmptyRounds + 1 : 0
+          const escDecision = shouldEscalateFastPath({
+            intentMode: plan.mode, consecutiveEmptyRounds, heterogeneousSourceCount: heterogeneousSources.size,
+            escalationsUsed, maxEscalations: plan.escalationPolicy.maxEscalations, totalTokens: usage.totalTokens,
+            maxTotalTokens: turn.maxTotalTokens, elapsedMs: Math.max(0, now() - turn.startedAt), timeoutMs: turn.timeoutMs,
+          })
+          if (escDecision.escalate && (input.readonlyHelperRunner || turn.harness.hasExecutionBackend())) {
+            escalationsUsed += 1
+            const remMs = Math.max(100, turn.timeoutMs - Math.max(0, now() - turn.startedAt))
+            const helperRes = await plan.fanoutReadonlyHelpers({
+              helperRunner: input.readonlyHelperRunner, reason: escDecision.reason,
+              sources: [...heterogeneousSources], timeoutMs: computeSwarmFanoutTimeoutBudget(remMs), abortSignal: input.abortSignal,
+            })
+            for (const c of helperRes.citations) turn.citations.add(c)
+            if (helperRes.timedOut) slowTailMeta = helperRes
+            if (helperRes.evidenceSummaries.length > 0) {
+              loop.steer(`[seatbelt_ro Escalation Evidence (${escDecision.reason})]\n${helperRes.evidenceSummaries.join('\n')}`)
+            }
+          }
+        } else if (ev.type === 'tool_end') {
+          const recordedArgs = callArgsById.get(ev.toolCallId) ?? {}
+          callArgsById.delete(ev.toolCallId)
+          if (turn.hookBus) {
+            void turn.hookBus.emit('afterToolCall', {
+              toolName: ev.toolName, args: recordedArgs, result: ev.result, error: ev.isError ? 'tool_error' : undefined,
+              durationMs: ev.elapsedMs, owner: turn.resolvedCtx.owner, sessionId: turn.sessionId, runId: turn.runId,
+            })
+          }
+          if (!turn.recordedCallIds.has(ev.toolCallId)) {
+            turn.recordedCallIds.add(ev.toolCallId); turn.rehydratedCallIds.add(ev.toolCallId)
+            const errDetail = ev.isError && ev.result && typeof ev.result === 'object' && 'error' in (ev.result as Record<string, unknown>)
+              ? String((ev.result as Record<string, unknown>).error).slice(0, 120)
+              : (ev.isError ? 'tool_error' : 'ok')
+            turn.toolCalls.push({
+              turn: activeTurn, name: ev.toolName, args: recordedArgs, ok: !ev.isError,
+              elapsedMs: ev.elapsedMs, summary: errDetail,
+            })
+          }
+          await onChunk?.({
+            type: 'tool_result', callId: ev.toolCallId, name: ev.toolName,
+            output: typeof ev.result === 'string' ? ev.result : JSON.stringify(ev.result ?? {}), isError: ev.isError,
+          })
+        }
+      },
+    })
+
+    turn.harness.attachLoop(turn.sessionId, loop)
+    const sessionEntry: ActiveSessionEntry = { loop, harness: turn.harness, runId: turn.runId, aborted: false }
+    activeSessions.set(turn.sessionId, sessionEntry)
+    const onClientAbort = () => { sessionEntry.aborted = true; loop.abort() }
+    if (input.abortSignal?.aborted) onClientAbort()
+    else input.abortSignal?.addEventListener('abort', onClientAbort, { once: true })
+
+    let loopRes
+    try {
+      loopRes = turn.shouldResume ? await loop.resume() : await loop.run(effectivePrompt)
+      if (
+        loopRes.stoppedReason === 'completed'
+        && !sessionEntry.aborted
+        && !approvalBlockedReason
+        && shouldTriggerHardVerificationGate({
+          classification: turn.intentClassification, durableStore: turn.durableStore,
+          runId: turn.runId, sessionId: turn.sessionId, toolCalls: turn.toolCalls,
+          draftKeys: turn.draftKeys, enforceIndependentVerification: input.enforceIndependentVerification,
+        })
+      ) {
+        if (turn.hasLiveHarnessBackend) {
+          await turn.harness.dagScheduler.runAutonomousVerification({
+            runId: turn.runId,
+            generatorSessionId: turn.sessionId,
+            question: turn.question,
+            candidateAnswer: loopRes.text,
+            toolCalls: turn.toolCalls,
+            citations: [...turn.citations],
+            draftKeys: turn.draftKeys,
+            verifierRole: turn.intentClassification.verifierRole ?? 'verifier',
+            taintTags: [...turn.turnTaintTags],
+            maxSensitivity: turn.getTurnSensitivity(),
+            timeoutMs: Math.max(500, turn.timeoutMs - Math.max(0, now() - turn.startedAt)),
+          })
+        }
+        if (
+          loopRes.turns < turn.maxTurns
+          && shouldTriggerHardVerificationGate({
+            classification: turn.intentClassification, durableStore: turn.durableStore,
+            runId: turn.runId, sessionId: turn.sessionId, toolCalls: turn.toolCalls,
+            draftKeys: turn.draftKeys, enforceIndependentVerification: input.enforceIndependentVerification,
+          })
+        ) {
+          const repairPrompt = [
+            '[Verification Gate · Auto-Repair] HOST_FACTS 宿主事实门禁检测到本轮已实际执行高风险变更或存在待验证任务，但尚未获得独立 Verifier 的通过收据（VerificationReceipt: verifierSessionId !== claimedBySessionId）。',
+            '请立即派发/完成独立 verifier 验证并获取通过收据后再输出最终结论。',
+          ].join('\n')
+          const repairRes = await loop.run(repairPrompt)
+          loopRes = { ...repairRes, text: repairRes.text.trim() || loopRes.text, turns: Math.max(loopRes.turns + 1, repairRes.turns) }
+        }
+      }
+    } finally {
+      turn.harness.detachLoop(turn.sessionId)
+      input.abortSignal?.removeEventListener('abort', onClientAbort)
+      if (activeSessions.get(turn.sessionId) === sessionEntry) activeSessions.delete(turn.sessionId)
+    }
+
+    return {
+      loopRes, usage, aborted: sessionEntry.aborted, approvalBlockedReason, failedCallsAndFixes, recentToolFailures, escalationsUsed,
+      ...(slowTailMeta ? { slowTailMeta } : {}),
+    }
+  }
+}

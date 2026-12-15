@@ -1,0 +1,405 @@
+import {
+  extractCanonicalRuntimeId,
+  isExternalCliRuntime,
+  isSensitivityPermitted,
+  mergeTaintTags,
+  sensitivityFromTaintTags,
+  type HarnessTrustTag,
+} from './schema.ts'
+import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
+import {
+  HarnessPolicyError,
+  type AddressingResolution,
+  type HandoffInput,
+  type HandoffResult,
+  type HarnessCoreState,
+  type ReadBoardResult,
+  type WaitConditionInput,
+  type WaitResult,
+} from './types.ts'
+import { executeMailboxHandoff, resolveAddressingTargetInCore } from './mailbox/handoff.ts'
+import type { MailboxRunnerBridge, MailboxSpawnerBridge } from './mailbox/types.ts'
+import { waitForMailboxCondition } from './mailbox/wait.ts'
+
+export type { MailboxRunnerBridge, MailboxSpawnerBridge }
+
+export class MailboxRouter {
+  private readonly core: HarnessCoreState
+  private readonly coalesceTimers = new Map<string, NodeJS.Timeout>()
+  private readonly deliveries = new Map<string, Promise<number>>()
+  private runner?: MailboxRunnerBridge
+  private spawner?: MailboxSpawnerBridge
+
+  constructor(core: HarnessCoreState) {
+    this.core = core
+  }
+
+  bind(deps: { runner: MailboxRunnerBridge; spawner: MailboxSpawnerBridge }): void {
+    this.runner = deps.runner
+    this.spawner = deps.spawner
+  }
+
+  // ---- Durable Wakeup Queue + 500ms Coalescing Window ----
+
+  enqueueWakeup(input: {
+    targetSessionId: string
+    sourceSessionId?: string | null
+    priority?: number
+    kind: string
+    payload?: Record<string, unknown>
+    dedupeKey?: string | null
+  }): WakeupQueueItem {
+    const now = this.core.nowMs()
+    const item = this.core.store.enqueueWakeup({
+      targetSessionId: input.targetSessionId,
+      sourceSessionId: input.sourceSessionId ?? null,
+      priority: input.priority ?? 0,
+      kind: input.kind,
+      payload: input.payload ?? {},
+      dedupeKey: input.dedupeKey ?? null,
+      nowMs: now,
+    })
+
+    this.schedule(input.targetSessionId)
+    return item
+  }
+
+  private schedule(target: string, delay = this.core.wakeupCoalesceMs): void {
+    if (this.core.closed || !this.core.wakeupCoalesceMs || this.coalesceTimers.has(target)) return
+    const timer = setTimeout(() => {
+      this.coalesceTimers.delete(target)
+      void this.flushWakeups(target).catch(() => this.schedule(target, Math.max(1000, delay * 2)))
+    }, Math.min(30_000, delay))
+    timer.unref?.()
+    this.coalesceTimers.set(target, timer)
+  }
+
+  recover(): void {
+    for (const target of this.core.store.pendingWakeupTargets()) this.schedule(target)
+  }
+
+  async drain(): Promise<void> {
+    await Promise.allSettled([...this.deliveries.values()])
+  }
+
+  listPendingWakeups(targetSessionId?: string): WakeupQueueItem[] {
+    return this.core.store.listPendingWakeups(targetSessionId)
+  }
+
+  async flushWakeups(targetSessionId?: string): Promise<number> {
+    if (this.core.closed) return 0
+
+    const targets = targetSessionId ? [targetSessionId] : this.core.store.pendingWakeupTargets()
+    let count = 0
+    for (const target of targets) {
+      if (this.deliveries.has(target)) continue
+      const work = this.deliver(target)
+      this.deliveries.set(target, work)
+      try {
+        count += await work
+      } finally {
+        this.deliveries.delete(target)
+      }
+    }
+    return count
+  }
+
+  private async deliver(tid: string): Promise<number> {
+    const rawItems = this.core.store.claimWakeupBatch(tid)
+    if (!rawItems.length) return 0
+    const now = this.core.nowMs()
+    // Deduplicate items sharing the same dedupeKey while keeping full provenance count
+    const seenKeys = new Set<string>()
+    const coalesced: WakeupQueueItem[] = []
+    for (const it of rawItems) {
+      if (it.dedupeKey) {
+        if (seenKeys.has(it.dedupeKey)) continue
+        seenKeys.add(it.dedupeKey)
+      }
+      coalesced.push(it)
+    }
+
+    if (!this.runner && !this.core.chiefContinuation) return 0
+    const target = this.core.store.getSession(tid)
+    if (!target || target.state === 'stopped' || target.state === 'blocked') return 0
+    const run = this.core.store.getRun(target.runId)
+    if (!run || run.state === 'stopped' || run.outboxFrozen) return 0
+
+    const canExecuteTarget =
+      (extractCanonicalRuntimeId(target.runtimeId) === 'internal' &&
+        !isExternalCliRuntime(target.runtimeId) &&
+        Boolean(this.core.modelPort)) ||
+      Boolean(this.core.resolveRuntimeAdapter(target.runtimeId))
+
+    const lines = coalesced.map((c) => {
+      const src = c.sourceSessionId ? `from=${c.sourceSessionId}` : 'source=system'
+      return `- [${c.kind}] (${src}): ${JSON.stringify(c.payload)}`
+    })
+    const notice =
+      coalesced.length === 1
+        ? `Wakeup event [${coalesced[0]!.kind}]: ${lines[0]}`
+        : `Coalesced wakeup batch (${coalesced.length} events):\n${lines.join('\n')}`
+
+    if (target.kind === 'chief' && this.core.chiefContinuation && target.state === 'running') {
+      this.schedule(tid)
+      return 0
+    }
+    if (target.state === 'running' && this.runner) {
+      await this.runner.steerSession(tid, notice, 'steer')
+    } else if (
+      target.kind === 'chief' &&
+      target.state === 'waiting' &&
+      this.core.chiefContinuation &&
+      !this.core.executions.has(tid)
+    ) {
+      await this.core.chiefContinuation(tid, coalesced)
+    } else if (target.state === 'waiting' && this.runner && canExecuteTarget && !this.core.executions.has(tid)) {
+      await this.runner.launchSession(tid, { prompt: notice })
+    } else {
+      return 0
+    }
+    const delivered = this.core.store.markWakeupsDelivered(rawItems.map(i => i.id), now)
+    this.core.emitAndRecordEvent({
+      runId: target.runId,
+      sessionId: target.sessionId,
+      kind: 'wakeup.delivered',
+      taintTags: target.taintTags,
+      payload: {
+        coalescedCount: rawItems.length,
+        uniqueCount: coalesced.length,
+        kinds: coalesced.map((c) => c.kind),
+        targetState: target.state,
+      },
+      nowMs: now,
+    })
+
+    if (this.core.store.listPendingWakeups(tid).length) this.schedule(tid)
+    return delivered
+  }
+
+  close(): void {
+    for (const timer of this.coalesceTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.coalesceTimers.clear()
+  }
+
+  // ---- Board & Peer Messaging (I3 + L4 Redaction) ----
+
+  postBoard(input: {
+    runId: string
+    fromSessionId: string
+    toSessionId?: string | null
+    topic?: string
+    body: string
+    trustTag?: HarnessTrustTag
+    taintTags?: readonly string[]
+  }): ReturnType<HarnessStore['postBoardMessage']> {
+    const now = this.core.nowMs()
+    const sender = this.core.store.getSession(input.fromSessionId)
+    if (!sender || sender.runId !== input.runId) {
+      throw new HarnessPolicyError('not_found', 'I3', `Sender session not found in run: ${input.fromSessionId}`)
+    }
+    const sensitivityTag = sender.maxSensitivity === 'l4'
+      ? ['l4']
+      : sender.maxSensitivity === 'unknown'
+        ? ['unknown']
+        : []
+    const stampedTaint = mergeTaintTags(sender.taintTags, [...sensitivityTag, ...(input.taintTags ?? [])])
+
+    const msg = this.core.store.postBoardMessage({
+      runId: input.runId,
+      fromSessionId: input.fromSessionId,
+      toSessionId: input.toSessionId ?? null,
+      topic: input.topic ?? 'general',
+      body: input.body,
+      trustTag: input.trustTag ?? 'agent_dreamed',
+      taintTags: stampedTaint,
+      nowMs: now,
+    })
+
+    this.core.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: input.fromSessionId,
+      kind: 'board.posted',
+      taintTags: stampedTaint,
+      payload: {
+        msgId: msg.msgId,
+        toSessionId: msg.toSessionId,
+        topic: msg.topic,
+        trustTag: msg.trustTag,
+      },
+      nowMs: now,
+      canonicalSse: {
+        event: 'board.posted',
+        payload: {
+          msgId: msg.msgId,
+          fromSessionId: msg.fromSessionId,
+          toSessionId: msg.toSessionId,
+          topic: msg.topic,
+          trustTag: msg.trustTag,
+        },
+      },
+    })
+
+    if (msg.toSessionId && msg.toSessionId !== input.fromSessionId) {
+      this.enqueueWakeup({
+        targetSessionId: msg.toSessionId,
+        sourceSessionId: input.fromSessionId,
+        priority: 5,
+        kind: 'message_received',
+        payload: {
+          msgId: msg.msgId,
+          topic: msg.topic,
+          preview: msg.body.slice(0, 240),
+        },
+        dedupeKey: `board:${msg.msgId}`,
+      })
+    }
+
+    return msg
+  }
+
+  /**
+   * Reads board messages visible to `input.sessionId`.
+   * L4/higher-sensitivity items for lower-clearance readers are filtered & redacted cleanly
+   * (`redactedCount` incremented) instead of throwing `taint_violation` DoS.
+   */
+  readBoard(input: {
+    runId: string
+    sessionId: string
+    topic?: string
+    sinceMs?: number
+    unackedOnly?: boolean
+    ack?: boolean
+    limit?: number
+  }): ReadBoardResult {
+    const now = this.core.nowMs()
+    const reader = this.core.store.getSession(input.sessionId)
+    if (!reader || reader.runId !== input.runId) {
+      throw new HarnessPolicyError('not_found', 'I3', `Reader session not found in run: ${input.sessionId}`)
+    }
+
+    const allMessages = this.core.store.readBoardMessages(input.runId, {
+      forSessionId: input.sessionId,
+      topic: input.topic,
+      sinceMs: input.sinceMs,
+      unackedOnly: input.unackedOnly,
+      limit: input.limit,
+    })
+
+    const messages: ReturnType<HarnessStore['readBoardMessages']> = []
+    const incomingTags: string[] = []
+    let redactedCount = 0
+    const redactedIds: string[] = []
+    const readerIsExternal = isExternalCliRuntime(reader.runtimeId)
+
+    for (const msg of allMessages) {
+      const msgSens = sensitivityFromTaintTags(msg.taintTags, 'normal')
+      const blockedForExternal = readerIsExternal && msgSens === 'l4'
+      const blockedByCeiling = !isSensitivityPermitted(msgSens, reader.providerCeiling)
+      if (blockedForExternal || blockedByCeiling) {
+        redactedCount += 1
+        redactedIds.push(msg.msgId)
+        continue
+      }
+      messages.push(msg)
+      for (const t of msg.taintTags) incomingTags.push(t)
+    }
+
+    if (redactedCount > 0) {
+      this.core.emitAndRecordEvent({
+        runId: input.runId,
+        sessionId: reader.sessionId,
+        kind: 'security.board_l4_redacted',
+        payload: {
+          readerSessionId: reader.sessionId,
+          readerRuntimeId: reader.runtimeId,
+          readerCeiling: reader.providerCeiling,
+          redactedCount,
+          redactedMsgIds: redactedIds,
+        },
+        nowMs: now,
+      })
+    }
+
+    const updatedSession =
+      incomingTags.length > 0
+        ? (this.core.store.addSessionTaint(reader.sessionId, incomingTags, now) ?? reader)
+        : reader
+
+    if (input.ack) {
+      for (const msg of messages) {
+        this.core.store.ackBoardMessage(msg.msgId, reader.sessionId, now)
+      }
+    }
+
+    this.core.emitAndRecordEvent({
+      runId: input.runId,
+      sessionId: reader.sessionId,
+      kind: 'board.read',
+      taintTags: updatedSession.taintTags,
+      payload: { count: messages.length, redactedCount, mergedTaintTags: updatedSession.taintTags },
+      nowMs: now,
+    })
+
+    return {
+      messages,
+      redactedCount,
+      session: updatedSession,
+      mergedTaintTags: updatedSession.taintTags,
+    }
+  }
+
+  // ---- Zero-Token Async Wait ----
+
+  wait(input: WaitConditionInput): Promise<WaitResult> {
+    return waitForMailboxCondition(this.core, (req) => this.readBoard(req), input)
+  }
+
+  // ---- 5-Tier Addressing & Anti-Loop Bounded Handoff ----
+
+  resolveAddressingTarget(input: {
+    runId: string
+    owner: string
+    target: string
+  }): AddressingResolution | null {
+    return resolveAddressingTargetInCore(this.core, input)
+  }
+
+  async handoffToAgent(input: HandoffInput): Promise<HandoffResult> {
+    const run = this.core.store.getRun(input.runId)
+    if (!run) {
+      throw new HarnessPolicyError('not_found', 'I1', `Run not found: ${input.runId}`)
+    }
+    const deliveryKey =
+      input.deliveryKey?.trim() ||
+      `handoff:${input.runId}:${input.fromSessionId}:${input.target}:${sha256Hex(input.reason).slice(0, 12)}`
+    const inflightKey = `${input.runId}\0${deliveryKey}`
+    const inflight = this.core.inflightHandoffs.get(inflightKey)
+    if (inflight) {
+      const prev = await inflight
+      return { ...prev, deduplicated: true }
+    }
+
+    const work = executeMailboxHandoff(
+      {
+        core: this.core,
+        runner: this.runner,
+        spawner: this.spawner,
+        postBoard: (req) => this.postBoard(req),
+      },
+      input,
+      run,
+      deliveryKey,
+    )
+    this.core.inflightHandoffs.set(inflightKey, work)
+    try {
+      return await work
+    } finally {
+      if (this.core.inflightHandoffs.get(inflightKey) === work) {
+        this.core.inflightHandoffs.delete(inflightKey)
+      }
+    }
+  }
+}

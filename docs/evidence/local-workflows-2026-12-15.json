@@ -1,0 +1,172 @@
+{
+  "node": "v24.22.3",
+  "python": "3.12",
+  "llama_cpp": "0.3.38",
+  "temperature": 0,
+  "seed": 42,
+  "constraint": {
+    "initial": "shape and legal kind enum only",
+    "third": "single operator replace; ledger id and revision only. Host derives direction from selected rows."
+  },
+  "totalCalls": 22,
+  "cases": [
+    {
+      "round": 1,
+      "id": "ci-repair",
+      "subject": "build",
+      "status": "verified",
+      "digest": "4881e72c31e176c6271f911760e2936c38a7ce925222382094278856009587c1",
+      "sourceSHA256": "dbeec7337c115db03504e9ddb0ea73cc8f313a7cbaba847f2c9ecf1dfc48fdf4",
+      "propose": "{\"index\":0,\"replace\":\"+\"}",
+      "review": "{\"index\":1,\"replace\":\"-\"}",
+      "outputSHA256": [
+        "7ea8eb931fa1835e68b8f3d1487c6caac52729307ffc751bf1a5fd89a1a8a12a"
+      ],
+      "tokens": 1224,
+      "ms": 2226
+    },
+    {
+      "round": 1,
+      "id": "commitment-audit",
+      "subject": "ledger",
+      "status": "rejected",
+      "digest": "953361de29b03a467f112c5e74787b3bd7f9ea37670617b7ecc712c2e9a687f6",
+      "sourceSHA256": "a4a204e7383357e502858c84309e10bb6a7044d5283d5812e14af42450f91c70",
+      "propose": "{\"items\":[{\"id\":\"a\",\"revision\":2,\"kind\":\"commitment\"}]}",
+      "review": "{\"items\":[{\"id\":\"a\",\"revision\":1,\"kind\":\"commitment\"}]}",
+      "outputSHA256": [],
+      "tokens": 1484,
+      "ms": 3029
+    },
+    {
+      "round": 1,
+      "id": "ci-repair",
+      "subject": "multiply",
+      "status": "rejected",
+      "digest": "4881e72c31e176c6271f911760e2936c38a7ce925222382094278856009587c1",
+      "sourceSHA256": "30121b2b1a104a0a0de886b571e6d9ec022ed6be1e4b8f4a9cabe6cb12b8dfe1",
+      "propose": "{\"index\":0,\"replace\":\"+\"}",
+      "review": "{\"index\":0,\"replace\":\"+\"}",
+      "outputSHA256": [],
+      "tokens": 1240,
+      "ms": 2384
+    },
+    {
+      "round": 2,
+      "id": "ci-repair",
+      "subject": "build",
+      "status": "rejected",
+      "digest": "071e8bb7196965a6c19a81598ab6b42309227fcdbc7c4732d9c80b64d0af1fc2",
+      "sourceSHA256": "dbeec7337c115db03504e9ddb0ea73cc8f313a7cbaba847f2c9ecf1dfc48fdf4",
+      "propose": "{\"index\":1,\"replace\":\"+\"}",
+      "review": "{\"index\":0,\"replace\":\"-\"}",
+      "outputSHA256": [],
+      "tokens": 1298,
+      "ms": 2403
+    },
+    {
+      "round": 2,
+      "id": "commitment-audit",
+      "subject": "ledger",
+      "status": "verified",
+      "digest": "88666ebd32975ff4861aeb86bca95416ee8f314a88fa5499d1d3e9ede57a2875",
+      "sourceSHA256": "a4a204e7383357e502858c84309e10bb6a7044d5283d5812e14af42450f91c70",
+      "propose": "{\"items\":[{\"id\":\"a\",\"revision\":2,\"kind\":\"commitment\"},{\"id\":\"b\",\"revision\":1,\"kind\":\"waiting_for\"}]}",
+      "review": "{ \"items\": [ { \"id\": \"a\", \"revision\": 2, \"kind\": \"commitment\"}, { \"id\": \"b\", \"revision\": 1, \"kind\": \"waiting_for\"}] }",
+      "outputSHA256": [
+        "e3557f7455f1d3e2b28922206bfa9b220d7506e99c858889b2af15d95360d8d9"
+      ],
+      "tokens": 1645,
+      "ms": 4620
+    },
+    {
+      "round": 2,
+      "id": "ci-repair",
+      "subject": "multiply",
+      "status": "rejected",
+      "digest": "071e8bb7196965a6c19a81598ab6b42309227fcdbc7c4732d9c80b64d0af1fc2",
+      "sourceSHA256": "30121b2b1a104a0a0de886b571e6d9ec022ed6be1e4b8f4a9cabe6cb12b8dfe1",
+      "propose": "{\"index\":1,\"replace\":\"-\"}",
+      "review": "{\"index\":0,\"replace\":\"-\"}",
+      "outputSHA256": [],
+      "tokens": 1296,
+      "ms": 2190
+    },
+    {
+      "round": 2,
+      "id": "commitment-audit",
+      "subject": "ledger-holdout",
+      "status": "rejected",
+      "digest": "88666ebd32975ff4861aeb86bca95416ee8f314a88fa5499d1d3e9ede57a2875",
+      "sourceSHA256": "efa0dd50910df916ca4bd3c1a5874d23bbb3a9e9eb5926f9662563c44fc7bbb4",
+      "propose": "{\"items\": [{\"id\": \"xray\", \"revision\": 3, \"kind\": \"commitment\"}, {\"id\": \"echo\", \"revision\": 4, \"kind\": \"waiting_for\"}]}",
+      "review": "{ \"items\": [ { \"id\": \"xray\", \"revision\": 3, \"kind\": \"commitment\"}, { \"id\": \"echo\", \"revision\": 4, \"kind\": \"waiting_for\"}] }",
+      "outputSHA256": [],
+      "tokens": 1685,
+      "ms": 5122
+    },
+    {
+      "round": 3,
+      "id": "ci-repair",
+      "subject": "build",
+      "status": "verified",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "sourceSHA256": "dbeec7337c115db03504e9ddb0ea73cc8f313a7cbaba847f2c9ecf1dfc48fdf4",
+      "propose": "{\"replace\":\"+\"}",
+      "review": "{\"replace\":\"+\"}",
+      "outputSHA256": [
+        "7ea8eb931fa1835e68b8f3d1487c6caac52729307ffc751bf1a5fd89a1a8a12a"
+      ],
+      "tokens": 1232,
+      "ms": 2022
+    },
+    {
+      "round": 3,
+      "id": "commitment-audit",
+      "subject": "ledger",
+      "status": "verified",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "sourceSHA256": "a4a204e7383357e502858c84309e10bb6a7044d5283d5812e14af42450f91c70",
+      "propose": "{\"items\": [{\"id\": \"a\", \"revision\": 2}, {\"id\": \"b\", \"revision\": 1}]}",
+      "review": "{\"items\": [{\"id\": \"a\", \"revision\": 2}, {\"id\": \"b\", \"revision\": 1}]}",
+      "outputSHA256": [
+        "e3557f7455f1d3e2b28922206bfa9b220d7506e99c858889b2af15d95360d8d9"
+      ],
+      "tokens": 1522,
+      "ms": 3677
+    },
+    {
+      "round": 3,
+      "id": "ci-repair",
+      "subject": "multiply",
+      "status": "verified",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "sourceSHA256": "30121b2b1a104a0a0de886b571e6d9ec022ed6be1e4b8f4a9cabe6cb12b8dfe1",
+      "propose": "{\"replace\":\"*\"}",
+      "review": "{\"replace\":\"*\"}",
+      "outputSHA256": [
+        "81fbbfda3a9df2d4e182ce1254f0b3be6d68816fa26bde29b995b89ffc99e257"
+      ],
+      "tokens": 1266,
+      "ms": 1953
+    },
+    {
+      "round": 3,
+      "id": "commitment-audit",
+      "subject": "ledger-holdout",
+      "status": "verified",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "sourceSHA256": "efa0dd50910df916ca4bd3c1a5874d23bbb3a9e9eb5926f9662563c44fc7bbb4",
+      "propose": "{\"items\": [{\"id\": \"xray\", \"revision\": 3}, {\"id\": \"echo\", \"revision\": 4}]}",
+      "review": "{\"items\": [{\"id\": \"xray\", \"revision\": 3}, {\"id\": \"echo\", \"revision\": 4}]}",
+      "outputSHA256": [
+        "a055a119dc49f82179995b588ae13364ac6bbdf709a641a79045afa859948cb3"
+      ],
+      "tokens": 1525,
+      "ms": 3907
+    }
+  ],
+  "sourceReportSHA256": "2f49a196258983ebad209ed3f0c09fad99800ea678a87941eb00f44f339ad0f6",
+  "scriptSHA256": "151254da783f5b5087f550158505f7c0630ef3651eedfd7a9cfc49abb15918b6",
+  "model": "gguf:626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d"
+}

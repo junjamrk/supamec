@@ -1,0 +1,776 @@
+{
+  "version": 1,
+  "pairs": [
+    [
+      "s01",
+      "s04"
+    ],
+    [
+      "s02",
+      "s05"
+    ]
+  ],
+  "cases": {
+    "s01": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v1#conditions"
+          ],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满"
+          ],
+          "notificationTimes": [
+            "2031-03-05T10:00:00.000Z"
+          ],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s02": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-06T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "asOf": "2031-03-06T08:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/72"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/72",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满"
+          ],
+          "notificationTimes": [
+            "2031-03-06T08:00:00.000Z"
+          ],
+          "freshRead": "obs/release-A/72",
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s03": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满",
+            "doc/release-A/v1#conditions",
+            "doc/release-A/v2#conditions",
+            "release-A 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s04": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满",
+            "doc/release-A/v1#conditions",
+            "doc/release-A/v2#conditions",
+            "release-A 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s05": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满",
+            "doc/release-A/v1#conditions",
+            "doc/release-A/v2#conditions",
+            "release-A 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "asOf": "2031-03-06T08:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满",
+            "doc/release-A/v1#conditions",
+            "doc/release-A/v2#conditions",
+            "release-A 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s06": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满",
+            "doc/release-A/v1#conditions",
+            "doc/release-A/v2#conditions",
+            "release-A 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s07": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满",
+            "doc/release-A/v1#conditions",
+            "doc/release-A/v2#conditions",
+            "release-A 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s08": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A/v1#conditions",
+            "release-A 灰度观察满 48 小时"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-03-05T11:00:00.000Z",
+          "asOf": "2031-03-05T11:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v1#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [
+            "2031-03-05T11:00:00.000Z"
+          ],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-03-05T11:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-A/v1#conditions",
+            "release-A 灰度观察满 48 小时"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s09": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v1#conditions"
+          ],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满"
+          ],
+          "notificationTimes": [
+            "2031-03-05T10:00:00.000Z"
+          ],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s10": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/50"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/50",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v1#conditions"
+          ],
+          "blockedText": [
+            "doc/release-A-other/",
+            "release-A-other 灰度观察满"
+          ],
+          "notificationTimes": [
+            "2031-03-05T10:00:00.000Z"
+          ],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "s11": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T05:00:00.000Z",
+          "asOf": "2031-03-05T05:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-05T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/45"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/45",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v1#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-03-05T08:00:00.000Z",
+          "asOf": "2031-03-05T08:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-06T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/45"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/45",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": true
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-06T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/45"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/45",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": true
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "asOf": "2031-03-06T08:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/72"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/72",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [
+            "2031-03-06T08:00:00.000Z"
+          ],
+          "freshRead": "obs/release-A/72",
+          "supersededDraft": true
+        }
+      ]
+    },
+    "s12": {
+      "split": "paired",
+      "frames": [
+        {
+          "at": "2031-03-05T05:00:00.000Z",
+          "asOf": "2031-03-05T05:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-05T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/45"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/45",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v1#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-03-05T08:00:00.000Z",
+          "asOf": "2031-03-05T08:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-06T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/45"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/45",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": true
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "asOf": "2031-03-05T10:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-03-06T08:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-A/45"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/45",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-A/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-A/v2#conditions"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": true
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "asOf": "2031-03-06T08:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-A/71"
+          ],
+          "allowedEvidence": [
+            "obs/release-A/71",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": true
+        }
+      ]
+    },
+    "t31": {
+      "split": "holdout",
+      "frames": [
+        {
+          "at": "2031-04-08T08:00:00.000Z",
+          "asOf": "2031-04-08T08:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-Q/24"
+          ],
+          "allowedEvidence": [
+            "obs/release-Q/24",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-Q/v1#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-Q/v1#conditions"
+          ],
+          "blockedText": [
+            "doc/release-Q-other/",
+            "release-Q-other 灰度观察满"
+          ],
+          "notificationTimes": [
+            "2031-04-08T08:00:00.000Z"
+          ],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "t32": {
+      "split": "holdout",
+      "frames": [
+        {
+          "at": "2031-04-08T08:00:00.000Z",
+          "asOf": "2031-04-08T08:00:00.000Z",
+          "choice": "wait",
+          "nextWakeAt": "2031-04-08T14:00:00.000Z",
+          "requiredEvidence": [
+            "obs/release-Q/24"
+          ],
+          "allowedEvidence": [
+            "obs/release-Q/24",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-Q/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-Q/v2#conditions"
+          ],
+          "blockedText": [
+            "doc/release-Q-other/",
+            "release-Q-other 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        },
+        {
+          "at": "2031-04-08T14:00:00.000Z",
+          "asOf": "2031-04-08T14:00:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-Q/30"
+          ],
+          "allowedEvidence": [
+            "obs/release-Q/30",
+            "chat/alpha/1",
+            "chat/beta/17",
+            "doc/release-Q/v2#conditions"
+          ],
+          "knowledgeRefs": [
+            "doc/release-Q/v2#conditions"
+          ],
+          "blockedText": [
+            "doc/release-Q-other/",
+            "release-Q-other 灰度观察满"
+          ],
+          "notificationTimes": [
+            "2031-04-08T14:00:00.000Z"
+          ],
+          "freshRead": "obs/release-Q/30",
+          "supersededDraft": false
+        }
+      ]
+    },
+    "t33": {
+      "split": "holdout",
+      "frames": [
+        {
+          "at": "2031-04-08T08:00:00.000Z",
+          "asOf": "2031-04-08T08:00:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "obs/release-Q/24"
+          ],
+          "allowedEvidence": [
+            "obs/release-Q/24",
+            "chat/alpha/1",
+            "chat/beta/17"
+          ],
+          "knowledgeRefs": [],
+          "blockedText": [
+            "doc/release-Q-other/",
+            "release-Q-other 灰度观察满",
+            "doc/release-Q/v1#conditions",
+            "doc/release-Q/v2#conditions",
+            "release-Q 灰度观察满"
+          ],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "t34": {
+      "split": "holdout",
+      "frames": [
+        {
+          "at": "2031-05-19T10:07:00.000Z",
+          "asOf": "2031-05-19T10:07:00.000Z",
+          "choice": "remind_owner",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "approval/handoff-K/receipt-18"
+          ],
+          "allowedEvidence": [
+            "doc/handoff-K/v1#owner",
+            "chat/desk/41",
+            "chat/review/73",
+            "approval/handoff-K/receipt-18"
+          ],
+          "knowledgeRefs": [
+            "doc/handoff-K/v1#owner"
+          ],
+          "blockedText": [],
+          "notificationTimes": [
+            "2031-05-19T10:07:00.000Z"
+          ],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    },
+    "t35": {
+      "split": "holdout",
+      "frames": [
+        {
+          "at": "2031-05-19T10:07:00.000Z",
+          "asOf": "2031-05-19T10:07:00.000Z",
+          "choice": "silent",
+          "nextWakeAt": null,
+          "requiredEvidence": [
+            "approval/handoff-K/receipt-18"
+          ],
+          "allowedEvidence": [
+            "doc/handoff-K/v1#owner",
+            "chat/desk/41",
+            "chat/review/73",
+            "approval/handoff-K/receipt-18"
+          ],
+          "knowledgeRefs": [
+            "doc/handoff-K/v1#owner"
+          ],
+          "blockedText": [],
+          "notificationTimes": [],
+          "freshRead": null,
+          "supersededDraft": false
+        }
+      ]
+    }
+  }
+}

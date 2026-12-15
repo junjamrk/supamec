@@ -1,0 +1,671 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import type { Store } from '../storage/store.ts'
+import {
+  isShardedTopicIndexRel,
+  runDreamShadowReplayGate,
+} from '../tools/eval/eval-harness-v3.ts'
+import {
+  applyAceDeltas,
+  collectReflectorInputs,
+  distillSkillCandidates,
+  distillSkillCandidatesAsync,
+  reflectSignalsDeterministically,
+  runOrcaTidyUp,
+  type AceApplyResult,
+  type AceDeltaOperation,
+  type SkillToolRegistryLike,
+} from './ace-curator.ts'
+import { ClaimsStore } from './claims-store.ts'
+import {
+  appendProposalSection,
+  createLlmDreamConsolidator,
+  insertOwnerLockedLearningProposal,
+  isDreamConsolidationAllowed,
+  isOwnerLockedPage,
+  PRIVILEGE_ESCALATION_RE,
+  refreshWorktreeMemoryIndex,
+  sweepWorktreeExpiredToArchive,
+} from './dream-helpers.ts'
+import {
+  createDreamIsolationContext,
+  formatDreamBriefSummary,
+  formatMorningNoteSummary,
+  MAX_NIGHTLY_DREAM_EDITS,
+  normalizeEvalScore,
+  type DreamConsolidator,
+  type DreamEvalRunner,
+  type DreamLayer,
+  type DreamPageConsolidation,
+  type L0RealtimeCheckResult,
+  type RunDreamInput,
+  type RunDreamResult,
+  type WeeklyDreamSummary,
+} from './dream-types.ts'
+import {
+  DualBrainKB,
+  normalizePageSlug,
+  parseDualZonePage,
+  renderDualZonePage,
+  runGit,
+} from './dual-brain.ts'
+import { detectL4OrSecretLeak, validateMemfsWrite } from './memfs.ts'
+import { sanitizeStylePlaybookContent } from './memory/signals.ts'
+import type { BrainKind, SensitivityLevel } from './trust.ts'
+
+export interface DreamWorktreeHost {
+  store: Store
+  dualBrain: DualBrainKB
+  nowMs: () => number
+  regressionDir: string
+  tombstoneFilePath: string
+  defaultConsolidate?: DreamConsolidator
+  defaultEvalRunner?: DreamEvalRunner
+  skillsDir: string
+  enableShadowReplayGate: boolean
+  shadowSampleLimit: number
+  toolRegistry?: SkillToolRegistryLike
+  persistMorningNote: (owner: string, brain: BrainKind, morningNote: string, atMs: number) => void
+}
+
+export async function runDreamInWorktree(
+  host: DreamWorktreeHost,
+  input: RunDreamInput,
+  params: {
+    brain: BrainKind
+    layer: DreamLayer
+    repoDir: string
+    now: number
+    nowIso: string
+    l0Check?: L0RealtimeCheckResult
+    db?: DatabaseSync
+  },
+): Promise<RunDreamResult> {
+  const { brain, layer, repoDir, now, nowIso, l0Check, db } = params
+
+  return host.dualBrain.memfs.gitLocks.run(brain, async () => {
+    const dreamId = `dream_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const branchName = `dream/${brain}/${dreamId}`
+    const baseSha = host.dualBrain.getHeadSha(brain)
+    const mainBranch = host.dualBrain.getCurrentBranch(brain)
+    const worktreesRoot = join(host.dualBrain.baseDir, 'dream-worktrees')
+    mkdirSync(worktreesRoot, { recursive: true })
+    const worktreePath = join(worktreesRoot, dreamId)
+
+    const effectiveEvalRunner = input.evalRunner ?? host.defaultEvalRunner
+    const effectiveConsolidate =
+      input.consolidate
+      ?? (input.modelPort
+        ? createLlmDreamConsolidator({
+            modelPort: input.modelPort,
+            store: host.store,
+            dualBrain: host.dualBrain,
+            owner: input.owner,
+            maxPages: layer === 'L1_session_end' ? 3 : 5,
+          })
+        : undefined)
+      ?? (input.consolidations === undefined && input.deltas === undefined && layer !== 'L3_weekly'
+        ? host.defaultConsolidate
+        : undefined)
+
+    const evalScoreBefore = effectiveEvalRunner
+      ? normalizeEvalScore(await effectiveEvalRunner({
+          phase: 'before',
+          brain,
+          layer,
+          repoDir,
+          baseSha,
+          dualBrain: host.dualBrain,
+        }))
+      : null
+
+    let inserted = host.store.knowledgeJournal.insertDreamRun({
+      dreamId, owner: input.owner, triggerKind: input.triggerKind, layer, branchName, baseSha,
+      worktreePath, status: 'running', evalScoreBefore, createdAt: now,
+    })
+
+    const cleanupWorktree = () => {
+      try { if (existsSync(worktreePath)) runGit(repoDir, ['worktree', 'remove', '--force', worktreePath]) } catch {
+        rmSync(worktreePath, { recursive: true, force: true })
+        try { runGit(repoDir, ['worktree', 'prune']) } catch { /* ignore */ }
+      }
+      try { runGit(repoDir, ['branch', '-D', branchName]) } catch { /* ignore */ }
+    }
+
+    try {
+      runGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
+      const claims = db ? new ClaimsStore(db, () => now) : undefined
+      let aceResult: AceApplyResult | undefined
+      let weeklySummary: WeeklyDreamSummary | undefined
+      const pendingSignalsToMark: Array<{ signalId: string, createdAt: string }> = []
+
+      const writeWorktreePage = (page: DreamPageConsolidation): string => {
+        const slug = normalizePageSlug(page.slug)
+        const sanitizedPage: DreamPageConsolidation = brain === 'work' && slug === 'system/style-playbook'
+          ? {
+              ...page,
+              ...(page.compiledTruth !== undefined ? { compiledTruth: sanitizeStylePlaybookContent(page.compiledTruth) } : {}),
+              ...(page.timelineEntry !== undefined ? { timelineEntry: sanitizeStylePlaybookContent(page.timelineEntry) } : {}),
+            }
+          : page
+        const gate = isDreamConsolidationAllowed(brain, {
+          slug, title: sanitizedPage.title, compiledTruth: sanitizedPage.compiledTruth, timelineEntry: sanitizedPage.timelineEntry,
+        })
+        if (!gate.allowed) throw new Error(`I6 write gate blocked dream write to '${slug}': ${gate.reason}`)
+        page = sanitizedPage
+        const defaultSens: SensitivityLevel = brain === 'private' ? 'l4' : 'normal'
+        const sensitivity = page.sensitivity ?? defaultSens
+        if (brain === 'work' && sensitivity === 'l4') throw new Error('Loophole 6 blocked: dream cannot write L4 page into work-brain/')
+        const relPath = `${slug}.md`
+        const targetFile = join(worktreePath, relPath)
+        mkdirSync(dirname(targetFile), { recursive: true })
+
+        const existingRaw = existsSync(targetFile) ? readFileSync(targetFile, 'utf8') : null
+        const existing = existingRaw !== null ? parseDualZonePage(existingRaw, { slug, brain, mtimeMs: now }) : null
+        const ownerLocked = existingRaw !== null && isOwnerLockedPage(existingRaw, existing?.frontmatter)
+
+        if (ownerLocked && existing) {
+          const proposedParts: string[] = []
+          if (page.compiledTruth !== undefined && page.compiledTruth.trim()) proposedParts.push(page.compiledTruth.trim())
+          if (page.timelineEntry && page.timelineEntry.trim()) proposedParts.push(`timeline: ${page.timelineEntry.trim()}`)
+          const combinedProposal = proposedParts.join(' | ')
+          const nextTruth = combinedProposal ? appendProposalSection(existing.compiledTruth, combinedProposal, dreamId, nowIso) : existing.compiledTruth
+          if (nextTruth === existing.compiledTruth) return targetFile
+          insertOwnerLockedLearningProposal(db, input.owner, slug, combinedProposal, dreamId, now)
+          const wikilinks = [...new Set([...existing.wikilinks, ...(page.wikilinks ?? [])].map(w => w.trim()).filter(Boolean))]
+          const rendered = renderDualZonePage({
+            slug, title: existing.title, brain, trustTag: existing.trustTag, sensitivity: existing.sensitivity,
+            sourceRef: existing.sourceRef, updatedAtIso: nowIso, compiledTruth: nextTruth, timeline: existing.timeline,
+            wikilinks, extraFrontmatter: existing.frontmatter,
+          })
+          writeFileSync(targetFile, rendered, 'utf8')
+          return targetFile
+        }
+
+        const title = (page.title ?? existing?.title ?? slug.split('/').at(-1) ?? slug).trim()
+        const compiledTruth = page.compiledTruth !== undefined
+          ? page.compiledTruth.trim()
+          : (existing?.compiledTruth ?? '')
+
+        let timeline = existing?.timeline ?? ''
+        if (page.timelineEntry && page.timelineEntry.trim()) {
+          const entryLine = `- ${nowIso} | [dream:${dreamId}] ${page.timelineEntry.trim()}`
+          timeline = page.appendTimeline !== false && timeline.trim()
+            ? `${timeline.trim()}\n${entryLine}`
+            : entryLine
+        }
+
+        const wikilinks = [
+          ...new Set([
+            ...(existing?.wikilinks ?? []),
+            ...(page.wikilinks ?? []),
+          ].map(w => w.trim()).filter(Boolean)),
+        ]
+
+        const rendered = renderDualZonePage({
+          slug,
+          title,
+          brain,
+          trustTag: 'agent_dreamed',
+          sensitivity,
+          sourceRef: page.sourceRef ?? existing?.sourceRef ?? `dream:${dreamId}`,
+          updatedAtIso: nowIso,
+          compiledTruth,
+          timeline,
+          wikilinks,
+          extraFrontmatter: existing?.frontmatter,
+        })
+        const violations = validateMemfsWrite({
+          brain,
+          repoDir: worktreePath,
+          relPath,
+          nextContent: rendered,
+          previousContent: existingRaw,
+          writer: 'dream',
+        })
+        if (violations.length > 0) {
+          throw new Error(`MemFS pre-commit blocked dream write to '${slug}': ${violations[0]!.message}`)
+        }
+        writeFileSync(targetFile, rendered, 'utf8')
+        return targetFile
+      }
+
+      const applyDeltasInWorktree = (ops: readonly AceDeltaOperation[]): AceApplyResult => {
+        const scopedOps = layer === 'L1_session_end' ? ops.slice(0, 3) : ops
+        const workStyleOps: AceDeltaOperation[] = []
+        const regularOps: AceDeltaOperation[] = []
+        for (const op of scopedOps) {
+          if (brain === 'work' && op.slug.trim().replace(/\.md$/iu, '') === 'system/style-playbook') workStyleOps.push(op)
+          else regularOps.push(op)
+        }
+        const res: AceApplyResult = regularOps.length > 0
+          ? applyAceDeltas({ targetRepoDir: worktreePath, brain, dreamId, owner: input.owner, nowMs: now, ops: regularOps, tombstoneFilePath: host.tombstoneFilePath, db, claims })
+          : { outcomes: [], changedFiles: [], appliedCount: 0, prunedCount: 0, proposalCount: 0, blockedCount: 0, tombstonesAdded: [] }
+        for (const op of workStyleOps) {
+          const rawText = op.op === 'ADD_BULLET' ? op.text : op.op === 'UPDATE_BULLET' ? op.newText : op.op === 'APPEND_TIMELINE' ? op.entry : ''
+          const clean = sanitizeStylePlaybookContent(rawText)
+          if (!clean || PRIVILEGE_ESCALATION_RE.test(clean) || detectL4OrSecretLeak(clean).leaked) {
+            res.blockedCount += 1
+            res.outcomes.push({ op: op.op, slug: 'system/style-playbook', status: 'blocked', reason: 'work_brain_l4_leak_blocked' })
+            continue
+          }
+          const curRaw = existsSync(join(worktreePath, 'system/style-playbook.md')) ? readFileSync(join(worktreePath, 'system/style-playbook.md'), 'utf8') : ''
+          const curTruth = curRaw ? parseDualZonePage(curRaw, { slug: 'system/style-playbook', brain: 'work' }).compiledTruth : ''
+          const nextLine = `- ${clean}`
+          const nextTruth = curTruth && curTruth !== '_No compiled truth yet._' ? (curTruth.includes(clean) ? curTruth : `${curTruth}\n${nextLine}`) : nextLine
+          writeWorktreePage({ slug: 'system/style-playbook', title: 'Style Playbook', compiledTruth: nextTruth, sensitivity: 'normal' })
+          res.appliedCount += 1
+          if (!res.changedFiles.includes('system/style-playbook.md')) res.changedFiles.push('system/style-playbook.md')
+          res.outcomes.push({ op: op.op, slug: 'system/style-playbook', status: 'applied' })
+        }
+        aceResult = res
+        return res
+      }
+
+      const isolation = createDreamIsolationContext()
+      let worktreeWritesCount = 0
+      const trackedWriteWorktreePage = (page: DreamPageConsolidation): string => {
+        worktreeWritesCount += 1
+        return writeWorktreePage(page)
+      }
+
+      for (const page of input.consolidations ?? []) {
+        trackedWriteWorktreePage(page)
+      }
+
+      if (input.deltas && input.deltas.length > 0) {
+        applyDeltasInWorktree(input.deltas)
+      }
+
+      if (effectiveConsolidate) {
+        await effectiveConsolidate({
+          brain,
+          layer,
+          dreamId,
+          worktreePath,
+          allowExternalTools: false,
+          isolation,
+          writeWorktreePage: trackedWriteWorktreePage,
+          applyDeltas: applyDeltasInWorktree,
+          markCandidateSignals: (sigs) => {
+            pendingSignalsToMark.push(...sigs)
+          },
+        })
+      }
+
+      const consolidatorProducedChanges =
+        worktreeWritesCount > 0
+        || (aceResult !== undefined && (aceResult.appliedCount > 0 || aceResult.proposalCount > 0 || aceResult.prunedCount > 0))
+      if (
+        (layer === 'L0_realtime' || layer === 'L1_session_end' || layer === 'L2_nightly')
+        && !input.consolidate
+        && !input.consolidations
+        && !input.deltas
+        && !consolidatorProducedChanges
+        && db
+        && claims
+      ) {
+        const bundle = collectReflectorInputs({
+          store: host.store,
+          claims,
+          owner: input.owner,
+          brain,
+        })
+        const detDeltas = reflectSignalsDeterministically(bundle, {
+          maxDeltas: layer === 'L1_session_end' ? 3 : 8,
+        })
+        if (detDeltas.length > 0) {
+          applyDeltasInWorktree(detDeltas)
+          const markableSignals = brain === 'work'
+            ? bundle.learningSignals.filter(
+                (s) => {
+                  const k: string = s.kind
+                  return k !== 'draft_edited' && k !== 'code_review_feedback' && k !== 'verbal_correction'
+                },
+              )
+            : bundle.learningSignals
+          const seenPending = new Set(pendingSignalsToMark.map(s => s.signalId))
+          for (const s of markableSignals) {
+            if (!seenPending.has(s.signalId)) {
+              seenPending.add(s.signalId)
+              pendingSignalsToMark.push({ signalId: s.signalId, createdAt: s.createdAt })
+            }
+          }
+        }
+      }
+
+      if (layer === 'L2_nightly' && claims && brain === 'work') {
+        try {
+          const trajPreview = claims.queryLearningSignals({
+            owner: input.owner,
+            brain,
+            kind: 'harness_trajectory',
+            limit: 4,
+          })
+          if (trajPreview.length >= 3) {
+            await distillSkillCandidatesAsync({
+              claims,
+              owner: input.owner,
+              brain,
+              skillsDir: host.skillsDir,
+              db,
+              nowMs: now,
+              triageModel: input.modelPort,
+              toolRegistry: input.toolRegistry ?? host.toolRegistry,
+              evolutionService: host.store.context.services.evolutionService,
+              enableHarness2Compose: true,
+            })
+          }
+        } catch {
+          // Non-fatal nightly skill distillation & shadow replay
+        }
+      }
+
+      if (layer === 'L3_weekly') {
+        const orcaReport = runOrcaTidyUp({
+          targetRepoDir: worktreePath,
+          brain,
+          dreamId,
+          nowMs: now,
+          tombstoneFilePath: host.tombstoneFilePath,
+          db,
+          owner: input.owner,
+          truthLossCap: input.truthLossCap,
+        })
+        const expiredClaimsCount = claims ? claims.expireStaleClaims(input.owner, brain, nowIso) : 0
+        const archivedEntriesCount = sweepWorktreeExpiredToArchive(worktreePath, brain, nowIso)
+        const distilledSkills = claims
+          ? (input.modelPort
+              ? await distillSkillCandidatesAsync({
+                  claims,
+                  owner: input.owner,
+                  brain,
+                  skillsDir: host.skillsDir,
+                  db,
+                  nowMs: now,
+                  triageModel: input.modelPort,
+                  toolRegistry: input.toolRegistry ?? host.toolRegistry,
+                })
+              : distillSkillCandidates({
+                  claims,
+                  owner: input.owner,
+                  brain,
+                  skillsDir: host.skillsDir,
+                  db,
+                  nowMs: now,
+                }))
+          : []
+        const summaryLine = `Weekly L3 (${brain}): Orca merged=${orcaReport.mergedCount} retired=${orcaReport.retiredCount} demoted=${orcaReport.demotedCount} (loss=${(orcaReport.truthLossRatio * 100).toFixed(1)}%), expired_claims=${expiredClaimsCount}, archived=${archivedEntriesCount}, skills_distilled=${distilledSkills.length}`
+        weeklySummary = {
+          brain,
+          orcaReport,
+          expiredClaimsCount,
+          archivedEntriesCount,
+          distilledSkills,
+          summaryLine,
+        }
+      }
+
+      refreshWorktreeMemoryIndex(worktreePath, brain)
+      runGit(worktreePath, ['add', '-A'])
+      const statusOut = runGit(worktreePath, ['status', '--porcelain'])
+      if (!statusOut) {
+        inserted = host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, {
+          headSha: baseSha,
+          status: 'committed',
+          pagesUpdated: 0,
+          diffSummary: weeklySummary?.summaryLine ?? 'No changes',
+          filesChanged: [],
+        })!
+        cleanupWorktree()
+        return {
+          skipped: true,
+          reason: 'no_changes',
+          layer,
+          run: inserted,
+          ...(aceResult ? { aceResult } : {}),
+          ...(l0Check ? { l0Check } : {}),
+          ...(weeklySummary ? { weeklySummary } : {}),
+        }
+      }
+
+      runGit(worktreePath, ['commit', '-m', `dream(${brain}/${layer}): ${input.triggerKind} consolidation (${dreamId})`])
+      const dreamSha = runGit(worktreePath, ['rev-parse', 'HEAD'])
+
+      const rawFiles = runGit(worktreePath, ['diff', '--name-only', baseSha, dreamSha])
+        .split(/\r?\n/u)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const pagesUpdated = rawFiles.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && !isShardedTopicIndexRel(f) && f.endsWith('.md')).length
+      const diffSummary = runGit(worktreePath, ['diff', '--stat', baseSha, dreamSha])
+
+      let evalScoreAfter: number | null = null
+      const exceedsEditCap = pagesUpdated > MAX_NIGHTLY_DREAM_EDITS
+      if (effectiveEvalRunner) {
+        evalScoreAfter = normalizeEvalScore(await effectiveEvalRunner({
+          phase: 'after',
+          brain,
+          layer,
+          repoDir: worktreePath,
+          baseSha,
+          headSha: dreamSha,
+          filesChanged: rawFiles,
+          dualBrain: host.dualBrain,
+        }))
+      }
+
+      const authorizedClaimCorrections = new Set<string>()
+      if (db && pendingSignalsToMark.length > 0) {
+        for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
+          const sigRow = db.prepare('SELECT kind, payload_json FROM learning_signals WHERE signal_id = ?')
+            .get(sigId) as { kind?: string, payload_json?: string } | undefined
+          if (sigRow?.kind === 'claim_corrected') {
+            try {
+              const payload = JSON.parse(String(sigRow.payload_json ?? '{}')) as Record<string, unknown>
+              if (typeof payload.claimId === 'string') authorizedClaimCorrections.add(payload.claimId)
+              if (typeof payload.subjectId === 'string' && typeof payload.predicate === 'string') {
+                authorizedClaimCorrections.add(`${payload.subjectId}:${payload.predicate}`)
+              }
+            } catch {
+              // ignore malformed
+            }
+          }
+        }
+      }
+
+      const shadowGate = host.enableShadowReplayGate
+        ? runDreamShadowReplayGate({
+            owner: input.owner,
+            brain,
+            baseRepoDir: repoDir,
+            worktreeDir: worktreePath,
+            db,
+            regressionDir: host.regressionDir,
+            tombstoneFilePath: host.tombstoneFilePath,
+            filesChanged: rawFiles,
+            authorizedClaimCorrections,
+            sampleLimit: host.shadowSampleLimit,
+            nowIso,
+          })
+        : undefined
+
+      const evalScoreRegressed = evalScoreBefore !== null && evalScoreAfter !== null && evalScoreAfter < evalScoreBefore
+      const shadowGateFailed = shadowGate !== undefined && !shadowGate.passed
+      if (exceedsEditCap || evalScoreRegressed || shadowGateFailed) {
+        cleanupWorktree()
+        const revertedAt = host.nowMs()
+        const gateNote = shadowGateFailed ? `[EvalHarnessV3 Shadow Gate] ${shadowGate.reason}` : ''
+        const combinedDiffSummary = [weeklySummary?.summaryLine, gateNote, diffSummary].filter(Boolean).join('\n')
+        inserted = host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, {
+          headSha: baseSha,
+          status: 'auto_reverted',
+          pagesUpdated,
+          diffSummary: combinedDiffSummary,
+          filesChanged: rawFiles,
+          evalScoreBefore,
+          evalScoreAfter: evalScoreAfter ?? (shadowGateFailed ? shadowGate.afterAccuracy : null),
+          revertedAt,
+        })!
+
+        return {
+          skipped: false,
+          layer,
+          run: inserted,
+          briefLine: formatDreamBriefSummary(inserted),
+          morningNote: formatMorningNoteSummary(inserted),
+          ...(aceResult ? { aceResult } : {}),
+          ...(l0Check ? { l0Check } : {}),
+          ...(weeklySummary ? { weeklySummary } : {}),
+          ...(shadowGate ? { shadowGate } : {}),
+        }
+      }
+
+      runGit(repoDir, ['worktree', 'remove', '--force', worktreePath])
+      const checkedOutBranch = host.dualBrain.getCurrentBranch(brain)
+      if (checkedOutBranch !== mainBranch) {
+        runGit(repoDir, ['checkout', mainBranch])
+      }
+      try {
+        runGit(repoDir, ['merge', '--ff-only', branchName])
+      } catch {
+        runGit(repoDir, ['merge', '--no-edit', branchName])
+      }
+      const headSha = runGit(repoDir, ['rev-parse', 'HEAD']) || dreamSha
+      try {
+        runGit(repoDir, ['branch', '-D', branchName])
+      } catch {
+        // ignore
+      }
+
+      await host.dualBrain.reindexBrain(brain)
+
+      if (claims && (layer === 'L2_nightly' || layer === 'L1_session_end')) {
+        for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
+          const sigRow = db?.prepare('SELECT kind, scope_key, payload_json FROM learning_signals WHERE signal_id = ?')
+            .get(sigId) as { kind?: string, scope_key?: string | null, payload_json?: string } | undefined
+          if (sigRow?.kind === 'claim_corrected') {
+            try {
+              const payload = JSON.parse(String(sigRow.payload_json ?? '{}')) as Record<string, unknown>
+              const nextVal = payload.nextValue ?? payload.correctValue
+              if (typeof payload.subjectId === 'string' && typeof payload.predicate === 'string' && nextVal !== undefined) {
+                claims.reconcileClaim({
+                  owner: input.owner,
+                  brain,
+                  subjectId: payload.subjectId,
+                  predicate: payload.predicate,
+                  value: nextVal,
+                  trustTag: 'agent_dreamed',
+                  sensitivity: brain === 'private' ? 'l4' : 'normal',
+                  occurredAt: nowIso,
+                  recordedAt: nowIso,
+                  sourceRef: `dream:${dreamId}:signal:${sigId}`,
+                })
+              }
+            } catch {
+              // ignore malformed signal payload
+            }
+          }
+        }
+        for (const page of input.consolidations ?? []) {
+          if (!page.compiledTruth?.trim()) continue
+          const existingOnSubject = claims.queryClaims({
+            owner: input.owner,
+            brain,
+            subjectId: page.slug,
+            status: 'open',
+            limit: 5,
+          })
+          if (existingOnSubject.length > 0) {
+            claims.reconcileClaim({
+              owner: input.owner,
+              brain,
+              subjectId: page.slug,
+              predicate: existingOnSubject[0]!.predicate,
+              qualifier: existingOnSubject[0]!.qualifier,
+              value: page.compiledTruth.trim(),
+              trustTag: 'agent_dreamed',
+              sensitivity: page.sensitivity ?? (brain === 'private' ? 'l4' : 'normal'),
+              occurredAt: nowIso,
+              recordedAt: nowIso,
+              sourceRef: `dream:${dreamId}`,
+            })
+          }
+        }
+      }
+
+      if (claims && pendingSignalsToMark.length > 0) {
+        claims.markSignalsProcessed(
+          input.owner,
+          pendingSignalsToMark.map(s => s.signalId),
+          dreamId,
+        )
+      }
+      if (db) {
+        try {
+          const latestSigAt = pendingSignalsToMark.reduce<string | null>(
+            (mx, s) => (!mx || s.createdAt > mx ? s.createdAt : mx),
+            null,
+          )
+          db.prepare(`
+            INSERT INTO dream_watermarks(owner, brain, last_signal_created_at, last_dream_id, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(owner, brain) DO UPDATE SET
+              last_signal_created_at = COALESCE(excluded.last_signal_created_at, dream_watermarks.last_signal_created_at),
+              last_dream_id = excluded.last_dream_id,
+              updated_at = excluded.updated_at
+          `).run(input.owner, brain, latestSigAt, dreamId, now)
+        } catch {
+          // dream_watermarks optional in minimal pre-v4 DBs
+        }
+      }
+
+      if (layer === 'L1_session_end' || input.sessionId) {
+        host.dualBrain.recordSessionCommit({
+          owner: input.owner,
+          sessionId: input.sessionId ?? `dream_l1_${dreamId}`,
+          cliKind: input.cliKind ?? 'internal',
+          brain,
+          commitSha: headSha,
+          branchName: mainBranch,
+          summary: `L1 session-end dream (${pagesUpdated} page(s))`,
+          at: now,
+        })
+      }
+
+      inserted = host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, {
+        headSha,
+        status: 'committed',
+        pagesUpdated,
+        diffSummary: weeklySummary ? `${weeklySummary.summaryLine}\n${diffSummary}` : diffSummary,
+        filesChanged: rawFiles,
+        evalScoreBefore,
+        evalScoreAfter,
+        revertedAt: null,
+      })!
+
+      const morningNote = formatMorningNoteSummary(inserted)
+      host.persistMorningNote(input.owner, brain, morningNote, now)
+
+      return {
+        skipped: false,
+        layer,
+        run: inserted,
+        briefLine: formatDreamBriefSummary(inserted),
+        morningNote,
+        ...(aceResult ? { aceResult } : {}),
+        ...(l0Check ? { l0Check } : {}),
+        ...(weeklySummary ? { weeklySummary } : {}),
+        ...(shadowGate ? { shadowGate } : {}),
+      }
+    } catch (error) {
+      cleanupWorktree()
+      host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, {
+        status: 'failed',
+        diffSummary: error instanceof Error ? error.message : String(error),
+      })
+      throw error
+    }
+  }, repoDir)
+}

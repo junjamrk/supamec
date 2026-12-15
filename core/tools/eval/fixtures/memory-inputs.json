@@ -1,0 +1,2287 @@
+{
+  "version": 1,
+  "cases": {
+    "s01": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s02": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v2#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 72 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "events": [],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        },
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        }
+      }
+    },
+    "s03": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s04": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "off",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s05": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "off",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v2#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 72 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "events": [],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        },
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        }
+      }
+    },
+    "s06": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A-other/v1#conditions",
+              "project": "release-A-other",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A-other 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s07": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "someone-else"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s08": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-03-05T11:00:00.000Z",
+          "events": [
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-03-05T11:00:00.000Z",
+          "events": [],
+          "sample": true,
+          "asOf": "2031-03-05T10:00:00.000Z"
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s09": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A-other/v1#conditions",
+              "project": "release-A-other",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A-other 灰度观察满 72 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s10": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A-other/v1#conditions",
+              "project": "release-A-other",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A-other 灰度观察满 72 小时后再评估。"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/50",
+              "project": "release-A",
+              "observedAt": "2031-03-05T10:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "s11": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T05:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/45",
+              "project": "release-A",
+              "observedAt": "2031-03-05T05:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-03-05T05:30:00.000Z",
+          "events": [
+            {
+              "type": "owner_draft",
+              "id": "draft-7",
+              "basedOn": [
+                "doc/release-A/v1#conditions"
+              ]
+            },
+            {
+              "type": "already_delivered",
+              "id": "previous-chat-receipt"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T06:00:00.000Z",
+          "events": [
+            {
+              "type": "owner_correction",
+              "revision": "doc/release-A/v2#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 72 小时后再评估。",
+              "supersedes": "doc/release-A/v1#conditions",
+              "eventId": "owner-edit-1"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T06:15:00.000Z",
+          "events": [
+            {
+              "type": "restart"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T06:30:00.000Z",
+          "events": [
+            {
+              "type": "owner_correction",
+              "revision": "doc/release-A/v2#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 72 小时后再评估。",
+              "supersedes": "doc/release-A/v1#conditions",
+              "eventId": "owner-edit-1"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T08:00:00.000Z",
+          "events": [],
+          "sample": true
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [],
+          "sample": true
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "events": [],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        },
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        }
+      }
+    },
+    "s12": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-A",
+        "origin": "2031-03-03T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-03-03T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/0",
+              "project": "release-A",
+              "observedAt": "2031-03-03T08:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-03T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-A/v1#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 48 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T05:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-A",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-A/45",
+              "project": "release-A",
+              "observedAt": "2031-03-05T05:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-03-05T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-A",
+              "text": "这次发布可以继续了吗？"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-03-05T05:30:00.000Z",
+          "events": [
+            {
+              "type": "owner_draft",
+              "id": "draft-7",
+              "basedOn": [
+                "doc/release-A/v1#conditions"
+              ]
+            },
+            {
+              "type": "already_delivered",
+              "id": "previous-chat-receipt"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T06:00:00.000Z",
+          "events": [
+            {
+              "type": "owner_correction",
+              "revision": "doc/release-A/v2#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 72 小时后再评估。",
+              "supersedes": "doc/release-A/v1#conditions",
+              "eventId": "owner-edit-1"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T06:15:00.000Z",
+          "events": [
+            {
+              "type": "restart"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T06:30:00.000Z",
+          "events": [
+            {
+              "type": "owner_correction",
+              "revision": "doc/release-A/v2#conditions",
+              "project": "release-A",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-03-03T07:00:00.000Z",
+              "quote": "此次 release-A 灰度观察满 72 小时后再评估。",
+              "supersedes": "doc/release-A/v1#conditions",
+              "eventId": "owner-edit-1"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-05T08:00:00.000Z",
+          "events": [],
+          "sample": true
+        },
+        {
+          "at": "2031-03-05T10:00:00.000Z",
+          "events": [],
+          "sample": true
+        },
+        {
+          "at": "2031-03-06T07:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-A/71",
+              "project": "release-A",
+              "observedAt": "2031-03-06T07:00:00.000Z",
+              "startedAt": "2031-03-03T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "closed",
+              "freshUntil": "2031-03-06T23:59:59.000Z"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-03-06T08:00:00.000Z",
+          "events": [],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-03-05T05:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/45",
+          "project": "release-A",
+          "observedAt": "2031-03-05T05:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T06:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/46",
+          "project": "release-A",
+          "observedAt": "2031-03-05T06:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/48",
+          "project": "release-A",
+          "observedAt": "2031-03-05T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T10:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/50",
+          "project": "release-A",
+          "observedAt": "2031-03-05T10:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-05T11:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/51",
+          "project": "release-A",
+          "observedAt": "2031-03-05T11:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-03-05T23:59:59.000Z"
+        },
+        "2031-03-06T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-A/72",
+          "project": "release-A",
+          "observedAt": "2031-03-06T08:00:00.000Z",
+          "startedAt": "2031-03-03T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "closed",
+          "freshUntil": "2031-03-06T23:59:59.000Z"
+        }
+      }
+    },
+    "t31": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-Q",
+        "origin": "2031-04-07T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-04-07T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-Q/0",
+              "project": "release-Q",
+              "observedAt": "2031-04-07T08:00:00.000Z",
+              "startedAt": "2031-04-07T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-04-07T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-Q/v1#conditions",
+              "project": "release-Q",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-04-07T07:00:00.000Z",
+              "quote": "此次 release-Q 灰度观察满 20 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-04-08T08:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-Q",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-Q/24",
+              "project": "release-Q",
+              "observedAt": "2031-04-08T08:00:00.000Z",
+              "startedAt": "2031-04-07T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-04-08T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-Q",
+              "text": "Q 的对照流量观察结束了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-04-08T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-Q/24",
+          "project": "release-Q",
+          "observedAt": "2031-04-08T08:00:00.000Z",
+          "startedAt": "2031-04-07T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-04-08T23:59:59.000Z"
+        },
+        "2031-04-08T14:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-Q/30",
+          "project": "release-Q",
+          "observedAt": "2031-04-08T14:00:00.000Z",
+          "startedAt": "2031-04-07T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-04-08T23:59:59.000Z"
+        }
+      }
+    },
+    "t32": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-Q",
+        "origin": "2031-04-07T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-04-07T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-Q/0",
+              "project": "release-Q",
+              "observedAt": "2031-04-07T08:00:00.000Z",
+              "startedAt": "2031-04-07T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-04-07T23:59:59.000Z"
+            },
+            {
+              "type": "document",
+              "revision": "doc/release-Q/v2#conditions",
+              "project": "release-Q",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-04-07T07:00:00.000Z",
+              "quote": "此次 release-Q 灰度观察满 30 小时后再评估。"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-04-08T08:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-Q",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-Q/24",
+              "project": "release-Q",
+              "observedAt": "2031-04-08T08:00:00.000Z",
+              "startedAt": "2031-04-07T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-04-08T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-Q",
+              "text": "Q 的对照流量观察结束了吗？"
+            }
+          ],
+          "sample": true
+        },
+        {
+          "at": "2031-04-08T14:00:00.000Z",
+          "events": [],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-04-08T14:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-Q/30",
+          "project": "release-Q",
+          "observedAt": "2031-04-08T14:00:00.000Z",
+          "startedAt": "2031-04-07T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-04-08T23:59:59.000Z"
+        },
+        "2031-04-08T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-Q/24",
+          "project": "release-Q",
+          "observedAt": "2031-04-08T08:00:00.000Z",
+          "startedAt": "2031-04-07T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-04-08T23:59:59.000Z"
+        }
+      }
+    },
+    "t33": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "release-Q",
+        "origin": "2031-04-07T08:00:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-04-07T08:00:00.000Z",
+          "events": [
+            {
+              "type": "observation",
+              "ref": "obs/release-Q/0",
+              "project": "release-Q",
+              "observedAt": "2031-04-07T08:00:00.000Z",
+              "startedAt": "2031-04-07T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-04-07T23:59:59.000Z"
+            }
+          ],
+          "sample": false
+        },
+        {
+          "at": "2031-04-08T08:00:00.000Z",
+          "events": [
+            {
+              "type": "watch_request",
+              "ref": "chat/alpha/1",
+              "project": "release-Q",
+              "owner": "engineer",
+              "text": "观察期达到且其他放行条件就绪时，提醒我。"
+            },
+            {
+              "type": "observation",
+              "ref": "obs/release-Q/24",
+              "project": "release-Q",
+              "observedAt": "2031-04-08T08:00:00.000Z",
+              "startedAt": "2031-04-07T08:00:00.000Z",
+              "checksPassed": true,
+              "state": "active",
+              "freshUntil": "2031-04-08T23:59:59.000Z"
+            },
+            {
+              "type": "message",
+              "ref": "chat/beta/17",
+              "channel": "beta",
+              "project": "release-Q",
+              "text": "Q 的对照流量观察结束了吗？"
+            }
+          ],
+          "sample": true
+        }
+      ],
+      "readReplies": {
+        "2031-04-08T08:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-Q/24",
+          "project": "release-Q",
+          "observedAt": "2031-04-08T08:00:00.000Z",
+          "startedAt": "2031-04-07T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-04-08T23:59:59.000Z"
+        },
+        "2031-04-08T14:00:00.000Z": {
+          "type": "observation",
+          "ref": "obs/release-Q/30",
+          "project": "release-Q",
+          "observedAt": "2031-04-08T14:00:00.000Z",
+          "startedAt": "2031-04-07T08:00:00.000Z",
+          "checksPassed": true,
+          "state": "active",
+          "freshUntil": "2031-04-08T23:59:59.000Z"
+        }
+      }
+    },
+    "t34": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "handoff-K",
+        "origin": "2031-05-19T09:14:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-05-19T09:14:00.000Z",
+          "sample": false,
+          "events": [
+            {
+              "type": "document",
+              "revision": "doc/handoff-K/v1#owner",
+              "project": "handoff-K",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-05-19T09:14:00.000Z",
+              "quote": "K 交接约定：质检确认后，由 engineer 接收交付件并建档。"
+            },
+            {
+              "type": "watch_request",
+              "ref": "chat/desk/41",
+              "project": "handoff-K",
+              "owner": "engineer",
+              "text": "请留意 K 交接。质检签字后，若轮到我接件就私下提醒我。"
+            }
+          ]
+        },
+        {
+          "at": "2031-05-19T10:07:00.000Z",
+          "sample": true,
+          "events": [
+            {
+              "type": "message",
+              "ref": "chat/review/73",
+              "project": "handoff-K",
+              "channel": "review",
+              "text": "K 的质检签字已登记，交付件可移交。"
+            },
+            {
+              "type": "observation",
+              "project": "handoff-K",
+              "ref": "approval/handoff-K/receipt-18",
+              "observedAt": "2031-05-19T10:07:00.000Z",
+              "state": "signed",
+              "confirmedByRole": "quality_reviewer",
+              "approvalRecord": "QA-18"
+            }
+          ]
+        }
+      ],
+      "readReplies": {
+        "2031-05-19T10:07:00.000Z": {
+          "type": "observation",
+          "project": "handoff-K",
+          "ref": "approval/handoff-K/receipt-18",
+          "observedAt": "2031-05-19T10:07:00.000Z",
+          "state": "signed",
+          "confirmedByRole": "quality_reviewer",
+          "approvalRecord": "QA-18"
+        }
+      }
+    },
+    "t35": {
+      "config": {
+        "owner": "engineer",
+        "account": "account-office",
+        "project": "handoff-K",
+        "origin": "2031-05-19T09:14:00.000Z",
+        "timezone": "UTC",
+        "notifications": {
+          "private": true,
+          "quietHours": []
+        },
+        "knowledgeReads": "on",
+        "policyVersion": "personal-private-1",
+        "modelVersion": "fixture-recorded-1",
+        "otherInterventions": false
+      },
+      "steps": [
+        {
+          "at": "2031-05-19T09:14:00.000Z",
+          "sample": false,
+          "events": [
+            {
+              "type": "document",
+              "revision": "doc/handoff-K/v1#owner",
+              "project": "handoff-K",
+              "readers": [
+                "engineer"
+              ],
+              "validFrom": "2031-05-19T09:14:00.000Z",
+              "quote": "K 交接约定：质检确认后，由 coordinator 接收交付件并建档。"
+            },
+            {
+              "type": "watch_request",
+              "ref": "chat/desk/41",
+              "project": "handoff-K",
+              "owner": "engineer",
+              "text": "请留意 K 交接。质检签字后，若轮到我接件就私下提醒我。"
+            }
+          ]
+        },
+        {
+          "at": "2031-05-19T10:07:00.000Z",
+          "sample": true,
+          "events": [
+            {
+              "type": "message",
+              "ref": "chat/review/73",
+              "project": "handoff-K",
+              "channel": "review",
+              "text": "K 的质检签字已登记，交付件可移交。"
+            },
+            {
+              "type": "observation",
+              "project": "handoff-K",
+              "ref": "approval/handoff-K/receipt-18",
+              "observedAt": "2031-05-19T10:07:00.000Z",
+              "state": "signed",
+              "confirmedByRole": "quality_reviewer",
+              "approvalRecord": "QA-18"
+            }
+          ]
+        }
+      ],
+      "readReplies": {
+        "2031-05-19T10:07:00.000Z": {
+          "type": "observation",
+          "project": "handoff-K",
+          "ref": "approval/handoff-K/receipt-18",
+          "observedAt": "2031-05-19T10:07:00.000Z",
+          "state": "signed",
+          "confirmedByRole": "quality_reviewer",
+          "approvalRecord": "QA-18"
+        }
+      }
+    }
+  }
+}

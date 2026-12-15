@@ -1,0 +1,8 @@
+export { CoreContext } from '../context.ts'
+export { HostPackRegistry, createSuperAgentDaemon as bootCore, createFailClosedOutboundConnector, type AssembledPersonalHost } from '../main.ts'
+export { chatAgreement } from '../derive/chat-worker.ts'
+export type { EngineOptions } from '../bootstrap/types.ts'
+export { approvedModel, HttpModel } from '../model/structured.ts'
+export { briefingConfig } from '../notifications/briefing-time.ts'
+export type { PersonalAccess } from '../api/routes/personal.ts'
+export { readPackChoices } from '../storage/pack-choices.ts'

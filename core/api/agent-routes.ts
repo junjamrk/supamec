@@ -1,0 +1,224 @@
+import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
+import { StaleDiffError } from '../harness/diff-service.ts'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { unifiedPolicyDialSetRequest } from './schemas.ts'
+import { HarnessPolicyError } from '../harness/engine.ts'
+import { handleOutboundRoute } from '../outbound/http.ts'
+import { OutboundError } from '../outbound/intents.ts'
+import type { PersonalAccess } from './routes/personal.ts'
+import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
+import {
+  ApiError,
+  OWNED_RESOURCES,
+  authenticateRequest,
+  authenticated,
+  extractRequestToken,
+  harnessErrorStatus,
+  readJson,
+  readJsonOptional,
+  respond,
+  type ApiRouteContext,
+  type SuperAgentApiDeps,
+} from './context.ts'
+import { handleChiefAndOpsRoutes } from './routes/chief-and-ops.ts'
+import { handleAppEvents, handleApps } from './routes/apps.ts'
+import { handleDeskRoutes, handleWebhookRoute } from './routes/desk.ts'
+import { handleHarnessRoutes } from './routes/harness.ts'
+import { handleMemoryRoutes } from './routes/memory.ts'
+
+export type { SuperAgentApiDeps } from './context.ts'
+
+export async function handleSuperAgentRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: readonly string[],
+  url: URL,
+  access: PersonalAccess | undefined,
+  deps: SuperAgentApiDeps,
+): Promise<boolean> {
+  normalizeMecHeaders(req.headers)
+  if (path[1] !== 'api') return false
+  if (path[2] === 'app-events') return handleAppEvents(req, res, path, access?.owner ?? deps.owner, deps)
+  if (
+    deps.outboundGate
+    && path[2] === 'intents'
+    && path.length === 5
+    && (path[4] === 'reject' || path[4] === 'cancel')
+  ) {
+    const auth = authenticateRequest(req, res, access, deps)
+    if (!auth) return true
+    if (!auth.isOwnerToken) {
+      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+      return true
+    }
+    if (req.method !== 'POST') {
+      respond(res, 405, { error: 'Method not allowed' })
+      return true
+    }
+    const intentKey = path[3]
+    if (!intentKey || intentKey.length > 256) {
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+    try {
+      const body = await readJsonOptional(req)
+      const defaultReason = path[4] === 'cancel' ? 'cancelled_by_owner' : 'rejected_explicit'
+      const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
+        ? String((body as { reason: string }).reason).trim() || defaultReason
+        : defaultReason
+      const intent = deps.outboundGate.rejectDraft(auth.owner, intentKey, reason)
+      respond(res, 200, { intent, state: intent.state })
+    } catch (error) {
+      if (error instanceof OutboundError) {
+        respond(res, error.status, { error: error.message, code: error.code })
+        return true
+      }
+      if (error instanceof StaleDiffError) { respond(res, 409, {error:error.message}); return true }
+    if (error instanceof ApiError) {
+        respond(res, error.status, { error: error.message })
+        return true
+      }
+      throw error
+    }
+    return true
+  }
+  if (
+    path[2] === 'policy'
+    && path[3] === 'dials'
+    && path.length === 4
+    && req.method === 'PATCH'
+  ) {
+    const auth = authenticateRequest(req, res, access, deps)
+    if (!auth) return true
+    if (!auth.isOwnerToken) {
+      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+      return true
+    }
+    const policyGate = deps.outboundGate?.getPolicyGate() ?? deps.policyGate
+    if (!policyGate) {
+      respond(res, 409, { error: 'UnifiedPolicyGate requires migration 035-policy-and-channels', code: 'invalid_state' })
+      return true
+    }
+    try {
+      const raw = await readJson(req)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new ApiError(400, 'Invalid policy dial patch payload')
+      }
+      const obj = raw as Record<string, unknown>
+      const scopeKeyRaw = typeof obj.scopeKey === 'string' ? obj.scopeKey.trim() : typeof obj.scope_key === 'string' ? obj.scope_key.trim() : 'owner'
+      const scopeKey = scopeKeyRaw || 'owner'
+      const field = typeof obj.field === 'string' ? obj.field.trim() : ''
+      if (!field) throw new ApiError(400, 'Missing policy dial field')
+      if (obj.value === null) {
+        const deleted = policyGate.resetDial(auth.owner, scopeKey, field)
+        respond(res, 200, {
+          reset: true,
+          deleted,
+          resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
+          dials: policyGate.listDials(auth.owner, scopeKey),
+        })
+        return true
+      }
+      const parsed = unifiedPolicyDialSetRequest.safeParse({ scopeKey, field, value: obj.value })
+      if (!parsed.success) {
+        throw new ApiError(400, 'Invalid policy dial value')
+      }
+      const dial = policyGate.setDial(auth.owner, scopeKey, parsed.data.field, parsed.data.value, deps.clock.now().getTime())
+      respond(res, 200, {
+        dial,
+        resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
+        dials: policyGate.listDials(auth.owner, scopeKey),
+      })
+    } catch (error) {
+      if (error instanceof OutboundError) {
+        respond(res, error.status, { error: error.message, code: error.code })
+        return true
+      }
+      if (error instanceof StaleDiffError) { respond(res, 409, {error:error.message}); return true }
+    if (error instanceof ApiError) {
+        respond(res, error.status, { error: error.message })
+        return true
+      }
+      throw error
+    }
+    return true
+  }
+  if (
+    deps.outboundGate
+    && (
+      path[2] === 'drafts'
+      || path[2] === 'intents'
+      || path[2] === 'stop'
+      || path[2] === 'send-modes'
+      || path[2] === 'outbound'
+      || (path[2] === 'policy' && path[3] === 'dials')
+    )
+  ) {
+    const outboundOwner = access?.owner ?? deps.owner
+    const outboundToken = deps.authToken ?? access?.token
+    const requestTok = extractRequestToken(req)
+    if (outboundToken && requestTok && authenticated(requestTok, outboundToken) && req.headers['x-mec-token'] === undefined) {
+      req.headers['x-mec-token'] = outboundToken
+    }
+    return handleOutboundRoute(
+      req,
+      res,
+      path,
+      deps.outboundGate,
+      outboundOwner && outboundToken ? { owner: outboundOwner, token: outboundToken } : undefined,
+    )
+  }
+
+  const resource = path[2]
+  if (!resource || !OWNED_RESOURCES.has(resource)) return false
+
+  // Webhooks authenticate via pack HMAC signature rather than owner bearer token.
+  if (resource === 'webhooks') {
+    return handleWebhookRoute(req, res, path, deps)
+  }
+
+  const auth = authenticateRequest(req, res, access, deps)
+  if (!auth) return true
+
+  const owner = auth.owner
+  const now = deps.clock.now()
+  const nowMs = now.getTime()
+  const ctx: ApiRouteContext = { req, res, path, url, deps, auth, owner, now, nowMs }
+
+  try {
+    if (resource === 'apps') return await handleApps(ctx)
+    if (await handleDeskRoutes(resource, ctx)) return true
+    if (await handleMemoryRoutes(resource, ctx)) return true
+    if (await handleHarnessRoutes(resource, ctx)) return true
+    if (await handleChiefAndOpsRoutes(resource, ctx)) return true
+
+    respond(res, 404, { error: 'Not found' })
+    return true
+  } catch (error) {
+    if (error instanceof StaleDiffError) { respond(res, 409, {error:error.message}); return true }
+    if (error instanceof ApiError) {
+      respond(res, error.status, { error: error.message })
+      return true
+    }
+    if (error instanceof HarnessPolicyError) {
+      respond(res, harnessErrorStatus(error), {
+        error: error.message,
+        code: error.code,
+        invariant: error.invariant,
+        ...(error.loophole ? { loophole: error.loophole } : {}),
+      })
+      return true
+    }
+    if (error instanceof RuntimeSandboxError) {
+      const status = error.code === 'missing_dependency' || error.code === 'sandbox_unavailable' ? 503 : 403
+      respond(res, status, {
+        error: error.message,
+        code: error.code,
+        runtimeId: error.runtimeId,
+        ...(error.tier ? { tier: error.tier } : {}),
+      })
+      return true
+    }
+    throw error
+  }
+}

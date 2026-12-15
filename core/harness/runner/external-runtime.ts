@@ -1,0 +1,509 @@
+import { createExternalCliMcpMountConfig } from '../../mcp/server.ts'
+import type { RuntimeAdapter, RuntimeSessionHandle, WorkspacePermissionInput } from '../../runtime/adapter.ts'
+import { signSessionToken } from '../../security/session-token.ts'
+import type { MailboxRouter } from '../mailbox.ts'
+import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
+import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
+import { computeExternalAllowedTools, emitTrajectoryLearningSignal, isClosedSqliteError, recordRunningSessionFailure } from './shared.ts'
+
+export async function startExternalAdapterHandle(
+  core: HarnessCoreState,
+  opts: {
+    session: HarnessSession
+    run: HarnessRun
+    spec: AgentSpec | null
+    adapter: RuntimeAdapter
+    canonicalRuntime: string
+    prompt: string
+    systemPrompt: string
+    effectiveModel: string
+    timeoutMs?: number
+    skipCanaryProbe?: boolean
+  },
+): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun }> {
+  const { session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt, effectiveModel } = opts
+  core.launchingSessions.add(session.sessionId)
+  const sessionMaxSens: 'normal' | 'unknown' = session.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
+  const resolvedExternalTools = computeExternalAllowedTools(core, session, spec)
+  const mintedToken = core.sessionTokenSecret
+    ? signSessionToken(
+        {
+          sessionId: session.sessionId,
+          runId: session.runId,
+          owner: run.owner,
+          maxSensitivity: sessionMaxSens,
+          allowedTools: resolvedExternalTools,
+          ...(spec?.egress?.allowedDomains && spec.egress.allowedDomains.length > 0
+            ? { allowedDomains: spec.egress.allowedDomains }
+            : {}),
+          ...(spec?.egress?.secrets && spec.egress.secrets.length > 0
+            ? { egressAllowedSecrets: spec.egress.secrets }
+            : {}),
+        },
+        core.sessionTokenSecret,
+      )
+    : undefined
+  const mountTarget =
+    canonicalRuntime === 'codex' || canonicalRuntime === 'claude' || canonicalRuntime === 'acp'
+      ? canonicalRuntime
+      : undefined
+  const mcpMount =
+    mountTarget && (core.coreMcpServerUrl || core.enableStdioMcpMount)
+      ? createExternalCliMcpMountConfig({
+          targetCli: mountTarget,
+          sensitiveEnvPrefixes: core.store.packRegistry?.allSensitiveEnvPatterns(),
+          transport: core.coreMcpServerUrl ? 'streamable-http' : 'stdio',
+          ...(core.coreMcpServerUrl ? { url: core.coreMcpServerUrl } : {}),
+          token: mintedToken,
+          maxSensitivity: sessionMaxSens,
+          owner: run.owner,
+          ...(core.mcpDbPath ? { dbPath: core.mcpDbPath } : {}),
+          ...(core.mcpBrainsDir ? { brainsDir: core.mcpBrainsDir } : {}),
+        })
+      : undefined
+  const envAllowlist: Record<string, string> = {
+    ...(mcpMount?.env ?? {}),
+    ...(mintedToken ? { MEC_SESSION_TOKEN: mintedToken, MEC_MCP_SESSION_TOKEN: mintedToken } : {}),
+  }
+
+  const specTimeoutMs = opts.timeoutMs ?? spec?.budget?.timeoutMs
+  let handle: RuntimeSessionHandle
+  try {
+    handle = await adapter.start({
+      sessionId: session.sessionId,
+      runId: session.runId,
+      cwd: session.cwd,
+      ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
+      ...(core.workBrainDir ? { workBrainDir: core.workBrainDir } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      prompt,
+      systemPrompt,
+      sandboxTier: session.sandboxTier,
+      maxSensitivity: session.maxSensitivity,
+      ...(spec?.command ? { command: spec.command } : {}),
+      ...(spec?.args && spec.args.length > 0 ? { args: [...spec.args] } : {}),
+      ...(spec?.workspacePermission ? { workspacePermission: spec.workspacePermission as WorkspacePermissionInput } : {}),
+      ...(spec?.egress ? { egress: spec.egress } : {}),
+      ...(spec?.budget ? { budget: spec.budget } : {}),
+      ...(session.nativeSessionId ? { nativeSessionId: session.nativeSessionId } : {}),
+      ...(core.egressBrokerSocketPath ? { udsProxySocketPath: core.egressBrokerSocketPath } : {}),
+      ...(core.loopbackProxyPort !== undefined ? { loopbackProxyPort: core.loopbackProxyPort } : {}),
+      ...(core.caCertPath ? { caCertPath: core.caCertPath } : {}),
+      ...(mintedToken ? { egressSessionToken: mintedToken } : {}),
+      ...(Object.keys(envAllowlist).length > 0 ? { envAllowlist } : {}),
+      ...(mcpMount && mcpMount.cliArgs.length > 0 ? { extraArgs: mcpMount.cliArgs } : {}),
+      ...(mcpMount?.acpMcpServers && mcpMount.acpMcpServers.length > 0 ? { mcpServers: mcpMount.acpMcpServers } : {}),
+      skipCanary: opts.skipCanaryProbe ?? !core.runCanaryProbeOnSpawn,
+      ...(specTimeoutMs !== undefined ? { timeoutMs: specTimeoutMs } : {}),
+    })
+  } finally {
+    core.launchingSessions.delete(session.sessionId)
+  }
+
+  const postStartRun = core.store.getRun(session.runId)
+  const postStartSession = core.store.getSession(session.sessionId)
+  if (
+    !postStartRun ||
+    postStartRun.state === 'stopped' ||
+    postStartRun.outboxFrozen ||
+    !postStartSession ||
+    postStartSession.state === 'stopped'
+  ) {
+    try {
+      await adapter.abort(handle, 'Session or run stopped during launch')
+    } catch {
+      // best-effort abort
+    }
+    try {
+      await adapter.dispose(handle)
+    } catch {
+      // best-effort dispose
+    }
+    throw new HarnessPolicyError(
+      'invalid_state',
+      'I5',
+      `Cannot launch session '${session.sessionId}': session or run was stopped during startup`,
+    )
+  }
+
+  return { handle, postStartRun }
+}
+
+export function attachExternalRuntimeExecution(
+  core: HarnessCoreState,
+  mailbox: MailboxRouter,
+  opts: {
+    session: HarnessSession
+    run: HarnessRun
+    spec: AgentSpec | null
+    adapter: RuntimeAdapter
+    handle: RuntimeSessionHandle
+    postStartRun: HarnessRun
+    prompt: string
+    effectiveModel: string
+    postToBoard: boolean
+    nowMs: number
+  },
+): HarnessSession {
+  const { session, run, spec, adapter, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
+
+  if (postStartRun.state !== 'running') {
+    core.store.updateRunState(postStartRun.runId, 'running', { nowMs: core.nowMs() })
+    core.emitSseEvent({
+      event: 'run.state',
+      runId: postStartRun.runId,
+      sessionId: null,
+      ts: core.nowMs(),
+      payload: { state: 'running' },
+    })
+  }
+
+  core.runtimeHandles.set(session.sessionId, handle)
+  const running = core.store.updateSession(
+    session.sessionId,
+    {
+      state: 'running',
+      hasLiveExec: true,
+      abortIntent: null,
+      model: effectiveModel || session.model,
+      appliedModel: effectiveModel || null,
+      appliedEvidence: 'runtime_start',
+      pid: handle.pid ?? null,
+      pgid: handle.pgid ?? null,
+      nativeSessionId: handle.nativeSessionId ?? session.nativeSessionId,
+      blockedReason: null,
+    },
+    opts.nowMs,
+  )!
+  core.recordProgress(session.sessionId, 'runtime.started')
+  core.emitAndRecordEvent({
+    runId: session.runId,
+    sessionId: session.sessionId,
+    kind: 'runtime.launched',
+    taintTags: running.taintTags,
+    payload: {
+      runtimeId: session.runtimeId,
+      model: running.model,
+      pid: handle.pid ?? null,
+      nativeSessionId: handle.nativeSessionId ?? null,
+    },
+    nowMs: opts.nowMs,
+    canonicalSse: {
+      event: 'session.state',
+      payload: { state: 'running', model: running.model, hasLiveExec: true },
+    },
+  })
+
+  const execPromise = (async () => {
+    let outputText = ''
+    let terminalHandled = false
+    const extToolsUsed: string[] = []
+    const extSteps: string[] = []
+    const extFailedByTool = new Map<string, string>()
+    const extFailedCallsAndFixes: Array<{ tool?: string; error?: string; fix?: string }> = []
+    const emitExtTrajectory = (outcome: 'success' | 'failed' | 'stopped', summaryText: string): void => {
+      emitTrajectoryLearningSignal(core, {
+        session,
+        run,
+        spec,
+        goal: prompt,
+        summaryText,
+        steps: extSteps,
+        toolsUsed: extToolsUsed,
+        stepCount: Math.max(extSteps.length, 1),
+        failedByTool: extFailedByTool,
+        failedCallsAndFixes: extFailedCallsAndFixes,
+        outcome,
+      })
+    }
+    try {
+      for await (const ev of adapter.events(handle)) {
+        const evNow = core.nowMs()
+        const current = core.store.getSession(session.sessionId)
+        if (!current) break
+        if (ev.type === 'started') {
+          core.store.updateSession(
+            session.sessionId,
+            {
+              ...(ev.pid !== undefined ? { pid: ev.pid } : {}),
+              ...(ev.pgid !== undefined ? { pgid: ev.pgid } : {}),
+              ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
+            },
+            evNow,
+          )
+          core.recordProgress(session.sessionId, 'started')
+        } else if (ev.type === 'delta') {
+          if (ev.channel !== 'reasoning') outputText += ev.text
+          core.recordProgress(session.sessionId, `delta:${outputText.length}`)
+          core.emitTransientDelta(
+            session.runId,
+            session.sessionId,
+            ev.channel === 'reasoning' ? 'reasoning' : 'text',
+            ev.text,
+          )
+        } else if (ev.type === 'tool_call') {
+          extToolsUsed.push(ev.toolName)
+          extSteps.push(ev.toolName)
+          core.recordProgress(session.sessionId, `tool_call:${ev.toolName}:${ev.callId ?? ''}`)
+          core.emitAndRecordEvent({
+            runId: session.runId,
+            sessionId: session.sessionId,
+            kind: 'runtime.tool_call',
+            taintTags: current.taintTags,
+            payload: { toolName: ev.toolName, callId: ev.callId ?? null },
+            nowMs: evNow,
+            canonicalSse: {
+              event: 'tool.start',
+              payload: { toolName: ev.toolName, toolCallId: ev.callId ?? null },
+            },
+          })
+        } else if (ev.type === 'tool_result') {
+          if (ev.isError) {
+            extFailedByTool.set(
+              ev.toolName,
+              (ev as { text?: string }).text?.slice(0, 300) || `Tool '${ev.toolName}' failed`,
+            )
+          } else if (extFailedByTool.has(ev.toolName)) {
+            extFailedCallsAndFixes.push({
+              tool: ev.toolName,
+              error: extFailedByTool.get(ev.toolName)!,
+              fix: `Retried ${ev.toolName} successfully`,
+            })
+            extFailedByTool.delete(ev.toolName)
+          }
+          core.recordProgress(session.sessionId, `tool_result:${ev.toolName}:${ev.callId ?? ''}`)
+          core.emitAndRecordEvent({
+            runId: session.runId,
+            sessionId: session.sessionId,
+            kind: 'runtime.tool_result',
+            taintTags: current.taintTags,
+            payload: { toolName: ev.toolName, isError: Boolean(ev.isError) },
+            nowMs: evNow,
+            canonicalSse: {
+              event: 'tool.end',
+              payload: { toolName: ev.toolName, toolCallId: ev.callId ?? null, isError: Boolean(ev.isError) },
+            },
+          })
+        } else if (ev.type === 'completed') {
+          terminalHandled = true
+          core.flushDeltaBuffer(session.sessionId)
+          const extUsage = (ev as {
+            usage?: { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; totalTokens?: number }
+            usedTokens?: number
+          }).usage
+          const rawTotalTokens =
+            typeof ev.usedTokens === 'number' && Number.isFinite(ev.usedTokens)
+              ? Math.max(0, Math.floor(ev.usedTokens))
+              : typeof extUsage?.totalTokens === 'number' && Number.isFinite(extUsage.totalTokens)
+                ? Math.max(0, Math.floor(extUsage.totalTokens))
+                : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
+          if (extUsage || rawTotalTokens > 0) {
+            core.store.recordSessionTurnUsage(
+              session.sessionId,
+              {
+                inputTokens: extUsage?.inputTokens ?? 0,
+                cachedInputTokens: extUsage?.cachedInputTokens ?? 0,
+                outputTokens: extUsage?.outputTokens ?? 0,
+                totalTokens: rawTotalTokens,
+                turnsDelta: 1,
+              },
+              evNow,
+            )
+          }
+          const finalText = ev.text?.trim() || outputText.trim()
+          core.store.runInTransaction(() => {
+            if (current.state !== 'stopped') {
+              const pendingModel =
+                current.desiredModel && current.desiredModel !== current.model
+                  ? current.desiredModel
+                  : current.model
+              core.store.updateSession(
+                session.sessionId,
+                {
+                  state: 'waiting',
+                  hasLiveExec: false,
+                  abortIntent: null,
+                  model: pendingModel,
+                  ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
+                  summary: finalText ? finalText.slice(0, 600) : current.summary,
+                  blockedReason: null,
+                },
+                evNow,
+              )
+            }
+            if (current.parentSessionId && current.state !== 'stopped') {
+              mailbox.enqueueWakeup({
+                targetSessionId: current.parentSessionId,
+                sourceSessionId: session.sessionId,
+                priority: 3,
+                kind: 'child_completed',
+                payload: { childSessionId: session.sessionId, role: current.role, summary: finalText.slice(0, 300) },
+                dedupeKey: `child_done:${session.sessionId}:${evNow}`,
+              })
+            }
+          })
+          core.emitAndRecordEvent({
+            runId: session.runId,
+            sessionId: session.sessionId,
+            kind: 'runtime.completed',
+            taintTags: current.taintTags,
+            payload: { chars: finalText.length, nativeSessionId: ev.nativeSessionId ?? current.nativeSessionId },
+            nowMs: evNow,
+            canonicalSse: {
+              event: 'session.state',
+              payload: { state: current.state === 'stopped' ? 'stopped' : 'waiting', hasLiveExec: false },
+            },
+          })
+          if (postToBoard && finalText) {
+            mailbox.postBoard({
+              runId: session.runId,
+              fromSessionId: session.sessionId,
+              topic: 'result',
+              body: finalText.slice(0, 4_000),
+              trustTag: 'agent_dreamed',
+            })
+          }
+          emitExtTrajectory('success', finalText || current.summary || '')
+          core.store.returnSessionUnusedBudget(session.sessionId, evNow)
+          break
+        } else if (ev.type === 'aborted') {
+          terminalHandled = true
+          core.flushDeltaBuffer(session.sessionId)
+          const shouldStop =
+            current.abortIntent === 'kill' ||
+            current.abortIntent === 'stop_run' ||
+            current.state === 'stopped'
+          if (shouldStop) {
+            core.store.updateSession(
+              session.sessionId,
+              {
+                state: 'stopped',
+                hasLiveExec: false,
+                abortIntent: null,
+                pid: null,
+                pgid: null,
+                summary: ev.reason.slice(0, 400),
+              },
+              evNow,
+            )
+            core.emitAndRecordEvent({
+              runId: session.runId,
+              sessionId: session.sessionId,
+              kind: 'runtime.aborted',
+              taintTags: current.taintTags,
+              payload: { reason: ev.reason, abortIntent: current.abortIntent ?? 'kill' },
+              nowMs: evNow,
+              canonicalSse: {
+                event: 'session.state',
+                payload: { state: 'stopped', reason: ev.reason },
+              },
+            })
+          } else {
+            core.store.updateSession(
+              session.sessionId,
+              {
+                state: 'waiting',
+                hasLiveExec: false,
+                abortIntent: null,
+                pid: null,
+                pgid: null,
+                blockedReason: null,
+                summary: ev.reason.slice(0, 400) || current.summary,
+              },
+              evNow,
+            )
+            core.emitAndRecordEvent({
+              runId: session.runId,
+              sessionId: session.sessionId,
+              kind: 'runtime.interrupted',
+              taintTags: current.taintTags,
+              payload: { reason: ev.reason, nativeSessionId: current.nativeSessionId },
+              nowMs: evNow,
+              canonicalSse: {
+                event: 'session.state',
+                payload: { state: 'waiting', reason: ev.reason },
+              },
+            })
+          }
+          emitExtTrajectory('stopped', ev.reason)
+          break
+        } else if (ev.type === 'error') {
+          if (ev.fatal !== false) {
+            terminalHandled = true
+            core.flushDeltaBuffer(session.sessionId)
+            core.store.runInTransaction(() => {
+              if (current.state !== 'stopped') {
+                core.store.updateSession(
+                  session.sessionId,
+                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400) },
+                  evNow,
+                )
+              }
+              if (current.parentSessionId) {
+                mailbox.enqueueWakeup({
+                  targetSessionId: current.parentSessionId,
+                  sourceSessionId: session.sessionId,
+                  priority: 8,
+                  kind: 'child_blocked',
+                  payload: { childSessionId: session.sessionId, blockedReason: ev.message.slice(0, 300) },
+                })
+              }
+            })
+            core.emitAndRecordEvent({
+              runId: session.runId,
+              sessionId: session.sessionId,
+              kind: 'runtime.error',
+              taintTags: current.taintTags,
+              payload: { message: ev.message, fatal: true },
+              nowMs: evNow,
+              canonicalSse: {
+                event: 'session.state',
+                payload: { state: 'blocked', blockedReason: ev.message.slice(0, 400) },
+              },
+            })
+            emitExtTrajectory('failed', ev.message)
+            break
+          }
+        }
+      }
+      if (!terminalHandled) {
+        recordRunningSessionFailure(core, mailbox, session.sessionId, 'runtime_stream_closed_without_result')
+      }
+    } catch (error) {
+      core.flushDeltaBuffer(session.sessionId)
+      if (!isClosedSqliteError(error)) {
+        const msg = error instanceof Error ? error.message : String(error)
+        recordRunningSessionFailure(core, mailbox, session.sessionId, msg)
+      }
+    } finally {
+      core.flushDeltaBuffer(session.sessionId)
+      core.runtimeHandles.delete(session.sessionId)
+      core.executions.delete(session.sessionId)
+      if (!core.closed) {
+        try {
+          const latestSess = core.store.getSession(session.sessionId)
+          if (latestSess && (latestSess.state === 'stopped' || latestSess.state === 'blocked' || latestSess.state === 'waiting')) {
+            core.store.returnSessionUnusedBudget(session.sessionId, core.nowMs())
+          }
+        } catch (err) {
+          if (!isClosedSqliteError(err)) throw err
+        }
+      }
+      try {
+        await adapter.dispose(handle)
+      } catch {
+        // best-effort cleanup
+      }
+      if (!core.closed) {
+        try {
+          core.maybeTransitionRunToWaiting(session.runId)
+        } catch (err) {
+          if (!isClosedSqliteError(err)) throw err
+        }
+      }
+    }
+  })()
+
+  core.executions.set(session.sessionId, execPromise)
+  return running
+}

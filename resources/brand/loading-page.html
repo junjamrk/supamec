@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SupaMec · 本机三平面冷启动与骨架同构页 (Loading Page)</title>
+  <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+  <link rel="stylesheet" href="./motion.css" />
+  <style>
+    :root {
+      --mec-ink: #18181B;
+      --mec-muted: #666A73;
+      --mec-creme: #FFF8F0;
+      --mec-linen: #F6EDE2;
+      --mec-sand: #E9E2D8;
+      --mec-vermilion: #E04F33;
+      --mec-vermilion-soft: #FDECE8;
+      --mec-cobalt: #264673;
+      --mec-mint: #14B8A6;
+      --mec-mint-deep: #0F766E;
+      --mec-ochre: #EAA825;
+      --mec-white: #FFFFFF;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: var(--mec-creme);
+      color: var(--mec-ink);
+      font-family: "Figtree", "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+    /* Exact 3-Column SupaMec Shell: 64px Runtime Dock + 272px Dual-Mode Sidebar + Main Stage */
+    .mec-boot-shell {
+      display: grid;
+      grid-template-columns: 64px 272px 1fr;
+      width: 100vw;
+      height: 100vh;
+    }
+    /* Column 1: 64px Runtime Dock Skeleton */
+    .boot-dock {
+      background: linear-gradient(180deg, #FFF8F0 0%, #FBF2E6 48%, #F6EDE2 100%);
+      border-right: 1px solid rgba(24, 24, 27, 0.07);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 40px 0 16px;
+      justify-content: space-between;
+    }
+    .dock-slot-stack { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+    .dock-host-tag {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--mec-muted);
+      letter-spacing: 0.02em;
+    }
+    .dock-squircle {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.88);
+      border: 1.5px solid var(--mec-ink);
+      box-shadow: 2px 2px 0 var(--mec-ink);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .dock-squircle img { width: 28px; height: 28px; object-fit: contain; }
+    .dock-led {
+      position: absolute;
+      right: -3px;
+      bottom: -3px;
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--mec-ochre);
+      border: 2px solid var(--mec-creme);
+      transition: background 240ms ease;
+    }
+    .dock-led.ready { background: var(--mec-mint); }
+
+    .dock-bottom { display: flex; flex-direction: column; align-items: center; gap: 11px; }
+    .dock-me-ring {
+      width: 36px;
+      height: 36px;
+      border-radius: 999px;
+      background: var(--mec-mint-deep);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 2px solid var(--mec-ink);
+    }
+
+    /* Column 2: 272px Whisper-Warm Sidebar Skeleton */
+    .boot-sidebar {
+      background: linear-gradient(180deg, #FFF8F0 0%, #FFFBF6 26%, #FFFDF9 100%);
+      border-right: 1px solid var(--mec-sand);
+      padding: 20px 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .sidebar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px 4px;
+    }
+    .sidebar-head img { height: 28px; width: auto; }
+    .core-loopback-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--mec-vermilion-soft);
+      color: var(--mec-vermilion);
+      border: 1px solid rgba(224, 79, 51, 0.28);
+    }
+    .core-loopback-pill.ready {
+      background: #E6F7F4;
+      color: var(--mec-mint-deep);
+      border-color: rgba(15, 118, 110, 0.28);
+    }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: currentColor;
+      animation: mec-radar-pulse 1.4s infinite ease-in-out;
+    }
+    .pinned-card-skel {
+      height: 64px;
+      border-radius: 16px;
+      padding: 12px;
+      background: var(--mec-vermilion-soft);
+      border: 1px solid rgba(224, 79, 51, 0.18);
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .skel-row {
+      height: 58px;
+      border-radius: 14px;
+      padding: 10px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .skel-circle {
+      width: 38px;
+      height: 38px;
+      border-radius: 999px;
+      background: #EFE6DA;
+      flex-shrink: 0;
+    }
+    .skel-lines { flex: 1; display: flex; flex-direction: column; gap: 7px; }
+    .skel-bar {
+      height: 9px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #ECE2D5 0%, #F7EFE5 50%, #ECE2D5 100%);
+      background-size: 200% 100%;
+      animation: mec-linen-shimmer 1.8s infinite linear;
+    }
+
+    /* Column 3: Main Stage — 3-Plane Core Handshake + Layout-Matched Obligation Skeletons */
+    .boot-stage {
+      background: #FFFDF9;
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+    .stage-topbar {
+      height: 68px;
+      border-bottom: 1px solid var(--mec-sand);
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .stage-center {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      gap: 22px;
+    }
+    .handshake-card {
+      width: 100%;
+      max-width: 720px;
+      background: var(--mec-white);
+      border: 2px solid var(--mec-ink);
+      border-radius: 22px;
+      box-shadow: 6px 6px 0 var(--mec-ink);
+      padding: 22px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .hero-gif {
+      width: 100%;
+      height: auto;
+      border-radius: 14px;
+      border: 1.5px solid rgba(24, 24, 27, 0.14);
+      display: block;
+    }
+    .plane-steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .plane-chip {
+      padding: 10px 12px;
+      border-radius: 13px;
+      background: var(--mec-creme);
+      border: 1.5px solid var(--mec-sand);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: all 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .plane-chip.active {
+      border-color: var(--mec-ink);
+      background: var(--mec-white);
+      box-shadow: 2px 2px 0 var(--mec-ink);
+    }
+    .plane-chip-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 800;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .plane-chip-desc { font-size: 12px; font-weight: 600; color: var(--mec-muted); }
+
+    .boot-progress-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .boot-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+    .boot-track {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--mec-linen);
+      border: 1.5px solid var(--mec-ink);
+      overflow: hidden;
+    }
+    .boot-fill {
+      height: 100%;
+      width: 24%;
+      background: var(--mec-vermilion);
+      border-radius: 999px;
+      transition: width 360ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @media (max-width: 860px) {
+      .mec-boot-shell { grid-template-columns: 64px 1fr; }
+      .boot-sidebar { display: none; }
+      .plane-steps { grid-template-columns: 1fr; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .pulse-dot, .skel-bar { animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="mec-boot-shell">
+    <!-- 1. Authentic 64px Left Runtime Dock -->
+    <nav class="boot-dock" aria-label="CLI 运行时槽初始化">
+      <div class="dock-slot-stack">
+        <span class="dock-host-tag">本机</span>
+        <div class="dock-squircle" title="SupaMec Chief">
+          <img src="./sprites/supamec-cut.png" alt="SupaMec" />
+          <span id="led-chief" class="dock-led ready"></span>
+        </div>
+        <div class="dock-squircle" title="Codex CLI Runtime">
+          <img src="./sprites/codex-cut.png" alt="Codex" />
+          <span id="led-codex" class="dock-led"></span>
+        </div>
+        <div class="dock-squircle" title="Claude Code Runtime">
+          <img src="./sprites/claude-cut.png" alt="Claude" />
+          <span id="led-claude" class="dock-led"></span>
+        </div>
+        <div class="dock-squircle" title="OpenCode Runtime">
+          <img src="./sprites/opencode-cut.svg" alt="OpenCode" />
+          <span id="led-open" class="dock-led"></span>
+        </div>
+      </div>
+      <div class="dock-bottom">
+        <div class="dock-me-ring">我</div>
+      </div>
+    </nav>
+
+    <!-- 2. Authentic 272px Dual-Mode Sidebar Skeleton -->
+    <aside class="boot-sidebar" aria-hidden="true">
+      <div class="sidebar-head">
+        <img src="./wordmark.png" alt="SupaMec" />
+        <span id="loopback-pill" class="core-loopback-pill">
+          <span class="pulse-dot"></span>
+          <span id="loopback-label">:8766 握手</span>
+        </span>
+      </div>
+      <div class="pinned-card-skel">
+        <div class="skel-circle" style="background:#F8D3CA"></div>
+        <div class="skel-lines">
+          <div class="skel-bar" style="width:68%"></div>
+          <div class="skel-bar" style="width:46%"></div>
+        </div>
+      </div>
+      <div class="pinned-card-skel" style="background:#F6EDE2;border-color:#E5D9C8">
+        <div class="skel-circle"></div>
+        <div class="skel-lines">
+          <div class="skel-bar" style="width:74%"></div>
+          <div class="skel-bar" style="width:52%"></div>
+        </div>
+      </div>
+      <div class="skel-row"><div class="skel-circle"></div><div class="skel-lines"><div class="skel-bar" style="width:62%"></div><div class="skel-bar" style="width:84%"></div></div></div>
+      <div class="skel-row"><div class="skel-circle"></div><div class="skel-lines"><div class="skel-bar" style="width:54%"></div><div class="skel-bar" style="width:72%"></div></div></div>
+      <div class="skel-row"><div class="skel-circle"></div><div class="skel-lines"><div class="skel-bar" style="width:70%"></div><div class="skel-bar" style="width:60%"></div></div></div>
+    </aside>
+
+    <!-- 3. Main Stage: 3-Plane Core Handshake Choreography -->
+    <main class="boot-stage">
+      <header class="stage-topbar">
+        <div style="display:flex;align-items:center;gap:10px">
+          <strong style="font-size:18px;letter-spacing:-0.02em">幕僚台 · SupaMec Core</strong>
+          <span style="font-size:12px;color:var(--mec-muted);font-family:ui-monospace,monospace">GET /api/health → /api/super-agent/bootstrap → SSE /api/events</span>
+        </div>
+        <button id="btn-replay" style="padding:6px 14px;border-radius:999px;border:1.5px solid var(--mec-ink);background:var(--mec-creme);font-size:12px;font-weight:700;cursor:pointer">重播握手序列</button>
+      </header>
+
+      <section class="stage-center">
+        <div class="handshake-card">
+          <img src="./gifs/core-boot.gif" alt="SupaMec 三平面冷启动动效" class="hero-gif" />
+
+          <div class="plane-steps">
+            <div id="step-a" class="plane-chip active">
+              <div class="plane-chip-head">
+                <span>PLANE A · 感知漏斗</span>
+                <span id="badge-a" style="color:var(--mec-mint-deep)">SYNCING</span>
+              </div>
+              <div class="plane-chip-desc">L0 环缓 → L3 决策卡与 SoR 核验</div>
+            </div>
+            <div id="step-b" class="plane-chip">
+              <div class="plane-chip-head">
+                <span>PLANE B · 双脑记忆</span>
+                <span id="badge-b" style="color:var(--mec-muted)">WAITING</span>
+              </div>
+              <div class="plane-chip-desc">Work / Private (L4) 无向量 SQLite+Git</div>
+            </div>
+            <div id="step-c" class="plane-chip">
+              <div class="plane-chip-head">
+                <span>PLANE C · 沙箱运行时</span>
+                <span id="badge-c" style="color:var(--mec-muted)">WAITING</span>
+              </div>
+              <div class="plane-chip-desc">Seatbelt 门禁 · Codex / Claude / Manus</div>
+            </div>
+          </div>
+
+          <div class="boot-progress-wrap">
+            <div class="boot-status-row">
+              <span id="boot-headline">Salut, mec — 正在连接本机 Core 守护进程 (127.0.0.1:8766)…</span>
+              <span id="boot-pct" style="font-family:ui-monospace,monospace;color:var(--mec-vermilion)">28%</span>
+            </div>
+            <div class="boot-track"><div id="boot-fill" class="boot-fill"></div></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const stages = [
+      { pct: 28, text: 'Salut, mec — 正在连接本机 Core 守护进程 (127.0.0.1:8766)…', a: 'SYNCING', b: 'WAITING', c: 'WAITING' },
+      { pct: 58, text: 'Plane A 就绪 · 正在挂载无向量双脑记忆快照 (~/.supamec/Memory.md)…', a: 'READY ✓', b: 'MOUNTING', c: 'WAITING', codex: true },
+      { pct: 86, text: 'Plane B 就绪 · 正在探测 Seatbelt 沙箱门禁与 Petits Mecs 运行时槽…', a: 'READY ✓', b: 'LOCKED ✓', c: 'PROBING', codex: true, claude: true },
+      { pct: 100, text: '三平面全部就绪 · 实时 SSE /api/events 已挂载！', a: 'READY ✓', b: 'LOCKED ✓', c: 'ARMED ✓', codex: true, claude: true, open: true, done: true }
+    ];
+    let timers = [];
+    function runSequence() {
+      timers.forEach(clearTimeout);
+      timers = [];
+      ['led-codex', 'led-claude', 'led-open'].forEach(id => document.getElementById(id).classList.remove('ready'));
+      ['step-b', 'step-c'].forEach(id => document.getElementById(id).classList.remove('active'));
+      const pill = document.getElementById('loopback-pill');
+      pill.classList.remove('ready');
+      document.getElementById('loopback-label').textContent = ':8766 握手';
+
+      stages.forEach((st, idx) => {
+        timers.push(setTimeout(() => {
+          document.getElementById('boot-fill').style.width = st.pct + '%';
+          document.getElementById('boot-pct').textContent = st.pct + '%';
+          document.getElementById('boot-headline').textContent = st.text;
+          document.getElementById('badge-a').textContent = st.a;
+          document.getElementById('badge-b').textContent = st.b;
+          document.getElementById('badge-c').textContent = st.c;
+          if (idx >= 1) document.getElementById('step-b').classList.add('active');
+          if (idx >= 2) document.getElementById('step-c').classList.add('active');
+          if (st.codex) document.getElementById('led-codex').classList.add('ready');
+          if (st.claude) document.getElementById('led-claude').classList.add('ready');
+          if (st.open) document.getElementById('led-open').classList.add('ready');
+          if (st.done) {
+            pill.classList.add('ready');
+            document.getElementById('loopback-label').textContent = 'Core 在线';
+          }
+        }, idx * 720));
+      });
+    }
+    document.getElementById('btn-replay').addEventListener('click', runSequence);
+    runSequence();
+  </script>
+</body>
+</html>

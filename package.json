@@ -1,0 +1,47 @@
+{
+  "name": "supamec",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SupaMec: Personal SuperAgent monorepo",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "main": "core/main.ts",
+  "scripts": {
+    "showcase:bitcoin": "node scripts/bitcoin-paper/run.mjs",
+    "core:typecheck": "tsc -p core/tsconfig.json",
+    "core:personal-fixture": "node core/tools/personal-fixture.ts",
+    "core:start": "node core/main.ts",
+    "core:init": "node core/tools/init.ts",
+    "core:eval": "node core/tools/eval/funnel-eval.ts",
+    "core:test": "node --test 'core/test/**/*.test.ts'",
+    "app:swift-build": "swift build --package-path clients/supamec-mac",
+    "app:build": "bash clients/supamec-mac/scripts/build-app.sh --debug",
+    "app:build:release": "bash clients/supamec-mac/scripts/build-app.sh --release",
+    "app:test": "bash clients/supamec-mac/test-native.sh",
+    "dev:desktop": "bash scripts/dev-desktop.sh",
+    "typecheck": "npm run core:typecheck",
+    "start": "npm run core:start",
+    "test": "npm run test:all",
+    "test:all": "npm run core:typecheck && npm run core:test && npm run app:test"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.112",
+    "@ai-sdk/openai": "^4.0.126",
+    "@ai-sdk/openai-compatible": "^3.0.97",
+    "@ai-sdk/provider": "^4.0.39",
+    "@earendil-works/pi-agent-core": "^1.8.0",
+    "@larksuiteoapi/node-sdk": "^1.59.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ai": "^7.0.186",
+    "web-tree-sitter": "^0.27.2",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2",
+    "zod-to-json-schema": "3.25.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

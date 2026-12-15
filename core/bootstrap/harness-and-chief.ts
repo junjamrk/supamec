@@ -1,0 +1,483 @@
+import type { ScenarioPackRegistry } from '../pack-ports.ts'
+import type { Capabilities } from '../capabilities.ts'
+import { ChiefAgent } from '../chief/agent.ts'
+import {
+  createExtendedChiefTools,
+  registerChiefToolsInRegistry,
+  type ChiefToolContext,
+  type McpShapeTool,
+} from '../chief/tools.ts'
+import { HarnessEngine } from '../harness/engine.ts'
+import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
+import { registerHarnessToolsInRegistry, type HarnessToolset } from '../harness/tools.ts'
+import type { HookBus } from '../hooks/bus.ts'
+import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine } from '../knowledge/dream.ts'
+import {
+  distillSemanticStyleFromCorrectionAsync,
+  learnStyleFromCorrection,
+} from '../knowledge/curator/style-learner.ts'
+import type { DualBrainKB } from '../knowledge/dual-brain.ts'
+import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { McpClientHub } from '../mcp/client-hub.ts'
+import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { OutboundGate } from '../outbound/gate.ts'
+import type { UnifiedPolicyGate } from '../policy/gate.ts'
+import type { DeferredAgencyCoordinator } from '../proactivity/engine.ts'
+import { detectOutboundFollowupIntent } from '../proactivity/routines.ts'
+import type { RuntimeRegistry } from '../runtime/adapter.ts'
+import { registerSkillTools, type SkillLoader } from '../skills/loader.ts'
+import type { Store } from '../storage/store.ts'
+import type { UnifiedToolPlane } from '../tools/registry.ts'
+import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+
+export function wireHarnessAndChief(params: {
+  options: EngineOptions
+  config: PersonalWorkerOptions | undefined
+  store: Store
+  ownerForKnowledge: string
+  packRegistry: ScenarioPackRegistry
+  policyGate: UnifiedPolicyGate
+  hookBus: HookBus
+  toolPlane: UnifiedToolPlane
+  caps: Capabilities
+  outboundGate: OutboundGate | undefined
+  dualBrain: DualBrainKB
+  memoryRouter: MemoryRouter
+  dreamEngine: DreamEngine
+  defaultDreamConsolidate: DreamConsolidator | undefined
+  specSync: AgentSpecSyncService
+  skillLoader: SkillLoader
+  mcpClientHub: McpClientHub
+  runtimeRegistry: RuntimeRegistry
+  triageChatModel: ChatModelPort | undefined
+  deferredAgency: DeferredAgencyCoordinator
+  delegationCoordinator?: import('../proactivity/delegation-coordinator.ts').DelegationCoordinator
+  evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
+  perceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge
+  workspaceSensor?: import('../proactivity/workspace-sensor.ts').ActiveWorkspaceSensor
+  refs: MutableBootRefs
+}): {
+  harness: HarnessEngine
+  chief: ChiefAgent | undefined
+  harnessTools: HarnessToolset
+} {
+  const {
+    options,
+    config,
+    store,
+    ownerForKnowledge,
+    packRegistry,
+    policyGate,
+    hookBus,
+    toolPlane,
+    caps,
+    outboundGate,
+    dualBrain,
+    memoryRouter,
+    dreamEngine,
+    defaultDreamConsolidate,
+    specSync,
+    skillLoader,
+    mcpClientHub,
+    runtimeRegistry,
+    triageChatModel,
+    deferredAgency,
+    delegationCoordinator,
+    evolutionService,
+    perceptionBridge,
+    workspaceSensor,
+    refs,
+  } = params
+
+  const baseChiefTools = createExtendedChiefTools()
+
+  const resolveToolRegistryCtx = (): ChiefToolContext => ({
+    owner: ownerForKnowledge,
+    store,
+    clock: options.clock,
+    origin: 'agent_inferred',
+    maxSensitivity: 'normal',
+    policyGate,
+    hookBus,
+    toolRegistry: toolPlane,
+    ledger: refs.api?.ledger,
+    caps,
+    outboundGate,
+    dualBrain,
+    memoryRouter,
+    dreamEngine,
+    harness: refs.harness,
+    harnessTools: refs.harnessTools,
+    agentSpecSync: specSync,
+    skillLoader,
+    mcpClientHub,
+    ...(evolutionService ? { evolutionService } : {}),
+    ...(perceptionBridge ? { perceptionBridge } : {}),
+    ...(workspaceSensor ? { workspaceSensor } : {}),
+    ...(options.security?.egressBroker ? { egressBroker: options.security.egressBroker } : {}),
+    ...(options.runtime?.workspaceDir ? { workspaceRoot: options.runtime.workspaceDir } : {}),
+    ...(config?.triageModel ? { triageModel: config.triageModel } : {}),
+    ...(config?.chief?.defaultProject ? { defaultProject: config.chief.defaultProject } : {}),
+    ...(config?.outbound?.grantVersion ? { grantVersion: config.outbound.grantVersion } : {}),
+    ...(config?.chief?.streamSensitivity ? { streamSensitivity: config.chief.streamSensitivity } : {}),
+  })
+  registerChiefToolsInRegistry(toolPlane, baseChiefTools, resolveToolRegistryCtx)
+  registerSkillTools(toolPlane, skillLoader, { replace: true })
+  const chiefTools: readonly McpShapeTool[] = baseChiefTools
+  hookBus.register({
+    id: 'engine:skill-allowed-tools',
+    event: 'beforeToolCall',
+    kind: 'in_process',
+    failMode: 'closed',
+    handler: (payload) => {
+      if (!payload.sessionId || !refs.harness) return undefined
+      const sess = refs.harness.store.getSession(payload.sessionId)
+      if (!sess?.agentSpecId) return undefined
+      const spec = refs.harness.store.executionSpec(sess)
+      if (!spec?.skills || spec.skills.length === 0) return undefined
+      if (!skillLoader.isToolAllowed(payload.toolName, spec.skills, spec.tools)) {
+        return {
+          decision: 'deny',
+          block: true,
+          reason: `Tool '${payload.toolName}' is not allowed by active AgentSkills allowlist`,
+        }
+      }
+      return undefined
+    },
+  })
+
+  let l0Pending = false
+  const scheduleL0Dream = () => {
+    if (l0Pending) return
+    l0Pending = true
+    queueMicrotask(() => {
+      l0Pending = false
+      try {
+        dreamEngine.runL0RealtimeChecks(ownerForKnowledge, 'work', options.clock.now().getTime())
+      } catch (err) {
+        config?.onError?.(err)
+      }
+    })
+  }
+
+  const resolvedEgressSocketPath =
+    options.security?.egressBrokerSocketPath
+    ?? options.security?.egressBroker?.socketPath
+    ?? undefined
+  const resolvedLoopbackProxyPort =
+    options.security?.loopbackProxyPort
+    ?? options.security?.egressBroker?.loopbackPort
+    ?? undefined
+  const resolvedCaCertPath =
+    options.security?.caCertPath
+    ?? options.security?.egressBroker?.caCertPath
+    ?? undefined
+  const harness = new HarnessEngine({
+    store: store.harness,
+    appStore: store,
+    dualBrain,
+    runtimeRegistry,
+    modelPort: config?.chief?.model,
+    ...(triageChatModel ? { triageModel: triageChatModel } : {}),
+    workBrainDir: dualBrain.workBrainDir,
+    memoryRouter,
+    specSync,
+    policyGate,
+    hookBus,
+    toolRegistry: toolPlane,
+    skillLoader,
+    mcpClientHub,
+    ...(options.security?.egressBroker !== undefined ? { egressBroker: options.security.egressBroker } : {}),
+    ...(resolvedEgressSocketPath ? { egressBrokerSocketPath: resolvedEgressSocketPath } : {}),
+    ...(resolvedLoopbackProxyPort !== undefined ? { loopbackProxyPort: resolvedLoopbackProxyPort } : {}),
+    ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
+    ...(options.security?.sessionTokenSecret ? { sessionTokenSecret: options.security.sessionTokenSecret } : {}),
+    ...(options.security?.coreMcpServerUrl ? { coreMcpServerUrl: options.security.coreMcpServerUrl } : {}),
+    ...(options.security?.enableStdioMcpMount !== undefined ? { enableStdioMcpMount: options.security.enableStdioMcpMount } : {}),
+    mcpDbPath: options.dbPath,
+    mcpBrainsDir: dualBrain.baseDir,
+    defaultLoopTools: (session, run) =>
+      refs.harnessTools
+        ? refs.harnessTools.toLoopTools({
+            runId: run.runId,
+            owner: run.owner,
+            sessionId: session.sessionId,
+            source: 'agent',
+            isAgentTurn: true,
+          })
+        : [],
+    outboundGate,
+    onLearningSignal: () => {
+      scheduleL0Dream()
+    },
+    freezeRunOutboundIntents: async (runId, owner, reason) => {
+      store.harness.freezeRunScopedOutboundIntents(runId, reason, options.clock.now().getTime())
+      await options.runtime?.freezeRunOutboundIntents?.(runId, owner, reason)
+    },
+    ...(options.runtime?.cancelRunHelpers ? { cancelRunHelpers: options.runtime.cancelRunHelpers } : {}),
+    maxConcurrentSessions: options.runtime?.maxConcurrentSessions,
+    runCanaryProbeOnSpawn: options.runtime?.runCanaryProbeOnSpawn,
+    worktreePreparer: options.runtime?.worktreePreparer,
+    nowMs: () => options.clock.now().getTime(),
+  })
+  refs.harness = harness
+  harness.store.recoverOnStartup({
+    currentBootEpoch: harness.bootEpoch,
+    nowMs: options.clock.now().getTime(),
+  })
+
+  const handleStyleLearningSignal = (sig: {
+    owner: string
+    kind: string
+    scopeKey?: string | null
+    payload?: Record<string, unknown>
+    createdAt?: string
+  }) => {
+    if (sig.kind === 'draft_edited' || sig.kind === 'verbal_correction') {
+      const payload = sig.payload ?? {}
+      const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)
+      const editedText = typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null)
+      const correctionText = typeof payload.message === 'string' ? payload.message : null
+      const signalNowMs = sig.createdAt ? Date.parse(sig.createdAt) || options.clock.now().getTime() : options.clock.now().getTime()
+      const syncRes = learnStyleFromCorrection({
+        owner: sig.owner,
+        kind: sig.kind,
+        scopeKey: sig.scopeKey ?? undefined,
+        originalText,
+        editedText,
+        correctionText,
+        memfs: dualBrain.memfs,
+        attributionLedger: memoryRouter.attribution,
+        nowMs: signalNowMs,
+      })
+      const activeTriage = config?.triageModel ?? triageChatModel
+      if (!syncRes.updated && sig.kind === 'draft_edited' && syncRes.diffAnalysis?.isInstanceSpecificOnly && activeTriage) {
+        queueMicrotask(() => {
+          void distillSemanticStyleFromCorrectionAsync({
+            owner: sig.owner,
+            kind: 'draft_edited',
+            scopeKey: sig.scopeKey ?? undefined,
+            originalText,
+            editedText,
+            memfs: dualBrain.memfs,
+            triageModel: activeTriage,
+            nowMs: signalNowMs,
+            onObservation: (principle) => {
+              evolutionService?.enqueueObservation({
+                owner: sig.owner,
+                scopeKey: sig.scopeKey ?? 'owner',
+                sourceKind: 'style_rule',
+                ruleText: principle,
+                nowMs: signalNowMs,
+              })
+            },
+          }).catch(err => config?.onError?.(err))
+        })
+      }
+    }
+  }
+
+  policyGate.setOnLearningSignal((sig) => {
+    handleStyleLearningSignal(sig)
+    scheduleL0Dream()
+  })
+  memoryRouter.claims.setOnLearningSignal((sig) => {
+    handleStyleLearningSignal({
+      owner: sig.owner,
+      kind: sig.kind,
+      scopeKey: sig.scopeKey,
+      payload: (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>,
+      createdAt: sig.createdAt,
+    })
+  })
+
+  const chiefFirstPartyModel = config?.chief?.model
+    ? isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes())
+    : false
+  const chief = config?.chief
+    ? new ChiefAgent(
+        config.chief.model,
+        chiefTools,
+        () => options.clock.now().getTime(),
+        harness.bootEpoch,
+        {
+          policyGate,
+          hookBus,
+          harness,
+          toolRegistry: toolPlane,
+          ...(triageChatModel ? { triageModel: triageChatModel } : {}),
+          onProactiveTurn: (payload) => {
+            refs.api?.publishCustom('chief.proactive_turn', payload)
+            refs.api?.inboxEvents.changed(payload.owner)
+          },
+          defaultContext: {
+            owner: ownerForKnowledge,
+            store,
+            clock: options.clock,
+            origin: 'system_observation',
+            firstPartyModel: chiefFirstPartyModel,
+            policyGate,
+            hookBus,
+            toolRegistry: toolPlane,
+            ledger: refs.api?.ledger,
+            caps,
+            outboundGate,
+            dualBrain,
+            memoryRouter,
+            dreamEngine,
+            harness,
+            harnessTools: refs.harnessTools,
+            agentSpecSync: specSync,
+            skillLoader,
+            mcpClientHub,
+            ...(evolutionService ? { evolutionService } : {}),
+            ...(perceptionBridge ? { perceptionBridge } : {}),
+            ...(workspaceSensor ? { workspaceSensor } : {}),
+            ...(options.security?.egressBroker ? { egressBroker: options.security.egressBroker } : {}),
+            ...(options.runtime?.workspaceDir ? { workspaceRoot: options.runtime.workspaceDir } : {}),
+            ...(config.triageModel ? { triageModel: config.triageModel } : {}),
+            defaultProject: config.chief.defaultProject,
+            grantVersion: config.outbound?.grantVersion,
+            streamSensitivity: config.chief.streamSensitivity,
+          },
+          onLearningSignal: () => {
+            scheduleL0Dream()
+          },
+        },
+      )
+    : undefined
+  refs.chief = chief
+  if (chief) harness.registerChiefContinuation(async (sessionId, wakeups) => {
+    await chief.continueFromWakeup(sessionId, wakeups)
+  })
+
+  const recentL1DreamBySession = new Map<string, number>()
+  harness.subscribeEvents((ev) => {
+    refs.api?.publishCustom('harness.event', ev)
+    if (
+      ev.kind === 'loop.finished'
+      || ev.kind === 'runtime.failed'
+      || ev.kind === 'runtime.completed'
+      || ev.kind === 'session.killed'
+      || ev.kind === 'session.completed'
+    ) {
+      const del = store.delegations.getByRunId(ev.runId)
+      if (del && del.lifecycleState === 'dispatched') {
+        const sess = ev.sessionId
+          ? harness.store.getSession(ev.sessionId)
+          : del.sessionId
+            ? harness.store.getSession(del.sessionId)
+            : null
+        const matchesSession = del.sessionId
+          ? !ev.sessionId || del.sessionId === ev.sessionId
+          : !sess?.parentSessionId
+        if (matchesSession) {
+          const settleNow = options.clock.now().getTime()
+          const run = harness.store.getRun(ev.runId)
+          const payloadReason = (ev.payload as { reason?: unknown } | undefined)?.reason
+          const reasonText =
+            (typeof payloadReason === 'string' && payloadReason)
+            || sess?.blockedReason
+            || null
+          if (!(sess?.state === 'waiting' && sess.hasLiveExec) && delegationCoordinator) {
+            delegationCoordinator.reconcileSessionOutcome({
+              delegationId: del.delegationId,
+              runId: ev.runId,
+              sessionId: sess?.sessionId ?? del.sessionId,
+              leaseEpoch: del.leaseEpoch,
+              sessionState: ev.kind === 'session.killed' ? 'killed' : (sess?.state ?? 'stopped'),
+              runState: run?.state ?? null,
+              blockedReason: reasonText,
+              requireExternalReceipt: Boolean(del.completionCriteria?.requireExternalReceipt),
+              nowMs: settleNow,
+            })
+          }
+        }
+      }
+    }
+    const isSessionEndEvent =
+      ev.kind === 'loop.finished'
+      || ev.kind === 'runtime.completed'
+      || ev.kind === 'chief.session_idle'
+      || ev.kind === 'session.completed'
+    if (isSessionEndEvent && defaultDreamConsolidate) {
+      const ended = ev.sessionId ? harness.store.getSession(ev.sessionId) : null
+      if (ended && harness.store.getSessionSpec(ended)?.memoryScope === 'none') return
+      const evNow = options.clock.now().getTime()
+      const sid = ev.sessionId ?? ev.runId
+      const prevAt = sid ? recentL1DreamBySession.get(sid) : undefined
+      if (sid && prevAt !== undefined && evNow - prevAt < 30_000) {
+        return
+      }
+      if (sid) {
+        if (recentL1DreamBySession.size >= 500) {
+          const oldest = recentL1DreamBySession.keys().next().value
+          if (oldest !== undefined) recentL1DreamBySession.delete(oldest)
+        }
+        recentL1DreamBySession.set(sid, evNow)
+      }
+      void dreamEngine.runDream({
+        owner: ownerForKnowledge,
+        triggerKind: 'session_end',
+        layer: 'L1_session_end',
+        brain: 'work',
+        sessionId: ev.sessionId ?? undefined,
+        nowMs: evNow,
+      }).catch(err => config?.onError?.(err))
+    }
+  })
+
+  hookBus.register({
+    id: 'engine:outbound-followup',
+    event: 'afterOutboundSend',
+    kind: 'in_process',
+    failMode: 'open',
+    handler: (payload) => {
+      if (!payload.chatReply) return
+      deferredAgency.cancelForConversation(payload.owner, payload.target, options.clock.now().getTime())
+      const intent = outboundGate?.getIntent(payload.owner, payload.idempotencyKey)
+      const op = intent?.op
+      const sentText = op && (op.kind === 'send' || op.kind === 'reply') ? op.text : ''
+      if (!sentText) return
+      const followup = detectOutboundFollowupIntent({
+        target: payload.target,
+        stream: payload.target,
+        text: sentText,
+        nowMs: options.clock.now().getTime(),
+      })
+      if (followup.detected) {
+        refs.api?.publishCustom('outbound.followup_detected', followup)
+      }
+    },
+  })
+
+  const harnessTools: HarnessToolset = registerHarnessToolsInRegistry(toolPlane, harness, {
+    defaultOwner: ownerForKnowledge,
+    dualBrain,
+    memoryRouter,
+    outboundGate,
+    funnelStore: store.funnel,
+    streamSensitivity: config?.chief?.streamSensitivity,
+  })
+  refs.harnessTools = harnessTools
+
+  const existingRules = new Map(
+    policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => [r.targetPattern, r.effect]),
+  )
+  const seedNow = options.clock.now().getTime()
+  for (const entry of toolPlane.policyDefaults()) {
+    const prev = existingRules.get(entry.tool)
+    if (prev !== undefined) continue
+    policyGate.upsertToolRule({
+      ruleId: `tr_seed_tool_${entry.tool}`,
+      owner: ownerForKnowledge,
+      scopeLevel: 'tool',
+      targetPattern: entry.tool,
+      effect: entry.defaultPolicy,
+      priority: -10,
+      nowMs: seedNow,
+    })
+  }
+
+  return { harness, chief, harnessTools }
+}

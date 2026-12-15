@@ -1,0 +1,502 @@
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+  type Resource,
+} from '@modelcontextprotocol/sdk/types.js'
+import type { Capabilities } from '../../capabilities.ts'
+import {
+  createChiefTools,
+  type ChiefToolContext,
+  type McpShapeTool,
+} from '../../chief/tools.ts'
+import { SystemClock, type Clock } from '../../clock.ts'
+import type { Ref } from '../../domain.ts'
+import type { HarnessEngine } from '../../harness/engine.ts'
+import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
+import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
+import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../../knowledge/trust.ts'
+import type { OutboundGate } from '../../outbound/gate.ts'
+import { OutboundError } from '../../outbound/intents.ts'
+import type { PersonalLedger } from '../../personal/ledger.ts'
+import type { PolicyGatePort } from '../../ports.ts'
+import type { Store } from '../../storage/store.ts'
+import type { MemoryOrigin } from '../../storage/owner-memory.ts'
+import type {
+  MemoryRouterPort,
+  SensitivityLevel,
+  SkillLoaderPort,
+  UnifiedToolPlane,
+} from '../../tools/registry.ts'
+import { MCP_SERVER_NAME, MCP_SERVER_VERSION } from './env.ts'
+import {
+  createCoreExtendedMcpTools,
+  filterStandaloneMcpTools,
+  isResourceSensitivityAllowed,
+  toMcpToolSchema,
+} from './extended-tools.ts'
+
+export interface CoreMcpServerOptions {
+  owner: string
+  store: Store
+  clock?: Clock
+  ledger?: PersonalLedger
+  caps?: Capabilities
+  outboundGate?: OutboundGate
+  defaultProject?: string
+  grantVersion?: string
+  /** Session-level sensitivity ceiling. Defaults to `'normal'` (blocks `'l4'` and `'unknown'`). */
+  maxSensitivity?: SensitivityLevel
+  streamSensitivity?: (stream: Ref) => SensitivityLevel
+  entitySensitivity?: (entityKey: string) => SensitivityLevel
+  excludedStreams?: () => readonly Ref[]
+  /** Provenance origin stamped onto tool calls. Defaults to `'agent_inferred'`. */
+  origin?: MemoryOrigin
+  dualBrain?: DualBrainKB
+  memoryRouter?: MemoryRouterPort
+  harness?: HarnessEngine
+  skillLoader?: SkillLoaderPort
+  toolPlane?: UnifiedToolPlane
+  allowedTools?: readonly string[]
+  toolsDeny?: readonly string[]
+  policyGate?: PolicyGatePort
+  taintTags?: readonly string[]
+  /** When true (or when `harness` is provided and `tools` is omitted), expose extended controlled tools. */
+  extendedTools?: boolean
+  memoryCitations?: readonly MemoryCitationLike[]
+  onMemoryCitation?: (citation: MemoryCitation) => void
+  getCitedMemoryTrustTags?: () => readonly TrustTag[]
+  tools?: readonly McpShapeTool[]
+  onCitation?: (ref: string) => void
+  onDraftCreated?: (idempotencyKey: string) => void
+  packRuntime?: {
+    snapshotActiveTools?(): readonly McpShapeTool[]
+    onCapabilitiesChanged?(listener: (ev: { tools?: boolean; resources?: boolean }) => void | Promise<void>): () => void
+  }
+  onNotification?: (notification: McpListChangedJsonRpcNotification) => void | Promise<void>
+  serverName?: string
+  serverVersion?: string
+}
+
+export interface McpListChangedJsonRpcNotification {
+  readonly jsonrpc: '2.0'
+  readonly method: 'notifications/tools/list_changed' | 'notifications/resources/list_changed'
+}
+
+export interface CoreMcpServerHandle {
+  readonly server: Server
+  readonly tools: readonly McpShapeTool[]
+  readonly context: ChiefToolContext
+  notifyCapabilitiesChanged(opts?: { tools?: boolean; resources?: boolean }): Promise<void>
+  onNotification(listener: (notification: McpListChangedJsonRpcNotification) => void | Promise<void>): () => void
+  connect(transport: Transport): Promise<void>
+  close(): Promise<void>
+}
+
+export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServerHandle {
+  const useExtended = options.extendedTools ?? Boolean(options.harness)
+  const maxSensCeiling = options.maxSensitivity ?? 'normal'
+  const getPackRuntime = (): CoreMcpServerOptions['packRuntime'] =>
+    options.packRuntime ?? (options.store?.context?.packRegistry?.runtime as CoreMcpServerOptions['packRuntime'])
+  const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools)
+
+  const resolveTools = (): readonly McpShapeTool[] => {
+    if (options.tools) {
+      return filterStandaloneMcpTools(options.tools, options.allowedTools, options.toolsDeny, maxSensCeiling)
+    }
+    if (options.toolPlane) {
+      return options.toolPlane.toMcpTools({
+        ...(options.allowedTools !== undefined ? { allowedTools: options.allowedTools } : {}),
+        ...(options.toolsDeny !== undefined ? { toolsDeny: options.toolsDeny } : {}),
+        maxSensitivity: maxSensCeiling,
+      })
+    }
+    let standalone: readonly McpShapeTool[]
+    if (useExtended) {
+      standalone = createCoreExtendedMcpTools()
+    } else if (options.skillLoader) {
+      const ext = createCoreExtendedMcpTools()
+      const skillTools = ext.filter(
+        t => t.name === 'read_skill' || t.name === 'read_skill_reference' || t.name === 'run_skill_script',
+      )
+      standalone = [...createChiefTools(), ...skillTools]
+    } else {
+      standalone = createChiefTools()
+    }
+    const packSnap = getPackRuntime()?.snapshotActiveTools?.()
+    if (packSnap && packSnap.length > 0) {
+      const seen = new Set(standalone.map(t => t.name))
+      standalone = [...standalone, ...packSnap.filter(t => !seen.has(t.name))]
+    }
+    return filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
+  }
+  const initialTools = resolveTools()
+  const sessionCitedTrustTags = new Set<TrustTag>()
+
+  const context: ChiefToolContext = {
+    owner: options.owner,
+    store: options.store,
+    clock: options.clock ?? new SystemClock(),
+    origin: options.origin ?? 'agent_inferred',
+    ...(options.ledger ? { ledger: options.ledger } : {}),
+    ...(options.caps ? { caps: options.caps } : {}),
+    ...(options.outboundGate ? { outboundGate: options.outboundGate } : {}),
+    ...(options.defaultProject ? { defaultProject: options.defaultProject } : {}),
+    ...(options.grantVersion ? { grantVersion: options.grantVersion } : {}),
+    maxSensitivity: options.maxSensitivity ?? 'normal',
+    ...(options.streamSensitivity ? { streamSensitivity: options.streamSensitivity } : {}),
+    ...(options.entitySensitivity ? { entitySensitivity: options.entitySensitivity } : {}),
+    ...(options.excludedStreams ? { excludedStreams: options.excludedStreams } : {}),
+    ...(options.dualBrain ? { dualBrain: options.dualBrain } : {}),
+    ...(options.memoryRouter ? { memoryRouter: options.memoryRouter } : {}),
+    ...(options.harness ? { harness: options.harness } : {}),
+    ...(options.skillLoader ? { skillLoader: options.skillLoader } : {}),
+    ...(options.memoryCitations ? { memoryCitations: options.memoryCitations } : {}),
+    onMemoryCitation: (citation) => {
+      sessionCitedTrustTags.add(citation.trustTag)
+      options.onMemoryCitation?.(citation)
+    },
+    getCitedMemoryTrustTags: () => {
+      const merged = new Set<TrustTag>(sessionCitedTrustTags)
+      for (const tag of options.getCitedMemoryTrustTags?.() ?? []) {
+        merged.add(tag)
+      }
+      return [...merged]
+    },
+    ...(options.onCitation ? { onCitation: options.onCitation } : {}),
+    ...(options.onDraftCreated ? { onDraftCreated: options.onDraftCreated } : {}),
+  }
+
+  const server = new Server(
+    {
+      name: options.serverName ?? MCP_SERVER_NAME,
+      version: options.serverVersion ?? MCP_SERVER_VERSION,
+    },
+    {
+      capabilities: {
+        tools: {
+          listChanged: true,
+        },
+        resources: {
+          listChanged: true,
+        },
+      },
+    },
+  )
+
+  const staticToolMap = new Map<string, McpShapeTool>(initialTools.map(t => [t.name, t]))
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const activeTools = isDynamicToolSource() ? resolveTools() : initialTools
+    return {
+      tools: activeTools.map(tool => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: toMcpToolSchema(tool),
+        annotations: {
+          readOnlyHint: tool.readOnly,
+          destructiveHint: !tool.readOnly,
+        },
+      })),
+    }
+  })
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const tool = isDynamicToolSource()
+      ? resolveTools().find(t => t.name === request.params.name)
+      : staticToolMap.get(request.params.name)
+    if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
+    const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
+    if (toolCeiling && !isSensitivityPermitted(toolCeiling, maxSensCeiling)) {
+      throw new McpError(ErrorCode.InvalidParams, `Tool sensitivity exceeds ceiling: ${tool.name}`)
+    }
+
+    const rawArgs: unknown = request.params.arguments ?? {}
+    const parsed = tool.inputSchema.safeParse(rawArgs)
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .slice(0, 5)
+        .map(issue => `${issue.path.join('.') || 'root'}: ${issue.message}`)
+        .join('; ')
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Invalid arguments for tool ${tool.name}: ${detail}`,
+      )
+    }
+
+    if (options.policyGate) {
+      const parsedObj = (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data))
+        ? (parsed.data as Record<string, unknown>)
+        : {}
+      const targetUrl = typeof parsedObj.url === 'string'
+        ? parsedObj.url
+        : typeof parsedObj.targetUrl === 'string'
+          ? parsedObj.targetUrl
+          : undefined
+      const cwd = typeof parsedObj.cwd === 'string'
+        ? parsedObj.cwd
+        : typeof parsedObj.workspaceRoot === 'string'
+          ? parsedObj.workspaceRoot
+          : undefined
+      const verdict = options.policyGate.evaluateToolCall({
+        owner: options.owner,
+        tool: tool.name,
+        args: parsedObj,
+        toolKind: tool.readOnly ? 'read' : 'write',
+        cwd,
+        targetUrl,
+        taintTags: options.taintTags,
+      })
+      // P0-4 fail-closed: block both 'deny' and 'require_approval'
+      if (verdict.decision !== 'always_allow') {
+        const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              blocked: true,
+              decision: verdict.decision,
+              code,
+              error: verdict.reason,
+            }),
+          }],
+        }
+      }
+    }
+
+    try {
+      const execContext: ChiefToolContext = options.policyGate
+        ? { ...context, policyGate: options.policyGate as ChiefToolContext['policyGate'] }
+        : context
+      const result = await tool.execute(parsed.data, execContext)
+      const structuredContent =
+        result && typeof result === 'object' && !Array.isArray(result)
+          ? (result as Record<string, unknown>)
+          : undefined
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result) }],
+        ...(structuredContent ? { structuredContent } : {}),
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const code = error instanceof OutboundError ? error.code : undefined
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: false,
+            error: message,
+            ...(code ? { code } : {}),
+          }),
+        }],
+      }
+    }
+  })
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    const resources: Resource[] = []
+    const maxSens = context.maxSensitivity ?? 'normal'
+    const isOwnerL4 = context.origin === 'owner_local' && maxSens === 'l4'
+
+    const directory = context.memoryRouter?.directory
+    const scope = { caller: context.origin === 'owner_local' ? 'owner' : 'external', maxSensitivity: maxSens } as const
+    if (directory) {
+      for (const slug of directory.listPages('work', scope)) {
+        resources.push({
+          uri: `kb://work/${slug}`,
+          name: `work:${slug}`,
+          description: `Work Brain knowledge page (${slug})`,
+          mimeType: 'text/markdown',
+        })
+      }
+      if (isOwnerL4) {
+        for (const slug of directory.listPages('private', scope)) {
+          resources.push({
+            uri: `kb://private/${slug}`,
+            name: `private:${slug}`,
+            description: `Private Brain knowledge page (${slug})`,
+            mimeType: 'text/markdown',
+          })
+        }
+      }
+    }
+
+    const harnessStore = context.harness?.store ?? context.store.harness
+    try {
+      const runs = harnessStore.listRuns({ owner: context.owner, limit: 25 })
+      for (const run of runs) {
+        resources.push({
+          uri: `harness://runs/${run.runId}`,
+          name: `run:${run.runId}`,
+          description: `${run.title} (${run.state})`,
+          mimeType: 'application/json',
+        })
+      }
+    } catch {
+      // Harness tables may not be initialized in minimal test stores.
+    }
+
+    return { resources }
+  })
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri
+    const maxSens = context.maxSensitivity ?? 'normal'
+
+    if (uri.startsWith('kb://')) {
+      if (!context.memoryRouter?.directory) {
+        throw new McpError(ErrorCode.InvalidRequest, 'DualBrainKB is not configured on this MCP server')
+      }
+      const match = /^kb:\/\/(work|private)\/(.+)$/u.exec(uri)
+      if (!match) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid kb:// resource URI: ${uri}`)
+      }
+      const brain = match[1] as 'work' | 'private'
+      const slug = match[2]!
+      const caller = context.origin === 'owner_local' ? 'owner' : 'external'
+      if (brain === 'private' && (caller !== 'owner' || maxSens !== 'l4')) {
+        throw new McpError(ErrorCode.InvalidRequest, 'Access to kb://private/... is blocked by sensitivity ceiling')
+      }
+      const page = context.memoryRouter.directory.readPage(brain, slug, { caller, maxSensitivity: maxSens })
+      if (!page) {
+        throw new McpError(ErrorCode.InvalidRequest, `KB page not found: ${uri}`)
+      }
+      if (!isResourceSensitivityAllowed(page.sensitivity, maxSens)) {
+        throw new McpError(ErrorCode.InvalidRequest, `KB page ${uri} exceeds maxSensitivity=${maxSens}`)
+      }
+      context.onMemoryCitation?.({
+        brain,
+        slug: page.slug,
+        sourceRef: page.sourceRef,
+        sensitivity: page.sensitivity,
+        trustTag: page.trustTag,
+      })
+      context.onCitation?.(`${brain}:${page.slug}`)
+      const markdown = [
+        `# ${page.title}`,
+        '',
+        `> brain: ${page.brain} | trust_tag: ${page.trustTag} | sensitivity: ${page.sensitivity}`,
+        '',
+        page.compiledTruth,
+        ...(page.timeline ? ['', '<!-- timeline -->', page.timeline] : []),
+      ].join('\n')
+      return {
+        contents: [{
+          uri,
+          mimeType: 'text/markdown',
+          text: markdown,
+        }],
+      }
+    }
+
+    if (uri.startsWith('harness://runs/')) {
+      const runId = uri.slice('harness://runs/'.length).trim()
+      if (!runId) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid harness:// resource URI: ${uri}`)
+      }
+      const harnessStore = context.harness?.store ?? context.store.harness
+      const run = harnessStore.getRun(runId)
+      if (!run || run.owner !== context.owner) {
+        throw new McpError(ErrorCode.InvalidRequest, `Harness run not found: ${runId}`)
+      }
+      const sessions = harnessStore.listSessions({ runId: run.runId })
+      const tasks = harnessStore.listTasks(run.runId)
+      const boardMessages = harnessStore.readBoardMessages(run.runId, { limit: 50 }).filter(m => {
+        const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
+        return isResourceSensitivityAllowed(msgSens, maxSens)
+      })
+      return {
+        contents: [{
+          uri,
+          mimeType: 'application/json',
+          text: JSON.stringify({ run, sessions, tasks, boardMessages }, null, 2),
+        }],
+      }
+    }
+
+    throw new McpError(ErrorCode.InvalidParams, `Unsupported resource URI: ${uri}`)
+  })
+
+  const notificationListeners = new Set<(notification: McpListChangedJsonRpcNotification) => void | Promise<void>>()
+  const connectedTransports = new Set<Transport>()
+  let unsubscribePackRuntime: (() => void) | null = null
+
+  const notifyCapabilitiesChanged = async (opts?: { tools?: boolean; resources?: boolean }): Promise<void> => {
+    const defaultBoth = opts === undefined || (opts.tools === undefined && opts.resources === undefined)
+    const sendTools = defaultBoth ? true : opts.tools === true
+    const sendResources = defaultBoth ? true : opts.resources === true
+
+    const emitMsg = async (
+      msg: McpListChangedJsonRpcNotification,
+      sendViaServer: () => Promise<void>,
+    ): Promise<void> => {
+      if (server.transport) {
+        await sendViaServer().catch(() => undefined)
+      }
+      for (const tr of [...connectedTransports]) {
+        if (tr !== server.transport) {
+          await tr.send(msg).catch(() => undefined)
+        }
+      }
+      if (options.onNotification) await options.onNotification(msg)
+      for (const listener of [...notificationListeners]) {
+        await listener(msg)
+      }
+    }
+
+    if (sendTools) {
+      await emitMsg({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, () => server.sendToolListChanged())
+    }
+    if (sendResources) {
+      await emitMsg({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' }, () => server.sendResourceListChanged())
+    }
+  }
+
+  const ensurePackSubscription = (): void => {
+    if (unsubscribePackRuntime) return
+    const rt = getPackRuntime()
+    if (rt?.onCapabilitiesChanged) {
+      unsubscribePackRuntime = rt.onCapabilitiesChanged((ev) => notifyCapabilitiesChanged(ev))
+    }
+  }
+  ensurePackSubscription()
+
+  return {
+    server,
+    get tools(): readonly McpShapeTool[] {
+      return isDynamicToolSource() ? resolveTools() : initialTools
+    },
+    context,
+    notifyCapabilitiesChanged,
+    onNotification(listener) {
+      notificationListeners.add(listener)
+      return () => { notificationListeners.delete(listener) }
+    },
+    async connect(transport: Transport): Promise<void> {
+      ensurePackSubscription()
+      connectedTransports.add(transport)
+      const prevClose = transport.onclose
+      transport.onclose = () => {
+        connectedTransports.delete(transport)
+        prevClose?.()
+      }
+      if (!server.transport) {
+        await server.connect(transport)
+      }
+    },
+    async close(): Promise<void> {
+      unsubscribePackRuntime?.()
+      unsubscribePackRuntime = null
+      connectedTransports.clear()
+      await server.close()
+    },
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "protocol": "supamec.app.v1",
+  "id": "build-watch",
+  "name": "构建观察",
+  "version": "1.0.0",
+  "author": "SupaMec",
+  "description": "接收本地 CI 适配器写入的构建结果。按提交和测试阶段归纳失败原因，提示需要补充的证据。",
+  "source": { "protocol": "observation.v1", "pollIntervalMs": 30000 },
+  "agents": [
+    { "id": "triage", "name": "构建分析", "task": "核对本次构建的提交、状态和失败阶段。仅列出有证据的原因和下一步排查建议。缺少证据时标明未知。" }
+  ]
+}

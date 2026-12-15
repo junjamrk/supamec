@@ -1,0 +1,6 @@
+[
+  {"ref":"ref:sim/lab/conversation/alpha","kind":"group","title":"合成测试组","members":["ref:sim/lab/participant/unit-0","ref:sim/lab/participant/unit-1"],"aliases":["ref:sim/lab/conversation/alt-alpha"]},
+  {"ref":"ref:sim/lab/conversation/beta","kind":"topic","title":"模拟主题"},
+  {"ref":"ref:sim/lab/conversation/gamma","kind":"dm","title":"合成通道 G"},
+  {"ref":"ref:sim/lab/conversation/delta","kind":"agent","title":"合成通道 D"}
+]

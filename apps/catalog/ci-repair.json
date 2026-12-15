@@ -1,0 +1,47 @@
+{
+  "protocol": "supamec.app.v1",
+  "id": "ci-repair",
+  "name": "CI 沙箱修复",
+  "version": "1.1.0",
+  "author": "SupaMec",
+  "description": "在本地只读沙箱复现 JS 单模块用例失败，独立测试运算符修复，另存通过的副本。不会推送或修改原件。",
+  "source": {
+    "protocol": "observation.v1",
+    "pollIntervalMs": 10000
+  },
+  "agents": [
+    {
+      "id": "propose",
+      "name": "诊断与修复",
+      "task": "根据 context.source 与 failures 中的输入 args 和期望结果 expected 判断要执行的运算。选择 operators 中的一个位置，只用其 alternatives 中的一个符号替换原来的运算符，使所有用例通过。仅输出 JSON 对象，replace 为选中的符号字符串。有多个位置时还须附上整数 index。"
+    },
+    {
+      "id": "review",
+      "name": "独立复核",
+      "task": "复核时请从 context 原始数据独立重算，检查 upstream.propose 是否有误。输出完整方案。根据 context.source 与 failures 中的输入 args 和期望结果 expected 判断要执行的运算。选择 operators 中的一个位置，只用其 alternatives 中的一个符号替换原来的运算符，使所有用例通过。仅输出 JSON 对象，replace 为选中的符号字符串。有多个位置时还须附上整数 index。",
+      "after": [
+        "propose"
+      ],
+      "route": "review"
+    }
+  ],
+  "workflow": {
+    "capability": "ci-repair",
+    "transfer": true
+  },
+  "acceptance": {
+    "agent": "propose",
+    "field": "verified",
+    "equals": true
+  },
+  "maxRunsPerHour": 36,
+  "learning": {
+    "feature": "category",
+    "allowed": [
+      "direct",
+      "review"
+    ],
+    "fallback": "review",
+    "autoBatchSize": 3
+  }
+}

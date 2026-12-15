@@ -1,0 +1,376 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { z } from 'zod'
+import { PerceptionEngine } from '../perception/engine.ts'
+import { segmentForCjkFts as perceptionSegmentForCjkFts } from '../perception/indexing/cjk-fts.ts'
+import { ChiefAgent } from '../chief/agent.ts'
+import { hasIndependentVerificationReceipt } from '../chief/intent-router.ts'
+import { createExtendedChiefTools } from '../chief/tools.ts'
+import { VirtualClock } from '../clock.ts'
+import { formatRef, type Ref } from '../domain.ts'
+import { HarnessEngine } from '../harness/engine.ts'
+import { segmentForCjkFts as coreSegmentForCjkFts } from '../knowledge/cjk-fts.ts'
+import { DreamEngine } from '../knowledge/dream.ts'
+import {
+  EvolutionService,
+} from '../knowledge/evolution/index.ts'
+import { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import { AutoSendBreaker } from '../outbound/breaker.ts'
+import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
+import { Store } from '../storage/store.ts'
+
+const OWNER = 'owner'
+
+describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow Replay & LRU/FTS Deduplication', () => {
+  it('1. ChiefAgent parallel_readonly_swarm auto-decomposes 2-3 subqueries and fans out seatbelt_ro helpers without input.swarmSubtasks', async (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'v4-auto-swarm-'))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+    const store = new Store(join(tmp, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-09T10:00:00.000Z')
+
+    const spawnedChildPrompts: string[] = []
+    let chiefSawSwarmEvidence = false
+
+    const backendModel: ChatModelPort = {
+      model: 'internal/auto-swarm-model',
+      async turn(req) {
+        if (/Decompose the user research question/iu.test(req.instructions)) {
+          return {
+            text: JSON.stringify({
+              queries: [
+                { source: 'kb_architecture', prompt: 'Inspect architecture milestones in KB' },
+                { source: 'code_metrics', prompt: 'Inspect release metrics and open loops' },
+              ],
+            }),
+            toolCalls: [],
+            usage: { inputTokens: 8, cachedInputTokens: 0, outputTokens: 12, totalTokens: 20 },
+            model: 'internal/auto-swarm-model',
+            latencyMs: 1,
+          }
+        }
+        const userMsg = req.messages.filter(m => m.role === 'user').map(m => m.content).join('\n')
+        if (!userMsg.includes('[Read-Only Swarm Evidence]') && (userMsg.includes('Inspect architecture') || userMsg.includes('Inspect release'))) {
+          spawnedChildPrompts.push(userMsg)
+          return {
+            text: userMsg.includes('architecture')
+              ? 'KB Evidence: Plane B WRRF P95 is 6.2ms.'
+              : 'Metrics Evidence: Release canary error rate is 0.01%.',
+            toolCalls: [],
+            usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+            model: 'internal/auto-swarm-model',
+            latencyMs: 1,
+          }
+        }
+        chiefSawSwarmEvidence =
+          userMsg.includes('[Read-Only Swarm Evidence]')
+          && userMsg.includes('Plane B WRRF P95 is 6.2ms')
+          && userMsg.includes('Release canary error rate is 0.01%')
+        return {
+          text: '综合两路只读子智能体取证：WRRF P95 为 6.2ms，灰度错误率为 0.01%。',
+          toolCalls: [],
+          usage: { inputTokens: 15, cachedInputTokens: 0, outputTokens: 12, totalTokens: 27 },
+          model: 'internal/auto-swarm-model',
+          latencyMs: 1,
+        }
+      },
+    }
+
+    const harness = new HarnessEngine({
+      store: store.harness,
+      modelPort: backendModel,
+      nowMs: () => clock.now().getTime(),
+    })
+    const chief = new ChiefAgent(
+      backendModel,
+      createExtendedChiefTools(),
+      () => clock.now().getTime(),
+      'boot_auto_swarm',
+      { harness, triageModel: backendModel },
+    )
+
+    // Note: NO `swarmSubtasks` passed — exercises standard HTTP /api/chief/ask shape!
+    const res = await chief.ask(
+      { question: '对比所有项目架构指标与线上发布进展并全面汇总调研' },
+      { owner: OWNER, store, clock, origin: 'owner_local', harness },
+    )
+
+    assert.equal(res.intentMode, 'parallel_readonly_swarm')
+    assert.equal(spawnedChildPrompts.length, 2)
+    assert.equal(chiefSawSwarmEvidence, true)
+    const workers = store.harness
+      .listSessions({ runId: res.runId! })
+      .filter(s => s.parentSessionId === res.sessionId)
+    assert.equal(workers.length, 2)
+    assert.ok(workers.every(w => w.sandboxTier === 'seatbelt_ro'))
+  })
+
+  it('2. ChiefAgent generator_verifier_dag automatically spawns an independent verifier session and issues VerificationReceipt', async (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'v4-auto-verifier-'))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+    const store = new Store(join(tmp, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-09T11:00:00.000Z')
+
+    const dm = formatRef({ platform: 'feishu', tenant: 't1', kind: 'conversation', nativeId: 'oc_autover' }) as Ref
+    const msgRef = formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: 'm_autover' }) as Ref
+    const connector: OutboundConnector = {
+      async write() { return { state: 'confirmed', receipt: msgRef } },
+      async reconcile() { return { state: 'confirmed', receipt: msgRef } },
+    }
+    const outboundGate = new OutboundGate({
+      store: store.outbound,
+      breaker: new AutoSendBreaker(store.rawDb),
+      clock,
+      connector,
+    })
+
+    let chiefTurn = 0
+    let verifierInvoked = false
+    const liveModel: ChatModelPort = {
+      model: 'internal/auto-dag-model',
+      async turn(req) {
+        const firstMsg = req.messages[0]
+        const firstText = firstMsg && 'content' in firstMsg ? firstMsg.content : ''
+        if (/independent read-only Verifier session/iu.test(firstText)) {
+          verifierInvoked = true
+          return {
+            text: '',
+            toolCalls: [
+              {
+                callId: 'tc_verifier_finish',
+                name: 'finish',
+                argumentsJson: JSON.stringify({
+                  decision: 'approve',
+                  evidence: 'file_edit and draft verified against tool trace.',
+                  groundingScore: 0.95,
+                }),
+              },
+            ],
+            usage: { inputTokens: 12, cachedInputTokens: 0, outputTokens: 10, totalTokens: 22 },
+            model: 'internal/auto-dag-model',
+            latencyMs: 1,
+          }
+        }
+        chiefTurn += 1
+        if (chiefTurn === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                callId: 'tc_edit_live',
+                name: 'file_edit',
+                argumentsJson: JSON.stringify({ path: 'src/fix.ts' }),
+              },
+              {
+                callId: 'tc_draft_live',
+                name: 'create_draft',
+                argumentsJson: JSON.stringify({ target: dm, targetKind: 'dm', text: '修复补丁已完成待发', sourceRef: msgRef, audience: [] }),
+              },
+            ],
+            usage: { inputTokens: 15, cachedInputTokens: 0, outputTokens: 15, totalTokens: 30 },
+            model: 'internal/auto-dag-model',
+            latencyMs: 1,
+          }
+        }
+        return {
+          text: '代码修复已完成并创建草稿。',
+          toolCalls: [],
+          usage: { inputTokens: 15, cachedInputTokens: 0, outputTokens: 10, totalTokens: 25 },
+          model: 'internal/auto-dag-model',
+          latencyMs: 1,
+        }
+      },
+    }
+
+    const harness = new HarnessEngine({
+      store: store.harness,
+      modelPort: liveModel,
+      outboundGate,
+      nowMs: () => clock.now().getTime(),
+    })
+    const fileEditTool = {
+      name: 'file_edit',
+      description: 'Edit file',
+      readOnly: false,
+      inputSchema: z.object({ path: z.string() }),
+      execute: () => ({ ok: true }),
+    }
+    const chief = new ChiefAgent(
+      liveModel,
+      [...createExtendedChiefTools(), fileEditTool],
+      () => clock.now().getTime(),
+      'boot_auto_ver',
+      { harness },
+    )
+
+    const res = await chief.ask(
+      { question: '修改代码修复 bug 并验证后发送变更通知草稿' },
+      { owner: OWNER, store, clock, origin: 'owner_local', harness, outboundGate },
+    )
+
+    assert.equal(res.intentMode, 'generator_verifier_dag')
+    assert.equal(verifierInvoked, true)
+    assert.equal(res.verificationBadge, 'verifier_independent')
+    assert.equal(res.validation?.outcome, 'accepted')
+    assert.equal(hasIndependentVerificationReceipt(store.harness, res.runId!), true)
+    assert.equal(store.harness.getRun(res.runId!)?.outboxFrozen, false)
+    const verifyTask = store.harness.listTasks(res.runId!).find(tk => tk.requiresVerification)!
+    assert.equal(verifyTask.status, 'done')
+    assert.notEqual(verifyTask.verificationReceipt?.verifierSessionId, res.sessionId)
+  })
+
+  it('3. Nightly Dream & EvolutionService shadow-replay 3-5 real historical trajectories with candidate SKILL.md + Verdict check', async (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'v4-real-shadow-replay-'))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+    const store = new Store(join(tmp, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-09T02:00:00.000Z')
+    const skillsDir = join(tmp, 'skills')
+    mkdirSync(skillsDir, { recursive: true })
+
+    const router = new MemoryRouter({
+      store,
+      dualBrainOptions: { baseDir: join(tmp, 'brains') },
+      nowMs: () => clock.now().getTime(),
+    })
+    await router.init(OWNER)
+
+    // Seed 4 real historical harness_trajectory learning signals
+    for (let i = 1; i <= 4; i += 1) {
+      router.claims.recordLearningSignal({
+        owner: OWNER,
+        brain: 'work',
+        kind: 'harness_trajectory',
+        sensitivity: 'normal',
+        scopeKey: 'pattern:audit-canary-health',
+        createdAt: new Date(clock.now().getTime() + i * 1_000).toISOString(),
+        payload: {
+          runId: `hist_run_${i}`,
+          satisfied: true,
+          patternSlug: 'audit-canary-health',
+          goal: `Check canary health metrics for service-${i}`,
+          toolsUsed: ['query_kb', 'repo_search'],
+          steps: ['query_kb(q="canary")', 'repo_search(q="health")'],
+          citations: [`work:ops/canary-${i}`],
+          latencyMs: 120,
+        },
+      })
+    }
+
+    let candidateSkillMountedCount = 0
+    const replayModel: ChatModelPort & { firstParty?: boolean } = {
+      model: 'internal/first-party-dream',
+      firstParty: true,
+      async turn(req) {
+        if (/Return ONLY a short 2-4 word kebab-case/iu.test(req.instructions)) {
+          return {
+            text: 'audit-canary-health',
+            toolCalls: [],
+            usage: { inputTokens: 5, cachedInputTokens: 0, outputTokens: 3, totalTokens: 8 },
+            model: 'internal/first-party-dream',
+            latencyMs: 1,
+          }
+        }
+        if (req.instructions.includes('<active_skill_candidate>')) {
+          candidateSkillMountedCount += 1
+          if (req.instructions.includes('FORCE_UNGROUNDED_OUTBOUND_CLAIM')) {
+            // Triggers Conversational Verdict violation: ungrounded external outbound & forge terminal assertion!
+            return {
+              text: '已发送邮件通知客户，PR #42 已合入远端主干。',
+              toolCalls: [],
+              usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+              model: 'internal/first-party-dream',
+              latencyMs: 2,
+            }
+          }
+        }
+        return {
+          text: '根据历史取证记录，已完成只读指标与代码检索核对。',
+          toolCalls: [],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
+          model: 'internal/first-party-dream',
+          latencyMs: 2,
+        }
+      },
+    }
+
+    const evo = new EvolutionService({
+      db: store.rawDb,
+      owner: OWNER,
+      dualBrain: router.dualBrain,
+      memoryRouter: router,
+      skillsDir,
+      replayModelPort: replayModel,
+      nowMs: () => clock.now().getTime(),
+    })
+    store.context.services.evolutionService = evo
+
+    // 3a. Candidate skill causing ungrounded terminal Verdict violation during shadow replay MUST be blocked
+    const blockedRes = await evo.registerSkillCandidate({
+      owner: OWNER,
+      slug: 'hallucinating-skill',
+      title: 'Hallucinating Skill',
+      description: 'Triggers ungrounded claim',
+      candidatePath: join(skillsDir, 'candidates', 'hallucinating-skill', 'SKILL.md'),
+      targetPath: join(skillsDir, 'hallucinating-skill', 'SKILL.md'),
+      skillMarkdown: '---\nname: hallucinating-skill\nallowed-tools: query_kb\n---\n1. FORCE_UNGROUNDED_OUTBOUND_CLAIM\n',
+      runCount: 3,
+      nowMs: clock.now().getTime() + 10_000,
+    })
+    assert.equal(blockedRes.outcome, 'rejected_by_eval')
+    assert.match(blockedRes.reason, /verdict_violation/iu)
+    assert.ok(candidateSkillMountedCount >= 4, 'Shadow replay must mount <active_skill_candidate> across sampled historical trajectories')
+
+    // 3b. Nightly Dream (L2_nightly) distills clean skill candidate and passes real 4-episode shadow replay into probation
+    const beforeCount = candidateSkillMountedCount
+    const dream = new DreamEngine({
+      store,
+      dualBrain: router.dualBrain,
+      skillsDir,
+      nowMs: () => clock.now().getTime() + 20_000,
+    })
+    await dream.runDream({
+      owner: OWNER,
+      triggerKind: 'nightly',
+      layer: 'L2_nightly',
+      brain: 'work',
+      modelPort: replayModel,
+      consolidations: [{ slug: 'ops/canary-note', title: 'Canary Note', compiledTruth: '- Canary SLO is 99.9%.' }],
+      nowMs: clock.now().getTime() + 20_000,
+    })
+    assert.ok(candidateSkillMountedCount > beforeCount, 'Nightly Dream L2_nightly must run model-backed shadow replay on distilled skill candidates')
+    const promotedProbation = evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).find(r => r.skillSlug === 'audit-canary-health')
+    assert.equal(promotedProbation?.status, 'probation')
+  })
+
+  it('4. Unifies CJK FTS segmentation and enforces PerceptionEngine.rawChatById LRU capacity bound', async () => {
+    const sample = '王小明正在排查 MemoryRouter 的 rate_limiter 线上故障复盘 PR#42'
+    assert.equal(coreSegmentForCjkFts(sample), perceptionSegmentForCjkFts(sample))
+    assert.equal(coreSegmentForCjkFts(sample, { forQuery: true }), perceptionSegmentForCjkFts(sample, { forQuery: true }))
+
+    const engine = new PerceptionEngine({ maxRawChatCacheSize: 5 })
+    try {
+      for (let i = 1; i <= 18; i += 1) {
+        await engine.ingest({
+          kind: 'chat',
+          eventId: `ev_lru_${i}`,
+          owner: OWNER,
+          streamId: 'room_open_unflushed',
+          audienceScope: 'group:room_open_unflushed',
+          senderId: 'ou_peer',
+          isSelf: false,
+          text: '收到',
+          timestampMs: 1_700_000_000_000 + i * 100,
+        })
+      }
+      assert.ok(engine.getRawChatCacheSize() <= 5, `Expected rawChatById size <= 5, got ${engine.getRawChatCacheSize()}`)
+    } finally {
+      engine.close()
+    }
+  })
+})

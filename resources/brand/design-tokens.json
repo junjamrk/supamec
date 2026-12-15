@@ -1,0 +1,75 @@
+{
+  "$schema": "https://design-tokens.github.io/community-group/format/",
+  "brand": {
+    "name": "SupaMec",
+    "zhName": "超级老兄",
+    "greeting": "Salut, mec.",
+    "style": "Paris × Dakar Ligne Claire",
+    "architecture": ["Plane A · L0-L3 Situational Funnel", "Plane B · Embedding-Free Dual-Brain Memory", "Plane C · Dynamic Harness Seatbelt Runtime"]
+  },
+  "layout": {
+    "runtimeDockWidth": "64px",
+    "runtimeDockCollapsedWidth": "4px",
+    "sidebarWidth": "272px",
+    "readingMaxWidth": "760px",
+    "inspectorDrawerWidth": "380px"
+  },
+  "color": {
+    "ink": { "charcoal": "#18181B", "muted": "#666A73" },
+    "surface": {
+      "cafeCreme": "#FFF8F0",
+      "warmWhite": "#FFFDF9",
+      "warmLinen": "#F6EDE2",
+      "sandHairline": "#E9E2D8",
+      "cardWhite": "#FFFFFF"
+    },
+    "accent": {
+      "dakarVermilion": "#E04F33",
+      "vermilionSoft": "#FDECE8",
+      "vermilionActive": "#F9DAD3",
+      "atlanticCobalt": "#264673",
+      "radarMint": "#14B8A6",
+      "radarMintDeep": "#0F766E",
+      "savannaOchre": "#EAA825",
+      "terracottaScribe": "#C86442"
+    },
+    "obsidianWeb": {
+      "canvas": "#09090B",
+      "frostedCarbon": "#111215",
+      "slatePill": "#16181D",
+      "calibratedMint": "#2DD4BF",
+      "safetyAmber": "#D97706",
+      "mutedVermilion": "#DC2626"
+    }
+  },
+  "strokeAndShadow": {
+    "inkContour": "1.5px solid #18181B",
+    "heroContour": "2px solid #18181B",
+    "celShadowSm": "2px 2px 0 #18181B",
+    "celShadowMd": "4px 4px 0 #18181B",
+    "celShadowLg": "6px 6px 0 #18181B"
+  },
+  "motion": {
+    "easeSnap": "cubic-bezier(0.22, 1, 0.36, 1)",
+    "easeSpring": "cubic-bezier(0.34, 1.56, 0.64, 1)",
+    "easeCalm": "cubic-bezier(0.16, 1, 0.3, 1)",
+    "dockHoverDebounceMs": 120,
+    "dockSpriteLoops": 2,
+    "drawerDurationMs": 220,
+    "bootMorphDurationMs": 320,
+    "outboundUndoWindowMs": 60000
+  },
+  "sprites": {
+    "supamec": { "frames": 16, "fps": 12, "frameSize": [128, 128], "pixel": false },
+    "codex": { "frames": 14, "fps": 12, "frameSize": [128, 128], "pixel": false },
+    "claude": { "frames": 16, "fps": 8, "frameSize": [80, 80], "pixel": true }
+  },
+  "moduleGifs": [
+    { "file": "core-boot.gif", "size": [680, 260], "frames": 24, "surface": "SupaMecBootPage & #mec-boot-splash" },
+    { "file": "reconnecting.gif", "size": [840, 320], "frames": 24, "surface": "OfflinePage (:8766 SSE Retry)" },
+    { "file": "funnel-sieve.gif", "size": [640, 230], "frames": 24, "surface": "PersonalDeskConversation L0-L3 Funnel" },
+    { "file": "subagent-dispatch.gif", "size": [640, 230], "frames": 24, "surface": "SuperAgentHarnessCockpitView" },
+    { "file": "dream-cycle.gif", "size": [640, 230], "frames": 24, "surface": "SuperAgentMeViews Memory & DreamDiffSheetView" },
+    { "file": "outbound-buffer.gif", "size": [600, 200], "frames": 24, "surface": "OutboundGate auto-60s & Hard Stop Freeze" }
+  ]
+}

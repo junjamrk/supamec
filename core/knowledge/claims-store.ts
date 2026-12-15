@@ -1,0 +1,498 @@
+import { ensureClaimsStoreSchema } from '../storage/migrations/knowledge-v3.ts'
+import { ClaimQueries } from './claims-store/queries.ts'
+import { ProjectClaims } from './claims-store/project.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import {
+  getClaimDb,
+  listSlotClaimsDb,
+  queryClaimsInDb,
+  reconcileClaimInDb,
+} from './claims-store/reconcile.ts'
+import {
+  CLAIM_PREDICATE_SPECS,
+  CLAIM_PREDICATES,
+  computeClaimDecayFactor,
+  CUSTOM_PREDICATE_RE,
+  DECAY_TIER_TTL_MS,
+  ensureClaimsSchema,
+  ensureMemoryV3Schema,
+  epochMsToIso,
+  formatClaimProvenanceFootnote,
+  isoToEpochMs,
+  isCustomClaimPredicate,
+  isValidClaimPredicate,
+  mapClaimRow,
+  mapSignalRow,
+  MEMORY_V3_MIGRATION_SQL,
+  memoryV3Migration,
+  resolveClaimPredicateSpec,
+  stableId,
+  type ClaimCardinality,
+  type ClaimDecayTier,
+  type ClaimPredicate,
+  type ClaimPredicateSpec,
+  type ClaimReconcileEffect,
+  type ClaimsStoreOptions,
+  type ClaimStatus,
+  type CoreClaimPredicate,
+  type CustomClaimPredicate,
+  type DisclosureRuleRecord,
+  type KbClaimProvenance,
+  type KbClaimRecord,
+  type KbClaimSourceRecord,
+  type LearningSignalKind,
+  type LearningSignalRecord,
+  type ReconcileClaimInput,
+  type ReconcileClaimResult,
+} from './claims-schema.ts'
+import {
+  normalizeSensitivity,
+  normalizeTrustTag,
+  type BrainKind,
+  type SensitivityLevel,
+} from './trust.ts'
+
+export {
+  CLAIM_PREDICATE_SPECS,
+  CLAIM_PREDICATES,
+  computeClaimDecayFactor,
+  CUSTOM_PREDICATE_RE,
+  DECAY_TIER_TTL_MS,
+  ensureClaimsSchema,
+  ensureMemoryV3Schema,
+  epochMsToIso,
+  formatClaimProvenanceFootnote,
+  isoToEpochMs,
+  isCustomClaimPredicate,
+  isValidClaimPredicate,
+  MEMORY_V3_MIGRATION_SQL,
+  memoryV3Migration,
+  resolveClaimPredicateSpec,
+  type ClaimCardinality,
+  type ClaimDecayTier,
+  type ClaimPredicate,
+  type ClaimPredicateSpec,
+  type ClaimReconcileEffect,
+  type ClaimsStoreOptions,
+  type ClaimStatus,
+  type CoreClaimPredicate,
+  type CustomClaimPredicate,
+  type DisclosureRuleRecord,
+  type KbClaimProvenance,
+  type KbClaimRecord,
+  type KbClaimSourceRecord,
+  type LearningSignalKind,
+  type LearningSignalRecord,
+  type ReconcileClaimInput,
+  type ReconcileClaimResult,
+}
+
+export class ClaimsStore extends ClaimQueries {
+  readonly projectClaims: ProjectClaims
+  private readonly nowMs: () => number
+  private onLearningSignal?: (signal: LearningSignalRecord) => void
+  private hasOwnerClaimStmt?: ReturnType<DatabaseSync['prepare']>
+  private hasPredClaimStmt?: ReturnType<DatabaseSync['prepare']>
+
+  constructor(db: DatabaseSync, nowMs: () => number = () => Date.now(), options: ClaimsStoreOptions = {}) {
+    super(db)
+    this.projectClaims = new ProjectClaims(db)
+    this.nowMs = nowMs
+    this.onLearningSignal = options.onLearningSignal
+    if (options.initialize !== false) ensureClaimsStoreSchema(db)
+  }
+
+  static openExisting(db: DatabaseSync | null | undefined, nowMs?: () => number): ClaimsStore | undefined {
+    if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='kb_claims'").get()) return undefined
+    return new ClaimsStore(db, nowMs, { initialize: false })
+  }
+
+  setOnLearningSignal(handler: ((signal: LearningSignalRecord) => void) | undefined): void {
+    this.onLearningSignal = handler
+  }
+
+  private withSavepoint<T>(work: () => T): T {
+    const nested = this.db.isTransaction
+    this.db.exec(nested ? 'SAVEPOINT claims_v3_tx' : 'BEGIN IMMEDIATE')
+    try {
+      const res = work()
+      this.db.exec(nested ? 'RELEASE claims_v3_tx' : 'COMMIT')
+      return res
+    } catch (err) {
+      this.db.exec(nested ? 'ROLLBACK TO claims_v3_tx; RELEASE claims_v3_tx' : 'ROLLBACK')
+      throw err
+    }
+  }
+
+  listClaimSources(claimId: string): KbClaimSourceRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_claim_sources WHERE claim_id = ? ORDER BY observed_at DESC, id ASC
+    `).all(claimId)
+    return rows.map(r => ({
+      id: String(r.id),
+      claimId: String(r.claim_id),
+      sourceRef: String(r.source_ref),
+      quote: r.quote == null ? null : String(r.quote),
+      trustTag: normalizeTrustTag(r.trust_tag),
+      observedAt: String(r.observed_at),
+    }))
+  }
+
+  listEvidenceRows(owner: string, subjectId?: string, predicate?: string) {
+    return this.db.prepare(`
+      SELECT * FROM kb_claims WHERE owner = ? AND (? IS NULL OR subject_id = ?) AND (? IS NULL OR predicate = ?)
+      ORDER BY t_valid_from DESC, t_recorded_at DESC
+    `).all(owner, subjectId ?? null, subjectId ?? null, predicate ?? null, predicate ?? null)
+  }
+
+  getEvidenceRow(owner: string, claimId: string) {
+    return this.db.prepare('SELECT * FROM kb_claims WHERE owner = ? AND claim_id = ?').get(owner, claimId)
+  }
+
+  getClaim(owner: string, claimId: string): KbClaimRecord | null {
+    return getClaimDb(this.db, owner, claimId)
+  }
+
+  listSlotClaims(
+    owner: string,
+    brain: BrainKind,
+    subjectId: string,
+    predicate: ClaimPredicate | string,
+    qualifier = '',
+    includeInactive = false,
+  ): KbClaimRecord[] {
+    return listSlotClaimsDb(this.db, owner, brain, subjectId, predicate, qualifier, includeInactive)
+  }
+
+  reconcileClaim(input: ReconcileClaimInput): ReconcileClaimResult {
+    return reconcileClaimInDb(this.db, this.nowMs, work => this.withSavepoint(work), input)
+  }
+
+  recordBlockedEdgeTombstone(
+    owner: string,
+    nodeA: string,
+    nodeB: string,
+    opts: { reason?: string; nowMs?: number } = {},
+  ): boolean {
+    try {
+      const hasTable = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
+      )
+      if (!hasTable) return false
+      const [a, b] = nodeA <= nodeB ? [nodeA, nodeB] : [nodeB, nodeA]
+      const ts = opts.nowMs ?? this.nowMs()
+      this.db.prepare(`
+        INSERT OR REPLACE INTO blocked_edge_tombstones(owner, node_a, node_b, reason, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(owner, a, b, opts.reason ?? 'owner_unlinked', ts)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  isEdgeTombstoned(
+    owner: string,
+    nodeA: string,
+    nodeB: string,
+    opts: { nowMs?: number; ttlDays?: number } = {},
+  ): boolean {
+    try {
+      const hasTable = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
+      )
+      if (!hasTable) return false
+      const [a, b] = nodeA <= nodeB ? [nodeA, nodeB] : [nodeB, nodeA]
+      const row = this.db.prepare(`
+        SELECT created_at FROM blocked_edge_tombstones WHERE owner = ? AND node_a = ? AND node_b = ?
+      `).get(owner, a, b) as { created_at?: number } | undefined
+      if (!row || row.created_at == null) return false
+      const ttlMs = (opts.ttlDays ?? 14) * 86_400_000
+      const now = opts.nowMs ?? this.nowMs()
+      return Number(row.created_at) + ttlMs > now
+    } catch {
+      return false
+    }
+  }
+
+  listActiveBlockedEdgeTombstones(
+    owner: string,
+    nowMsArg?: number,
+    ttlDays = 14,
+  ): Array<{ owner: string; nodeA: string; nodeB: string; reason: string; createdAtMs: number; readdBlockedUntilIso: string }> {
+    try {
+      const hasTable = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
+      )
+      if (!hasTable) return []
+      const now = nowMsArg ?? this.nowMs()
+      const ttlMs = ttlDays * 86_400_000
+      const rows = this.db.prepare(`
+        SELECT owner, node_a, node_b, reason, created_at
+        FROM blocked_edge_tombstones
+        WHERE owner = ?
+        ORDER BY created_at DESC
+      `).all(owner) as Array<{ owner: string; node_a: string; node_b: string; reason: string; created_at: number }>
+      return rows
+        .filter(r => Number(r.created_at) + ttlMs > now)
+        .map(r => ({
+          owner: String(r.owner),
+          nodeA: String(r.node_a),
+          nodeB: String(r.node_b),
+          reason: String(r.reason),
+          createdAtMs: Number(r.created_at),
+          readdBlockedUntilIso: new Date(Number(r.created_at) + ttlMs).toISOString(),
+        }))
+    } catch {
+      return []
+    }
+  }
+
+  upvoteClaim(owner: string, claimId: string, atIso?: string): KbClaimRecord | null {
+    const existing = this.getClaim(owner, claimId)
+    if (!existing) return null
+    const ts = atIso ?? new Date(this.nowMs()).toISOString()
+    this.db.prepare(`
+      UPDATE kb_claims
+      SET upvote_count = upvote_count + 1, last_upvoted_at = ?
+      WHERE owner = ? AND claim_id = ?
+    `).run(ts, owner, claimId)
+    return this.getClaim(owner, claimId)
+  }
+
+  retractClaim(
+    owner: string,
+    claimId: string,
+    opts: { readdBlockedDays?: number, atIso?: string } = {},
+  ): KbClaimRecord | null {
+    const existing = this.getClaim(owner, claimId)
+    if (!existing) return null
+    const atMs = opts.atIso ? Date.parse(opts.atIso) : this.nowMs()
+    const atIso = opts.atIso ?? new Date(atMs).toISOString()
+    const blockedDays = opts.readdBlockedDays ?? 14
+    const readdBlockedUntil = blockedDays > 0
+      ? new Date(atMs + blockedDays * 86_400_000).toISOString()
+      : null
+    this.db.prepare(`
+      UPDATE kb_claims
+      SET status = 'retracted', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?, readd_blocked_until = ?
+      WHERE owner = ? AND claim_id = ?
+    `).run(atIso, atIso, readdBlockedUntil, owner, claimId)
+    return this.getClaim(owner, claimId)
+  }
+
+  resolveContested(
+    owner: string,
+    winnerClaimId: string,
+    opts: { atIso?: string } = {},
+  ): KbClaimRecord | null {
+    const winner = this.getClaim(owner, winnerClaimId)
+    if (!winner) return null
+    const atIso = opts.atIso ?? new Date(this.nowMs()).toISOString()
+    return this.withSavepoint(() => {
+      const peers = this.listSlotClaims(owner, winner.brain, winner.subjectId, winner.predicate, winner.qualifier, false)
+      for (const peer of peers) {
+        if (peer.claimId === winner.claimId) continue
+        this.db.prepare(`
+          UPDATE kb_claims
+          SET status = 'superseded', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?
+          WHERE claim_id = ?
+        `).run(atIso, atIso, peer.claimId)
+      }
+      this.db.prepare("UPDATE kb_claims SET status = 'active' WHERE claim_id = ?").run(winner.claimId)
+      return this.getClaim(owner, winner.claimId)
+    })
+  }
+
+  queryClaims(opts: {
+    owner: string
+    brain?: BrainKind
+    brains?: readonly BrainKind[]
+    subjectId?: string
+    subjectIds?: readonly string[]
+    keywords?: readonly string[]
+    predicate?: ClaimPredicate | string
+    status?: ClaimStatus | 'open' | 'all'
+    asOfIso?: string
+    validAtIso?: string
+    maxSensitivity?: SensitivityLevel
+    isExternalCaller?: boolean
+    limit?: number
+  }): Array<KbClaimRecord & { effectiveRankWeight: number }> {
+    return queryClaimsInDb(this.db, this.nowMs, opts)
+  }
+
+  hasClaims(owner: string, predicate?: string): boolean {
+    try {
+      if (predicate) {
+        this.hasPredClaimStmt ??= this.db.prepare('SELECT 1 FROM kb_claims WHERE owner = ? AND predicate = ? LIMIT 1')
+        return Boolean(this.hasPredClaimStmt.get(owner, predicate))
+      }
+      this.hasOwnerClaimStmt ??= this.db.prepare('SELECT 1 FROM kb_claims WHERE owner = ? LIMIT 1')
+      return Boolean(this.hasOwnerClaimStmt.get(owner))
+    } catch {
+      return false
+    }
+  }
+
+  queryActiveClaims(opts: Parameters<ClaimsStore['queryClaims']>[0]): Array<KbClaimRecord & { effectiveRankWeight: number }> {
+    return this.queryClaims(opts)
+  }
+
+  expireStaleClaims(owner: string, brain: BrainKind, nowIso?: string): number {
+    const nowMs = nowIso ? Date.parse(nowIso) : this.nowMs()
+    const tsIso = nowIso ?? new Date(nowMs).toISOString()
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_claims
+      WHERE owner = ? AND brain = ? AND status = 'active' AND decay_tier != 'evergreen'
+    `).all(owner, brain).map(r => mapClaimRow(r))
+
+    let count = 0
+    for (const c of rows) {
+      const ttl = DECAY_TIER_TTL_MS[c.decayTier]
+      const anchorMs = Date.parse(c.lastUpvotedAt ?? c.tValidFrom ?? c.tRecordedAt)
+      if (Number.isFinite(ttl) && Number.isFinite(anchorMs) && nowMs - anchorMs > ttl) {
+        this.db.prepare(`
+          UPDATE kb_claims
+          SET status = 'expired', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?
+          WHERE claim_id = ?
+        `).run(tsIso, tsIso, c.claimId)
+        count += 1
+      }
+    }
+    return count
+  }
+
+  // ---- Learning Signals ----
+  recordLearningSignal(input: {
+    signalId?: string
+    owner: string
+    kind: LearningSignalKind
+    scopeKey?: string | null
+    brain?: BrainKind
+    sensitivity?: SensitivityLevel
+    payload: unknown
+    createdAt?: string
+  }): LearningSignalRecord {
+    const brain = input.brain ?? 'work'
+    const sensitivity = normalizeSensitivity(input.sensitivity ?? (brain === 'private' ? 'l4' : 'normal'))
+    if (brain === 'work' && sensitivity === 'l4') {
+      throw new Error('Loophole 6 blocked: L4 learning signal cannot be tagged as work brain')
+    }
+    const createdAt = input.createdAt ?? new Date(this.nowMs()).toISOString()
+    const signalId = input.signalId ?? stableId('sig', [input.owner, input.kind, input.scopeKey ?? '', input.payload, createdAt])
+    const payloadJson = JSON.stringify(input.payload ?? {})
+
+    this.db.prepare(`
+      INSERT INTO learning_signals(
+        signal_id, owner, kind, scope_key, brain, sensitivity, payload_json, processed_by_dream_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      ON CONFLICT(signal_id) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        created_at = excluded.created_at
+    `).run(signalId, input.owner, input.kind, input.scopeKey ?? null, brain, sensitivity, payloadJson, createdAt)
+
+    const row = this.db.prepare('SELECT * FROM learning_signals WHERE signal_id = ?').get(signalId)!
+    const mapped = mapSignalRow(row)
+    if (this.onLearningSignal) {
+      try {
+        this.onLearningSignal(mapped)
+      } catch {
+        // Real-time learning callback failures must never break signal persistence
+      }
+    }
+    return mapped
+  }
+
+  queryLearningSignals(opts: {
+    owner: string
+    brain?: BrainKind
+    kind?: LearningSignalKind
+    scopeKey?: string
+    unprocessedOnly?: boolean
+    limit?: number
+  }): LearningSignalRecord[] {
+    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)))
+    const rows = this.db.prepare(`
+      SELECT * FROM learning_signals
+      WHERE owner = ?
+        AND (? IS NULL OR brain = ?)
+        AND (? IS NULL OR kind = ?)
+        AND (? IS NULL OR scope_key = ?)
+        AND (? = 0 OR processed_by_dream_id IS NULL)
+      ORDER BY created_at DESC, signal_id DESC
+      LIMIT ?
+    `).all(
+      opts.owner,
+      opts.brain ?? null,
+      opts.brain ?? null,
+      opts.kind ?? null,
+      opts.kind ?? null,
+      opts.scopeKey ?? null,
+      opts.scopeKey ?? null,
+      opts.unprocessedOnly ? 1 : 0,
+      limit,
+    )
+    return rows.map(r => mapSignalRow(r))
+  }
+
+  markSignalsProcessed(owner: string, signalIds: readonly string[], dreamId: string): number {
+    if (signalIds.length === 0) return 0
+    const placeholders = signalIds.map(() => '?').join(', ')
+    const res = this.db.prepare(`
+      UPDATE learning_signals
+      SET processed_by_dream_id = ?
+      WHERE owner = ? AND signal_id IN (${placeholders})
+    `).run(dreamId, owner, ...signalIds)
+    return Number(res.changes ?? 0)
+  }
+
+  // ---- Disclosure Rules ----
+  upsertDisclosureRule(input: {
+    ruleId?: string
+    owner: string
+    scopeKey: string
+    pattern: string
+    label: string
+    action: 'hard_block' | 'redact'
+    createdAt?: string
+  }): DisclosureRuleRecord {
+    const ruleId = input.ruleId ?? stableId('disc', [input.owner, input.scopeKey, input.pattern])
+    const createdAt = input.createdAt ?? new Date(this.nowMs()).toISOString()
+    this.db.prepare(`
+      INSERT INTO disclosure_rules(rule_id, owner, scope_key, pattern, label, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(rule_id) DO UPDATE SET
+        pattern = excluded.pattern,
+        label = excluded.label,
+        action = excluded.action
+    `).run(ruleId, input.owner, input.scopeKey, input.pattern, input.label, input.action, createdAt)
+    const row = this.db.prepare('SELECT * FROM disclosure_rules WHERE rule_id = ?').get(ruleId)!
+    return {
+      ruleId: String(row.rule_id),
+      owner: String(row.owner),
+      scopeKey: String(row.scope_key),
+      pattern: String(row.pattern),
+      label: String(row.label),
+      action: String(row.action) as 'hard_block' | 'redact',
+      createdAt: String(row.created_at),
+    }
+  }
+
+  listDisclosureRules(owner: string, scopeKey?: string): DisclosureRuleRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM disclosure_rules
+      WHERE owner = ? AND (? IS NULL OR scope_key = ? OR scope_key = '*' OR scope_key = 'global')
+      ORDER BY created_at DESC
+    `).all(owner, scopeKey ?? null, scopeKey ?? null)
+    return rows.map(row => ({
+      ruleId: String(row.rule_id),
+      owner: String(row.owner),
+      scopeKey: String(row.scope_key),
+      pattern: String(row.pattern),
+      label: String(row.label),
+      action: String(row.action) as 'hard_block' | 'redact',
+      createdAt: String(row.created_at),
+    }))
+  }
+}

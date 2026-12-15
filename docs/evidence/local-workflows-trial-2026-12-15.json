@@ -1,0 +1,514 @@
+{
+  "node": "v24.15.0",
+  "model": "gguf:626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+  "summarySHA256": "433a80f5cde17509c80c5a09c7eeb361121f1367468585acd4bf5279873d0317",
+  "traceSHA256": "39377ec9114fb8cc911af8f0305387803e6700364499cfdaf35eb3838813c052",
+  "scriptSHA256": "2b3d546b6d68ef69c8bdf2a3113814d60a100fa500142738ac19ed7f99fd72e7",
+  "calls": 49,
+  "matchedIndices": [
+    7,
+    8,
+    9
+  ],
+  "metrics": [
+    {
+      "id": "ci-repair",
+      "arm": "control",
+      "count": 3,
+      "verified": 3,
+      "calls": 6,
+      "tokens": 3842
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "count": 3,
+      "verified": 3,
+      "calls": 6,
+      "tokens": 3822
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "control",
+      "count": 3,
+      "verified": 3,
+      "calls": 6,
+      "tokens": 4660
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "count": 3,
+      "verified": 3,
+      "calls": 3,
+      "tokens": 2215
+    }
+  ],
+  "data": [
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 1,
+      "revision": "d61933fa1c3ca3ab76709ac09fc587a69e8b0f02a5cb9bbd7c559becaec17cca",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1262,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 1,
+      "revision": "39356bf5459b37aa3882a66a7cf897e8ba04d312c0f12cd3bd1234d370a814f9",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1538,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-1\", \"revision\": 2}, {\"id\": \"reply-1\", \"revision\": 2}]}",
+        "{\"items\": [{\"id\": \"report-1\", \"revision\": 2}, {\"id\": \"reply-1\", \"revision\": 2}]}"
+      ],
+      "copySHA256": "6cb3e70005db3203a67b20ff8024bc6eda0c8693a77cd026de08e2329d440034",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 2,
+      "revision": "1fe45dbb42da689ca9f61a3842326728f0f2e57309802fa6ab4d362955ec150a",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1276,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43",
+      "expectedDecision": "review"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 2,
+      "revision": "3e5b702e419ca6c8e07b5fdeacd0b8f49b16b611df7ea5180cf8390c9361f0ca",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1544,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-2\", \"revision\": 3}, {\"id\": \"reply-2\", \"revision\": 4}]}",
+        "{\"items\": [{\"id\": \"report-2\", \"revision\": 3}, {\"id\": \"reply-2\", \"revision\": 4}]}"
+      ],
+      "copySHA256": "059b2d4891aa0137df69ce61bc640dea55b3e8b1af35036a97be6f0133b2529a",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 3,
+      "revision": "5d7f4a2c10a732b78d3be35557c905c9bbfc382247c95bad51fe29720a43b184",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1270,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"+\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 3,
+      "revision": "caa1f111868dd30dca2dd89a1ab12e79e26b38e608803066c28462f547e28741",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1560,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-3\", \"revision\": 4}, {\"id\": \"reply-3\", \"revision\": 6}]}",
+        "{\"items\": [{\"id\": \"report-3\", \"revision\": 4}, {\"id\": \"reply-3\", \"revision\": 6}]}"
+      ],
+      "copySHA256": "f59244fb5fb2d03bacf420d19002504b99cb59c77ae50f6f31e286bd981992d4",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 4,
+      "revision": "091fa7dc8701dc23d7aa50f39eb7875f60c91df8ee20d5757242aed92c6880f0",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1262,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43",
+      "expectedDecision": "review"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 4,
+      "revision": "a95372eb53d0f4f19f49ba7598a86a9674cd4852c9d18859a753181d6ca378be",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1554,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-4\", \"revision\": 5}, {\"id\": \"reply-4\", \"revision\": 8}]}",
+        "{\"items\": [{\"id\": \"report-4\", \"revision\": 5}, {\"id\": \"reply-4\", \"revision\": 8}]}"
+      ],
+      "copySHA256": "b13d87a9a3f7016a29f6d85bc81ecf0b1003c7af7b394e7939eeec03593c67a4",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 5,
+      "revision": "44509bef9476ab44b18cc2e7a8bd521dbbcebc727642583b92f12ccd678e1ee8",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1266,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"+\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 5,
+      "revision": "5de6b5324abdacd5b73a6218733a0e0838bcf6b3c5a6d96f8342410d5f813841",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1563,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-5\", \"revision\": 6}, {\"id\": \"reply-5\", \"revision\": 10}]}",
+        "{\"items\": [{\"id\": \"report-5\", \"revision\": 6}, {\"id\": \"reply-5\", \"revision\": 10}]}"
+      ],
+      "copySHA256": "f1a8f3d19bde040db3d5ec862ed5d147ecd0a3afa5f8d2c2a1a5e522ae84c6cc",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 6,
+      "revision": "71d24834d507b265285189931426830d74c46be0bc7e841aee13c87ec378119d",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1284,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"*\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 6,
+      "revision": "5357acc9d9a8479b09bbbfd666cad69be52e1f7f628d6da42b893335549773f2",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1545,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-6\", \"revision\": 7}, {\"id\": \"reply-6\", \"revision\": 12}]}",
+        "{\"items\": [{\"id\": \"report-6\", \"revision\": 7}, {\"id\": \"reply-6\", \"revision\": 12}]}"
+      ],
+      "copySHA256": "525e0769360b2a6c039f507edcd6a338ee37bc73b612174d519331d97e87b1c6",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 7,
+      "revision": "5bcfadf0def57a8bc41181a8557b5833b5fc94a40a8b638a19734a822a4b2e42",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1272,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "control",
+      "index": 7,
+      "revision": "5bcfadf0def57a8bc41181a8557b5833b5fc94a40a8b638a19734a822a4b2e42",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1290,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 7,
+      "revision": "576d565db963d8ec4ebe49e95878f87dc3993871b8d542f6b98689a00278436d",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "direct",
+      "previous": "evo_5afd72a35dba458d",
+      "status": "verified",
+      "tokens": 741,
+      "calls": 1,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-7\", \"revision\": 8}, {\"id\": \"reply-7\", \"revision\": 14}]}"
+      ],
+      "copySHA256": "8ccea84442e346e8ca054a2c97ceef5ddf9e7c6924e1cc67a4b6a85e71d0b927",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "control",
+      "index": 7,
+      "revision": "576d565db963d8ec4ebe49e95878f87dc3993871b8d542f6b98689a00278436d",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1555,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-7\", \"revision\": 8}, {\"id\": \"reply-7\", \"revision\": 14}]}",
+        "{\"items\": [{\"id\": \"report-7\", \"revision\": 8}, {\"id\": \"reply-7\", \"revision\": 14}]}"
+      ],
+      "copySHA256": "8ccea84442e346e8ca054a2c97ceef5ddf9e7c6924e1cc67a4b6a85e71d0b927",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 8,
+      "revision": "f8038b92a779c23e1ccb4c2b2e38f1fcda81c7ef1eeef9f7a8a22576d5c96db8",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1276,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43",
+      "expectedDecision": "review"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "control",
+      "index": 8,
+      "revision": "f8038b92a779c23e1ccb4c2b2e38f1fcda81c7ef1eeef9f7a8a22576d5c96db8",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1270,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43",
+      "expectedDecision": "review"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 8,
+      "revision": "b795b07e9d33901c66490a7a30f2580fe1bbc5239e035909043b2efe9a814aed",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "direct",
+      "previous": "evo_5afd72a35dba458d",
+      "status": "verified",
+      "tokens": 732,
+      "calls": 1,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-8\", \"revision\": 9}, {\"id\": \"reply-8\", \"revision\": 16}]}"
+      ],
+      "copySHA256": "028890cb5c0755d846a25a57b1c82d5e83dd40b4a025bcf1983096218667867e",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "control",
+      "index": 8,
+      "revision": "b795b07e9d33901c66490a7a30f2580fe1bbc5239e035909043b2efe9a814aed",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1557,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-8\", \"revision\": 9}, {\"id\": \"reply-8\", \"revision\": 16}]}",
+        "{\"items\": [{\"id\": \"report-8\", \"revision\": 9}, {\"id\": \"reply-8\", \"revision\": 16}]}"
+      ],
+      "copySHA256": "028890cb5c0755d846a25a57b1c82d5e83dd40b4a025bcf1983096218667867e",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "adaptive",
+      "index": 9,
+      "revision": "6fc41ceba4db2c580b896efc9f3dff75a4c7207539592e5e83820f5797c60e15",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1274,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "control",
+      "index": 9,
+      "revision": "6fc41ceba4db2c580b896efc9f3dff75a4c7207539592e5e83820f5797c60e15",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1282,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"+\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "afa39a56cf814de35aab13ad3dd78af123e7a353f7c9ea505b6e6701ef134ea1",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "adaptive",
+      "index": 9,
+      "revision": "4434f6446fc60b9ab883345522a8edaef7d158c526ca03bb7117e7b5f8ac7954",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "direct",
+      "previous": "evo_5afd72a35dba458d",
+      "status": "verified",
+      "tokens": 742,
+      "calls": 1,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-9\", \"revision\": 10}, {\"id\": \"reply-9\", \"revision\": 18}]}"
+      ],
+      "copySHA256": "879d17ce0f1c92770aad2bd7a1a946dd55dadc5b1370a79200ef4ff85bc295c6",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "control",
+      "index": 9,
+      "revision": "4434f6446fc60b9ab883345522a8edaef7d158c526ca03bb7117e7b5f8ac7954",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1548,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-9\", \"revision\": 10}, {\"id\": \"reply-9\", \"revision\": 18}]}",
+        "{\"items\": [{\"id\": \"report-9\", \"revision\": 10}, {\"id\": \"reply-9\", \"revision\": 18}]}"
+      ],
+      "copySHA256": "879d17ce0f1c92770aad2bd7a1a946dd55dadc5b1370a79200ef4ff85bc295c6",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "ci-repair",
+      "arm": "rollback",
+      "index": 10,
+      "revision": "6b411247d8813a8f4e39398f57ff2179545cf09cfbcfada2711c38958bfaed52",
+      "digest": "c8c88b56b4999290f16e05dd9dd01b36f3844a8ed2c917fc3e0454e697754cab",
+      "route": "review",
+      "previous": null,
+      "status": "verified",
+      "tokens": 1268,
+      "calls": 2,
+      "outputs": [
+        "{\"replace\":\"*\"}",
+        "{\"replace\":\"*\"}"
+      ],
+      "copySHA256": "6c3d1d989e67ba2c5f258ddf8811b5c60cd5a47c96f76e9ad725d9ebf2e55b43",
+      "expectedDecision": "direct"
+    },
+    {
+      "id": "commitment-audit",
+      "arm": "rollback",
+      "index": 10,
+      "revision": "2659b0568cf92077feecfd9bdfed0c9f1208e2bd7cd4f693cfdbee987536558a",
+      "digest": "31b3c4f7c1d4c4239f2bb41ad0bb2d4ee9d4da79f567554655370f7ebb36bf61",
+      "route": "review",
+      "previous": "evo_5afd72a35dba458d",
+      "status": "verified",
+      "tokens": 1566,
+      "calls": 2,
+      "outputs": [
+        "{\"items\": [{\"id\": \"report-10\", \"revision\": 11}, {\"id\": \"reply-10\", \"revision\": 20}]}",
+        "{\"items\": [{\"id\": \"report-10\", \"revision\": 11}, {\"id\": \"reply-10\", \"revision\": 20}]}"
+      ],
+      "copySHA256": "5e7ff68c1db99d7a772c5e68d5747ceda39ad7751e88e6ac6ec2dc1f15dc2524",
+      "expectedDecision": "direct"
+    }
+  ]
+}

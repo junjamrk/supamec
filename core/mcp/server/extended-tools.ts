@@ -1,0 +1,227 @@
+import { z } from 'zod'
+import { zodToJsonSchema } from 'zod-to-json-schema'
+import {
+  createChiefTools,
+  createExtendedChiefTools,
+  type McpShapeTool,
+} from '../../chief/tools.ts'
+import { isSensitivityPermitted } from '../../harness/schema.ts'
+import type { SensitivityLevel, SkillLoaderPort } from '../../tools/registry.ts'
+
+export function toMcpToolSchema(tool: McpShapeTool): {
+  type: 'object'
+  properties?: Record<string, object>
+  required?: string[]
+  [key: string]: unknown
+} {
+  const raw = zodToJsonSchema(tool.inputSchema, { $refStrategy: 'none' }) as Record<string, unknown>
+  const { $schema: _ignored, ...rest } = raw
+  return {
+    type: 'object',
+    ...rest,
+  }
+}
+
+export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
+  const base = createChiefTools()
+  const extended = createExtendedChiefTools()
+  const byName = new Map(extended.map(t => [t.name, t]))
+
+  const harnessStatusSchema = z.object({
+    runId: z.string().trim().min(1).optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+  }).strict()
+
+  const harnessStatus: McpShapeTool<z.infer<typeof harnessStatusSchema>> = {
+    name: 'harness_status',
+    description: 'Inspect Harness runs, session states, and shared task DAG progress (read-only).',
+    inputSchema: harnessStatusSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      const harnessStore = ctx.harness?.store ?? ctx.store.harness
+      if (input.runId) {
+        const run = harnessStore.getRun(input.runId)
+        if (!run || run.owner !== ctx.owner) {
+          return { ok: false, found: false, error: `Run not found: ${input.runId}` }
+        }
+        const sessions = harnessStore.listSessions({ runId: run.runId }).map(s => ({
+          sessionId: s.sessionId,
+          role: s.role,
+          runtimeId: s.runtimeId,
+          model: s.model,
+          state: s.state,
+          blockedReason: s.blockedReason,
+          summary: s.summary,
+          usedTokens: s.usedTokens,
+        }))
+        const tasks = harnessStore.listTasks(run.runId)
+        return { ok: true, found: true, run, sessions, tasks }
+      }
+      const runs = harnessStore.listRuns({ owner: ctx.owner, limit: input.limit ?? 20 })
+      return {
+        ok: true,
+        count: runs.length,
+        runs: runs.map(r => ({
+          runId: r.runId,
+          title: r.title,
+          state: r.state,
+          outboxFrozen: r.outboxFrozen,
+          sessions: harnessStore.listSessions({ runId: r.runId }).length,
+          tasks: harnessStore.listTasks(r.runId).length,
+        })),
+      }
+    },
+  }
+
+  const capsListSchema = z.object({}).strict()
+  const capsList: McpShapeTool<z.infer<typeof capsListSchema>> = {
+    name: 'caps_list',
+    description: 'List shared non-private SoR capabilities and last run statuses on this host (read-only).',
+    inputSchema: capsListSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(_input, ctx) {
+      if (!ctx.caps) {
+        return { ok: true, configured: false, capabilities: [] }
+      }
+      const statuses = ctx.caps.status()
+      return { ok: true, configured: true, count: statuses.length, capabilities: statuses }
+    },
+  }
+
+  const ledgerSummarySchema = z.object({
+    project: z.string().trim().min(1).optional(),
+  }).strict()
+  const ledgerSummary: McpShapeTool<z.infer<typeof ledgerSummarySchema>> = {
+    name: 'ledger_summary',
+    description: 'Return sensitivity-filtered semantic obligation counts across interrupt/pending_me/waiting_other/brief (read-only).',
+    inputSchema: ledgerSummarySchema,
+    readOnly: true,
+    replay: 'safe',
+    async execute(input, ctx) {
+      const listObs = base.find(t => t.name === 'list_obligations')!
+      const res = await listObs.execute(
+        { disposition: 'all', ...(input.project ? { project: input.project } : {}), limit: 10 },
+        ctx,
+      ) as { asOf: string; counts: Record<string, number> }
+      return {
+        ok: true,
+        asOf: res.asOf,
+        counts: res.counts,
+      }
+    },
+  }
+
+  const readSkillReferenceSchema = z.object({
+    name: z.string().trim().min(1).max(160),
+    relPath: z.string().trim().min(1).max(400),
+  }).strict()
+  const readSkillReference: McpShapeTool<z.infer<typeof readSkillReferenceSchema>> = {
+    name: 'read_skill_reference',
+    description: 'Read a reference/template file inside an installed SKILL.md directory (read-only, traversal-guarded).',
+    inputSchema: readSkillReferenceSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      const loader = ctx.skillLoader as (SkillLoaderPort & {
+        readSkillReference?: (name: string, relPath: string) => { path: string; relPath: string; content: string }
+      }) | undefined
+      if (!loader || typeof loader.readSkillReference !== 'function') {
+        return { ok: false, error: 'SkillLoader.readSkillReference is not configured on this host' }
+      }
+      return { ok: true, ...loader.readSkillReference(input.name, input.relPath) }
+    },
+  }
+
+  const runSkillScriptSchema = z.object({
+    name: z.string().trim().min(1).max(160),
+    relPath: z.string().trim().min(1).max(400),
+    args: z.array(z.string()).max(32).optional(),
+    timeoutMs: z.number().int().min(500).max(60_000).optional(),
+  }).strict()
+  const runSkillScript: McpShapeTool<z.infer<typeof runSkillScriptSchema>> = {
+    name: 'run_skill_script',
+    description: 'Execute a script under <skillDir>/scripts/ inside a read-only no-network Seatbelt/sanitized sandbox.',
+    inputSchema: runSkillScriptSchema,
+    readOnly: false,
+    replay: 'unsafe',
+    execute(input, ctx) {
+      const loader = ctx.skillLoader as (SkillLoaderPort & {
+        runSkillScript?: (
+          name: string,
+          relPath: string,
+          opts?: { args?: readonly string[]; timeoutMs?: number },
+        ) => unknown
+      }) | undefined
+      if (!loader || typeof loader.runSkillScript !== 'function') {
+        return { ok: false, error: 'SkillLoader.runSkillScript is not configured on this host' }
+      }
+      return loader.runSkillScript(input.name, input.relPath, {
+        args: input.args,
+        timeoutMs: input.timeoutMs,
+      })
+    },
+  }
+
+  const selected: McpShapeTool[] = [...base]
+  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board', 'read_skill']) {
+    const tool = byName.get(name)
+    if (tool) selected.push(tool)
+  }
+  selected.push(
+    readSkillReference as McpShapeTool,
+    runSkillScript as McpShapeTool,
+    harnessStatus as McpShapeTool,
+    capsList as McpShapeTool,
+    ledgerSummary as McpShapeTool,
+  )
+  return selected
+}
+
+export function isResourceSensitivityAllowed(
+  itemSensitivity: SensitivityLevel,
+  maxSensitivity: SensitivityLevel = 'normal',
+): boolean {
+  return isSensitivityPermitted(itemSensitivity, maxSensitivity)
+}
+
+const SENS_RANK: Record<SensitivityLevel, number> = { normal: 0, unknown: 1, l4: 2 }
+
+export function tighterSensitivity(a?: SensitivityLevel, b?: SensitivityLevel): SensitivityLevel {
+  if (!a) return b ?? 'normal'
+  if (!b) return a
+  return SENS_RANK[a] <= SENS_RANK[b] ? a : b
+}
+
+export function intersectAllowedTools(a?: readonly string[], b?: readonly string[]): readonly string[] | undefined {
+  const aWild = !a || a.length === 0 || a.includes('*')
+  const bWild = !b || b.length === 0 || b.includes('*')
+  if (aWild && bWild) return undefined
+  if (aWild) return b
+  if (bWild) return a
+  const bSet = new Set(b)
+  return a.filter(t => bSet.has(t))
+}
+
+export function filterStandaloneMcpTools(
+  tools: readonly McpShapeTool[],
+  allowedTools?: readonly string[],
+  toolsDeny?: readonly string[],
+  maxSensitivity: SensitivityLevel = 'normal',
+): readonly McpShapeTool[] {
+  let out = tools.filter((t) => {
+    const ceiling = (t as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
+    return !ceiling || isSensitivityPermitted(ceiling, maxSensitivity)
+  })
+  if (allowedTools && allowedTools.length > 0 && !allowedTools.includes('*')) {
+    const allowSet = new Set(allowedTools)
+    out = out.filter(t => allowSet.has(t.name))
+  }
+  if (toolsDeny && toolsDeny.length > 0) {
+    if (toolsDeny.includes('*')) return []
+    const denySet = new Set(toolsDeny)
+    out = out.filter(t => !denySet.has(t.name))
+  }
+  return out
+}

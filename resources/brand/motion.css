@@ -1,0 +1,92 @@
+/* ============================================================================
+ * SupaMec · Project-Grounded Motion & Choreography Tokens (motion.css)
+ * Grounded directly in SupaMec's 3-Column Shell (64px Dock + 272px Sidebar + Stage),
+ * Runtime Dock Hover Sprite Player (120ms debounce, 2 loops), A2UI Decision Cards,
+ * OutboundGate 60s Reversible Buffer, and R1–R6 Hard Stop Freeze Banner.
+ * ============================================================================ */
+
+:root {
+  /* Calibrated Motion Curves */
+  --mec-ease-snap: cubic-bezier(0.22, 1, 0.36, 1);        /* Dock squircle press, A2UI card focus, drawer slide */
+  --mec-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);   /* Thumbs-up confirmation, Petits Mecs badge pop */
+  --mec-ease-calm: cubic-bezier(0.16, 1, 0.3, 1);         /* Boot splash morph, Dream diff expand, Source drawer */
+  --mec-ease-linear: linear;                              /* 60s OutboundGate countdown bar & sprite frame clock */
+
+  /* Project-Grounded Durations */
+  --mec-dur-micro: 140ms;         /* Button press, capsule toggle, hover border */
+  --mec-dur-dock-debounce: 120ms; /* SpritePlayerCoordinator hover debounce before playing 2 loops */
+  --mec-dur-drawer: 220ms;        /* Right Evidence / PTY / SourceConversation inspector drawer */
+  --mec-dur-boot-morph: 320ms;    /* Cold-boot 3-Plane splash -> live 3-column workspace dissolve */
+  --mec-dur-outbound: 60000ms;    /* OutboundGate auto-60s reversible send buffer */
+}
+
+/* 1. Warm Café Crème / Linen Skeleton Shimmer (matches StateViews.swift LoadingRows) */
+@keyframes mec-linen-shimmer {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* 2. Radar-Mint Visor & Loopback SSE Pulse (matches SuperAgentBrandStatusView) */
+@keyframes mec-radar-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50%      { transform: scale(1.28); opacity: 0.52; }
+}
+
+/* 3. A2UI Decision Card Entrance (<=5 lines, <=3 buttons, crisp cel settle) */
+@keyframes mec-card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* 4. Petits Mecs Subagent Worktree Dispatch Pulse */
+@keyframes mec-worktree-active {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(20, 184, 166, 0.32); }
+  50%      { box-shadow: 0 0 0 5px rgba(20, 184, 166, 0); }
+}
+
+/* 5. OutboundGate 60s Reversible Countdown Track */
+@keyframes mec-outbound-countdown {
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
+}
+
+/* 6. R1–R6 Emergency Stop Freeze Banner Reveal */
+@keyframes mec-freeze-drop {
+  from {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mec-shimmer {
+  background: linear-gradient(90deg, #ECE2D5 0%, #F7EFE5 50%, #ECE2D5 100%);
+  background-size: 200% 100%;
+  animation: mec-linen-shimmer 1.8s infinite var(--mec-ease-linear);
+}
+
+.mec-card-enter {
+  animation: mec-card-enter 220ms var(--mec-ease-snap) both;
+}
+
+.mec-freeze-enter {
+  animation: mec-freeze-drop 200ms var(--mec-ease-snap) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mec-shimmer,
+  .mec-card-enter,
+  .mec-freeze-enter {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -1,0 +1,46 @@
+<svg width="960" height="360" viewBox="0 0 960 360" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="960" height="360" rx="20" fill="#FFF8F0"/>
+  <!-- Blueprint Grid Lines -->
+  <g stroke="#264673" stroke-opacity="0.12" stroke-width="1">
+    <path d="M0 60H960M0 120H960M0 180H960M0 240H960M0 300H960"/>
+    <path d="M80 0V360M160 0V360M240 0V360M320 0V360M400 0V360M480 0V360M560 0V360M640 0V360M720 0V360M800 0V360M880 0V360"/>
+  </g>
+
+  <!-- Left: 1024px Apple Squircle Construction Spec -->
+  <g transform="translate(56, 38)">
+    <!-- Outer 1024 Canvas Boundary (260x260) -->
+    <rect x="0" y="0" width="260" height="260" stroke="#E04F33" stroke-width="1.5" stroke-dasharray="5 5"/>
+    <!-- Inner 824 Squircle Safe Tile (210x210, inset 25) -->
+    <rect x="25" y="25" width="210" height="210" rx="47" fill="#FFFDF9" stroke="#264673" stroke-width="2"/>
+    <!-- Keyline Circles & Diagonals -->
+    <circle cx="130" cy="130" r="82" stroke="#14B8A6" stroke-width="1.4" stroke-dasharray="4 4"/>
+    <circle cx="130" cy="130" r="52" stroke="#EAA825" stroke-width="1.2"/>
+    <path d="M25 25L235 235M235 25L25 235M130 0V260M0 130H260" stroke="#264673" stroke-opacity="0.25" stroke-width="1"/>
+    <!-- Minimalist Wireframe Silhouette of SupaMec inside Grid -->
+    <rect x="92" y="76" width="76" height="62" rx="30" stroke="#18181B" stroke-width="2.5"/>
+    <path d="M90 150C90 132 106 122 130 122C154 122 170 132 170 150V200H90V150Z" stroke="#18181B" stroke-width="2.5"/>
+    <text x="0" y="280" fill="#18181B" font-family="monospace" font-size="12" font-weight="600">GRID A · 1024×1024 macOS SQUIRCLE (824px TILE / R=186 / STROKE 24:16)</text>
+  </g>
+
+  <!-- Right: Wordmark Clear-Space & Cap-Height Alignment Spec -->
+  <g transform="translate(396, 68)">
+    <!-- 1X Clear-space outer box -->
+    <rect x="0" y="0" width="504" height="196" fill="#FFFDF9" fill-opacity="0.7" stroke="#E04F33" stroke-width="1.5" stroke-dasharray="5 5"/>
+    <!-- Inner lockup zone (inset 36 = 1X) -->
+    <rect x="36" y="44" width="432" height="108" stroke="#14B8A6" stroke-width="1.5"/>
+    <!-- 1X Corner Squares -->
+    <rect x="0" y="0" width="36" height="44" fill="#E04F33" fill-opacity="0.12" stroke="#E04F33" stroke-width="1"/>
+    <text x="10" y="26" fill="#E04F33" font-family="monospace" font-size="11" font-weight="700">1X</text>
+    <rect x="468" y="152" width="36" height="44" fill="#E04F33" fill-opacity="0.12" stroke="#E04F33" stroke-width="1"/>
+    <text x="478" y="178" fill="#E04F33" font-family="monospace" font-size="11" font-weight="700">1X</text>
+
+    <!-- Badge Circle & Baseline Guides -->
+    <circle cx="90" cy="98" r="46" fill="#FFF8F0" stroke="#18181B" stroke-width="3.5"/>
+    <circle cx="90" cy="98" r="32" stroke="#264673" stroke-dasharray="3 3"/>
+    <path d="M36 66H468M36 130H468" stroke="#264673" stroke-opacity="0.35" stroke-dasharray="4 4"/>
+    <text x="156" y="123" fill="#18181B" font-family="system-ui, -apple-system, sans-serif" font-size="66" font-weight="800" letter-spacing="-2">SupaMec</text>
+    <circle cx="446" cy="74" r="7" fill="#E04F33"/>
+
+    <text x="0" y="232" fill="#18181B" font-family="monospace" font-size="12" font-weight="600">GRID B · WORDMARK LOCKUP (ASPECT 3.91:1 · FIGTREE 800 · TRACKING -0.03EM)</text>
+  </g>
+</svg>

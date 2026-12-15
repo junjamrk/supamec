@@ -1,0 +1,11 @@
+{
+  "subject": "ledger",
+  "category": "weekly",
+  "data": {
+    "rows": [
+      {"id": "a", "revision": 1, "from": "alice", "to": "bob", "title": "周报", "dueAt": "2026-12-17T10:00:00+08:00"},
+      {"id": "b", "revision": 1, "from": "bob", "to": "alice", "title": "反馈", "dueAt": "2026-12-20T10:00:00+08:00"},
+      {"id": "a", "revision": 2, "from": "alice", "to": "bob", "title": "周报", "dueAt": "2026-12-19T10:00:00+08:00"}
+    ]
+  }
+}

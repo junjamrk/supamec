@@ -1,0 +1,48 @@
+version: 1
+defaults:
+  base_branch: main
+  worktree_root: ~/.mec/worktrees
+  max_fix_rounds: 2
+  stall_timeout_s: 300
+  pr_create: "gh pr create --draft --head {{branch}} --base {{base_branch}} --title {{title}} --body-file {{body_file}}"
+  pr_ready: "gh pr ready {{pr_id}}"
+  pr_close: "gh pr close {{pr_id}}"
+services:
+  - id: risk-gateway
+    repo: ~/code/risk-gateway
+    match:
+      soc_rules: ["RC_FREQ_*", "RC_BLOCK_LOGIN_*"]
+      alert_services: ["risk.gateway.api"]
+      meego_modules: ["风控网关", "封控"]
+      keywords: ["限流", "封控", "设备指纹"]
+    test_cmd: "go test ./... -count=1"
+    focused_test_cmd: "go test -v ./{{pkg}} -run '^{{test_name}}$' -count=1"
+    lint_cmd: "golangci-lint run ./..."
+    log_query: "logcli --psm risk.gateway.api --since 15m --grep '{{signature}}'"
+    runbook: ~/.mec/runbooks/risk-gateway.md
+    mitigations:
+      - id: revert
+        label: "回滚 {{commit}}"
+        kind: revert_pr
+      - id: allowlist
+        label: "临时放行白名单"
+        cmd: "opscli allowlist add --rule {{rule_id}} --ttl 2h"
+    skills: [diagnosing-bugs, tdd, code-review, pr]
+    meego:
+      on_pr:
+        comment: true
+        transition: "待验证"
+        transition_enabled: false
+  - id: checkout-web
+    repo: ~/code/checkout-web
+    match:
+      meego_modules: ["下单页"]
+      keywords: ["白屏", "sku"]
+    test_cmd: "pnpm test"
+    focused_test_cmd: "pnpm vitest run --reporter=verbose {{file}} -t '{{test_name}}'"
+    lint_cmd: "pnpm lint && pnpm typecheck"
+    skills: [diagnosing-bugs, tdd, code-review, pr]
+    meego:
+      on_pr:
+        comment: true
+        transition_enabled: false

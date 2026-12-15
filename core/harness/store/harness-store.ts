@@ -1,0 +1,797 @@
+import type { ScenarioPackRegistry } from '../../pack-ports.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import type { LcmForkAnchorPayload } from '../lcm-fork.ts'
+import { isProcessAlive } from '../../runtime/adapter.ts'
+import type {
+  AgentSpec,
+  BoardMessage,
+  BoardMessageAck,
+  DiffNote,
+  DiffNoteStatus,
+  DurableRequestRecord,
+  DurableRequestScope,
+  DurableRequestStatus,
+  DurableToolCheckpoint,
+  DurableToolStatus,
+  DurableTranscriptMessage,
+  DurableTranscriptToolCall,
+  HarnessEvent,
+  HarnessRun,
+  HarnessSession,
+  HarnessState,
+  SharedTask,
+  TaskStatus,
+  ToolReplayPolicy,
+} from '../schema.ts'
+import { SpecRevisions, specDefinition } from './spec-revisions.ts'
+import { BoardAndWakeupsStore } from './board-and-wakeups.ts'
+import { RunsAndSpecsStore, type AllocateBudgetSliceResult, type HarnessRunWithBudget } from './runs-and-specs.ts'
+import { SessionsAndTasksStore, type SharedTaskWithVerification, type UpdateTaskWithVerificationResult } from './sessions-and-tasks.ts'
+import type { ApiVerificationReceipt } from '../../api/schemas.ts'
+import { TranscriptsAndEventsStore } from './transcripts-and-events.ts'
+import {
+  withSavepoint,
+  type AppendEventInput,
+  type ClaimTaskResult,
+  type CreateDiffNoteInput,
+  type CreateRunInput,
+  type CreateSessionInput,
+  type CreateTaskInput,
+  type PostBoardMessageInput,
+  type StartupRecoveryOptions,
+  type StartupRecoveryReport,
+  type SummaryNodeRecord,
+  type UpdateTaskResult,
+  type UpsertAgentSpecInput,
+  type WakeupQueueItem,
+} from './types.ts'
+
+export class HarnessStore {
+  readonly packRegistry?: ScenarioPackRegistry
+  readonly forkAnchors = new Map<string, LcmForkAnchorPayload>()
+  private readonly db: DatabaseSync
+  readonly specRevisions: SpecRevisions
+  private readonly runsAndSpecs: RunsAndSpecsStore
+  private readonly sessionsAndTasks: SessionsAndTasksStore
+  private readonly slicedSessionSet = new Set<string>()
+  private readonly returnedBudgetBySession = new Map<string, number>()
+  private readonly transcriptsAndEvents: TranscriptsAndEventsStore
+  private readonly boardAndWakeups: BoardAndWakeupsStore
+
+  constructor(db: DatabaseSync, packRegistry?: ScenarioPackRegistry) {
+    this.packRegistry = packRegistry
+    this.db = db
+    this.runsAndSpecs = new RunsAndSpecsStore(db)
+    this.sessionsAndTasks = new SessionsAndTasksStore(db, (runId, delta, nowMs, sessionId) => {
+      const updated = this.runsAndSpecs.addRunTokens(runId, delta, nowMs)
+      if (delta > 0 && sessionId && this.getSessionBudgetSliceSource(sessionId) === 'none') {
+        this.runsAndSpecs.allocateBudgetSlice(runId, delta, { nowMs, allowOwnerOverride: true })
+        return this.runsAndSpecs.getRun(runId)
+      }
+      return updated
+    }, packRegistry)
+    this.transcriptsAndEvents = new TranscriptsAndEventsStore(db)
+    this.boardAndWakeups = new BoardAndWakeupsStore(db)
+    this.runsAndSpecs.ensureV3SchemaIfNeeded()
+    this.runsAndSpecs.ensureV4SchemaIfNeeded()
+    this.specRevisions = new SpecRevisions(db)
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='sessions' AND type='table'").get()) {
+      this.runInTransaction(() => {
+        for (const spec of this.runsAndSpecs.listAgentSpecs(undefined, { includeDeleted: true })) this.specRevisions.record(spec)
+        const unpinned = db.prepare(`SELECT s.session_id,s.agent_spec_id FROM sessions s
+          JOIN agent_specs a ON a.spec_id=s.agent_spec_id JOIN runs r ON r.run_id=s.run_id AND a.owner=r.owner
+          LEFT JOIN session_spec_pins p ON p.session_id=s.session_id WHERE p.session_id IS NULL`).all()
+        for (const row of unpinned) {
+          const spec = this.getAgentSpec(String(row.agent_spec_id), { includeDeleted: true })
+          if (spec) this.specRevisions.pin(String(row.session_id), spec, true)
+        }
+      })
+    }
+  }
+
+  runInTransaction<T>(work: () => T): T {
+    return withSavepoint(this.db, work)
+  }
+
+  createRun(input: CreateRunInput & { budgetTokensRemaining?: number }): HarnessRunWithBudget {
+    return this.runsAndSpecs.createRun(input)
+  }
+
+  getRun(runId: string): HarnessRunWithBudget | null {
+    return this.runsAndSpecs.getRun(runId)
+  }
+
+  listRuns(opts: { owner?: string; state?: HarnessState; limit?: number } = {}): HarnessRunWithBudget[] {
+    return this.runsAndSpecs.listRuns(opts)
+  }
+
+  updateRunState(
+    runId: string,
+    state: HarnessState,
+    opts: { blockedReason?: string | null; outboxFrozen?: boolean; nowMs?: number } = {},
+  ): HarnessRunWithBudget | null {
+    return this.runsAndSpecs.updateRunState(runId, state, opts)
+  }
+
+  freezeRunOutbox(runId: string, nowMs = Date.now()): HarnessRunWithBudget | null {
+    return this.runsAndSpecs.freezeRunOutbox(runId, nowMs)
+  }
+
+  addRunTokens(runId: string, deltaTokens: number, nowMs = Date.now()): HarnessRunWithBudget | null {
+    return this.runsAndSpecs.addRunTokens(runId, deltaTokens, nowMs)
+  }
+
+  allocateBudgetSlice(
+    runId: string,
+    requestedTokens: number,
+    opts: { nowMs?: number; allowOwnerOverride?: boolean } = {},
+  ): AllocateBudgetSliceResult {
+    return this.runsAndSpecs.allocateBudgetSlice(runId, requestedTokens, opts)
+  }
+
+  returnUnusedBudget(runId: string, unusedTokens: number, nowMs = Date.now()): HarnessRunWithBudget | null {
+    return this.runsAndSpecs.returnUnusedBudget(runId, unusedTokens, nowMs)
+  }
+
+  markSessionBudgetSliced(
+    sessionId: string,
+    nowMs = Date.now(),
+    sliceSource: 'run' | 'parent' = 'run',
+  ): void {
+    this.slicedSessionSet.add(sessionId)
+    const sess = this.getSession(sessionId)
+    if (!sess) return
+    const exists = this.db.prepare(`
+      SELECT 1 FROM harness_events
+      WHERE run_id = ? AND session_id = ? AND kind = 'budget.sliced'
+      LIMIT 1
+    `).get(sess.runId, sessionId)
+    if (!exists) {
+      this.transcriptsAndEvents.appendEvent({
+        runId: sess.runId,
+        sessionId,
+        kind: 'budget.sliced',
+        payload: { budgetTokens: sess.budgetTokens, sliceSource },
+        nowMs,
+      })
+    }
+  }
+
+  getSessionBudgetSliceSource(sessionId: string, visited = new Set<string>()): 'none' | 'run' | 'parent' {
+    if (visited.has(sessionId)) return 'none'
+    visited.add(sessionId)
+    const sess = this.getSession(sessionId)
+    if (!sess) return 'none'
+    const row = this.db.prepare(`
+      SELECT payload_json FROM harness_events
+      WHERE run_id = ? AND session_id = ? AND kind = 'budget.sliced'
+      ORDER BY seq DESC
+      LIMIT 1
+    `).get(sess.runId, sessionId) as { payload_json?: string } | undefined
+    if (row?.payload_json) {
+      this.slicedSessionSet.add(sessionId)
+      try {
+        const parsed = JSON.parse(row.payload_json) as { sliceSource?: unknown }
+        if (parsed.sliceSource === 'run' || parsed.sliceSource === 'parent') {
+          return parsed.sliceSource
+        }
+      } catch {
+        // fall through to parent lineage inference
+      }
+      if (sess.parentSessionId === null) return 'run'
+      return this.getSessionBudgetSliceSource(sess.parentSessionId, visited) !== 'none' ? 'parent' : 'run'
+    }
+    if (this.slicedSessionSet.has(sessionId)) {
+      if (sess.parentSessionId === null) return 'run'
+      return this.getSessionBudgetSliceSource(sess.parentSessionId, visited) !== 'none' ? 'parent' : 'run'
+    }
+    if (sess.parentSessionId === null) return 'none'
+    return this.getSessionBudgetSliceSource(sess.parentSessionId, visited) !== 'none' ? 'parent' : 'run'
+  }
+
+  isSessionBudgetSliced(sessionId: string): boolean {
+    return this.getSessionBudgetSliceSource(sessionId) !== 'none'
+  }
+
+  getNetReturnedBudgetTokens(sessionId: string): number {
+    const sess = this.getSession(sessionId)
+    if (!sess) return 0
+    const retRow = this.db.prepare(`
+      SELECT COALESCE(SUM(CAST(json_extract(payload_json, '$.returnedDelta') AS INTEGER)), 0) AS total
+      FROM harness_events
+      WHERE run_id = ? AND session_id = ? AND kind = 'budget.returned'
+    `).get(sess.runId, sessionId) as { total?: number } | undefined
+    const resliceRow = this.db.prepare(`
+      SELECT COALESCE(SUM(CAST(json_extract(payload_json, '$.allocatedDelta') AS INTEGER)), 0) AS total
+      FROM harness_events
+      WHERE run_id = ? AND session_id = ? AND kind = 'budget.resliced'
+    `).get(sess.runId, sessionId) as { total?: number } | undefined
+    const durableReturned = Number(retRow?.total ?? 0)
+    const durableResliced = Number(resliceRow?.total ?? 0)
+    return Math.max(0, durableReturned - durableResliced)
+  }
+
+  getEffectiveSessionBudgetTokens(sessionId: string, sessOverride?: HarnessSession): number {
+    const sess = sessOverride ?? this.getSession(sessionId)
+    if (!sess) return 0
+    if (this.getSessionBudgetSliceSource(sessionId) === 'none') return sess.budgetTokens
+    const netReturned = this.getNetReturnedBudgetTokens(sessionId)
+    return Math.max(sess.usedTokens, sess.budgetTokens - netReturned)
+  }
+
+  getDirectParentSlicedChildrenBudget(parentSessionId: string): number {
+    return this.listChildSessions(parentSessionId)
+      .filter((c) => this.getSessionBudgetSliceSource(c.sessionId) === 'parent')
+      .reduce((acc, c) => acc + this.getEffectiveSessionBudgetTokens(c.sessionId, c), 0)
+  }
+
+  reallocateReturnedBudgetSlice(sessionId: string, nowMs = Date.now(), visited = new Set<string>()): HarnessSession | null {
+    if (visited.has(sessionId)) return this.getSession(sessionId)
+    visited.add(sessionId)
+    return withSavepoint(this.db, () => {
+      const sess = this.getSession(sessionId)
+      if (!sess) return null
+      const sliceSrc = this.getSessionBudgetSliceSource(sessionId)
+      if (sliceSrc === 'none') return sess
+      const netReturned = this.getNetReturnedBudgetTokens(sessionId)
+      if (netReturned <= 0) return sess
+
+      let allocated = 0
+      if (sliceSrc === 'run') {
+        const run = this.getRun(sess.runId)
+        const take = run ? Math.min(netReturned, Math.max(0, run.budgetTokensRemaining)) : 0
+        if (take > 0) {
+          const cas = this.runsAndSpecs.allocateBudgetSlice(sess.runId, take, { nowMs })
+          if (cas.ok) allocated = cas.allocatedTokens
+        }
+      } else if (sess.parentSessionId) {
+        const parent = this.getSession(sess.parentSessionId)
+        if (parent && parent.state !== 'stopped') {
+          if (this.getSessionBudgetSliceSource(parent.sessionId) !== 'none' && this.getNetReturnedBudgetTokens(parent.sessionId) > 0) {
+            this.reallocateReturnedBudgetSlice(parent.sessionId, nowMs, visited)
+          }
+          const refreshedParent = this.getSession(parent.sessionId)
+          if (refreshedParent && refreshedParent.state !== 'stopped') {
+            const parentEff = this.getEffectiveSessionBudgetTokens(refreshedParent.sessionId, refreshedParent)
+            const siblings = this.getDirectParentSlicedChildrenBudget(refreshedParent.sessionId)
+            const parentAvail = Math.max(0, parentEff - refreshedParent.usedTokens - siblings)
+            allocated = Math.min(netReturned, parentAvail)
+          }
+        }
+      }
+
+      if (allocated > 0) {
+        this.transcriptsAndEvents.appendEvent({
+          runId: sess.runId,
+          sessionId,
+          kind: 'budget.resliced',
+          payload: { allocatedDelta: allocated, allocatedFrom: sliceSrc },
+          nowMs,
+        })
+        const remainingReturned = Math.max(0, netReturned - allocated)
+        this.returnedBudgetBySession.set(sessionId, remainingReturned)
+      }
+      return this.getSession(sessionId)
+    })
+  }
+
+  returnSessionUnusedBudget(sessionId: string, nowMs = Date.now()): number {
+    return withSavepoint(this.db, () => {
+      const sess = this.getSession(sessionId)
+      if (!sess) return 0
+      const sliceSrc = this.getSessionBudgetSliceSource(sessionId)
+      if (sliceSrc === 'none') return 0
+      const effectiveBudget = this.getEffectiveSessionBudgetTokens(sessionId, sess)
+      const childAllocated = this.getDirectParentSlicedChildrenBudget(sessionId)
+      const unused = Math.max(0, effectiveBudget - sess.usedTokens - childAllocated)
+      if (unused <= 0) return 0
+
+      const nextReturned = this.getNetReturnedBudgetTokens(sessionId) + unused
+      this.returnedBudgetBySession.set(sessionId, nextReturned)
+      this.transcriptsAndEvents.appendEvent({
+        runId: sess.runId,
+        sessionId,
+        kind: 'budget.returned',
+        payload: { returnedDelta: unused, totalReturned: nextReturned, returnedTo: sliceSrc },
+        nowMs,
+      })
+      if (sliceSrc === 'run') {
+        this.runsAndSpecs.returnUnusedBudget(sess.runId, unused, nowMs)
+      } else if (sess.parentSessionId) {
+        const parent = this.getSession(sess.parentSessionId)
+        if (parent && parent.state === 'stopped') {
+          this.returnSessionUnusedBudget(parent.sessionId, nowMs)
+        }
+      }
+      return unused
+    })
+  }
+
+  // ---- Agent Specs ----
+
+  upsertAgentSpec(input: UpsertAgentSpecInput): AgentSpec {
+    return this.runInTransaction(() => {
+      const previous = input.specId ? this.getAgentSpec(input.specId, { includeDeleted: true }) : null
+      if (previous && previous.owner !== input.owner) throw new Error('AgentSpec belongs to another owner')
+      const spec = this.runsAndSpecs.upsertAgentSpec(input)
+      this.specRevisions.record(spec)
+      return spec
+    })
+  }
+
+  getAgentSpec(specId: string, opts: { includeDeleted?: boolean } = {}): AgentSpec | null {
+    return this.runsAndSpecs.getAgentSpec(specId, opts)
+  }
+
+  listAgentSpecs(owner?: string, opts: { includeDeleted?: boolean; includeDisabled?: boolean } = {}): AgentSpec[] {
+    return this.runsAndSpecs.listAgentSpecs(owner, opts)
+  }
+
+  deleteAgentSpec(specId: string, opts: { soft?: boolean; nowMs?: number } = {}): boolean {
+    return this.runsAndSpecs.deleteAgentSpec(specId, opts)
+  }
+
+  // ---- Sessions ----
+
+  getSessionSpec(session: HarnessSession): AgentSpec | null {
+    return this.specRevisions.pinned(session.sessionId)?.spec ?? null
+  }
+
+  executionSpec(session: HarnessSession): AgentSpec | null {
+    const pinned = this.getSessionSpec(session)
+    if (!session.agentSpecId && !pinned) return null
+    const live = session.agentSpecId ? this.getAgentSpec(session.agentSpecId) : null
+    if (!pinned || !live || pinned.owner !== live.owner) throw new Error('AgentSpec no longer available')
+    // Changes to isolation or data access require a fresh session with a new grant.
+    const fields = ['memoryScope', 'maxSensitivity', 'egress', 'sandboxTier', 'workspacePermission',
+      'defaultCwd', 'workspaceMode', 'mcpServers', 'sendMode', 'runtimeId', 'command', 'args', 'skills'] as const
+    if (fields.some(field => JSON.stringify(pinned[field]) !== JSON.stringify(live[field]))) {
+      throw new Error('AgentSpec execution permissions changed; start a new session')
+    }
+    return pinned
+  }
+
+  createSession(input: CreateSessionInput, selectedSpec?: AgentSpec | null): HarnessSession {
+    const specId = input.agentSpecId
+    if (!specId) return this.sessionsAndTasks.createSession(input)
+    return this.runInTransaction(() => {
+      const live = this.getAgentSpec(specId)
+      if (!live || live.enabled === false || this.getRun(input.runId)?.owner !== live.owner) throw new Error('AgentSpec unavailable for this run')
+      if (selectedSpec && specDefinition(selectedSpec) !== specDefinition(live)) throw new Error('AgentSpec changed during dispatch')
+      const session = this.sessionsAndTasks.createSession(input)
+      this.specRevisions.pin(session.sessionId, live)
+      return session
+    })
+  }
+
+  getSession(sessionId: string): HarnessSession | null {
+    return this.sessionsAndTasks.getSession(sessionId)
+  }
+
+  listSessions(opts: { runId?: string; state?: HarnessState; parentSessionId?: string } = {}): HarnessSession[] {
+    return this.sessionsAndTasks.listSessions(opts)
+  }
+
+  listChildSessions(parentSessionId: string): HarnessSession[] {
+    return this.sessionsAndTasks.listChildSessions(parentSessionId)
+  }
+
+  countRunChildren(runId: string): number {
+    return this.sessionsAndTasks.countRunChildren(runId)
+  }
+
+  countDirectChildren(parentSessionId: string): number {
+    return this.sessionsAndTasks.countDirectChildren(parentSessionId)
+  }
+
+  countActiveGlobalSessions(): number {
+    return this.sessionsAndTasks.countActiveGlobalSessions()
+  }
+
+  countConcurrentHelpers(parentSessionId: string): number {
+    return this.sessionsAndTasks.countConcurrentHelpers(parentSessionId)
+  }
+
+  updateSession(
+    sessionId: string,
+    patch: Parameters<SessionsAndTasksStore['updateSession']>[1],
+    nowMs = Date.now(),
+  ): HarnessSession | null {
+    return this.sessionsAndTasks.updateSession(sessionId, patch, nowMs)
+  }
+
+  addSessionTaint(sessionId: string, incomingTags: readonly string[], nowMs = Date.now()): HarnessSession | null {
+    return this.sessionsAndTasks.addSessionTaint(sessionId, incomingTags, nowMs)
+  }
+
+  addSessionTokens(sessionId: string, deltaTokens: number, nowMs = Date.now()): HarnessSession | null {
+    return this.sessionsAndTasks.addSessionTokens(sessionId, deltaTokens, nowMs)
+  }
+
+  recordSessionTurnUsage(
+    sessionId: string,
+    usage: Parameters<SessionsAndTasksStore['recordSessionTurnUsage']>[1],
+    nowMs = Date.now(),
+  ): HarnessSession | null {
+    return this.sessionsAndTasks.recordSessionTurnUsage(sessionId, usage, nowMs)
+  }
+
+  // ---- Events ----
+
+  appendEvent(input: AppendEventInput): HarnessEvent {
+    return this.transcriptsAndEvents.appendEvent(input)
+  }
+
+  getEvent(seq: number): HarnessEvent | null {
+    return this.transcriptsAndEvents.getEvent(seq)
+  }
+
+  listEvents(
+    runId: string,
+    opts: { sessionId?: string; afterSeq?: number; kind?: string; limit?: number } = {},
+  ): HarnessEvent[] {
+    return this.transcriptsAndEvents.listEvents(runId, opts)
+  }
+
+  latestSessionEvent(runId: string, sessionId: string, kind: string): HarnessEvent | null {
+    return this.transcriptsAndEvents.latestSessionEvent(runId, sessionId, kind)
+  }
+
+  getLatestEventSeq(runId: string): number {
+    return this.transcriptsAndEvents.getLatestEventSeq(runId)
+  }
+
+  // ---- Board Messages ----
+
+  postBoardMessage(input: PostBoardMessageInput): BoardMessage {
+    return this.boardAndWakeups.postBoardMessage(input)
+  }
+
+  getBoardMessage(msgId: string): BoardMessage | null {
+    return this.boardAndWakeups.getBoardMessage(msgId)
+  }
+
+  readBoardMessages(
+    runId: string,
+    opts: {
+      forSessionId?: string
+      topic?: string
+      sinceMs?: number
+      unackedOnly?: boolean
+      limit?: number
+    } = {},
+  ): BoardMessage[] {
+    return this.boardAndWakeups.readBoardMessages(runId, opts)
+  }
+
+  ackBoardMessage(msgId: string, sessionIdOrNowMs?: string | number, nowMs?: number): BoardMessage | null {
+    return this.boardAndWakeups.ackBoardMessage(msgId, sessionIdOrNowMs, nowMs)
+  }
+
+  listBoardMessageAcks(msgId: string): BoardMessageAck[] {
+    return this.boardAndWakeups.listBoardMessageAcks(msgId)
+  }
+
+  // ---- Shared Tasks ----
+
+  createTask(input: CreateTaskInput & {
+    requiresVerification?: boolean
+    verificationReceipt?: ApiVerificationReceipt | null
+  }): SharedTaskWithVerification {
+    return this.sessionsAndTasks.createTask(input)
+  }
+
+  getTask(taskId: string): SharedTaskWithVerification | null {
+    return this.sessionsAndTasks.getTask(taskId)
+  }
+
+  listTasks(runId: string, opts: { status?: TaskStatus } = {}): SharedTaskWithVerification[] {
+    return this.sessionsAndTasks.listTasks(runId, opts)
+  }
+
+  claimTask(input: {
+    taskId: string
+    sessionId: string
+    expectedVersion?: number
+    nowMs?: number
+  }): ClaimTaskResult {
+    return this.sessionsAndTasks.claimTask(input)
+  }
+
+  updateTask(input: {
+    taskId: string
+    expectedVersion: number
+    status?: TaskStatus
+    resultSummary?: string | null
+    claimedBySessionId?: string | null
+    requiresVerification?: boolean
+    verificationReceipt?: ApiVerificationReceipt | null
+    nowMs?: number
+  }): UpdateTaskWithVerificationResult {
+    return this.sessionsAndTasks.updateTask(input)
+  }
+
+  // ---- Durable Transcript, Checkpoints & Requests ----
+
+  appendTranscriptMessage(
+    sessionId: string,
+    msg: {
+      role: 'user' | 'assistant' | 'tool'
+      content: string
+      toolCalls?: readonly DurableTranscriptToolCall[]
+      toolCallId?: string
+      toolName?: string
+      isError?: boolean
+    },
+    nowMs = Date.now(),
+  ): number {
+    return this.transcriptsAndEvents.appendTranscriptMessage(sessionId, msg, nowMs)
+  }
+
+  loadTranscript(sessionId: string): DurableTranscriptMessage[] {
+    return this.transcriptsAndEvents.loadTranscript(sessionId)
+  }
+
+  hasResumableTranscript(sessionId: string): boolean {
+    return this.transcriptsAndEvents.hasResumableTranscript(sessionId)
+  }
+
+  hasIncompleteTranscript(sessionId: string): boolean {
+    return this.transcriptsAndEvents.hasIncompleteTranscript(sessionId)
+  }
+
+  beginToolCheckpoint(input: {
+    sessionId: string
+    toolCallId: string
+    toolName: string
+    argsJson: string
+    replayPolicy: ToolReplayPolicy
+    nowMs?: number
+  }): void {
+    this.transcriptsAndEvents.beginToolCheckpoint(input)
+  }
+
+  completeToolCheckpoint(input: {
+    sessionId: string
+    toolCallId: string
+    status: Exclude<DurableToolStatus, 'pending'>
+    resultJson?: string | null
+    errorMessage?: string | null
+    nowMs?: number
+  }): void {
+    this.transcriptsAndEvents.completeToolCheckpoint(input)
+  }
+
+  getToolCheckpoint(sessionId: string, toolCallId: string): DurableToolCheckpoint | null {
+    return this.transcriptsAndEvents.getToolCheckpoint(sessionId, toolCallId)
+  }
+
+  listToolCheckpoints(sessionId: string, status?: DurableToolStatus): DurableToolCheckpoint[] {
+    return this.transcriptsAndEvents.listToolCheckpoints(sessionId, status)
+  }
+
+  getDurableRequest(owner: string, scope: DurableRequestScope, requestId: string): DurableRequestRecord | null {
+    return this.transcriptsAndEvents.getDurableRequest(owner, scope, requestId)
+  }
+
+  upsertDurableRequest(input: {
+    owner: string
+    scope: DurableRequestScope
+    requestId: string
+    status: DurableRequestStatus
+    bootEpoch?: string | null
+    sessionId?: string | null
+    runId?: string | null
+    responseJson?: string | null
+    errorMessage?: string | null
+    nowMs?: number
+  }): DurableRequestRecord {
+    return this.transcriptsAndEvents.upsertDurableRequest(input)
+  }
+
+  // ---- Startup Crash Recovery (I1) ----
+
+  recoverOnStartup(opts: StartupRecoveryOptions): StartupRecoveryReport {
+    const now = opts.nowMs ?? Date.now()
+    const checkPid = opts.isPidAlive ?? isProcessAlive
+    const canResume =
+      opts.canResumeNativeSession ??
+      ((s: HarnessSession) =>
+        Boolean(s.nativeSessionId && s.nativeSessionId.trim().length > 0)
+        || this.hasResumableTranscript(s.sessionId))
+
+    return this.runInTransaction(() => {
+      const activeRuns = this.db
+        .prepare("SELECT * FROM runs WHERE state IN ('running','waiting','blocked')")
+        .all()
+        .map((r) => this.runsAndSpecs.mapRun(r))
+
+      const resumedToWaitingSessionIds: string[] = []
+      const stoppedSessionIds: string[] = []
+      const liveSessionIds: string[] = []
+      let checkedSessions = 0
+
+      for (const run of activeRuns) {
+        const sessions = this.listSessions({ runId: run.runId })
+        for (const sess of sessions) {
+          if (sess.state === 'stopped') continue
+          checkedSessions++
+
+          const pidLive =
+            sess.bootEpoch === opts.currentBootEpoch &&
+            ((sess.pid !== null && checkPid(sess.pid)) || (sess.pgid !== null && checkPid(sess.pgid)))
+
+          if (pidLive) {
+            liveSessionIds.push(sess.sessionId)
+            continue
+          }
+
+          if (canResume(sess)) {
+            this.updateSession(
+              sess.sessionId,
+              {
+                state: 'waiting',
+                bootEpoch: opts.currentBootEpoch,
+                pid: null,
+                pgid: null,
+                hasLiveExec: false,
+                abortIntent: null,
+              },
+              now,
+            )
+            this.appendEvent({
+              runId: run.runId,
+              sessionId: sess.sessionId,
+              kind: 'recovery.resumed_waiting',
+              taintTags: sess.taintTags,
+              payload: {
+                previousBootEpoch: sess.bootEpoch,
+                currentBootEpoch: opts.currentBootEpoch,
+                nativeSessionId: sess.nativeSessionId,
+                replayedSideEffects: false,
+              },
+              nowMs: now,
+            })
+            resumedToWaitingSessionIds.push(sess.sessionId)
+          } else {
+            this.updateSession(
+              sess.sessionId,
+              {
+                state: 'stopped',
+                pid: null,
+                pgid: null,
+                hasLiveExec: false,
+                abortIntent: null,
+                stopRequestedAt: sess.stopRequestedAt ?? now,
+                summary: sess.summary ?? 'Recovered on startup as stopped (no resumable native session)',
+              },
+              now,
+            )
+            this.appendEvent({
+              runId: run.runId,
+              sessionId: sess.sessionId,
+              kind: 'recovery.stopped',
+              taintTags: sess.taintTags,
+              payload: {
+                previousBootEpoch: sess.bootEpoch,
+                currentBootEpoch: opts.currentBootEpoch,
+                reason: 'unresumable_after_restart',
+                replayedSideEffects: false,
+              },
+              nowMs: now,
+            })
+            stoppedSessionIds.push(sess.sessionId)
+          }
+        }
+
+        const refreshed = this.listSessions({ runId: run.runId })
+        const hasLiveOrWaiting = refreshed.some((s) => s.state === 'running' || s.state === 'waiting')
+        const hasBlocked = refreshed.some((s) => s.state === 'blocked')
+        const nextRunState: HarnessState = hasLiveOrWaiting
+          ? 'waiting'
+          : hasBlocked
+            ? 'blocked'
+            : 'stopped'
+        this.updateRunState(run.runId, nextRunState, { nowMs: now })
+      }
+
+      return {
+        checkedRuns: activeRuns.length,
+        checkedSessions,
+        resumedToWaitingSessionIds,
+        stoppedSessionIds,
+        liveSessionIds,
+        replayedSideEffects: 0,
+      }
+    })
+  }
+
+  // ---- Fork Transcript Cloning & Outbound Freeze ----
+
+  cloneTranscriptForFork(
+    sourceSessionId: string,
+    targetSessionId: string,
+    opts: { upToSeq?: number; nowMs?: number } = {},
+  ): { clonedMessages: number; clonedCheckpoints: number } {
+    return this.transcriptsAndEvents.cloneTranscriptForFork(sourceSessionId, targetSessionId, opts)
+  }
+
+  freezeRunScopedOutboundIntents(runId: string, reason: string, nowMs = Date.now()): number {
+    return this.runsAndSpecs.freezeRunScopedOutboundIntents(runId, reason, nowMs)
+  }
+
+  // ---- Diff Notes ----
+
+  createDiffNote(input: CreateDiffNoteInput): DiffNote {
+    return this.sessionsAndTasks.createDiffNote(input)
+  }
+
+  getDiffNote(noteId: string): DiffNote | null {
+    return this.sessionsAndTasks.getDiffNote(noteId)
+  }
+
+  listDiffNotes(sessionId: string, opts: { status?: DiffNoteStatus } = {}): DiffNote[] {
+    return this.sessionsAndTasks.listDiffNotes(sessionId, opts)
+  }
+
+  markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
+    return this.sessionsAndTasks.markDiffNotesSent(noteIds, nowMs)
+  }
+
+  resolveDiffNote(noteId: string): DiffNote | null {
+    return this.sessionsAndTasks.resolveDiffNote(noteId)
+  }
+
+  // ---- LCM Summary Nodes & Transcript Slice/Search ----
+
+  insertSummaryNode(input: Parameters<TranscriptsAndEventsStore['insertSummaryNode']>[0]): SummaryNodeRecord {
+    return this.transcriptsAndEvents.insertSummaryNode(input)
+  }
+
+  getSummaryNode(nodeId: string): SummaryNodeRecord | null {
+    return this.transcriptsAndEvents.getSummaryNode(nodeId)
+  }
+
+  listSummaryNodes(
+    sessionId: string,
+    opts: { level?: number; unparentedOnly?: boolean } = {},
+  ): SummaryNodeRecord[] {
+    return this.transcriptsAndEvents.listSummaryNodes(sessionId, opts)
+  }
+
+  linkSummaryChildren(childIds: readonly string[], parentId: string): number {
+    return this.transcriptsAndEvents.linkSummaryChildren(childIds, parentId)
+  }
+
+  listTranscriptRange(sessionId: string, startSeq: number, endSeq: number): DurableTranscriptMessage[] {
+    return this.transcriptsAndEvents.listTranscriptRange(sessionId, startSeq, endSeq)
+  }
+
+  grepTranscriptAndSummaries(
+    sessionId: string,
+    query: string,
+    opts: { limit?: number } = {},
+  ): {
+    transcriptMatches: DurableTranscriptMessage[]
+    summaryMatches: SummaryNodeRecord[]
+  } {
+    return this.transcriptsAndEvents.grepTranscriptAndSummaries(sessionId, query, opts)
+  }
+
+  // ---- Durable Wakeup Queue ----
+
+  pendingWakeupTargets() { return this.boardAndWakeups.pendingWakeupTargets() }
+  claimWakeupBatch(target: string) { return this.boardAndWakeups.claimWakeupBatch(target) }
+
+  enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem {
+    return this.boardAndWakeups.enqueueWakeup(input)
+  }
+
+  listPendingWakeups(targetSessionId?: string, opts: { limit?: number } = {}): WakeupQueueItem[] {
+    return this.boardAndWakeups.listPendingWakeups(targetSessionId, opts)
+  }
+
+  markWakeupsDelivered(ids: readonly string[], nowMs = Date.now()): number {
+    return this.boardAndWakeups.markWakeupsDelivered(ids, nowMs)
+  }
+}

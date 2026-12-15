@@ -1,0 +1,254 @@
+{
+  "$ref": "#/definitions/AgentSpec",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AgentSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "avatar": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "properties": {
+                "maxCostUsd": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "maxTokens": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxTurns": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "timeoutMs": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contentSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "integer"
+        },
+        "dailyCheckins": {
+          "type": "boolean"
+        },
+        "defaultCwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deletedAt": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "type": "string"
+        },
+        "egress": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "allowedDomains": {
+                  "default": [],
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "secrets": {
+                  "default": [],
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "maxSensitivity": {
+          "enum": [
+            "normal",
+            "l4",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "mcpServers": {
+          "items": {},
+          "type": "array"
+        },
+        "memoryScope": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "owner": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "runtimeId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "sandboxTier": {
+          "enum": [
+            "seatbelt_ro",
+            "seatbelt_egress",
+            "seatbelt_rw",
+            "srt",
+            "microvm",
+            "ssh_remote"
+          ],
+          "type": "string"
+        },
+        "sendMode": {
+          "enum": [
+            "strict",
+            "default",
+            "auto-60s",
+            "auto-silent"
+          ],
+          "type": "string"
+        },
+        "skills": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sourcePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "specId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "systemPrompt": {
+          "type": "string"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "toolsDeny": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "triggers": {
+          "items": {},
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "integer"
+        },
+        "workspaceMode": {
+          "enum": [
+            "inherit",
+            "worktree",
+            "microvm",
+            "remote"
+          ],
+          "type": "string"
+        },
+        "workspacePermission": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "specId",
+        "owner",
+        "name",
+        "role",
+        "runtimeId",
+        "model",
+        "sandboxTier",
+        "maxSensitivity",
+        "systemPrompt",
+        "tools",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    }
+  }
+}
